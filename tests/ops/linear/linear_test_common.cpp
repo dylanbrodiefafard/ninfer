@@ -607,4 +607,58 @@ int run_packed_sequences_matches_panels(std::string_view label, WeightGenerator 
     return failures;
 }
 
+int run_packed_sequences_matches_single_launch(std::string_view label, WeightGenerator generator,
+                                               std::int32_t n, std::int32_t k, std::uint32_t seed,
+                                               std::int32_t sequence_width,
+                                               std::span<const std::int32_t> batch_sizes) {
+    if (sequence_width <= 0 || batch_sizes.empty()) {
+        throw std::invalid_argument("linear test: invalid packed sequence domain");
+    }
+    const std::int32_t maximum_batch  = *std::max_element(batch_sizes.begin(), batch_sizes.end());
+    const std::int32_t maximum_tokens = sequence_width * maximum_batch;
+    quantized_weight::PackedWeight host_weight = generator(n, k, seed);
+    const std::vector<std::uint16_t> activation_bits =
+        make_activation(k, maximum_tokens, seed + 1U, ActivationCompute::A16);
+    DeviceBuffer device_activation(activation_bits.size() * sizeof(std::uint16_t));
+    device_activation.copy_from_host(activation_bits.data(), device_activation.bytes);
+    DeviceBuffer device_weight(host_weight.payload.size());
+    device_weight.copy_from_host(host_weight.payload.data(), device_weight.bytes);
+    const Weight weight = host_weight.device_weight(device_weight.p);
+
+    int failures = 0;
+    for (const std::int32_t batch : batch_sizes) {
+        if (batch <= 0 || batch > maximum_batch) {
+            throw std::invalid_argument("linear test: invalid packed batch");
+        }
+        const std::int32_t tokens  = sequence_width * batch;
+        const std::size_t elements = checked_elements(n, tokens, "packed single launch");
+        GuardedOutput aggregate(elements);
+        GuardedOutput single(elements);
+        Tensor x(device_activation.p, DType::BF16, {k, tokens});
+        Tensor aggregate_out(aggregate.data(), DType::BF16, {n, tokens});
+        Tensor single_out(single.data(), DType::BF16, {n, tokens});
+        const std::string case_label = std::string(label) + " W=" + std::to_string(sequence_width) +
+                                       " B=" + std::to_string(batch);
+        ops::linear_packed_sequences(x, weight, aggregate_out, nullptr, sequence_width);
+        ops::linear(x, weight, single_out, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "synchronize packed single-launch comparison");
+        failures += aggregate.verify_guards(case_label + " aggregate");
+        failures += single.verify_guards(case_label + " single launch");
+        std::vector<std::uint16_t> aggregate_bits(elements);
+        std::vector<std::uint16_t> single_bits(elements);
+        cuda_check(cudaMemcpy(aggregate_bits.data(), aggregate.data(),
+                              elements * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                   "copy aggregate packed output");
+        cuda_check(cudaMemcpy(single_bits.data(), single.data(), elements * sizeof(std::uint16_t),
+                              cudaMemcpyDeviceToHost),
+                   "copy single-launch output");
+        if (aggregate_bits != single_bits) {
+            std::cerr << case_label << ": aggregate output differs from one launch at T=" << tokens
+                      << '\n';
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 } // namespace ninfer::test::linear
