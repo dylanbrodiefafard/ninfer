@@ -137,9 +137,9 @@ struct MoeHelperExpertsArgs {
  * Device workspace of moe_helper_experts for every call with max_tokens <= this max_tokens:
  * work-item and completion counters, route grouping, the gate/up products, the A8 profile's
  * quantized down input and the per-route contributions; device_bytes(max_tokens) bytes, about
- * 119 KiB per token above max_tokens 48 (481 MiB at 4096; the per-route FP32 contributions are
- * 100 KiB of it). Allocated on the device
- * current at construction, with the counters zeroed; every completed call leaves them zero again.
+ * 69 KiB per token above max_tokens 48 (281 MiB at 4096; the per-route BF16 contributions are
+ * 50 KiB of it). Allocated on the device current at construction, with the counters zeroed;
+ * every completed call leaves them zero again.
  * Calls sharing a workspace must be ordered (one stream, or explicit dependencies): it serves one
  * call at a time. A call that does not complete (an aborted launch or graph, a device fault) may
  * leave the counters of calls with max_tokens <= 48 in an arbitrary state, and such a call would
@@ -217,8 +217,12 @@ private:
  * the down projection takes those codes and row scale the same way. Relative to the oracle, the
  * two E4M3 roundings (relative error at most 2^-4 per element) dominate: about 4e-2 relative L2.
  *
- * In both profiles each route's contribution is FP32, and a token's contributions are summed in
- * route-slot order j = 0..9. An Fp32 y is that sum; a Bf16 y is its explicit output cast, one
+ * In both profiles each route's contribution w_j E_{e_j}(x_t) is computed in FP32, and a token's
+ * contributions are summed in FP32 in route-slot order j = 0..9, starting from +0. Calls with
+ * max_tokens <= 48 sum the FP32 contributions; larger calls store each contribution rounded once
+ * to BF16 (round to nearest even) and sum those, which adds about 1.5e-3 relative RMS error per
+ * contribution (the prefill route's implementation profile, within the same criteria). An Fp32 y
+ * is that sum; a Bf16 y is its explicit output cast, one
  * round-to-nearest-even conversion to BF16, so it equals the BF16 rounding of the Fp32 y of the
  * same call bit for bit. No float atomics: y is bit-identical for identical inputs, routes,
  * max_tokens, profile and output dtype; at max_tokens <= 48 the path an expert takes depends on

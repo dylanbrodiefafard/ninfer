@@ -721,7 +721,7 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   collected. Only each layer's last sub-chunk waits for its round trip. The deferred join keeps
   two rings of FP32 local partials and hyper-connection write scales on the 5090.
 - **Memory.** The helper allocates at startup, inside the 1 GiB non-record reserve, the prefill
-  workspace (about 481 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
+  workspace (about 281 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
   planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels
   reserved before cache planning, and the pinned mailbox grows by the ring (about 81 MiB). The
   startup line `expert-helper ... nonrecord=` reports the measured non-record total, with the
@@ -729,13 +729,15 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
 - **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
   P is resident; H runs remotely; T is read through mapped memory.
 - **Numerical profile.** The BF16 return adds one BF16 rounding of the helper partial before the
-  join. This is a declared implementation profile for prefill only, and it amends the §2
+  join; inside the grouped route each per-route contribution is also stored rounded to BF16
+  before the slot-ordered FP32 sum (about 1.5e-3 relative RMS each, within the Op's FP64-oracle
+  criteria). This is a declared implementation profile for prefill only, and it amends the §2
   "no intermediate BF16 merge" boundary of the criteria for this route. A8 adds the shared A8
   activation profile (about 4e-2 relative L2 per expert product). Both are gated by the frozen
   OFF-versus-ON method of §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and top-1
   against the same reference. Decode remains FP32-joined.
 - **Measured (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, KL against the
-  study reference over 2,044 positions).** The route floor is OFF prefill versus OFF decode: mean
+  study reference over 2,044 positions; ON rows predate the BF16 per-route contributions).** The route floor is OFF prefill versus OFF decode: mean
   0.0113, p99 0.166.
 
   | Run | KL mean | p99 | top-1 | Pairwise KL mean / p99 |

@@ -54,12 +54,15 @@ constexpr int kPrefillCapacity = 4096;
 // projection rounded to BF16 (8 significant bits; relative RMS error about 2^-7 / sqrt(12) / 1.5
 // ~= 1.5e-3 for values spread over a binade). Its independent element errors pass through the
 // down matrix with the same gain as the product itself, so each route's contribution carries
-// about 1.5e-3 relative RMS error, and so does their weighted sum. An FP32 output adds no output
-// rounding; FP32 sums over K = 2560 and 640, the per-group E4M3 scaling and the FP32 SiLU stay
-// below 1e-5. Expected relative L2 is about 1.5e-3; the bound allows 3e-3. Pointwise, the error
-// is Gaussian-like with RMS near 1.5e-3 rms(y) ~= 4e-4 max|y| (rms/max ~ 1/4 for these sums), so
-// six deviations stay under 2.5e-3 max|y|; the gross cap is 4e-3 of the largest reference
-// magnitude of the case, an absolute bound that elements cancelling to near zero also meet.
+// about 1.5e-3 relative RMS error, and so does their weighted sum. At prefill extents the route
+// also stores each contribution rounded to BF16 before the sum, an independent error of the same
+// size: about 2.1e-3 in quadrature. An FP32 output adds no output rounding; FP32 sums over
+// K = 2560 and 640, the per-group E4M3 scaling and the FP32 SiLU stay below 1e-5. Expected
+// relative L2 is about 1.5e-3 (decode extents) or 2.1e-3 (prefill); the bound allows 3e-3.
+// Pointwise, the error is Gaussian-like with RMS near 2.1e-3 rms(y) ~= 5e-4 max|y| (rms/max ~ 1/4
+// for these sums), so six deviations stay under 3.2e-3 max|y|; the gross cap is 4e-3 of the
+// largest reference magnitude of the case, an absolute bound that elements cancelling to near zero
+// also meet.
 constexpr test::ReductionCriterion kCriterion{/*relative_l2*/ 3.0e-3, /*gross_absolute*/ 0.0,
                                               /*gross_relative_to_max_reference*/ 4.0e-3};
 
@@ -93,8 +96,9 @@ constexpr test::ReductionCriterion bf16_criterion(const test::ReductionCriterion
 //     both for small g (SiLU ~ g / 2) and for large g (SiLU ~ ReLU), so h carries sqrt(2) e_q.
 //   down input: the row quantization adds an independent e_q, so D h, each route's contribution,
 //     and the token's weighted sum of independently erring routes carry sqrt(3) e_q ~= 0.041.
-// The BF16 product rounding (1.5e-3) adds in quadrature (0.04 percent). As for A16 the bound
-// allows twice the expected relative L2, and the gross cap 2.7 times it (six deviations of an
+// The BF16 roundings of the product and, at prefill extents, of each stored contribution (about
+// 1.5e-3 each) add in quadrature (about 0.1 percent). The bound allows twice the expected
+// relative L2, and the gross cap 2.7 times it (six deviations of an
 // error RMS of e rms(y) ~= e max|y| / 4); every sampled token's own relative L2 must also stay
 // below 1.5 times the bound, so a token with a misapplied scale cannot hide in the aggregate.
 constexpr double kE4m3UnitRoundoff = 0x1p-4;
