@@ -1300,6 +1300,29 @@ books.
   A8 encoders 0.07 + 0.22 ms. Down (five K chunks per item, a 32 KiB FP32 contribution store per
   item) and the merge over the FP32 contributions workspace bound the layer, so the next lever is
   removing that workspace, not more MMA rate.
+- **Down epilogue and merge (2026-11-19, same bench and ncu split).** ncu showed the down kernel
+  at 54% (A16) / 38% (A8) tensor-pipe activity with 43-44% of all stall samples on its epilogue:
+  every output element re-read `sorted[]`, divided by 11 and loaded its route weight, a chain of
+  two dependent loads that store aliasing kept from being hoisted. Each work item now loads its
+  slots' assignments and weights once into registers before the K loop and stores them to a
+  shared slot table after it; the per-sorted-position weights are written by the gate|up items of
+  tile group 0, whose setup already waits for the assignment (writing them from the one-CTA
+  grouping kernel cost it 68 us at T=16,384); KW = 1 down plans store contributions straight from
+  the MMA registers. Output is bit-identical to the previous kernels (A16/A8, ordinary, local
+  partial and deferral, T = 1..16,384). Down at T = 16,384: 6.69 -> 3.98 ms A16 (tensor pipe 91%
+  active), 5.67 -> 2.63 ms A8 (82%); layer T = 1,024 / 4,096 / 16,384: A16 954 / 3,004 / 11,292 ->
+  905 / 2,553 / 9,337 us, A8 909 / 2,419 / 9,163 -> 862 / 1,988 / 6,878 us (A8 over A16 1.05x /
+  1.28x / 1.36x); decode suite T = 16 / 48 unchanged within the 2 us timer step. The per-route
+  FP32 round trip itself cannot shrink under the slot-ordered FP32 sum: a token's ten routed
+  terms come from ten experts, so summing them in one CTA means reading weights per token
+  (token-major down) or per slot (slot-ordered passes, ten weight passes). Two fusions of the
+  merge (1.39 ms, DRAM-bound) were measured and rejected: the shared expert's down last with the
+  merge in its epilogue (-0.1 / -0.05 ms at T = 16,384, +5 to +25 us at T <= 4,096, decode +2 to
+  +8 us because the shared expert's K loop moved onto the critical path) and merge items appended
+  to the last down launch behind a per-CTA completion count (+0.15 / +0.2 ms at T = 16,384: the
+  two 128-thread matmul CTAs per SM keep fewer loads in flight than the standalone merge grid).
+  What remains is gate|up (7.65 / 4.84 ms), then down and the merge; BF16 contributions would halve
+  the round trip but change the documented FP32 contribution profile.
 - **Measured (RTX 5090, cold L2, graph replay, median per layer, 32 NVFP4 + 480 F3 records).**
   FP64-oracle suite (T 1..8192, subnormal and narrow scales, graph replay with changed tables)
   passes at 0.37-0.50 of its bound; memcheck/racecheck clean; pi Sol and Fable
@@ -1319,9 +1342,9 @@ books.
   shared-expert CTAs lookahead, and relieve register pressure (214 registers in gate|up C=16);
   profiling needs ncu access from the builder container. Above T=16 an expert with more tokens
   than one tile reads its record once per job, so host-resident experts at large T need the
-  prefill streaming window or a single-reader schedule. Prefill at 57% of the BF16 MMA roof is
-  limited by activation re-reads across row-tile CTAs; then the FP32 contributions workspace
-  (1.04 GB at T=8192, 1.85 GB at 16384), which with the down launch bounds the A8 profile.
+  prefill streaming window or a single-reader schedule. Prefill gate|up at 61% of the BF16 MMA
+  roof is limited by activation re-reads across row-tile CTAs; then the merge over the FP32
+  contributions workspace (1.04 GB at T=8192, 1.85 GB at 16384, see "Down epilogue and merge").
 
 ## Program measurements (2026-11-14, f3-fp8-nvfp4)
 

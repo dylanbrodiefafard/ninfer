@@ -135,15 +135,20 @@ struct Plan {
     static constexpr int kReductionStride = kWarpsRows * kTileRows + 4; // floats per token
     static constexpr int kReductionBytes =
         kWarpsK * C * kReductionStride * static_cast<int>(sizeof(float));
-    static constexpr int kStagingBytes = std::max(kBuffers * kStageBytes, kReductionBytes);
-    // Column table: C source rows, then for A8 their C activation row scales.
+    // A KW = 1 down plan stores each contribution straight from the MMA accumulators.
+    static constexpr bool kDirectStore = M == Matrix::Down && kWarpsK == 1;
+    static constexpr int kStagingBytes =
+        kDirectStore ? kBuffers * kStageBytes : std::max(kBuffers * kStageBytes, kReductionBytes);
+    // Column table: C source rows; then the epilogue's slot table: for A8 the C activation row
+    // scales, and for Down the C sorted assignments and their weights.
     static constexpr int kColumnBytes =
-        C * static_cast<int>(sizeof(int) + (A == kA8 ? sizeof(float) : 0));
+        C * static_cast<int>(sizeof(int) + (A == kA8 ? sizeof(float) : 0) +
+                             (M == Matrix::Down ? sizeof(int) + sizeof(float) : 0));
     static constexpr int kSharedBytes = kStagingBytes + kColumnBytes;
 
     static_assert(Shape::kChunks % kWarpsK == 0 && Shape::kTiles % kWarpsRows == 0);
     static_assert(kStages == 1 || kBuffers >= 2);
-    static_assert(C % 8 == 0 && kSharedBytes <= 99 * 1024);
+    static_assert(C % 8 == 0 && C <= kThreads && kSharedBytes <= 99 * 1024);
     static_assert(A == kA16 || C == 64);
 };
 
@@ -541,8 +546,9 @@ struct MatmulParams {
     const MoeJob* jobs            = nullptr;
     MoeJobSchedule* schedule      = nullptr;
     int launch                    = 0;       // index of this launch's next_item counter
-    const float* route_weights    = nullptr; // Down only
-    const float* shared_scale     = nullptr; // Down only
+    const float* route_weights    = nullptr; // GateUp only
+    const float* shared_scale     = nullptr; // GateUp only
+    float* weights                = nullptr; // [11T] by sorted position: GateUp output, Down input
     std::uint16_t* gated          = nullptr; // GateUp output
     float* contributions          = nullptr; // Down output
     F3Lut books[2]{};                        // A16 GateUp: gate, up; Down: down twice
@@ -750,22 +756,31 @@ __device__ __forceinline__ void with_column_blocks(int count, Body&& body) {
 // group tile_group, on a CTA of KW * RW warps (P::kThreads). A deferred job reads its record at
 // deferred[expert] with the codec of its table entry. Dynamic shared memory: kBuffers activation
 // stages of C slots x KW chunks x 256 (A16) or 128 (A8) bytes (reused after the K loop as the FP32
-// reduction buffer [KW][C][RW*32 + 4]), then the column table: C ints of source rows (-1 for an
-// empty slot) and, for A8, their C activation row scales (0 for an empty slot). Barriers: after
-// the column table, one per stage, and two around the reduction. The next item may start without a
-// barrier: before its column-table barrier it writes only the column table, which this item last
-// reads before its second reduction barrier (the source rows in the K loop's final activation
-// staging, the A8 row scales when filling the reduction buffer). Each output of the job is written
-// by exactly one thread.
+// reduction buffer [KW][C][RW*32 + 4]), the column table (C ints of source rows, -1 for an empty
+// slot), then the slot table read by the epilogue: for A8 the C activation row scales, for Down
+// the C sorted assignments and their weights (zero for an empty slot). Thread `slot`
+// (C <= P::kThreads) loads its slot's table entries into registers before the K loop and stores
+// them after it, so their global latency overlaps the K loop. Barriers: after the column table,
+// one per stage, after the slot table, and unless the item stores directly one more after the
+// reduction buffer is filled. The next item may start without a barrier: before its column-table
+// barrier it writes only the column table, which this item last reads in the K loop's final
+// activation staging; the slot table and the staging area are next written after that barrier,
+// which every thread passes only after this item's epilogue. Each output of the job is written by
+// exactly one thread.
 //
 // GateUp writes gated[begin + slot][16 tile + i] = BF16(SiLU(s_g g) * (s_u u)) for the 16
-// intermediate rows of each tile; Down writes contributions[a][32 tile + row] =
-// (s_d * acc) * weight for sorted assignment a (s = the expert's matrix scales, the shared ones for
-// the shared expert; weight = route_weights or shared_scale of a's token and slot). For A8, acc is
-// the sum already multiplied by its activation row scale.
+// intermediate rows of each tile, and in tile group 0 the slot's assignment weight (route_weights
+// or shared_scale of its token and slot) to weights[begin + slot]; its setup waits for the sorted
+// assignment anyway, and the weight load it then issues completes under the K loop. Down writes
+// contributions[a][32 tile + row] = (s_d * acc) * w for sorted assignment a (s = the expert's
+// matrix scales, the shared ones for the shared expert; w = weights[begin + slot]; for A8, acc is
+// the sum already multiplied by its activation row scale). A KW = 1 Down plan (kDirectStore)
+// stores each contribution from the thread whose MMA accumulators hold it; the other plans add
+// the KW partial sums of an output (in ascending kw) through the reduction buffer, which also
+// brings a GateUp tile's gate and up rows of one intermediate row to one thread.
 //
 // Thread 0 claims the CTA's next work item in the K loop's last stage and stores it to *claimed
-// before the first reduction barrier, which publishes it.
+// before the slot-table barrier, which publishes it.
 template <Matrix M, int C, MoeActivationProfile A>
 __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index, int tile_group,
                                             std::uint8_t* shared, int* claimed) {
@@ -773,7 +788,9 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
     const MoeJob job     = p.jobs[job_index];
     std::uint8_t* stages = shared;
     int* columns         = reinterpret_cast<int*>(shared + P::kStagingBytes);
-    auto* row_scales     = reinterpret_cast<float*>(columns + C); // A8 only
+    auto* row_scales     = reinterpret_cast<float*>(columns + C);                   // A8 only
+    auto* assignments    = reinterpret_cast<int*>(row_scales + (A == kA8 ? C : 0)); // Down only
+    auto* weights        = reinterpret_cast<float*>(assignments + C);               // Down only
     const int tid        = static_cast<int>(threadIdx.x);
     const int lane       = tid % kWarpSize;
     const int warp       = tid / kWarpSize;
@@ -783,16 +800,31 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
     const int g          = lane / 4;
     const int c          = lane % 4;
 
-    for (int slot = tid; slot < C; slot += P::kThreads) {
+    float slot_row_scale = 0.0F;
+    int slot_assignment  = 0;
+    float slot_weight    = 0.0F;
+    if (tid < C) {
         int column = -1;
-        if (slot < job.count) {
-            const int position = job.begin + slot;
-            column             = M == Matrix::GateUp ? p.sorted[position] / kMoeSlots : position;
+        if (tid < job.count) {
+            const int position = job.begin + tid;
+            if constexpr (M == Matrix::GateUp) {
+                const int assignment = p.sorted[position];
+                const int token      = assignment / kMoeSlots;
+                const int token_slot = assignment % kMoeSlots;
+                column               = token;
+                if (tile_group == 0) {
+                    slot_weight = token_slot == kMoeTopK
+                                      ? p.shared_scale[token]
+                                      : p.route_weights[token * kMoeTopK + token_slot];
+                }
+            } else {
+                column          = position;
+                slot_assignment = p.sorted[position];
+                slot_weight     = p.weights[position];
+            }
+            if constexpr (A == kA8) { slot_row_scale = p.activation_scales[column]; }
         }
-        columns[slot] = column;
-        if constexpr (A == kA8) {
-            row_scales[slot] = column < 0 ? 0.0F : p.activation_scales[column];
-        }
+        columns[tid] = column;
     }
     __syncthreads();
 
@@ -831,67 +863,102 @@ __device__ __forceinline__ void matmul_item(const MatmulParams& p, int job_index
     }
 
     if (tid == 0) { *claimed = ticket; }
-
-    // Partial sums to the reduction buffer: thread (g, c) holds rows 16 frag + g (+8) and slots
-    // 8 n + 2 c (+1). The 4-float row padding keeps these stores conflict-free.
-    __syncthreads();
-    auto* reduction = reinterpret_cast<float*>(stages);
-#pragma unroll
-    for (int frag = 0; frag < 2; ++frag) {
-#pragma unroll
-        for (int n = 0; n < C / 8; ++n) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int row   = 16 * frag + g + 8 * (j / 2);
-                const int slot  = 8 * n + 2 * c + (j & 1);
-                const float sum = A == kA8 ? acc[frag][n][j] * row_scales[slot] : acc[frag][n][j];
-                reduction[(kw * C + slot) * P::kReductionStride + rw * kTileRows + row] = sum;
-            }
+    if constexpr (M == Matrix::GateUp) {
+        if (tile_group == 0 && tid < job.count) { p.weights[job.begin + tid] = slot_weight; }
+    }
+    if (tid < C) {
+        if constexpr (A == kA8) { row_scales[tid] = slot_row_scale; }
+        if constexpr (M == Matrix::Down) {
+            assignments[tid] = slot_assignment;
+            weights[tid]     = slot_weight;
         }
     }
     __syncthreads();
 
-    const auto reduced = [&](int slot, int local_row) {
-        float sum = reduction[slot * P::kReductionStride + local_row];
-#pragma unroll
-        for (int part = 1; part < P::kWarpsK; ++part) {
-            sum += reduction[(part * C + slot) * P::kReductionStride + local_row];
-        }
-        return sum;
-    };
     const float* scales = shared_expert
                               ? p.shared_matrix_scales
                               : p.matrix_scales + static_cast<std::int64_t>(job.expert) * 3;
-    if constexpr (M == Matrix::GateUp) {
-        const float gate_scale = scales[0];
-        const float up_scale   = scales[1];
-        constexpr int kRows    = P::kWarpsRows * 16;
-        for (int task = tid; task < C * kRows; task += P::kThreads) {
-            const int slot = task / kRows;
-            if (slot >= job.count) { break; }
-            const int row       = task % kRows;
-            const int local_row = (row / 16) * kTileRows + row % 16;
-            const float gate    = reduced(slot, local_row) * gate_scale;
-            const float up      = reduced(slot, local_row + 16) * up_scale;
-            p.gated[static_cast<std::int64_t>(job.begin + slot) * kMoeIntermediate +
-                    tile_group * kRows + row] =
-                __bfloat16_as_ushort(__float2bfloat16_rn(silu(gate) * up));
+    // Thread (g, c) holds rows 16 frag + g (+8 for j >= 2) and slots 8 n + 2 c (+1 for odd j).
+    const auto scaled_sum = [&](int frag, int n, int j) {
+        const float sum = acc[frag][n][j];
+        return A == kA8 ? sum * row_scales[8 * n + 2 * c + (j & 1)] : sum;
+    };
+    if constexpr (P::kDirectStore) {
+        const float down_scale = scales[2];
+#pragma unroll
+        for (int n = 0; n < C / 8; ++n) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int slot = 8 * n + 2 * c + h;
+                if (slot < job.count) {
+                    float* out         = p.contributions +
+                                         static_cast<std::int64_t>(assignments[slot]) * kMoeHidden +
+                                         tile * kTileRows;
+                    const float weight = weights[slot];
+#pragma unroll
+                    for (int frag = 0; frag < 2; ++frag) {
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            out[16 * frag + g + 8 * half] =
+                                scaled_sum(frag, n, 2 * half + h) * down_scale * weight;
+                        }
+                    }
+                }
+            }
         }
     } else {
-        const float down_scale = scales[2];
-        constexpr int kRows    = P::kWarpsRows * kTileRows;
-        for (int task = tid; task < C * kRows; task += P::kThreads) {
-            const int slot = task / kRows;
-            if (slot >= job.count) { break; }
-            const int row        = task % kRows;
-            const int assignment = p.sorted[job.begin + slot];
-            const int token      = assignment / kMoeSlots;
-            const int token_slot = assignment % kMoeSlots;
-            const float weight   = token_slot == kMoeTopK
-                                       ? p.shared_scale[token]
-                                       : p.route_weights[token * kMoeTopK + token_slot];
-            p.contributions[static_cast<std::int64_t>(assignment) * kMoeHidden +
-                            tile_group * kRows + row] = reduced(slot, row) * down_scale * weight;
+        // Partial sums to the reduction buffer. The 4-float row padding keeps these stores
+        // conflict-free.
+        auto* reduction = reinterpret_cast<float*>(stages);
+#pragma unroll
+        for (int frag = 0; frag < 2; ++frag) {
+#pragma unroll
+            for (int n = 0; n < C / 8; ++n) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int row  = 16 * frag + g + 8 * (j / 2);
+                    const int slot = 8 * n + 2 * c + (j & 1);
+                    reduction[(kw * C + slot) * P::kReductionStride + rw * kTileRows + row] =
+                        scaled_sum(frag, n, j);
+                }
+            }
+        }
+        __syncthreads();
+
+        const auto reduced = [&](int slot, int local_row) {
+            float sum = reduction[slot * P::kReductionStride + local_row];
+#pragma unroll
+            for (int part = 1; part < P::kWarpsK; ++part) {
+                sum += reduction[(part * C + slot) * P::kReductionStride + local_row];
+            }
+            return sum;
+        };
+        if constexpr (M == Matrix::GateUp) {
+            const float gate_scale = scales[0];
+            const float up_scale   = scales[1];
+            constexpr int kRows    = P::kWarpsRows * 16;
+            for (int task = tid; task < C * kRows; task += P::kThreads) {
+                const int slot = task / kRows;
+                if (slot >= job.count) { break; }
+                const int row       = task % kRows;
+                const int local_row = (row / 16) * kTileRows + row % 16;
+                const float gate    = reduced(slot, local_row) * gate_scale;
+                const float up      = reduced(slot, local_row + 16) * up_scale;
+                p.gated[static_cast<std::int64_t>(job.begin + slot) * kMoeIntermediate +
+                        tile_group * kRows + row] =
+                    __bfloat16_as_ushort(__float2bfloat16_rn(silu(gate) * up));
+            }
+        } else {
+            const float down_scale = scales[2];
+            constexpr int kRows    = P::kWarpsRows * kTileRows;
+            for (int task = tid; task < C * kRows; task += P::kThreads) {
+                const int slot = task / kRows;
+                if (slot >= job.count) { break; }
+                const int row = task % kRows;
+                p.contributions[static_cast<std::int64_t>(assignments[slot]) * kMoeHidden +
+                                tile_group * kRows + row] =
+                    reduced(slot, row) * down_scale * weights[slot];
+            }
         }
     }
 }
@@ -1338,6 +1405,7 @@ void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWork
     params.schedule             = workspace.schedule;
     params.route_weights        = operands.route_weights;
     params.shared_scale         = operands.shared_scale;
+    params.weights              = workspace.weights;
     params.gated                = workspace.gated;
     params.contributions        = workspace.contributions;
 

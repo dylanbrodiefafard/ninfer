@@ -51,6 +51,7 @@ struct WorkspaceBytes {
     std::size_t jobs;
     std::size_t schedule;
     std::size_t sorted;
+    std::size_t weights;
     std::size_t gated;
     std::size_t x_codes;
     std::size_t x_scales;
@@ -68,6 +69,7 @@ constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens, MoeActivationProfi
     return {max_jobs * sizeof(detail::MoeJob),
             sizeof(detail::MoeJobSchedule),
             assignments * sizeof(std::int32_t),
+            assignments * sizeof(float),
             assignments * kMoeIntermediate * sizeof(std::uint16_t),
             a8 ? rows * kMoeHidden : 0,
             a8 ? rows * sizeof(float) : 0,
@@ -80,8 +82,9 @@ constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens, MoeActivationProfi
 constexpr std::size_t workspace_total(std::int32_t tokens, MoeActivationProfile profile) {
     const WorkspaceBytes bytes = workspace_bytes(tokens, profile);
     return align_up(bytes.jobs) + align_up(bytes.schedule) + align_up(bytes.sorted) +
-           align_up(bytes.gated) + align_up(bytes.x_codes) + align_up(bytes.x_scales) +
-           align_up(bytes.gated_codes) + align_up(bytes.gated_scales) + bytes.contributions;
+           align_up(bytes.weights) + align_up(bytes.gated) + align_up(bytes.x_codes) +
+           align_up(bytes.x_scales) + align_up(bytes.gated_codes) + align_up(bytes.gated_scales) +
+           bytes.contributions;
 }
 
 } // namespace
@@ -167,6 +170,7 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
     scratch.jobs     = static_cast<detail::MoeJob*>(carve(bytes.jobs));
     scratch.schedule = static_cast<detail::MoeJobSchedule*>(carve(bytes.schedule));
     scratch.sorted   = static_cast<std::int32_t*>(carve(bytes.sorted));
+    scratch.weights  = static_cast<float*>(carve(bytes.weights));
     scratch.gated    = static_cast<std::uint16_t*>(carve(bytes.gated));
     if (profile == MoeActivationProfile::A8) {
         scratch.x_codes      = static_cast<std::uint8_t*>(carve(bytes.x_codes));

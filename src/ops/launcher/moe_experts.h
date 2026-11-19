@@ -65,6 +65,9 @@ struct MoeJobSchedule {
 //   sorted         I32 [11T]: assignment ids a = 11 t + slot, the shared expert's T assignments
 //                  first in token order, then the routed ones grouped by ascending expert and in
 //                  ascending a within an expert
+//   weights        FP32 [11T]: the weight of the assignment at each sorted position (route_weights
+//                  of its token and slot, shared_scale of its token for the shared expert), written
+//                  by the gate|up work item of each job's first tile group for the down projection
 //   gated          BF16 [11T][640]: SiLU(G x) * U x of the assignment at each sorted position
 //   contributions  FP32 [11T][2560]: weight * E(x) of assignment a at row a
 // and for the A8 profile only (null for A16), the moe_activation_quantize encodings of
@@ -75,6 +78,7 @@ struct MoeExpertsWorkspace {
     MoeJob* jobs              = nullptr;
     MoeJobSchedule* schedule  = nullptr;
     std::int32_t* sorted      = nullptr;
+    float* weights            = nullptr;
     std::uint16_t* gated      = nullptr;
     float* contributions      = nullptr;
     std::uint8_t* x_codes     = nullptr;
