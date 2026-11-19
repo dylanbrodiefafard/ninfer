@@ -1147,13 +1147,19 @@ stream. Records are byte-identical to a RAM-sourced spill (each logical page pac
 concatenated plane slices of a host image page), so the format, CRCs, planning, Create /
 Extend / Refresh / Branch sharing from the lane's `disk_entry_id`, eviction and restore are
 unchanged, and the inclusive-tier rule still holds for every entry RAM can hold. One direct spill
-runs at a time; it yields to a blocking RAM emergency and cancels a write-behind spill, and a
-claim of the entry it extends cancels it. The retained lane is immutable until the ticket
+runs at a time; it cancels a write-behind spill and waits behind a blocking RAM emergency. A
+spill stopped by other cache work (a claim of the entry it extends, a quarantined source) settles
+`Yielded` rather than `Failed`, and the adapter plans a new one (a Branch when the parent is
+claimed) instead of giving the state up. The retained lane is immutable until the ticket
 settles: while it is pending, admission captures defer (or wait when nothing else decodes) and
 idle expiry keeps the lane, polling every 10 ms. Any request that reuses or releases the lane first
 ends the ticket, which cancels a pending spill and returns only once the worker no longer reads
-the pages or images; a cancelled spill publishes nothing. A durable result releases the lane
-without a RAM copy, and the lane's `disk_entry_id` names the entry its next spill extends. Live
+the pages or images; the cancelled spill publishes nothing unless the cancellation lands after
+its metadata rename and the rollback fails. A durable result releases the lane without a RAM
+copy while its entry stays plannable and covers the frontier the caller saves (a complete
+original also covers its rewrite cut); the lane's `disk_entry_id` names the entry its next spill
+extends. An expiry whose complete original is already claimed in RAM releases the lane without a
+second capture. Live
 suspension and source-preserving disposable turns still require RAM.
 
 Disk format v9 stores objects in reusable, 4 KiB-aligned extents in per-kind pack files of at

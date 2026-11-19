@@ -196,7 +196,11 @@ inline constexpr std::uint32_t kSpillPageBatchPages = 8;
 enum class DeviceSpillState : std::uint8_t {
     Pending, // queued, preparing or writing
     Durable, // committed and indexed as `disk_entry_id`
-    Failed,  // refused, cancelled or failed; the spill published nothing
+    // Stopped by other cache work without a failure (a claim of the entry it extends, a
+    // quarantined source, or a yield to a RAM emergency); nothing was published, and a new spill
+    // of the same source is expected to succeed.
+    Yielded,
+    Failed, // refused (no room, frozen writes) or failed (I/O, device); nothing was published
 };
 
 struct DeviceSpillResult {
@@ -353,10 +357,13 @@ public:
     DeviceSpillResult wait_device_spill(std::uint64_t ticket);
     // True while some direct spill is not settled.
     [[nodiscard]] bool device_spill_pending() const;
+    // Whether `entry_id` is indexed and not quarantined, so a plan can still select it.
+    [[nodiscard]] bool entry_available(std::uint64_t entry_id) const;
     // Blocks until no direct spill is pending, so the next begin_device_spill starts one.
     void wait_device_spill_idle();
     // Forgets `ticket`. A pending spill is cancelled first; this returns only once the disk
-    // worker no longer reads its source, and the cancelled spill publishes nothing.
+    // worker no longer reads its source. A cancellation that lands after the commit renamed its
+    // metadata is rolled back, unless that rollback itself fails, when the entry stays published.
     void end_device_spill(std::uint64_t ticket);
 
     void prefetch_window(std::uint64_t entry_id, std::uint32_t text_dst_pages,
@@ -1129,7 +1136,9 @@ private:
     bool prepare_device_spill(DeviceSpill& pending, std::uint64_t ticket,
                               std::unique_lock<std::mutex>& lock);
     [[nodiscard]] bool device_spill_startable_locked() const noexcept;
-    void settle_device_spill_locked(DeviceSpill& pending, std::uint64_t entry_id) noexcept;
+    // Settles Durable when `entry_id` is set, otherwise with `unpublished` (Yielded or Failed).
+    void settle_device_spill_locked(DeviceSpill& pending, std::uint64_t entry_id,
+                                    DeviceSpillState unpublished) noexcept;
     // Resets spill_, settling the direct device spill it carried.
     void reset_spill_locked() noexcept;
     void spill_one_page(SpillSession& session, std::uint32_t pool, std::uint32_t logical,

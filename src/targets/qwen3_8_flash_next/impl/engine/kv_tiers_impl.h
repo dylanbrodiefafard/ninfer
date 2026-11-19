@@ -24,6 +24,10 @@ bool EngineProgram::capture_retained_lane(std::uint32_t lane, std::uint64_t* ram
     if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
     if (deferred != nullptr) { *deferred = false; }
     if (!has_retained_lane(lane)) { return false; }
+    // An expiry already stored and claimed this complete original in RAM; another capture would
+    // duplicate it (the RAM tier does not deduplicate). Closing the lane waits for its copies
+    // and releases the claim, leaving that entry indexed.
+    if (impl_->idle_capture_ids.at(lane) != 0) { return false; }
     // A continuation the RAM tier cannot hold is written straight to disk before the caller
     // releases the lane; until it is durable the capture is deferred (or waited for).
     const auto outcome =

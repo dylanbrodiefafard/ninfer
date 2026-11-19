@@ -6588,9 +6588,10 @@ bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<s
         // zstd over the ~150 MB GDN images takes hundreds of milliseconds and the record CRC32C
         // of a raw image ~10 ms, so the encode runs with the mutex released for both codecs: the
         // scheduler takes it for planning, claims and restore pumping while other lanes decode.
-        // The sources are the RAM entry, I/O-pinned by both callers and immutable until unpinned;
-        // the session is still private, the source entry is disk-pinned, and the callers'
-        // idle_pinning_ / emergency_preparing_ keep a second prepare_spill out of this window.
+        // The sources are the RAM entry, I/O-pinned by both callers and immutable until unpinned,
+        // or a direct device spill's pages and images, which its owner keeps unchanged until the
+        // ticket settles; the session is still private, the source entry is disk-pinned, and
+        // idle_pinning_ / emergency_preparing_ keep a second prepare out of this window.
         // The worker's prepare polls its cancellation between compression chunks.
         const std::atomic<bool>* cancel = idle_pinning_ ? &worker_prepare_cancelled_ : nullptr;
         if (idle_pinning_) { idle_pinning_ticket_ = session.ticket; }
@@ -9108,7 +9109,8 @@ void KVDiskCache::stop_io_threads() noexcept {
             // or could not finish publishes nothing.
             std::lock_guard lock(mutex_);
             if (device_pending_ != 0) {
-                settle_device_spill_locked(device_spills_.at(device_pending_), 0);
+                settle_device_spill_locked(device_spills_.at(device_pending_), 0,
+                                           DeviceSpillState::Failed);
             }
         }
         idle_cv_.notify_all();
@@ -9392,6 +9394,12 @@ bool KVDiskCache::device_spill_pending() const {
     return device_pending_ != 0;
 }
 
+bool KVDiskCache::entry_available(std::uint64_t entry_id) const {
+    std::lock_guard lock(mutex_);
+    const auto it = entries_.find(entry_id);
+    return it != entries_.end() && !it->second.unavailable;
+}
+
 DeviceSpillResult KVDiskCache::wait_device_spill(std::uint64_t ticket) {
     std::unique_lock lock(mutex_);
     const auto it = device_spills_.find(ticket);
@@ -9404,7 +9412,9 @@ DeviceSpillResult KVDiskCache::wait_device_spill(std::uint64_t ticket) {
         return record.phase == DeviceSpill::Phase::Settled ||
                (stopping_ && record.phase == DeviceSpill::Phase::Requested);
     });
-    if (record.phase != DeviceSpill::Phase::Settled) { settle_device_spill_locked(record, 0); }
+    if (record.phase != DeviceSpill::Phase::Settled) {
+        settle_device_spill_locked(record, 0, DeviceSpillState::Failed);
+    }
     return record.result;
 }
 
@@ -9414,7 +9424,9 @@ void KVDiskCache::wait_device_spill_idle() {
         return device_pending_ == 0 || (stopping_ && device_spills_.at(device_pending_).phase ==
                                                          DeviceSpill::Phase::Requested);
     });
-    if (device_pending_ != 0) { settle_device_spill_locked(device_spills_.at(device_pending_), 0); }
+    if (device_pending_ != 0) {
+        settle_device_spill_locked(device_spills_.at(device_pending_), 0, DeviceSpillState::Failed);
+    }
 }
 
 void KVDiskCache::end_device_spill(std::uint64_t ticket) {
@@ -9422,7 +9434,9 @@ void KVDiskCache::end_device_spill(std::uint64_t ticket) {
     const auto it = device_spills_.find(ticket);
     if (it == device_spills_.end()) { return; }
     DeviceSpill& record = it->second;
-    if (record.phase == DeviceSpill::Phase::Requested) { settle_device_spill_locked(record, 0); }
+    if (record.phase == DeviceSpill::Phase::Requested) {
+        settle_device_spill_locked(record, 0, DeviceSpillState::Failed);
+    }
     if (record.phase == DeviceSpill::Phase::Preparing) {
         // The encode stops at its next cancellation point, and the prepare installs nothing.
         worker_prepare_cancelled_.store(true, std::memory_order_release);
@@ -9452,13 +9466,13 @@ bool KVDiskCache::device_spill_startable_locked() const noexcept {
            !emergency_waiting_ && !idle_pinning_ && !map_checkpoint_publishing_;
 }
 
-void KVDiskCache::settle_device_spill_locked(DeviceSpill& pending,
-                                             std::uint64_t entry_id) noexcept {
+void KVDiskCache::settle_device_spill_locked(DeviceSpill& pending, std::uint64_t entry_id,
+                                             DeviceSpillState unpublished) noexcept {
     if (pending.phase == DeviceSpill::Phase::Settled) { return; }
     pending.phase  = DeviceSpill::Phase::Settled;
     pending.result = entry_id != 0 ? DeviceSpillResult{.state         = DeviceSpillState::Durable,
                                                        .disk_entry_id = entry_id}
-                                   : DeviceSpillResult{.state = DeviceSpillState::Failed};
+                                   : DeviceSpillResult{.state = unpublished};
     // At most one direct spill is unsettled, so this was the pending one.
     device_pending_ = 0;
     idle_cv_.notify_all();
@@ -9469,7 +9483,10 @@ void KVDiskCache::reset_spill_locked() noexcept {
     if (spill_ && spill_->device_ticket != 0) {
         const auto it = device_spills_.find(spill_->device_ticket);
         if (it != device_spills_.end()) {
-            settle_device_spill_locked(it->second, spill_->published_entry);
+            // A cancelled session that failed nothing was stopped by other cache work.
+            settle_device_spill_locked(it->second, spill_->published_entry,
+                                       spill_->cancelled ? DeviceSpillState::Yielded
+                                                         : DeviceSpillState::Failed);
         }
     }
     spill_.reset();
@@ -9490,6 +9507,9 @@ void KVDiskCache::start_device_spill(std::unique_lock<std::mutex>& lock) {
     const cudaError_t ready = cudaEventSynchronize(device_transport_->ready);
     lock.lock();
     bool installed = false;
+    // A prepare that installs nothing without counting a drop yielded (cancellation, a lost or
+    // claimed source, another emergency session); one that counted a drop failed.
+    const std::uint64_t drops_before = drops_;
     if (ready != cudaSuccess) {
         // The worker reports through the ticket and drop counters; a sticky device error also
         // fails the Engine's next checked CUDA call.
@@ -9511,7 +9531,9 @@ void KVDiskCache::start_device_spill(std::unique_lock<std::mutex>& lock) {
         pending.phase = DeviceSpill::Phase::Installed;
         pending.epoch = spill_->epoch;
     } else {
-        settle_device_spill_locked(pending, 0);
+        settle_device_spill_locked(pending, 0,
+                                   drops_ == drops_before ? DeviceSpillState::Yielded
+                                                          : DeviceSpillState::Failed);
     }
     idle_cv_.notify_all();
     cv_.notify_all();
