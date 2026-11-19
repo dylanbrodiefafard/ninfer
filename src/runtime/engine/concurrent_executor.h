@@ -1883,11 +1883,12 @@ private:
 
     // At an orderly shutdown boundary every settled active request keeps its reusable state as
     // a retained lane, as a cancellation does, so shutdown_kv_tiers saves it before fail_all
-    // aborts the lane. A lane in a copy hold or a live transfer is not settled and is skipped.
-    void retain_active_lanes_for_shutdown() noexcept {
+    // aborts the lane. The lane of a drained copy hold (`held_lane`, kMaximumConcurrency for
+    // none) and a live transfer's lane are not settled and are skipped.
+    void retain_active_lanes_for_shutdown(std::uint32_t held_lane) noexcept {
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
-            if (request == nullptr || (copy_hold_ && copy_hold_->lane == lane) ||
+            if (request == nullptr || held_lane == lane ||
                 (live_transfer_ && live_transfer_->request == request)) {
                 continue;
             }
@@ -2059,26 +2060,32 @@ private:
 
     // Releases one retained lane after saving its continuation to the host tiers (RAM, or the
     // disk tier directly when RAM cannot hold it), so a later turn restores it instead of
-    // recomputing it. The capture never blocks on a disk write: while it is in flight the lane
-    // stays retained and this returns false for a later boundary to retry. A capture the tiers
-    // cannot store (no host tier, a failed spill) still releases the lane.
-    [[nodiscard]] bool release_retained_lane(std::uint32_t lane) {
+    // recomputing it. Unless `may_block` (nothing else can make progress meanwhile), the capture
+    // never waits for a disk write: while it is in flight the lane stays retained and this
+    // returns false for a later boundary to retry. A capture the tiers cannot store (no host
+    // tier, a failed spill) still releases the lane.
+    [[nodiscard]] bool release_retained_lane(std::uint32_t lane, bool may_block) {
         std::uint64_t ram_id = 0;
         bool deferred        = false;
-        (void)instance_.program->capture_retained_lane(lane, &ram_id, false, &deferred);
+        (void)instance_.program->capture_retained_lane(lane, &ram_id, may_block, &deferred);
         if (deferred) { return false; }
-        // The capture's page copies read the lane's pages before they are released.
+        // The capture's page copies read the lane's pages before they are released; the tier
+        // waits for all its pending copies, normally just this one.
         if (ram_id != 0) { instance_.program->wait_kv_ram_copies(); }
         instance_.program->evict_retained_lane(lane);
         invalidate_lane_plans(lane);
         return true;
     }
 
-    // The retained lane whose release costs least (Program::retained_lane_precedes).
-    [[nodiscard]] std::optional<std::uint32_t> cheapest_retained_lane() const {
+    // The retained lane, outside `skipped`, whose release costs least
+    // (Program::retained_lane_precedes).
+    [[nodiscard]] std::optional<std::uint32_t>
+    cheapest_retained_lane(const std::array<bool, kMaximumConcurrency>& skipped) const {
         std::optional<std::uint32_t> victim;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] || !instance_.program->has_retained_lane(lane)) { continue; }
+            if (slots_[lane] || skipped.at(lane) || !instance_.program->has_retained_lane(lane)) {
+                continue;
+            }
             if (!victim || instance_.program->retained_lane_precedes(lane, *victim)) {
                 victim = lane;
             }
@@ -2086,13 +2093,25 @@ private:
         return victim;
     }
 
-    // Releases every retained lane whose save is not in flight, saving each first.
-    void reclaim_completed_gpu_cache() {
+    // True when some admitted request other than `lane` (none: any) occupies a slot, so a
+    // boundary that waits for a disk write would stall it.
+    [[nodiscard]] bool others_admitted(std::optional<std::uint32_t> lane) const noexcept {
+        for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
+            if (other != lane && slots_[other] != nullptr) { return true; }
+        }
+        return false;
+    }
+
+    // Releases every retained lane whose save is not in flight, saving each first. Returns
+    // whether every retained lane was released.
+    [[nodiscard]] bool reclaim_completed_gpu_cache(bool may_block) {
+        bool released = true;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!slots_[lane] && instance_.program->has_retained_lane(lane)) {
-                (void)release_retained_lane(lane);
+                released = release_retained_lane(lane, may_block) && released;
             }
         }
+        return released;
     }
 
     // Window growth is committed before decode membership is built. Live transfer plans hold
@@ -2125,11 +2144,16 @@ private:
                     continue;
                 }
                 // Retained lanes fund the window one at a time, cheapest first, each saved
-                // before its pages are released.
+                // before its pages are released; a lane whose save is in flight is skipped.
                 bool granted = instance_.program->grant_window(lane, window);
+                std::array<bool, kMaximumConcurrency> deferred{};
                 while (!granted) {
-                    const auto victim = cheapest_retained_lane();
-                    if (!victim || !release_retained_lane(*victim)) { break; }
+                    const auto victim = cheapest_retained_lane(deferred);
+                    if (!victim) { break; }
+                    if (!release_retained_lane(*victim, !others_admitted(lane))) {
+                        deferred.at(*victim) = true;
+                        continue;
+                    }
                     granted = instance_.program->grant_window(lane, window);
                 }
                 if (granted) {
@@ -2349,7 +2373,8 @@ private:
                 if (slots_[lane]) continue;
                 // A retained lane is saved before the resume replaces it; one whose save is in
                 // flight is skipped for another free lane or a later boundary.
-                if (instance_.program->has_retained_lane(lane) && !release_retained_lane(lane)) {
+                if (instance_.program->has_retained_lane(lane) &&
+                    !release_retained_lane(lane, !others_admitted(std::nullopt))) {
                     continue;
                 }
                 const bool claimed = joins_cohort && !request->completion_member;
@@ -2602,7 +2627,10 @@ private:
         } else
             return false;
 
-        reclaim_completed_gpu_cache();
+        // A retained lane whose save is still in flight funds the transaction at a later
+        // boundary; suspending an active request meanwhile would trade live work for optional
+        // cache state.
+        if (!reclaim_completed_gpu_cache(build_round_membership().empty())) { return false; }
         if (recipient && reclaim_unused_windows(needed, recipient.get())) {
             growth_priority_ = recipient->id;
             return true;
@@ -4460,8 +4488,11 @@ private:
                                 cancel_lane(copy_hold_->lane);
                             }
                         });
+                        // A drained hold's lane never settled its restore: it is not retained.
+                        const std::uint32_t held_lane =
+                            copy_hold_ ? copy_hold_->lane : kMaximumConcurrency;
                         drain_copy_hold_before_abort();
-                        retain_active_lanes_for_shutdown();
+                        retain_active_lanes_for_shutdown(held_lane);
                         detail::run_secondary_cleanup(
                             [&] { instance_.program->shutdown_kv_tiers(load_progress_); });
                     }

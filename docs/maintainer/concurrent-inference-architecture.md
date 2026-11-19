@@ -1152,9 +1152,11 @@ Retained state occupies actual state-pool memory but not an active control slot,
 growth reservation. Active admission has priority; before cache occupancy blocks an otherwise feasible
 request, the retained entries on free lanes are evicted first. Every eviction outside admission (an
 active request's output-window growth, KV-pressure planning, a live resume onto a dirty lane)
-first captures the lane to the host tiers without blocking on a disk write, waits only for that
-capture's page D2H, and keeps a lane whose capture is still in flight for a later boundary;
-window growth releases lanes one at a time in victim order until its grant fits. VRAM retained physical state stays on its
+first captures the lane to the host tiers (blocking on a disk write only when no other request is
+admitted), waits for the RAM tier's pending copies (normally just that capture's page D2H), and
+keeps a lane whose capture is still in flight for a later boundary; window growth releases lanes
+one at a time in victim order, skipping such lanes, until its grant fits, and KV-pressure
+planning waits for them instead of suspending an active request. VRAM retained physical state stays on its
 original lane, and the Planner selects the largest legal reuse among the free lanes. Ordinary consuming hits do not copy or migrate GPU page mappings; disposable forks
 copy payloads into independently owned mappings. Equal reuse prefers a free lane with no retained
 bundle; among equal-reuse dirty free lanes disposable state precedes ordinary state, then it covers the least-recently-admitted retained chat
