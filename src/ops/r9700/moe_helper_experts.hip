@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -805,6 +806,22 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
             }
         }
     } else {
+        // Instruction prefetch. At wave launch the hardware prefetches at most 255 128-byte lines
+        // from the kernel entry (inst_pref_size). The F3 token loop lies past them (it ends about
+        // 13.6 KiB after this point, at about 42 KiB of the SIMT-only kernel and 70 KiB of the
+        // WMMA kernel); fetched on demand, its consecutive lines miss in turn while the waves on
+        // the WGP sit idle (rocprofv3 thread trace). s_prefetch_inst_pc_rel requests length + 1
+        // lines at its offset from here: 3 x 32 + 16 lines cover the 14 KiB that follow, which
+        // end inside the kernel's code (more than 2 KiB before its end in the SIMT-only kernel,
+        // where the loop lies last). The NVFP4 loop lies within the launch prefetch in both
+        // kernels. Measured on the R9700 (decode routing): 4-7 us less per call with F3 and mixed
+        // records at T1..T16; the same layout with s_nop in place of the prefetches is unchanged.
+        if constexpr (std::is_same_v<Codec, F3Codec>) {
+            asm volatile("s_prefetch_inst_pc_rel 0x0, null, 31\n\t"
+                         "s_prefetch_inst_pc_rel 0x1000, null, 31\n\t"
+                         "s_prefetch_inst_pc_rel 0x2000, null, 31\n\t"
+                         "s_prefetch_inst_pc_rel 0x3000, null, 15");
+        }
         // The first token's activations are requested before the record, so waiting for them
         // does not wait for the record loads (loads return in order).
         StageRegs regs;
