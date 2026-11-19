@@ -673,7 +673,8 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   The profile is `ForwardOptions::prefill_activation` (a typed `ops::MoeActivationProfile`); it
   selects the local prefill experts with or without a helper and, with one, the link form. Decode
   and verification stay A16 with the FP32 join. The CLI and server do not expose it; the parity
-  tool has `--prefill-activation A16|A8`.
+  tool has `--prefill-activation A16|A8`. A16 is the default: the A8 panel below does not meet
+  the pairwise criterion, so it stays an explicit, unqualified option.
 - **Transport.** A prefill round is one mailbox round of `48 x sub-chunks` requests, indexed
   `k = layer * sub-chunks + sub-chunk`. Requests use a two-entry ring of pinned host memory
   (request and response headers, activation, scale, route and result planes; entry `k % 2`),
@@ -706,6 +707,21 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   activation profile (about 4e-2 relative L2 per expert product). Both are gated by the frozen
   OFF-versus-ON method of §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and top-1
   against the same reference. Decode remains FP32-joined.
+- **Measured (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, KL against the
+  study reference over 2,044 positions).** The route floor is OFF prefill versus OFF decode: mean
+  0.0113, p99 0.166.
+
+  | Run | KL mean | p99 | top-1 | Pairwise KL mean / p99 |
+  |---|---|---|---|---|
+  | OFF A16 | 0.01683 | 0.230 | 0.9604 | |
+  | OFF A8 | 0.01557 | 0.237 | 0.9638 | 0.0151 / 0.192 versus OFF A16 |
+  | ON A16 | 0.01493 | 0.258 | 0.9599 | 0.0115 / 0.161 versus OFF A16 |
+  | ON A8 | 0.01732 | 0.280 | 0.9633 | 0.0142 / 0.173 versus ON A16 |
+
+  ON A16 is at the floor against OFF A16. A8 is as close to the reference as A16 in mean and
+  top-1, but its differences from A16 (mean 0.014 to 0.015) exceed the floor, so it is not the
+  default. Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
+  top-1 0.9653; ON 0.01556, 0.219, 0.9614.
 - **Interruption** stays at 16,384-token super-chunk boundaries. A helper prefill round
   completes or poisons like a decode round. There is no CUDA-only fallback. A super-chunk's sink,
   observer and state advance run before its round is joined, so on a failed round they see
