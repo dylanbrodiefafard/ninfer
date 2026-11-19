@@ -11,7 +11,8 @@ namespace ninfer::ops {
 // (docs/maintainer/qwen3.8-flash-next-expert-helper.md, "Layer dataflow"): moe_expert_partition
 // packs the tokens with helper-owned routes for the R9700, moe_experts_local_partial
 // (ninfer/ops/moe_experts.h) computes the local share, and moe_expert_partial_join adds the
-// helper's FP32 partials and rounds the MoE output once.
+// helper's FP32 partials and rounds the MoE output once. Prefill has its own pair,
+// moe_expert_prefill_routes and moe_expert_prefill_join, without compaction.
 //
 // Both Ops use a per-layer local-expert bitset local_experts: I32 [16] holding U32 bit patterns,
 // bit e % 32 of word e / 32 set when expert e is local (kMoeExpertMaskWords).
@@ -78,5 +79,49 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
  */
 void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, const Tensor& helper,
                              Tensor& y, cudaStream_t stream);
+
+/**
+ * Op: moe_expert_prefill_routes
+ *
+ * The helper's route entries of a prefill sub-chunk, for every token (a sub-chunk sends all of
+ * its tokens: nearly every token has a helper-owned route, so compaction would save no bytes).
+ * With H the experts whose local_experts bit is clear, for each token t and slot j:
+ *
+ *   routes[j,t] = {expert_ids[j,t], route_weights[j,t]}   when expert_ids[j,t] is in H
+ *   routes[j,t] = {kMoeHelperInactiveExpert, 0}           otherwise
+ *
+ * Each entry is 8 bytes: the I32 expert id in the low word and the FP32 weight bits in the high
+ * word (MoeHelperRoute's layout, ninfer/ops/moe_helper_experts.h). Slot order and weights are
+ * unchanged. The copy is exact; its oracle is exact.
+ *
+ * Shapes: expert_ids I32 [10,T] with ids in [0,512) (an id outside is clamped, so the Op reads
+ * only documented buffers); route_weights FP32 [10,T]; local_experts I32 [16]; routes I64 [10,T];
+ * 1 <= T <= kMoeMaxTokens. All are contiguous and 16-byte aligned; routes is disjoint from every
+ * input. Asynchronous on `stream`, one thread per entry, graph-capturable, no workspace; inputs
+ * are read on the device. Invalid shapes, dtypes, alignment or aliasing throw
+ * std::invalid_argument before any work is queued.
+ */
+void moe_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weights,
+                               const Tensor& local_experts, Tensor& routes, cudaStream_t stream);
+
+/**
+ * Op: moe_expert_prefill_join
+ *
+ *   y[:,t] = BF16(partial[:,t] + float(helper[:,t]))
+ *
+ * for every token t: one FP32 addition of the 5090's unrounded local partial and the helper's
+ * BF16 partial, rounded once to BF16. A token without helper-owned routes has an all-zero helper
+ * row (moe_helper_experts writes exact zeros for it), so it equals BF16(partial). The BF16 helper
+ * partial is the prefill return's declared implementation profile (one extra BF16 rounding of the
+ * helper's FP32 sum before this addition); the oracle adds the FP32 operands in FP64 and rounds
+ * once, and a BF16 helper input is one such operand.
+ *
+ * Shapes: partial FP32 [2560,T]; helper BF16 [2560,T]; y BF16 [2560,T]; 1 <= T <= kMoeMaxTokens.
+ * All are contiguous and 16-byte aligned; y is disjoint from both inputs. Asynchronous on
+ * `stream`, one thread per eight elements, graph-capturable, no workspace. Invalid shapes, dtypes,
+ * alignment or aliasing throw std::invalid_argument before any work is queued.
+ */
+void moe_expert_prefill_join(const Tensor& partial, const Tensor& helper, Tensor& y,
+                             cudaStream_t stream);
 
 } // namespace ninfer::ops

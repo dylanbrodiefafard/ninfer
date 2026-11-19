@@ -20,4 +20,12 @@ void moe_expert_partial_join_launch(const float* partial, const std::int32_t* co
                                     const float* helper, std::int32_t helper_columns,
                                     std::uint16_t* y, std::int32_t tokens, cudaStream_t stream);
 
+// tokens in [1, 16384]; routes holds 8-byte {I32 expert, FP32 weight} entries, [10,tokens].
+void moe_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
+                                      const std::uint32_t* local_experts, std::uint64_t* routes,
+                                      std::int32_t tokens, cudaStream_t stream);
+
+void moe_expert_prefill_join_launch(const float* partial, const std::uint16_t* helper,
+                                    std::uint16_t* y, std::int32_t tokens, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail
