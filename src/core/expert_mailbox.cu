@@ -53,14 +53,15 @@ __device__ void copy_bytes(void* destination, const void* source, std::uint32_t 
 __global__ void __launch_bounds__(kCopyThreads)
     publish(ExpertMailboxView view, std::uint32_t layer, const void* x, const void* ids,
             const void* weights, const std::uint32_t* count) {
-    if (!expert_wire_cuda::begin_request(view, layer)) { return; }
+    __shared__ expert_wire_cuda::Ingress round;
+    if (!expert_wire_cuda::begin_request(view, layer, round)) { return; }
     const auto n = *count;
-    if (n <= view.control->tokens) {
+    if (n <= round.tokens) {
         copy_bytes(view.slots[layer].activations, x, n * kExpertActivationBytes);
         copy_bytes(view.slots[layer].ids, ids, n * 40);
         copy_bytes(view.slots[layer].weights, weights, n * 40);
     }
-    expert_wire_cuda::publish_request(view, layer, n);
+    expert_wire_cuda::publish_request(view, layer, n, round);
 }
 
 // Grid ceil(capacity / kAcquireColumns), block kCopyThreads: CTA b copies response columns
@@ -77,8 +78,9 @@ __global__ void __launch_bounds__(kCopyThreads)
     const auto first = blockIdx.x * kAcquireColumns;
     if (first >= n) { return; }
     if (threadIdx.x == 0) {
-        valid = blockIdx.x == 0 ? expert_wire_cuda::acquire_response(view, layer, n)
-                                : expert_wire_cuda::observe_response(view, layer, n);
+        const auto round = expert_wire_cuda::ingress(view);
+        valid = blockIdx.x == 0 ? expert_wire_cuda::acquire_response(view, layer, n, round)
+                                : expert_wire_cuda::observe_response(view, layer, n, round);
     }
     __syncthreads();
     if (!valid) { return; }

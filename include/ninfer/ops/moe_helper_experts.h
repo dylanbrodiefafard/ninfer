@@ -97,6 +97,23 @@ struct MoeHelperE4m3Rows {
 };
 
 /**
+ * Completion signal of a call with max_tokens <= kMoeHelperMaxTokens (48), for an observer on
+ * another agent (the expert-helper mailbox's response sequence):
+ *
+ *   flag   U64, 8-byte aligned, may be host memory mapped into the device: receives *value.
+ *   value  U64 [1], 8-byte aligned device memory, read on the device when the call executes.
+ *
+ * The call's last workgroup to finish stores *value to *flag with one system-scope release store,
+ * after which the call writes no memory an observer may read: every store that precedes the call
+ * in stream order and every store of y (including mapped y) happens-before any system-scope
+ * acquire that reads that value. A null flag means no signal.
+ */
+struct MoeHelperCompletionSignal {
+    std::uint64_t* flag        = nullptr;
+    const std::uint64_t* value = nullptr;
+};
+
+/**
  * Device operands of one moe_helper_experts call, with N = min(*tokens, max_tokens) compact tokens
  * read on the device when the call executes.
  *
@@ -116,10 +133,12 @@ struct MoeHelperE4m3Rows {
  *   y           output_dtype [max_tokens][2560], 16-byte aligned, disjoint from every other
  *               operand: rows [0,N) receive the output; rows [N,max_tokens) are not written. y
  *               may be host memory mapped into the device (the expert-helper mailbox's response
- *               payload): the call writes it with plain stores, complete when its kernels
- *               complete, so an observer on another agent needs a later system-scope release in
+ *               payload): the call writes it with plain stores, so an observer on another agent
+ *               needs a system-scope release after them, the completion signal or a later one in
  *               stream order (a fence that writes back the device L2, then the publishing store).
  *   output_dtype y's element type: Fp32 at every max_tokens, Bf16 only at max_tokens > 48.
+ *   completion  MoeHelperCompletionSignal, only at max_tokens <= 48; flag disjoint from every
+ *               other operand, value disjoint from y.
  */
 struct MoeHelperExpertsArgs {
     const std::int32_t* tokens            = nullptr;
@@ -131,6 +150,7 @@ struct MoeHelperExpertsArgs {
     MoeHelperExpertBank bank;
     void* y                           = nullptr;
     MoeHelperOutputDtype output_dtype = MoeHelperOutputDtype::Fp32;
+    MoeHelperCompletionSignal completion;
 };
 
 /**
@@ -225,11 +245,12 @@ private:
  * how many tokens name it, and above it a token's row does not depend on the other tokens.
  *
  * Execution: asynchronous kernel launches on `stream`, no host synchronization. N, routes,
- * tables, scales and records are read on the device at execution, so a captured HIP graph stays
- * valid while their contents change; its shape depends only on max_tokens. The workspace must
- * belong to the current device and have max_tokens() >= args.max_tokens. Invalid extents,
- * profile, input form, output dtype, alignment, aliasing or workspace throw std::invalid_argument
- * before any work is queued; a launch failure throws std::runtime_error.
+ * tables, scales, records and the completion value are read on the device at execution, so a
+ * captured HIP graph stays valid while their contents change; its shape depends only on max_tokens.
+ * The workspace must belong to the current device and have max_tokens() >= args.max_tokens. Invalid
+ * extents, profile, input form, output dtype, completion signal, alignment, aliasing or workspace
+ * throw std::invalid_argument before any work is queued; a launch failure throws
+ * std::runtime_error.
  */
 void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorkspace& workspace,
                         hipStream_t stream);

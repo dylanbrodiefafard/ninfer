@@ -196,6 +196,8 @@ struct Params {
     const std::uint64_t* expert_table;
     const float* matrix_scales;
     float* y;
+    std::uint64_t* signal_flag; // null: no completion signal
+    const std::uint64_t* signal_value;
     std::uint32_t* control;
     std::uint32_t* job_done;
     std::uint32_t* merge;
@@ -893,9 +895,18 @@ static_assert(kWaves == 4);
 // before publishing it through s_item (double-buffered: a slot is rewritten only after the next
 // barrier).
 //
-// Exit: the last workgroup to count itself on control[1] resets the counters it and the others
-// advanced (control and job_done; the merge counters were reset by their merges), so the next
-// call starts from zero.
+// Exit: the last workgroup to count itself on control[1] publishes the completion signal, if any,
+// and resets the counters it and the others advanced (control and job_done; the merge counters
+// were reset by their merges), so the next call starts from zero. Signal ordering: the barrier
+// (__syncthreads: workgroup-scope release and acquire around s_barrier) orders every thread's
+// stores of this workgroup, y rows included, before thread 0's agent-scope acq_rel exit count;
+// the counter's release sequence carries every workgroup's stores to the last one, whose
+// system-scope release store of the signal value then follows all of them and every store that
+// preceded the call in stream order (happens-before is transitive across the agent- and
+// system-scope synchronizations). In the gfx1201 lowering (ROCm core-10.0, AMD clang 23) the
+// barrier is preceded by s_wait_storecnt 0 in every wave and the release store is global_wb
+// scope:SCOPE_SYS, s_wait_storecnt 0, then global_store_b64 scope:SCOPE_SYS: the writeback of
+// the device L2 that mapped y stores may still occupy precedes the flag.
 __global__ void __launch_bounds__(kThreads)
     __attribute__((amdgpu_waves_per_eu(kWorkgroupsPerUnit))) moe_helper_experts_kernel(const Params p) {
     extern __shared__ __attribute__((aligned(16))) std::uint8_t lds[];
@@ -910,7 +921,12 @@ __global__ void __launch_bounds__(kThreads)
     const int wave = tid / kWaveSize;
     // The first claim needs no prologue result; issued here, its latency overlaps the prologue.
     int first_claim = 0;
-    if (tid == 0) { first_claim = static_cast<int>(atomic_add_agent(p.control, __ATOMIC_RELAXED)); }
+    // The signal value is loaded at entry too, so the last workgroup's publication issues at once.
+    std::uint64_t signal = 0;
+    if (tid == 0) {
+        first_claim = static_cast<int>(atomic_add_agent(p.control, __ATOMIC_RELAXED));
+        if (p.signal_flag != nullptr) { signal = *p.signal_value; }
+    }
     const int tokens = __builtin_amdgcn_readfirstlane(min(max(*p.tokens, 0), p.max_tokens));
     const int routes = kRoutes * tokens;
     auto* keys       = reinterpret_cast<std::uint32_t*>(lds);
@@ -1061,9 +1077,12 @@ __global__ void __launch_bounds__(kThreads)
         item = s_item[slot];
     }
 
+    __syncthreads();
     if (tid == 0) {
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         s_last = atomic_add_agent(p.control + 1, __ATOMIC_ACQ_REL) + 1U == gridDim.x ? 1 : 0;
+        if (s_last != 0 && p.signal_flag != nullptr) {
+            __hip_atomic_store(p.signal_flag, signal, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
     }
     lds_barrier();
     if (s_last != 0) {
@@ -1206,6 +1225,11 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     default:
         reject("invalid output dtype");
     }
+    if (args.completion.flag != nullptr &&
+        (max_tokens > kMoeHelperMaxTokens || args.completion.value == nullptr ||
+         !aligned(args.completion.flag, 8) || !aligned(args.completion.value, 8))) {
+        reject("a completion signal requires max_tokens <= 48 and an aligned flag and value");
+    }
     const auto rows = static_cast<std::size_t>(max_tokens);
     const Span y{args.y, rows * kMoeHidden * output_bytes};
     const Span inputs[] = {
@@ -1220,6 +1244,17 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     };
     for (const Span& input : inputs) {
         if (overlaps(y, input)) { reject("y overlaps an input"); }
+    }
+    if (args.completion.flag != nullptr) {
+        const Span flag{args.completion.flag, sizeof(std::uint64_t)};
+        const Span value{args.completion.value, sizeof(std::uint64_t)};
+        if (overlaps(value, y)) { reject("the completion value overlaps y"); }
+        if (overlaps(flag, y) || overlaps(flag, value)) {
+            reject("the completion flag overlaps an operand");
+        }
+        for (const Span& input : inputs) {
+            if (overlaps(flag, input)) { reject("the completion flag overlaps an operand"); }
+        }
     }
     int device = 0;
     hip_check(hipGetDevice(&device), "hipGetDevice");
@@ -1242,6 +1277,8 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     params.expert_table  = args.bank.expert_table;
     params.matrix_scales = args.bank.matrix_scales;
     params.y             = static_cast<float*>(args.y);
+    params.signal_flag   = args.completion.flag;
+    params.signal_value  = args.completion.value;
     params.control       = reinterpret_cast<std::uint32_t*>(base);
     params.job_done      = reinterpret_cast<std::uint32_t*>(base + layout.job_done);
     params.merge         = reinterpret_cast<std::uint32_t*>(base + layout.merge);

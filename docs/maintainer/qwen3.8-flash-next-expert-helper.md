@@ -294,14 +294,17 @@ reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HI
 
 For every round, target `ExpertHelper::begin_round(T)` launches a pre-instantiated HIP graph,
 serialized on one helper stream with reusable VRAM scratch: per layer L, one import kernel
-(publishing response L − 1, then the bounded wait/import of request L) and the helper Op, which
-takes the imported ID and weight planes as they arrive and writes its FP32 rows directly into
-response L's mapped payload through the HIP alias; one respond kernel publishes layer 47. For
-T<48 the import kernel copies populated request prefixes through the mapped aliases; at T48
-fixed-T H2D DMA into VRAM staging follows the request acquire, matching the measured winning
-large-T route. Initialize VRAM DMA staging as well as host backing once. The response needs no
-copy at any T: the Op's epilogue stores spread over its workgroups and overlap its own compute
-(an export kernel copying the payload with one CTA cost 48 µs per layer at 8-lane K1, T16).
+(the bounded wait/import of request L, which also stages response L's header and publication
+value) and the helper Op, which takes the imported ID and weight planes as they arrive, writes its
+FP32 rows directly into response L's mapped payload through the HIP alias and, as its completion
+signal, publishes response L itself: its last workgroup to finish release-stores the round
+sequence into the response sequence at system scope. No kernel follows the Op on the response's
+critical path: the response becomes visible as the Op ends. For T<48 the import kernel copies populated request prefixes through the mapped aliases
+over ceil(T/4) CTAs, each copying four compact tokens' activation rows; at T48 fixed-T H2D DMA
+into VRAM staging follows the request acquire, matching the measured winning large-T route.
+Initialize VRAM DMA staging as well as host backing once. The response needs no copy at any T:
+the Op's epilogue stores spread over its workgroups and overlap its own compute (an export kernel
+copying the payload with one CTA cost 48 µs per layer at 8-lane K1, T16).
 T21–47 remain on the mapped request path because no measured crossover is established there.
 The Op consumes device N/job counts, so graph shape does not depend on host routing results.
 No device-side kernel launches, cross-runtime events, native uncancellable wait-value calls,
@@ -320,15 +323,35 @@ is a qualification risk, not permission to add a CPU dispatcher silently.
 Sequence equality, layer and shape checks reject stale/late responses; flags are not reset per
 layer or graph replay. Requests: write payload → writer system fences → group barrier → release
 sequence; consumer leader acquire → group barrier → payload read. For request DMA, the Op reads
-only after the stream-ordered copies complete. Responses: the Op's plain payload stores complete
-with its kernel; the next import (or the final respond) kernel's leader then issues a
-system-scope release fence, which on gfx12 writes back the device L2 (`global_wb scope:SYS`,
-then `s_wait_storecnt 0`) and so covers every earlier kernel's stores, before the release store
-of the sequence; consumer leader acquire → group barrier → payload read. A response whose round
-failed or was cancelled is published as Failed, and its payload is not licensed whatever the Op
+only after the stream-ordered copies complete. Responses: the import leader writes the response
+header fields (plain stores) and the publication value (VRAM) before the Op in stream order; every
+Op thread's payload stores precede a workgroup barrier, after which one thread counts the
+workgroup out with an agent-scope acq_rel RMW; the last workgroup to count out then release-stores
+the publication value into the response sequence at system scope. Happens-before is transitive
+across the barrier, the agent-scope counter and the system-scope release, so every payload store
+of every workgroup and every earlier kernel's header store precede the sequence; on gfx12 the
+release store is `global_wb scope:SCOPE_SYS`, `s_wait_storecnt 0`, then the store at
+`scope:SCOPE_SYS`, so the device L2 writeback of mapped stores precedes the flag. Consumer
+leader acquire → group barrier → payload read. A response is staged Failed when its import
+failed or was cancelled. A cancellation or failure that arrives after the import is reported by
+the consumer's post-acquire drain-flag check when it lands before that check, and otherwise by the
+host's cancellation and failure checks at finish; no such payload is licensed whatever the Op
 wrote. Abort/error status uses the same ordering. Use atomics with the measured supported system scope, never
 `volatile` as synchronization. At 64-bit sequence exhaustion, fail at an idle boundary rather
 than wrap into a stale packet. Each round has at most one outstanding request per layer slot.
+Each mapped load is a PCIe round trip on the layer's critical path, so a polling leader reads
+the round's ingress line once, polls the sequence with relaxed loads issued together with the
+cancellation and both failure codes, and on a match issues one system-scope acquire fence before
+the header and payload reads (the fence-based form of the leader acquire). Drain flags guard no
+data and are always relaxed loads issued together; the writer-guard handshake keeps its
+sequentially consistent store, fence and load. Multi-CTA consumers (the CUDA response acquire and
+the HIP request import below T48) acquire in every CTA's leader: the first CTA's leader alone is
+bounded by the layer deadline, records failures and, on HIP, writes the count and stages the
+response; the others only observe, and each of the first leader's early stops leaves a
+cancellation or failure code that ends their unbounded waits. A request import whose first leader
+sees a drain flag in the poll that matches licenses nothing: the count stays zero and the response
+is staged Failed (observer CTAs may still have copied their rows into staging, which nothing
+reads).
 
 All device polling is bounded: a **5-second layer wait deadline**, cancellation checks and a
 latched first-fatal-error record containing sequence/layer/side. One persistent host watchdog
@@ -339,8 +362,8 @@ Finish blocks on the HIP stream and then the CUDA stream without a polling sleep
 are latched as typed Host failures only after the watchdog is disarmed and the round marked
 inactive; a failed runtime join also stops/joins the watchdog and retains enclosing storage until
 process exit, rather than terminating or freeing possibly reachable aliases. HIP resource owners
-bind their creation device for operations and destruction. HIP header/error details receive a
-system fence immediately before their release publication. A failed source-seal wait poisons the
+bind their creation device for operations and destruction. HIP failure details precede the
+system-scope release store of their code. A failed source-seal wait poisons the
 round and leaves N=0 instead of trapping the process; fixed DMA bytes never license failed jobs.
 Driver wedges remain subject to the external whole-process deadline below.
 On I/O exception between graph A and B,
@@ -423,7 +446,10 @@ Validate actual bytes/counts, pointer ranges, supported codecs and geometry; ver
 with bounded per-record checksum readback compared to CPU checksums of the immutable spans.
 This transport check supplements, not replaces, exact codec/oracle tests. Run one small
 nonce-bearing request/response before graph capture/service readiness to catch unusable
-registration/system visibility. An enabled runtime device/API failure must surface before serving.
+registration/system visibility. That exchange qualifies the wire (aliases, payload directions,
+64-bit sequences); its one-CTA stand-in publishes as the Op's completion signal does, but the
+Op's multi-workgroup publication path is covered by the Op's mapped-output test and the
+production-graph exchange tests, not at startup. An enabled runtime device/API failure must surface before serving.
 
 The host has 124 GB; routed records already occupy 50.289 GB (~46.8 GiB), with embedding,
 checkpoint slabs, RAM tier, OS and table page cache in addition. Incremental startup staging is
@@ -487,7 +513,9 @@ plausible text is not an Op or state oracle.
 Cross-device nonce tests must cover repeated graph replay, SKIP→work→SKIP, changing T/K/B,
 last-slot reuse, delayed/failed helper, missing CUDA graph B and cancellation teardown. Use
 external process deadlines for injected driver/wait failures. CUDA compute-sanitizer memcheck
-and racecheck cover new packing, shared staging, import/join and captured overlap kernels; add
+covers new packing, shared staging, import/join and captured overlap kernels, and racecheck
+covers them only in CUDA-only tests (racecheck of a cross-device mailbox test wedged the R9700
+into an amdgpu MES reset); add
 production-dispatched cases to the sanitizer set. HIP is not instrumented by CUDA sanitizer:
 report that limitation and use its independent oracle and exact stress/visibility checks.
 

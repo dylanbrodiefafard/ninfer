@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -186,6 +188,8 @@ public:
     MappedHostArray& operator=(const MappedHostArray&) = delete;
 
     [[nodiscard]] T* data() const noexcept { return alias_; }
+
+    [[nodiscard]] T* host() const noexcept { return host_; }
 
     [[nodiscard]] std::vector<T> download() const { return std::vector<T>(host_, host_ + count_); }
 
@@ -842,7 +846,9 @@ int queued_calls(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
 
 // A decode-extent call whose y is host memory mapped into the device (the expert-helper
 // mailbox's response payload, which the Op writes in place): the oracle's criterion, and the
-// bits of the same call with a device y.
+// bits of the same call with a device y. The same call with a completion signal into mapped host
+// memory: the host, an observer on another agent, acquires the signal value while the call may
+// still be draining and must then read exactly those bits of y.
 int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
                   ops::MoeHelperExpertsWorkspace& workspace, const BankState& bank) {
     const char* label   = "T16 y in mapped host memory";
@@ -855,6 +861,28 @@ int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store
     int failures                              = 0;
     if (device.invoke(workspace) != expected) {
         std::cerr << label << ": y differs from the device-memory call\n";
+        ++failures;
+    }
+    constexpr std::uint64_t kSignal = 0x9e3779b97f4a7c15ULL;
+    MappedHostArray<std::uint64_t> flag(1);
+    DeviceArray<std::uint64_t> value(1);
+    value.upload(&kSignal, 1);
+    flag.fill_bytes(0);
+    mapped.poison();
+    auto args       = mapped.args();
+    args.completion = {.flag = flag.data(), .value = value.data()};
+    ops::moe_helper_experts(args, workspace, nullptr);
+    const auto start = std::chrono::steady_clock::now();
+    bool signalled   = false;
+    while (!signalled && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+        signalled = std::atomic_ref<std::uint64_t>(*flag.host()).load(std::memory_order_acquire) ==
+                    kSignal;
+    }
+    const std::vector<std::uint32_t> observed = mapped.output();
+    hip_check(hipDeviceSynchronize(), "signalled moe_helper_experts");
+    if (!signalled || observed != expected) {
+        std::cerr << label << ": completion signal " << (signalled ? "preceded y" : "missing")
+                  << "\n";
         ++failures;
     }
     std::vector<Output> outputs;
@@ -1186,6 +1214,17 @@ int run() {
         args.y    = static_cast<std::uint16_t*>(args.y) + 1;
         ops::moe_helper_experts(args, workspace, nullptr);
     });
+    DeviceArray<std::uint64_t> signal_words(2);
+    failures += expect_rejected("completion signal without a value", [&] {
+        auto args       = valid.args();
+        args.completion = {.flag = signal_words.data(), .value = nullptr};
+        ops::moe_helper_experts(args, workspace, nullptr);
+    });
+    failures += expect_rejected("completion flag inside y", [&] {
+        auto args       = valid.args();
+        args.completion = {.flag = static_cast<std::uint64_t*>(args.y), .value = signal_words.data()};
+        ops::moe_helper_experts(args, workspace, nullptr);
+    });
     failures += expect_rejected("y aliases x", [&] {
         auto args = valid.args();
         args.y    = const_cast<std::uint16_t*>(args.x);
@@ -1195,6 +1234,11 @@ int run() {
     const Inputs prefill_inputs = make_inputs(wide, 60, 64, Routing::Skewed, 22U);
     Run a8(*fixture, store, prefill_inputs, OutputDtype::Bf16, Profile::A8);
     a8.set_bank(wide);
+    failures += expect_rejected("completion signal on a prefill extent", [&] {
+        auto args       = a8.args();
+        args.completion = {.flag = signal_words.data(), .value = signal_words.data() + 1};
+        ops::moe_helper_experts(args, prefill, nullptr);
+    });
     failures += expect_rejected("A8 on decode extent", [&] {
         auto args       = a8.args();
         args.max_tokens = ops::kMoeHelperMaxTokens;

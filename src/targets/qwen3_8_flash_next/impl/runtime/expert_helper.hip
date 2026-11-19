@@ -3,7 +3,6 @@
 #include "ninfer/ops/moe_helper_experts.h"
 
 #include <map>
-#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -13,7 +12,8 @@ std::string_view expert_helper_toolchain() noexcept { return __clang_version__; 
 struct ExpertHelperExecution::Impl {
     const HipStream& stream;
     std::uint32_t capacity;
-    HipBuffer x, ids, weights, count;
+    // Import staging: request planes, the compact count and the response publication value.
+    HipBuffer x, ids, weights, count, publication;
     ops::MoeHelperExpertsWorkspace workspace;
     HipEvent completion;
     bool pending = false;
@@ -24,8 +24,8 @@ struct ExpertHelperExecution::Impl {
         : stream(queue), capacity(static_cast<std::uint32_t>(lanes * (speculative ? 4 : 1))),
           x(capacity * kExpertActivationBytes), ids(static_cast<std::size_t>(capacity) * 40),
           weights(static_cast<std::size_t>(capacity) * 40), count(sizeof(std::int32_t)),
-          workspace(static_cast<std::int32_t>(capacity)) {
-        for (auto* p : {&x, &ids, &weights, &count}) {
+          publication(sizeof(std::uint64_t)), workspace(static_cast<std::int32_t>(capacity)) {
+        for (auto* p : {&x, &ids, &weights, &count, &publication}) {
             hip_zero(p->data(), p->size(), stream);
         }
         stream.synchronize();
@@ -37,15 +37,14 @@ struct ExpertHelperExecution::Impl {
         }
         for (const auto t : shapes) {
             auto graph = std::make_unique<HipGraph>(stream);
-            // Per layer: one import kernel (publishing the previous layer's response, then
-            // acquiring this layer's request) and the helper Op, which writes the response
-            // payload in place through the mailbox's HIP alias; one respond kernel ends the round.
+            // Per layer: one import kernel (acquiring the request and staging the response) and
+            // the helper Op, which writes the response payload in place through the mailbox's HIP
+            // alias and publishes the response sequence as its completion signal.
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
-                expert_mailbox_hip_import(
-                    mailbox, layer,
-                    layer == 0 ? std::nullopt : std::optional<std::uint32_t>(layer - 1), x.data(),
-                    ids.data(), weights.data(), static_cast<std::uint32_t*>(count.data()), t,
-                    stream);
+                expert_mailbox_hip_import(mailbox, layer, x.data(), ids.data(), weights.data(),
+                                          static_cast<std::uint32_t*>(count.data()),
+                                          static_cast<std::uint64_t*>(publication.data()), t,
+                                          stream);
                 const auto& bank = banks[layer];
                 ops::moe_helper_experts(
                     ops::MoeHelperExpertsArgs{
@@ -57,11 +56,12 @@ struct ExpertHelperExecution::Impl {
                         .bank       = {.expert_table  = bank.records,
                                        .matrix_scales = bank.matrix_scales,
                                        .f3_books      = bank.f3_books},
-                        .y          = mailbox.slots[layer].partial},
+                        .y          = mailbox.slots[layer].partial,
+                        .completion = {.flag  = &mailbox.slots[layer].response->sequence,
+                                       .value = static_cast<const std::uint64_t*>(
+                                           publication.data())}},
                     workspace, static_cast<hipStream_t>(stream.get()));
             }
-            expert_mailbox_hip_respond(mailbox, 47, static_cast<std::uint32_t*>(count.data()), t,
-                                       stream);
             graph->instantiate();
             graphs.emplace(t, std::move(graph));
         }

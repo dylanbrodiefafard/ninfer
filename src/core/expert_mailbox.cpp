@@ -393,7 +393,8 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
     for (std::uint32_t i = 0; i < output.size(); ++i) { output[i] = ~kNonce ^ i; }
     DeviceAllocation x(kExpertActivationBytes), ids(40), weights(40), partial(kExpertPartialBytes),
         count(4);
-    HipBuffer hx(kExpertActivationBytes), hi(40), hw(40), hp(kExpertPartialBytes), hn(4);
+    HipBuffer hx(kExpertActivationBytes), hi(40), hw(40), hp(kExpertPartialBytes), hn(4),
+        publication(sizeof(std::uint64_t));
     const std::uint32_t n = 1;
     check(cudaMemcpy(x.pointer, input.data(), kExpertActivationBytes, cudaMemcpyHostToDevice),
           "nonce input");
@@ -405,12 +406,12 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
     hip_stream.synchronize();
     try {
         static_cast<void>(mailbox.begin(1, cuda_stream, hip_stream));
-        expert_mailbox_hip_import(mailbox.hip_view(), 0, std::nullopt, hx.data(), hi.data(),
-                                  hw.data(), static_cast<std::uint32_t*>(hn.data()), 1, hip_stream);
-        expert_mailbox_hip_store_partial(mailbox.hip_view(), 0, hp.data(),
-                                         static_cast<std::uint32_t*>(hn.data()), 1, hip_stream);
-        expert_mailbox_hip_respond(mailbox.hip_view(), 0, static_cast<std::uint32_t*>(hn.data()), 1,
-                                   hip_stream);
+        expert_mailbox_hip_import(mailbox.hip_view(), 0, hx.data(), hi.data(), hw.data(),
+                                  static_cast<std::uint32_t*>(hn.data()),
+                                  static_cast<std::uint64_t*>(publication.data()), 1, hip_stream);
+        expert_mailbox_hip_store_partial(
+            mailbox.hip_view(), 0, hp.data(), static_cast<std::uint32_t*>(hn.data()),
+            static_cast<std::uint64_t*>(publication.data()), 1, hip_stream);
         expert_mailbox_cuda_publish(mailbox.cuda_view(), 0, x.pointer, ids.pointer, weights.pointer,
                                     static_cast<std::uint32_t*>(count.pointer), cuda_stream);
         expert_mailbox_cuda_acquire(mailbox.cuda_view(), 0,
