@@ -133,7 +133,9 @@ struct alignas(16) Job {
 
 // Dynamic LDS of one workgroup, for max_tokens Tm:
 //   scratch [kWaves][kWaveScratchBytes]: each wave's SIMT stage or WMMA tile, then a gate|up
-//           item's partial sums. During the prologue it holds the sort keys U32 [10 Tm].
+//           item's partial sums. During the prologue it holds the sort keys U32 [10 N rounded
+//           up to a multiple of four] (then the job order keys) and, from byte
+//           kRouteEntryOffset, the expert-table entries of the active route entries U64 [10 Tm].
 //   jobs    Job [10 Tm]
 //   sorted  U16 [10 Tm]: route entry indices e = 10 t + j, grouped by expert, ascending e within
 //   mask    U16 [Tm]: bit j set when entry j of token t is active
@@ -159,7 +161,10 @@ constexpr LdsLayout lds_layout(int max_tokens) {
     return layout;
 }
 
-static_assert(kRoutes * kMoeHelperMaxTokens * 4 <= kWaves * kWaveScratchBytes); // keys fit
+constexpr int kMaxRoutes        = kRoutes * kMoeHelperMaxTokens;
+constexpr int kRouteEntryOffset = 2048;
+static_assert(kMaxRoutes % 4 == 0 && kMaxRoutes * 4 <= kRouteEntryOffset &&
+              kRouteEntryOffset + kMaxRoutes * 8 <= kWaves * kWaveScratchBytes);
 
 // Device workspace for max_tokens Tm (offsets from the base, 256-byte aligned):
 //   control        U32 [2]: work-item claims, workgroup exits
@@ -859,6 +864,22 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
 
 // --- Kernel ------------------------------------------------------------------------------------
 
+// Number of keys[0, count) below `key`: the position of `key` among distinct keys. count is a
+// multiple of four (keys 16-byte aligned); each LDS read returns four keys and four reads are in
+// flight, so the loop costs a quarter of the LDS round trips of a scalar scan, which bound the
+// prologue at decode extents.
+__device__ __forceinline__ int rank_of(const std::uint32_t* keys, int count, std::uint32_t key) {
+    const auto* quads = reinterpret_cast<const uint4*>(keys);
+    int rank          = 0;
+#pragma unroll 4
+    for (int i = 0; i < count / 4; ++i) {
+        const uint4 q = quads[i];
+        rank += (q.x < key ? 1 : 0) + (q.y < key ? 1 : 0) + (q.z < key ? 1 : 0) +
+                (q.w < key ? 1 : 0);
+    }
+    return rank;
+}
+
 // Blocks until item `item`, if it is a down item, may read its job's gated rows (thread 0 only).
 __device__ __forceinline__ void wait_inputs(const Params& p, int item, int jobs) {
     const int down = item - kGateUpTiles * jobs;
@@ -885,10 +906,11 @@ static_assert(kWaves == 4);
 
 // Grid: kWorkgroupsPerUnit per WGP, at most one per item (moe_helper_experts), block kThreads.
 //
-// Prologue (every workgroup, identically): read N, sort the active route entries by
+// Prologue (every workgroup, identically): read N with the route entries of all max_tokens rows and
+// then the active entries' expert-table entries, sort the active route entries by
 // (expert, entry index) into `sorted` by rank counting, split them into jobs, order the jobs by
-// descending token count, load each job's expert-table entry, and zero the output rows of tokens
-// without an active entry (token t by workgroup t mod grid).
+// descending token count, attach each job's expert-table entry, and zero the output rows of
+// tokens without an active entry (token t by workgroup t mod grid).
 //
 // Main loop: claim items from control[0]; the first claim is issued at entry and each next one
 // when an item starts, consumed when it ends, and thread 0 waits there for a down item's inputs
@@ -927,19 +949,42 @@ __global__ void __launch_bounds__(kThreads)
         first_claim = static_cast<int>(atomic_add_agent(p.control, __ATOMIC_RELAXED));
         if (p.signal_flag != nullptr) { signal = *p.signal_value; }
     }
+    // Thread tid owns route entries e = tid + kThreads k (k < 4, 10 * 48 <= 4 * kThreads). The
+    // entries of all max_tokens rows are requested together with N, so the prologue waits for one
+    // global round trip, not two; rows at N and above lie within the operand's extent and are
+    // discarded.
+    static_assert(kMaxRoutes <= 4 * kThreads);
+    const int capacity = kRoutes * p.max_tokens;
+    int named[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int e = tid + kThreads * k;
+        named[k]    = e < capacity ? p.experts[e] : kMoeHelperInactiveExpert;
+    }
     const int tokens = __builtin_amdgcn_readfirstlane(min(max(*p.tokens, 0), p.max_tokens));
     const int routes = kRoutes * tokens;
-    auto* keys       = reinterpret_cast<std::uint32_t*>(lds);
-    auto* jobs       = reinterpret_cast<Job*>(lds + p.lds.jobs);
-    auto* sorted     = reinterpret_cast<std::uint16_t*>(lds + p.lds.sorted);
-    auto* mask       = reinterpret_cast<std::uint16_t*>(lds + p.lds.mask);
+    // Key count rounded up to whole rank_of reads; the padding keys are invalid.
+    const int padded    = (routes + 3) / 4 * 4;
+    auto* keys          = reinterpret_cast<std::uint32_t*>(lds);
+    auto* route_entries = reinterpret_cast<std::uint64_t*>(lds + kRouteEntryOffset);
+    auto* jobs          = reinterpret_cast<Job*>(lds + p.lds.jobs);
+    auto* sorted        = reinterpret_cast<std::uint16_t*>(lds + p.lds.sorted);
+    auto* mask          = reinterpret_cast<std::uint16_t*>(lds + p.lds.mask);
 
-    // Sort keys; an entry outside [0,512) is inactive.
-    for (int e = tid; e < routes; e += kThreads) {
-        const int expert = p.experts[e];
-        keys[e] = expert >= 0 && expert < kMoeHelperExperts
-                      ? (static_cast<std::uint32_t>(expert) << 9) | static_cast<std::uint32_t>(e)
-                      : kInvalidKey;
+    // Sort keys; an entry outside [0,512) is inactive. An active entry's expert-table entry is
+    // requested here and stored only after the sort, which hides its latency.
+    std::uint32_t own_keys[4];
+    std::uint64_t own_entries[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int e       = tid + kThreads * k;
+        const int expert  = named[k];
+        const bool active = e < routes && expert >= 0 && expert < kMoeHelperExperts;
+        own_keys[k]       = active ? (static_cast<std::uint32_t>(expert) << 9) |
+                                   static_cast<std::uint32_t>(e)
+                                   : kInvalidKey;
+        own_entries[k]    = active ? p.expert_table[expert] : 0;
+        if (e < padded) { keys[e] = own_keys[k]; }
     }
     if (tid == 0) { s_valid = 0; }
     lds_barrier();
@@ -952,12 +997,11 @@ __global__ void __launch_bounds__(kThreads)
     }
     // Rank of each active key among the distinct keys is its sorted position.
     int active = 0;
-    for (int e = tid; e < routes; e += kThreads) {
-        const std::uint32_t key = keys[e];
-        if (key == kInvalidKey) { continue; }
-        int rank = 0;
-        for (int other = 0; other < routes; ++other) { rank += keys[other] < key ? 1 : 0; }
-        sorted[rank] = static_cast<std::uint16_t>(e);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (own_keys[k] == kInvalidKey) { continue; }
+        sorted[rank_of(keys, padded, own_keys[k])] =
+            static_cast<std::uint16_t>(tid + kThreads * k);
         ++active;
     }
     atomicAdd(&s_valid, active);
@@ -966,7 +1010,6 @@ __global__ void __launch_bounds__(kThreads)
     // Job heads: positions whose expert differs from the previous position's. Thread i owns
     // positions 4 i .. 4 i + 3 (10 * 48 <= 4 * kThreads); a block scan numbers the heads.
     const int valid = s_valid;
-    static_assert(kRoutes * kMoeHelperMaxTokens <= 4 * kThreads);
     int heads = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1002,35 +1045,45 @@ __global__ void __launch_bounds__(kThreads)
         }
     }
     lds_barrier();
-    for (int j = tid; j < job_count; j += kThreads) {
-        const int end = j + 1 < job_count ? jobs[j + 1].begin : valid;
-        jobs[j].count = static_cast<std::uint16_t>(end - jobs[j].begin);
-    }
-    // Order the jobs by descending token count (ties by expert), so the items that compute
-    // longest are claimed first and the call ends on one-token items. Thread i owns jobs i + 128 k
-    // (k < 4, 10 * 48 <= 4 * kThreads); the order is a pure function of the routes, identical in
+    // Job counts, and each job's order key in the bytes of the sort keys, which are no longer
+    // read: descending token count, ties by job index (expert order), so the items that compute
+    // longest are claimed first and the call ends on one-token items. Count and index are below
+    // 2^9; the padding keys are invalid. The order is a pure function of the routes, identical in
     // every workgroup, as the job indices of the work items and job_done require.
+    static_assert(kMaxRoutes < 512);
+    const int padded_jobs = (job_count + 3) / 4 * 4;
+    for (int j = tid; j < padded_jobs; j += kThreads) {
+        if (j < job_count) {
+            const int end   = j + 1 < job_count ? jobs[j + 1].begin : valid;
+            const int count = end - jobs[j].begin;
+            jobs[j].count   = static_cast<std::uint16_t>(count);
+            keys[j] = (static_cast<std::uint32_t>(kMaxRoutes - count) << 9) |
+                      static_cast<std::uint32_t>(j);
+        } else {
+            keys[j] = kInvalidKey;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (own_keys[k] != kInvalidKey) { route_entries[tid + kThreads * k] = own_entries[k]; }
+    }
     lds_barrier();
+    // Thread i owns jobs i + kThreads k (k < 4).
     Job owned[4];
     int rank[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int j = tid + kThreads * k;
         if (j >= job_count) { continue; }
-        owned[k]  = jobs[j];
-        rank[k]   = 0;
-        const int count = owned[k].count;
-        for (int other = 0; other < job_count; ++other) {
-            const int other_count = jobs[other].count;
-            rank[k] += other_count > count || (other_count == count && other < j) ? 1 : 0;
-        }
+        owned[k] = jobs[j];
+        rank[k]  = rank_of(keys, padded_jobs, keys[j]);
     }
     lds_barrier();
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         if (tid + kThreads * k >= job_count) { continue; }
-        owned[k].entry  = p.expert_table[owned[k].expert];
-        jobs[rank[k]]   = owned[k];
+        owned[k].entry = route_entries[sorted[owned[k].begin]];
+        jobs[rank[k]]  = owned[k];
     }
     for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
         if (mask[t] != 0) { continue; }
