@@ -9,19 +9,20 @@ this document. Proposed file and API names below are implementation assignments,
 
 One optional gfx1201 R9700 owns an immutable, exclusive **decode-resident** subset of routed
 experts. It consumes the artifact's original F3G32/E2M1G16 records and returns one FP32 weighted
-partial per participating token. The 5090 retains the router, shared expert, all non-MoE work,
-remaining expert cache/misses, proposal network and sampler. No CPU expert execution, peer access,
-requantization, runtime repacking, helper prefill, ownership swaps or new Engine scheduler.
-Prefill computes helper-owned records on the 5090 from their mapped host records (§11.1: the
-streaming windows are off in helper mode, because they would borrow pinned P slots);
-exclusive placement means persistent routed-expert residency and decode execution, not those
-local-prefill reads or the immutable host backing store.
+partial per participating decode/verification token. The 5090 retains the router, shared expert,
+all non-MoE work, remaining expert cache/misses, proposal network and sampler. No CPU expert
+execution, peer access, requantization, runtime repacking, ownership swaps or new Engine
+scheduler. Prefill also runs the helper-owned records on the R9700, through its own DMA ring and
+with a BF16 return (§11.2); exclusive placement means persistent routed-expert residency, not the
+immutable host backing store.
 
 Use CUDA-owned mapped pinned mailboxes registered with HIP, separate request/response cache
 lines, and system-scope release/acquire. **Prequeue a HIP graph containing all 48 layer programs
 before launching CUDA graph A**, rather than implementing another persistent expert engine.
-There is no CPU per-layer dispatch. Small-round requests use vectorized mapped transfers and
-T48 requests prequeued DMA; the helper Op writes every response in place in mapped memory. The helper is idle between rounds, not a permanently spinning controller.
+There is no CPU per-layer dispatch. Small decode rounds' requests use vectorized mapped transfers
+and T48 requests prequeued DMA; the helper Op writes every decode response in place in mapped
+memory. Prefill uses a separate host-enqueued DMA ring (§11.2). The helper is idle between rounds,
+not a permanently spinning controller.
 
 Evidence, all on this host, is the Strata study and phase reports under
 `out/sol/dual-gpu/{report,phase0-report,phase0b-report}.md`. Phase 0b supersedes phase 0's ~250 µs
@@ -147,9 +148,9 @@ lookahead staging; §11.1 narrows the same eligibility further to the tail's F3 
 its routed set U is intersected with that bitset **before all hit, protection, frequency and
 miss processing**. Extend `_stage` candidate eligibility likewise. Existing callers omit the
 bitset and retain their exact semantics. `_fill`, `_commit` and `_defer` consume already-filtered
-placements and need no new policy. `_window` intentionally remains unfiltered: local prefill
-must access all routes. Ordinary small prefill also excludes helper experts from *persistent
-admission*, but computes their unchanged IDs through mapped host records. No foreign pointer
+placements and need no new policy. `_window` remains unfiltered; helper mode streams no windows
+(§11.1). Helper-mode prefill also excludes helper experts from *persistent admission*; it sends
+their routes to the R9700 (§11.2). No foreign pointer
 or helper tag enters `expert_table`; nonresident helper entries remain valid CUDA host addresses.
 
 No Strata swaps in v1. A static mask avoids transfers, double ownership, graph-bank replacement
@@ -231,7 +232,8 @@ mathematics in the target:
    exclude helper assignments when building jobs, and emit an **FP32** `[2560,T]` sum of
    local routed contributions in original slot order followed by the shared contribution.
    The shared expert is always local. A zero local routed set still computes the shared expert.
-   Ordinary `moe_experts` remains the complete BF16-output Op, including for all prefill.
+   Ordinary `moe_experts` remains the complete BF16-output Op, including for prefill without a
+   helper; helper-mode prefill uses `moe_experts_local_partial` and the BF16-return join of §11.2.
 3. **Helper branch.** HIP acquires the header, imports BF16 compact activations and metadata,
    groups its active assignments by expert, runs the separately qualified expert Op, and forms
    FP32 `[2560,N]` weighted partials in original route-slot order, written in place into the
@@ -268,9 +270,9 @@ step-down do not alter ownership or wire geometry.
 
 `SubChunk::lane < 0` identifies the packed round route in the current `Forward`; do not select
 helper execution merely because `streamed == false`, which also covers small prefill chunks.
-For `run_super_chunk`, `enqueue_layers`, `enqueue_window`, `score`, all sub-chunk widths and
-16,384-token interruption boundaries, execution stays local. Only the persistent admission mask
-changes in helper-enabled prefill; the windows are off there (§11.1), and every non-resident
+Prefill sub-chunks (`SubChunk::lane >= 0`, including `score`) use the prefill route of §11.2 and its
+ring; they never use the decode slots or the T48 DMA path. Interruption stays at 16,384-token
+super-chunk boundaries. The windows are off in helper mode (§11.1), and every non-resident local
 record is read through its mapped host address.
 
 ## 5. Mailbox, helper scheduling and failures
@@ -280,6 +282,10 @@ per physical request lane. Each slot has disjoint input/output payloads and 128-
 producer/consumer header lines. CUDA is the only request writer; HIP is the only response writer.
 A separate host-written cancellation line is not a second writer to either sequence flag.
 Obtain CPU, CUDA and HIP aliases explicitly; a CUDA device pointer is not a HIP pointer.
+This section specifies the decode/verification slots. The prefill ring (§11.2) follows behind them
+in the same allocation and shares the control, cancellation and failure lines, the host watchdog,
+poisoning and drain, but has its own two entries, tickets, 30 s waits, 300 s round bound and DMA
+export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
 the output is **10,240 FP32 bytes**. The original-token map stays in CUDA, so it is not transmitted.
@@ -658,9 +664,8 @@ holding T. Mechanism:
 - **Windows.** In helper mode `expert_window_bytes` is 0: the windows are borrowed *fixed* F3
   slots (a window must be one contiguous run, which flex slots are not), and fixed slots are P.
   Prefill therefore borrows nothing and evicts nothing; records outside P and the resident tail
-  (H, NVFP4 tail, non-resident F3 tail) are read through mapped host memory, which is what a window
-  copy read anyway but without the overlapped bulk copy. This is the interim state until §11.2
-  removes the local H reads.
+  (the NVFP4 tail and the non-resident F3 tail) are read through mapped host memory, which is
+  what a window copy read anyway but without the overlapped bulk copy; H runs on the helper (§11.2).
 - **Full coverage** (T empty): the admission mask is empty, refill is off, P fills the fixed slots,
   and decode is the former full-coverage path.
 
@@ -670,29 +675,84 @@ pinned store; the residue-only store waits for package 9.
 
 ### 11.2 Prefill on both cards
 
-Prefill uses the grouped route of the helper expert Op (`kMoeHelperExpertsMaxTokens` = 16,384,
-commit 64d3dfda on `flash-next-helper-prefill`). For each sub-chunk of a layer, the 5090
-partitions helper-owned routes and sends the BF16 activations, IDs and weights over the
-mailbox's DMA path. The R9700 returns a **BF16** partial for prefill (FP32 stays for decode). The
-5090 joins it with its local partial.
+As built. Every prefill sub-chunk of a layer (1 to 4,096 tokens, the helper's startup-fixed prefill
+capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through the grouped route of
+`moe_helper_experts` (`kMoeHelperExpertsMaxTokens` = 16,384), whose `max_tokens` is
+`max(tokens, 49)`.
 
-- **Overlap.** Prefill is layer-major over the super-chunk (plan, "Prefill runs layer-major"). A
-  sub-chunk's MoE output feeds only the next layer, so the helper work of sub-chunk s overlaps the
-  5090's mixer and local experts for sub-chunks s+1 and later. Per layer, only the last
-  sub-chunk's round trip is exposed. At 4,096 tokens that is about 21 MB each way: 3.26 ms one
-  way alone, and 3.94 ms for both directions in flight (measured 6.3 GB/s H2D and 5.3 GB/s D2H
-  concurrently, `ninfer_expert_helper_link_probe`). The R9700 needs 1.81 ms per layer with BF16
-  return at that size.
-- **Windows.** In helper mode, the streaming windows and their per-super-chunk copies (about 1 s
-  for each windowed super-chunk) are removed. P is resident; H runs remotely; T is read through
-  mapped memory. Prefill no longer evicts or borrows decode cache slots.
+- **Routes and join.** `moe_expert_prefill_routes` writes the I32 expert-id and FP32 weight planes
+  `[10,T]` of all T tokens (helper-owned ids and weights, else the inactive sentinel and +0) from
+  `moe_route`'s output and the layer's local bitset; they are the two planes of `MoeHelperRoutes`
+  that the helper Op takes. There is no compaction, because nearly every token has a helper
+  route. The helper returns **BF16** `[2560,T]` (a token without helper routes is exactly zero).
+  `moe_expert_prefill_join` computes `BF16(local_fp32 + float(helper_bf16))`, with
+  `moe_experts_local_partial` supplying the local FP32 partial for the P and T routes.
+- **Link form.** A16 sends the BF16 activations (5,120 B per token). A8 runs `moe_activation_quantize`
+  once per sub-chunk on the 5090 and sends the E4M3 codes with FP32 row scales (2,564 B per token),
+  which the R9700's A8 profile consumes (`MoeHelperE4m3Rows`) and the 5090's local A8 route
+  reproduces bit for bit. Routes add 80 B per token (two 40-byte planes) in both forms; the
+  result is 5,120 B.
+  The profile is `ForwardOptions::prefill_activation` (a typed `ops::MoeActivationProfile`); it
+  selects the local prefill experts with or without a helper and, with one, the link form. Decode
+  and verification stay A16 with the FP32 join. The CLI and server do not expose it; the parity
+  tool has `--prefill-activation A16|A8`. A16 is the default: the A8 panel below does not meet
+  the pairwise criterion, so it stays an explicit, unqualified option.
+- **Transport.** A prefill round is one mailbox round of `48 x sub-chunks` requests, indexed
+  `k = layer * sub-chunks + sub-chunk`. Requests use a two-entry ring of pinned host memory
+  (request and response headers, activation, scale, route-id, route-weight and result planes,
+  each 128-byte aligned; entry `k % 2`), separate from the 48 decode slots and their protocol.
+  The 5090 DMAs the planes to the entry and a one-thread kernel release-publishes the header; the
+  R9700's wait kernel acquires it, DMAs import the planes into VRAM, the Op runs, one DMA exports
+  the BF16 result and a one-thread kernel release-publishes the response, which the 5090 waits for
+  in a kernel before a DMA lands it in VRAM. Unlike decode (§5), the Op does not write the
+  response in place and no later kernel publishes it: a sub-chunk's result is up to 20 MiB, which
+  one stream-ordered DMA moves at link bandwidth, and the export kernel's release follows that
+  completed copy, so the ring keeps its own export step while the decode slots keep the direct
+  response and next-import publication. Headers carry the ticket
+  `(round << 20) | (k + 1)`, unique across requests and rounds, so stale entries never match and
+  flags are never reset. Helper work for a request is queued eagerly right after its CUDA
+  publication, so no helper wait can precede an enqueued publish. Waits are bounded at 30 s and a
+  prefill round at 300 s (the watchdog completes on the last request's response); failures,
+  cancellation and poisoning are those of §5.
+- **Overlap.** In the layer-major schedule each sub-chunk publishes its request before its local
+  experts. The join of sub-chunk s (collect, `moe_expert_prefill_join`, injection, feature capture)
+  is enqueued after the mixer and routing of s + 1, so the helper's work and both transfers overlap
+  the 5090's work on the next sub-chunk; request k + 2 reuses entry k % 2 only after request k was
+  collected. Only each layer's last sub-chunk waits for its round trip. The deferred join keeps
+  two rings of FP32 local partials and hyper-connection write scales on the 5090.
+- **Memory.** The helper allocates at startup, inside the 1 GiB non-record reserve, the prefill
+  workspace (about 481 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
+  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels
+  reserved before cache planning, and the pinned mailbox grows by the ring (about 81 MiB). The
+  startup line `expert-helper ... nonrecord=` reports the measured non-record total, with the
+  prefill share in parentheses, so the reserve can be set from evidence.
+- **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
+  P is resident; H runs remotely; T is read through mapped memory.
 - **Numerical profile.** The BF16 return adds one BF16 rounding of the helper partial before the
   join. This is a declared implementation profile for prefill only, and it amends the §2
-  "no intermediate BF16 merge" boundary of the criteria for this route. It is gated by the same
-  frozen OFF-versus-ON method as §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and
-  top-1 against the same reference. Decode remains FP32-joined.
+  "no intermediate BF16 merge" boundary of the criteria for this route. A8 adds the shared A8
+  activation profile (about 4e-2 relative L2 per expert product). Both are gated by the frozen
+  OFF-versus-ON method of §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and top-1
+  against the same reference. Decode remains FP32-joined.
+- **Measured (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, KL against the
+  study reference over 2,044 positions).** The route floor is OFF prefill versus OFF decode: mean
+  0.0113, p99 0.166.
+
+  | Run | KL mean | p99 | top-1 | Pairwise KL mean / p99 |
+  |---|---|---|---|---|
+  | OFF A16 | 0.01683 | 0.230 | 0.9604 | |
+  | OFF A8 | 0.01557 | 0.237 | 0.9638 | 0.0151 / 0.192 versus OFF A16 |
+  | ON A16 | 0.01493 | 0.258 | 0.9599 | 0.0115 / 0.161 versus OFF A16 |
+  | ON A8 | 0.01732 | 0.280 | 0.9633 | 0.0142 / 0.173 versus ON A16 |
+
+  ON A16 is at the floor against OFF A16. A8 is as close to the reference as A16 in mean and
+  top-1, but its differences from A16 (mean 0.014 to 0.015) exceed the floor, so it is not the
+  default. Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
+  top-1 0.9653; ON 0.01556, 0.219, 0.9614.
 - **Interruption** stays at 16,384-token super-chunk boundaries. A helper prefill round
-  completes or poisons like a decode round. There is no CUDA-only fallback.
+  completes or poisons like a decode round. There is no CUDA-only fallback. A super-chunk's sink,
+  observer and state advance run before its round is joined, so on a failed round they see
+  provisional data and the helper is poisoned.
 
 ### 11.3 Streaming load
 
@@ -723,7 +783,7 @@ Peak extra host memory is 256 MiB plus the residue.
 |---|---|---|
 | 8. Placement v2 and residue | P/H/T placement, pinned P region, T-only admission/flex (cache side done; windows off in helper mode), residue store (pending, with 9); AGENTS.md and plan contract wording | CPU placement oracle (exact masks/bytes at small KV and 1M/8 lanes); admission never evicts P; full-coverage case has no residue; decode exact versus §8's qualified helper build when T is empty |
 | 9. Streaming loader | `O_DIRECT` bounce-buffer reader for all tensors, direct dispatch to P/H/residue/store | Exact record checksums on every destination; peak RSS and load time on the host |
-| 10. Both-card prefill | Forward prefill rounds, mailbox prefill transport, BF16-return variant of the grouped Op (owner: Op/kernel owner), window removal in helper mode | FP64 Op oracle for the BF16-return route; frozen OFF-versus-ON panel gate; prefill/decode state exactness, interruption and tiers; prefill tok/s at 1.7K, 16K and 64K tokens, ON versus OFF |
+| 10. Both-card prefill (built) | Forward prefill rounds, mailbox prefill transport, BF16-return variant of the grouped Op (owner: Op/kernel owner), window removal in helper mode | FP64 Op oracle for the BF16-return route; frozen OFF-versus-ON panel gate; prefill/decode state exactness, interruption and tiers; prefill tok/s at 1.7K, 16K and 64K tokens, ON versus OFF |
 
 Package 8 precedes 9 (the loader needs the masks). Package 10 can proceed in parallel with 9.
 The idle-timeout eviction and background refill (branch `flash-next-flex-reclaim`) are separate

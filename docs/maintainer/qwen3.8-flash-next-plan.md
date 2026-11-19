@@ -28,13 +28,22 @@ identity. It requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`, selects one R9700 by
 and leaves the RTX 5090 primary. OFF builds and other identities reject it; omission preserves
 the ordinary path. The [helper plan](qwen3.8-flash-next-expert-helper.md) specifies compiled-CALIB
 exclusive decode placement, immutable original record bytes, partial arithmetic, guarded
-mailboxes and failure drains. Prefill/shared experts/drafting remain local; Engine scheduling
+mailboxes and failure drains. Prefill runs on both cards (below); shared experts and drafting remain local; Engine scheduling
 and continuation formats do not change. Helper memory is reported separately from CUDA KV/cache.
 
 In helper mode the primary's fixed expert slots hold the pinned hot set P (written once, never
 evicted), its flex slots hold only the F3 tail records that admission and refill place, and prefill
-streams no windows: every other record is read through mapped host memory
+streams no windows
 ([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement)).
+
+Helper prefill ([11.2](qwen3.8-flash-next-expert-helper.md#112-prefill-on-both-cards)) sends the
+helper-owned routes of every prefill sub-chunk (at most 4,096 tokens; wider `--prefill-chunk`
+values are rejected with a helper) to the R9700's grouped expert route through a two-entry
+pinned-host DMA ring, and joins its BF16 partial with the 5090's FP32 local partial. The helper
+works on sub-chunk s while the 5090 runs the mixer and local experts of sub-chunk s + 1, so each
+layer exposes only its last sub-chunk's round trip. The tail records stay mapped reads. Prefill
+chunks of 1 to 4,096 tokens all use the helper. Prefill rounds fail like decode rounds: a latched
+error poisons the Engine, with no fallback.
 
 Startup logs selected hardware/toolchain, memory and record inventory, the P/H/T tiers, CALIB share, upload
 checksums and the exchange nonce. Invalid selection or exchange fails before readiness, never
