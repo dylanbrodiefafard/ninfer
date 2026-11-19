@@ -364,8 +364,11 @@ bounce buffer, lane kept immutable until the entry is durable, and cancelled bef
 release of the lane. Admission defers (or waits when nothing decodes), and expiry polls instead of
 retrying after a timeout. The same change saves retained lanes before the executor releases them
 for output-window growth, KV-pressure planning and live resume (previously released unsaved),
-retains settled active requests at orderly shutdown so their state is saved, and orders Flash-Next
-victims by release cost (short side-request lanes first, durable-on-disk next, failed spills last).
+retains settled active requests at orderly shutdown so their state is saved, orders Flash-Next
+victims by release cost (short side-request lanes first, durable-on-disk next, failed spills last),
+and makes SSD capacity eviction least recently used: an extension, refresh or restore of an entry
+moves it behind entries that were only created, so the longest-running chat is no longer the
+first one evicted.
 Verification: `ninfer_flash_next_kv_tiers_test` (oversize capture, cancelled and committed direct
 spills, exact current/rewrite/rollback pages and images after reopening raw and Zstd stores,
 extension sharing unchanged pages) and the Engine `--oversize-tiers` mode (admission on one lane

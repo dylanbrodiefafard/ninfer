@@ -1311,13 +1311,15 @@ because readers do not survive a restart.
 Eviction uses durable tombstones so an uncertain
 metadata publication cannot make a referenced object reusable. Capacity and quarantine
 eviction are two-phase: victims are selected under the mutex (capacity eviction projects the
-unique bytes released by FIFO victims so one round covers the shortfall) and made unavailable
+unique bytes released by the least recently used victims so one round covers the shortfall;
+an entry moves to the most recently used end when an extension or refresh republishes it and
+when a restore consumes it) and made unavailable
 to planning, claims, spill tickets, and RAM durability; their tombstones are written, synced
 and renamed, and the tombstone directory fsynced once per round, with the mutex released.
 Only a durably tombstoned victim then drops its object references and index position under
 the mutex; a victim whose tombstone did not become durable keeps its references, has any
 tombstone its attempt renamed removed, and returns to service unless it is quarantined. Capacity
-eviction then moves on to the next FIFO candidate, and it waits for another thread's in-flight
+eviction then moves on to the next least recently used candidate, and it waits for another thread's in-flight
 round instead of evicting around victims whose bytes are about to be released. A tombstone is released only after a store fsync that
 follows the unlocked scan finding its entry directory gone, and only when no entry, skipped
 tree, or object reference still needs it. Before capacity eviction, admission

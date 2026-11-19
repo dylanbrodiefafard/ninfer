@@ -4830,9 +4830,16 @@ void KVDiskCache::consume(std::uint64_t entry_id) {
     record.pinned = false;
     ++record.claim_generation;
     purge_prefetch_of(entry_id);
+    touch_eviction_order_locked(entry_id);
     ++restores_;
     bump_version();
     if (!pending_invalidations_.empty()) { cv_.notify_all(); }
+}
+
+void KVDiskCache::touch_eviction_order_locked(std::uint64_t entry_id) noexcept {
+    // Moving an element within the vector allocates nothing.
+    const auto position = std::find(fifo_.begin(), fifo_.end(), entry_id);
+    if (position != fifo_.end()) { std::rotate(position, position + 1, fifo_.end()); }
 }
 
 void KVDiskCache::invalidate_entry(std::uint64_t entry_id) {
@@ -6947,6 +6954,7 @@ void KVDiskCache::install_committed_entry(SpillSession& session, PreparedPublica
         if (!retain_replaced) { record.uncertainty_ids.clear(); }
         if (publication.had_entry) {
             previous->second = std::move(record);
+            touch_eviction_order_locked(session.child_id);
         } else {
             entries_.insert(std::move(publication.node));
             fifo_.push_back(session.child_id);

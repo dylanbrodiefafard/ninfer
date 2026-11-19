@@ -1182,6 +1182,10 @@ private:
 
     void bump_durable_generation() noexcept { ++durable_generation_; }
 
+    // Moves an entry to the most recently used end of the capacity-eviction order (fifo_):
+    // a republished extension or refresh, or a consumed restore, is the chat still in use.
+    void touch_eviction_order_locked(std::uint64_t entry_id) noexcept;
+
     std::uint32_t share_pages(SpeculativeBackend backend, bool main,
                               std::uint32_t share_tokens) const;
 
