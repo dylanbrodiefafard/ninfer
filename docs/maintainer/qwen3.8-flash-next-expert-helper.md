@@ -684,7 +684,9 @@ mailbox's DMA path. The R9700 returns a **BF16** partial for prefill (FP32 stays
   for each windowed super-chunk) are removed. P is resident; H runs remotely; T is read through
   mapped memory. Prefill no longer evicts or borrows decode cache slots.
 - **Numerical profile.** The BF16 return adds one BF16 rounding of the helper partial before the
-  join. This is a declared implementation profile for prefill only, and it amends the §2
+  join; inside the grouped route each per-route contribution is also stored rounded to BF16
+  before the slot-ordered FP32 sum (about 1.5e-3 relative RMS each, within the Op's FP64-oracle
+  criteria). This is a declared implementation profile for prefill only, and it amends the §2
   "no intermediate BF16 merge" boundary of the criteria for this route. It is gated by the same
   frozen OFF-versus-ON method as §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and
   top-1 against the same reference. Decode remains FP32-joined.
