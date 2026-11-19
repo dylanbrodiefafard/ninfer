@@ -1514,7 +1514,7 @@ void Forward::enqueue_window(std::int32_t layer, std::int32_t buffer) {
 }
 
 void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool last,
-                  const ForwardObserver* observer, std::uint32_t request) {
+                  const ForwardObserver* observer, [[maybe_unused]] std::uint32_t request) {
     const std::int32_t tokens   = chunk.tokens();
     const LayerWeights& weights = model_.layers.at(static_cast<std::size_t>(layer));
     Tensor residual             = residual_columns(chunk);
