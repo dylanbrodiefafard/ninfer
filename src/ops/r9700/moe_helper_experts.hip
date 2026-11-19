@@ -898,6 +898,14 @@ __device__ __forceinline__ void wait_inputs(const Params& p, int item, int jobs)
     }
 }
 
+// The decode kernel's code alignment (see moe_helper_experts_kernel), applied to device code only:
+// on the host the attribute would pad the kernel's launch stub.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define NINFER_HELPER_KERNEL_CODE_ALIGN __attribute__((aligned(65536)))
+#else
+#define NINFER_HELPER_KERNEL_CODE_ALIGN
+#endif
+
 // Workgroups per workgroup processor (hipDeviceAttributeMultiprocessorCount counts WGPs on gfx12).
 // The kernel is compiled for seven waves per SIMD32 (amdgpu_waves_per_eu, at most 216 VGPRs), so
 // a WGP's four SIMDs hold seven four-wave workgroups. hipOccupancyMaxActiveBlocksPerMultiprocessor
@@ -937,7 +945,15 @@ static_assert(kWaves == 4);
 // barrier is preceded by s_wait_storecnt 0 in every wave and the release store is global_wb
 // scope:SCOPE_SYS, s_wait_storecnt 0, then global_store_b64 scope:SCOPE_SYS: the writeback of
 // the device L2 that mapped y stores may still occupy precedes the flag.
-__global__ void __launch_bounds__(kThreads)
+//
+// Code placement: the kernel starts on a 64 KiB boundary of its code object, so the
+// instruction-cache sets its hot loops map to do not depend on what precedes it in the object.
+// The SIMT loops span about 15 KiB (NVFP4) and 12 KiB (F3) of code; at some start addresses lines
+// of the NVFP4 loop miss repeatedly (conflict misses): measured on the R9700 with the same ISA at
+// another offset, 12x the instruction cache misses (SQC_ICACHE_MISSES) and 3-5 us more per
+// NVFP4 call at T1..T16, the idle cycles concentrated on consecutive 128-byte lines of that loop
+// (rocprofv3 thread trace).
+__global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
     __attribute__((amdgpu_waves_per_eu(kWorkgroupsPerUnit))) moe_helper_experts_kernel(const Params p) {
     extern __shared__ __attribute__((aligned(16))) std::uint8_t lds[];
     __shared__ int s_item[2];
