@@ -37,6 +37,12 @@ inline constexpr std::int32_t kMoeSharedExpert = kMoeExperts;
     return (kMoeTopK * tokens + experts * (tile - 1)) / tile + (tokens + tile - 1) / tile;
 }
 
+// Whether a call of `tokens` tokens stores its per-route contributions rounded to BF16 (above
+// kMoeFp32ContributionMaxTokens) rather than as FP32.
+[[nodiscard]] constexpr bool moe_experts_bf16_contributions(std::int32_t tokens) {
+    return tokens > kMoeFp32ContributionMaxTokens;
+}
+
 // One job: up to C assignments of one expert, contiguous in the sorted assignment list.
 struct alignas(16) MoeJob {
     std::int32_t expert; // [0,512) routed, 512 shared
@@ -69,22 +75,25 @@ struct MoeJobSchedule {
 //                  of its token and slot, shared_scale of its token for the shared expert), written
 //                  by the gate|up work item of each job's first tile group for the down projection
 //   gated          BF16 [11T][640]: SiLU(G x) * U x of the assignment at each sorted position
-//   contributions  FP32 [11T][2560]: weight * E(x) of assignment a at row a
+//   contributions  [11T][2560]: weight * E(x) of assignment a at row a, computed in FP32 and
+//                  stored as FP32 (`contributions`) when T <= kMoeFp32ContributionMaxTokens,
+//                  else rounded once to BF16 (`contributions_bf16`); the other pointer is null
 // and for the A8 profile only (null for A16), the moe_activation_quantize encodings of
 //   x_codes, x_scales          E4M3 [T][2560] and FP32 [T]: x, one row per token
 //   gated_codes, gated_scales  E4M3 [11T][640] and FP32 [11T]: gated, one row per sorted position
 //                              (written for the positions the call's jobs cover)
 struct MoeExpertsWorkspace {
-    MoeJob* jobs              = nullptr;
-    MoeJobSchedule* schedule  = nullptr;
-    std::int32_t* sorted      = nullptr;
-    float* weights            = nullptr;
-    std::uint16_t* gated      = nullptr;
-    float* contributions      = nullptr;
-    std::uint8_t* x_codes     = nullptr;
-    float* x_scales           = nullptr;
-    std::uint8_t* gated_codes = nullptr;
-    float* gated_scales       = nullptr;
+    MoeJob* jobs                      = nullptr;
+    MoeJobSchedule* schedule          = nullptr;
+    std::int32_t* sorted              = nullptr;
+    float* weights                    = nullptr;
+    std::uint16_t* gated              = nullptr;
+    float* contributions              = nullptr;
+    std::uint16_t* contributions_bf16 = nullptr;
+    std::uint8_t* x_codes             = nullptr;
+    float* x_scales                   = nullptr;
+    std::uint8_t* gated_codes         = nullptr;
+    float* gated_scales               = nullptr;
 };
 
 // Raw device operands of one call. The launcher trusts the wrapper's validation: shapes, dtypes,

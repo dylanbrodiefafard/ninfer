@@ -1321,8 +1321,19 @@ books.
   +8 us because the shared expert's K loop moved onto the critical path) and merge items appended
   to the last down launch behind a per-CTA completion count (+0.15 / +0.2 ms at T = 16,384: the
   two 128-thread matmul CTAs per SM keep fewer loads in flight than the standalone merge grid).
-  What remains is gate|up (7.65 / 4.84 ms), then down and the merge; BF16 contributions would halve
-  the round trip but change the documented FP32 contribution profile.
+  What remains is gate|up (7.65 / 4.84 ms), then down and the merge.
+- **BF16 contributions (2026-11-19, same bench, median of 20, baseline and candidate interleaved,
+  two rounds agreeing within 0.3%).** Calls above 48 tokens (`kMoeFp32ContributionMaxTokens`)
+  store each per-route contribution rounded once to BF16 (computed in FP32, round to nearest
+  even); the merge widens them exactly and sums in FP32 in slot order, as the R9700 grouped route
+  does. Decode and verification calls (T <= 48, every helper round) keep FP32 contributions, so
+  the helper's FP32 join is unchanged; `moe_experts_local_partial` follows the same boundary. The
+  workspace's contribution region halves (0.92 GB at T = 16,384). Layer T = 1,024 / 4,096 /
+  16,384: A16 906 / 2,554 / 9,383 -> 850 / 2,404 / 8,811 us (-6.2 / -5.9 / -6.1%), A8 862 / 1,989
+  / 6,897 -> 805 / 1,762 / 6,302 us (-6.6 / -11.4 / -8.6%); decode suite T = 16 / 48 unchanged
+  (172 / 367 us, every cache state within the 2 us timer step). The FP64-oracle Op test passes
+  with unchanged criteria, including bit-identical repeats and token-order independence at every
+  extent; the extra rounding is a documented implementation profile of the prefill route.
 - **Measured (RTX 5090, cold L2, graph replay, median per layer, 32 NVFP4 + 480 F3 records).**
   FP64-oracle suite (T 1..8192, subnormal and narrow scales, graph replay with changed tables)
   passes at 0.37-0.50 of its bound; memcheck/racecheck clean; pi Sol and Fable
@@ -1343,8 +1354,8 @@ books.
   profiling needs ncu access from the builder container. Above T=16 an expert with more tokens
   than one tile reads its record once per job, so host-resident experts at large T need the
   prefill streaming window or a single-reader schedule. Prefill gate|up at 61% of the BF16 MMA
-  roof is limited by activation re-reads across row-tile CTAs; then the merge over the FP32
-  contributions workspace (1.04 GB at T=8192, 1.85 GB at 16384, see "Down epilogue and merge").
+  roof is limited by activation re-reads across row-tile CTAs; then the merge over the BF16
+  contributions workspace (0.46 GB at T=8192, 0.92 GB at 16384, see "BF16 contributions").
 
 ## Program measurements (2026-11-14, f3-fp8-nvfp4)
 

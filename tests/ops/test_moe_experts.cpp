@@ -49,25 +49,29 @@ constexpr int kExperts       = ops::kMoeExperts;
 constexpr int kTopK          = ops::kMoeTopK;
 constexpr int kOracleThreads = 8;
 
-// Criterion. Two roundings dominate the error against the FP64 oracle. BF16 keeps 8 significant
+// Criterion. BF16 roundings dominate the error against the FP64 oracle. BF16 keeps 8 significant
 // bits, so round-to-nearest has unit roundoff u = 2^-8 (relative error at most u) and, for values
 // spread over a binade, a relative RMS error of about 2^-7 / sqrt(12) / 1.5 ~= 1.5e-3. (1) The
 // gate/up product enters the down projection rounded to BF16; its independent element errors pass
 // through the down matrix with the same gain as the product itself, about 1.5e-3 relative RMS of
-// each expert output. (2) y is rounded once to BF16, about 1.5e-3 relative RMS. FP32 accumulation
-// over K = 2560 and 640 and the FP32 SiLU stay below 1e-5. Expected relative L2 is about 2.1e-3;
-// the bound allows 5e-3. Pointwise, (2) is at most u |y| <= 3.9e-3 max|y| and (1) is Gaussian-like
-// with an RMS near 1.5e-3 rms(y) ~= 4e-4 max|y|, under 2.5e-3 max|y| beyond six deviations; the
-// gross cap is 8e-3 of the largest reference magnitude.
+// each expert output. (2) y is rounded once to BF16, about 1.5e-3 relative RMS. (3) Above 48
+// tokens each of the eleven contributions is stored rounded to BF16, about 1.5e-3 relative RMS of
+// each; the contributions' errors are independent and their energies add as those of the
+// contributions themselves, so the sum carries about 1.5e-3 relative RMS of y. FP32 accumulation
+// over K = 2560 and 640 and the FP32 SiLU stay below 1e-5. Expected relative L2 is about 2.1e-3,
+// or 2.6e-3 with (3); the bound allows 5e-3. Pointwise, (2) is at most u |y| <= 3.9e-3 max|y|,
+// and (1) and (3) are Gaussian-like with an RMS near 1.5e-3 rms(y) ~= 4e-4 max|y| each, together
+// under 3.4e-3 max|y| beyond six deviations; the gross cap is 8e-3 of the largest reference
+// magnitude.
 constexpr ReductionCriterion output_criterion() {
     return {/*relative_l2*/ 5.0e-3, /*gross_absolute*/ 0.0,
             /*gross_relative_to_max_reference*/ 8.0e-3};
 }
 
 // moe_experts_local_partial keeps the FP32 sum, so only the gate/up product's BF16 rounding (1)
-// of the output criterion remains: about 1.5e-3 relative RMS, bounded at 3e-3 relative L2, and
-// pointwise under 2.5e-3 max|y| beyond six deviations, capped at 4e-3 of the largest reference
-// magnitude.
+// of the output criterion remains, and above 48 tokens the contributions' BF16 storage (3): about
+// 1.5e-3 relative RMS, or 2.1e-3 with (3), bounded at 3e-3 relative L2, and pointwise under
+// 3.4e-3 max|y| beyond six deviations, capped at 4e-3 of the largest reference magnitude.
 constexpr ReductionCriterion partial_criterion() {
     return {/*relative_l2*/ 3.0e-3, /*gross_absolute*/ 0.0,
             /*gross_relative_to_max_reference*/ 4.0e-3};
@@ -86,10 +90,10 @@ constexpr ReductionCriterion partial_criterion() {
 // magnitude where |g| <~ 1 carries the energy; (3) h's own rounding adds e_h; (4) the down rows
 // carry the vector error, and the eleven contributions' independent errors keep the relative
 // size. Expected: sqrt(2 e^2 + e^2) with e = 2.6e-2 is 4.5e-2; the bound takes e = 3.6e-2 and
-// kappa = 1.3: sqrt((1.64 * 3.6e-2)^2 + (3.6e-2)^2) = 6.9e-2; the independent A16 terms (2.1e-3)
-// add in quadrature, so relative L2 <= 7e-2. Pointwise the error is Gaussian-like with RMS <= 7e-2
-// rms(y); over the sampled outputs max|y| is about 4 rms(y), so six deviations stay below 1.1e-1
-// max|y|.
+// kappa = 1.3: sqrt((1.64 * 3.6e-2)^2 + (3.6e-2)^2) = 6.9e-2; the independent A16 terms (at most
+// 2.6e-3) add in quadrature, so relative L2 <= 7e-2. Pointwise the error is Gaussian-like with RMS
+// <= 7e-2 rms(y); over the sampled outputs max|y| is about 4 rms(y), so six deviations stay
+// below 1.1e-1 max|y|.
 constexpr ReductionCriterion a8_output_criterion() {
     return {/*relative_l2*/ 7.0e-2, /*gross_absolute*/ 0.0,
             /*gross_relative_to_max_reference*/ 1.1e-1};
@@ -100,10 +104,11 @@ constexpr ReductionCriterion a8_partial_criterion() { return a8_output_criterion
 
 // Supplementary A8 control against the oracle evaluated on the represented activations (the host
 // codec of x and of the gated rows rounded to BF16): the activation roundings are shared, leaving
-// the A16 terms (y's BF16 rounding, FP32 accumulation) plus rare one-ulp differences of a gated
-// BF16 value between the FP32 kernel and the FP64 oracle, which can move that value's code or, for
-// a row's largest value, the row's scale by about 2^-8 (shifting that row's represented values by
-// about 0.4% plus a few re-rounded codes). The output criterion above bounds this.
+// the A16 terms (y's BF16 rounding, above 48 tokens the contributions' BF16 storage, FP32
+// accumulation) plus rare one-ulp differences of a gated BF16 value between the FP32 kernel and
+// the FP64 oracle, which can move that value's code or, for a row's largest value, the row's scale
+// by about 2^-8 (shifting that row's represented values by about 0.4% plus a few re-rounded
+// codes). The output criterion above bounds this.
 constexpr ReductionCriterion represented_a8_criterion() { return output_criterion(); }
 
 using moe_record::Expert;
@@ -767,6 +772,40 @@ std::string describe(const Case& c) {
            (c.deferred < 0 ? "" : " deferred=" + std::to_string(c.deferred));
 }
 
+// Runs the Op on the tokens of `inputs` in a random order and compares every token's column of y
+// with its column in `bits` exactly: a token's output does not depend on the call's other tokens.
+int verify_token_order(const std::string& label, const Fixture& fixture, const BankState& state,
+                       const Inputs& inputs, MoeActivationProfile profile,
+                       const std::vector<std::uint16_t>& bits, std::uint32_t seed) {
+    const auto tokens = static_cast<std::size_t>(inputs.tokens);
+    std::vector<std::size_t> order(tokens);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::mt19937 rng(seed);
+    std::shuffle(order.begin(), order.end(), rng);
+    Inputs permuted{inputs.tokens, std::vector<float>(inputs.x.size()),
+                    std::vector<std::int32_t>(inputs.ids.size()),
+                    std::vector<float>(inputs.weights.size()), std::vector<float>(tokens)};
+    std::vector<std::uint16_t> expected(bits.size());
+    for (std::size_t t = 0; t < tokens; ++t) {
+        const std::size_t source = order[t];
+        for (std::size_t k = 0; k < kHidden; ++k) {
+            permuted.x[t * kHidden + k] = inputs.x[source * kHidden + k];
+            expected[t * kHidden + k]   = bits[source * kHidden + k];
+        }
+        for (std::size_t j = 0; j < kTopK; ++j) {
+            permuted.ids[t * kTopK + j]     = inputs.ids[source * kTopK + j];
+            permuted.weights[t * kTopK + j] = inputs.weights[source * kTopK + j];
+        }
+        permuted.shared_scale[t] = inputs.shared_scale[source];
+    }
+    Run run(fixture, permuted, profile);
+    run.upload(state);
+    run.poison_output();
+    run.invoke(nullptr);
+    cuda_synchronize();
+    return verify_exact((label + " token order").c_str(), run.output(), expected);
+}
+
 int run_case(const Fixture& fixture, const Case& c) {
     const std::string label = describe(c);
     const BankState state   = make_bank_state(c.records, 0, c.mixed, c.seed + 5);
@@ -786,6 +825,9 @@ int run_case(const Fixture& fixture, const Case& c) {
     run.invoke(nullptr);
     cuda_synchronize();
     failures += verify_exact((label + " repeat").c_str(), run.output(), bits);
+    if (c.tokens > 1) {
+        failures += verify_token_order(label, fixture, state, inputs, c.profile, bits, c.seed + 11);
+    }
 
     if (c.deferred >= 0) {
         // Eager: the copies run on a second stream after a host sleep; the Op's stream waits for
@@ -939,12 +981,12 @@ std::string describe(const SplitCase& c) {
            (c.deferred < 0 ? "" : " deferred=" + std::to_string(c.deferred));
 }
 
-// moe_experts_local_partial against the Local oracle (with every non-local record unmapped), then
-// moe_expert_partition and moe_expert_partial_join with the helper's share given as the FP32
-// rounding of its oracle (for A8, of the represented-activation oracle): the joined y against the
-// full oracle. All-local partials round to
-// moe_experts' output bit for bit (the same slot-order sum). With graph, a captured local partial
-// is replayed after the bitset and the table change.
+// moe_experts_local_partial against the Local oracle (with every non-local record unmapped), then,
+// up to kMoeHelperMaxTokens, moe_expert_partition and moe_expert_partial_join with the helper's
+// share given as the FP32 rounding of its oracle (for A8, of the represented-activation oracle):
+// the joined y against the full oracle. All-local partials round to moe_experts' output bit for
+// bit (the same contributions and slot-order sum). With graph, a captured local partial is
+// replayed after the bitset and the table change.
 int run_split_case(const Fixture& fixture, const SplitCase& c) {
     const std::string label       = describe(c);
     const BankState state         = make_bank_state(RecordSet::Standard, 0, true, c.seed + 5);
@@ -973,61 +1015,65 @@ int run_split_case(const Fixture& fixture, const SplitCase& c) {
         failures += verify_exact((label + " all-local rounding").c_str(), rounded, ordinary);
     }
 
-    DeviceBuffer compact_map(tokens * sizeof(std::int32_t));
-    DeviceBuffer compact_count(16);
-    DeviceBuffer compact_x(tokens * kHidden * sizeof(std::uint16_t));
-    DeviceBuffer compact_ids(tokens * kTopK * sizeof(std::int32_t));
-    DeviceBuffer compact_weights(tokens * kTopK * sizeof(float));
-    {
-        Tensor x(run.x_data(), DType::BF16, {kHidden, c.tokens});
-        Tensor ids(run.ids_data(), DType::I32, {kTopK, c.tokens});
-        Tensor weights(run.weights_data(), DType::FP32, {kTopK, c.tokens});
-        Tensor bits(mask.p, DType::I32, {ops::kMoeExpertMaskWords});
-        Tensor map(compact_map.p, DType::I32, {c.tokens});
-        Tensor count(compact_count.p, DType::I32, {1});
-        Tensor cx(compact_x.p, DType::BF16, {kHidden, c.tokens});
-        Tensor cids(compact_ids.p, DType::I32, {kTopK, c.tokens});
-        Tensor cweights(compact_weights.p, DType::FP32, {kTopK, c.tokens});
-        ops::moe_expert_partition(x, ids, weights, bits, map, count, cx, cids, cweights, nullptr);
-    }
-    cuda_synchronize();
-    const std::vector<std::int32_t> map = from_device<std::int32_t>(compact_map.p, tokens);
-    // Compact columns the join must not read hold NaN.
-    std::vector<float> helper(tokens * kHidden, std::numeric_limits<float>::quiet_NaN());
-    std::vector<int> participants;
-    for (int t = 0; t < c.tokens; ++t) {
-        if (map[static_cast<std::size_t>(t)] >= 0) { participants.push_back(t); }
-    }
-    // The helper's share follows the same activation profile (the R9700 helper's A8 prefill
-    // applies the same codec), so for A8 it is the represented-activation oracle.
-    const std::vector<std::vector<double>> remote = oracle_tokens(
-        fixture, state, inputs, participants, Part::Helper, &local,
-        c.profile == MoeActivationProfile::A8 ? OracleInput::RepresentedA8 : OracleInput::Bf16);
-    for (std::size_t i = 0; i < participants.size(); ++i) {
-        const auto column =
-            static_cast<std::size_t>(map[static_cast<std::size_t>(participants[i])]) * kHidden;
-        for (std::size_t n = 0; n < kHidden; ++n) {
-            helper[column + n] = static_cast<float>(remote[i][n]);
+    // The join covers the helper round extents; above them the partial is checked alone.
+    if (c.tokens <= ops::kMoeHelperMaxTokens) {
+        DeviceBuffer compact_map(tokens * sizeof(std::int32_t));
+        DeviceBuffer compact_count(16);
+        DeviceBuffer compact_x(tokens * kHidden * sizeof(std::uint16_t));
+        DeviceBuffer compact_ids(tokens * kTopK * sizeof(std::int32_t));
+        DeviceBuffer compact_weights(tokens * kTopK * sizeof(float));
+        {
+            Tensor x(run.x_data(), DType::BF16, {kHidden, c.tokens});
+            Tensor ids(run.ids_data(), DType::I32, {kTopK, c.tokens});
+            Tensor weights(run.weights_data(), DType::FP32, {kTopK, c.tokens});
+            Tensor bits(mask.p, DType::I32, {ops::kMoeExpertMaskWords});
+            Tensor map(compact_map.p, DType::I32, {c.tokens});
+            Tensor count(compact_count.p, DType::I32, {1});
+            Tensor cx(compact_x.p, DType::BF16, {kHidden, c.tokens});
+            Tensor cids(compact_ids.p, DType::I32, {kTopK, c.tokens});
+            Tensor cweights(compact_weights.p, DType::FP32, {kTopK, c.tokens});
+            ops::moe_expert_partition(x, ids, weights, bits, map, count, cx, cids, cweights,
+                                      nullptr);
         }
-    }
-    const DeviceBuffer helper_device = to_device(helper);
-    GuardedDeviceBuffer y(tokens * kHidden * sizeof(std::uint16_t));
-    y.fill(0xff);
-    {
-        const DeviceBuffer partial_device = to_device(partial);
-        Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
-        Tensor map_view(compact_map.p, DType::I32, {c.tokens});
-        Tensor helper_view(helper_device.p, DType::FP32, {kHidden, c.tokens});
-        Tensor y_view(y.data(), DType::BF16, {kHidden, c.tokens});
-        ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, nullptr);
         cuda_synchronize();
+        const std::vector<std::int32_t> map = from_device<std::int32_t>(compact_map.p, tokens);
+        // Compact columns the join must not read hold NaN.
+        std::vector<float> helper(tokens * kHidden, std::numeric_limits<float>::quiet_NaN());
+        std::vector<int> participants;
+        for (int t = 0; t < c.tokens; ++t) {
+            if (map[static_cast<std::size_t>(t)] >= 0) { participants.push_back(t); }
+        }
+        // The helper's share follows the same activation profile (the R9700 helper's A8 prefill
+        // applies the same codec), so for A8 it is the represented-activation oracle.
+        const std::vector<std::vector<double>> remote = oracle_tokens(
+            fixture, state, inputs, participants, Part::Helper, &local,
+            c.profile == MoeActivationProfile::A8 ? OracleInput::RepresentedA8 : OracleInput::Bf16);
+        for (std::size_t i = 0; i < participants.size(); ++i) {
+            const auto column =
+                static_cast<std::size_t>(map[static_cast<std::size_t>(participants[i])]) * kHidden;
+            for (std::size_t n = 0; n < kHidden; ++n) {
+                helper[column + n] = static_cast<float>(remote[i][n]);
+            }
+        }
+        const DeviceBuffer helper_device = to_device(helper);
+        GuardedDeviceBuffer y(tokens * kHidden * sizeof(std::uint16_t));
+        y.fill(0xff);
+        {
+            const DeviceBuffer partial_device = to_device(partial);
+            Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
+            Tensor map_view(compact_map.p, DType::I32, {c.tokens});
+            Tensor helper_view(helper_device.p, DType::FP32, {kHidden, c.tokens});
+            Tensor y_view(y.data(), DType::BF16, {kHidden, c.tokens});
+            ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, nullptr);
+            cuda_synchronize();
+        }
+        std::vector<int> all(tokens);
+        std::iota(all.begin(), all.end(), 0);
+        failures +=
+            verify_output(label + " joined", fixture, state, inputs,
+                          from_device<std::uint16_t>(y.data(), tokens * kHidden), all, c.profile);
+        failures += y.verify_guards(label + " joined y");
     }
-    std::vector<int> all(tokens);
-    std::iota(all.begin(), all.end(), 0);
-    failures +=
-        verify_output(label + " joined", fixture, state, inputs,
-                      from_device<std::uint16_t>(y.data(), tokens * kHidden), all, c.profile);
-    failures += y.verify_guards(label + " joined y");
 
     if (c.deferred >= 0) {
         // The deferral of run_case on the local partial: deferred table entries name the poisoned
@@ -1183,7 +1229,8 @@ int run_full(const Fixture& fixture) {
     };
     for (const Case& c : cases) { failures += run_case(fixture, c); }
     // The helper round's extents: one decode token, a 4-column verify lane, and twelve lanes
-    // (moe_expert_partition's range), also under A8.
+    // (moe_expert_partition's range), also under A8; and prefill extents, whose summed
+    // contributions are BF16.
     const std::vector<SplitCase> split_cases = {
         {1, Routing::Skewed, Locality::Random, false, 6, 201U},
         {4, Routing::Skewed, Locality::Random, true, -1, 203U},
@@ -1193,21 +1240,25 @@ int run_full(const Fixture& fixture) {
         {48, Routing::Distinct, Locality::All, false, -1, 211U},
         {48, Routing::Skewed, Locality::Random, true, 40, 213U, MoeActivationProfile::A8},
         {48, Routing::Distinct, Locality::All, false, -1, 215U, MoeActivationProfile::A8},
+        {300, Routing::Skewed, Locality::Random, true, 6, 217U},
+        {300, Routing::Skewed, Locality::All, false, -1, 219U, MoeActivationProfile::A8},
     };
     for (const SplitCase& c : split_cases) { failures += run_split_case(fixture, c); }
     return failures;
 }
 
-// Reduced cases running every token tile, codec, placement and activation profile once, the
-// deferral at a single job, at split jobs, with nothing deferred, and with more deferred work
-// items than one wave of CTAs, and the expert-helper split at a verify lane and at twelve lanes,
-// for compute-sanitizer.
+// Reduced cases running every token tile, codec, placement, activation profile and contribution
+// store (FP32 up to 48 tokens, BF16 above, for every down plan) once, the deferral at a single
+// job, at split jobs, with nothing deferred, and with more deferred work items than one wave of
+// CTAs, and the expert-helper split at a verify lane, at twelve lanes and at a prefill extent, for
+// compute-sanitizer.
 int run_sanitizer(const Fixture& fixture) {
     const std::vector<Case> cases = {
         {1, Routing::Skewed, true, RecordSet::Standard, 1, false, 6, 101U},
         {16, Routing::Skewed, true, RecordSet::Standard, 4, false, 0, 111U},
         {17, Routing::Concentrated, true, RecordSet::Standard, 4, false, 6, 103U},
         {48, Routing::Distinct, true, RecordSet::Standard, 4, false, 40, 113U},
+        {64, Routing::Concentrated, true, RecordSet::Standard, 4, false, -1, 119U},
         {257, Routing::Skewed, true, RecordSet::Standard, 4, false, -1, 107U},
         {1025, Routing::Skewed, true, RecordSet::Standard, 4, false, -1, 109U},
         {65, Routing::Concentrated, true, RecordSet::Standard, 4, false, 6, 115U,
@@ -1221,6 +1272,7 @@ int run_sanitizer(const Fixture& fixture) {
         {4, Routing::Skewed, Locality::Random, false, 6, 221U},
         {48, Routing::Distinct, Locality::Random, false, -1, 223U},
         {48, Routing::Distinct, Locality::Random, false, -1, 225U, MoeActivationProfile::A8},
+        {64, Routing::Skewed, Locality::Random, false, -1, 227U},
     };
     for (const SplitCase& c : split_cases) { failures += run_split_case(fixture, c); }
     return failures;

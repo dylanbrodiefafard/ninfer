@@ -17,6 +17,8 @@ namespace ninfer::ops {
 
 // The local-expert bitset covers every routed expert of the moe_experts geometry.
 static_assert(kMoeHelperExperts == kMoeExperts && kMoeExpertMaskWords * 32 == kMoeExperts);
+// Every helper round's local partial sums FP32 contributions, as its FP32 join requires.
+static_assert(kMoeHelperMaxTokens <= kMoeFp32ContributionMaxTokens);
 
 namespace {
 
@@ -46,7 +48,7 @@ constexpr std::size_t align_up(std::size_t bytes) {
 }
 
 // Region sizes of the workspace layout in detail::MoeExpertsWorkspace, in allocation order; the
-// four A8 encodings are zero for A16.
+// four A8 encodings are zero for A16, and the contributions are FP32 or BF16 by the token count.
 struct WorkspaceBytes {
     std::size_t jobs;
     std::size_t schedule;
@@ -75,7 +77,9 @@ constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens, MoeActivationProfi
             a8 ? rows * sizeof(float) : 0,
             a8 ? assignments * kMoeIntermediate : 0,
             a8 ? assignments * sizeof(float) : 0,
-            assignments * kMoeHidden * sizeof(float)};
+            assignments * kMoeHidden *
+                (detail::moe_experts_bf16_contributions(tokens) ? sizeof(std::uint16_t)
+                                                                : sizeof(float))};
 }
 
 // High-water bytes from a 256-byte aligned cursor: internal alignment gaps, no trailing padding.
@@ -95,7 +99,8 @@ std::size_t moe_experts_workspace_capacity_bytes(std::int32_t max_tokens,
         throw std::invalid_argument(
             "moe_experts_workspace_capacity_bytes: max_tokens must be in [1,16384]");
     }
-    // The A16 job bound is not monotone in T (the token tile widens with T), so take the maximum.
+    // The workspace is not monotone in T (the A16 token tile widens with T, and the contributions
+    // narrow to BF16 above 48 tokens), so take the maximum.
     std::size_t capacity = 0;
     for (std::int32_t tokens = 1; tokens <= max_tokens; ++tokens) {
         capacity = std::max(capacity, workspace_total(tokens, profile));
@@ -178,7 +183,11 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
         scratch.gated_codes  = static_cast<std::uint8_t*>(carve(bytes.gated_codes));
         scratch.gated_scales = static_cast<float*>(carve(bytes.gated_scales));
     }
-    scratch.contributions = static_cast<float*>(carve(bytes.contributions));
+    if (detail::moe_experts_bf16_contributions(tokens)) {
+        scratch.contributions_bf16 = static_cast<std::uint16_t*>(carve(bytes.contributions));
+    } else {
+        scratch.contributions = static_cast<float*>(carve(bytes.contributions));
+    }
 
     detail::MoeExpertsOperands operands;
     operands.profile       = profile;
