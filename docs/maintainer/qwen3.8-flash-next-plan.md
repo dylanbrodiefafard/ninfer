@@ -342,6 +342,36 @@ and frequency penalties, including both in-place and relocated growth of the par
 windows of 4, 12 and 16 tokens exercise the same accounting used for the 8192-token product cap.
 The parked counts offset stays fixed when its credit grows or relocates.
 
+### Continuations larger than the RAM tier (2026-11-19)
+
+Serving with `--max-concurrency 4 --kv-capacity 600000 --kv-ram-capacity 3072
+--kv-ram-system-prompts 3 --kv-disk-capacity 25000` lost long chats once four or five of them
+shared four lanes: 22 of 1,655 requests over 6.6 hours recomputed about 157K tokens each, and the
+RAM tier reported 1,334 drops. A complete continuation is about 11.4 KiB per token of NVFP4 QSA
+pages plus up to three 116 MB (158 MB with DFlash2) images, so a 150K-260K-token chat needs
+2-3.3 GB of contiguous arena, more than a 3 GiB arena holds once three system prompts (601 MB)
+and fragmentation take their share. The RAM capture was dropped (`kv_ram_cache.cpp`, entry larger
+than the arena or than any interval eviction could free), the SSD tier, fed only by RAM spills,
+never saw the state, and the admission released the lane anyway (`concurrent_executor.h`,
+retained-victim and `captures_lane` captures); idle expiry retried the failed capture every
+timeout, which produced the drop count. Disk restores were never the constraint: they stream
+through page-sized pinned windows.
+
+The RAM tier now reports such an entry `Oversize`, and the adapter persists the retained
+continuation directly from VRAM to SSD (`KVDiskCache::begin_device_spill`, paged-kv-cache.md
+§10.5): same records, checks and Extend/Branch sharing, QSA pages through an eight-page pinned
+bounce buffer, lane kept immutable until the entry is durable, and cancelled before any reuse or
+release of the lane. Admission defers (or waits when nothing decodes), and expiry polls instead of
+retrying after a timeout. The same change saves retained lanes before the executor releases them
+for output-window growth, KV-pressure planning and live resume (previously released unsaved),
+retains settled active requests at orderly shutdown so their state is saved, and orders Flash-Next
+victims by release cost (short side-request lanes first, durable-on-disk next, failed spills last).
+Verification: `ninfer_flash_next_kv_tiers_test` (oversize capture, cancelled and committed direct
+spills, exact current/rewrite/rollback pages and images after reopening raw and Zstd stores,
+extension sharing unchanged pages) and the Engine `--oversize-tiers` mode (admission on one lane
+and idle expiry on two lanes with a 64 MiB arena, exact disk-restored logits and decode); GPU
+qualification is pending.
+
 A six-identity transcript replay through C=4 with an 8192 MiB RAM arena, 220,000-token NVFP4 pool,
 one output token per turn, and the same fixed transcript as above gives mean end-to-end TTFT
 (including FIFO waiting). The six identities differ at the first token and each grows unchanged

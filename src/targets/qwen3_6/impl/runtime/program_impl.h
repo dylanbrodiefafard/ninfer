@@ -908,6 +908,9 @@ bool ProgramImplCore::start_suspend(std::uint32_t lane, std::uint64_t owner) {
         }
         source.live_reserved_tail_bytes = tail_bytes;
         auto result                     = kv_ram_cache_.value().capture(source);
+        if (result.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+            kv_ram_cache_.value().record_drop();
+        }
         if (result.status != qwen3_6::detail::RamCaptureStatus::Captured) {
             CUDA_CHECK(cudaStreamSynchronize(device.copy_stream));
             suspended_requests_.erase(it);
@@ -2387,6 +2390,10 @@ void ProgramImplCore::capture_system_prompt(SequenceState& sequence,
                 ram.wait_entry_copies_on_stream(captured.entry_id, device.stream);
                 return;
             }
+            if (captured.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+                ram.record_drop();
+                return;
+            }
             if (captured.status == qwen3_6::detail::RamCaptureStatus::Dropped) { return; }
             if (ram.retired_fence_pending()) {
                 ram.record_drop();
@@ -2612,6 +2619,10 @@ bool ProgramImplCore::capture_retained_lane(std::uint32_t lane, std::uint64_t* r
                 }
                 if (ram_entry_id != nullptr) { *ram_entry_id = result.entry_id; }
                 return true;
+            }
+            if (result.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+                ram.record_drop();
+                return false;
             }
             if (result.status == qwen3_6::detail::RamCaptureStatus::Dropped) { return false; }
             if (disk != nullptr) {

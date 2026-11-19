@@ -11,14 +11,26 @@ void EngineProgram::retarget_plan_to_ram(RequestPlan& plan, std::uint64_t entry_
 
 bool EngineProgram::preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
                                            bool may_block, bool& deferred) {
-    return impl_->capture(impl_->record(lane), &entry_id, may_block, &deferred, {}, false, true);
+    // A disposable turn restores its preserved source from RAM, so an oversize source is not
+    // written to disk here.
+    const auto outcome = impl_->capture(impl_->record(lane), &entry_id, may_block, {}, false, true);
+    deferred           = outcome == Impl::CaptureOutcome::Deferred;
+    return outcome == Impl::CaptureOutcome::Ram;
 }
 
 bool EngineProgram::capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id,
                                           bool may_block, bool* deferred,
                                           std::span<const std::uint64_t> attempt_ram_ids) {
+    if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
+    if (deferred != nullptr) { *deferred = false; }
     if (!has_retained_lane(lane)) { return false; }
-    return impl_->capture(impl_->record(lane), ram_entry_id, may_block, deferred, attempt_ram_ids);
+    // A continuation the RAM tier cannot hold is written straight to disk before the caller
+    // releases the lane; until it is durable the capture is deferred (or waited for).
+    const auto outcome =
+        impl_->capture(impl_->record(lane), ram_entry_id, may_block, attempt_ram_ids, false, false,
+                       0, Impl::CaptureSnapshot::ComputeStream, Impl::OversizeRoute::Disk);
+    if (deferred != nullptr) { *deferred = outcome == Impl::CaptureOutcome::Deferred; }
+    return outcome == Impl::CaptureOutcome::Ram;
 }
 
 void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id,
@@ -168,7 +180,10 @@ bool EngineProgram::disk_restore_ready(std::uint64_t entry_id) const {
 }
 
 bool EngineProgram::kv_ram_reclaim_pending() const {
-    return impl_->disk && impl_->disk->ram_reclaim_pending();
+    // A pending direct disk spill holds the only direct-spill slot: an admission whose captures
+    // would need it waits instead of capturing and rolling back other victims every boundary.
+    return impl_->disk &&
+           (impl_->disk->ram_reclaim_pending() || impl_->disk->device_spill_pending());
 }
 
 void EngineProgram::claim_ram_entry(std::uint64_t entry_id) { impl_->ram->claim(entry_id); }

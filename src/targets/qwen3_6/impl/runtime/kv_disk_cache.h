@@ -188,6 +188,22 @@ enum class RamReclaim : std::uint8_t {
     Pending,  // no entry is durable yet; the disk worker is spilling one
 };
 
+// Most contiguous pages one spill page job writes, and the bounce-buffer depth of a direct
+// device spill.
+inline constexpr std::uint32_t kSpillPageBatchPages = 8;
+
+// Progress of a direct device spill (KVDiskCache::begin_device_spill).
+enum class DeviceSpillState : std::uint8_t {
+    Pending, // queued, preparing or writing
+    Durable, // committed and indexed as `disk_entry_id`
+    Failed,  // refused, cancelled or failed; the spill published nothing
+};
+
+struct DeviceSpillResult {
+    DeviceSpillState state      = DeviceSpillState::Failed;
+    std::uint64_t disk_entry_id = 0;
+};
+
 enum class DiskFaultPoint : std::uint8_t {
     None,
     AfterRecordWrite,
@@ -318,6 +334,30 @@ public:
     // True while a Pending reclaim's spill has neither committed nor failed, or while the
     // retired RAM blocks it waits for are still pinned.
     [[nodiscard]] bool ram_reclaim_pending() const;
+
+    // Persists a complete Flash-Next continuation that the RAM tier reported Oversize straight
+    // from device memory. The entry has the format, integrity checks, planning and Create,
+    // Extend, Refresh or Branch sharing of a spilled RAM entry (`source.disk_entry_id` names the
+    // entry it continues), so restore is unchanged and never needs RAM. The disk worker writes
+    // it at emergency priority: it copies the QSA pages a batch at a time through a pinned
+    // bounce buffer of kSpillPageBatchPages pages and encodes the pinned continuation images in
+    // place. `source` is an ordinary (non-system, non-live) Flash-Next capture source without
+    // family GDN, hidden, backend or DFlash-cyclic state; `source.stream` follows every producer
+    // of the pages, and the images' own fences are joined here. The caller keeps the page
+    // mapping and contents, the images, the allocation and the pool unchanged and alive until
+    // the ticket leaves Pending or end_device_spill(ticket) returns, and ends every ticket it
+    // receives. Returns 0, starting nothing, while another direct spill is pending.
+    [[nodiscard]] std::uint64_t begin_device_spill(const RamCaptureSource& source);
+    [[nodiscard]] DeviceSpillResult device_spill_state(std::uint64_t ticket) const;
+    // Blocks until `ticket` leaves Pending.
+    DeviceSpillResult wait_device_spill(std::uint64_t ticket);
+    // True while some direct spill is not settled.
+    [[nodiscard]] bool device_spill_pending() const;
+    // Blocks until no direct spill is pending, so the next begin_device_spill starts one.
+    void wait_device_spill_idle();
+    // Forgets `ticket`. A pending spill is cancelled first; this returns only once the disk
+    // worker no longer reads its source, and the cancelled spill publishes nothing.
+    void end_device_spill(std::uint64_t ticket);
 
     void prefetch_window(std::uint64_t entry_id, std::uint32_t text_dst_pages,
                          std::uint32_t backend_dst_pages);
@@ -723,6 +763,39 @@ private:
         std::vector<EncodedStateBlob> encoded_state;
         std::size_t next_encoded_state = 0;
         std::chrono::steady_clock::time_point started{};
+        // A direct device spill (ram_id 0): its ticket and the device pages that replace
+        // `image.text`, read through the bounce buffer.
+        std::uint64_t device_ticket           = 0;
+        const PagedKVAllocation* device_pages = nullptr;
+        // The entry install_committed_entry published for this session (0: none).
+        std::uint64_t published_entry = 0;
+    };
+
+    // One direct device spill from begin_device_spill until end_device_spill. At most one is
+    // not Settled; a Settled record keeps its result for its owner.
+    struct DeviceSpill {
+        enum class Phase : std::uint8_t { Requested, Preparing, Installed, Settled };
+        Phase phase         = Phase::Requested;
+        std::uint64_t epoch = 0; // the installed session's spill epoch
+        // Disk entry the continuation extends, refreshes or branches from (0: none).
+        std::uint64_t disk_entry_id    = 0;
+        const PagedKVAllocation* pages = nullptr;
+        KVRamCache::HostKvView image;
+        RamRestoredHost host;
+        DeviceSpillResult result;
+    };
+
+    // Pinned page bounce buffer, copy stream and source-ready fence of direct device spills;
+    // present only for Flash-Next continuation stores. Destroyed after the worker joins.
+    struct DeviceSpillTransport {
+        explicit DeviceSpillTransport(std::size_t bounce_bytes);
+        ~DeviceSpillTransport();
+        DeviceSpillTransport(const DeviceSpillTransport&)            = delete;
+        DeviceSpillTransport& operator=(const DeviceSpillTransport&) = delete;
+
+        PinnedHostBuffer bounce;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t ready   = nullptr;
     };
 
     struct PackDescriptor {
@@ -1047,6 +1120,18 @@ private:
     void maybe_spill_encode_hold(const std::atomic<bool>* cancel) const;
     void maybe_hold_unlocked_io(DiskUnlockedIo window) const;
     bool prepare_spill(std::uint64_t ram_id, bool emergency, std::unique_lock<std::mutex>& lock);
+    // Plans, encodes and installs a session whose source (RAM entry or device pages) is set;
+    // false when nothing was installed. May release the mutex.
+    bool install_spill_session(SpillSession session, std::unique_lock<std::mutex>& lock);
+    void mark_ram_note_failed_locked(std::uint64_t ram_id);
+    // Worker-side prepare of the Requested direct device spill.
+    void start_device_spill(std::unique_lock<std::mutex>& lock);
+    bool prepare_device_spill(DeviceSpill& pending, std::uint64_t ticket,
+                              std::unique_lock<std::mutex>& lock);
+    [[nodiscard]] bool device_spill_startable_locked() const noexcept;
+    void settle_device_spill_locked(DeviceSpill& pending, std::uint64_t entry_id) noexcept;
+    // Resets spill_, settling the direct device spill it carried.
+    void reset_spill_locked() noexcept;
     void spill_one_page(SpillSession& session, std::uint32_t pool, std::uint32_t logical,
                         std::unique_lock<std::mutex>& lock);
     void spill_page_batch(SpillSession& session, std::span<const Job> jobs,
@@ -1319,6 +1404,14 @@ private:
     bool idle_cancel_all_            = false;
     std::uint64_t idle_cancel_epoch_ = 0;
     std::optional<SpillSession> spill_;
+    std::unordered_map<std::uint64_t, DeviceSpill> device_spills_;
+    // Ticket of the direct device spill that is not Settled (0: none).
+    std::uint64_t device_pending_     = 0;
+    std::uint64_t next_device_ticket_ = 1;
+    // The worker's prepare (idle_pinning_) is a direct device spill: only its own ticket's end,
+    // invalidation of its source entry, or shutdown cancels it.
+    bool worker_prepare_device_ = false;
+    std::unique_ptr<DeviceSpillTransport> device_transport_;
     std::optional<DiskRestoreTarget> restore_target_;
     std::uint64_t restore_entry_id_ = 0;
     bool restore_failed_            = false;

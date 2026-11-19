@@ -144,6 +144,11 @@ std::optional<std::uint64_t> capture_or_evict(q36::detail::KVRamCache& cache,
         if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured) {
             return result.entry_id;
         }
+        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Oversize) {
+            // The production fallback without a direct disk route records the drop.
+            cache.record_drop();
+            return std::nullopt;
+        }
         if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Dropped) {
             return std::nullopt;
         }

@@ -72,6 +72,10 @@ namespace tier = qwen3_6::detail;
     return result;
 }
 
+// Expiry polls a direct disk spill of a few gigabytes at this interval instead of every
+// millisecond.
+constexpr std::chrono::milliseconds kDiskSpillPoll{10};
+
 // A prefill reports its throughput over its trailing steps covering at least this much time.
 constexpr double kPrefillTailWindowSeconds = 1.0;
 
@@ -257,6 +261,13 @@ public:
         Retained, // an idle lane with exact continuation state and no growth reservation
     };
 
+    // Whether a retained lane's continuation, too large for the RAM tier, is on disk.
+    enum class DiskPersistence : std::uint8_t {
+        None,    // not written directly (it may still be in RAM, or a direct spill is pending)
+        Durable, // committed to the disk tier as disk_entry_id
+        Failed,  // the last direct spill of this retention failed
+    };
+
     struct LaneRecord {
         Phase phase = Phase::Idle;
         std::optional<Lane> lane;
@@ -273,6 +284,12 @@ public:
         tier::ResidentPrefixIdentity identity;
         std::optional<std::uint32_t> system_capture;
         std::uint64_t disk_entry_id = 0;
+        // Retention-scoped direct disk persistence (leave_retention resets it): the pending
+        // spill's ticket, which reads the pages and images until it settles, its outcome, and
+        // whether tier_image holds this retained continuation.
+        std::uint64_t disk_spill    = 0;
+        DiskPersistence persistence = DiskPersistence::None;
+        bool tier_image_current     = false;
         void* tier_image            = nullptr;
         // Covers copy-stream tier transfers and pinned-image callbacks in either direction.
         // A pending disk ticket separately owns scatter on the disk cache's streams.
@@ -436,6 +453,7 @@ public:
     // The host-side reset precedes Program release and completes even if that release throws.
     void close(LaneRecord& entry) {
         if (const auto index = record_index(entry)) { lane_activity(*index); }
+        leave_retention(entry);
         const std::optional<Lane> lane = entry.lane;
         if (pending_disk_owner == &entry) {
             disk->cancel_restore();
@@ -505,23 +523,82 @@ public:
 
     enum class CaptureSnapshot : std::uint8_t { ComputeStream, CopyStream };
 
-    bool capture(LaneRecord& entry, std::uint64_t* id, bool may_block, bool* deferred,
-                 std::span<const std::uint64_t> keep, bool system = false,
-                 bool complete_original = false, std::uint64_t live_owner = 0,
-                 CaptureSnapshot snapshot_mode = CaptureSnapshot::ComputeStream) {
+    enum class CaptureOutcome : std::uint8_t {
+        Ram,      // stored in the RAM tier under *id
+        Disk,     // durable on disk only, because its complete entry exceeds the RAM tier
+        Deferred, // a fence, RAM reclaim or direct disk spill is still in flight; retry later
+        Dropped,  // nothing new was stored
+    };
+
+    // What a capture does when the RAM tier reports its complete entry Oversize.
+    enum class OversizeRoute : std::uint8_t {
+        Drop, // record a RAM drop
+        Disk, // persist the retained continuation straight from the device to the disk tier
+    };
+
+    // Polls the lane's direct disk spill, or waits for it when `may_block`. A settled spill
+    // releases its ticket and records whether the retained state is durable on disk.
+    CaptureOutcome settle_disk_spill(LaneRecord& entry, bool may_block) {
+        const auto result = may_block ? disk->wait_device_spill(entry.disk_spill)
+                                      : disk->device_spill_state(entry.disk_spill);
+        if (result.state == tier::DeviceSpillState::Pending) { return CaptureOutcome::Deferred; }
+        disk->end_device_spill(std::exchange(entry.disk_spill, 0));
+        if (result.state == tier::DeviceSpillState::Durable) {
+            entry.disk_entry_id = result.disk_entry_id;
+            entry.persistence   = DiskPersistence::Durable;
+            return CaptureOutcome::Disk;
+        }
+        entry.persistence = DiskPersistence::Failed;
+        return CaptureOutcome::Dropped;
+    }
+
+    // Starts the direct disk spill of a retained continuation the RAM tier cannot hold. Only one
+    // direct spill runs at a time: without `may_block` a lane finds the slot taken and retries.
+    CaptureOutcome persist_on_disk(LaneRecord& entry, const tier::RamCaptureSource& source,
+                                   bool may_block) {
+        std::uint64_t ticket = disk->begin_device_spill(source);
+        if (ticket == 0) {
+            if (!may_block) { return CaptureOutcome::Deferred; }
+            disk->wait_device_spill_idle();
+            ticket = disk->begin_device_spill(source);
+            if (ticket == 0) {
+                throw std::logic_error("Flash-Next direct disk spill slot stayed busy");
+            }
+        }
+        entry.disk_spill = ticket;
+        return settle_disk_spill(entry, may_block);
+    }
+
+    // Ends this lane's retention-scoped persistence before its pages or images change: a
+    // pending direct disk spill is cancelled and returns only once the disk worker stops
+    // reading them.
+    void leave_retention(LaneRecord& entry) {
+        if (entry.disk_spill != 0) { disk->end_device_spill(std::exchange(entry.disk_spill, 0)); }
+        entry.persistence        = DiskPersistence::None;
+        entry.tier_image_current = false;
+    }
+
+    CaptureOutcome capture(LaneRecord& entry, std::uint64_t* id, bool may_block,
+                           std::span<const std::uint64_t> keep, bool system = false,
+                           bool complete_original = false, std::uint64_t live_owner = 0,
+                           CaptureSnapshot snapshot_mode = CaptureSnapshot::ComputeStream,
+                           OversizeRoute oversize        = OversizeRoute::Drop) {
         if (id != nullptr) { *id = 0; }
-        if (deferred != nullptr) { *deferred = false; }
         if (!ram || !entry.lane ||
             (live_owner == 0 && (!entry.cache_write || !entry.allow_reuse))) {
-            return false;
+            return CaptureOutcome::Dropped;
         }
+        const bool disk_route = oversize == OversizeRoute::Disk && disk && live_owner == 0 &&
+                                !system && entry.phase == Phase::Retained;
+        // A retained state already written to disk, or being written there, needs no capture.
+        if (disk_route && entry.persistence == DiskPersistence::Durable) {
+            return CaptureOutcome::Disk;
+        }
+        if (disk_route && entry.disk_spill != 0) { return settle_disk_spill(entry, may_block); }
         try {
             if (!may_block) {
                 const auto status = cudaEventQuery(entry.capture_done);
-                if (status == cudaErrorNotReady) {
-                    if (deferred != nullptr) { *deferred = true; }
-                    return false;
-                }
+                if (status == cudaErrorNotReady) { return CaptureOutcome::Deferred; }
                 CUDA_CHECK(status);
             } else {
                 CUDA_CHECK(cudaEventSynchronize(entry.capture_done));
@@ -541,10 +618,12 @@ public:
             } else {
                 identity.truncate(ledger.size());
             }
-            if (!cut) {
+            // Retained state is immutable, so its packed continuation stays current until the
+            // lane leaves retention; a direct disk spill may still be reading it.
+            if (!cut && !(entry.phase == Phase::Retained && entry.tier_image_current)) {
                 if (snapshot_mode == CaptureSnapshot::CopyStream) {
-                    // Retained state is immutable. Snapshot and page D2H can share the copy
-                    // stream without making any subsequent decode wait on either transfer.
+                    // Snapshot and page D2H can share the copy stream without making any
+                    // subsequent decode wait on either transfer.
                     device.order_copy_after_compute();
                     program.state().pack_continuation(*entry.lane, entry.tier_image,
                                                       device.copy_stream);
@@ -552,6 +631,7 @@ public:
                 } else {
                     snapshot(entry, entry.tier_image);
                 }
+                entry.tier_image_current = entry.phase == Phase::Retained;
             }
             tier::RamCaptureSource source;
             source.system_prompt             = system;
@@ -606,28 +686,29 @@ public:
                         disk->note_ram_resident(result.entry_id, source.disk_entry_id);
                         if (!tiers_shutdown) { disk->request_idle_spill(); }
                     }
-                    return true;
+                    return CaptureOutcome::Ram;
                 }
-                if (result.status == tier::RamCaptureStatus::Dropped) { return false; }
+                if (result.status == tier::RamCaptureStatus::Oversize) {
+                    if (disk_route) { return persist_on_disk(entry, source, may_block); }
+                    ram->record_drop();
+                    return CaptureOutcome::Dropped;
+                }
+                if (result.status == tier::RamCaptureStatus::Dropped) {
+                    return CaptureOutcome::Dropped;
+                }
                 if (disk) {
                     const auto reclaimed = disk->reclaim_ram_entry(may_block, keep);
                     if (reclaimed == tier::RamReclaim::Evicted ||
                         reclaimed == tier::RamReclaim::Retry) {
                         continue;
                     }
-                    if (reclaimed == tier::RamReclaim::Pending) {
-                        if (deferred != nullptr) { *deferred = true; }
-                        return false;
-                    }
+                    if (reclaimed == tier::RamReclaim::Pending) { return CaptureOutcome::Deferred; }
                     ram->record_drop();
-                    return false;
+                    return CaptureOutcome::Dropped;
                 }
                 if (ram->retired_fence_pending()) {
-                    if (!may_block && deferred != nullptr) {
-                        *deferred = true;
-                        return false;
-                    }
-                    if (may_block && ram->wait_retired_copies()) { continue; }
+                    if (!may_block) { return CaptureOutcome::Deferred; }
+                    if (ram->wait_retired_copies()) { continue; }
                 }
                 const auto victims = ram->unpinned_ids();
                 const auto victim =
@@ -637,18 +718,15 @@ public:
                 if (victim == victims.end()) {
                     if (system && ram->evict_system_prompt()) { continue; }
                     ram->record_drop();
-                    return false;
+                    return CaptureOutcome::Dropped;
                 }
-                if (!may_block && !ram->copies_ready(*victim)) {
-                    if (deferred != nullptr) { *deferred = true; }
-                    return false;
-                }
+                if (!may_block && !ram->copies_ready(*victim)) { return CaptureOutcome::Deferred; }
                 ram->wait_entry_copies(*victim);
                 (void)ram->evict_one_unpinned(*victim);
             }
         } catch (const std::bad_alloc&) {
             ram->record_drop();
-            return false;
+            return CaptureOutcome::Dropped;
         }
     }
 
@@ -684,7 +762,7 @@ public:
                                 remaining.begin() + step.consumed);
             entry.appended += static_cast<std::size_t>(step.consumed);
             if (entry.system_capture && entry.appended == *entry.system_capture) {
-                (void)this->capture(entry, nullptr, true, nullptr, {}, true);
+                (void)this->capture(entry, nullptr, true, {}, true);
                 // A partial final QSA page may be written by the next segment.
                 CUDA_CHECK(cudaStreamWaitEvent(device.stream, entry.capture_done, 0));
                 entry.system_capture.reset();
@@ -1064,6 +1142,9 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     sampling.suppressed_tokens = base.suppressed_tokens_;
     sampling.top_logprobs      = base.token_logprobs_;
 
+    // The request mutates the lane's pages and images, so a direct disk spill must stop reading
+    // them first; a committed one stays the lane's disk_entry_id for later extension.
+    impl_->leave_retention(entry);
     const void* image        = nullptr;
     const bool tier_restored = entry.tier_restored;
     if (tier_restored) {
@@ -1443,6 +1524,25 @@ bool EngineProgram::retained_lane_precedes(std::uint32_t left, std::uint32_t rig
     const auto& a = impl_->records.at(left);
     const auto& b = impl_->records.at(right);
     if (a.cache_write != b.cache_write) { return !a.cache_write; }
+    // The cost of releasing a lane whose host copy may be missing: a continuation shorter than
+    // one super-chunk recomputes in seconds (OpenWebUI title and tag requests); a long one costs
+    // nothing more when it is already durable on disk, and is kept longest when its direct
+    // disk spill failed, because releasing it then loses it.
+    const auto release_cost = [this](const Impl::LaneRecord& record) {
+        if (record.tokens.size() < impl_->super_chunk_tokens()) { return 0; }
+        switch (record.persistence) {
+        case Impl::DiskPersistence::Durable:
+            return 1;
+        case Impl::DiskPersistence::None:
+            return 2;
+        case Impl::DiskPersistence::Failed:
+            return 3;
+        }
+        return 2;
+    };
+    const int cost_a = release_cost(a);
+    const int cost_b = release_cost(b);
+    if (cost_a != cost_b) { return cost_a < cost_b; }
     return a.use_tick < b.use_tick || (a.use_tick == b.use_tick && left < right);
 }
 
@@ -1546,33 +1646,58 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
     auto& entry = impl_->record(lane);
     if (!expired->disposable) {
         if (impl_->idle_lanes.capturing(lane)) {
-            const auto status = cudaEventQuery(entry.capture_done);
-            if (status == cudaErrorNotReady) {
-                impl_->idle_lanes.await_capture(lane, now);
-                return std::nullopt;
+            if (entry.disk_spill != 0) {
+                // A direct disk spill releases the lane only once it is durable.
+                switch (impl_->settle_disk_spill(entry, false)) {
+                case Impl::CaptureOutcome::Deferred:
+                    impl_->idle_lanes.await_capture(lane, now, kDiskSpillPoll);
+                    return std::nullopt;
+                case Impl::CaptureOutcome::Disk:
+                    break;
+                case Impl::CaptureOutcome::Ram:
+                case Impl::CaptureOutcome::Dropped:
+                    impl_->idle_lanes.retry(lane, Clock::now());
+                    return std::nullopt;
+                }
+            } else {
+                const auto status = cudaEventQuery(entry.capture_done);
+                if (status == cudaErrorNotReady) {
+                    impl_->idle_lanes.await_capture(lane, now);
+                    return std::nullopt;
+                }
+                CUDA_CHECK(status);
             }
-            CUDA_CHECK(status);
         } else if (impl_->idle_capture_ids.at(lane) != 0) {
             // The claimed image from an earlier expiry attempt survived a fork of this lane.
             impl_->idle_lanes.await_capture(lane, now);
             return std::nullopt;
         } else {
             // Capture the full original asynchronously, not preserve-off's rewrite cut. Both
-            // continuation and page copies complete before a later boundary licenses release.
-            std::uint64_t id    = 0;
-            bool deferred       = false;
-            const bool captured = impl_->capture(entry, &id, false, &deferred, {}, false, true, 0,
-                                                 Impl::CaptureSnapshot::CopyStream);
-            if (captured) {
+            // continuation and page copies complete before a later boundary licenses release;
+            // a continuation too large for RAM is written straight to disk instead.
+            std::uint64_t id = 0;
+            switch (impl_->capture(entry, &id, false, {}, false, true, 0,
+                                   Impl::CaptureSnapshot::CopyStream, Impl::OversizeRoute::Disk)) {
+            case Impl::CaptureOutcome::Ram:
                 impl_->ram->claim(id);
                 impl_->idle_capture_ids.at(lane) = id;
                 impl_->idle_lanes.await_capture(lane, now);
-            } else {
+                return std::nullopt;
+            case Impl::CaptureOutcome::Disk:
+                break;
+            case Impl::CaptureOutcome::Deferred:
+                if (entry.disk_spill != 0) {
+                    impl_->idle_lanes.await_capture(lane, now, kDiskSpillPoll);
+                    return std::nullopt;
+                }
                 // Capacity failure never destroys optional idle state without admission
                 // pressure, and never promotes the lane to the newest-idle exemption.
                 impl_->idle_lanes.retry(lane, Clock::now());
+                return std::nullopt;
+            case Impl::CaptureOutcome::Dropped:
+                impl_->idle_lanes.retry(lane, Clock::now());
+                return std::nullopt;
             }
-            return std::nullopt;
         }
     }
     impl_->close(entry);

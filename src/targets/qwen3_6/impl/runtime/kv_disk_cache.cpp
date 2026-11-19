@@ -1248,6 +1248,10 @@ KVDiskCache::KVDiskCache(DiskOpenConfig config) : config_(std::move(config)) {
                             backend_scatter_page_bytes_);
         require_cuda(cudaEventCreateWithFlags(&state_arena_idle_, cudaEventDisableTiming),
                      "KV disk immediate-state arena event failed");
+        if (config_.fingerprint.flash_next_state_bytes != 0 && config_.text_pool != nullptr) {
+            device_transport_ = std::make_unique<DeviceSpillTransport>(
+                paged_kv_logical_page_bytes(*config_.text_pool) * kSpillPageBatchPages);
+        }
         require_cuda(cudaStreamCreateWithFlags(&state_h2d_stream_, cudaStreamNonBlocking),
                      "KV disk state H2D stream failed");
         require_cuda(cudaEventCreateWithFlags(&copies_start_, cudaEventDefault),
@@ -5200,7 +5204,7 @@ void KVDiskCache::request_idle_spill() {
 }
 
 void KVDiskCache::cancel_worker_prepare_locked(std::uint64_t ram_id, bool include_urgent) noexcept {
-    if (!idle_pinning_) { return; }
+    if (!idle_pinning_ || worker_prepare_device_) { return; }
     if (ram_id != 0 && idle_pinning_ram_ != ram_id) { return; }
     if (idle_pinning_urgent_ && !include_urgent) { return; }
     worker_prepare_cancelled_.store(true, std::memory_order_release);
@@ -5556,7 +5560,7 @@ void KVDiskCache::drop_spill(SpillSession& session) noexcept {
 void KVDiskCache::discard_spill(std::unique_lock<std::mutex>& lock) {
     if (!spill_) { throw std::logic_error("KV disk spill discard requires an installed session"); }
     drop_spill(*spill_);
-    spill_.reset();
+    reset_spill_locked();
     cv_.notify_all();
     flush_queued_unlinks(lock);
 }
@@ -5566,12 +5570,13 @@ void KVDiskCache::reset_failed_spill(std::uint64_t epoch, std::unique_lock<std::
     // mutex; a session installed since then belongs to another job.
     if (!spill_ || spill_->epoch != epoch) { return; }
     if (!spill_->committed && !spill_->meta_installed) { drop_spill(*spill_); }
-    spill_.reset();
+    reset_spill_locked();
     flush_queued_unlinks(lock);
 }
 
 bool KVDiskCache::idle_rewrite_of(std::uint64_t entry_id) const noexcept {
-    return spill_ && (!spill_->emergency || spill_->reclaim) && spill_->child_id == entry_id &&
+    return spill_ && (!spill_->emergency || spill_->reclaim || spill_->device_ticket != 0) &&
+           spill_->child_id == entry_id &&
            (spill_->action == SpillSession::Action::Extend ||
             spill_->action == SpillSession::Action::Refresh);
 }
@@ -5590,7 +5595,7 @@ bool KVDiskCache::spill_source_quarantined(const SpillSession& session) const no
 
 bool KVDiskCache::should_abandon_commit(const SpillSession& session) const noexcept {
     if (session.cancelled || spill_source_quarantined(session)) { return true; }
-    if (session.emergency && !session.reclaim) { return false; }
+    if (session.emergency && !session.reclaim && session.device_ticket == 0) { return false; }
     if (session.action != SpillSession::Action::Extend &&
         session.action != SpillSession::Action::Refresh) {
         return false;
@@ -5759,7 +5764,13 @@ void KVDiskCache::spill_page_batch(SpillSession& session, std::span<const Job> j
     if (kv_pool == nullptr) { return; }
     const std::uint8_t* image = main ? session.image.text : session.image.backend;
     const std::uint32_t pages = main ? session.image.text_pages : session.image.backend_pages;
-    if (image == nullptr) { return; }
+    // A direct device spill reads its text pages from the device through the bounce buffer.
+    const PagedKVAllocation* device_pages = main ? session.device_pages : nullptr;
+    if (image == nullptr && device_pages == nullptr) { return; }
+    if (device_pages != nullptr &&
+        (device_transport_ == nullptr || jobs.size() > kSpillPageBatchPages)) {
+        throw std::logic_error("KV disk device page batch exceeds its bounce buffer");
+    }
     for (std::size_t i = 0; i < jobs.size(); ++i) {
         const Job& job = jobs[i];
         if (job.kind != jobs.front().kind || job.ram_entry_id != session.ram_id ||
@@ -5792,12 +5803,27 @@ void KVDiskCache::spill_page_batch(SpillSession& session, std::span<const Job> j
         static_cast<std::size_t>(extent) - kDiskPageHeaderBytes - payload;
     std::uint64_t total_extent = 0;
     std::size_t total_iov      = 0;
-    // Headers and CRCs depend only on the immutable, I/O-pinned RAM image, so they are built
-    // with the mutex released; this job's payload I/O count keeps the session installed.
+    // Headers and CRCs depend only on the immutable, I/O-pinned RAM image, or on device pages
+    // the caller keeps unchanged until the session ends, so they are built with the mutex
+    // released; this job's payload I/O count keeps the session installed.
     lock.unlock();
     try {
+        auto* bounce = device_pages != nullptr
+                           ? static_cast<std::uint8_t*>(device_transport_->bounce.data())
+                           : nullptr;
+        if (device_pages != nullptr) {
+            // Logical-page packing yields the concatenated plane slices of a host image page,
+            // so each record's payload and CRC equal those of a RAM-sourced spill.
+            for (std::size_t i = 0; i < jobs.size(); ++i) {
+                ninfer::pack_paged_kv_logical_page_to_host(
+                    *device_pages, *kv_pool, jobs[i].logical_index, bounce + i * payload,
+                    device_transport_->stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device_transport_->stream));
+        }
         records.reserve(jobs.size());
-        for (const Job& job : jobs) {
+        for (std::size_t job_index = 0; job_index < jobs.size(); ++job_index) {
+            const Job& job = jobs[job_index];
             records.emplace_back();
             PageRecord& record = records.back();
             record.extent      = extent;
@@ -5806,8 +5832,12 @@ void KVDiskCache::spill_page_batch(SpillSession& session, std::span<const Job> j
             std::memcpy(record.header.data(), kDiskPageMagic, 8);
             const std::uint32_t version = kDiskFormatVersion;
             std::memcpy(record.header.data() + 8, &version, 4);
-            ninfer::logical_page_host_slices(image, *kv_pool, pages, job.logical_index,
-                                             record.slices);
+            if (device_pages != nullptr) {
+                record.slices.assign(1, {bounce + job_index * payload, payload});
+            } else {
+                ninfer::logical_page_host_slices(image, *kv_pool, pages, job.logical_index,
+                                                 record.slices);
+            }
             std::uint32_t page_crc = ~0U;
             record.parts.emplace_back(record.header.data(), kDiskPageHeaderBytes);
             for (const auto& slice : record.slices) {
@@ -6175,16 +6205,30 @@ bool KVDiskCache::prepare_spill(std::uint64_t ram_id, bool emergency,
         if (note_it == ram_notes_.end() || note_it->second.durable) { return false; }
     }
     SpillSession session;
+    try {
+        session.ram_id    = ram_id;
+        session.ticket    = note_it->second.ticket;
+        session.emergency = emergency;
+        session.image     = config_.ram->host_kv(ram_id);
+        session.host      = config_.ram->load_host(ram_id);
+    } catch (...) {
+        mark_ram_note_failed_locked(ram_id);
+        note_drop(KvDiskDropReason::SpillFailed);
+        idle_cv_.notify_all();
+        cv_.notify_all();
+        return false;
+    }
+    return install_spill_session(std::move(session), lock);
+}
+
+bool KVDiskCache::install_spill_session(SpillSession session, std::unique_lock<std::mutex>& lock) {
+    // Installation moves the session into spill_; failure paths name its RAM source by id.
+    const std::uint64_t ram_id      = session.ram_id;
     bool refresh_mtp_tail_identical = false;
     bool acquired_disk_pin          = false;
     bool installed                  = false;
     try {
-        session.ram_id             = ram_id;
-        session.ticket             = note_it->second.ticket;
-        session.emergency          = emergency;
         session.started            = std::chrono::steady_clock::now();
-        session.image              = config_.ram->host_kv(ram_id);
-        session.host               = config_.ram->load_host(ram_id);
         const std::uint64_t ticket = session.ticket;
         const bool ticket_live =
             ticket != 0 && entries_.count(ticket) != 0 && !require(ticket).unavailable;
@@ -6500,11 +6544,7 @@ bool KVDiskCache::prepare_spill(std::uint64_t ram_id, bool emergency,
             for (std::uint64_t id : branch_shared_ids_) { drop_ref(id); }
             branch_shared_ids_.clear();
             if (failure) {
-                const auto it = ram_notes_.find(ram_id);
-                if (it != ram_notes_.end()) {
-                    it->second.failed_this_generation = true;
-                    it->second.generation_stamp       = durable_generation_;
-                }
+                mark_ram_note_failed_locked(ram_id);
                 note_drop(*failure);
             }
             flush_queued_unlinks(lock);
@@ -6598,12 +6638,13 @@ bool KVDiskCache::prepare_spill(std::uint64_t ram_id, bool emergency,
         session.epoch = next_spill_epoch_++;
         if (next_spill_epoch_ == 0) { next_spill_epoch_ = 1; }
         if (spill_) { throw std::logic_error("concurrent KV disk spill installation"); }
-        spill_    = std::move(session);
-        installed = true;
-        enqueue_spill_jobs(*spill_);
+        SpillSession& published = spill_.emplace(std::move(session));
+        installed               = true;
+        enqueue_spill_jobs(published);
         // Queue publication is the ownership boundary. Until every enqueue succeeds,
-        // the preparing caller retains and releases its own RAM lease.
-        spill_->ram_pin_owned = true;
+        // the preparing caller retains and releases its own RAM lease; a direct device
+        // spill holds none.
+        published.ram_pin_owned = published.ram_id != 0;
         return true;
     } catch (...) {
         if (installed && spill_ && !spill_->committed && !spill_->failed) {
@@ -6619,11 +6660,7 @@ bool KVDiskCache::prepare_spill(std::uint64_t ram_id, bool emergency,
             branch_shared_ids_.clear();
             flush_queued_unlinks(lock);
         }
-        auto failed = ram_notes_.find(ram_id);
-        if (failed != ram_notes_.end()) {
-            failed->second.failed_this_generation = true;
-            failed->second.generation_stamp       = durable_generation_;
-        }
+        mark_ram_note_failed_locked(ram_id);
         note_drop(KvDiskDropReason::SpillFailed);
         idle_cv_.notify_all();
         cv_.notify_all();
@@ -6948,7 +6985,8 @@ void KVDiskCache::install_committed_entry(SpillSession& session, PreparedPublica
         bump_version();
         bump_durable_generation();
         if (session.ticket != 0) { unpin_disk(session.ticket); }
-        if (config_.ram != nullptr) {
+        session.published_entry = session.child_id;
+        if (config_.ram != nullptr && session.ram_id != 0) {
             // One retry covers a transient ticket-write failure; the disk-side RAM note below is
             // updated either way.
             const auto write_ticket = [&] {
@@ -6983,7 +7021,9 @@ void KVDiskCache::install_committed_entry(SpillSession& session, PreparedPublica
 std::optional<std::uint64_t> KVDiskCache::live_spill_ram_locked() const noexcept {
     if (!spill_) { return std::nullopt; }
     const SpillSession& spill = *spill_;
-    if (spill.cancelled || spill.failed || spill.committed) { return std::nullopt; }
+    if (spill.ram_id == 0 || spill.cancelled || spill.failed || spill.committed) {
+        return std::nullopt;
+    }
     return spill.ram_id;
 }
 
@@ -7049,7 +7089,7 @@ RamReclaim KVDiskCache::reclaim_ram_entry(bool may_block, std::span<const std::u
             reclaim_ram_ = *live;
             return RamReclaim::Pending;
         }
-        if (idle_pinning_ && !kept(idle_pinning_ram_)) {
+        if (idle_pinning_ && idle_pinning_ram_ != 0 && !kept(idle_pinning_ram_)) {
             // start_worker_spill promotes the session this prepare installs; if the prepare
             // is abandoned, the live reclaim target restarts it at emergency priority.
             reclaim_ram_ = idle_pinning_ram_;
@@ -7329,8 +7369,8 @@ void KVDiskCache::wait_idle_and_fsync() {
     ++defrag_cancel_epoch_;
     cv_.notify_all();
     idle_cv_.wait(lock, [&] {
-        return !spill_ && restore_q_.empty() && emergency_q_.empty() && idle_q_.empty() &&
-               prefetch_q_.empty() && !idle_pinning_ && window_inflight_ == 0 &&
+        return !spill_ && device_pending_ == 0 && restore_q_.empty() && emergency_q_.empty() &&
+               idle_q_.empty() && prefetch_q_.empty() && !idle_pinning_ && window_inflight_ == 0 &&
                payload_io_inflight_ == 0 && restore_state_inflight_ == 0 &&
                reader_claims_.empty() && !map_checkpoint_publishing_ && !reclaiming_objects_ &&
                !defrag_active_ && eviction_rounds_in_flight_ == 0;
@@ -8939,7 +8979,7 @@ void KVDiskCache::process_job(const Job& job) {
     }
 
     if (job.kind == JobKind::EmergencySpillPage || job.kind == JobKind::IdleSpillPage) {
-        std::array<Job, 8> batch;
+        std::array<Job, kSpillPageBatchPages> batch;
         std::size_t batch_size = 0;
         std::unique_lock lock(mutex_);
         if (!spill_ || spill_->ram_id != job.ram_entry_id || spill_->epoch != job.spill_epoch) {
@@ -8952,7 +8992,7 @@ void KVDiskCache::process_job(const Job& job) {
         }
         batch[batch_size++]           = job;
         const std::size_t batch_limit = std::clamp<std::size_t>(
-            config_.pack_page_batch == 0 ? 1 : config_.pack_page_batch, 1, 8);
+            config_.pack_page_batch == 0 ? 1 : config_.pack_page_batch, 1, kSpillPageBatchPages);
         auto& queued = job.kind == JobKind::EmergencySpillPage ? emergency_q_ : idle_q_;
         while (batch_size < batch_limit && !queued.empty()) {
             const Job& next = queued.front();
@@ -9002,7 +9042,7 @@ void KVDiskCache::process_job(const Job& job) {
         // released the mutex; a session installed since then is not this job's.
         if (spill_ && spill_->epoch == job.spill_epoch) {
             purge_spill_jobs(spill_->epoch);
-            spill_.reset();
+            reset_spill_locked();
         }
         flush_queued_unlinks(lock);
         idle_cv_.notify_all();
@@ -9048,10 +9088,22 @@ void KVDiskCache::stop_io_threads() noexcept {
             std::lock_guard lock(mutex_);
             stopping_ = true;
             cancel_worker_prepare_locked(0, true);
+            if (worker_prepare_device_) {
+                worker_prepare_cancelled_.store(true, std::memory_order_release);
+            }
         }
         cv_.notify_all();
         idle_cv_.notify_all();
         join_io_threads();
+        {
+            // The worker drains installed sessions before it exits; a spill it never started
+            // or could not finish publishes nothing.
+            std::lock_guard lock(mutex_);
+            if (device_pending_ != 0) {
+                settle_device_spill_locked(device_spills_.at(device_pending_), 0);
+            }
+        }
+        idle_cv_.notify_all();
     } catch (...) { // NOLINT(bugprone-empty-catch): noexcept teardown has no caller to report to.
     }
 }
@@ -9206,6 +9258,288 @@ void KVDiskCache::start_worker_spill(std::unique_lock<std::mutex>& lock, std::ui
     idle_cv_.notify_all();
 }
 
+KVDiskCache::DeviceSpillTransport::DeviceSpillTransport(std::size_t bounce_bytes)
+    : bounce(bounce_bytes) {
+    try {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    } catch (...) {
+        if (stream != nullptr) { (void)cudaStreamDestroy(stream); }
+        throw;
+    }
+}
+
+KVDiskCache::DeviceSpillTransport::~DeviceSpillTransport() {
+    if (ready != nullptr) { (void)cudaEventDestroy(ready); }
+    if (stream != nullptr) {
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaStreamDestroy(stream);
+    }
+}
+
+void KVDiskCache::mark_ram_note_failed_locked(std::uint64_t ram_id) {
+    if (ram_id == 0) { return; }
+    const auto it = ram_notes_.find(ram_id);
+    if (it != ram_notes_.end()) {
+        it->second.failed_this_generation = true;
+        it->second.generation_stamp       = durable_generation_;
+    }
+}
+
+std::uint64_t KVDiskCache::begin_device_spill(const RamCaptureSource& source) {
+    if (device_transport_ == nullptr) {
+        throw std::logic_error("KV disk cache stores no Flash-Next continuation pages");
+    }
+    const std::size_t image_bytes = config_.fingerprint.flash_next_state_bytes;
+    if (source.identity == nullptr || source.text == nullptr ||
+        source.text_pool != config_.text_pool || source.stream == nullptr || source.system_prompt ||
+        source.live_owner != 0 || source.backend != nullptr || source.gdn != nullptr ||
+        source.tail_hidden != nullptr || source.rewrite_checkpoint_hidden != nullptr ||
+        source.dflash_local != nullptr || source.flash_next_state.size() != image_bytes ||
+        (source.rewrite_valid && source.flash_next_rewrite.size() != image_bytes)) {
+        throw std::invalid_argument(
+            "KV disk device spill source is not an ordinary complete Flash-Next continuation");
+    }
+    if (source.ledger.size() != source.ledger_frontier ||
+        source.ledger_frontier != source.execution_frontier + 1) {
+        throw std::logic_error("KV disk device spill ledger frontier is inconsistent");
+    }
+    const std::uint32_t text_pages = source.text_pages.value_or(source.text->mapped_page_count());
+    if (text_pages > source.text->mapped_page_count()) {
+        throw std::invalid_argument("KV disk device spill page extent exceeds mapped pages");
+    }
+    // The ledger and identity are copied: the caller's vectors may change once begin returns.
+    DeviceSpill record;
+    record.disk_entry_id                = source.disk_entry_id;
+    record.pages                        = source.text;
+    record.image.text_pages             = text_pages;
+    record.image.flash_next_state       = source.flash_next_state;
+    record.host.execution_frontier      = source.execution_frontier;
+    record.host.ledger_frontier         = source.ledger_frontier;
+    record.host.rope_delta              = source.rope_delta;
+    record.host.text_kv_valid           = source.text_kv_valid;
+    record.host.mtp_kv_valid            = source.mtp_kv_valid;
+    record.host.dflash_context_frontier = source.dflash_context_frontier;
+    record.host.tail_hidden_valid       = source.tail_hidden_valid;
+    record.host.rewrite_valid           = source.rewrite_valid;
+    record.host.rewrite_kind            = source.rewrite_kind;
+    record.host.rewrite_frontier        = source.rewrite_frontier;
+    record.host.ledger.assign(source.ledger.begin(), source.ledger.end());
+    record.host.identity      = *source.identity;
+    record.host.disk_entry_id = source.disk_entry_id;
+    if (source.rewrite_valid) { record.image.flash_next_rewrite = source.flash_next_rewrite; }
+    for (const RamLadderHead& head : source.ladder_heads) {
+        if (head.flash_next_state.size() != image_bytes || head.conv != nullptr ||
+            head.recurrent != nullptr || head.hidden != nullptr || head.dflash != nullptr) {
+            throw std::invalid_argument(
+                "KV disk device spill checkpoint is not a Flash-Next image");
+        }
+        RamLadderImage image;
+        image.frontier         = head.frontier;
+        image.hash             = head.hash;
+        image.kind             = head.kind;
+        image.flash_next_state = head.flash_next_state;
+        record.image.ladder_images.push_back(image);
+        record.host.ladders.push_back(
+            RamLadderIndex{.frontier = head.frontier, .hash = head.hash, .kind = head.kind});
+    }
+    std::lock_guard lock(mutex_);
+    if (device_pending_ != 0) { return 0; }
+    const std::uint64_t ticket = next_device_ticket_++;
+    const auto [it, inserted]  = device_spills_.emplace(ticket, std::move(record));
+    if (!inserted) { throw std::logic_error("KV disk device spill ticket already exists"); }
+    try {
+        // The worker reads the images and pages once `ready` completes: join the images' own
+        // fences (their last D2H or host-copy writers) behind the caller's page producers.
+        const auto join = [&](cudaEvent_t fence) {
+            if (fence != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(source.stream, fence, 0)); }
+        };
+        join(source.current_state.copies_done);
+        join(source.rewrite_state.copies_done);
+        for (const RamLadderHead& head : source.ladder_heads) { join(head.copies_done); }
+        CUDA_CHECK(cudaEventRecord(device_transport_->ready, source.stream));
+    } catch (...) {
+        device_spills_.erase(it);
+        throw;
+    }
+    device_pending_ = ticket;
+    cv_.notify_all();
+    return ticket;
+}
+
+DeviceSpillResult KVDiskCache::device_spill_state(std::uint64_t ticket) const {
+    std::lock_guard lock(mutex_);
+    const auto it = device_spills_.find(ticket);
+    if (it == device_spills_.end()) {
+        throw std::logic_error("unknown KV disk device spill ticket");
+    }
+    if (it->second.phase != DeviceSpill::Phase::Settled) {
+        return {.state = DeviceSpillState::Pending};
+    }
+    return it->second.result;
+}
+
+bool KVDiskCache::device_spill_pending() const {
+    std::lock_guard lock(mutex_);
+    return device_pending_ != 0;
+}
+
+DeviceSpillResult KVDiskCache::wait_device_spill(std::uint64_t ticket) {
+    std::unique_lock lock(mutex_);
+    const auto it = device_spills_.find(ticket);
+    if (it == device_spills_.end()) {
+        throw std::logic_error("unknown KV disk device spill ticket");
+    }
+    DeviceSpill& record = it->second;
+    // A stopping worker never starts a requested spill; one it started drains before it exits.
+    idle_cv_.wait(lock, [&] {
+        return record.phase == DeviceSpill::Phase::Settled ||
+               (stopping_ && record.phase == DeviceSpill::Phase::Requested);
+    });
+    if (record.phase != DeviceSpill::Phase::Settled) { settle_device_spill_locked(record, 0); }
+    return record.result;
+}
+
+void KVDiskCache::wait_device_spill_idle() {
+    std::unique_lock lock(mutex_);
+    idle_cv_.wait(lock, [&] {
+        return device_pending_ == 0 || (stopping_ && device_spills_.at(device_pending_).phase ==
+                                                         DeviceSpill::Phase::Requested);
+    });
+    if (device_pending_ != 0) { settle_device_spill_locked(device_spills_.at(device_pending_), 0); }
+}
+
+void KVDiskCache::end_device_spill(std::uint64_t ticket) {
+    std::unique_lock lock(mutex_);
+    const auto it = device_spills_.find(ticket);
+    if (it == device_spills_.end()) { return; }
+    DeviceSpill& record = it->second;
+    if (record.phase == DeviceSpill::Phase::Requested) { settle_device_spill_locked(record, 0); }
+    if (record.phase == DeviceSpill::Phase::Preparing) {
+        // The encode stops at its next cancellation point, and the prepare installs nothing.
+        worker_prepare_cancelled_.store(true, std::memory_order_release);
+        idle_cv_.wait(lock, [&] { return record.phase != DeviceSpill::Phase::Preparing; });
+    }
+    if (record.phase == DeviceSpill::Phase::Installed) {
+        if (!spill_ || spill_->device_ticket != ticket) {
+            throw std::logic_error("installed KV disk device spill lost its session");
+        }
+        // The page batches and the commit read the source with payload I/O counted. Between
+        // them nothing reads it, and discarding the session publishes nothing.
+        spill_->cancelled = true;
+        idle_cv_.wait(lock, [&] {
+            return record.phase == DeviceSpill::Phase::Settled || payload_io_inflight_ == 0;
+        });
+        if (record.phase != DeviceSpill::Phase::Settled) { discard_spill(lock); }
+    }
+    device_spills_.erase(ticket);
+    cv_.notify_all();
+}
+
+bool KVDiskCache::device_spill_startable_locked() const noexcept {
+    if (stopping_ || device_pending_ == 0) { return false; }
+    const auto it = device_spills_.find(device_pending_);
+    return it != device_spills_.end() && it->second.phase == DeviceSpill::Phase::Requested &&
+           !(spill_ && spill_->emergency) && payload_io_inflight_ == 0 && !emergency_preparing_ &&
+           !emergency_waiting_ && !idle_pinning_ && !map_checkpoint_publishing_;
+}
+
+void KVDiskCache::settle_device_spill_locked(DeviceSpill& pending,
+                                             std::uint64_t entry_id) noexcept {
+    if (pending.phase == DeviceSpill::Phase::Settled) { return; }
+    pending.phase  = DeviceSpill::Phase::Settled;
+    pending.result = entry_id != 0 ? DeviceSpillResult{.state         = DeviceSpillState::Durable,
+                                                       .disk_entry_id = entry_id}
+                                   : DeviceSpillResult{.state = DeviceSpillState::Failed};
+    // At most one direct spill is unsettled, so this was the pending one.
+    device_pending_ = 0;
+    idle_cv_.notify_all();
+    cv_.notify_all();
+}
+
+void KVDiskCache::reset_spill_locked() noexcept {
+    if (spill_ && spill_->device_ticket != 0) {
+        const auto it = device_spills_.find(spill_->device_ticket);
+        if (it != device_spills_.end()) {
+            settle_device_spill_locked(it->second, spill_->published_entry);
+        }
+    }
+    spill_.reset();
+}
+
+void KVDiskCache::start_device_spill(std::unique_lock<std::mutex>& lock) {
+    const std::uint64_t ticket = device_pending_;
+    DeviceSpill& pending       = device_spills_.at(ticket);
+    // end_device_spill waits for the phase to leave Preparing, so `pending` stays in the map.
+    pending.phase = DeviceSpill::Phase::Preparing;
+    worker_prepare_cancelled_.store(false, std::memory_order_release);
+    idle_pinning_          = true;
+    idle_pinning_ram_      = 0;
+    idle_pinning_urgent_   = true;
+    worker_prepare_device_ = true;
+    lock.unlock();
+    // The pages and images are complete once the fence begin_device_spill recorded lands.
+    const cudaError_t ready = cudaEventSynchronize(device_transport_->ready);
+    lock.lock();
+    bool installed = false;
+    if (ready != cudaSuccess) {
+        // The worker reports through the ticket and drop counters; a sticky device error also
+        // fails the Engine's next checked CUDA call.
+        note_drop(KvDiskDropReason::SpillFailed);
+    } else if (!stopping_ && !worker_prepare_cancelled_.load(std::memory_order_acquire)) {
+        try {
+            installed = prepare_device_spill(pending, ticket, lock);
+        } catch (...) {
+            installed = false;
+            note_drop(KvDiskDropReason::SpillFailed);
+        }
+    }
+    idle_pinning_          = false;
+    idle_pinning_urgent_   = false;
+    idle_pinning_ticket_   = 0;
+    worker_prepare_device_ = false;
+    worker_prepare_cancelled_.store(false, std::memory_order_release);
+    if (installed && spill_ && spill_->device_ticket == ticket) {
+        pending.phase = DeviceSpill::Phase::Installed;
+        pending.epoch = spill_->epoch;
+    } else {
+        settle_device_spill_locked(pending, 0);
+    }
+    idle_cv_.notify_all();
+    cv_.notify_all();
+}
+
+bool KVDiskCache::prepare_device_spill(DeviceSpill& pending, std::uint64_t ticket,
+                                       std::unique_lock<std::mutex>& lock) {
+    ++defrag_cancel_epoch_;
+    cv_.notify_all();
+    if (map_writes_failed_.load(std::memory_order_relaxed)) {
+        note_drop(KvDiskDropReason::Persist);
+        return false;
+    }
+    try {
+        recover_index_epoch(&lock);
+    } catch (...) {
+        note_drop(KvDiskDropReason::Persist);
+        return false;
+    }
+    if (spill_) {
+        // A write-behind spill yields, as it does to a RAM emergency; the worker starts this
+        // prepare only without an emergency session, and holds the only payload I/O.
+        if (spill_->emergency) { return false; }
+        spill_->cancelled = true;
+        discard_spill(lock);
+    }
+    SpillSession session;
+    session.device_ticket = ticket;
+    session.device_pages  = pending.pages;
+    session.ticket        = pending.disk_entry_id;
+    session.emergency     = true;
+    session.image         = std::move(pending.image);
+    session.host          = std::move(pending.host);
+    return install_spill_session(std::move(session), lock);
+}
+
 void KVDiskCache::io_loop() {
     // A bind failure resurfaces on this thread's first checked CUDA call.
     (void)cudaSetDevice(cuda_device_);
@@ -9232,6 +9566,7 @@ void KVDiskCache::io_loop() {
                     reclaim_target_live_locked()) {
                     return true;
                 }
+                if (device_spill_startable_locked()) { return true; }
                 if (object_map_checkpoint_needed()) { return true; }
                 if ((!idle_q_.empty() || (idle_requested_ && !emergency_preparing_ &&
                                           !emergency_waiting_ && !map_checkpoint_publishing_)) &&
@@ -9281,6 +9616,9 @@ void KVDiskCache::io_loop() {
             } else if (!stopping_ && !spill_ && !emergency_preparing_ && !idle_cancel_all_ &&
                        reclaim_target_live_locked()) {
                 start_worker_spill(lock, reclaim_ram_, true);
+                continue;
+            } else if (device_spill_startable_locked()) {
+                start_device_spill(lock);
                 continue;
             } else if (object_map_checkpoint_needed()) {
                 checkpoint_object_map(lock);

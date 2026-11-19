@@ -45,12 +45,14 @@ public:
         recheck_          = Clock::time_point{};
     }
 
-    // A successful capture releases no pages yet. Later boundaries query its completion; the
-    // short wake-up deadline never changes idle recency or licenses release before completion.
-    void await_capture(std::uint32_t lane, Clock::time_point now) {
+    // A successful capture releases no pages yet. Later boundaries query its completion every
+    // `poll`; the short wake-up deadline never changes idle recency or licenses release before
+    // completion.
+    void await_capture(std::uint32_t lane, Clock::time_point now,
+                       std::chrono::milliseconds poll = std::chrono::milliseconds(1)) {
         auto& entry     = require_idle(lane);
         entry.capturing = true;
-        entry.deadline  = now + std::chrono::milliseconds(1);
+        entry.deadline  = now + poll;
     }
 
     [[nodiscard]] bool capturing(std::uint32_t lane) const {

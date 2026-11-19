@@ -1235,6 +1235,83 @@ void tier_suite(const Inputs& inputs, bool disk) {
     if (disk) { std::filesystem::remove_all(directory); }
 }
 
+// A RAM tier smaller than one continuation image (~116 MB) with an SSD tier: the serving case of
+// 150K-260K-token chats in a 3 GiB arena, where no complete state fits RAM. On one lane, a
+// second chat persists the first straight to disk instead of dropping it, and the first chat's
+// next turn restores its exact state from disk. On two lanes, an idle expiry persists the older
+// lane the same way before releasing it.
+void oversize_tier_suite(const Inputs& inputs) {
+    const auto directory =
+        std::filesystem::temp_directory_path() /
+        ("ninfer-flash-oversize-" + std::to_string(Clock::now().time_since_epoch().count()));
+    require(std::filesystem::create_directory(directory), "cannot create disk test directory");
+    try {
+        auto options                   = engine_options(inputs, 1, 4096, 4096);
+        options.kv_ram_capacity_bytes  = std::size_t{64} << 20;
+        options.kv_disk_capacity_bytes = std::size_t{4096} << 20;
+        options.kv_disk_location       = directory;
+        options.kv_idle_timeout        = 0;
+        {
+            ninfer::Engine engine(options);
+            const Tokens prefix = prompt_tokens(1000, 2701);
+            Tokens extended     = prefix;
+            const auto suffix   = prompt_tokens(65, 2702);
+            extended.insert(extended.end(), suffix.begin(), suffix.end());
+            const auto first  = reusable(engine, prefix);
+            const auto direct = reusable(engine, extended, 8);
+            require(direct.reused_prompt_tokens == prefix.size(),
+                    "oversize reference did not use its retained prefix");
+            // The only lane takes another chat; the retained state is too large for RAM.
+            (void)reusable(engine, prompt_tokens(700, 2801));
+            const auto saved = engine.runtime_stats();
+            require(saved.kv_ram_entry_count == 0 && saved.kv_ram_drops == 0 &&
+                        saved.kv_disk_captures == 1,
+                    "an oversize retained continuation was not written straight to disk");
+            const auto restored = reusable(engine, prefix);
+            require(restored.reused_prompt_tokens == prefix.size() &&
+                        restored.prefix_reuse_source == ninfer::PrefixReuseSource::HostDisk,
+                    "the oversize continuation did not restore from disk");
+            require_equal(restored.generated_token_ids, first.generated_token_ids,
+                          "oversize disk-restored exact-prefix logits");
+            const auto continued = reusable(engine, extended, 8);
+            require_equal(continued.generated_token_ids, direct.generated_token_ids,
+                          "oversize disk-restored suffix and decode");
+        }
+        options                        = engine_options(inputs, 2, 4096, 8192);
+        options.kv_ram_capacity_bytes  = std::size_t{64} << 20;
+        options.kv_disk_capacity_bytes = std::size_t{4096} << 20;
+        options.kv_disk_location       = directory;
+        options.kv_idle_timeout        = 1;
+        {
+            ninfer::Engine engine(options);
+            const Tokens older  = prompt_tokens(900, 2901);
+            const auto original = reusable(engine, older);
+            const auto before   = engine.runtime_stats().kv_disk_captures;
+            // A newer idle lane leaves the older one eligible for expiry.
+            (void)reusable(engine, prompt_tokens(600, 2902));
+            const auto deadline = Clock::now() + std::chrono::seconds(60);
+            while (engine.runtime_stats().kv_disk_captures == before) {
+                require(Clock::now() < deadline, "idle expiry never persisted an oversize lane");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            const auto expired = reusable(engine, older);
+            require(expired.reused_prompt_tokens == older.size() &&
+                        expired.prefix_reuse_source == ninfer::PrefixReuseSource::HostDisk,
+                    "the expired oversize lane did not restore from disk");
+            require_equal(expired.generated_token_ids, original.generated_token_ids,
+                          "expired oversize disk-restored logits");
+            require(engine.runtime_stats().kv_ram_drops == 0,
+                    "oversize captures counted RAM drops");
+        }
+        std::cout << "oversize Engine: admission and idle expiry persist past a RAM tier smaller "
+                     "than one continuation; exact disk restores pass\n";
+    } catch (...) {
+        std::filesystem::remove_all(directory);
+        throw;
+    }
+    std::filesystem::remove_all(directory);
+}
+
 void live_tier_suite(const Inputs& inputs) {
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(inputs.artifact);
@@ -1713,6 +1790,8 @@ int main(int argc, char** argv) {
             tier_suite(inputs, true);
         } else if (mode == "--live-tiers") {
             live_tier_suite(inputs);
+        } else if (mode == "--oversize-tiers") {
+            oversize_tier_suite(inputs);
         } else if (mode == "--conversation-bench") {
             conversation_bench(inputs);
         } else if (mode == "--conversation-ram-bench") {
@@ -1727,7 +1806,8 @@ int main(int argc, char** argv) {
                 << " [--helper-smoke|--program-parity|--reuse-parity|--verify-parity|"
                    "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
-                   "--live-tiers|--dflash-ram-tiers|--dflash-disk-tiers|--dflash-live-tiers|"
+                   "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"
+                   "--dflash-live-tiers|"
                    "--conversation-bench|--conversation-ram-bench|--mixer-split-diagnostic|--flex-"
                    "refill|--idle-timeout|--idle-headroom]\n";
             return 2;

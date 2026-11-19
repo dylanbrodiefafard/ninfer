@@ -195,7 +195,10 @@ struct RamMatch {
     std::uint32_t reuse_base = 0;
 };
 
-enum class RamCaptureStatus { Captured, NeedsEviction, Dropped };
+// Oversize: the entry exceeds the arena, or the largest interval that evicting every
+// evictable entry could free. Nothing is stored or counted; the caller either persists the
+// complete state another way or records the drop (record_drop).
+enum class RamCaptureStatus { Captured, NeedsEviction, Oversize, Dropped };
 
 struct RamCaptureResult {
     RamCaptureStatus status;
