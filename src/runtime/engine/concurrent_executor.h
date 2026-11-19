@@ -1881,6 +1881,26 @@ private:
         complete_cancelled(request);
     }
 
+    // At an orderly shutdown boundary every settled active request keeps its reusable state as
+    // a retained lane, as a cancellation does, so shutdown_kv_tiers saves it before fail_all
+    // aborts the lane. A lane in a copy hold or a live transfer is not settled and is skipped.
+    void retain_active_lanes_for_shutdown() noexcept {
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& request = slots_[lane];
+            if (request == nullptr || (copy_hold_ && copy_hold_->lane == lane) ||
+                (live_transfer_ && live_transfer_->request == request)) {
+                continue;
+            }
+            detail::run_secondary_cleanup([&] {
+                if (request->decode_ready) {
+                    (void)instance_.program->retain_reusable_lane(lane);
+                } else {
+                    (void)instance_.program->revert_cancelled_prefill_lane(lane);
+                }
+            });
+        }
+    }
+
     [[nodiscard]] bool expire_pending_requests() {
         std::vector<std::shared_ptr<Request>> cancelled;
         std::vector<std::shared_ptr<Request>> expired;
@@ -2037,11 +2057,40 @@ private:
         return requests;
     }
 
+    // Releases one retained lane after saving its continuation to the host tiers (RAM, or the
+    // disk tier directly when RAM cannot hold it), so a later turn restores it instead of
+    // recomputing it. The capture never blocks on a disk write: while it is in flight the lane
+    // stays retained and this returns false for a later boundary to retry. A capture the tiers
+    // cannot store (no host tier, a failed spill) still releases the lane.
+    [[nodiscard]] bool release_retained_lane(std::uint32_t lane) {
+        std::uint64_t ram_id = 0;
+        bool deferred        = false;
+        (void)instance_.program->capture_retained_lane(lane, &ram_id, false, &deferred);
+        if (deferred) { return false; }
+        // The capture's page copies read the lane's pages before they are released.
+        if (ram_id != 0) { instance_.program->wait_kv_ram_copies(); }
+        instance_.program->evict_retained_lane(lane);
+        invalidate_lane_plans(lane);
+        return true;
+    }
+
+    // The retained lane whose release costs least (Program::retained_lane_precedes).
+    [[nodiscard]] std::optional<std::uint32_t> cheapest_retained_lane() const {
+        std::optional<std::uint32_t> victim;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane] || !instance_.program->has_retained_lane(lane)) { continue; }
+            if (!victim || instance_.program->retained_lane_precedes(lane, *victim)) {
+                victim = lane;
+            }
+        }
+        return victim;
+    }
+
+    // Releases every retained lane whose save is not in flight, saving each first.
     void reclaim_completed_gpu_cache() {
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!slots_[lane] && instance_.program->has_retained_lane(lane)) {
-                instance_.program->evict_retained_lane(lane);
-                invalidate_lane_plans(lane);
+                (void)release_retained_lane(lane);
             }
         }
     }
@@ -2075,9 +2124,12 @@ private:
                                                        request->id, window.suspension_bytes)) {
                     continue;
                 }
+                // Retained lanes fund the window one at a time, cheapest first, each saved
+                // before its pages are released.
                 bool granted = instance_.program->grant_window(lane, window);
-                if (!granted) {
-                    reclaim_completed_gpu_cache();
+                while (!granted) {
+                    const auto victim = cheapest_retained_lane();
+                    if (!victim || !release_retained_lane(*victim)) { break; }
                     granted = instance_.program->grant_window(lane, window);
                 }
                 if (granted) {
@@ -2295,9 +2347,10 @@ private:
                 continue;
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                 if (slots_[lane]) continue;
-                if (instance_.program->has_retained_lane(lane)) {
-                    instance_.program->evict_retained_lane(lane);
-                    invalidate_lane_plans(lane);
+                // A retained lane is saved before the resume replaces it; one whose save is in
+                // flight is skipped for another free lane or a later boundary.
+                if (instance_.program->has_retained_lane(lane) && !release_retained_lane(lane)) {
+                    continue;
                 }
                 const bool claimed = joins_cohort && !request->completion_member;
                 if (claimed && !claim_completion(request)) continue;
@@ -4408,6 +4461,7 @@ private:
                             }
                         });
                         drain_copy_hold_before_abort();
+                        retain_active_lanes_for_shutdown();
                         detail::run_secondary_cleanup(
                             [&] { instance_.program->shutdown_kv_tiers(load_progress_); });
                     }
