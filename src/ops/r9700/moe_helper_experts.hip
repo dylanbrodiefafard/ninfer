@@ -50,7 +50,8 @@ using detail::WmmaF32;
 // gate|up items complete; since those were claimed earlier by running workgroups, which never wait
 // on later items, the wait cannot deadlock whatever the residency.
 //
-// A slice runs one of two paths, chosen per job by its token count:
+// A slice runs one of two paths, chosen per job by its token count (calls with max_tokens below
+// kWmmaMinTokens run SIMT only; see moe_helper_experts_kernel):
 //   SIMT (fewer than kWmmaMinTokens tokens): the wave holds all five chunks' record bytes in
 //     registers and, per token, decodes each row and accumulates v_dot2 products against the
 //     token's activations staged in LDS. Decode work scales with the tokens.
@@ -731,8 +732,9 @@ __device__ __forceinline__ void write_gated(const Params& p, const std::uint8_t*
 // Both planes run the same multiply code (one Slice::multiply and one multiply_wmma per codec):
 // the plane only selects the record offset, the books, the activation source and the per-token
 // epilogue, so the instruction cache holds one body per codec whichever plane a workgroup of the
-// WGP runs. SIMT handles one token at a time; WMMA blocks of 16 tokens.
-template <class Codec>
+// WGP runs. SIMT handles one token at a time; WMMA blocks of 16 tokens. kWmma says whether the
+// kernel carries the WMMA path (moe_helper_experts_kernel); without it every job takes SIMT.
+template <class Codec, bool kWmma>
 __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, const JobView& job,
                                          bool down, int index, int& merge_count) {
     const int tid         = static_cast<int>(threadIdx.x);
@@ -769,7 +771,7 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
         p.contributions[static_cast<std::int64_t>(entry) * kMoeHidden + row] =
             sum * down_scale * weight;
     };
-    if (job.count >= kWmmaMinTokens) {
+    if (kWmma && job.count >= kWmmaMinTokens) {
         for (int first = 0; first < job.count; first += kWmmaTokens) {
             const int tokens = min(kWmmaTokens, job.count - first);
             WmmaF32 acc[2];
@@ -946,13 +948,21 @@ static_assert(kWaves == 4);
 // scope:SCOPE_SYS, s_wait_storecnt 0, then global_store_b64 scope:SCOPE_SYS: the writeback of
 // the device L2 that mapped y stores may still occupy precedes the flag.
 //
-// Code placement: the kernel starts on a 64 KiB boundary of its code object, so the
+// kWmma: whether jobs of kWmmaMinTokens or more entries take the WMMA path. A call with
+// max_tokens below kWmmaMinTokens reaches that count only when a token names one expert several
+// times, so its kernel omits the path and every job takes SIMT. Without the WMMA code the SIMT
+// path measured 1.2-1.7 us faster per call with F3 records and 0.7-1.6 us with mixed records at
+// T1..T4 on the R9700 (bench/ops/r9700/moe_helper_experts_bench.hip, decode routing), and equal
+// with NVFP4.
+//
+// Code placement: each instantiation starts on a 64 KiB boundary of its code object, so the
 // instruction-cache sets its hot loops map to do not depend on what precedes it in the object.
 // The SIMT loops span about 15 KiB (NVFP4) and 12 KiB (F3) of code; at some start addresses lines
 // of the NVFP4 loop miss repeatedly (conflict misses): measured on the R9700 with the same ISA at
 // another offset, 12x the instruction cache misses (SQC_ICACHE_MISSES) and 3-5 us more per
 // NVFP4 call at T1..T16, the idle cycles concentrated on consecutive 128-byte lines of that loop
 // (rocprofv3 thread trace).
+template <bool kWmma>
 __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
     __attribute__((amdgpu_waves_per_eu(kWorkgroupsPerUnit))) moe_helper_experts_kernel(const Params p) {
     extern __shared__ __attribute__((aligned(16))) std::uint8_t lds[];
@@ -1149,9 +1159,9 @@ __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
         const int per_job  = down ? kDownGroups : kGateUpTiles;
         const JobView view = view_job(jobs, local / per_job);
         if (view.f3) {
-            run_item<F3Codec>(p, lds, view, down, local % per_job, s_merges);
+            run_item<F3Codec, kWmma>(p, lds, view, down, local % per_job, s_merges);
         } else {
-            run_item<Nvfp4Codec>(p, lds, view, down, local % per_job, s_merges);
+            run_item<Nvfp4Codec, kWmma>(p, lds, view, down, local % per_job, s_merges);
         }
         if (!down) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -1386,9 +1396,11 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
     // runtime's last-error state.
     void* kernel_args[] = {&params};
-    hip_check(hipLaunchKernel(reinterpret_cast<const void*>(&moe_helper_experts_kernel),
-                              dim3(static_cast<unsigned>(grid)), dim3(kThreads), kernel_args,
-                              static_cast<std::size_t>(params.lds.bytes), stream),
+    const void* kernel = max_tokens >= kWmmaMinTokens
+                             ? reinterpret_cast<const void*>(&moe_helper_experts_kernel<true>)
+                             : reinterpret_cast<const void*>(&moe_helper_experts_kernel<false>);
+    hip_check(hipLaunchKernel(kernel, dim3(static_cast<unsigned>(grid)), dim3(kThreads),
+                              kernel_args, static_cast<std::size_t>(params.lds.bytes), stream),
               "kernel launch");
 }
 
