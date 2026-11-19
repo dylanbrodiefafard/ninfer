@@ -95,7 +95,7 @@ Options:
                       helper mode uses its compiled profile; trace modes are CUDA-only
   --kv-format F        QSA state format: nvfp4 (default) or bf16
   --lanes L,..         lanes-check: batch sizes (default 2,4,12); lanes-bench: concurrencies
-  --kv-capacity N      lanes-bench: shared QSA pool tokens (default: every lane's context)
+  --kv-capacity N      bench/lanes-bench: shared QSA pool tokens (default: every lane's context)
   --spec none|dflash   lanes-bench/lanes-trace: disabled (default) or native DFlash2
   --draft-tokens K     fixed K in [0,3]; lanes-bench also uses it as the adaptive ceiling
   --adaptive-draft     lanes-bench: batch-size K table with request-local step-down
@@ -734,7 +734,8 @@ int run_bench(const Options& options, std::span<const std::int32_t> stream_token
     }
     fn::Program program(model,
                         program_options_for(options, static_cast<std::int32_t>(context),
-                                            fn::LogitColumns::Last, calib_counts),
+                                            fn::LogitColumns::Last, calib_counts, 1,
+                                            options.kv_capacity),
                         device);
     print_plan(program);
 
