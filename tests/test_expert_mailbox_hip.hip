@@ -82,3 +82,17 @@ void mailbox_test_delay(const ninfer::HipStream& stream) {
     status = hipGetLastError();
     if (status != hipSuccess) { throw ninfer::HipError("nonce delay launch failed"); }
 }
+
+// One CTA. The prefill test's stand-in for the expert Op: result word i of the n imported BF16
+// rows (1280 words per row) is the activation word XOR seed. n is *count (0 after a failure).
+__global__ void prefill_echo(const std::uint32_t* x, std::uint32_t* out, const std::uint32_t* count,
+                             std::uint32_t seed) {
+    for (std::uint32_t i = threadIdx.x; i < *count * 1280; i += blockDim.x) { out[i] = x[i] ^ seed; }
+}
+
+void mailbox_test_prefill_echo(const void* x, void* out, const std::uint32_t* count,
+                               std::uint32_t seed, const ninfer::HipStream& stream) {
+    prefill_echo<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(
+        static_cast<const std::uint32_t*>(x), static_cast<std::uint32_t*>(out), count, seed);
+    if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("prefill echo launch failed"); }
+}

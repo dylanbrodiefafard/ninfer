@@ -52,14 +52,15 @@ int main() {
         hip_zero(tables.data(), tables.size(), hip);
         hip_zero(scales.data(), scales.size(), hip);
         hip.synchronize();
-        ExpertMailbox mailbox(48);
+        ExpertMailbox mailbox(48, 64);
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
                         .matrix_scales = static_cast<const float*>(scales.data()) + l * 512 * 3,
                         .f3_books      = {0x76543210U, 0x76543210U, 0x76543210U}};
         }
-        ExpertHelperExecution execution(mailbox.hip_view(), banks, 12, true, hip);
+        ExpertHelperExecution execution(mailbox.hip_view(), mailbox.hip_prefill_view(), banks, 12,
+                                        true, hip);
         std::set<std::uint32_t> shapes;
         for (std::uint32_t c = 1; c <= 12; ++c) {
             for (std::uint32_t w = 1; w <= 4; ++w) { shapes.insert(c * w); }

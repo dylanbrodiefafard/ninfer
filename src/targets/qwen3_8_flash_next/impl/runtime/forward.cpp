@@ -290,8 +290,10 @@ std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& option
     {
         auto scope = builder.scope();
         static_cast<void>(allocate_moe(builder, max_tokens));
-        reserve(builder, ops::moe_experts_workspace_capacity_bytes(max_tokens,
-                                                                   ops::MoeActivationProfile::A16));
+        reserve(builder, std::max(ops::moe_experts_workspace_capacity_bytes(
+                                      max_tokens, ops::MoeActivationProfile::A16),
+                                  ops::moe_experts_workspace_capacity_bytes(
+                                      max_tokens, options.prefill_activation)));
     }
     {
         auto scope = builder.scope();
@@ -512,6 +514,15 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     if (chunk_.input_blocks.front().token_ids.data != activations_.base()) {
         throw std::logic_error("qwen3_8_flash_next Forward: inputs must start the activations");
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Helper prefill replaces the streaming windows, and its link panels hold one sub-chunk.
+    if (helper_ &&
+        (options_.expert_window_bytes != 0 ||
+         static_cast<std::uint32_t>(options_.max_chunk_tokens) > helper_view_.prefill_tokens)) {
+        throw std::invalid_argument("qwen3_8_flash_next Forward: an expert helper streams no "
+                                    "windows and prefills at most its link capacity per chunk");
+    }
+#endif
     // The pinned frames hold trivially copyable values; start them in their default state.
     std::construct_at(static_cast<DecodeIngress*>(ingress_staging_.data()));
     std::construct_at(static_cast<SamplingEgress*>(egress_.data()));
@@ -842,6 +853,38 @@ void Forward::run_super_chunk(std::int32_t lane, std::span<const std::int32_t> t
                               std::span<const std::int32_t> next_tokens, bool final_super_chunk,
                               const LogitsSink& sink, const ForwardObserver* observer,
                               std::span<const std::int32_t> score_targets) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        // One helper request per layer and sub-chunk. The sink, the observer and the lane's state
+        // advance run before the round is joined: on a failed round they see provisional data
+        // and the helper is poisoned, so no result is licensed. The round ends (both runtimes
+        // joined, any failure thrown) before the super-chunk's results are used, so a failed round
+        // never licenses them.
+        const auto sub_chunk_count =
+            (static_cast<std::int32_t>(tokens.size()) + options_.max_chunk_tokens - 1) /
+            options_.max_chunk_tokens;
+        try {
+            static_cast<void>(helper_->begin_prefill_round(
+                static_cast<std::uint32_t>(kLayers * sub_chunk_count)));
+            enqueue_super_chunk(lane, tokens, next_tokens, final_super_chunk, sink, observer,
+                                score_targets);
+            helper_->seal_prefill_round();
+            helper_->finish_round();
+        } catch (...) {
+            drain_helper_round();
+            throw;
+        }
+        return;
+    }
+#endif
+    enqueue_super_chunk(lane, tokens, next_tokens, final_super_chunk, sink, observer,
+                        score_targets);
+}
+
+void Forward::enqueue_super_chunk(std::int32_t lane, std::span<const std::int32_t> tokens,
+                                  std::span<const std::int32_t> next_tokens, bool final_super_chunk,
+                                  const LogitsSink& sink, const ForwardObserver* observer,
+                                  std::span<const std::int32_t> score_targets) {
     const auto t                       = static_cast<std::int32_t>(tokens.size());
     const std::int32_t first_position  = state_.committed(lane);
     const std::vector<SubChunk> chunks = sub_chunks(lane, t, first_position);
@@ -957,6 +1000,20 @@ void Forward::enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed
         chunks.front().lane < 0) {
         throw std::logic_error("qwen3_8_flash_next Forward: a round runs as one batch");
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // A helper prefill sub-chunk's MoE completes after the next sub-chunk's mixer and local
+    // experts, so its helper round trip overlaps them; only the layer's last sub-chunk waits.
+    const bool helper_prefill = helper_ != nullptr && chunks.front().lane >= 0;
+#else
+    constexpr bool helper_prefill = false;
+#endif
+    // What follows a completed MoE: feature capture and the observer's layer tap read the residual.
+    const auto completed = [&](std::int32_t layer, const SubChunk& chunk) {
+        capture_features(layer, chunk);
+        if (observer != nullptr && observer->after_layer) {
+            observer->after_layer(layer, residual_columns(chunk), chunk.first_position);
+        }
+    };
     for (std::int32_t layer = first_layer; layer < past_layer; ++layer) {
         const LayerWeights& weights = model_.layers.at(static_cast<std::size_t>(layer));
         for (const SubChunk& chunk : chunks) {
@@ -991,12 +1048,30 @@ void Forward::enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed
                 observer->after_mixer(layer, block_input, block_output, chunk.first_position);
             }
             ops::hyper_connection_inject(residual, block_output, write_scale, residual, stream_);
-            moe(layer, chunk, streamed, &chunk == &chunks.back(), observer);
-            capture_features(layer, chunk);
-            if (observer != nullptr && observer->after_layer) {
-                observer->after_layer(layer, residual, chunk.first_position);
+            const auto request =
+                static_cast<std::uint32_t>(static_cast<std::size_t>(layer) * chunks.size() +
+                                           static_cast<std::size_t>(chunk.index));
+            moe(layer, chunk, streamed, &chunk == &chunks.back(), observer, request);
+            if (!helper_prefill) {
+                completed(layer, chunk);
+            } else if (chunk.index > 0) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                const SubChunk& previous = chunks[static_cast<std::size_t>(chunk.index) - 1];
+                moe_join_prefill(layer, previous, request - 1);
+                completed(layer, previous);
+#endif
             }
         }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_prefill) {
+            const SubChunk& last = chunks.back();
+            moe_join_prefill(
+                layer, last,
+                static_cast<std::uint32_t>(static_cast<std::size_t>(layer) * chunks.size() +
+                                           static_cast<std::size_t>(last.index)));
+            completed(layer, last);
+        }
+#endif
     }
 }
 
@@ -1439,12 +1514,25 @@ void Forward::enqueue_window(std::int32_t layer, std::int32_t buffer) {
 }
 
 void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool last,
-                  const ForwardObserver* observer) {
+                  const ForwardObserver* observer, std::uint32_t request) {
     const std::int32_t tokens   = chunk.tokens();
     const LayerWeights& weights = model_.layers.at(static_cast<std::size_t>(layer));
     Tensor residual             = residual_columns(chunk);
     Tensor x                    = columns(chunk_.block_input, kHidden, tokens);
-    Tensor write_scale          = columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
+    // Prefill sub-chunks run the routed experts under the configured profile; rounds are A16.
+    const ops::MoeActivationProfile profile =
+        chunk.lane >= 0 ? options_.prefill_activation : ops::MoeActivationProfile::A16;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const bool helper_prefill = helper_ != nullptr && chunk.lane >= 0;
+    // The deferred join of a helper prefill sub-chunk reads its write scale after the next
+    // sub-chunk has overwritten the shared one, so each ring entry keeps its own.
+    Tensor write_scale =
+        helper_prefill ? Tensor(helper_view_.prefill_write_scale[request % kExpertPrefillRing],
+                                DType::FP32, {ops::kHyperConnectionStreams, tokens})
+                       : columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
+#else
+    Tensor write_scale = columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
+#endif
     ops::hyper_connection_read(residual, weights.moe_connection, x, write_scale, work_, stream_);
     // Verify packs t = row * width + column, with at least the root valid in every row.
     // Route padding from the last valid logits so it adds no experts to admit or staging.
@@ -1496,8 +1584,8 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
             .slots = chunk_.window_columns.slice(1, layer % 2, 1).view({ops::kMoeExperts}),
             .ready = window_ready_[b].get()};
         Tensor y = columns(chunk_.block_output, kHidden, tokens);
-        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
-                         ops::MoeActivationProfile::A16, y, work_, stream_, &deferral);
+        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, profile, y, work_,
+                         stream_, &deferral);
         if (last && layer + 2 < kLayers) {
             CUDA_CHECK(cudaEventRecord(window_free_[b].get(), stream_));
             CUDA_CHECK(cudaStreamWaitEvent(fill_stream_.get(), window_free_[b].get(), 0));
@@ -1532,6 +1620,28 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                          DType::I32, {ops::kMoeExpertMaskWords})
                 : Tensor{};
     const bool helper_round = helper_ && chunk.lane < 0;
+    if (helper_prefill) {
+        // Every token of the sub-chunk goes to the helper with its helper-owned routes (nearly
+        // every token has one), in the form the profile fixes: BF16 activations, or E4M3 codes
+        // and FP32 row scales quantized once here.
+        Tensor routes(helper_view_.prefill_routes, DType::I64, {ops::kMoeTopK, tokens});
+        ops::moe_expert_prefill_routes(s.expert_ids, s.route_weights, eligible, routes, stream_);
+        const bool a8 = profile == ops::MoeActivationProfile::A8;
+        const ExpertPrefillShape shape{.request              = request,
+                                       .layer                = static_cast<std::uint32_t>(layer),
+                                       .tokens               = static_cast<std::uint32_t>(tokens),
+                                       .activation_row_bytes = a8 ? kHidden * std::size_t{1}
+                                                                  : kHidden * sizeof(std::uint16_t),
+                                       .row_scales           = a8};
+        if (a8) {
+            Tensor codes(helper_view_.prefill_codes, DType::FP8_E4M3FN, {kHidden, tokens});
+            Tensor scales(helper_view_.prefill_scales, DType::FP32, {tokens});
+            ops::moe_activation_quantize(x, codes, scales, stream_);
+            helper_->submit_prefill(shape, codes.data, scales.data, routes.data);
+        } else {
+            helper_->submit_prefill(shape, x.data, nullptr, routes.data);
+        }
+    }
     if (helper_round) {
         Tensor map(helper_view_.compact_map, DType::I32, {tokens});
         Tensor count(helper_view_.compact_count, DType::I32, {1});
@@ -1601,16 +1711,18 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     const ops::MoeExpertsDeferral deferral{.slots = slots, .ready = filled_.get()};
     Tensor y = columns(chunk_.block_output, kHidden, tokens);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_round) {
-        Tensor partial(helper_view_.local_partial, DType::FP32, {kHidden, tokens});
+    if (helper_round || helper_prefill) {
+        Tensor partial = helper_round
+                             ? Tensor(helper_view_.local_partial, DType::FP32, {kHidden, tokens})
+                             : Tensor(helper_view_.prefill_partial[request % kExpertPrefillRing],
+                                      DType::FP32, {kHidden, tokens});
         ops::moe_experts_local_partial(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
-                                       ops::MoeActivationProfile::A16, eligible, partial, work_,
-                                       stream_, &deferral);
+                                       profile, eligible, partial, work_, stream_, &deferral);
     } else
 #endif
     {
-        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
-                         ops::MoeActivationProfile::A16, y, work_, stream_, &deferral);
+        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, profile, y, work_,
+                         stream_, &deferral);
     }
     if (next) {
         // The span's last readers (this moe_experts and, earlier on the fill stream, the admitted
@@ -1623,6 +1735,8 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     }
     ops::moe_expert_cache_commit(expert_table_, fill_table_, layer, stream_);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // The helper's partial is collected and joined by moe_join_prefill.
+    if (helper_prefill) { return; }
     if (helper_round) {
         expert_mailbox_cuda_acquire(helper_view_.mailbox, static_cast<std::uint32_t>(layer),
                                     helper_view_.compact_count, helper_view_.remote_partial,
@@ -1637,6 +1751,27 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request) {
+    const std::int32_t tokens = chunk.tokens();
+    const bool a8             = options_.prefill_activation == ops::MoeActivationProfile::A8;
+    helper_->collect_prefill(
+        {.request              = request,
+         .layer                = static_cast<std::uint32_t>(layer),
+         .tokens               = static_cast<std::uint32_t>(tokens),
+         .activation_row_bytes = a8 ? kHidden * std::size_t{1} : kHidden * sizeof(std::uint16_t),
+         .row_scales           = a8},
+        helper_view_.prefill_remote);
+    const std::size_t entry = request % kExpertPrefillRing;
+    const Tensor partial(helper_view_.prefill_partial[entry], DType::FP32, {kHidden, tokens});
+    const Tensor remote(helper_view_.prefill_remote, DType::BF16, {kHidden, tokens});
+    Tensor y           = columns(chunk_.block_output, kHidden, tokens);
+    Tensor write_scale = Tensor(helper_view_.prefill_write_scale[entry], DType::FP32,
+                                {ops::kHyperConnectionStreams, tokens});
+    Tensor residual    = residual_columns(chunk);
+    ops::moe_expert_prefill_join(partial, remote, y, stream_);
+    ops::hyper_connection_inject(residual, y, write_scale, residual, stream_);
+}
+
 void Forward::drain_helper_round() {
     const auto original = std::current_exception();
     helper_->cancel_and_drain();

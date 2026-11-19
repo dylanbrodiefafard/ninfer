@@ -42,6 +42,22 @@ __global__ void acquire(ExpertMailboxView view, std::uint32_t layer, const std::
     if (valid) { copy_bytes(partial, view.slots[layer].partial, *count * kExpertPartialBytes); }
 }
 
+// One thread each. The ticket is formed on the device: the round's control sequence lives in
+// mapped memory that only the device alias of the view can dereference.
+__global__ void prefill_publish(ExpertPrefillView view, std::uint32_t request, std::uint32_t layer,
+                                std::uint32_t tokens) {
+    expert_wire_cuda::publish_prefill_request(
+        view, request % kExpertPrefillRing, layer, tokens,
+        expert_prefill_ticket(view.control->sequence, request));
+}
+
+__global__ void prefill_acquire(ExpertPrefillView view, std::uint32_t request, std::uint32_t layer,
+                                std::uint32_t tokens) {
+    expert_wire_cuda::acquire_prefill_response(
+        view, request % kExpertPrefillRing, layer, tokens,
+        expert_prefill_ticket(view.control->sequence, request));
+}
+
 void checked_launch() {
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) {
@@ -52,6 +68,20 @@ void checked_launch() {
 void check_layer(std::uint32_t layer) {
     if (layer >= kExpertMailboxLayers) {
         throw std::invalid_argument("expert mailbox layer exceeds 47");
+    }
+}
+
+void check_prefill(const ExpertPrefillView& view, const ExpertPrefillShape& shape) {
+    check_layer(shape.layer);
+    if (shape.tokens == 0 || shape.tokens > view.capacity ||
+        shape.request >= kExpertPrefillMaxRequests) {
+        throw std::invalid_argument("expert mailbox prefill request shape out of range");
+    }
+}
+
+void checked_copy(cudaError_t status) {
+    if (status != cudaSuccess) {
+        throw HipError(std::string("expert mailbox CUDA copy: ") + cudaGetErrorString(status));
     }
 }
 } // namespace
@@ -69,5 +99,36 @@ void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
     check_layer(layer);
     acquire<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(view, layer, count, partial);
     checked_launch();
+}
+
+void expert_mailbox_cuda_prefill_publish(ExpertPrefillView view, const ExpertPrefillShape& shape,
+                                         const void* activations, const void* scales,
+                                         const void* routes, void* stream) {
+    check_prefill(view, shape);
+    const auto queue  = static_cast<cudaStream_t>(stream);
+    const auto& entry = view.slots[shape.request % kExpertPrefillRing];
+    checked_copy(cudaMemcpyAsync(entry.host_activations, activations,
+                                 shape.tokens * shape.activation_row_bytes, cudaMemcpyDeviceToHost,
+                                 queue));
+    if (shape.row_scales) {
+        checked_copy(cudaMemcpyAsync(entry.host_scales, scales,
+                                     shape.tokens * kExpertPrefillScaleBytes,
+                                     cudaMemcpyDeviceToHost, queue));
+    }
+    checked_copy(cudaMemcpyAsync(entry.host_routes, routes, shape.tokens * kExpertPrefillRouteBytes,
+                                 cudaMemcpyDeviceToHost, queue));
+    prefill_publish<<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens);
+    checked_launch();
+}
+
+void expert_mailbox_cuda_prefill_acquire(ExpertPrefillView view, const ExpertPrefillShape& shape,
+                                         void* result, void* stream) {
+    check_prefill(view, shape);
+    const auto queue = static_cast<cudaStream_t>(stream);
+    prefill_acquire<<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens);
+    checked_launch();
+    checked_copy(cudaMemcpyAsync(result, view.slots[shape.request % kExpertPrefillRing].host_result,
+                                 shape.tokens * kExpertPrefillResultBytes, cudaMemcpyHostToDevice,
+                                 queue));
 }
 } // namespace ninfer

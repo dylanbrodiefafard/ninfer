@@ -14,6 +14,33 @@ inline constexpr std::size_t kExpertMetadataBytes      = 80;
 inline constexpr std::size_t kExpertPartialBytes       = 10240;
 inline constexpr std::uint64_t kExpertLayerDeadlineNs  = 5'000'000'000ULL;
 
+// Prefill link: one ring of kExpertPrefillRing request/response entries, shared by every layer
+// and sub-chunk of a prefill round. A request is named by its round-local index k; entry k % 2
+// is reused by request k + 2, which the producer publishes only after the response of request k
+// was consumed (the schedule in docs/maintainer/qwen3.8-flash-next-expert-helper.md, 11.2).
+// Its payload per token is 5120 BF16 activation bytes (or 2560 E4M3 code bytes plus a 4-byte row
+// scale) and 80 route bytes; the response is 5120 BF16 bytes.
+inline constexpr std::uint32_t kExpertPrefillRing      = 2;
+inline constexpr std::size_t kExpertPrefillRouteBytes  = 80;
+inline constexpr std::size_t kExpertPrefillResultBytes = 5120;
+inline constexpr std::size_t kExpertPrefillScaleBytes  = 4;
+inline constexpr std::uint64_t kExpertPrefillWaitNs    = 30'000'000'000ULL;
+inline constexpr std::uint64_t kExpertPrefillRoundNs   = 300'000'000'000ULL;
+// Request indices of one prefill round fit the low 20 bits of its tickets.
+inline constexpr std::uint32_t kExpertPrefillMaxRequests = (1U << 20) - 1;
+
+// The header sequence that publishes request `request` of the round whose control sequence is
+// `round`. Distinct across requests and rounds, so a stale ring entry never matches.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#    define NINFER_WIRE_HOST_DEVICE __host__ __device__
+#else
+#    define NINFER_WIRE_HOST_DEVICE
+#endif
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
+expert_prefill_ticket(std::uint64_t round, std::uint32_t request) noexcept {
+    return (round << 20) | (static_cast<std::uint64_t>(request) + 1);
+}
+
 enum class ExpertWireStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3 };
 enum class ExpertWireError : std::uint32_t { None, Cancelled, Deadline, Protocol, Helper, Runtime };
 enum class ExpertWireSide : std::uint32_t { Cuda = 1, Hip = 2, Host = 3 };
@@ -70,12 +97,43 @@ struct ExpertMailboxSlot {
     void* host_partial     = nullptr;
 };
 
-struct ExpertMailboxView {
+// One prefill ring entry. Request planes: `activations` holds BF16 [n,2560] (A16) or E4M3 codes
+// [n,2560] (A8), `scales` the FP32 row scales [n] (A8 only), `routes` the n x 10 helper route
+// entries (I32 expert, FP32 weight); `result` receives BF16 [n,2560]. CUDA and HIP aliases address
+// the same pinned memory; the host_* CPU aliases are only for DMA enqueue, never kernel
+// dereference.
+struct ExpertPrefillSlot {
+    ExpertWireHeader* request;
+    ExpertWireHeader* response;
+    void* activations;
+    void* scales;
+    void* routes;
+    void* result;
+    void* host_activations = nullptr;
+    void* host_scales      = nullptr;
+    void* host_routes      = nullptr;
+    void* host_result      = nullptr;
+};
+
+// The control, cancellation and failure lines both rings share. `failure` is the calling side's
+// own record and `peer_failure` the other side's.
+struct ExpertWireLines {
     ExpertWireControl* control;
     ExpertWireCancellation* cancellation;
     ExpertWireFailure* failure;
     ExpertWireFailure* peer_failure;
+};
+
+// Decode ring: one slot per layer. Passed by value to kernels, so it must stay below the kernel
+// argument limit; the prefill ring has its own view.
+struct ExpertMailboxView : ExpertWireLines {
     ExpertMailboxSlot slots[kExpertMailboxLayers];
+    std::uint32_t capacity;
+};
+
+// Prefill ring and its shared lines; capacity is the tokens per ring entry (0: no ring).
+struct ExpertPrefillView : ExpertWireLines {
+    ExpertPrefillSlot slots[kExpertPrefillRing];
     std::uint32_t capacity;
 };
 } // namespace ninfer

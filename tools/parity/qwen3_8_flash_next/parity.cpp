@@ -88,6 +88,9 @@ Options:
   --window-min-tokens N  narrowest super-chunk that streams through the windows (default 512)
   --expert-staging on|off  predictive expert staging of decode and verification rounds (default
                        on); it changes when records cross PCIe, never a result
+  --prefill-activation A16|A8  routed-expert activation profile of prefill (default A16); with
+                       --expert-helper-pci it also sets the link form (A8 sends E4M3 codes and row
+                       scales). Decode and verification stay A16. Not for lanes-bench (the Engine)
   --calib-counts PATH  CUDA-only cache warm-start '<i8' .npy [48,512] counts
                       helper mode uses its compiled profile; trace modes are CUDA-only
   --kv-format F        QSA state format: nvfp4 (default) or bf16
@@ -178,10 +181,11 @@ struct Options {
     std::int32_t context       = 0;
     std::int32_t budget        = 512;
     // Expert-cache MiB; negative sizes the cache from free device memory.
-    std::int64_t expert_cache_mib    = -1;
-    double window                    = 1.0;
-    std::int32_t window_min_tokens   = 512;
-    fn::ExpertStaging expert_staging = fn::ExpertStaging::Enabled;
+    std::int64_t expert_cache_mib                        = -1;
+    double window                                        = 1.0;
+    std::int32_t window_min_tokens                       = 512;
+    fn::ExpertStaging expert_staging                     = fn::ExpertStaging::Enabled;
+    ninfer::ops::MoeActivationProfile prefill_activation = ninfer::ops::MoeActivationProfile::A16;
     std::filesystem::path calib_counts;
     ninfer::ops::QsaKvFormat kv_format = ninfer::ops::QsaKvFormat::NVFP4G16;
     // Lane modes: the batch sizes (lanes-check) or concurrencies (lanes-bench).
@@ -304,6 +308,13 @@ Options parse(std::span<char*> args) {
             }
         } else if (flag == "--window-min-tokens") {
             options.window_min_tokens = parse_int(value(), flag);
+        } else if (flag == "--prefill-activation") {
+            const std::string_view profile = value();
+            if (profile != "A16" && profile != "A8") {
+                throw std::invalid_argument("--prefill-activation: A16 or A8");
+            }
+            options.prefill_activation = profile == "A8" ? ninfer::ops::MoeActivationProfile::A8
+                                                         : ninfer::ops::MoeActivationProfile::A16;
         } else if (flag == "--expert-staging") {
             const std::string_view staging = value();
             if (staging != "on" && staging != "off") {
@@ -544,8 +555,9 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
                 .trace_verify_routes =
                     options.lanes_trace_mode &&
                     options.speculative.backend != ninfer::SpeculativeBackend::None,
-                .window_min_tokens = options.window_min_tokens,
-                .expert_staging    = options.expert_staging,
+                .window_min_tokens  = options.window_min_tokens,
+                .expert_staging     = options.expert_staging,
+                .prefill_activation = options.prefill_activation,
             },
         .speculative          = options.speculative,
         .expert_window_layers = options.window,

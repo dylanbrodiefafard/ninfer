@@ -107,10 +107,12 @@ proposal head. Complete retained, RAM and SSD continuations include its cyclic d
 pending features and calibration; live suspension also preserves request statistics. It rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
 sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201
-R9700 in an opt-in HIP-enabled build for immutable decode/verification expert placement only.
-The NVIDIA primary retains routing, shared experts, drafting, all prefill and all request/KV
-state. In helper mode the primary's fixed expert slots hold a pinned hot set, its flex slots only
-the tail, and prefill streams no windows (records outside them are read from mapped host memory).
+R9700 in an opt-in HIP-enabled build for immutable expert placement in decode, verification and
+prefill. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state.
+In helper mode the primary's fixed expert slots hold a pinned hot set, its flex slots only the
+tail, and prefill streams no windows: each prefill sub-chunk of at most 4,096 tokens sends its
+helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return), overlapped with the
+primary's work on the next sub-chunk, while the tail is read from mapped host memory.
 Helper completion joins settled rounds; failures poison execution without fallback.
 Compiled routing counts are placement policy, not artifact metadata or continuation state.
 Helper-enabled inference/performance qualification remains pending; default execution is unchanged.

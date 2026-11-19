@@ -11,14 +11,14 @@ __device__ std::uint64_t load(const std::uint64_t* p) {
     return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-__device__ bool failed(ExpertMailboxView view) {
+__device__ bool failed(ExpertWireLines view) {
     return __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.failure->code),
                              __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0 ||
            __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.peer_failure->code),
                              __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0;
 }
 
-__device__ void fail(ExpertMailboxView view, std::uint32_t layer, ExpertWireError code) {
+__device__ void fail(ExpertWireLines view, std::uint32_t layer, ExpertWireError code) {
     // One HIP stream, one leader per serialized kernel; never RMW a CUDA/CPU-owned line.
     // Fatal causes, including a seal timeout, supersede only benign cancellation records.
     const auto own = static_cast<ExpertWireError>(
@@ -42,7 +42,7 @@ __device__ void fail(ExpertMailboxView view, std::uint32_t layer, ExpertWireErro
     }
 }
 
-__device__ bool cancelled(ExpertMailboxView view) {
+__device__ bool cancelled(ExpertWireLines view) {
     return load(&view.cancellation->sequence) == view.control->sequence || failed(view);
 }
 
@@ -150,6 +150,63 @@ __global__ void export_packet(ExpertMailboxView view, std::uint32_t layer, const
     }
 }
 
+// One thread. Bounded wait for prefill request `request`, then *count = tokens when the request is
+// the expected well-formed Work packet and 0 after any wait failure or latched error. The wall
+// clock has the constant frequency queried by the host.
+__global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t request,
+                                      std::uint32_t layer, std::uint32_t tokens,
+                                      std::uint32_t* count, std::uint64_t deadline_ticks) {
+    const auto* header = view.slots[request % kExpertPrefillRing].request;
+    const auto ticket  = expert_prefill_ticket(view.control->sequence, request);
+    const auto start   = static_cast<std::uint64_t>(wall_clock64());
+    bool valid         = true;
+    while (load(&header->sequence) != ticket) {
+        if (cancelled(view)) {
+            fail(view, layer, ExpertWireError::Cancelled);
+            valid = false;
+            break;
+        }
+        if (static_cast<std::uint64_t>(wall_clock64()) - start >= deadline_ticks) {
+            fail(view, layer, ExpertWireError::Deadline);
+            valid = false;
+            break;
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+    if (valid && cancelled(view)) {
+        fail(view, layer, ExpertWireError::Cancelled);
+        valid = false;
+    }
+    if (valid && (header->version != kExpertWireVersion || header->layer != layer ||
+                  header->tokens != tokens || header->compact_tokens != tokens ||
+                  header->status != ExpertWireStatus::Work)) {
+        fail(view, layer, ExpertWireError::Protocol);
+        valid = false;
+    }
+    *count = valid ? tokens : 0;
+}
+
+// One thread, after the response payload's DMA completed in stream order. A failed round
+// publishes a Failed header so the waiting CUDA side stops instead of timing out.
+__global__ void prefill_export_packet(ExpertPrefillView view, std::uint32_t request,
+                                      std::uint32_t layer, std::uint32_t tokens,
+                                      const std::uint32_t* count) {
+    auto* header = view.slots[request % kExpertPrefillRing].response;
+    __threadfence_system();
+    if (load(&view.cancellation->sequence) == view.control->sequence) {
+        fail(view, layer, ExpertWireError::Cancelled);
+    }
+    header->version        = kExpertWireVersion;
+    header->layer          = layer;
+    header->tokens         = tokens;
+    header->compact_tokens = tokens;
+    header->status = (failed(view) || *count != tokens) ? ExpertWireStatus::Failed
+                                                        : ExpertWireStatus::Work;
+    __threadfence_system();
+    __hip_atomic_store(&header->sequence, expert_prefill_ticket(view.control->sequence, request),
+                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 // One CTA, independent lanes zip at most 480 metadata fields. No barriers/shared memory;
 // each destination U64 is written exactly once. Inputs are U32 aligned, output U64 aligned.
 __global__ void interleave(const std::uint32_t* first, const std::uint32_t* second,
@@ -228,6 +285,47 @@ void expert_mailbox_hip_export(ExpertMailboxView view, std::uint32_t layer, cons
     export_packet<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(view, layer, partial,
                                                                          count, tokens);
     check(hipGetLastError(), "export launch");
+}
+
+void expert_mailbox_hip_prefill_import(ExpertPrefillView view, const ExpertPrefillShape& shape,
+                                       void* activations, void* scales, void* routes,
+                                       std::uint32_t* count, const HipStream& stream) {
+    stream.bind();
+    if (shape.tokens == 0 || shape.tokens > view.capacity || shape.layer >= kExpertMailboxLayers ||
+        shape.request >= kExpertPrefillMaxRequests) {
+        throw std::invalid_argument("expert HIP mailbox prefill shape out of range");
+    }
+    int device = 0, khz = 0;
+    check(hipGetDevice(&device), "current device");
+    check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device), "wall clock rate");
+    if (khz <= 0) { throw HipError("expert helper has no constant wall clock"); }
+    const auto ticks = static_cast<std::uint64_t>(khz) * (kExpertPrefillWaitNs / 1'000'000);
+    prefill_import_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
+        view, shape.request, shape.layer, shape.tokens, count, ticks);
+    check(hipGetLastError(), "prefill import launch");
+    const auto& entry = view.slots[shape.request % kExpertPrefillRing];
+    hip_copy_to_device(activations, entry.host_activations,
+                       shape.tokens * shape.activation_row_bytes, stream);
+    if (shape.row_scales) {
+        hip_copy_to_device(scales, entry.host_scales, shape.tokens * kExpertPrefillScaleBytes,
+                           stream);
+    }
+    hip_copy_to_device(routes, entry.host_routes, shape.tokens * kExpertPrefillRouteBytes, stream);
+}
+
+void expert_mailbox_hip_prefill_export(ExpertPrefillView view, const ExpertPrefillShape& shape,
+                                       const void* result, const std::uint32_t* count,
+                                       const HipStream& stream) {
+    stream.bind();
+    if (shape.tokens == 0 || shape.tokens > view.capacity || shape.layer >= kExpertMailboxLayers ||
+        shape.request >= kExpertPrefillMaxRequests) {
+        throw std::invalid_argument("expert HIP mailbox prefill shape out of range");
+    }
+    hip_copy_to_host(view.slots[shape.request % kExpertPrefillRing].host_result, result,
+                     shape.tokens * kExpertPrefillResultBytes, stream);
+    prefill_export_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
+        view, shape.request, shape.layer, shape.tokens, count);
+    check(hipGetLastError(), "prefill export launch");
 }
 
 void expert_mailbox_hip_interleave(const void* first, const void* second, void* pairs,

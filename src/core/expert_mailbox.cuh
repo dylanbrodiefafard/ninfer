@@ -15,7 +15,7 @@ __device__ inline std::uint64_t now_ns() {
     return result;
 }
 
-__device__ inline void fail(ExpertMailboxView view, std::uint32_t layer, ExpertWireError code) {
+__device__ inline void fail(ExpertWireLines view, std::uint32_t layer, ExpertWireError code) {
     // One CUDA stream, one leader per serialized kernel: this line has a single writer.
     // Cancellation is drain control, not a fatal diagnosis. A later fatal cause may replace
     // cancellation on this side; peer records are never written and fatal records stay sticky.
@@ -33,7 +33,7 @@ __device__ inline void fail(ExpertMailboxView view, std::uint32_t layer, ExpertW
     }
 }
 
-__device__ inline bool cancelled(ExpertMailboxView view) {
+__device__ inline bool cancelled(ExpertWireLines view) {
     return Sequence(view.cancellation->sequence).load(cuda::memory_order_acquire) ==
                view.control->sequence ||
            Error(view.failure->code).load(cuda::memory_order_acquire) != ExpertWireError::None ||
@@ -117,5 +117,48 @@ __device__ inline bool acquire_response(ExpertMailboxView view, std::uint32_t la
         return false;
     }
     return true;
+}
+
+// One thread. Release-publishes prefill request `shape.request` after its payload DMA completed
+// in stream order.
+__device__ inline void publish_prefill_request(ExpertPrefillView view, std::uint32_t entry,
+                                               std::uint32_t layer, std::uint32_t tokens,
+                                               std::uint64_t ticket) {
+    __threadfence_system();
+    auto* header           = view.slots[entry].request;
+    header->version        = kExpertWireVersion;
+    header->layer          = layer;
+    header->tokens         = tokens;
+    header->compact_tokens = tokens;
+    const bool stop        = cancelled(view);
+    if (stop) { fail(view, layer, ExpertWireError::Cancelled); }
+    header->status = stop ? ExpertWireStatus::Failed : ExpertWireStatus::Work;
+    Sequence(header->sequence).store(ticket, cuda::memory_order_release);
+}
+
+// One thread. Bounded wait for the response of the prefill request named by `ticket`.
+__device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uint32_t entry,
+                                                std::uint32_t layer, std::uint32_t tokens,
+                                                std::uint64_t ticket) {
+    const std::uint64_t start = now_ns();
+    auto* header              = view.slots[entry].response;
+    while (Sequence(header->sequence).load(cuda::memory_order_acquire) != ticket) {
+        if (cancelled(view)) {
+            fail(view, layer, ExpertWireError::Cancelled);
+            return;
+        }
+        if (now_ns() - start >= kExpertPrefillWaitNs) {
+            fail(view, layer, ExpertWireError::Deadline);
+            return;
+        }
+        __nanosleep(256);
+    }
+    if (cancelled(view)) {
+        fail(view, layer, ExpertWireError::Cancelled);
+    } else if (header->version != kExpertWireVersion || header->layer != layer ||
+               header->tokens != tokens || header->compact_tokens != tokens ||
+               header->status != ExpertWireStatus::Work) {
+        fail(view, layer, ExpertWireError::Protocol);
+    }
 }
 } // namespace ninfer::expert_wire_cuda
