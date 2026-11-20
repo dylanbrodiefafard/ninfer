@@ -1688,10 +1688,10 @@ the R9700 helper; decode and verification rounds stay A16 with FP32 contribution
 default. A8 prefills faster: with the helper, 1.13x / 1.14x over A16 at 16K / 64K (bench below).
 But in the product configuration, helper on, it costs 0.7 points of top-1 against A16 on the same
 build (0.9550 against 0.9618) and 8% mean KL. The first panel, which led to approving A8, was more
-favourable; the re-run below is the evidence for keeping it opt-in. Open question: why the
-helper-on A8 path loses more top-1 than the 5090-only one (0.68 against 0.15 points), when both
-cards apply the same activation codec and contribution profile; the R9700's A8 grouped route
-(`moe_helper_experts`) is the place to look.
+favourable; the re-run below is the evidence for keeping it opt-in. The helper-on panel's larger
+top-1 loss (0.68 against 0.15 points helper off) is not a helper defect (evidence below). Whether
+A8 becomes the default is a product choice between 13-15% faster helper-on prefill and about 8%
+higher mean prefill KL.
 
 Evidence:
 
@@ -1730,6 +1730,21 @@ Evidence:
   baseline 7,413 / 7,864, A16 7,431 / 7,924 (1.00x / 1.01x), A8 8,363 / 9,046 (1.13x / 1.15x).
   Off, the streaming windows bound prefill, so the faster down and merge show only partly; on,
   the R9700 side bounds it and A8 pays through the halved activation link bytes.
+- **Helper-on A8 accuracy is not a helper defect (2026-11-20).** Both cards apply one A8 rule:
+  per-row FP32 scale max|x| / 448 (token rows of 2560 for gate/up, (token, expert) rows of 640 for
+  the down input), E4M3FN round to nearest even with saturation to 448 and kept subnormals, block
+  partials of exact E4M3 products summed in FP32 and scaled per weight block, contributions
+  stored once in BF16. The gate/up codes are quantized once on the 5090 and sent to the R9700.
+  Against the FP64 oracle evaluated on the A8-represented activations (the represented-A8 control
+  of both Op tests), the per-route relative L2 is 0.9-1.4e-3 on the R9700
+  (`ninfer_moe_helper_experts_test`, T = 49..16,384) and 1.6-2.3e-3 on the 5090
+  (`ninfer_moe_experts_test`); against the BF16-input oracle both are 3.9-4.5e-2, the profile's
+  own E4M3 error. On the R9700, FP8 WMMA takes E4M3 subnormal inputs exactly and sums 16 products
+  to within 2.5e-7 of their absolute sum. On the panel, A8's mean-KL cost over A16 is the same
+  helper off and on (+0.0011 / +0.0013), and the helper-on top-1 difference is not significant:
+  33 positions only A16 gets right against 19 only A8 gets right (McNemar p = 0.07), about 14 of
+  2,044 positions net. Pairwise, OFF against ON is at the route floor for both profiles (A16
+  0.0129, A8 0.0148).
 
 ## Lane-batched decode (2026-11-15)
 
