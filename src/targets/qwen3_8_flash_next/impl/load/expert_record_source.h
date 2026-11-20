@@ -58,18 +58,23 @@ public:
     }
 
     /**
-     * Reads every record once, sequentially with direct I/O through four pinned 64 MiB bounce
-     * buffers, and passes each chunk to sink on a worker thread while the next chunk is read.
+     * Reads every record once, sequentially with direct I/O through the four caller-owned
+     * buffers (Reader::StreamBuffers: 4096-aligned, equal size, at least one record plus 4096
+     * bytes), and passes each chunk to sink on a worker thread while the next chunk is read.
      * Chunks may run concurrently with each other, so the sink must be safe to call
      * concurrently; each call must finish every access to the chunk's bytes before it returns,
-     * because the buffer is refilled afterwards. A sink exception ends the pass and propagates
-     * after the running chunks finish. Chunks arrive in file order within a codec; the NVFP4
-     * tensor precedes the F3 tensor.
+     * also when it throws, because the buffer is refilled afterwards. A sink exception ends the
+     * pass and propagates after the running chunks finish. Chunks arrive in file order within a
+     * codec; the NVFP4 tensor precedes the F3 tensor.
      *
      * A non-null progress callback receives phase "experts" with the record bytes delivered so
      * far and the total, from the calling thread. Throws artifact::ArtifactError when a tensor's
      * size differs from its codec count or the file cannot be read.
      */
+    void stream(const Sink& sink, const artifact::LoadProgress* progress,
+                const artifact::Reader::StreamBuffers& buffers) const;
+
+    // stream() through the production bounce buffers: four pinned 64 MiB buffers.
     void stream(const Sink& sink, const artifact::LoadProgress* progress) const;
 
 private:

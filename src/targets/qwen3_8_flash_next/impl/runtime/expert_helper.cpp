@@ -317,8 +317,9 @@ void ExpertHelper::finish_upload() {
     const ExpertHelperUploadStats upload = impl_->uploader->finish();
     impl_->uploader.reset();
     impl_->records_uploaded = true;
-    std::fprintf(stderr, "expert-helper upload records=%zu bytes=%zu seconds=%.3f checksum=ok\n",
-                 upload.records, upload.bytes, upload.seconds);
+    std::fprintf(
+        stderr, "expert-helper upload records=%zu bytes=%zu record-pass-seconds=%.3f checksum=ok\n",
+        upload.records, upload.bytes, upload.elapsed_seconds);
 }
 
 std::uint64_t ExpertHelper::begin_round(std::uint32_t tokens) {

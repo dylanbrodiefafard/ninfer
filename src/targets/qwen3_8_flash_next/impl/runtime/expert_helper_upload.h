@@ -12,7 +12,10 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 struct ExpertHelperUploadStats {
     std::size_t bytes = 0, records = 0;
-    double seconds = 0;
+    // Wall time from the uploader's construction to the end of finish(): the whole record pass
+    // the caller ran in between (reading, other destinations and waiting included), not the
+    // transfer time of these records alone.
+    double elapsed_seconds = 0;
 };
 
 /**

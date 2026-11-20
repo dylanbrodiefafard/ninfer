@@ -106,6 +106,10 @@ ninfer_add_test(ninfer_flash_next_kv_tiers_test
 target_include_directories(ninfer_flash_next_kv_tiers_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 # Pins about 1 GB of host memory and reads it from the GPU.
+# Streams synthetic records from a temporary artifact through caller-owned buffers; needs no GPU.
+ninfer_add_test(ninfer_flash_next_expert_record_source_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_record_source.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
 ninfer_add_test(ninfer_flash_next_expert_residency_test
   SOURCES targets/qwen3_8_flash_next/test_expert_residency.cpp
   LIBRARIES ninfer_qwen3_8_flash_next ninfer_ops)

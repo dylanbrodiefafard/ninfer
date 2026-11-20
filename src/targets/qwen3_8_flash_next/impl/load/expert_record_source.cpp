@@ -28,6 +28,12 @@ ExpertRecordSource::ExpertRecordSource(std::filesystem::path artifact,
 }
 
 void ExpertRecordSource::stream(const Sink& sink, const artifact::LoadProgress* progress) const {
+    artifact::PinnedReadBuffers staging;
+    stream(sink, progress, staging.views());
+}
+
+void ExpertRecordSource::stream(const Sink& sink, const artifact::LoadProgress* progress,
+                                const artifact::Reader::StreamBuffers& buffers) const {
     // A record tensor holds the experts of its codec in layer-major order, so each streamed chunk
     // of whole records maps onto consecutive entries of that codec's slice of the codec map.
     std::array<std::vector<std::int32_t>, ops::kMoeCacheCodecTags> experts;
@@ -45,7 +51,6 @@ void ExpertRecordSource::stream(const Sink& sink, const artifact::LoadProgress* 
     const artifact::Reader reader(artifact_);
     const bool report = progress != nullptr && progress->callback;
     std::atomic<std::uint64_t> delivered{0};
-    artifact::PinnedReadBuffers staging;
     for (std::size_t tag = 0; tag < experts.size(); ++tag) {
         if (ranges_[tag].bytes == 0) { continue; }
         const std::size_t bytes_per_record = record_bytes(tag);
@@ -68,7 +73,7 @@ void ExpertRecordSource::stream(const Sink& sink, const artifact::LoadProgress* 
             }
             return [work = std::make_shared<std::future<void>>(std::move(work))] { work->get(); };
         };
-        static_cast<void>(reader.stream(ranges_[tag], staging.views(), consume, bytes_per_record));
+        static_cast<void>(reader.stream(ranges_[tag], buffers, consume, bytes_per_record));
     }
     if (report) { progress->callback("experts", delivered.load(std::memory_order_relaxed), total); }
 }

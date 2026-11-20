@@ -36,6 +36,12 @@ struct ExpertHelperPlacement {
     bool full_coverage = false; // T is empty: P and H hold every record
     [[nodiscard]] ExpertPlacementTier tier(std::size_t index) const;
     [[nodiscard]] bool helper_owns(std::size_t index) const;
+    // Checks the invariant every consumer of the tiers rests on, for the codec map the placement
+    // was planned from: P, H and T are disjoint and cover all 24,576 records (P inside the 5090's
+    // local set), primary_slot names each P record's slot of its codec exactly once and no other
+    // record's, the admission mask is exactly the F3 records of T, and the per-tier counts match.
+    // Throws std::logic_error naming the first violation.
+    void validate(std::span<const ops::MoeExpertCodec> codecs) const;
 };
 
 // Exact three-tier static placement from fixed (never flex) capacity. Counts and codecs are

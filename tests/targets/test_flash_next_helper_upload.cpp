@@ -67,9 +67,41 @@ int main() {
             bad.add(0, uploads.front().source, 1);
         } catch (const std::invalid_argument&) { invalid = true; }
         if (!invalid) { throw std::runtime_error("helper upload accepted misaligned record"); }
-        std::printf("upload records=%zu bytes=%zu staging=2x%zu seconds=%.6f checksum=ok "
+        // Repeated ordinal, overlapping destinations and a missing record are all rejected.
+        const auto rejects = [&](auto&& body) {
+            try {
+                body();
+            } catch (const std::invalid_argument&) {
+                return true;
+            } catch (const std::logic_error&) { return true; }
+            return false;
+        };
+        if (!rejects([&] {
+                ExpertHelperUploader repeated(destination, stream, 2);
+                repeated.add(0, uploads[0].source, 0);
+                repeated.add(0, uploads[0].source, 0);
+            })) {
+            throw std::runtime_error("helper upload accepted a repeated record");
+        }
+        if (!rejects([&] {
+                ExpertHelperUploader overlap(destination, stream, 2);
+                overlap.add(0, uploads[0].source, 0);
+                overlap.add(1, uploads[0].source, 256);
+                static_cast<void>(overlap.finish());
+            })) {
+            throw std::runtime_error("helper upload accepted overlapping destinations");
+        }
+        if (!rejects([&] {
+                ExpertHelperUploader missing(destination, stream, 2);
+                missing.add(0, uploads[0].source, 0);
+                static_cast<void>(missing.finish());
+            })) {
+            throw std::runtime_error("helper upload finished with a missing record");
+        }
+        std::printf("upload records=%zu bytes=%zu staging=2x%zu elapsed=%.6f checksum=ok "
                     "exact-readback=ok untouched-gaps=ok\n",
-                    result.records, result.bytes, kHelperUploadStagingBytes, result.seconds);
+                    result.records, result.bytes, kHelperUploadStagingBytes,
+                    result.elapsed_seconds);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

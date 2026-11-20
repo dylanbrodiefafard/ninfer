@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <memory>
@@ -554,6 +555,30 @@ ModelPlan bind_model(artifact::Binder& binder) {
 }
 
 } // namespace
+
+const ExpertHostStore&
+LoadedModel::full_expert_store(const artifact::LoadProgress* progress) const {
+    std::call_once(full_store_once_, [&] {
+        auto store = std::make_unique<ExpertHostStore>(experts_->codecs(), kExpertHostChunkBytes);
+        std::atomic<std::size_t> written{0};
+        experts_->stream(
+            [&](std::span<const ExpertRecordView> chunk) {
+                for (const ExpertRecordView& record : chunk) {
+                    store->write_record(record.index / ops::kMoeExperts,
+                                        record.index % ops::kMoeExperts, record.bytes);
+                }
+                written.fetch_add(chunk.size(), std::memory_order_relaxed);
+            },
+            progress);
+        if (written.load() != experts_->codecs().size()) {
+            throw artifact::ArtifactError(
+                "the routed-record pass wrote " + std::to_string(written.load()) + " of " +
+                std::to_string(experts_->codecs().size()) + " records into the host store");
+        }
+        full_store_ = std::move(store);
+    });
+    return *full_store_;
+}
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress) {

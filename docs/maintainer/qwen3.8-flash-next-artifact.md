@@ -264,7 +264,7 @@ without changing it; the BF16 checkpoint's routed-expert tensors are never read.
 
 The optional startup-selected gfx1201 expert helper changes placement, not this artifact.
 `--expert-helper-pci` copies selected records, matrix scales and books byte-for-byte into an
-immutable helper bank, and the host keeps only the tail records neither device holds (Section 9). Its compiled
+immutable helper bank, and the host keeps only the tail records neither device holds (expert-helper document, 11.3). Its compiled
 CALIB routing profile is target-private performance policy, not weight metadata or an artifact
 object. There is no runtime placement JSON sidecar. Ownership is fixed for the Program lifetime,
 while primary cache residency may change. Helper PCI/placement does not enter the continuation

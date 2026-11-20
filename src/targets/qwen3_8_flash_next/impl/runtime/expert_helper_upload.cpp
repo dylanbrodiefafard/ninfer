@@ -87,7 +87,7 @@ ExpertHelperUploadStats ExpertHelperUploader::finish() {
             throw HipError("expert helper upload checksum mismatch at record " + std::to_string(i));
         }
     }
-    stats.seconds =
+    stats.elapsed_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
     return stats;
 }

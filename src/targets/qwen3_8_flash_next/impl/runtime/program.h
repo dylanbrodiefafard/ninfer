@@ -38,12 +38,18 @@
 
 namespace ninfer::targets::qwen3_8_flash_next {
 
-// What the startup record pass leaves on the host and in VRAM: the pinned host store holding the
-// records the 5090 reads through mapped memory (every record, or with an expert helper only the
-// tail) and, with a helper, the 5090's pinned fixed-slot pools filled with P (empty otherwise).
+// What the startup record pass leaves: the pinned host store the 5090 reads through mapped memory
+// and, with an expert helper, its pinned fixed-slot pools filled with P (empty otherwise). Without
+// a helper `shared` is the model's shared full store (`tail` is empty); with one the Program owns
+// `tail`, a store of only the tail records neither GPU holds, and `shared` is null.
 struct ExpertRecords {
-    ExpertHostStore store;
+    std::optional<ExpertHostStore> tail;
+    const ExpertHostStore* shared = nullptr;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> pinned_pools;
+
+    [[nodiscard]] ExpertHostStore& store() { return *tail; }
+
+    [[nodiscard]] const ExpertHostStore& host() const { return tail ? *tail : *shared; }
 };
 
 struct ProgramOptions {

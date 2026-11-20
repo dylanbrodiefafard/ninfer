@@ -841,13 +841,22 @@ extra host memory is 256 MiB plus the residue.
   its 50.3 GB store, which removes the page-cache copy of 55 GB; the helper configuration sends
   each record to one destination only. The record source reopens the artifact by path, so it
   outlives the `artifact::Reader` that bound the model.
-- Mirrors (`flash-next-helper-mirrors`) copy P-candidate or H records to the other card from the
-  host store; on this layout the mirror source must be the mirror domain kept in the store (add
-  those records to the kept set) or the R9700 bank itself, because H and P records no longer
-  have a host copy.
-- Verification: the existing bounded per-record checksum readback, extended to P slots and the
-  residue, against CPU checksums of the read file bytes. The reader itself is checked bytewise
-  against a buffered `pread` of both record tensors (`ninfer_artifact_direct_stream_real_test`).
+- A copy of P or H records to the other card (a mirror) cannot read them from the host store,
+  which holds only T: its source must be the mirror domain added to the store's kept set (host
+  cost equal to the mirror bytes) or the R9700 bank or the 5090 pools themselves.
+- Programs built one after another on one `LoadedModel` without a helper share the model's one
+  full store (`LoadedModel::full_expert_store`, filled by the first), so the 50 GB is read and
+  pinned once. A helper Program streams per Program, because its placement (fixed slots, helper
+  bank, tail) is its own.
+- Verification: H records are checked by the uploader (GPU per-record U64 checksum against the CPU
+  checksum of the bytes it staged, before readiness). P records (an H2D copy into a pinned pool)
+  and T records (a CPU copy into the store) are unchecked copies. After the pass the Program
+  checks that every placement tier received exactly its record count, that the store keeps
+  exactly T, and `ExpertHelperPlacement::validate` has already checked that P, H and T partition
+  the 24,576 records. The reader is checked bytewise against a buffered `pread` of both record
+  tensors (`ninfer_artifact_direct_stream_real_test`) and the chunk-to-record mapping by
+  `ninfer_flash_next_expert_record_source_test`. The startup line reports the whole record pass
+  as `record-pass-seconds`.
 - Load time: measure the host's native sequential read rate of the artifact. The VM's 2-minute
   read is a virtio `cache=none` figure, not a host one.
 
@@ -856,7 +865,7 @@ extra host memory is 256 MiB plus the residue.
 | Package | Deliverable | Verification |
 |---|---|---|
 | 8. Placement v2 and residue | P/H/T placement, pinned P region, T-only admission/flex (cache side done; windows off in helper mode), residue store (done with 9); AGENTS.md and plan contract wording | CPU placement oracle (exact masks/bytes at small KV and 1M/8 lanes); admission never evicts P; full-coverage case has no residue; decode exact versus §8's qualified helper build when T is empty |
-| 9. Streaming loader (built for routed records; GPU qualification pending) | `O_DIRECT` bounce-buffer reader, direct dispatch of every routed record to P/H/residue/store after placement | Exact record checksums on every destination; peak RSS and load time on the host |
+| 9. Streaming loader (built for routed records; GPU qualification pending) | `O_DIRECT` bounce-buffer reader, direct dispatch of every routed record to P/H/residue/store after placement | H-record checksums, per-tier record counts, placement partition check; peak RSS and load time on the host |
 | 10. Both-card prefill (built) | Forward prefill rounds, mailbox prefill transport, BF16-return variant of the grouped Op (owner: Op/kernel owner), window removal in helper mode | FP64 Op oracle for the BF16-return route; frozen OFF-versus-ON panel gate; prefill/decode state exactness, interruption and tiers; prefill tok/s at 1.7K, 16K and 64K tokens, ON versus OFF |
 
 Package 8 precedes 9 (the loader needs the masks). Package 10 can proceed in parallel with 9.

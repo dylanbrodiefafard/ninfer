@@ -133,6 +133,28 @@ void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t
     require(actual.helper_routes == helper_routes && actual.total_routes == total_routes);
     require(actual.full_coverage == expect_full &&
             (tail_counts == std::array<std::int32_t, 2>{}) == expect_full && used <= budget);
+    // The startup invariant check accepts every planned placement and rejects a corrupted one.
+    actual.validate(codecs);
+    {
+        auto bad = actual;
+        bad.admission_mask[0] ^= 1U; // flips the admission of record 0
+        bool rejected = false;
+        try {
+            bad.validate(codecs);
+        } catch (const std::logic_error&) { rejected = true; }
+        require(rejected);
+        bad               = actual;
+        const auto pinned = std::find_if(bad.primary_slot.begin(), bad.primary_slot.end(),
+                                         [](std::int32_t slot) { return slot >= 0; });
+        rejected          = pinned == bad.primary_slot.end();
+        if (!rejected) {
+            *pinned = bad.primary_counts[0] + bad.primary_counts[1]; // out of any pool
+            try {
+                bad.validate(codecs);
+            } catch (const std::logic_error&) { rejected = true; }
+        }
+        require(rejected);
+    }
     std::printf("placement budget=%zu fixed=%d/%d helper=%d/%d bytes=%zu full=%d exact=ok\n",
                 budget, fixed[0], fixed[1], helper_counts[0], helper_counts[1], used, expect_full);
 }
