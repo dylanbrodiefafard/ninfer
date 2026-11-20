@@ -9,8 +9,12 @@
 // (ops/moe_expert_record_reference.h). The oracle decodes each code (through the matrix's F3 book
 // or as E2M1) times its exact E4M3 scale, applies the FP32 matrix scales and evaluates the routed
 // SwiGLU sum in FP64 from the represented BF16 x and FP32 route weights; it does not quantize.
-// A8 calls take x as its E4M3 rows, made here by a host implementation of the shared A8 rule.
+// A8 calls take x as its E4M3 rows, made here by the shared host codec of the A8 rule
+// (ops/moe_a8_activation_reference.h), and their outputs are also checked against the same oracle
+// evaluated on the A8-represented activations, which isolates the route's conformance to the A8
+// profile from the profile's own quantization error.
 #include "ninfer/ops/moe_helper_experts.h"
+#include "ops/moe_a8_activation_reference.h"
 #include "ops/moe_expert_record_reference.h"
 #include "ops/op_check.h"
 #include "ops/r9700/moe_helper_experts_grouped.h"
@@ -35,6 +39,7 @@
 #include <new>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -112,8 +117,21 @@ constexpr test::ReductionCriterion kA8Criterion{/*relative_l2*/ 2.0 * kA8Expecte
                                                     kA8Expected};
 constexpr double kRowFactor = 1.5;
 
+// Supplementary A8 control against the oracle evaluated on the represented activations. The oracle
+// reproduces both E4M3 roundings and the gate/up product's BF16 rounding, so what remains is each
+// contribution's BF16 storage at prefill extents (about 1.5e-3 relative RMS), FP32 accumulation,
+// and rare one-ulp differences of a BF16 gate/up product between the FP32 route and the FP64
+// oracle. Such a difference re-rounds that value's code, or, for a row's largest value, moves the
+// row's scale by 2^-8 to 2^-7, which shifts the row's represented values by 0.4 to 0.8% and
+// re-rounds a few percent of its codes by a full quantum: about 2% relative RMS on one route's
+// down input. Spread over a token's routes that can exceed the per-token rule, so the control
+// applies only the aggregate relative L2 and the gross cap of kCriterion, which bound it.
+constexpr test::ReductionCriterion kRepresentedA8Criterion = kCriterion;
+
 using OutputDtype = ops::MoeHelperOutputDtype;
 using Profile     = ops::MoeHelperActivationProfile;
+
+const char* profile_name(Profile profile) { return profile == Profile::A8 ? "A8" : "A16"; }
 
 void hip_check(hipError_t status, const char* what) {
     if (status != hipSuccess) {
@@ -231,62 +249,11 @@ float bf16_value(std::uint16_t bits) {
     return value;
 }
 
-// --- Host A8 rule (independent of the device's conversion instruction) -------------------------
-
-// Non-negative finite E4M3FN values in code order 0x00..0x7E: 2^-9 m below code 8, else
-// (1 + m / 8) 2^(e - 7), e = code / 8, m = code % 8.
-const std::array<double, 127>& e4m3_values() {
-    static const std::array<double, 127> values = [] {
-        std::array<double, 127> table{};
-        for (int code = 0; code < 127; ++code) {
-            const int e = code / 8;
-            const int m = code % 8;
-            table[static_cast<std::size_t>(code)] =
-                e == 0 ? std::ldexp(m, -9) : std::ldexp(8 + m, e - 10);
-        }
-        return table;
-    }();
-    return values;
-}
-
-// E4M3FN code of a finite FP32 value: nearest value by exact comparison against the midpoint of
-// its neighbors, ties to the even code, magnitudes at or above 448 saturated to 448 (0x7E); the
-// sign bit is the value's (0x80 for -0 and negative underflow).
-std::uint8_t e4m3_code(float value) {
-    const auto& values       = e4m3_values();
-    const std::uint8_t sign  = std::signbit(value) ? 0x80 : 0x00;
-    const double magnitude   = std::fabs(static_cast<double>(value));
-    if (magnitude >= values[126]) { return static_cast<std::uint8_t>(sign | 0x7E); }
-    const auto above = std::upper_bound(values.begin(), values.end(), magnitude);
-    const auto lower = static_cast<int>(above - values.begin()) - 1;
-    const double low  = values[static_cast<std::size_t>(lower)];
-    const double high = values[static_cast<std::size_t>(lower + 1)];
-    const double mid  = 0.5 * (low + high); // exact: E4M3 values have at most four bits
-    int code          = lower;
-    if (magnitude > mid || (magnitude == mid && lower % 2 == 1)) { code = lower + 1; }
-    return static_cast<std::uint8_t>(sign | code);
-}
-
-struct E4m3Rows {
-    std::vector<std::uint8_t> codes;
-    std::vector<float> scales;
-};
-
-// The shared A8 rule on BF16 rows [rows][width]: s = max|x| / 448 in FP32 (+0 for a zero row,
-// whose codes are all +0), code = E4M3FN(x / s) with IEEE FP32 division.
-E4m3Rows quantize_rows(const float* x, std::size_t rows, std::size_t width) {
-    E4m3Rows out{std::vector<std::uint8_t>(rows * width), std::vector<float>(rows)};
-    for (std::size_t r = 0; r < rows; ++r) {
-        const float* row = x + r * width;
-        float maximum    = 0.0F;
-        for (std::size_t k = 0; k < width; ++k) { maximum = std::max(maximum, std::fabs(row[k])); }
-        const float scale = maximum / 448.0F;
-        out.scales[r]     = scale;
-        for (std::size_t k = 0; k < width; ++k) {
-            out.codes[r * width + k] = maximum == 0.0F ? 0 : e4m3_code(row[k] / scale);
-        }
-    }
-    return out;
+// The shared A8 rule on BF16 rows of `width` (given as floats), by the shared host codec
+// (ops/moe_a8_activation_reference.h), which is independent of the device's conversion
+// instruction.
+test::moe_a8::Encoded quantize_rows(const float* x, std::size_t rows, std::size_t width) {
+    return test::moe_a8::encode(std::span<const float>(x, rows * width), width);
 }
 
 // Distinct test records: kWideRecords wide-scale records (even: F3, odd: NVFP4), then one F3 and
@@ -387,16 +354,28 @@ void route_token(Inputs& inputs, const BankState& bank, int t, const std::vector
     }
 }
 
+// x's values: uniform in [-2, 2), or with outliers, where every eighth token also has one channel
+// at 64 times that range (as hidden states with massive activations do), so most of its A8 codes
+// fall in the lower binades and some in the subnormal range.
+enum class XShape : std::uint8_t { Uniform, Outliers };
+
 Inputs make_inputs(const BankState& bank, int tokens, int max_tokens, Routing routing,
-                   std::uint32_t seed) {
+                   std::uint32_t seed, XShape shape = XShape::Uniform) {
     std::mt19937 rng(seed);
     std::normal_distribution<double> normal(0.0, 1.0);
     const auto rows = static_cast<std::size_t>(max_tokens);
-    Inputs inputs{
-        tokens, max_tokens, std::vector<float>(rows * kHidden),
-        std::vector<Route>(rows * kRoutes, {ops::kMoeHelperInactiveExpert, 0.0F})};
+    Inputs inputs{tokens, max_tokens, std::vector<float>(rows * kHidden),
+                  std::vector<Route>(rows * kRoutes, {ops::kMoeHelperInactiveExpert, 0.0F})};
     std::uniform_real_distribution<float> value(-2.0F, 2.0F);
     for (auto& v : inputs.x) { v = bf16_round(value(rng)); }
+    if (shape == XShape::Outliers) {
+        std::uniform_int_distribution<int> channel(0, kHidden - 1);
+        for (int t = 0; t < tokens; t += 8) {
+            inputs
+                .x[static_cast<std::size_t>(t) * kHidden + static_cast<std::size_t>(channel(rng))] =
+                t % 16 == 0 ? 128.0F : -128.0F;
+        }
+    }
     std::vector<double> bias(kExperts);
     for (auto& b : bias) { b = 2.0 * normal(rng); }
     const auto top10 = [&] {
@@ -438,14 +417,24 @@ Inputs make_inputs(const BankState& bank, int tokens, int max_tokens, Routing ro
     return inputs;
 }
 
-bool active(const Route& route) {
-    return route.expert >= 0 && route.expert < kExperts;
-}
+bool active(const Route& route) { return route.expert >= 0 && route.expert < kExperts; }
+
+// The oracle's activations: the represented BF16 x (the Op's mathematical oracle), or the A8
+// profile's represented activations (a supplementary control of the A8 route): x replaced by its
+// A8 codec values and each route's gate/up product rounded to BF16 and replaced by its A8 codec
+// values, by the shared host codec (ops/moe_a8_activation_reference.h).
+enum class OracleInput : std::uint8_t { Bf16, RepresentedA8 };
 
 // FP64 oracle of one token: sum over its active entries of w * E(x).
 std::vector<double> oracle_token(const Fixture& fixture, const BankState& bank,
-                                 const Inputs& inputs, int t) {
-    const float* x = inputs.x.data() + static_cast<std::size_t>(t) * kHidden;
+                                 const Inputs& inputs, int t,
+                                 OracleInput input = OracleInput::Bf16) {
+    const float* row = inputs.x.data() + static_cast<std::size_t>(t) * kHidden;
+    std::vector<double> x(row, row + kHidden);
+    if (input == OracleInput::RepresentedA8) {
+        x = test::moe_a8::decode(
+            test::moe_a8::encode(std::span<const float>(row, kHidden), kHidden), kHidden);
+    }
     std::vector<double> y(kHidden, 0.0);
     std::vector<double> gated(kInter);
     for (int j = 0; j < kRoutes; ++j) {
@@ -467,6 +456,13 @@ std::vector<double> oracle_token(const Fixture& fixture, const BankState& bank,
             g *= scale[0];
             u *= scale[1];
             gated[i] = g / (1.0 + std::exp(-g)) * u;
+        }
+        if (input == OracleInput::RepresentedA8) {
+            std::vector<float> rounded(gated.size());
+            for (std::size_t i = 0; i < gated.size(); ++i) {
+                rounded[i] = bf16_round(static_cast<float>(gated[i]));
+            }
+            gated = test::moe_a8::decode(test::moe_a8::encode(rounded, kInter), kInter);
         }
         for (std::size_t n = 0; n < y.size(); ++n) {
             double sum            = 0.0;
@@ -498,8 +494,7 @@ public:
           x_(profile == Profile::A16 ? rows_ * kHidden : 1),
           x_codes_(profile == Profile::A8 ? rows_ * kHidden : 1),
           x_scales_(profile == Profile::A8 ? rows_ : 1), experts_(rows_ * kRoutes),
-          weights_(rows_ * kRoutes),
-          table_(kExperts), scales_(kExperts * 3),
+          weights_(rows_ * kRoutes), table_(kExperts), scales_(kExperts * 3),
           y_(y_memory == YMemory::Device ? rows_ * kHidden * (dtype == OutputDtype::Bf16 ? 1 : 2)
                                          : 1) {
         if (y_memory == YMemory::MappedHost) {
@@ -507,7 +502,7 @@ public:
                 rows_ * kHidden * (dtype == OutputDtype::Bf16 ? 1 : 2));
         }
         if (profile == Profile::A8) {
-            const E4m3Rows rows = quantize_rows(inputs.x.data(), rows_, kHidden);
+            const auto rows = quantize_rows(inputs.x.data(), rows_, kHidden);
             x_codes_.upload(rows.codes);
             x_scales_.upload(rows.scales);
         } else {
@@ -619,10 +614,14 @@ float bits_float(std::uint32_t bits) {
 // kOracleTokens of them evenly spaced (the FP64 oracle costs about 5M multiply-adds per entry).
 constexpr std::size_t kOracleTokens = 512;
 
+// Whether a check bounds every sampled token's own relative L2 by kRowFactor times the criterion
+// (Checked) or only reports the worst one (Reported).
+enum class TokenRule : std::uint8_t { Checked, Reported };
+
 // One profile's outputs of a case: the FP32 y bits and, at prefill extents, the BF16 y bits (each
 // element expanded to FP32 bits), with the profile's FP32 criterion.
 struct Output {
-    const char* profile;
+    Profile profile;
     std::vector<std::uint32_t> fp32;
     std::vector<std::uint32_t> bf16; // empty at decode extents
     test::ReductionCriterion criterion;
@@ -666,7 +665,9 @@ int check_structure(const std::string& label, const Inputs& inputs,
 
 // Checks each output against the FP64 oracle of the case's sampled tokens (computed once): the
 // aggregate criterion, every sampled token's own relative L2 against kRowFactor times the bound,
-// and for BF16 outputs one RNE of the same profile's FP32 output bit for bit.
+// and for BF16 outputs one RNE of the same profile's FP32 output bit for bit. A8 outputs are also
+// checked against the represented-A8 oracle with kRepresentedA8Criterion, whose worst token is
+// reported but not bounded (see kRepresentedA8Criterion).
 int verify(const std::string& label, const Fixture& fixture, const BankState& bank,
            const Inputs& inputs, const std::vector<Output>& outputs) {
     int failures = 0;
@@ -675,16 +676,15 @@ int verify(const std::string& label, const Fixture& fixture, const BankState& ba
         if (has_active(inputs, t)) { all_routed.push_back(t); }
     }
     for (const Output& output : outputs) {
-        const std::string name = label + " " + output.profile;
+        const std::string name = label + " " + profile_name(output.profile);
         failures += check_structure(name + " FP32", inputs, output.fp32, all_routed, 0xFFFFFFFFU);
         if (output.bf16.empty()) { continue; }
         failures += check_structure(name + " BF16", inputs, output.bf16, all_routed, 0xFFFF0000U);
         // Expanded BF16 bits preserve exact comparison, including +0.
         const std::size_t written = static_cast<std::size_t>(inputs.tokens) * kHidden;
         for (std::size_t i = 0; i < written; ++i) {
-            const auto expected = static_cast<std::uint32_t>(
-                                      bf16_bits(bf16_round(bits_float(output.fp32[i]))))
-                                  << 16;
+            const auto expected =
+                static_cast<std::uint32_t>(bf16_bits(bf16_round(bits_float(output.fp32[i])))) << 16;
             if (output.bf16[i] != expected) {
                 std::cerr << name << ": BF16 differs from one RNE of FP32 at " << i << '\n';
                 ++failures;
@@ -699,7 +699,10 @@ int verify(const std::string& label, const Fixture& fixture, const BankState& ba
             all_routed[i * all_routed.size() / std::min(all_routed.size(), kOracleTokens)]);
     }
 
+    const bool a8 = std::any_of(outputs.begin(), outputs.end(),
+                                [](const Output& output) { return output.profile == Profile::A8; });
     std::vector<std::vector<double>> expected(routed.size());
+    std::vector<std::vector<double>> expected_a8(a8 ? routed.size() : 0);
     {
         constexpr std::size_t kOracleThreads = 8;
         std::vector<std::jthread> workers;
@@ -708,15 +711,25 @@ int verify(const std::string& label, const Fixture& fixture, const BankState& ba
             workers.emplace_back([&, w] {
                 for (std::size_t i = w; i < routed.size(); i += kOracleThreads) {
                     expected[i] = oracle_token(fixture, bank, inputs, routed[i]);
+                    if (a8) {
+                        expected_a8[i] = oracle_token(fixture, bank, inputs, routed[i],
+                                                      OracleInput::RepresentedA8);
+                    }
                 }
             });
         }
     }
-    std::vector<double> reference;
-    for (const auto& row : expected) { reference.insert(reference.end(), row.begin(), row.end()); }
+    const auto flatten = [](const std::vector<std::vector<double>>& rows) {
+        std::vector<double> flat;
+        for (const auto& row : rows) { flat.insert(flat.end(), row.begin(), row.end()); }
+        return flat;
+    };
+    const std::vector<double> bf16_reference = flatten(expected);
+    const std::vector<double> a8_reference   = flatten(expected_a8);
 
     const auto check = [&](const std::string& name, const std::vector<std::uint32_t>& bits,
-                           const test::ReductionCriterion& criterion) {
+                           const std::vector<double>& reference,
+                           const test::ReductionCriterion& criterion, TokenRule token_rule) {
         std::vector<double> got;
         got.reserve(reference.size());
         for (const int t : routed) {
@@ -732,7 +745,9 @@ int verify(const std::string& label, const Fixture& fixture, const BankState& ba
                                                            reference.data() + i * kHidden, kHidden);
             worst_row      = std::max(worst_row, row.relative_l2);
         }
-        pass = pass && worst_row <= kRowFactor * criterion.relative_l2;
+        if (token_rule == TokenRule::Checked) {
+            pass = pass && worst_row <= kRowFactor * criterion.relative_l2;
+        }
         std::printf("%-44s tokens=%zu/%zu rel_l2=%.3e (limit %.2e) row<=%.3e max_abs=%.3e "
                     "(limit %.3e) %s\n",
                     name.c_str(), routed.size(), all_routed.size(), stats.relative_l2,
@@ -746,10 +761,18 @@ int verify(const std::string& label, const Fixture& fixture, const BankState& ba
         }
     };
     for (const Output& output : outputs) {
-        const std::string name = label + " " + output.profile;
-        check(name, output.fp32, output.criterion);
+        const std::string name = label + " " + profile_name(output.profile);
+        check(name, output.fp32, bf16_reference, output.criterion, TokenRule::Checked);
         if (!output.bf16.empty()) {
-            check(name + " BF16", output.bf16, bf16_criterion(output.criterion));
+            check(name + " BF16", output.bf16, bf16_reference, bf16_criterion(output.criterion),
+                  TokenRule::Checked);
+        }
+        if (output.profile != Profile::A8) { continue; }
+        check(name + " represented-A8 control", output.fp32, a8_reference, kRepresentedA8Criterion,
+              TokenRule::Reported);
+        if (!output.bf16.empty()) {
+            check(name + " BF16 represented-A8 control", output.bf16, a8_reference,
+                  bf16_criterion(kRepresentedA8Criterion), TokenRule::Reported);
         }
     }
     return failures;
@@ -878,7 +901,7 @@ int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store
     }
     if (tokens > ops::kMoeHelperPersistentMaxTokens) {
         std::vector<Output> outputs;
-        outputs.push_back(Output{"A16", expected, {}, kCriterion});
+        outputs.push_back(Output{Profile::A16, expected, {}, kCriterion});
         return failures + verify(label, fixture, bank, inputs, outputs);
     }
     constexpr std::uint64_t kSignal = 0x9e3779b97f4a7c15ULL;
@@ -893,8 +916,8 @@ int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store
     const auto start = std::chrono::steady_clock::now();
     bool signalled   = false;
     while (!signalled && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
-        signalled = std::atomic_ref<std::uint64_t>(*flag.host()).load(std::memory_order_acquire) ==
-                    kSignal;
+        signalled =
+            std::atomic_ref<std::uint64_t>(*flag.host()).load(std::memory_order_acquire) == kSignal;
     }
     const std::vector<std::uint32_t> observed = mapped.output();
     hip_check(hipDeviceSynchronize(), "signalled moe_helper_experts");
@@ -904,7 +927,7 @@ int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store
         ++failures;
     }
     std::vector<Output> outputs;
-    outputs.push_back(Output{"A16", expected, {}, kCriterion});
+    outputs.push_back(Output{Profile::A16, expected, {}, kCriterion});
     return failures + verify(label, fixture, bank, inputs, outputs);
 }
 
@@ -941,9 +964,8 @@ int order_independence(const Fixture& fixture, const DeviceArray<std::uint8_t>& 
             return 1;
         }
     }
-    std::printf("%-44s tokens=%d rows bit-identical (%s %s)\n", "T300 reversed token order",
-                tokens, profile == Profile::A8 ? "A8" : "A16",
-                dtype == OutputDtype::Bf16 ? "BF16" : "FP32");
+    std::printf("%-44s tokens=%d rows bit-identical (%s %s)\n", "T300 reversed token order", tokens,
+                profile_name(profile), dtype == OutputDtype::Bf16 ? "BF16" : "FP32");
     return 0;
 }
 
@@ -1012,7 +1034,7 @@ int quantizer_exact() {
     }
     const std::size_t rows = x.size() / kWidth;
     const std::size_t live = rows - 1;
-    const E4m3Rows host    = quantize_rows(x.data(), live, kWidth);
+    const auto host        = quantize_rows(x.data(), live, kWidth);
 
     std::vector<std::uint16_t> x_bits(x.size());
     for (std::size_t i = 0; i < x.size(); ++i) { x_bits[i] = bf16_bits(x[i]); }
@@ -1045,27 +1067,31 @@ int quantizer_exact() {
         for (std::size_t k = 0; k < kWidth; ++k) {
             const std::size_t i = r * kWidth + k;
             if (got_codes[i] != host.codes[i]) {
-                std::fprintf(stderr, "quantizer: row %zu element %zu x=%a code 0x%02X expected 0x%02X\n",
-                             r, k, static_cast<double>(x[i]), got_codes[i], host.codes[i]);
+                std::fprintf(stderr,
+                             "quantizer: row %zu element %zu x=%a code 0x%02X expected 0x%02X\n", r,
+                             k, static_cast<double>(x[i]), got_codes[i], host.codes[i]);
                 ++failures;
                 break;
             }
         }
     }
     if (std::bit_cast<std::uint32_t>(got_scales[live]) != 0xFFFFFFFFU ||
-        std::any_of(got_codes.begin() + static_cast<std::ptrdiff_t>(live * kWidth),
-                    got_codes.end(), [](std::uint8_t code) { return code != 0xFF; })) {
+        std::any_of(got_codes.begin() + static_cast<std::ptrdiff_t>(live * kWidth), got_codes.end(),
+                    [](std::uint8_t code) { return code != 0xFF; })) {
         std::cerr << "quantizer: a row past the row count was written\n";
         ++failures;
     }
 
     // The cases the rows must reach: saturating quotients, exact ties, E4M3 subnormal codes and
     // FP32-subnormal scales.
-    const auto& values       = e4m3_values();
-    std::size_t saturated    = 0;
-    std::size_t ties         = 0;
-    std::size_t subnormal    = 0;
-    std::size_t tiny_scales  = 0;
+    std::array<double, 127> values{}; // non-negative finite E4M3FN values in code order
+    for (std::size_t code = 0; code < values.size(); ++code) {
+        values[code] = test::moe_a8::e4m3fn_value(static_cast<std::uint8_t>(code));
+    }
+    std::size_t saturated   = 0;
+    std::size_t ties        = 0;
+    std::size_t subnormal   = 0;
+    std::size_t tiny_scales = 0;
     for (std::size_t r = 0; r < live; ++r) {
         const float scale = host.scales[r];
         if (scale != 0.0F && scale < std::numeric_limits<float>::min()) { ++tiny_scales; }
@@ -1082,10 +1108,11 @@ int quantizer_exact() {
             }
         }
     }
-    std::printf("%-44s rows=%zu saturated=%zu ties=%zu e4m3_subnormal=%zu fp32_subnormal_scales=%zu "
-                "%s\n",
-                "A8 down-input quantizer (bit-exact)", live, saturated, ties, subnormal, tiny_scales,
-                failures == 0 ? "ok" : "FAIL");
+    std::printf(
+        "%-44s rows=%zu saturated=%zu ties=%zu e4m3_subnormal=%zu fp32_subnormal_scales=%zu "
+        "%s\n",
+        "A8 down-input quantizer (bit-exact)", live, saturated, ties, subnormal, tiny_scales,
+        failures == 0 ? "ok" : "FAIL");
     if (saturated == 0 || ties == 0 || subnormal == 0 || tiny_scales == 0) {
         std::cerr << "quantizer: a required case was not reached\n";
         ++failures;
@@ -1125,6 +1152,7 @@ int run() {
         Routing routing;
         std::uint32_t seed;
         ops::MoeHelperExpertsWorkspace* workspace;
+        XShape shape = XShape::Uniform;
     };
 
     const Case cases[] = {
@@ -1155,16 +1183,17 @@ int run() {
         {"T200 subnormal scales", &subnormal, 200, 200, Routing::Skewed, 28U, &prefill},
         {"T130 concentrated subnormal", &subnormal, 130, 130, Routing::Concentrated, 29U, &prefill},
         {"T2000 of max 4096", &wide, 2000, kPrefillCapacity, Routing::Skewed, 30U, &prefill},
+        {"T512 outliers", &wide, 512, 512, Routing::Skewed, 39U, &prefill, XShape::Outliers},
         {"N0 of max 4096", &wide, 0, kPrefillCapacity, Routing::Skewed, 31U, &prefill},
     };
     const auto check_case = [&](const Case& c) {
-        const Inputs inputs  = make_inputs(*c.bank, c.tokens, c.max_tokens, c.routing, c.seed);
-        const bool prefill   = c.max_tokens > ops::kMoeHelperPersistentMaxTokens;
+        const Inputs inputs =
+            make_inputs(*c.bank, c.tokens, c.max_tokens, c.routing, c.seed, c.shape);
+        const bool prefill = c.max_tokens > ops::kMoeHelperPersistentMaxTokens;
         std::vector<Output> outputs;
         for (const auto profile : {Profile::A16, Profile::A8}) {
             if (profile == Profile::A8 && !prefill) { continue; }
-            Output output{profile == Profile::A8 ? "A8" : "A16", {}, {},
-                          profile == Profile::A8 ? kA8Criterion : kCriterion};
+            Output output{profile, {}, {}, profile == Profile::A8 ? kA8Criterion : kCriterion};
             for (const auto dtype : {OutputDtype::Fp32, OutputDtype::Bf16}) {
                 if (dtype == OutputDtype::Bf16 && !prefill) { continue; }
                 Run run(*fixture, store, inputs, dtype, profile);
@@ -1173,7 +1202,7 @@ int run() {
                 bits       = run.invoke(*c.workspace);
                 // Every call must find reset counters and reproduce y, including at capacity.
                 if (run.invoke(*c.workspace) != bits) {
-                    std::cerr << c.label << " " << output.profile
+                    std::cerr << c.label << " " << profile_name(output.profile)
                               << ": repeated call is not bit-identical\n";
                     ++failures;
                 }
@@ -1190,12 +1219,12 @@ int run() {
         // persistent route below 49 tokens and the grouped route up to 96 (whose cases also run
         // the A8 profile and the BF16 return).
         ops::MoeHelperExpertsWorkspace verify(ops::kMoeHelperMaxTokens);
-        check_case({"T20 on the widest verify workspace", &wide, 20, 20, Routing::Skewed, 36U,
-                    &verify});
+        check_case(
+            {"T20 on the widest verify workspace", &wide, 20, 20, Routing::Skewed, 36U, &verify});
         check_case({"T96 widest verify round", &wide, 96, ops::kMoeHelperMaxTokens,
                     Routing::Mixed48, 37U, &verify});
-        check_case({"N70 of max 96", &wide, 70, ops::kMoeHelperMaxTokens, Routing::Skewed, 38U,
-                    &verify});
+        check_case(
+            {"N70 of max 96", &wide, 70, ops::kMoeHelperMaxTokens, Routing::Skewed, 38U, &verify});
         failures += mapped_output(*fixture, store, verify, wide, ops::kMoeHelperMaxTokens);
     }
     for (const auto dtype : {OutputDtype::Fp32, OutputDtype::Bf16}) {
@@ -1254,7 +1283,8 @@ int run() {
     });
     failures += expect_rejected("completion flag inside y", [&] {
         auto args       = valid.args();
-        args.completion = {.flag = static_cast<std::uint64_t*>(args.y), .value = signal_words.data()};
+        args.completion = {.flag  = static_cast<std::uint64_t*>(args.y),
+                           .value = signal_words.data()};
         ops::moe_helper_experts(args, workspace, nullptr);
     });
     failures += expect_rejected("y aliases x", [&] {
@@ -1297,8 +1327,8 @@ int run() {
         ops::moe_helper_experts(args, prefill, nullptr);
     });
     failures += expect_rejected("y aliases A8 scales", [&] {
-        auto args   = a8.args();
-        args.y      = const_cast<float*>(args.x_e4m3.scales);
+        auto args = a8.args();
+        args.y    = const_cast<float*>(args.x_e4m3.scales);
         ops::moe_helper_experts(args, prefill, nullptr);
     });
 
