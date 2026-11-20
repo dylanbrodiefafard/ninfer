@@ -1798,7 +1798,12 @@ void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::u
 void Forward::drain_helper_round() {
     const auto original = std::current_exception();
     helper_->cancel_and_drain();
+    // The fill and mask streams carry work no helper wait orders; the mask stream may still run the
+    // token-mask exchange of a failed speculative round, over buffers the caller then releases.
     auto status = cudaStreamSynchronize(fill_stream_.get());
+    if (const auto mask = cudaStreamSynchronize(mask_stream_.get()); status == cudaSuccess) {
+        status = mask;
+    }
     if (priority_stream_) {
         // A speculative graph A cancelled with the round may still run on its own stream.
         const auto priority = cudaStreamSynchronize(priority_stream_->get());
@@ -1809,7 +1814,7 @@ void Forward::drain_helper_round() {
     try {
         helper_->check_failure();
         if (status != cudaSuccess) {
-            throw HipError(std::string("expert helper fill/priority-stream drain: ") +
+            throw HipError(std::string("expert helper fill/mask/priority-stream drain: ") +
                            cudaGetErrorString(status));
         }
     } catch (const std::exception& cleanup) {
