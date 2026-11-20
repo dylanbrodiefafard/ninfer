@@ -49,7 +49,7 @@ struct ExpertRecords {
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> pinned_pools;
     std::vector<WarmExpertMirror> warm_mirrors;
 
-    [[nodiscard]] ExpertHostStore& store() { return *tail; }
+    [[nodiscard]] ExpertHostStore& store() { return tail.value(); }
 
     [[nodiscard]] const ExpertHostStore& host() const { return tail ? *tail : *shared; }
 };

@@ -639,9 +639,9 @@ void test_mirror_extents() {
     const auto warm_address = warm_table[200] & ~std::uint64_t{1};
     if (warm_address != 0) {
         // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
-        const auto bytes =
-            download<std::byte>(reinterpret_cast<const void*>(warm_address), kF3Bytes);
-        record[0] = std::byte{200};
+        const auto* slot = reinterpret_cast<const void*>(warm_address);
+        const auto bytes = download<std::byte>(slot, kF3Bytes);
+        record[0]        = std::byte{200};
         expect(bytes == record, "publication preserves preloaded mirror bytes");
     }
     expect(cache.resident_mirrors(device.stream) == flex - kTail, "warm mirrors are resident");

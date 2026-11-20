@@ -277,8 +277,7 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                     helper.upload_record(record.index, record.bytes);
                     helper_written.fetch_add(1, std::memory_order_relaxed);
                     if (mirror_destination[index] != 0) {
-                        // NOLINTNEXTLINE(performance-no-int-to-ptr): the flex table is device
-                        // addresses.
+                        // NOLINTNEXTLINE(performance-no-int-to-ptr): a slot device address.
                         auto* destination = reinterpret_cast<void*>(mirror_destination[index]);
                         CUDA_CHECK(cudaMemcpyAsync(destination, record.bytes.data(),
                                                    record.bytes.size(), cudaMemcpyHostToDevice,

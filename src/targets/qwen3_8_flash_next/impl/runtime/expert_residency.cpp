@@ -636,10 +636,11 @@ bool ExpertResidency::advance_refill([[maybe_unused]] bool wait) {
         constexpr auto kFlexTag = tag_of(MoeExpertCodec::F3G32);
         const auto flex_slot    = static_cast<std::size_t>(selected.slot - plan_.slots[kFlexTag]);
         // NOLINTNEXTLINE(performance-no-int-to-ptr): flex slots are stored as device addresses.
-        auto* destination = reinterpret_cast<void*>(flex_addresses_[flex_slot]);
+        auto* destination      = reinterpret_cast<void*>(flex_addresses_[flex_slot]);
+        const auto copy_stream = refill_copy_stream_.value();
         CUDA_CHECK(cudaMemcpyAsync(destination, source, ops::kMoeF3RecordBytes,
-                                   cudaMemcpyHostToDevice, *refill_copy_stream_));
-        CUDA_CHECK(cudaEventRecord(refill_done_.get(), *refill_copy_stream_));
+                                   cudaMemcpyHostToDevice, copy_stream));
+        CUDA_CHECK(cudaEventRecord(refill_done_.get(), copy_stream));
         refill_phase_ = RefillPhase::MirrorCopy;
     }
 #endif
