@@ -52,17 +52,20 @@ int main() {
         hip_zero(tables.data(), tables.size(), hip);
         hip_zero(scales.data(), scales.size(), hip);
         hip.synchronize();
-        ExpertMailbox mailbox(48);
+        // Twelve requests of eight-column K7 chains: the widest round, whose T49..96 shapes take
+        // the DMA request route and the helper Op's grouped route.
+        constexpr std::uint32_t kLanes = 12, kWidth = 8, kWidest = kLanes * kWidth;
+        ExpertMailbox mailbox(kWidest);
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
                         .matrix_scales = static_cast<const float*>(scales.data()) + l * 512 * 3,
                         .f3_books      = {0x76543210U, 0x76543210U, 0x76543210U}};
         }
-        ExpertHelperExecution execution(mailbox.hip_view(), banks, 12, true, hip);
+        ExpertHelperExecution execution(mailbox.hip_view(), banks, kLanes, kWidth, hip);
         std::set<std::uint32_t> shapes;
-        for (std::uint32_t c = 1; c <= 12; ++c) {
-            for (std::uint32_t w = 1; w <= 4; ++w) { shapes.insert(c * w); }
+        for (std::uint32_t c = 1; c <= kLanes; ++c) {
+            for (std::uint32_t w = 1; w <= kWidth; ++w) { shapes.insert(c * w); }
         }
         for (unsigned replay = 0; replay < 2; ++replay) {
             for (const auto t : shapes) {
@@ -79,7 +82,7 @@ int main() {
                     execution.join();
                     mailbox.finish();
                     const auto done = std::chrono::steady_clock::now();
-                    if (t == 1 || t == 4 || t == 20 || t == 48) {
+                    if (t == 1 || t == 4 || t == 20 || t == 48 || t == 64 || t == kWidest) {
                         std::printf(
                             "helper all-SKIP T=%u replay=%u prequeue_us=%.3f drain_us=%.3f\n", t,
                             replay,
@@ -92,9 +95,9 @@ int main() {
                 }
             }
         }
-        static_cast<void>(mailbox.begin(48, primary.stream, hip));
+        static_cast<void>(mailbox.begin(kWidest, primary.stream, hip));
         try {
-            execution.launch(48);
+            execution.launch(kWidest);
             mailbox.cancel();
             execution.join();
             bool cancelled = false;
@@ -110,7 +113,7 @@ int main() {
         }
         mailbox.cancel_and_drain(); // Recover the explicit cancelled finish at its idle boundary.
         execution.retire_joined_round();
-        for (const auto tokens : {1U, 48U}) {
+        for (const auto tokens : {1U, 48U, kWidest}) {
             bool original = false;
             try {
                 try {

@@ -20,8 +20,10 @@ struct ExpertHelperBank {
 
 class ExpertHelperExecution {
 public:
+    // Instantiates one 48-layer graph per round shape batch * width, batch in [1, lanes] and width
+    // in [1, round_width]; mailbox.capacity must equal lanes * round_width.
     ExpertHelperExecution(ExpertMailboxView mailbox, const std::array<ExpertHelperBank, 48>& banks,
-                          std::int32_t lanes, bool speculative, const HipStream& stream);
+                          std::int32_t lanes, std::int32_t round_width, const HipStream& stream);
     ~ExpertHelperExecution();
     ExpertHelperExecution(const ExpertHelperExecution&)            = delete;
     ExpertHelperExecution& operator=(const ExpertHelperExecution&) = delete;

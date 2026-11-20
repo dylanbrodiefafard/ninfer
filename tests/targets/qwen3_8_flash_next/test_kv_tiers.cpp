@@ -50,16 +50,21 @@ void fill(fn::State& state, std::int32_t lane, ninfer::PinnedHostBuffer& image, 
             pattern(context.v);
         }
         pattern(state.dflash_pending_features());
-        auto& calibration             = state.dflash_lane(lane);
-        calibration.pending           = static_cast<std::int32_t>(seed % fn::kDflashWidth);
+        auto& calibration = state.dflash_lane(lane);
+        // Each of the seven policy hops carries its own counters and the pending count spans the
+        // full eight-column range, so a truncated or shifted metadata field cannot round-trip.
+        calibration.pending           = static_cast<std::int32_t>(seed % (fn::kDflashWidth + 1));
         calibration.draft_temperature = 0.6F;
         calibration.calibration_sum.fill(static_cast<double>(seed) / 16.0);
         calibration.calibration_count.fill(16);
-        calibration.policy.reached     = {seed % 32, (seed + 1) % 32, (seed + 2) % 32};
-        calibration.policy.accepted    = {seed % 8, 0, 0};
-        calibration.policy.low_windows = {1, 0, 1};
-        calibration.policy.width       = 3;
-        calibration.policy.ceiling     = 2;
+        for (std::size_t hop = 0; hop < calibration.policy.reached.size(); ++hop) {
+            const auto value                    = static_cast<std::uint32_t>(seed + hop);
+            calibration.policy.reached[hop]     = value % 32;
+            calibration.policy.accepted[hop]    = value % 8;
+            calibration.policy.low_windows[hop] = value % 2;
+        }
+        calibration.policy.width   = fn::kDflashMaxK;
+        calibration.policy.ceiling = static_cast<std::int32_t>(seed % fn::kDflashMaxK);
     }
     state.pack_continuation(lane, image.data(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));

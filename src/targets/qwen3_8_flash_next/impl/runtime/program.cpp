@@ -26,7 +26,7 @@ void validate_speculative_options(const SpeculativeOptions& options) {
         return;
     }
     if (options.draft_tokens > kDflashMaxK) {
-        throw std::invalid_argument("Flash-Next --draft-tokens must be in [0,3]");
+        throw std::invalid_argument("Flash-Next --draft-tokens must be in [0,7]");
     }
     if (options.proposal_head != ProposalHead::Full || options.dflash_verify_width != 0) {
         throw std::invalid_argument(
@@ -48,6 +48,15 @@ namespace {
 
 bool speculative_enabled(const ProgramOptions& options) {
     return options.speculative.backend == SpeculativeBackend::DFlash;
+}
+
+// Packed columns per request of the widest round: the chain width K + 1 of the startup draft
+// ceiling, or 1 without speculation. Verification records, chain graphs, drafter proposal
+// capacity and the helper mailbox are sized for it; pending features stay kDflashWidth wide.
+std::int32_t round_width(const ProgramOptions& options) {
+    return speculative_enabled(options)
+               ? static_cast<std::int32_t>(options.speculative.draft_tokens) + 1
+               : 1;
 }
 
 // Returns the lane count after checking the opened table against the artifact and the lane
@@ -81,7 +90,7 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
          (!options.speculative.adaptive_draft ||
           *options.forced_adaptive_k > options.speculative.draft_tokens))) {
         throw std::invalid_argument(
-            "Flash-Next speculation requires companion weights and K in [0,3]");
+            "Flash-Next speculation requires companion weights and K in [0,7]");
     }
     return options.lanes;
 }
@@ -117,13 +126,12 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     forward.expert_helper_device_bytes = 0;
     if (options.expert_helper_pci) {
-        const auto max_t =
-            static_cast<std::uint32_t>(options.lanes * (speculative_enabled(options) ? 4 : 1));
-        forward.expert_helper_device_bytes = ExpertHelper::cuda_device_bytes(max_t);
+        forward.expert_helper_device_bytes = ExpertHelper::cuda_device_bytes(
+            ExpertHelper::round_capacity(options.lanes, round_width(options)));
     }
 #endif
     if (speculative_enabled(options)) {
-        forward.max_verify_width = kDflashWidth;
+        forward.max_verify_width = round_width(options);
         forward.dflash_features  = DflashExecution::Enabled;
     }
     forward.expert_window_bytes =
@@ -205,15 +213,16 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
              options.kv_format,
              speculative_enabled(options) ? DflashExecution::Enabled : DflashExecution::Disabled),
       feeder_(table_, feeder_tokens(model, options), options.lanes),
-      dflash_(speculative_enabled(options)
-                  ? std::make_unique<Dflash>(model.view(), state_, device.stream)
-                  : nullptr),
+      dflash_(
+          speculative_enabled(options)
+              ? std::make_unique<Dflash>(model.view(), state_, round_width(options), device.stream)
+              : nullptr),
       extents_(state_.pool(), options.kv_format, device.stream, device.copy_stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       helper_(options.expert_helper_pci
                   ? std::make_unique<ExpertHelper>(model, slot_plan(model, options, state_),
                                                    *options.expert_helper_pci, options.lanes,
-                                                   speculative_enabled(options), device.stream,
+                                                   round_width(options), device.stream,
                                                    extents_.flex_addresses().size())
                   : nullptr),
       residency_(

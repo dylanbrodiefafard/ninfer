@@ -68,7 +68,9 @@ struct ForwardOptions {
     // Complete four-token blocks a QSA query may select beyond its tail.
     ops::QsaSelectBudget select_budget = ops::QsaSelectBudget::Blocks512;
     LogitColumns logits                = LogitColumns::Last;
-    // Startup-fixed chain-record capacity; 0 disables recording, otherwise 2..8 columns per lane.
+    // Startup-fixed chain-record capacity; 0 disables recording, otherwise 1..kDflashWidth columns
+    // per lane. With DFlash features it is the chain width K + 1 of the draft ceiling, and one
+    // speculative graph pair is captured per K in [0, max_verify_width - 1] and batch size.
     std::int32_t max_verify_width   = 0;
     DflashExecution dflash_features = DflashExecution::Disabled;
     // Diagnostic capture of packed verification routes, for expert-admission policy replay.
@@ -527,7 +529,7 @@ private:
         Tensor dflash_features;
     };
 
-    static constexpr std::int32_t kVerifyMaxColumns = 8 * kMaxLanes;
+    static constexpr std::int32_t kVerifyMaxColumns = kDflashWidth * kMaxLanes;
 
     struct VerifyIngress {
         alignas(16) std::array<std::int32_t, kVerifyMaxColumns> tokens;

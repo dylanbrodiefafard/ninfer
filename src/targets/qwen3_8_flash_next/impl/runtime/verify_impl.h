@@ -36,17 +36,20 @@ Forward::VerifyStorage Forward::allocate_verify(Allocator& allocator, const Forw
             allocator.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(SpecIngress))});
         storage.spec_egress =
             allocator.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(SpecEgress))});
-        storage.targets        = allocator.alloc(DType::I32, {kDflashWidth, lanes});
-        storage.selector_ids   = allocator.alloc(DType::I32, {16, kDflashMaxK, lanes});
-        storage.selector_q     = allocator.alloc(DType::FP32, {16, kDflashMaxK, lanes});
+        // Chain tensors cover the configured chain capacity; a K0-only Program drafts nothing.
+        const std::int32_t width = options.max_verify_width;
+        storage.targets          = allocator.alloc(DType::I32, {width, lanes});
+        if (width > 1) {
+            storage.selector_ids = allocator.alloc(DType::I32, {16, width - 1, lanes});
+            storage.selector_q   = allocator.alloc(DType::FP32, {16, width - 1, lanes});
+        }
         storage.lengths        = allocator.alloc(DType::I32, {lanes});
         storage.anchors        = allocator.alloc(DType::I32, {lanes});
         storage.count_snapshot = allocator.alloc(DType::I32, {kVocabRows, lanes});
-        storage.token_masks =
-            allocator.alloc(DType::I32, {(kTokenDomain + 31) / 32, kDflashWidth, lanes});
+        storage.token_masks = allocator.alloc(DType::I32, {(kTokenDomain + 31) / 32, width, lanes});
         storage.mask_sampling = allocator.alloc(
             DType::U8, {static_cast<std::int32_t>(sizeof(ops::SamplingConfig)), lanes});
-        storage.mask_nodes = allocator.alloc(DType::I32, {kDflashWidth, lanes, 2});
+        storage.mask_nodes = allocator.alloc(DType::I32, {width, lanes, 2});
     }
     return storage;
 }

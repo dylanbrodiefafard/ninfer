@@ -20,8 +20,8 @@ struct ExpertHelperExecution::Impl {
     std::map<std::uint32_t, std::unique_ptr<HipGraph>> graphs;
 
     Impl(ExpertMailboxView mailbox, const std::array<ExpertHelperBank, 48>& banks,
-         std::int32_t lanes, bool speculative, const HipStream& queue)
-        : stream(queue), capacity(static_cast<std::uint32_t>(lanes * (speculative ? 4 : 1))),
+         std::int32_t lanes, std::int32_t round_width, const HipStream& queue)
+        : stream(queue), capacity(mailbox.capacity),
           x(capacity * kExpertActivationBytes), ids(static_cast<std::size_t>(capacity) * 40),
           weights(static_cast<std::size_t>(capacity) * 40), count(sizeof(std::int32_t)),
           workspace(static_cast<std::int32_t>(capacity)) {
@@ -30,7 +30,7 @@ struct ExpertHelperExecution::Impl {
         }
         stream.synchronize();
         std::set<std::uint32_t> shapes;
-        for (std::int32_t width = 1; width <= (speculative ? 4 : 1); ++width) {
+        for (std::int32_t width = 1; width <= round_width; ++width) {
             for (std::int32_t batch = 1; batch <= lanes; ++batch) {
                 shapes.insert(static_cast<std::uint32_t>(batch * width));
             }
@@ -70,13 +70,14 @@ struct ExpertHelperExecution::Impl {
 
 ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox,
                                              const std::array<ExpertHelperBank, 48>& banks,
-                                             std::int32_t lanes, bool speculative,
+                                             std::int32_t lanes, std::int32_t round_width,
                                              const HipStream& stream) {
-    if (lanes < 1 || lanes > 12 ||
-        mailbox.capacity != static_cast<std::uint32_t>(lanes * (speculative ? 4 : 1))) {
-        throw std::invalid_argument("expert helper graph capacity/lanes");
+    if (lanes < 1 || round_width < 1 ||
+        mailbox.capacity != static_cast<std::uint32_t>(lanes * round_width) ||
+        mailbox.capacity > kExpertMailboxMaxTokens) {
+        throw std::invalid_argument("expert helper graph capacity/lanes/round width");
     }
-    impl_ = std::make_unique<Impl>(mailbox, banks, lanes, speculative, stream);
+    impl_ = std::make_unique<Impl>(mailbox, banks, lanes, round_width, stream);
 }
 
 ExpertHelperExecution::~ExpertHelperExecution() {
