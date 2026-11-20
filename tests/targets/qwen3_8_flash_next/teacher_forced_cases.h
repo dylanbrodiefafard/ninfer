@@ -1,6 +1,16 @@
 // Included inside the real-artifact test's namespace after its numerical and Engine helpers.
-constexpr std::size_t kTeacherPositions = 49;
 
+// Positions compared per trajectory: the prefill distribution and the decode positions after it.
+// Panel 0 (synthetic regression prompts) pools several prompt seeds at fewer positions each;
+// panel 1 (natural prompts) runs one set at full depth.
+constexpr std::size_t kTeacherPositions    = 49;
+constexpr std::size_t kRegressionPositions = 25;
+// Panel 0 seeds: the four lanes of seed s take prompt_tokens(kShortPrompt + 17 lane, s + lane).
+constexpr std::array<std::uint32_t, 6> kRegressionSeeds{100, 200, 300, 400, 500, 600};
+
+// Pooled bounds of one panel: KL and selected-token logprob gap statistics over every compared
+// position of every trajectory, the pooled top-1 mismatch count, and per-trajectory bounds (a
+// trajectory is one prompt's lane), which keep the pool from hiding one damaged lane.
 struct TeacherCriterion {
     double mean_kl;
     double p95_kl;
@@ -9,42 +19,62 @@ struct TeacherCriterion {
     double p95_gap;
     double maximum_gap;
     std::size_t mismatches;
-    double lane_mean_kl;
+    double trajectory_mean_kl;
+    double trajectory_mean_gap;
+    std::size_t trajectory_mismatches;
+};
+
+// B1 and B4 consume each B1 greedy trajectory, position 0 being the prefill distribution. Each
+// bound is twice the extremum observed over the qualifying arithmetic profiles, rounded upward.
+//   Panel 0, synthetic regression prompts: random-token prompts drive the model into low-margin
+//     states where the B1/B4 arithmetic difference is amplified, and one prompt set's statistics
+//     vary about tenfold between seeds, so the panel pools the six kRegressionSeeds sets (24
+//     trajectories, 600 positions). Qualified on the RTX 5090 alone with BF16 and with FP32
+//     per-route prefill contributions, pooled:
+//       BF16: KL mean/p95/max .050676/.256528/1.613010; gap .111737/.473660/2.819140; top-1
+//         mismatches 41/600; worst trajectory mean KL/gap .199701/.322806, 4/25 mismatches.
+//       FP32: KL .064409/.322893/2.023610; gap .140500/.721426/2.864170; mismatches 55/600;
+//         worst trajectory .271483/.373880, 7/25 mismatches.
+//   Panel 1, natural prompts (one set of four, 196 positions), across three arithmetic
+//     profiles: KL .001456/.007106/.032054; gap .017395/.081709/.226830; mismatches 3/196, at
+//     most 1/49 per lane; per-lane means .003201/.036605.
+// The fixture executes only the resident Ops.
+constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
+    {.mean_kl               = .13,
+     .p95_kl                = .65,
+     .maximum_kl            = 4.1,
+     .mean_gap              = .29,
+     .p95_gap               = 1.45,
+     .maximum_gap           = 5.8,
+     .mismatches            = 110,
+     .trajectory_mean_kl    = .55,
+     .trajectory_mean_gap   = .75,
+     .trajectory_mismatches = 14},
+    {.mean_kl               = .003,
+     .p95_kl                = .015,
+     .maximum_kl            = .065,
+     .mean_gap              = .035,
+     .p95_gap               = .17,
+     .maximum_gap           = .46,
+     .mismatches            = 6,
+     .trajectory_mean_kl    = .0065,
+     .trajectory_mean_gap   = .075,
+     .trajectory_mismatches = 2},
+}};
+
+// Bounds of the Engine-history replay (the four 48-token answers one C=4 Engine batch gives the
+// seed-100 synthetic prompts, replayed B1 on the Program): twice the qualification extrema of
+// single-set regression-prompt teacher forcing, selected-token gap mean .100668 and 10 top-1
+// mismatches overall, per lane gap .210797 and 6 mismatches.
+struct ReplayCriterion {
+    double mean_gap;
+    std::size_t mismatches;
     double lane_mean_gap;
     std::size_t lane_mismatches;
 };
 
-// B1 and B4 consume each B1 greedy trajectory, including the prefill distribution and 48
-// decode positions. Qualification extrema across three arithmetic profiles were:
-//   Regression prompts: KL mean/p95/max .044040/.117163/2.659982; selected-token logprob
-//     gap mean/p95/max .100668/.385929/2.848391; top-1 mismatches 10/196, at most 6/49
-//     per lane; per-lane mean KL/gap .111844/.210797.
-//   Natural prompts: KL .001456/.007106/.032054; gap .017395/.081709/.226830;
-//     mismatches 3/196, at most 1/49 per lane; per-lane means .003201/.036605.
-// Each bound is twice its observed extremum, rounded upward. Per-lane bounds prevent the
-// aggregate from hiding a damaged lane. The fixture executes only the resident Ops.
-constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
-    {.mean_kl         = .09,
-     .p95_kl          = .24,
-     .maximum_kl      = 5.4,
-     .mean_gap        = .21,
-     .p95_gap         = .78,
-     .maximum_gap     = 5.7,
-     .mismatches      = 20,
-     .lane_mean_kl    = .23,
-     .lane_mean_gap   = .43,
-     .lane_mismatches = 12},
-    {.mean_kl         = .003,
-     .p95_kl          = .015,
-     .maximum_kl      = .065,
-     .mean_gap        = .035,
-     .p95_gap         = .17,
-     .maximum_gap     = .46,
-     .mismatches      = 6,
-     .lane_mean_kl    = .0065,
-     .lane_mean_gap   = .075,
-     .lane_mismatches = 2},
-}};
+constexpr ReplayCriterion kReplayCriterion{
+    .mean_gap = .21, .mismatches = 20, .lane_mean_gap = .43, .lane_mismatches = 12};
 
 struct TeacherErrors {
     std::vector<double> kl;
@@ -64,6 +94,14 @@ struct TeacherErrors {
         mismatches += difference.top1_equal ? 0U : 1U;
     }
 
+    void append(const TeacherErrors& other) {
+        kl.insert(kl.end(), other.kl.begin(), other.kl.end());
+        gap.insert(gap.end(), other.gap.begin(), other.gap.end());
+        mismatches += other.mismatches;
+        sum_kl += other.sum_kl;
+        sum_gap += other.sum_gap;
+    }
+
     [[nodiscard]] double mean_kl() const { return sum_kl / static_cast<double>(kl.size()); }
 
     [[nodiscard]] double mean_gap() const { return sum_gap / static_cast<double>(gap.size()); }
@@ -79,13 +117,25 @@ double teacher_p95(std::vector<double> values) {
            fraction * (values[std::min(lower + 1, values.size() - 1)] - values[lower]);
 }
 
-void require_teacher_errors(const TeacherErrors& errors, const TeacherCriterion& criterion,
-                            const std::string& label) {
+// Checks a panel's pooled errors and each trajectory's against the criterion.
+void require_teacher_errors(const TeacherErrors& errors,
+                            std::span<const TeacherErrors> trajectories,
+                            const TeacherCriterion& criterion, const std::string& label) {
+    double worst_kl          = 0.0;
+    double worst_gap         = 0.0;
+    std::size_t worst_misses = 0;
+    for (const auto& trajectory : trajectories) {
+        worst_kl     = std::max(worst_kl, trajectory.mean_kl());
+        worst_gap    = std::max(worst_gap, trajectory.mean_gap());
+        worst_misses = std::max(worst_misses, trajectory.mismatches);
+    }
     std::cout << label << ": KL mean/p95/max " << errors.mean_kl() << '/' << teacher_p95(errors.kl)
               << '/' << *std::max_element(errors.kl.begin(), errors.kl.end()) << "; selected gap "
               << errors.mean_gap() << '/' << teacher_p95(errors.gap) << '/'
               << *std::max_element(errors.gap.begin(), errors.gap.end()) << "; top1 "
-              << errors.kl.size() - errors.mismatches << '/' << errors.kl.size() << '\n';
+              << errors.kl.size() - errors.mismatches << '/' << errors.kl.size()
+              << "; worst trajectory mean KL/gap " << worst_kl << '/' << worst_gap
+              << ", mismatches " << worst_misses << '\n';
     require(errors.mean_kl() <= criterion.mean_kl && teacher_p95(errors.kl) <= criterion.p95_kl &&
                 *std::max_element(errors.kl.begin(), errors.kl.end()) <= criterion.maximum_kl,
             label + ": conditional KL exceeds its numerical envelope");
@@ -94,6 +144,14 @@ void require_teacher_errors(const TeacherErrors& errors, const TeacherCriterion&
                 *std::max_element(errors.gap.begin(), errors.gap.end()) <= criterion.maximum_gap,
             label + ": selected-token logprob gap exceeds its numerical envelope");
     require(errors.mismatches <= criterion.mismatches, label + ": conditional top-1 agreement");
+    for (std::size_t index = 0; index < trajectories.size(); ++index) {
+        const auto& trajectory = trajectories[index];
+        require(trajectory.mean_kl() <= criterion.trajectory_mean_kl &&
+                    trajectory.mean_gap() <= criterion.trajectory_mean_gap &&
+                    trajectory.mismatches <= criterion.trajectory_mismatches,
+                label + ": trajectory " + std::to_string(index) +
+                    " exceeds its numerical envelope");
+    }
 }
 
 fn::Lane teacher_prefill(fn::Program& program, const Tokens& prompt, ninfer::TokenId& first) {
@@ -114,7 +172,7 @@ fn::Lane teacher_prefill(fn::Program& program, const Tokens& prompt, ninfer::Tok
 // Replaying the Engine's published history, rather than another free-running answer, checks
 // request-to-lane publication and state routing after prefill without amplifying a near-tie.
 void require_engine_batch_replay(fn::Program& program, const EngineBatch& observations) {
-    const auto& criterion        = kTeacherCriteria[0];
+    const auto& criterion        = kReplayCriterion;
     double total_gap             = 0.0;
     std::size_t total_mismatches = 0;
     std::size_t total_positions  = 0;
@@ -161,6 +219,78 @@ void require_engine_batch_replay(fn::Program& program, const EngineBatch& observ
             "Engine batch failed independent-history replay");
 }
 
+// Teacher-forces one set of four prompts at `positions` positions: each prompt's B1 greedy
+// trajectory first runs alone, then all four run as one B4 batch on the same B1 histories, and
+// every position's B4 distribution is compared with B1's. Adds every position to `errors` and
+// appends one TeacherErrors per prompt to `trajectories`.
+void teacher_panel(fn::Program& program, const std::array<Tokens, kLanes>& prompts,
+                   std::size_t positions, TeacherErrors& errors,
+                   std::vector<TeacherErrors>& trajectories) {
+    struct SoloTrace {
+        std::vector<ninfer::TokenId> tokens;
+        std::vector<std::uint16_t> logits;
+    };
+
+    const auto vocab = static_cast<std::size_t>(fn::kTokenDomain);
+    std::array<SoloTrace, kLanes> solo;
+    for (std::size_t row = 0; row < kLanes; ++row) {
+        auto& trace = solo[row];
+        trace.tokens.resize(positions);
+        trace.logits.resize(positions * vocab);
+        const auto lane    = teacher_prefill(program, prompts[row], trace.tokens[0]);
+        const auto capture = [&](std::size_t position) {
+            CUDA_CHECK(cudaMemcpy(trace.logits.data() + position * vocab,
+                                  program.state().tail_logits(lane).data,
+                                  vocab * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+        };
+        capture(0);
+        for (std::size_t position = 1; position < positions; ++position) {
+            const std::array lanes{lane};
+            const std::array anchors{trace.tokens[position - 1]};
+            std::array<ninfer::TokenId, 1> next{};
+            program.decode(lanes, anchors, next);
+            trace.tokens[position] = next[0];
+            capture(position);
+        }
+        program.close_lane(lane);
+    }
+    std::array<fn::Lane, kLanes> lanes{};
+    for (std::size_t row = 0; row < kLanes; ++row) {
+        ninfer::TokenId first = -1;
+        lanes[row]            = teacher_prefill(program, prompts[row], first);
+        require(first == solo[row].tokens[0], "teacher-forced first tokens differ");
+    }
+    std::array<TeacherErrors, kLanes> per_lane;
+    for (std::size_t position = 0; position < positions; ++position) {
+        if (position != 0) {
+            std::array<ninfer::TokenId, kLanes> anchors{}, ignored{};
+            // Every lane stays busy on its own B1 history. B4 choices never feed back.
+            // Greedy sampling has no penalties, so its token counters cannot affect logits.
+            for (std::size_t row = 0; row < kLanes; ++row) {
+                anchors[row] = solo[row].tokens[position - 1];
+            }
+            program.decode(lanes, anchors, ignored);
+        }
+        for (std::size_t row = 0; row < kLanes; ++row) {
+            const auto batch      = logits(program, lanes[row]);
+            const auto reference  = std::span(solo[row].logits).subspan(position * vocab, vocab);
+            const auto difference = distribution_difference(batch, reference);
+            require(solo[row].tokens[position] >= 0 &&
+                        solo[row].tokens[position] < fn::kTokenDomain,
+                    "teacher-forced selected token is outside the vocabulary");
+            const auto selected = static_cast<std::size_t>(solo[row].tokens[position]);
+            const double gap    = std::abs(static_cast<double>(bf16(reference[selected])) -
+                                           bf16(batch[selected]) - difference.log_normalizer_delta);
+            errors.add(difference, gap);
+            per_lane[row].add(difference, gap);
+        }
+    }
+    for (std::size_t row = 0; row < kLanes; ++row) {
+        program.close_lane(lanes[row]);
+        trajectories.push_back(std::move(per_lane[row]));
+    }
+}
+
 void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observations) {
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(inputs.artifact);
@@ -171,10 +301,32 @@ void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observ
     options.kv_capacity_tokens = kEngineKvTokens;
     options.lanes              = static_cast<std::int32_t>(kLanes);
     fn::Program program(model, options, device);
-    std::array<std::array<Tokens, kLanes>, 2> panels;
-    for (std::uint32_t row = 0; row < kLanes; ++row) {
-        panels[0][row] = prompt_tokens(kShortPrompt + 17 * row, 100 + row);
+
+    {
+        TeacherErrors pooled;
+        std::vector<TeacherErrors> trajectories;
+        for (const std::uint32_t seed : kRegressionSeeds) {
+            std::array<Tokens, kLanes> prompts;
+            for (std::uint32_t row = 0; row < kLanes; ++row) {
+                prompts[row] = prompt_tokens(kShortPrompt + 17 * row, seed + row);
+            }
+            TeacherErrors seed_errors;
+            std::vector<TeacherErrors> seed_trajectories;
+            teacher_panel(program, prompts, kRegressionPositions, seed_errors, seed_trajectories);
+            std::cout << "teacher-forced B1/B4 panel 0 seed " << seed << ": KL mean/p95/max "
+                      << seed_errors.mean_kl() << '/' << teacher_p95(seed_errors.kl) << '/'
+                      << *std::max_element(seed_errors.kl.begin(), seed_errors.kl.end())
+                      << "; top1 " << seed_errors.kl.size() - seed_errors.mismatches << '/'
+                      << seed_errors.kl.size() << '\n';
+            pooled.append(seed_errors);
+            for (auto& trajectory : seed_trajectories) {
+                trajectories.push_back(std::move(trajectory));
+            }
+        }
+        require_teacher_errors(pooled, trajectories, kTeacherCriteria[0],
+                               "teacher-forced B1/B4 panel 0 (pooled)");
     }
+
     auto frontend = fn::Package::make_frontend(model);
     constexpr std::array<const char*, kLanes> text{
         "Explain how a hash table resolves collisions. Compare separate chaining with open "
@@ -185,88 +337,21 @@ void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observ
         "groundwater. Explain what changes during a drought.",
         "Plan a three-day visit to a coastal town using public transport. Include indoor "
         "alternatives for rainy weather and explain how to keep costs low."};
+    std::array<Tokens, kLanes> natural;
     for (std::size_t row = 0; row < kLanes; ++row) {
         ninfer::PromptInput input;
         input.options.enable_thinking = false;
         input.messages = {ninfer::ChatMessage{.role  = ninfer::ChatRole::User,
                                               .parts = {ninfer::MessagePart{.text = text[row]}}}};
         const auto prepared = frontend.prepare(std::move(input));
-        panels[1][row] = ninfer::targets::qwen3_6::PreparedPromptAccess::view(prepared).token_ids;
+        natural[row] = ninfer::targets::qwen3_6::PreparedPromptAccess::view(prepared).token_ids;
     }
-
-    struct SoloTrace {
-        std::array<ninfer::TokenId, kTeacherPositions> tokens{};
-        std::vector<std::uint16_t> logits;
-    };
-
-    const auto vocab = static_cast<std::size_t>(fn::kTokenDomain);
-    for (std::size_t panel_index = 0; panel_index < panels.size(); ++panel_index) {
-        const auto& prompts = panels[panel_index];
-        std::array<SoloTrace, kLanes> solo;
-        for (std::size_t row = 0; row < kLanes; ++row) {
-            auto& trace = solo[row];
-            trace.logits.resize(kTeacherPositions * vocab);
-            const auto lane    = teacher_prefill(program, prompts[row], trace.tokens[0]);
-            const auto capture = [&](std::size_t position) {
-                CUDA_CHECK(cudaMemcpy(trace.logits.data() + position * vocab,
-                                      program.state().tail_logits(lane).data,
-                                      vocab * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
-            };
-            capture(0);
-            for (std::size_t position = 1; position < kTeacherPositions; ++position) {
-                const std::array lanes{lane};
-                const std::array anchors{trace.tokens[position - 1]};
-                std::array<ninfer::TokenId, 1> next{};
-                program.decode(lanes, anchors, next);
-                trace.tokens[position] = next[0];
-                capture(position);
-            }
-            program.close_lane(lane);
-        }
-        std::array<fn::Lane, kLanes> lanes{};
-        for (std::size_t row = 0; row < kLanes; ++row) {
-            ninfer::TokenId first = -1;
-            lanes[row]            = teacher_prefill(program, prompts[row], first);
-            require(first == solo[row].tokens[0], "teacher-forced first tokens differ");
-        }
-        TeacherErrors total;
-        std::array<TeacherErrors, kLanes> per_lane;
-        for (std::size_t position = 0; position < kTeacherPositions; ++position) {
-            if (position != 0) {
-                std::array<ninfer::TokenId, kLanes> anchors{}, ignored{};
-                // Every lane stays busy on its own B1 history. B4 choices never feed back.
-                // Greedy sampling has no penalties, so its token counters cannot affect logits.
-                for (std::size_t row = 0; row < kLanes; ++row) {
-                    anchors[row] = solo[row].tokens[position - 1];
-                }
-                program.decode(lanes, anchors, ignored);
-            }
-            for (std::size_t row = 0; row < kLanes; ++row) {
-                const auto batch     = logits(program, lanes[row]);
-                const auto reference = std::span(solo[row].logits).subspan(position * vocab, vocab);
-                const auto difference = distribution_difference(batch, reference);
-                require(solo[row].tokens[position] >= 0 &&
-                            solo[row].tokens[position] < fn::kTokenDomain,
-                        "teacher-forced selected token is outside the vocabulary");
-                const auto selected = static_cast<std::size_t>(solo[row].tokens[position]);
-                const double gap =
-                    std::abs(static_cast<double>(bf16(reference[selected])) -
-                             bf16(batch[selected]) - difference.log_normalizer_delta);
-                total.add(difference, gap);
-                per_lane[row].add(difference, gap);
-            }
-        }
-        const auto& criterion   = kTeacherCriteria[panel_index];
-        const std::string label = "teacher-forced B1/B4 panel " + std::to_string(panel_index);
-        require_teacher_errors(total, criterion, label);
-        for (std::size_t row = 0; row < kLanes; ++row) {
-            const auto& errors = per_lane[row];
-            require(errors.mean_kl() <= criterion.lane_mean_kl &&
-                        errors.mean_gap() <= criterion.lane_mean_gap &&
-                        errors.mismatches <= criterion.lane_mismatches,
-                    label + ": lane " + std::to_string(row) + " exceeds its numerical envelope");
-            program.close_lane(lanes[row]);
-        }
+    {
+        TeacherErrors pooled;
+        std::vector<TeacherErrors> trajectories;
+        teacher_panel(program, natural, kTeacherPositions, pooled, trajectories);
+        require_teacher_errors(pooled, trajectories, kTeacherCriteria[1],
+                               "teacher-forced B1/B4 panel 1");
     }
     require_engine_batch_replay(program, observations);
 }
