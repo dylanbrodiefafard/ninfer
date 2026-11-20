@@ -972,6 +972,100 @@ form; racecheck: 0 hazards/errors/warnings. `-Werror` build and clang-tidy (five
 C=5 K3 is unchanged, and the approximately 0.07 ms C=1 width-one round saving implied by
 36 GDN layers is below the established host lanes-bench spread.
 
+### Dense verify projections: A8 at K=2560 (2026-11-19, rejected)
+
+The question was whether the K=2560 dense verify projections should admit `AllowA8` as the 27B
+parents do, or whether their A16 small-T tiling should be fixed for T=17..48. **Neither is
+taken.** At C=8 the [per-batch table](#per-batch-speculation-table-2026-11-16) selects K1 at
+C=6..12, so every full-width C=8 round verifies T=16 columns. Both C=8 1M lanes-bench runs
+(`out/sol/gpu-train/c8/{off,on}/lanes_bench.json`, 8 lanes, 4096-token prompts, context 125000,
+KV capacity 1,000,000, adaptive DFlash) record `rounds_per_draft = [0, 1118, 0, 0]` and
+`[0, 1144, 0, 0]`. At T=16, A8 is no faster.
+
+Op medians in microseconds, RTX 5090, cold L2 (256 MiB memset), 30 repetitions
+(`ninfer_dense_a8_bench`, branch `flash-next-dense-a8-bench` at `4d146ded`;
+`out/sol/gpu-train/night-dense-a8-four.md`). A16 is the public production route. Best A8 is
+the fastest row-scaled E4M3 schedule, and its time includes the separate 4.1 us activation
+quantize launch.
+
+| Shape (read floor) | T=16 A16 / A8 | T=24 A16 / A8 | T=48 A16 / A8 |
+|---|---:|---:|---:|
+| FP8 GDN input [16384,2560] (25.1) | 36.4 / 34.8 | 36.9 / 34.8 | 63.5 / 35.5 |
+| FP8 mixer output [2560,6144] (9.4) | 20.1 / 20.5 | 26.3 / 20.5 | 36.8 / 20.5 |
+| FP8 head [248320,2560] (379.9) | 411.6 / 421.6 | 421.9 / 419.8 | 632.8 / 432.1 |
+| NVFP4 attention input [13312,2560] (11.4) | 20.5 / 20.5 | 26.6 / 22.5 | 32.8 / 32.8 |
+
+The mixer-output A8 time uses the 16-token, 64-row, K256 schedule. The 27B production 64x128
+tile measures 53.2 us at every width shown. Event timing resolves about 2 us here, so differences
+below that are not meaningful.
+
+The measured crossovers are:
+
+- **Mixer output:** A8 from about T=24. This matches the 27B FP8 post-mixer, which takes A8
+  from T=22.
+- **Attention input:** A8 wins only at T=24 and ties at T=16 and T=48.
+- **GDN input:** A8 is at most 4% faster through T=24, and much faster only at T=33..48.
+- **Head:** A16 through T=41.
+
+The A16 fall-offs do not come from weight re-reads; every route reads each weight byte once:
+
+- The small-T MMA covers all columns of its 16 output rows in one tile.
+- The NVFP4 BF16-activation W4A8 path uses one M tile through T=64.
+- The A16 GEMM uses a single token tile below 64 columns.
+
+The fall-offs have three other causes:
+
+- The GDN input at T=33..48 leaves the small-T MMA for the 64x64 A16 GEMM.
+- The head at T=42..48 takes the A16 GEMM. Its crossover `kFp8VocabularyFirstA16GemmT=42`
+  was measured at K=5120.
+- The mixer output's 2560 rows give a 160-CTA grid, and above T=16 each CTA stages
+  `T*6144*2` activation bytes per 98 KB of weights through single-buffered K groups.
+
+A8 at T=16 wins only if producers emit the A8 activation themselves (the GDN gated RMSNorm,
+the QSA sigmoid gate, and the hyper-connection block input), removing the 4.1 us quantize.
+Subtracting it gives the following saving per round:
+
+- mixer output: about 3.7 us x 48 layers;
+- GDN input: about 5.7 us x 36 layers;
+- attention input: about 4.1 us x 12 layers.
+
+The total is about **0.4 ms per round**. In-graph medians are lower than these cold-memset
+medians, so the real saving is likely smaller. In the C=8 nsys trace below, the T=16 GDN input
+takes 29.4 us, the mixer output 12.0 us and the attention input 15.3 us. A8 by itself, with a
+separate quantize launch, saves about 0.06 ms per round (GDN input only).
+
+C=8 round time, measured from the same lanes-bench runs. The helper-on breakdown comes from an
+nsys CUDA-graph node trace of 17 full-width K1 rounds
+(`out/sol/gpu-train/c8/on-c8-node.nsys-rep`, helper on, 34.6 ms wall per round):
+
+| Per round | Helper on | 5090 only |
+|---|---:|---:|
+| Round (lanes-bench decode) | 34.8 ms (412.6 tok/s) | 69.1 ms (212.4 tok/s) |
+| Routed experts, shared expert, MoE glue (5090 kernels) | 24.8 ms | about 59 ms (derived) |
+| Head: drafter T=8, 7.4 launches | 2.77 ms | same |
+| Head: verify T=16 | 0.36 ms | same |
+| Dense verify projections (GDN in 1.06, mixer out 0.57, attention in 0.18 ms) | 1.81 ms | same |
+| GDN core, convolution and replay fold (fold 1.13 ms) | 1.91 ms | same |
+| BF16 controls/indexer projections | 0.63 ms | same |
+| QSA select and attention | 0.58 ms | same |
+| Other | 0.78 ms | same |
+
+The 5090-only expert time is the round time minus the non-expert work, which does not depend on
+the helper. On a 69 ms 5090-only round, the A8 and fusion saving is below 0.6%, under the
+lanes-bench spread. It does not justify a numerics change. The separate drafter heads are a
+larger item (about 2.4 ms per round to recover), and branch `flash-next-batched-draft-head`
+aggregates them.
+
+**Reopening conditions:**
+
+- The per-batch table moves C=8 (or C=6..8) to K>=2, so verify widths reach T>=24.
+- C=9..12 serving matters (K1, T=18..24).
+
+At those widths, A8 with a separate quantize is worth 20-30% on the mixer output and the
+attention input. The A16 head needs a K=2560 GEMM crossover at 48 or above. The GDN input needs
+the small-T MMA through T=48 instead of the GEMM. Any A8 route then needs the accuracy panel
+against the route floor.
+
 ## N-gram read budget
 
 Random 4 KiB O_DIRECT reads of the 52 GB table on the boot SSD (SN850X, ext4) measured about
