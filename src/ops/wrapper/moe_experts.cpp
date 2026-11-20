@@ -17,8 +17,6 @@ namespace ninfer::ops {
 
 // The local-expert bitset covers every routed expert of the moe_experts geometry.
 static_assert(kMoeHelperExperts == kMoeExperts && kMoeExpertMaskWords * 32 == kMoeExperts);
-// Every helper round's local partial sums FP32 contributions, as its FP32 join requires.
-static_assert(kMoeHelperMaxTokens <= kMoeFp32ContributionMaxTokens);
 
 namespace {
 
@@ -78,8 +76,7 @@ constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens, MoeActivationProfi
             a8 ? assignments * kMoeIntermediate : 0,
             a8 ? assignments * sizeof(float) : 0,
             assignments * kMoeHidden *
-                (detail::moe_experts_bf16_contributions(tokens) ? sizeof(std::uint16_t)
-                                                                : sizeof(float))};
+                (moe_bf16_contributions(tokens) ? sizeof(std::uint16_t) : sizeof(float))};
 }
 
 // High-water bytes from a 256-byte aligned cursor: internal alignment gaps, no trailing padding.
@@ -183,7 +180,7 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
         scratch.gated_codes  = static_cast<std::uint8_t*>(carve(bytes.gated_codes));
         scratch.gated_scales = static_cast<float*>(carve(bytes.gated_scales));
     }
-    if (detail::moe_experts_bf16_contributions(tokens)) {
+    if (moe_bf16_contributions(tokens)) {
         scratch.contributions_bf16 = static_cast<std::uint16_t*>(carve(bytes.contributions));
     } else {
         scratch.contributions = static_cast<float*>(carve(bytes.contributions));

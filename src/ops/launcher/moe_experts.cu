@@ -551,7 +551,7 @@ struct MatmulParams {
     float* weights                = nullptr; // [11T] by sorted position: GateUp output, Down input
     std::uint16_t* gated          = nullptr; // GateUp output
     // Down output, exactly one non-null: FP32 rows for calls of at most 48 tokens, else BF16 rows
-    // (moe_experts_bf16_contributions).
+    // (moe_bf16_contributions).
     float* contributions              = nullptr;
     std::uint16_t* contributions_bf16 = nullptr;
     F3Lut books[2]{};        // A16 GateUp: gate, up; Down: down twice

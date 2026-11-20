@@ -758,11 +758,15 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   prefill share in parentheses, so the reserve can be set from evidence.
 - **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
   P is resident; H runs remotely; T is read through mapped memory.
-- **Numerical profile.** The BF16 return adds one BF16 rounding of the helper partial before the
-  join; inside the grouped route each per-route contribution is also stored rounded to BF16
-  before the slot-ordered FP32 sum (about 1.5e-3 relative RMS each, within the Op's FP64-oracle
-  criteria). This is a declared implementation profile for prefill only, and it amends the §2
-  "no intermediate BF16 merge" boundary of the criteria for this route. A8 adds the shared A8
+- **Numerical profile.** Both cards store per-route contributions by one shared profile
+  (`kMoeFp32ContributionMaxTokens` in `ninfer/ops/moe_expert_record.h`): every call above 48
+  tokens, the R9700 grouped route and the 5090's `moe_experts` and `moe_experts_local_partial`
+  alike, computes each contribution in FP32 and stores it rounded once to BF16 before the
+  slot-ordered FP32 sum (about 1.5e-3 relative RMS each, within the Ops' FP64-oracle criteria);
+  decode and verification rounds keep FP32 contributions on both cards. The BF16 return adds one
+  BF16 rounding of the helper partial before the join. These are declared implementation profiles
+  for prefill only, and they amend the §2 "no intermediate BF16 merge" boundary of the criteria
+  for this route. A8 adds the shared A8
   activation profile (about 4e-2 relative L2 per expert product). Both are gated by the frozen
   OFF-versus-ON method of §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and top-1
   against the same reference. Decode remains FP32-joined.

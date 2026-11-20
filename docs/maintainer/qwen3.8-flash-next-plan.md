@@ -1323,11 +1323,13 @@ books.
   two 128-thread matmul CTAs per SM keep fewer loads in flight than the standalone merge grid).
   What remains is gate|up (7.65 / 4.84 ms), then down and the merge.
 - **BF16 contributions (2026-11-19, same bench, median of 20, baseline and candidate interleaved,
-  two rounds agreeing within 0.3%).** Calls above 48 tokens (`kMoeFp32ContributionMaxTokens`)
-  store each per-route contribution rounded once to BF16 (computed in FP32, round to nearest
-  even); the merge widens them exactly and sums in FP32 in slot order, as the R9700 grouped route
-  does. Decode and verification calls (T <= 48, every helper round) keep FP32 contributions, so
-  the helper's FP32 join is unchanged; `moe_experts_local_partial` follows the same boundary. The
+  two rounds agreeing within 0.3%).** Calls above 48 tokens store each per-route contribution
+  rounded once to BF16 (computed in FP32, round to nearest even); the merge widens them exactly
+  and sums in FP32 in slot order. This is the one contribution storage profile of both cards
+  (`kMoeFp32ContributionMaxTokens` in `ninfer/ops/moe_expert_record.h`, which the R9700 grouped
+  route also follows, and whose boundary the helper contract asserts equal to a helper round).
+  Decode and verification calls (T <= 48, every helper round) keep FP32 contributions, so the
+  helper's FP32 join is unchanged; `moe_experts_local_partial` follows the same boundary. The
   workspace's contribution region halves (0.92 GB at T = 16,384). Layer T = 1,024 / 4,096 /
   16,384: A16 906 / 2,554 / 9,383 -> 850 / 2,404 / 8,811 us (-6.2 / -5.9 / -6.1%), A8 862 / 1,989
   / 6,897 -> 805 / 1,762 / 6,302 us (-6.6 / -11.4 / -8.6%); decode suite T = 16 / 48 unchanged

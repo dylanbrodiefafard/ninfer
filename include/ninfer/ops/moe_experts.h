@@ -17,11 +17,6 @@ namespace ninfer::ops {
 // ninfer/ops/moe_expert_record.h): a whole 16,384-token prefill super-chunk.
 inline constexpr std::int32_t kMoeMaxTokens = 16384;
 
-// The largest call that keeps FP32 per-route contributions: the decode and verification band
-// (twelve lanes of four tokens, every expert-helper round). Larger calls, prefill, store each
-// contribution rounded once to BF16 (see "Numeric" in moe_experts).
-inline constexpr std::int32_t kMoeFp32ContributionMaxTokens = 48;
-
 /**
  * Activation precision profile of one moe_experts call, chosen by the caller. Both profiles
  * evaluate the same mathematical formula and are checked against the same FP64 oracle; they differ
@@ -194,12 +189,11 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  *
  * In both, the matrix scales, SiLU and the gate/up product are FP32; that product enters the down
  * projection rounded once to BF16; each per-route contribution (the scaled down output times its
- * route weight or shared scale) is computed in FP32. Calls with T <= 48
- * (kMoeFp32ContributionMaxTokens: decode and verification) keep the contributions in FP32; larger
- * calls (prefill) store each one rounded once to BF16 (round to nearest even), which adds about
- * 1.5e-3 relative RMS error per contribution: the prefill route's implementation profile, within
- * the same oracle criteria. The eleven per-token contributions are summed in FP32 in slot order
- * (j = 0..9, then the shared expert) and the sum is rounded once to BF16. No float atomics: y is
+ * route weight or shared scale) is computed in FP32 and stored by the shared contribution storage
+ * profile (ninfer/ops/moe_expert_record.h): FP32 for T <= 48 (decode and verification), rounded
+ * once to BF16 for larger T (prefill). The eleven per-token contributions are summed in FP32 in
+ * slot order (j = 0..9, then the shared expert) and the sum is rounded once to BF16. No float
+ * atomics: y is
  * bit-identical for identical inputs, profile and T, and a token's column depends only on its
  * own inputs, so permuting the tokens permutes y; the accumulation association and the
  * contribution storage may differ between extents.
@@ -251,15 +245,14 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
  * calls); it must not change while the call runs, since the grouping and the final sum each read
  * it.
  *
- * Numeric: moe_experts' implementation profiles, except that each token's FP32 sum over its
- * included slots in slot order (local routed j ascending, then the shared expert) is stored as
- * FP32, not rounded to BF16. Up to T = 48 (every decode and verification round, whose FP32 partial
- * moe_expert_partial_join adds to the helper's FP32 partial) the summed contributions are FP32, as
- * in moe_experts. Above it (prefill extents, which the both-card prefill joins with the helper's
- * BF16 partial into a BF16 y; docs/maintainer/qwen3.8-flash-next-expert-helper.md section 11.2)
- * the summed contributions are BF16-rounded as in moe_experts. An all-local partial therefore
- * rounds to moe_experts' y of the same call bit for bit at every T. Deterministic for identical
- * inputs and T.
+ * Numeric: moe_experts' implementation profiles, including its contribution storage, except that
+ * each token's FP32 sum over its included slots in slot order (local routed j ascending, then the
+ * shared expert) is stored as FP32, not rounded to BF16. Decode and verification rounds (T <= 48)
+ * therefore sum FP32 contributions, as moe_expert_partial_join's FP32 join with the helper's FP32
+ * partial requires; prefill extents sum BF16 contributions, as the helper's grouped route does
+ * before the both-card join (docs/maintainer/qwen3.8-flash-next-expert-helper.md section 11.2).
+ * An all-local partial rounds to moe_experts' y of the same call bit for bit at every T.
+ * Deterministic for identical inputs and T.
  */
 void moe_experts_local_partial(const Tensor& x, const Tensor& expert_ids,
                                const Tensor& route_weights, const Tensor& shared_scale,

@@ -37,12 +37,6 @@ inline constexpr std::int32_t kMoeSharedExpert = kMoeExperts;
     return (kMoeTopK * tokens + experts * (tile - 1)) / tile + (tokens + tile - 1) / tile;
 }
 
-// Whether a call of `tokens` tokens stores its per-route contributions rounded to BF16 (above
-// kMoeFp32ContributionMaxTokens) rather than as FP32.
-[[nodiscard]] constexpr bool moe_experts_bf16_contributions(std::int32_t tokens) {
-    return tokens > kMoeFp32ContributionMaxTokens;
-}
-
 // One job: up to C assignments of one expert, contiguous in the sorted assignment list.
 struct alignas(16) MoeJob {
     std::int32_t expert; // [0,512) routed, 512 shared
