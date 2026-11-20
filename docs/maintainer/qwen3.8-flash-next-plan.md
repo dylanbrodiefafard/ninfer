@@ -884,8 +884,10 @@ Routing wide verify rounds through the both-card prefill ring was rejected: the 
 above 48 columns do carry the grouped route's BF16-rounded per-route contributions into that FP32
 sum),
 serializes requests through a two-entry ring with host-enqueued copies, and would give one round
-two transports. One per-layer slot per round, the prequeued 48-layer HIP graph per round shape
-and the FP32 join remain the single verify design; prefill keeps its ring. With the K3 ceiling the
+two transports. One per-layer slot per round packet (a pipelined round's two lane halves use
+one ring each), the prequeued HIP graph per round shape (48 layer programs, or 96 for a pipelined
+round: expert-helper §12) and the FP32 join remain the single verify design; prefill keeps its
+ring. With the K3 ceiling the
 capacity and every shape are unchanged (C12 is T48).
 
 **Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch

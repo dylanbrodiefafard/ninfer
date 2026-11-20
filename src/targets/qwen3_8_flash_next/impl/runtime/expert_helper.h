@@ -54,6 +54,10 @@ struct ExpertHelperCudaView {
     // Indexed by ExpertDecodeRing; the split ring's panels exist only with HelperPipeline::Enabled
     // and at least one pipelined round shape.
     std::array<ExpertRoundPanels, 2> rounds;
+    // A pipelined round's routed ids I32 [10,C] over the round's C columns (null without a split
+    // ring): each half copies its layer's routes to its column offset, and the second half admits
+    // the whole round's routed set from them (Forward::moe), so the cache sees one call per layer.
+    std::int32_t* round_ids;
     // Layer-major U32[48,16] device bitsets. local_eligibility is P union T and selects the routes
     // the 5090 computes; admission_eligibility is the F3 records of T, the only records its cache
     // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped).
@@ -95,8 +99,8 @@ public:
     ExpertHelper& operator=(const ExpertHelper&) = delete;
     // CUDA panel bytes for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens]
     // columns, the second halves of pipelined rounds of up to split_tokens in
-    // [0, kExpertMailboxMaxTokens] columns (0: no pipelined round) and prefill requests of
-    // prefill_tokens.
+    // [0, kExpertMailboxMaxTokens] columns (0: no pipelined round) with the round-wide routed-id
+    // panel of max_tokens columns they admit from, and prefill requests of prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
                                                        std::uint32_t split_tokens,
                                                        std::uint32_t prefill_tokens);

@@ -397,6 +397,10 @@ public:
     // Storage remains owned by Forward until the next forward. Throws std::logic_error unless
     // trace_verify_routes is enabled, the frame exists and layer is in [0,kLayers).
     [[nodiscard]] Tensor verify_routes(std::int32_t layer) const;
+    // The packed chain [width,rows] of the latest unresolved verify frame, request-major: the
+    // tokens verify() received, or the anchors and proposals speculate() verified. Valid until the
+    // next forward call; throws std::logic_error without such a frame.
+    [[nodiscard]] std::span<const std::int32_t> verify_tokens() const;
 
     // Host seconds of the last decode round's n-gram gather (including the wait for a pending
     // prefetch's reads) and elapsed stream milliseconds across its split graph/eager work.
@@ -518,7 +522,7 @@ private:
         // A half of a pipelined helper round (enqueue_round_chunks): its index (0 first, 1
         // second; -1 for any other chunk), first row within the round, and the round's rows.
         // `offset` is then its first column in the round, and its input tensors are aligned
-        // copies in the half's ExpertRoundPanels.
+        // copies in the half's ExpertRoundPanels; it has no token_ids (the round embeds once).
         std::int32_t half       = -1;
         std::int32_t row_offset = 0;
         std::int32_t round_rows = 0;

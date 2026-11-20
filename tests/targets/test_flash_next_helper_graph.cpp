@@ -1,9 +1,14 @@
+#include "ops/moe_expert_record_reference.h"
+#include "runtime/expert_helper.h"
 #include "runtime/expert_helper_device.h"
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstddef>
 #include <cstdio>
 #include <set>
@@ -128,20 +133,50 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
     check(cudaMemcpy(primary.count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
 }
 
-// Zero-job exchange of pipelined rounds through the production split graphs: per layer the first
-// half's packet on the primary ring, then the second half's on the split ring, published and
-// acquired in the order the 5090's skewed layer loop uses for one layer (both publishes precede
-// both acquires). Every response row of both halves must be exactly zero.
-void split_zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
-                             Primary& primary, const HipStream& hip) {
-    constexpr std::size_t kLayers = 48;
-    CudaBuffer x(kExpertMailboxMaxTokens * kExpertActivationBytes),
-        ids(kExpertMailboxMaxTokens * 40), weights(kExpertMailboxMaxTokens * 40),
-        partial(2 * kExpertMailboxMaxTokens * kExpertPartialBytes), second_count(4);
-    check(cudaMemset(x.data, 0x3c, kExpertMailboxMaxTokens * kExpertActivationBytes));
-    check(cudaMemset(ids.data, 0xff, kExpertMailboxMaxTokens * 40));
-    check(cudaMemset(weights.data, 0, kExpertMailboxMaxTokens * 40));
-    const std::array<ExpertDecodeRing, 2> rings{ExpertDecodeRing::Primary, ExpertDecodeRing::Split};
+// BF16 bits of a value exactly representable in BF16.
+std::uint16_t bf16_bits(float value) {
+    return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >> 16U);
+}
+
+// Payload exchange of pipelined rounds through the production split graphs. The round's columns
+// carry distinct activations, and each of their route entries names a distinct expert, every one
+// backed by the shared F3 test record, so each expert sees one entry in the split and the unsplit
+// round alike. The first half's packet travels on the primary ring and the second half's, its own
+// columns, on the split ring, published and acquired in the 5090's skewed order: per layer l the
+// first half's acquire of layer l - 1 and publish of layer l, then the second half's. Every column
+// of every layer must equal that column of the unsplit round of the same inputs within the FP32
+// summation-order tolerance, so a request imported from, or a response written to, the wrong ring
+// or column offset fails.
+void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
+                            const Primary& primary, const HipStream& hip) {
+    constexpr std::size_t kLayers = 48, kRoutes = 10, kMaxT = kExpertMailboxMaxTokens;
+    CudaBuffer x(kMaxT * kExpertActivationBytes), ids(kMaxT * kRoutes * sizeof(std::int32_t)),
+        weights(kMaxT * kRoutes * sizeof(float)), counts(3 * sizeof(std::uint32_t)),
+        reference(kLayers * kMaxT * kExpertPartialBytes),
+        partial(kLayers * kMaxT * kExpertPartialBytes);
+    std::vector<std::uint16_t> host_x(kMaxT * kExpertActivationBytes / sizeof(std::uint16_t));
+    for (std::size_t i = 0; i < host_x.size(); ++i) {
+        // +-(1 + h mod 127) * 2^-12 with h a per-element hash: seven significant bits, exact.
+        const std::uint32_t h = static_cast<std::uint32_t>(i) * 2654435761U;
+        const float magnitude = static_cast<float>(1U + (h >> 8U) % 127U) * 0x1p-12F;
+        host_x[i]             = bf16_bits((h & 1U) != 0 ? -magnitude : magnitude);
+    }
+    std::vector<std::int32_t> host_ids(kMaxT * kRoutes);
+    std::vector<float> host_weights(kMaxT * kRoutes);
+    for (std::size_t entry = 0; entry < host_ids.size(); ++entry) {
+        host_ids[entry]     = static_cast<std::int32_t>(entry % 512);
+        host_weights[entry] = 0.0625F * static_cast<float>(1 + entry % kRoutes);
+    }
+    check(
+        cudaMemcpy(x.data, host_x.data(), kMaxT * kExpertActivationBytes, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(ids.data, host_ids.data(), host_ids.size() * sizeof(std::int32_t),
+                     cudaMemcpyHostToDevice));
+    check(cudaMemcpy(weights.data, host_weights.data(), host_weights.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    auto* const count_planes = static_cast<std::uint32_t*>(counts.data);
+    const auto at            = [](const CudaBuffer& buffer, std::size_t bytes) {
+        return static_cast<std::byte*>(buffer.data) + bytes;
+    };
     // (rows, width): T18 split 6+12, T32 16+16, T36 18+18 (the C3 K5, C8 K3 and C12 K2 shapes).
     for (const auto& [rows, width] : {std::pair{3, 6}, std::pair{8, 4}, std::pair{12, 3}}) {
         if (!helper_round_pipelined(HelperPipeline::Enabled, rows, width)) {
@@ -149,51 +184,87 @@ void split_zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& exec
         }
         const auto t     = static_cast<std::uint32_t>(rows * width);
         const auto first = static_cast<std::uint32_t>(helper_first_half_rows(rows) * width);
-        const std::array<std::uint32_t, 2> counts{first, t - first};
-        const std::array<std::uint32_t*, 2> count_planes{
-            primary.count, static_cast<std::uint32_t*>(second_count.data)};
-        for (std::size_t r = 0; r < 2; ++r) {
-            check(cudaMemcpy(count_planes[r], &counts[r], 4, cudaMemcpyHostToDevice));
+        const std::array<std::uint32_t, 3> packet{t, first, t - first};
+        check(cudaMemcpy(count_planes, packet.data(), sizeof(packet), cudaMemcpyHostToDevice));
+        const std::size_t layer_bytes = t * kExpertPartialBytes;
+        // The unsplit round of the same packets.
+        static_cast<void>(mailbox.begin(t, 0, primary.stream, hip));
+        try {
+            execution.launch(t, 0);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                const ExpertMailboxView view = mailbox.cuda_view(ExpertDecodeRing::Primary);
+                expert_mailbox_cuda_publish(view, l, x.data, ids.data, weights.data, count_planes,
+                                            primary.stream);
+                expert_mailbox_cuda_acquire(view, l, count_planes, at(reference, l * layer_bytes),
+                                            primary.stream);
+            }
+            execution.join();
+            mailbox.finish();
+        } catch (...) {
+            mailbox.cancel_and_drain();
+            throw;
         }
-        std::vector<float> response(t * kExpertPartialBytes / sizeof(float));
+        std::vector<float> expected(kLayers * layer_bytes / sizeof(float));
+        check(cudaMemcpy(expected.data(), reference.data, kLayers * layer_bytes,
+                         cudaMemcpyDeviceToHost));
+        float scale = 0.0F;
+        for (const float value : expected) {
+            if (!std::isfinite(value)) {
+                throw std::runtime_error("unsplit helper payload response is not finite");
+            }
+            scale = std::max(scale, std::abs(value));
+        }
+        if (scale == 0.0F) { throw std::runtime_error("unsplit helper payload response is zero"); }
+        // The halves: ring r carries columns [offset[r], offset[r] + packet[r + 1]).
+        const std::array<ExpertDecodeRing, 2> rings{ExpertDecodeRing::Primary,
+                                                    ExpertDecodeRing::Split};
+        const std::array<std::size_t, 2> offset{0, first};
+        const auto publish = [&](std::size_t r, std::uint32_t l) {
+            expert_mailbox_cuda_publish(mailbox.cuda_view(rings[r]), l,
+                                        at(x, offset[r] * kExpertActivationBytes),
+                                        at(ids, offset[r] * kRoutes * sizeof(std::int32_t)),
+                                        at(weights, offset[r] * kRoutes * sizeof(float)),
+                                        count_planes + 1 + r, primary.stream);
+        };
+        const auto acquire = [&](std::size_t r, std::uint32_t l) {
+            expert_mailbox_cuda_acquire(
+                mailbox.cuda_view(rings[r]), l, count_planes + 1 + r,
+                at(partial, l * layer_bytes + offset[r] * kExpertPartialBytes), primary.stream);
+        };
+        std::vector<float> response(expected.size());
         for (unsigned round = 0; round < 3; ++round) {
-            check(
-                cudaMemset(partial.data, 0x7f, 2 * kExpertMailboxMaxTokens * kExpertPartialBytes));
+            check(cudaMemset(partial.data, 0x7f, kLayers * layer_bytes));
             check(cudaDeviceSynchronize());
             static_cast<void>(mailbox.begin(t, first, primary.stream, hip));
             try {
                 execution.launch(t, first);
                 for (std::uint32_t l = 0; l < kLayers; ++l) {
                     for (std::size_t r = 0; r < 2; ++r) {
-                        expert_mailbox_cuda_publish(mailbox.cuda_view(rings[r]), l, x.data,
-                                                    ids.data, weights.data, count_planes[r],
-                                                    primary.stream);
-                    }
-                    // The halves land in one [T] panel at their column offsets.
-                    for (std::size_t r = 0; r < 2; ++r) {
-                        expert_mailbox_cuda_acquire(mailbox.cuda_view(rings[r]), l, count_planes[r],
-                                                    static_cast<std::byte*>(partial.data) +
-                                                        (r == 0 ? 0 : first * kExpertPartialBytes),
-                                                    primary.stream);
+                        if (l != 0) { acquire(r, l - 1); }
+                        publish(r, l);
                     }
                 }
+                acquire(0, kLayers - 1);
+                acquire(1, kLayers - 1);
                 execution.join();
                 mailbox.finish();
             } catch (...) {
                 mailbox.cancel_and_drain();
                 throw;
             }
-            check(cudaMemcpy(response.data(), partial.data, t * kExpertPartialBytes,
+            check(cudaMemcpy(response.data(), partial.data, kLayers * layer_bytes,
                              cudaMemcpyDeviceToHost));
-            if (!std::all_of(response.begin(), response.end(),
-                             [](float value) { return value == 0.0F; })) {
-                throw std::runtime_error("split zero-job helper response is not exactly zero");
+            for (std::size_t i = 0; i < response.size(); ++i) {
+                if (!(std::abs(response[i] - expected[i]) <= 1e-4F * scale)) {
+                    throw std::runtime_error("split helper payload response differs from the "
+                                             "unsplit round at element " +
+                                             std::to_string(i));
+                }
             }
         }
-        std::printf("helper split zero-job exchange T=%u first=%u ok\n", t, first);
+        std::printf("helper split payload exchange T=%u first=%u max=%.3g ok\n", t, first,
+                    static_cast<double>(scale));
     }
-    const std::uint32_t zero = 0;
-    check(cudaMemcpy(primary.count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
 }
 } // namespace
 
@@ -202,26 +273,28 @@ int main() {
         HipDevice device("0000:13:00.0");
         Primary primary;
         HipStream hip;
-        HipBuffer tables(48 * 512 * 8), scales(48 * 512 * 3 * 4);
-        hip_zero(tables.data(), tables.size(), hip);
-        hip_zero(scales.data(), scales.size(), hip);
+        // Every expert of every layer reads one F3 test record at matrix scale 1/64, so payload
+        // exchanges compute real, bounded expert outputs; the other exchanges route no entry.
+        const test::moe_record::Canonical canonical = test::moe_record::make_canonical(
+            ops::MoeExpertCodec::F3G32, test::moe_record::ScaleMode::Narrow, 7);
+        const std::vector<std::uint8_t> packed = test::moe_record::pack_record(canonical);
+        HipBuffer record(packed.size()), tables(48 * 512 * 8), scales(48 * 512 * 3 * 4);
+        const std::vector<std::uint64_t> table(
+            48 * 512, reinterpret_cast<std::uintptr_t>(record.data()) |
+                          static_cast<std::uint64_t>(ops::MoeExpertCodec::F3G32));
+        const std::vector<float> matrix_scales(48 * 512 * 3, 0.015625F);
+        hip_copy_to_device(record.data(), packed.data(), packed.size(), hip);
+        hip_copy_to_device(tables.data(), table.data(), tables.size(), hip);
+        hip_copy_to_device(scales.data(), matrix_scales.data(), scales.size(), hip);
         hip.synchronize();
         // Twelve requests of eight-column K7 chains: the widest round, whose T49..96 shapes take
         // the DMA request route and the helper Op's grouped route.
         constexpr std::uint32_t kLanes = 12, kWidth = 8, kWidest = kLanes * kWidth;
-        std::uint32_t split_capacity = 0;
-        for (std::uint32_t c = 1; c <= kLanes; ++c) {
-            for (std::uint32_t w = 1; w <= kWidth; ++w) {
-                const auto rows = static_cast<std::int32_t>(c);
-                if (helper_round_pipelined(HelperPipeline::Enabled, rows,
-                                           static_cast<std::int32_t>(w))) {
-                    split_capacity = std::max(
-                        split_capacity,
-                        static_cast<std::uint32_t>(rows - helper_first_half_rows(rows)) * w);
-                }
-            }
-        }
-        ExpertMailbox mailbox(kWidest, split_capacity, 64);
+        ExpertMailbox mailbox(kWidest,
+                              ExpertHelper::split_capacity(HelperPipeline::Enabled,
+                                                           static_cast<std::int32_t>(kLanes),
+                                                           static_cast<std::int32_t>(kWidth)),
+                              64);
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
@@ -265,7 +338,7 @@ int main() {
             }
         }
         zero_job_exchange(mailbox, execution, primary, hip);
-        split_zero_job_exchange(mailbox, execution, primary, hip);
+        split_payload_exchange(mailbox, execution, primary, hip);
         static_cast<void>(mailbox.begin(kWidest, 0, primary.stream, hip));
         try {
             execution.launch(kWidest, 0);
@@ -317,9 +390,10 @@ int main() {
             mailbox.finish();
             execution.retire_joined_round();
         }
-        std::printf("production helper graph shapes=%zu replays=2 layers=48 all-SKIP drain=ok "
-                    "zero-job exchange=ok split exchange=ok cancellation/host-exception reuse=ok\n",
-                    shapes.size());
+        std::printf(
+            "production helper graph shapes=%zu replays=2 layers=48 all-SKIP drain=ok "
+            "zero-job exchange=ok split payload exchange=ok cancellation/host-exception reuse=ok\n",
+            shapes.size());
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

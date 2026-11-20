@@ -125,6 +125,8 @@ struct ExpertHelper::Impl {
         if (split) {
             cuda.rounds[1]         = allocate_round_panels(split_tokens, true, allocate);
             cuda.rounds[1].mailbox = mailbox.cuda_view(ExpertDecodeRing::Split);
+            cuda.round_ids         = static_cast<std::int32_t*>(
+                cuda_storage.alloc_bytes(max_t * (kExpertMetadataBytes / 2)).data);
         }
         const auto eligibility =
             cuda_storage.alloc_bytes(placement.local_eligibility.size() * sizeof(std::uint32_t));
@@ -325,7 +327,9 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint3
     const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
     const bool split          = split_tokens != 0;
     return round_panel_bytes(max_tokens, split) +
-           (split ? round_panel_bytes(split_tokens, true) : 0) +
+           (split ? round_panel_bytes(split_tokens, true) +
+                        aligned(std::size_t{max_tokens} * (kExpertMetadataBytes / 2))
+                  : 0) +
            2 * aligned(48 * 16 * sizeof(std::uint32_t)) +
            aligned(prefill * (kExpertActivationBytes / 2)) +
            aligned(prefill * kExpertPrefillScaleBytes) +

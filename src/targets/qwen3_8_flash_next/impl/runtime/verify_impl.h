@@ -70,6 +70,17 @@ Tensor Forward::verify_routes(std::int32_t layer) const {
     return Tensor(base, DType::I32, {ops::kMoeTopK, pending_verify_width_ * pending_verify_rows_});
 }
 
+std::span<const std::int32_t> Forward::verify_tokens() const {
+    if (pending_verify_width_ == 0) {
+        throw std::logic_error("Flash-Next verification tokens are unavailable");
+    }
+    const auto& ingress =
+        *static_cast<const VerifyIngress*>(verify_ingress_staging_.value().data());
+    return std::span<const std::int32_t>(ingress.tokens)
+        .first(static_cast<std::size_t>(pending_verify_width_) *
+               static_cast<std::size_t>(pending_verify_rows_));
+}
+
 GdnReplayRecords Forward::verify_records(std::int32_t width) const {
     const std::int32_t outer = state_.lanes() * kGdnLayers;
     GdnReplayRecords records;

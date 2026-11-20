@@ -885,8 +885,8 @@ std::vector<Forward::SubChunk> Forward::enqueue_round_chunks(const SubChunk& who
         half.half       = h;
         half.row_offset = row_offset;
         half.round_rows = rows;
-        half.token_ids =
-            Tensor(static_cast<std::int32_t*>(whole.token_ids.data) + offset, DType::I32, {tokens});
+        // The round embeds its tokens once, before the layer loop; a half reads none.
+        half.token_ids      = Tensor{};
         half.rope_positions = Tensor(panels.rope_positions, DType::I32, {tokens, kMropeAxes});
         half.slots          = Tensor(panels.slots, DType::I32, {width, half_rows});
         half.qsa_positions =
@@ -1790,29 +1790,47 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                     panels.compact_count, stream_);
     }
 #endif
-    if (staged) { CUDA_CHECK(cudaStreamWaitEvent(stream_, stage_planned_.get(), 0)); }
-    // A pipelined half admits under its whole round's policy.
-    const ops::MoeCacheAdmission admission = std::max(chunk.rows, chunk.round_rows) >= 2
-                                                 ? ops::MoeCacheAdmission::FrequencyFilter
-                                                 : ops::MoeCacheAdmission::EveryMiss;
-    ops::moe_expert_cache_admit(
-        s.expert_ids, expert_table_, host_table_, fill_table_, cache_, layer, admission, stream_,
-        chunk.lane < 0 ? &chunk_.decode_cache_counters : &chunk_.expert_cache_counters,
+    // A pipelined round admits once per layer, as the unsplit round does: its first half admits
+    // nothing (its hits read their slots and its misses their mapped host records, the bytes an
+    // admitted fill would copy) and records its routes in the round's ids panel; the second half,
+    // whose routes follow them there, admits the round's routes. Route counts, lookup counters and
+    // frequency state therefore see each round's routed set once, and the cache's state transition
+    // is the unsplit round's: no Op between the two admissions changes cache state.
+    const bool admits = chunk.half != 0;
+    Tensor admit_ids  = s.expert_ids;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        helper_ ? &admit_eligible : nullptr,
-#else
-        nullptr,
-#endif
-        chunk.lane < 0 ? &chunk_.decode_route_counts : nullptr);
-    CUDA_CHECK(cudaEventRecord(admitted_.get(), stream_));
-    CUDA_CHECK(cudaStreamWaitEvent(fs, admitted_.get(), 0));
-    if (staged) {
-        ops::moe_expert_cache_fill(staging_.source.view({ops::kMoeExperts, 1}),
-                                   fill_table_.slice(1, layer, 1), 0, fs);
-    } else {
-        ops::moe_expert_cache_fill(host_table_, fill_table_, layer, fs);
+    if (chunk.half >= 0) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            helper_view_.round_ids + static_cast<std::size_t>(chunk.offset) * ops::kMoeTopK,
+            s.expert_ids.data, s.expert_ids.bytes(), cudaMemcpyDeviceToDevice, stream_));
+        admit_ids =
+            Tensor(helper_view_.round_ids, DType::I32, {ops::kMoeTopK, chunk.offset + tokens});
     }
-    CUDA_CHECK(cudaEventRecord(filled_.get(), fs));
+#endif
+    if (staged) { CUDA_CHECK(cudaStreamWaitEvent(stream_, stage_planned_.get(), 0)); }
+    if (admits) {
+        const ops::MoeCacheAdmission admission = std::max(chunk.rows, chunk.round_rows) >= 2
+                                                     ? ops::MoeCacheAdmission::FrequencyFilter
+                                                     : ops::MoeCacheAdmission::EveryMiss;
+        ops::moe_expert_cache_admit(
+            admit_ids, expert_table_, host_table_, fill_table_, cache_, layer, admission, stream_,
+            chunk.lane < 0 ? &chunk_.decode_cache_counters : &chunk_.expert_cache_counters,
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            helper_ ? &admit_eligible : nullptr,
+#else
+            nullptr,
+#endif
+            chunk.lane < 0 ? &chunk_.decode_route_counts : nullptr);
+        CUDA_CHECK(cudaEventRecord(admitted_.get(), stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(fs, admitted_.get(), 0));
+        if (staged) {
+            ops::moe_expert_cache_fill(staging_.source.view({ops::kMoeExperts, 1}),
+                                       fill_table_.slice(1, layer, 1), 0, fs);
+        } else {
+            ops::moe_expert_cache_fill(host_table_, fill_table_, layer, fs);
+        }
+        CUDA_CHECK(cudaEventRecord(filled_.get(), fs));
+    }
     if (next) {
         const DeviceSpan span = staging_.span;
         Tensor stage = staging_.stage.slice(1, parity(following), 1).view({ops::kMoeExperts});
@@ -1844,8 +1862,10 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         slots = staging_.deferred;
     }
     // filled_ follows the layer's staging copy on the fill stream, so it covers the staged records.
+    // A call that admitted nothing has no fill to wait for and reads no slot it did not find.
     const ops::MoeExpertsDeferral deferral{.slots = slots, .ready = filled_.get()};
-    Tensor y = columns(chunk_.block_output, kHidden, tokens);
+    const ops::MoeExpertsDeferral* const deferred = admits ? &deferral : nullptr;
+    Tensor y                                      = columns(chunk_.block_output, kHidden, tokens);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_round || helper_prefill) {
         Tensor partial = helper_round
@@ -1853,12 +1873,12 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                              : Tensor(helper_view_.prefill_partial[request % kExpertPrefillRing],
                                       DType::FP32, {kHidden, tokens});
         ops::moe_experts_local_partial(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
-                                       profile, eligible, partial, work_, stream_, &deferral);
+                                       profile, eligible, partial, work_, stream_, deferred);
     } else
 #endif
     {
         ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, profile, y, work_,
-                         stream_, &deferral);
+                         stream_, deferred);
     }
     if (next) {
         // The span's last readers (this moe_experts and, earlier on the fill stream, the admitted
@@ -1869,7 +1889,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                    staging_.stage.slice(1, parity(following), 1), 0, fs,
                                    ops::kMoeStagingFillBlocks);
     }
-    ops::moe_expert_cache_commit(expert_table_, fill_table_, layer, stream_);
+    if (admits) { ops::moe_expert_cache_commit(expert_table_, fill_table_, layer, stream_); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // The helper's partial is collected and joined by moe_join_prefill, or for a pipelined half by
     // enqueue_layer_loop's moe_join_round after the other half's layer.

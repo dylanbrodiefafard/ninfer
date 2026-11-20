@@ -55,7 +55,7 @@ expert-read kernel is not a useful compute cost model.
 |---|---|
 | Core | New `src/core/hip_device.{h,cpp}`, `expert_mailbox.{h,cpp,cu,hip}`: checked PCI selection, HIP device/stream/event/graph/device-buffer RAII; CUDA allocation/HIP registration and both aliases; bounded raw publish/acquire/copy/ack operations. No expert IDs, placement policy or model scheduling in core. |
 | Ops | The concurrent Op owner's HIP expert contract/implementation under `include/ninfer/ops/` and `src/ops/`; CUDA expert partition/pack, local partial and final join contracts in that same ownership boundary. Cache eligibility belongs to `moe_expert_cache`. No mathematical kernels in the target or core. |
-| Flash-Next Program | New `impl/runtime/expert_helper.{h,cpp}` and `expert_helper_profile.h`: placement, immutable helper banks, metadata upload, per-round 48-layer HIP graph construction/submission and lifecycle. `Program` owns it; `Forward` receives a non-owning view. `ExpertResidency` owns only the remaining CUDA cache. |
+| Flash-Next Program | New `impl/runtime/expert_helper.{h,cpp}` and `expert_helper_profile.h`: placement, immutable helper banks, metadata upload, per-round HIP graph construction/submission (one per round shape) and lifecycle. `Program` owns it; `Forward` receives a non-owning view. `ExpertResidency` owns only the remaining CUDA cache. |
 | EngineProgram | `impl/engine/engine_program.cpp::make_program_options`, startup diagnostics and request-error propagation. No HIP scheduling in `ConcurrentExecutor`, no helper lane state. |
 | Product | `include/ninfer/types.h::EngineOptions`, `apps/cli/{options.h,options.cpp,main.cpp}`, `src/serve/{serve_options.h,serve_options.cpp,generation_service.cpp}`: one startup option, forwarded to Engine. |
 
@@ -277,8 +277,9 @@ record is read through its mapped host address.
 
 ## 5. Mailbox, helper scheduling and failures
 
-Allocate one fixed-capacity slot per layer (and, for pipelined rounds, a second ring of 48 slots: §12), sized for `Tmax = lanes × (DFlash ? K_c + 1 : 1)`
-(at most 96), not per physical request lane. Each slot has disjoint input/output payloads and 128-byte-separated
+Allocate one fixed-capacity slot per layer, sized for `Tmax = lanes × (DFlash ? K_c + 1 : 1)`
+(at most 96), not per physical request lane; pipelined rounds add a second ring of 48 slots
+(§12). Each slot has disjoint input/output payloads and 128-byte-separated
 producer/consumer header lines. CUDA is the only request writer; HIP is the only response writer.
 A separate host-written cancellation line is not a second writer to either sequence flag.
 Obtain CPU, CUDA and HIP aliases explicitly; a CUDA device pointer is not a HIP pointer.
@@ -289,7 +290,8 @@ export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
 the output is **10,240 FP32 bytes**. The original-token map stays in CUDA, so it is not transmitted.
-Headers contain protocol version, layer, T, N, execution status and a 64-bit round sequence.
+Headers contain protocol version, layer, the packet width (T for an unsplit round, the half's
+columns for a pipelined one: §12), N, execution status and a 64-bit round sequence.
 Qualify 64-bit system atomics on both devices in the startup protocol test; phase 0b's measured
 flag round trip alone does not establish this extended packet protocol. Aligned payloads use
 `uint4` transactions. At T96 all 48 payload slots total 71.2 MB plus headers, at T48 35.6 MB,
@@ -298,8 +300,10 @@ experts, not a second expert arena. Compact CUDA source panels add at most 499,7
 (T96); they are not another host exchange allocation. Initialize backing storage once so
 fixed-capacity DMA never reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HIP.
 
-For every round, target `ExpertHelper::begin_round(T)` launches a pre-instantiated HIP graph,
-serialized on one helper stream with reusable VRAM scratch: per layer L, one import kernel
+For every round, target `ExpertHelper::begin_round(rows, width, split)` launches the
+pre-instantiated HIP graph of the round's shape (T, and for a pipelined round the first half's
+columns), serialized on one helper stream with reusable VRAM scratch: per layer L and packet (one
+packet per layer, or two for a pipelined round, §12), one import kernel
 (the bounded wait/import of request L, which also stages response L's header and publication
 value) and the helper Op, which takes the imported ID and weight planes as they arrive and writes
 its FP32 rows directly into response L's mapped payload through the HIP alias. On the persistent
@@ -854,14 +858,17 @@ only half A's join of layer l - 1. The 5090 therefore runs in this order:
 3. B's join of layer l - 1.
 4. B's layer l.
 
-The R9700 runs A(l), B(l), A(l+1) and so on back to back, while the 5090 runs the other half's layer.
+The R9700 runs A(l), B(l), A(l+1) and so on back to back, while the 5090 runs the other half's
+layer.
 Per-layer split-and-join, with both halves joined before the next layer, gains nothing. The 5090's
 per-call layer chain is almost all fixed cost (103/121/127 us at T 4/12/16), so it does not shrink
 with the half's width, and the R9700 gains only that difference minus its own per-call floor.
 
 **Policy.** `helper_round_split.h`: `rows >= 3` and `18 <= T <= 48`. This comes from the
 per-layer timeline model (`out/sol/microbatch-pipeline-design.md`): -20% to -25% of the layer
-phase at the helper table's default shapes, and no loss in any modeled scenario. Above 48 columns,
+phase at the helper table's default shapes. The worst admitted shapes lose slightly: C10 K1 (T20)
+up to +1% in the model's sensitivity grid, and C9 K1 (T18), between its C8 and C10 rows, about
++5%. Above 48 columns,
 the whole round takes the grouped route. `ExpertHelper` owns the rule (`round_split`), and Forward
 asks it, so the CUDA graphs and the HIP graph agree. `ProgramOptions::helper_pipeline` disables it.
 
@@ -885,7 +892,15 @@ asks it, so the CUDA graphs and the HIP graph agree. `ProgramOptions::helper_pip
   must survive the other half's mixer.
 - `moe` stops after the cache commit. `moe_join_round` acquires, joins and injects.
 - GDN records use the half's row offset.
-- Admission uses the whole round's row count.
+- The expert cache sees one call per layer, as in the unsplit round. The first half admits
+  nothing: its hits read their slots and its misses their mapped host records (the bytes an
+  admitted fill would copy), and it copies its routes into the round's ids panel
+  (`ExpertHelperCudaView::round_ids`). The second half admits the round's whole routed set from
+  that panel under the whole round's row count, then fills and commits. Route counts (and so the
+  route profiles behind `generate_expert_helper_profile.py`), lookup and miss counters, TinyLFU
+  frequencies and CLOCK transitions therefore equal the unsplit round's; no cache-state Op runs
+  between the two halves of a layer. The cost is a second PCIe read of each admitted miss the
+  first half routes (mapped by the first half, then copied by the fill).
 - Expert staging is off for halves; it is a residency overlay and changes no result.
 
 **Numerics.** Each half computes exactly what a round of only its lanes computes. That differs
@@ -894,6 +909,16 @@ from the unsplit round wherever an Op's route depends on T:
 - the FP8 GDN-input and mixer-output tiers and the hyper-connection read's tiers;
 - the R9700 Op's per-expert WMMA/SIMT choice, which depends on route entry counts.
 
-This is the same class of difference that batch composition already causes. The head runs once
-over all columns after both joins. `parity --mode pipeline-check` reports, per pipelined shape,
-the columns bit-identical to the half alone and KL/top-1 against the unsplit round.
+This is the same class of difference that batch composition already causes. The final
+hyper-connection read and the head run once over all T columns after both joins, so the logits
+and tail logits may differ from the half alone's where their tiers depend on T.
+
+`parity --mode pipeline-check` is the exactness gate. At every pipelined shape it compares the
+eager pipelined verification, committed, with each half verified and committed alone: the
+DFlash2 target features of every column, every layer's routed experts, and each lane's committed
+continuation image except its tail logits. The QSA K/V the round appends is not compared
+directly; later columns' features depend on earlier columns' K/V, so only the last valid
+column's K/V is uncovered. At every shape it compares a speculative round through
+the captured graph pair with the eager verification of the chain that round verified. It exits
+nonzero on any difference, or when no shape was pipelined. Logits and tail logits are reported
+for information only, with KL and top-1 against the unsplit round.

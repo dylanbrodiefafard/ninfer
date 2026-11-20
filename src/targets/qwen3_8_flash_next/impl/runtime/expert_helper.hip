@@ -30,12 +30,12 @@ struct ExpertHelperExecution::Impl {
     // Keyed by (T, F): the round's columns and its first half's (0: unsplit).
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<HipGraph>> graphs;
 
-    // One layer's program for the `tokens`-column packet on `ring`: the import kernel (acquiring the
-    // request and staging the response) and the helper Op, which writes the response payload in
-    // place through the ring's HIP alias. On the persistent route (T <= 48) the Op publishes the
-    // response sequence as its completion signal; a wider call takes no signal, so a one-thread
-    // publish kernel follows it in stream order. Staging, count, publication and workspace are
-    // reused by the next program in stream order.
+    // One layer's program for the `tokens`-column packet on `ring`: the import kernel (acquiring
+    // the request and staging the response) and the helper Op, which writes the response payload
+    // in place through the ring's HIP alias. On the persistent route (T <= 48) the Op publishes
+    // the response sequence as its completion signal; a wider call takes no signal, so a
+    // one-thread publish kernel follows it in stream order. Staging, count, publication and
+    // workspace are reused by the next program in stream order.
     void enqueue_layer(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens) {
         const bool signalled =
             tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
