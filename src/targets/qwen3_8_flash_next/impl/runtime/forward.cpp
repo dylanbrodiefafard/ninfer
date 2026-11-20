@@ -530,6 +530,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         verify_ingress_staging_.emplace(sizeof(VerifyIngress));
         verify_commit_staging_.emplace(sizeof(VerifyCommitIngress));
         fold_stream_.emplace(StreamPriority::Lowest);
+        priority_stream_.emplace(StreamPriority::Highest);
         std::construct_at(static_cast<VerifyIngress*>(verify_ingress_staging_->data()));
         std::construct_at(static_cast<VerifyCommitIngress*>(verify_commit_staging_->data()));
     }
@@ -548,7 +549,6 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         std::construct_at(static_cast<SpecIngress*>(spec_ingress_staging_->data()));
         std::construct_at(static_cast<SpecEgress*>(spec_egress_staging_->data()));
         drafts_ready_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
-        draft_stream_.emplace(StreamPriority::Highest);
         token_masks_ = std::make_unique<qwen3_6::TokenMaskExchange>(
             verify_.token_masks, verify_.mask_sampling, verify_.mask_nodes, stream_);
         CUDA_CHECK(
@@ -579,7 +579,20 @@ Forward::~Forward() {
     static_cast<void>(cudaStreamSynchronize(fill_stream_.get()));
     static_cast<void>(cudaStreamSynchronize(mask_stream_.get()));
     if (fold_stream_) { static_cast<void>(cudaStreamSynchronize(fold_stream_->get())); }
-    if (draft_stream_) { static_cast<void>(cudaStreamSynchronize(draft_stream_->get())); }
+    if (priority_stream_) { static_cast<void>(cudaStreamSynchronize(priority_stream_->get())); }
+}
+
+cudaStream_t Forward::fork_priority_stream() {
+    if (!priority_stream_) { return stream_; }
+    CUDA_CHECK(cudaEventRecord(priority_fork_.get(), stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(priority_stream_->get(), priority_fork_.get(), 0));
+    return priority_stream_->get();
+}
+
+void Forward::join_priority_stream() {
+    if (!priority_stream_) { return; }
+    CUDA_CHECK(cudaEventRecord(priority_join_.get(), priority_stream_->get()));
+    CUDA_CHECK(cudaStreamWaitEvent(stream_, priority_join_.get(), 0));
 }
 
 void Forward::clear_expert_cache_counts() {
@@ -1786,17 +1799,17 @@ void Forward::drain_helper_round() {
     const auto original = std::current_exception();
     helper_->cancel_and_drain();
     auto status = cudaStreamSynchronize(fill_stream_.get());
-    if (draft_stream_) {
+    if (priority_stream_) {
         // A speculative graph A cancelled with the round may still run on its own stream.
-        const auto draft = cudaStreamSynchronize(draft_stream_->get());
-        if (status == cudaSuccess) { status = draft; }
+        const auto priority = cudaStreamSynchronize(priority_stream_->get());
+        if (status == cudaSuccess) { status = priority; }
     }
     // Successful host-abort cleanup leaves the helper reusable and lets the caller rethrow
     // its original exception. A real cleanup failure keeps that root cause nested as well.
     try {
         helper_->check_failure();
         if (status != cudaSuccess) {
-            throw HipError(std::string("expert helper fill/draft-stream drain: ") +
+            throw HipError(std::string("expert helper fill/priority-stream drain: ") +
                            cudaGetErrorString(status));
         }
     } catch (const std::exception& cleanup) {

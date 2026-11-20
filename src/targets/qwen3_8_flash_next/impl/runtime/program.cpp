@@ -290,7 +290,18 @@ bool Program::service_expert_refill(bool allow) {
     // Each boundary consumes the demand state of the round that just ended, so a boundary that
     // ran no decode round (idle, prefill-only) never inherits an older round's misses.
     const bool demand_misses = forward_.take_round_demand_misses();
-    return residency_.service_refill(stream_, copy_stream_, allow && !demand_misses);
+    // The refill select would otherwise queue behind the whole grid of a pending GDN replay fold,
+    // and the next round's graph A, ordered after it, would lose its overlap with the fold.
+    cudaStream_t priority = forward_.fork_priority_stream();
+    bool active           = false;
+    try {
+        active = residency_.service_refill(priority, copy_stream_, allow && !demand_misses);
+    } catch (...) {
+        forward_.join_priority_stream();
+        throw;
+    }
+    forward_.join_priority_stream();
+    return active;
 }
 
 void Program::write_route_profile(bool force) {

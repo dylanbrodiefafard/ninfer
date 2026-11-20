@@ -257,14 +257,10 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
         feature_offset_  = 0;
         feature_columns_ = width * rows;
-        // Graph A runs beside the previous commit's GDN fold (the draft_stream_ member comment);
-        // stream_ resumes after the whole graph.
-        cudaStream_t draft = draft_stream_.value().get();
-        CUDA_CHECK(cudaEventRecord(round_fork_.get(), stream_));
-        CUDA_CHECK(cudaStreamWaitEvent(draft, round_fork_.get(), 0));
-        spec_a_graphs_.at(index).launch(draft);
-        CUDA_CHECK(cudaEventRecord(round_join_.get(), draft));
-        CUDA_CHECK(cudaStreamWaitEvent(stream_, round_join_.get(), 0));
+        // Graph A's drafter runs beside the previous commit's GDN fold, which the graph waits for
+        // before its first target layer; stream_ resumes after the whole graph.
+        spec_a_graphs_.at(index).launch(fork_priority_stream());
+        join_priority_stream();
         CUDA_CHECK(cudaEventSynchronize(drafts_ready_.value().get()));
         auto& verify_ingress = *static_cast<VerifyIngress*>(verify_ingress_staging_.value().data());
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -300,7 +296,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             throw;
         }
 #endif
-        CUDA_CHECK(cudaStreamSynchronize(draft_stream_.value().get()));
+        CUDA_CHECK(cudaStreamSynchronize(priority_stream_.value().get()));
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         CUDA_CHECK(cudaStreamSynchronize(fill_stream_.get()));
         CUDA_CHECK(cudaStreamSynchronize(mask_stream_.get()));
