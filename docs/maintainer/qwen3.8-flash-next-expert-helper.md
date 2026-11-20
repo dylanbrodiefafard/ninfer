@@ -772,7 +772,7 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   OFF-versus-ON method of §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and top-1
   against the same reference. Decode remains FP32-joined.
 - **Measured (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, KL against the
-  study reference over 2,044 positions; rows predate the BF16 per-route contributions: ON rows those of the R9700, every row those of the 5090).** The route floor is OFF prefill versus OFF decode: mean
+  study reference over 2,044 positions; rows predate the BF16 per-route contributions of both cards).** The route floor is OFF prefill versus OFF decode: mean
   0.0113, p99 0.166.
 
   | Run | KL mean | p99 | top-1 | Pairwise KL mean / p99 |

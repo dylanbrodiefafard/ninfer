@@ -1485,12 +1485,12 @@ overlap it. 16K is the default: within 7% of 32K at half the stall.
 Prefill sub-chunks can run the routed experts with A8 activations
 (`ForwardOptions::prefill_activation`, Engine `--expert-prefill-activation a8`), with and without
 the R9700 helper; decode and verification rounds stay A16 with FP32 contributions. A16 stays the
-default. A8 is measured faster (helper-on prefill 1.13x / 1.14x over A16 at 16K / 64K, below) but, with the helper on,
-the product configuration, it costs 0.7 points of top-1 (0.9550 against 0.9618) and 8% mean KL
-against A16 on the same build. The first panel, which led to approving A8, was more favourable;
-the re-run below is the evidence for keeping it opt-in. Open question: why the helper-on A8 path
-loses more top-1 than the 5090-only one (0.68 against 0.15 points), when both cards apply the
-same activation codec and contribution profile; the R9700's A8 grouped route
+default. A8 prefills faster: with the helper, 1.13x / 1.14x over A16 at 16K / 64K (bench below).
+But in the product configuration, helper on, it costs 0.7 points of top-1 against A16 on the same
+build (0.9550 against 0.9618) and 8% mean KL. The first panel, which led to approving A8, was more
+favourable; the re-run below is the evidence for keeping it opt-in. Open question: why the
+helper-on A8 path loses more top-1 than the 5090-only one (0.68 against 0.15 points), when both
+cards apply the same activation codec and contribution profile; the R9700's A8 grouped route
 (`moe_helper_experts`) is the place to look.
 
 Evidence:
