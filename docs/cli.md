@@ -373,9 +373,10 @@ widest measured arm that omits the failing hop, including K0 when even perfect l
 repay that placement's measured drafting cost. Acceptance moves in long stretches, so a lowered
 ceiling holds 256 published rounds and then probes the earlier ceiling with fresh windows; a probe
 that steps down again doubles the next hold (up to 4096 rounds), and one that survives as long as
-it waited restores the 256-round hold. There is no cross-request timed exploration. The request ceiling follows its own
-acceptance evidence alone; the running batch's table arm caps only the width each round executes,
-so a request that shared a large batch drafts at the wider arm again when the batch drains.
+it waited restores the 256-round hold. There is no cross-request timed exploration. The request
+ceiling follows its own acceptance evidence alone; the running batch's table arm caps only the
+width each round executes, so a request that shared a large batch drafts at the wider arm again
+when the batch drains.
 The shared width is the largest request policy window among rows eligible to draft, and every
 eligible row drafts that full width: a row's unverified columns would save only their
 routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping
