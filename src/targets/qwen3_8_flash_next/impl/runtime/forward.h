@@ -86,11 +86,13 @@ struct ForwardOptions {
     // changes no result, only when records cross PCIe. Disabled allocates no staging storage.
     ExpertStaging expert_staging = ExpertStaging::Enabled;
     // Activation profile of the routed experts of prefill sub-chunks (decode and verification
-    // rounds are always A16). A16 feeds the expert products BF16 activations; A8 quantizes each
-    // gate/up and down input row to E4M3 with an FP32 row scale (moe_activation_quantize's codec,
-    // shared by both cards). With an expert helper the profile also fixes the link form: A16 sends
-    // the BF16 activations, A8 the E4M3 codes and row scales (half the bytes).
-    ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A16;
+    // rounds are always A16). A8, the default, quantizes each gate/up and down input row to E4M3
+    // with an FP32 row scale (moe_activation_quantize's codec, shared by both cards); A16 feeds the
+    // expert products BF16 activations. With an expert helper the profile also fixes the link
+    // form: A8 sends the E4M3 codes and row scales, A16 the BF16 activations (twice the bytes).
+    // The accuracy and speed evidence for the default is in
+    // docs/maintainer/qwen3.8-flash-next-plan.md ("A8 routed-expert prefill default").
+    ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A8;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Program-owned stable CUDA helper panels; included in device_bytes before fixed-slot
     // planning, but allocated by ExpertHelper rather than this Forward's arenas.

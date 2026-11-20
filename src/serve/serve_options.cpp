@@ -128,6 +128,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--vision] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--context-checkpoints off|on|a,b,c] "
            "[--ngram-table PATH] [--qsa-select-budget 512|1024|2048] "
+           "[--expert-prefill-activation a8|a16] "
            "[--expert-route-profile PATH] [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION] "
            "[--lm-head-draft] [--no-thinking] [--preserve-thinking] [--system-prepend TEXT] "
            "[--default-thinking-token-budget N|off] "
@@ -171,13 +172,15 @@ std::string serve_usage_text(const char* argv0) {
            "(both require DFlash). Marks at or above --max-context stay unused. "
            "Advertised freeze F is the committed chunk end at or past the mark. Turn-rollback "
            "checkpoints do not depend on the ladder.\n"
-           "       --expert-helper-pci selects one gfx1201 helper for Flash-Next decode only;\n"
-           "       requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON. Experimental, no qualified "
-           "speedup.\n"
+           "       --expert-helper-pci selects one gfx1201 helper for Flash-Next decode and "
+           "prefill;\n"
+           "       requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON. Experimental.\n"
            "       --expert-route-profile PATH is Flash-Next only: overwrites decode route JSON\n"
            "       every five minutes at a settled round boundary and at clean shutdown.\n"
            "       qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and "
-           "accepts --qsa-select-budget (QSA blocks per query, default 512). Its DFlash2 companion "
+           "accepts --qsa-select-budget (QSA blocks per query, default 512) and "
+           "--expert-prefill-activation (routed-expert prefill activations: a8, the default, "
+           "E4M3 rows with FP32 scales; a16 BF16; decode is always BF16). Its DFlash2 companion "
            "enables adaptive K0-3 with the full shared head; --spec none disables it. RAM/disk KV "
            "tiers are supported. It rejects --lm-head-draft, --dflash-verify-width, context "
            "checkpoints, "
@@ -380,6 +383,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--qsa-select-budget") {
             options.qsa_select_budget =
                 parse_qsa_select_budget_flag(require_value("--qsa-select-budget"));
+        } else if (arg == "--expert-prefill-activation") {
+            options.expert_prefill_activation =
+                parse_expert_prefill_activation_flag(require_value("--expert-prefill-activation"));
         } else if (arg == "--context-checkpoints") {
             options.context_checkpoint_marks =
                 parse_context_checkpoint_marks_flag(require_value("--context-checkpoints"));

@@ -88,9 +88,10 @@ Options:
   --window-min-tokens N  narrowest super-chunk that streams through the windows (default 512)
   --expert-staging on|off  predictive expert staging of decode and verification rounds (default
                        on); it changes when records cross PCIe, never a result
-  --prefill-activation A16|A8  routed-expert activation profile of prefill (default A16); with
-                       --expert-helper-pci it also sets the link form (A8 sends E4M3 codes and row
-                       scales). Decode and verification stay A16. Not for lanes-bench (the Engine)
+  --prefill-activation A16|A8  routed-expert activation profile of prefill (default A8, the
+                       product default); with --expert-helper-pci it also sets the link form (A8
+                       sends E4M3 codes and row scales). Decode and verification stay A16.
+                       lanes-bench passes it as the Engine's --expert-prefill-activation
   --calib-counts PATH  CUDA-only cache warm-start '<i8' .npy [48,512] counts
                       helper mode uses its compiled profile; trace modes are CUDA-only
   --kv-format F        QSA state format: nvfp4 (default) or bf16
@@ -185,7 +186,7 @@ struct Options {
     double window                                        = 1.0;
     std::int32_t window_min_tokens                       = 512;
     fn::ExpertStaging expert_staging                     = fn::ExpertStaging::Enabled;
-    ninfer::ops::MoeActivationProfile prefill_activation = ninfer::ops::MoeActivationProfile::A16;
+    ninfer::ops::MoeActivationProfile prefill_activation = fn::ForwardOptions{}.prefill_activation;
     std::filesystem::path calib_counts;
     ninfer::ops::QsaKvFormat kv_format = ninfer::ops::QsaKvFormat::NVFP4G16;
     // Lane modes: the batch sizes (lanes-check) or concurrencies (lanes-bench).

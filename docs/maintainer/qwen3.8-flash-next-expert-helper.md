@@ -722,9 +722,10 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   result is 5,120 B.
   The profile is `ForwardOptions::prefill_activation` (a typed `ops::MoeActivationProfile`); it
   selects the local prefill experts with or without a helper and, with one, the link form. Decode
-  and verification stay A16 with the FP32 join. The CLI and server do not expose it; the parity
-  tool has `--prefill-activation A16|A8`. A16 is the default: the A8 panel below does not meet
-  the pairwise criterion, so it stays an explicit, unqualified option.
+  and verification stay A16 with the FP32 join. A8 is the default (plan, "A8 routed-expert
+  prefill default"); the CLI and server select A16 with `--expert-prefill-activation a16`, the
+  parity tool with `--prefill-activation A16`. The A8 panel below does not meet the pairwise
+  criterion against A16; A8 is gated against the reference instead.
 - **Transport.** A prefill round is one mailbox round of `48 x sub-chunks` requests, indexed
   `k = layer * sub-chunks + sub-chunk`. Requests use a two-entry ring of pinned host memory
   (request and response headers, activation, scale, route-id, route-weight and result planes,
@@ -782,8 +783,8 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   | ON A8 | 0.01732 | 0.280 | 0.9633 | 0.0142 / 0.173 versus ON A16 |
 
   ON A16 is at the floor against OFF A16. A8 is as close to the reference as A16 in mean and
-  top-1, but its differences from A16 (mean 0.014 to 0.015) exceed the floor, so it is not the
-  default. Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
+  top-1, but its differences from A16 (mean 0.014 to 0.015) exceed the floor; the user accepted
+  that for the A8 default. Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
   top-1 0.9653; ON 0.01556, 0.219, 0.9614.
 - **Interruption** stays at 16,384-token super-chunk boundaries. A helper prefill round
   completes or poisons like a decode round. There is no CUDA-only fallback. A super-chunk's sink,

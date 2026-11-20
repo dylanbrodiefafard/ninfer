@@ -139,6 +139,7 @@ std::string usage_text(const char* argv0) {
            "       [--vision] [--no-cuda-graph] [--capture-context-checkpoint]\n"
            "       [--context-checkpoints off|on|a,b,c]\n"
            "       [--ngram-table PATH] [--qsa-select-budget 512|1024|2048]\n"
+           "       [--expert-prefill-activation a8|a16]\n"
            "       [--expert-route-profile PATH] [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]\n"
            "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
@@ -167,12 +168,14 @@ std::string usage_text(const char* argv0) {
            "P-less sampling is enabled by default and uses temperature (default 1.5) and seed "
            "only; top-p, top-k, min-p, and penalties are ignored.\n"
            "--no-p-less-sampling opts into the registered production sampler.\n"
-           "--expert-helper-pci selects one gfx1201 expert helper for Flash-Next decode only.\n"
-           "Requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON; experimental, no qualified speedup.\n"
+           "--expert-helper-pci selects one gfx1201 expert helper for Flash-Next decode and\n"
+           "prefill. Requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON; experimental.\n"
            "--expert-route-profile PATH is Flash-Next only: overwrites decode route JSON every\n"
            "five minutes at a settled round boundary and at clean shutdown.\n"
            "qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and accepts\n"
-           "--qsa-select-budget (QSA blocks per query, default 512). A DFlash2 companion enables\n"
+           "--qsa-select-budget (QSA blocks per query, default 512) and\n"
+           "--expert-prefill-activation (routed-expert prefill activations: a8, the default, E4M3\n"
+           "rows with FP32 scales; a16 BF16; decode is always BF16). A DFlash2 companion enables\n"
            "adaptive K0-3 with the full shared head; --spec none disables it. RAM/disk KV tiers\n"
            "are supported. It rejects --lm-head-draft, --dflash-verify-width, context "
            "checkpoints,\n"
@@ -288,6 +291,8 @@ Options parse_options(int argc, char** argv) {
             }
         } else if (arg == "--qsa-select-budget") {
             options.qsa_select_budget = parse_qsa_select_budget_flag(value(arg));
+        } else if (arg == "--expert-prefill-activation") {
+            options.expert_prefill_activation = parse_expert_prefill_activation_flag(value(arg));
         } else if (arg == "--stop-token-id") {
             const std::uint32_t token = parse_u32(value(arg), "stop-token-id", true);
             if (token > static_cast<std::uint32_t>(std::numeric_limits<TokenId>::max())) {

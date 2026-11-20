@@ -171,6 +171,23 @@ enum class QsaSelectBudget : std::uint8_t {
     throw std::invalid_argument("--qsa-select-budget must be 512, 1024 or 2048");
 }
 
+// qwen3.8-flash-next: activation precision of the routed experts in prefill sub-chunks; decode and
+// verification rounds always use BF16 activations. A8 quantizes each expert input row to E4M3 with
+// an FP32 row scale on both cards (and halves the activation bytes sent to an expert helper); A16
+// keeps BF16 activations.
+enum class ExpertPrefillActivation : std::uint8_t {
+    A8,
+    A16,
+};
+
+// Parses `--expert-prefill-activation`: a8 or a16.
+[[nodiscard]] inline ExpertPrefillActivation
+parse_expert_prefill_activation_flag(std::string_view raw) {
+    if (raw == "a8") { return ExpertPrefillActivation::A8; }
+    if (raw == "a16") { return ExpertPrefillActivation::A16; }
+    throw std::invalid_argument("--expert-prefill-activation must be a8 or a16");
+}
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -235,6 +252,8 @@ struct EngineOptions {
     std::optional<std::string> expert_helper_pci;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.
     std::optional<QsaSelectBudget> qsa_select_budget;
+    // qwen3.8-flash-next only; unset selects A8. Other targets reject a value.
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
     bool generation_recovery = true;

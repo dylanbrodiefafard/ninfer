@@ -182,9 +182,10 @@ The RTX 5090 tree investigation is in
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
-| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next decode expert helper: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
 | `--expert-route-profile PATH` | Flash-Next only: atomically overwrite decode/verify routed-set JSON at startup, every five minutes at a settled round boundary, and at clean shutdown; no restart accumulation | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
+| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. Decode and verification always use BF16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
 | `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
@@ -297,8 +298,10 @@ in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime a
 primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
 cause. The dual-card container script sets both.
 
-The helper owns immutable decode-resident experts chosen from the compiled CALIB profile. All
-prefill stays local; KV/cache pressure changes primary residency, never helper ownership.
+The helper owns immutable resident experts chosen from the compiled CALIB profile and computes
+them in decode, verification and prefill; prefill sends it the routed-expert activations in the
+`--expert-prefill-activation` form (E4M3 rows by default). KV/cache pressure changes primary
+residency, never helper ownership.
 `--expert-route-profile PATH` writes statistics and is **not** a helper placement input flag.
 There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
 cross-device nonce before readiness; missing/unsupported devices, allocation, registration or

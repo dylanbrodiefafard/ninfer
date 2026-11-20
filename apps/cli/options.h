@@ -48,6 +48,7 @@ struct Options {
     std::filesystem::path expert_route_profile_path;
     std::optional<std::string> expert_helper_pci;
     std::optional<QsaSelectBudget> qsa_select_budget;
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
 
     bool capture_context_checkpoint = false;
     std::vector<std::uint32_t> context_checkpoint_marks;
