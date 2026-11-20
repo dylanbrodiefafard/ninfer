@@ -180,12 +180,10 @@ void Program::resolve_round(std::span<const std::int32_t> counts) {
             }
         }
         if (speculative_options_.adaptive_draft && !forced_adaptive_k_) {
-            auto& policy   = state_.dflash_lane(pending_lanes_[row]).policy;
-            const auto cap = choose_k(static_cast<std::int32_t>(counts.size()));
-            // A smaller batch during drain must not raise an existing request's draft window.
-            // Commit this cap only with publication, preserving rejection bytes; applying it
-            // before observe keeps a batch-growth cap from reading as an acceptance step-down.
-            policy.ceiling = std::min(policy.ceiling, cap);
+            // The request ceiling tracks acceptance evidence alone; the batch table's cap bounds
+            // only the width a round executes (decode_round), so a request that shared a large
+            // batch drafts at the wider arm again once the batch shrinks.
+            auto& policy = state_.dflash_lane(pending_lanes_[row]).policy;
             // Matcher licensing can truncate a device walk even when every licensed
             // token is published. Such a prefix is not an acceptance observation.
             if (extent > 0 && counts[row] == pending_round_.raw_counts[row]) {
@@ -193,8 +191,6 @@ void Program::resolve_round(std::span<const std::int32_t> counts) {
                                pending_round_.accepted[row]);
             }
             policy.advance();
-            // A probe restores at most the same cap.
-            policy.ceiling = std::min(policy.ceiling, cap);
         }
         const auto& config = round_sampling_[row];
         if (pending_speculative_ && pending_k_ > 0 && extent > 0 && config.p_less != 0 &&

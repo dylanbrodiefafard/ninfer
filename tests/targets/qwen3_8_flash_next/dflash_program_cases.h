@@ -124,7 +124,9 @@ void dflash_program_cases(const Inputs& inputs) {
                 const auto drain = program.decode_round(
                     std::span(lanes).subspan(1, 1), std::span(anchors).subspan(1, 1),
                     std::span(limits).subspan(1, 1), fn::RoundLogprobs::Skip);
-                require(drain.width == 3, "batch drain raised an existing request's ceiling");
+                // The batch-of-three table cap (K2) bounded the shared round only; the request's
+                // acceptance ceiling is untouched, so the lone request drafts the C1 table arm.
+                require(drain.width == 4, "a batch cap lowered the request's ceiling");
                 const std::array committed{drain.counts[0]};
                 anchors[1] = drain.tokens[static_cast<std::size_t>(committed[0] - 1)];
                 program.resolve_round(committed);
