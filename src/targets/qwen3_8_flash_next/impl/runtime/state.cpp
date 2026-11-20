@@ -16,9 +16,34 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 
-constexpr std::size_t kAlignment        = 256;
-constexpr std::size_t kDflashCountBytes = 256;
-static_assert(ops::kPLessProposalCalibrationTemperatureCount == 8);
+constexpr std::size_t kAlignment = 256;
+
+// The fixed 256-byte DFlash metadata block that ends a continuation image, independent of host
+// struct padding: the pending feature count (I32), the p-less draft temperature (FP32), the
+// proposal calibration sums (FP64) and counts (U64) per grid temperature, then the request-local
+// speculation policy's per-hop reached, accepted and low-window counters (U32 [kDflashMaxK] each),
+// its observed width, ceiling and restore ceiling (I32), and its held rounds, probe hold and
+// probing flag (U32). Bytes past the policy are zero.
+namespace dflash_metadata {
+constexpr std::size_t kBytes         = 256;
+constexpr std::size_t kGrid          = ops::kPLessProposalCalibrationTemperatureCount;
+constexpr std::size_t kHops          = kDflashMaxK;
+constexpr std::size_t kPending       = 0;
+constexpr std::size_t kTemperature   = 4;
+constexpr std::size_t kSums          = 8;
+constexpr std::size_t kCounts        = kSums + kGrid * sizeof(double);
+constexpr std::size_t kReached       = kCounts + kGrid * sizeof(std::uint64_t);
+constexpr std::size_t kAccepted      = kReached + kHops * sizeof(std::uint32_t);
+constexpr std::size_t kLowWindows    = kAccepted + kHops * sizeof(std::uint32_t);
+constexpr std::size_t kPolicyWidth   = kLowWindows + kHops * sizeof(std::uint32_t);
+constexpr std::size_t kPolicyCeiling = kPolicyWidth + sizeof(std::int32_t);
+constexpr std::size_t kPolicyRestore = kPolicyCeiling + sizeof(std::int32_t);
+constexpr std::size_t kPolicyHeld    = kPolicyRestore + sizeof(std::int32_t);
+constexpr std::size_t kPolicyProbe   = kPolicyHeld + sizeof(std::uint32_t);
+constexpr std::size_t kPolicyProbing = kPolicyProbe + sizeof(std::uint32_t);
+static_assert(kPolicyProbing + sizeof(std::uint32_t) <= kBytes);
+} // namespace dflash_metadata
+
 // I32 entries per lane id: each id starts its own 16-byte group, the alignment the QSA Ops require
 // of a lanes selector.
 constexpr std::int32_t kLaneIdStride = 4;
@@ -290,7 +315,7 @@ std::size_t State::continuation_bytes() const noexcept {
                                      : dflash_cache_->lane_host_bytes() +
                                            static_cast<std::size_t>(kDflashFeatures) *
                                                kDflashWidth * sizeof(std::uint16_t) +
-                                           kDflashCountBytes);
+                                           dflash_metadata::kBytes);
 }
 
 Tensor State::tail_logits(std::int32_t lane) const {
@@ -317,21 +342,33 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
         CUDA_CHECK(
             cudaMemcpyAsync(bytes, pending.data, pending.bytes(), cudaMemcpyDeviceToHost, stream));
         bytes += pending.bytes();
-        std::memset(bytes, 0, kDflashCountBytes);
+        namespace m = dflash_metadata;
+        std::memset(bytes, 0, m::kBytes);
         const auto& metadata = open_lane(lane).dflash;
-        std::memcpy(bytes, &metadata.pending, sizeof(metadata.pending));
-        std::memcpy(bytes + 4, &metadata.draft_temperature, sizeof(metadata.draft_temperature));
-        std::memcpy(bytes + 8, metadata.calibration_sum.data(), sizeof(metadata.calibration_sum));
-        std::memcpy(bytes + 72, metadata.calibration_count.data(),
+        std::memcpy(bytes + m::kPending, &metadata.pending, sizeof(metadata.pending));
+        std::memcpy(bytes + m::kTemperature, &metadata.draft_temperature,
+                    sizeof(metadata.draft_temperature));
+        std::memcpy(bytes + m::kSums, metadata.calibration_sum.data(),
+                    sizeof(metadata.calibration_sum));
+        std::memcpy(bytes + m::kCounts, metadata.calibration_count.data(),
                     sizeof(metadata.calibration_count));
-        // The fixed 256-byte metadata block includes the request-local policy, independently
-        // of host struct padding. Its windows survive RAM/SSD transport and lane relocation.
-        std::memcpy(bytes + 136, metadata.policy.reached.data(), sizeof(metadata.policy.reached));
-        std::memcpy(bytes + 148, metadata.policy.accepted.data(), sizeof(metadata.policy.accepted));
-        std::memcpy(bytes + 160, metadata.policy.low_windows.data(),
+        // The request-local policy's windows survive RAM/SSD transport and lane relocation.
+        std::memcpy(bytes + m::kReached, metadata.policy.reached.data(),
+                    sizeof(metadata.policy.reached));
+        std::memcpy(bytes + m::kAccepted, metadata.policy.accepted.data(),
+                    sizeof(metadata.policy.accepted));
+        std::memcpy(bytes + m::kLowWindows, metadata.policy.low_windows.data(),
                     sizeof(metadata.policy.low_windows));
-        std::memcpy(bytes + 172, &metadata.policy.width, sizeof(metadata.policy.width));
-        std::memcpy(bytes + 176, &metadata.policy.ceiling, sizeof(metadata.policy.ceiling));
+        std::memcpy(bytes + m::kPolicyWidth, &metadata.policy.width, sizeof(metadata.policy.width));
+        std::memcpy(bytes + m::kPolicyCeiling, &metadata.policy.ceiling,
+                    sizeof(metadata.policy.ceiling));
+        std::memcpy(bytes + m::kPolicyRestore, &metadata.policy.restore,
+                    sizeof(metadata.policy.restore));
+        std::memcpy(bytes + m::kPolicyHeld, &metadata.policy.held, sizeof(metadata.policy.held));
+        std::memcpy(bytes + m::kPolicyProbe, &metadata.policy.probe_rounds,
+                    sizeof(metadata.policy.probe_rounds));
+        std::memcpy(bytes + m::kPolicyProbing, &metadata.policy.probing,
+                    sizeof(metadata.policy.probing));
     }
 }
 
@@ -340,22 +377,39 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
     const auto* bytes = static_cast<const std::byte*>(source);
     DflashLaneState restored;
     if (dflash_cache_) {
-        const auto* header = bytes + continuation_bytes() - kDflashCountBytes;
-        std::memcpy(&restored.pending, header, sizeof(restored.pending));
-        std::memcpy(&restored.draft_temperature, header + 4, sizeof(restored.draft_temperature));
-        std::memcpy(restored.calibration_sum.data(), header + 8, sizeof(restored.calibration_sum));
-        std::memcpy(restored.calibration_count.data(), header + 72,
+        namespace m        = dflash_metadata;
+        const auto* header = bytes + continuation_bytes() - m::kBytes;
+        std::memcpy(&restored.pending, header + m::kPending, sizeof(restored.pending));
+        std::memcpy(&restored.draft_temperature, header + m::kTemperature,
+                    sizeof(restored.draft_temperature));
+        std::memcpy(restored.calibration_sum.data(), header + m::kSums,
+                    sizeof(restored.calibration_sum));
+        std::memcpy(restored.calibration_count.data(), header + m::kCounts,
                     sizeof(restored.calibration_count));
-        std::memcpy(restored.policy.reached.data(), header + 136, sizeof(restored.policy.reached));
-        std::memcpy(restored.policy.accepted.data(), header + 148,
+        std::memcpy(restored.policy.reached.data(), header + m::kReached,
+                    sizeof(restored.policy.reached));
+        std::memcpy(restored.policy.accepted.data(), header + m::kAccepted,
                     sizeof(restored.policy.accepted));
-        std::memcpy(restored.policy.low_windows.data(), header + 160,
+        std::memcpy(restored.policy.low_windows.data(), header + m::kLowWindows,
                     sizeof(restored.policy.low_windows));
-        std::memcpy(&restored.policy.width, header + 172, sizeof(restored.policy.width));
-        std::memcpy(&restored.policy.ceiling, header + 176, sizeof(restored.policy.ceiling));
+        std::memcpy(&restored.policy.width, header + m::kPolicyWidth,
+                    sizeof(restored.policy.width));
+        std::memcpy(&restored.policy.ceiling, header + m::kPolicyCeiling,
+                    sizeof(restored.policy.ceiling));
+        std::memcpy(&restored.policy.restore, header + m::kPolicyRestore,
+                    sizeof(restored.policy.restore));
+        std::memcpy(&restored.policy.held, header + m::kPolicyHeld, sizeof(restored.policy.held));
+        std::memcpy(&restored.policy.probe_rounds, header + m::kPolicyProbe,
+                    sizeof(restored.policy.probe_rounds));
+        std::memcpy(&restored.policy.probing, header + m::kPolicyProbing,
+                    sizeof(restored.policy.probing));
         if (restored.pending < 0 || restored.pending > kDflashWidth || restored.policy.width < 0 ||
             restored.policy.width > kDflashMaxK || restored.policy.ceiling < 0 ||
-            restored.policy.ceiling > kDflashMaxK || !std::isfinite(restored.draft_temperature) ||
+            restored.policy.ceiling > kDflashMaxK || restored.policy.restore < 0 ||
+            restored.policy.restore > kDflashMaxK ||
+            restored.policy.probe_rounds < kSpeculativeProbeRounds ||
+            restored.policy.probe_rounds > kSpeculativeMaxProbeRounds ||
+            restored.policy.probing > 1 || !std::isfinite(restored.draft_temperature) ||
             !std::all_of(restored.calibration_sum.begin(), restored.calibration_sum.end(),
                          [](double value) { return std::isfinite(value) && value >= 0.0; })) {
             throw std::invalid_argument(

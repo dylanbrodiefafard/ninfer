@@ -299,10 +299,10 @@ std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& option
         auto scope = builder.scope();
         reserve(builder, ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, lanes));
     }
-    if (options.dflash_features == DflashExecution::Enabled) {
+    if (options.dflash_features == DflashExecution::Enabled && options.max_verify_width > 1) {
         auto scope = builder.scope();
         reserve(builder, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                             kTokenDomain, 1, kDflashMaxK, 1, lanes));
+                             kTokenDomain, 1, options.max_verify_width - 1, 1, lanes));
     }
     return builder.peak_bytes(kAlignment);
 }
@@ -337,13 +337,11 @@ ForwardOptions validated(const ForwardOptions& options) {
         throw std::invalid_argument("qwen3_8_flash_next Forward: window_min_tokens must be at "
                                     "least 2 and expert_window_bytes a multiple of 256");
     }
-    if (options.max_verify_width != 0 &&
-        (options.max_verify_width < 2 || options.max_verify_width > 8)) {
-        throw std::invalid_argument("Flash-Next verify capacity must be 0 or in [2,8]");
+    if (options.max_verify_width < 0 || options.max_verify_width > kDflashWidth) {
+        throw std::invalid_argument("Flash-Next verify capacity must be 0 or in [1,8]");
     }
-    if (options.dflash_features == DflashExecution::Enabled &&
-        options.max_verify_width != kDflashWidth) {
-        throw std::invalid_argument("Flash-Next DFlash features require four-column capacity");
+    if (options.dflash_features == DflashExecution::Enabled && options.max_verify_width == 0) {
+        throw std::invalid_argument("Flash-Next DFlash features require a chain capacity");
     }
     return options;
 }
@@ -541,9 +539,11 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         throw std::invalid_argument("Flash-Next drafter and feature-capture configuration differ");
     }
     if (options_.dflash_features == DflashExecution::Enabled) {
-        if (drafter_ == nullptr || !state_.has_dflash()) {
+        if (drafter_ == nullptr || !state_.has_dflash() ||
+            drafter_->chain_width() != options_.max_verify_width) {
             throw std::invalid_argument(
-                "Flash-Next speculative features require the native drafter");
+                "Flash-Next speculative features require the native drafter at the verify "
+                "chain capacity");
         }
         spec_ingress_staging_.emplace(sizeof(SpecIngress));
         spec_egress_staging_.emplace(sizeof(SpecEgress));

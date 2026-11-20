@@ -75,12 +75,13 @@ void dflash_program_cases(const Inputs& inputs) {
 
     {
         fn::ProgramOptions options;
-        options.ngram_table                = inputs.ngram_table;
-        options.lanes                      = 3;
-        options.context_tokens             = 128;
-        options.kv_capacity_tokens         = 384;
+        options.ngram_table        = inputs.ngram_table;
+        options.lanes              = 3;
+        options.context_tokens     = 128;
+        options.kv_capacity_tokens = 384;
+        // The K7 ceiling captures every arm; the measured table still bounds the shared width.
         options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
-        options.speculative.draft_tokens   = 3;
+        options.speculative.draft_tokens   = fn::kDflashMaxK;
         options.speculative.adaptive_draft = true;
         fn::Program program(model, options, device);
         std::array<fn::Lane, 3> lanes{};
@@ -108,8 +109,11 @@ void dflash_program_cases(const Inputs& inputs) {
             if (ceiling != 2) { program.state().dflash_lane(lanes[1]).policy.ceiling = ceiling; }
             const auto round =
                 program.decode_round(lanes, anchors, limits, fn::RoundLogprobs::Skip);
-            require(round.width == ceiling + 1 && round.counts[0] == 1,
-                    "request step-down did not bound the shared width and root-only row");
+            // Lane 1's ceiling sets the shared width; the stepped-down rows vote for nothing
+            // but still draft that full width.
+            require(round.width == ceiling + 1 && round.counts[0] >= 1 &&
+                        round.counts[0] <= round.width,
+                    "request step-down did not bound the shared width");
             std::array<std::int32_t, 3> counts{round.counts[0], round.counts[1], round.counts[2]};
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 anchors[row] = round.tokens[row * static_cast<std::size_t>(round.width) +
@@ -128,8 +132,11 @@ void dflash_program_cases(const Inputs& inputs) {
         }
         const auto root     = program.speculative_stats(lanes[0]);
         const auto drafting = program.speculative_stats(lanes[1]);
-        require(root.drafted_tokens == 0 && root.fallback_steps == 3 &&
-                    drafting.rounds_per_draft[2] == 2 && drafting.rounds_per_draft[1] == 1 &&
+        require(root.drafted_tokens == 3 && root.rounds == 2 && root.fallback_steps == 1 &&
+                    root.rounds_per_draft[2] == 1 && root.rounds_per_draft[1] == 1 &&
+                    root.rounds_per_draft[0] == 1,
+                "a stepped-down row did not draft the shared width");
+        require(drafting.rounds_per_draft[2] == 2 && drafting.rounds_per_draft[1] == 1 &&
                     drafting.rounds_per_draft[0] == 1,
                 "request-local step-down changed the other row's arm history");
         for (const auto lane : lanes) { program.close_lane(lane); }
@@ -141,17 +148,21 @@ void dflash_program_cases(const Inputs& inputs) {
         bool p_less;
     };
 
+    // K4..K7 run only as fixed or forced arms; K7 greedy also crosses the 2048-slot cyclic wrap
+    // with eight-column pending appends.
     for (const auto test :
          {Case{1, 1, 0.0F, false}, Case{1, 3, 0.0F, false}, Case{1, 3, 0.6F, true},
-          Case{2, 2, 0.7F, false}, Case{1, 0, 0.6F, true}}) {
+          Case{2, 2, 0.7F, false}, Case{1, 0, 0.6F, true}, Case{1, 7, 0.0F, false},
+          Case{1, 7, 0.6F, true}, Case{2, 5, 0.7F, false}}) {
         const auto execute = [&](bool adaptive, bool force = true) {
             fn::ProgramOptions options;
-            options.ngram_table                = inputs.ngram_table;
-            options.lanes                      = test.lanes;
-            options.context_tokens             = 4096;
-            options.kv_capacity_tokens         = std::int64_t{4096} * test.lanes;
-            options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
-            options.speculative.draft_tokens   = adaptive ? 3U : static_cast<std::uint32_t>(test.k);
+            options.ngram_table         = inputs.ngram_table;
+            options.lanes               = test.lanes;
+            options.context_tokens      = 4096;
+            options.kv_capacity_tokens  = std::int64_t{4096} * test.lanes;
+            options.speculative.backend = ninfer::SpeculativeBackend::DFlash;
+            // Both arms share the ceiling, so they size identical verify storage and graphs.
+            options.speculative.draft_tokens   = static_cast<std::uint32_t>(test.k);
             options.speculative.adaptive_draft = adaptive;
             if (adaptive && force) {
                 options.forced_adaptive_k = static_cast<std::uint32_t>(test.k);
@@ -169,7 +180,7 @@ void dflash_program_cases(const Inputs& inputs) {
                 const auto lane            = program.open_lane(4096, sampling).value();
                 owners.push_back(lane);
                 const Tokens prompt =
-                    prompt_tokens(test.k == 3 && test.temperature == 0.0F ? 2047U : 512U,
+                    prompt_tokens(test.k >= 3 && test.temperature == 0.0F ? 2047U : 512U,
                                   73U + static_cast<std::uint32_t>(row));
                 auto remaining = std::span<const ninfer::TokenId>(prompt);
                 while (!remaining.empty()) {

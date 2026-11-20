@@ -20,11 +20,13 @@ struct ExpertHelperBank {
 
 class ExpertHelperExecution {
 public:
-    // prefill_tokens is the token capacity of one prefill request, in [49, 4096]; the prefill
-    // workspace and planes are allocated for it.
+    // Instantiates one 48-layer decode graph per round shape batch * width, batch in [1, lanes] and
+    // width in [1, round_width]; mailbox.capacity must equal lanes * round_width. prefill_tokens
+    // is the token capacity of one prefill request, in [49, 4096]; the prefill workspace and
+    // planes are allocated for it.
     ExpertHelperExecution(ExpertMailboxView mailbox, ExpertPrefillView prefill,
                           const std::array<ExpertHelperBank, 48>& banks, std::int32_t lanes,
-                          bool speculative, const HipStream& stream);
+                          std::int32_t round_width, const HipStream& stream);
     ~ExpertHelperExecution();
     ExpertHelperExecution(const ExpertHelperExecution&)            = delete;
     ExpertHelperExecution& operator=(const ExpertHelperExecution&) = delete;

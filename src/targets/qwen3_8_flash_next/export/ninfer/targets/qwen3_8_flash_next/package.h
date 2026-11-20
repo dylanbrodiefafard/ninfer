@@ -36,7 +36,7 @@
 //                                              target-owned continuation images
 //   windows, live suspension                   funded output windows, secured complete-state RAM
 //                                              images with request and sampling history preserved
-//   speculation                                optional native DFlash2, chain K0..3, full shared
+//   speculation                                optional native DFlash2, chain K0..7, full shared
 //                                              head; complete context and request-stat transport
 //   context checkpoints                        absent (rejected at startup)
 

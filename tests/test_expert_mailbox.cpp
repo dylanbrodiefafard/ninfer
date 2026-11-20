@@ -1,4 +1,5 @@
 #include "core/expert_mailbox.h"
+#include "ninfer/ops/moe_helper_contract.h"
 
 #include <cuda_runtime_api.h>
 
@@ -23,6 +24,10 @@ cudaError_t mailbox_test_cuda_error(cudaStream_t);
 cudaError_t mailbox_test_claim_writer(ExpertMailboxView, cudaStream_t);
 
 namespace {
+constexpr std::uint32_t kLayers = kExpertMailboxLayers;
+// Every panel is sized for the widest round; rounds use a prefix of each layer's slice.
+constexpr std::uint32_t kTokens = kExpertMailboxMaxTokens;
+
 void cuda_check(cudaError_t status) {
     if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
 }
@@ -65,10 +70,10 @@ struct CudaGraph {
 };
 
 struct Panels {
-    CudaBuffer x{48 * 48 * kExpertActivationBytes}, ids{48 * 48 * 40}, weights{48 * 48 * 40},
-        out{48 * 48 * kExpertPartialBytes}, count{4};
-    HipBuffer hx{48 * kExpertActivationBytes}, hi{48 * 40}, hw{48 * 40}, hn{4}, publication{8},
-        bad{4};
+    CudaBuffer x{kLayers * kTokens * kExpertActivationBytes}, ids{kLayers * kTokens * 40},
+        weights{kLayers * kTokens * 40}, out{kLayers * kTokens * kExpertPartialBytes}, count{4};
+    HipBuffer hx{kTokens * kExpertActivationBytes}, hi{kTokens * 40}, hw{kTokens * 40}, hn{4},
+        publication{8}, bad{4};
 
     void initialize(const HipStream& stream) {
         for (auto* p : {&hx, &hi, &hw, &hn, &publication, &bad}) {
@@ -78,27 +83,29 @@ struct Panels {
     }
 
     void input(std::uint32_t n, std::uint32_t seed) {
-        std::vector<std::uint32_t> data(48 * 48 * 1280);
-        for (std::uint32_t l = 0; l < 48; ++l) {
-            for (std::uint32_t i = 0; i < 48 * 1280; ++i) {
-                data[l * 48 * 1280 + i] = seed ^ (l << 16) ^ i;
+        std::vector<std::uint32_t> data(kLayers * kTokens * 1280);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            for (std::uint32_t i = 0; i < kTokens * 1280; ++i) {
+                data[l * kTokens * 1280 + i] = seed ^ (l << 16) ^ i;
             }
         }
         cuda_check(cudaMemcpy(x.data, data.data(), data.size() * 4, cudaMemcpyHostToDevice));
-        for (std::uint32_t l = 0; l < 48; ++l) {
-            for (std::uint32_t i = 0; i < 48 * 10; ++i) {
-                data[l * 48 * 10 + i] = seed ^ (l << 16) ^ i ^ 0x12340000U;
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            for (std::uint32_t i = 0; i < kTokens * 10; ++i) {
+                data[l * kTokens * 10 + i] = seed ^ (l << 16) ^ i ^ 0x12340000U;
             }
         }
-        cuda_check(cudaMemcpy(ids.data, data.data(), 48 * 48 * 40, cudaMemcpyHostToDevice));
-        for (std::uint32_t l = 0; l < 48; ++l) {
-            for (std::uint32_t i = 0; i < 48 * 10; ++i) {
-                data[l * 48 * 10 + i] = seed ^ (l << 16) ^ i ^ 0x56780000U;
+        cuda_check(
+            cudaMemcpy(ids.data, data.data(), kLayers * kTokens * 40, cudaMemcpyHostToDevice));
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            for (std::uint32_t i = 0; i < kTokens * 10; ++i) {
+                data[l * kTokens * 10 + i] = seed ^ (l << 16) ^ i ^ 0x56780000U;
             }
         }
-        cuda_check(cudaMemcpy(weights.data, data.data(), 48 * 48 * 40, cudaMemcpyHostToDevice));
+        cuda_check(
+            cudaMemcpy(weights.data, data.data(), kLayers * kTokens * 40, cudaMemcpyHostToDevice));
         cuda_check(cudaMemcpy(count.data, &n, 4, cudaMemcpyHostToDevice));
-        cuda_check(cudaMemset(out.data, 0xcd, 48 * 48 * kExpertPartialBytes));
+        cuda_check(cudaMemset(out.data, 0xcd, kLayers * kTokens * kExpertPartialBytes));
     }
 
     void output(std::uint32_t n, std::uint32_t seed, const HipStream& stream,
@@ -107,13 +114,13 @@ struct Panels {
         hip_copy_to_host(&bad_count, bad.data(), 4, stream);
         stream.synchronize();
         require(bad_count == 0, "HIP input nonce mismatch");
-        std::vector<std::uint32_t> data(48 * 48 * 2560);
+        std::vector<std::uint32_t> data(kLayers * kTokens * 2560);
         cuda_check(cudaMemcpy(data.data(), out.data, data.size() * 4, cudaMemcpyDeviceToHost));
-        for (std::uint32_t l = 0; l < 48; ++l) {
-            for (std::uint32_t i = 0; i < 48 * 2560; ++i) {
-                require(data[l * 48 * 2560 + i] == (l < layers && i < n * 2560
-                                                        ? seed ^ (l << 16) ^ i ^ 0xa5a5a5a5U
-                                                        : 0xcdcdcdcdU),
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            for (std::uint32_t i = 0; i < kTokens * 2560; ++i) {
+                require(data[l * kTokens * 2560 + i] == (l < layers && i < n * 2560
+                                                             ? seed ^ (l << 16) ^ i ^ 0xa5a5a5a5U
+                                                             : 0xcdcdcdcdU),
                         "CUDA output nonce/untouched tail mismatch");
             }
         }
@@ -121,29 +128,34 @@ struct Panels {
 
     // Layer `layer` of a helper round: the import acquires the request and stages the response,
     // and the nonce kernel stands in for the helper Op, writing the response payload in place
-    // through the HIP alias and publishing it as the Op's completion signal does.
+    // through the HIP alias. As production does, rounds of at most
+    // ops::kMoeHelperPersistentMaxTokens columns publish it with the Op's completion signal and
+    // wider ones with the mailbox's publish kernel queued after the Op.
     void helper(ExpertMailbox& box, std::uint32_t layer, std::uint32_t t, const HipStream& stream) {
+        const auto* staged   = static_cast<const std::uint64_t*>(publication.data());
+        const bool signalled = t <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
         expert_mailbox_hip_import(box.hip_view(), layer, hx.data(), hi.data(), hw.data(),
                                   static_cast<std::uint32_t*>(hn.data()),
                                   static_cast<std::uint64_t*>(publication.data()), t, stream);
         mailbox_test_nonce(hx.data(), hi.data(), hw.data(), box.hip_view().slots[layer].partial,
                            static_cast<std::uint32_t*>(hn.data()),
-                           &box.hip_view().slots[layer].response->sequence,
-                           static_cast<const std::uint64_t*>(publication.data()),
-                           static_cast<std::uint32_t*>(bad.data()), stream);
+                           signalled ? &box.hip_view().slots[layer].response->sequence : nullptr,
+                           staged, static_cast<std::uint32_t*>(bad.data()), stream);
+        if (!signalled) { expert_mailbox_hip_publish(box.hip_view(), layer, staged, t, stream); }
     }
 
     void primary(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream) {
         const auto layer_index = static_cast<std::size_t>(layer);
-        expert_mailbox_cuda_publish(box.cuda_view(), layer,
-                                    static_cast<std::byte*>(x.data) +
-                                        layer_index * 48 * kExpertActivationBytes,
-                                    static_cast<std::byte*>(ids.data) + layer_index * 48 * 40,
-                                    static_cast<std::byte*>(weights.data) + layer_index * 48 * 40,
-                                    static_cast<std::uint32_t*>(count.data), stream);
-        expert_mailbox_cuda_acquire(
-            box.cuda_view(), layer, static_cast<std::uint32_t*>(count.data),
-            static_cast<std::byte*>(out.data) + layer_index * 48 * kExpertPartialBytes, stream);
+        expert_mailbox_cuda_publish(
+            box.cuda_view(), layer,
+            static_cast<std::byte*>(x.data) + layer_index * kTokens * kExpertActivationBytes,
+            static_cast<std::byte*>(ids.data) + layer_index * kTokens * 40,
+            static_cast<std::byte*>(weights.data) + layer_index * kTokens * 40,
+            static_cast<std::uint32_t*>(count.data), stream);
+        expert_mailbox_cuda_acquire(box.cuda_view(), layer, static_cast<std::uint32_t*>(count.data),
+                                    static_cast<std::byte*>(out.data) +
+                                        layer_index * kTokens * kExpertPartialBytes,
+                                    stream);
     }
 };
 
@@ -152,10 +164,11 @@ void replay() {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(48, 0);
+    ExpertMailbox box(kTokens, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     // Changing packed T reuses the same slots/ingress; graph shape is fixed within each replay.
-    for (const auto t : {1U, 4U, 20U, 48U, 4U, 1U}) {
+    // 47 is the widest mapped-copy round, 48 the narrowest DMA round and 96 the widest one.
+    for (const auto t : {1U, 4U, 20U, 47U, 48U, 60U, kTokens, 4U, 1U}) {
         HipGraph helper(hip);
         for (std::uint32_t l = 0; l < 48; ++l) { panels.helper(box, l, t, hip); }
         helper.instantiate();
@@ -165,7 +178,8 @@ void replay() {
         cuda_check(cudaStreamEndCapture(cuda.value, &primary.graph));
         cuda_check(cudaGraphInstantiate(&primary.exec, primary.graph, 0));
         for (std::uint32_t r = 0; r < 7; ++r) {
-            const auto n    = r % 3 == 1 ? (t == 48 ? 47U : t) : 0U;
+            // A DMA round still moves all T rows; a partial N must not license the tail.
+            const auto n    = r % 3 == 1 ? (t >= kExpertMailboxDmaTokens ? t - 1 : t) : 0U;
             const auto seed = 0xcab00000U + r;
             panels.input(n, seed);
             const auto sequence = box.begin(t, cuda.value, hip);
@@ -186,8 +200,8 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
     Panels panels;
     panels.initialize(hip);
     ExpertMailbox box(t, 0);
-    // At T20 and T48, nine compact tokens make three active CTAs (the last partial) of the T20
-    // import's five and of the T48 response acquire, so every failure mode also covers the
+    // Above T1, nine compact tokens make three active CTAs (the last partial) of the T20 import's
+    // five and of the response acquire's ceil(T / 4), so every failure mode also covers the
     // observing CTAs' exit, those with tokens and those without, without a payload read.
     const std::uint32_t n = t == 1 ? 1 : 9;
     panels.input(mode == "invalid" ? t + 1 : n, 0xabcdef01U);
@@ -261,11 +275,11 @@ void teardown() {
     panels.initialize(hip);
     panels.input(1, 0x12345678U);
     {
-        ExpertMailbox box(48, 0);
+        ExpertMailbox box(kTokens, 0);
         HipGraph helper(hip);
-        for (std::uint32_t l = 0; l < 48; ++l) { panels.helper(box, l, 48, hip); }
+        for (std::uint32_t l = 0; l < kLayers; ++l) { panels.helper(box, l, kTokens, hip); }
         helper.instantiate();
-        static_cast<void>(box.begin(48, cuda.value, hip));
+        static_cast<void>(box.begin(kTokens, cuda.value, hip));
         helper.launch(hip);
         panels.primary(box, 0, cuda.value);
         cuda_check(cudaStreamSynchronize(cuda.value));
@@ -287,7 +301,7 @@ void host_exception_reuse() {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    for (const auto tokens : {1U, 48U}) {
+    for (const auto tokens : {1U, 48U, kTokens}) {
         ExpertMailbox box(tokens, 0);
         HipGraph helper(hip);
         for (std::uint32_t layer = 0; layer < 48; ++layer) {
@@ -537,7 +551,8 @@ int main(int argc, char** argv) {
                                      "cuda-deadline", "hip-deadline", "seal-timeout"}) {
                 failure_case(mode);
                 failure_case(mode, 20);
-                failure_case(mode, 48);
+                failure_case(mode, kExpertMailboxDmaTokens);
+                failure_case(mode, kTokens);
             }
             teardown();
             host_exception_reuse();

@@ -58,17 +58,17 @@ struct MoeHelperExpertBank {
 
 /**
  * Storage type of the helper partial y. Fp32 serves every max_tokens and is the decode and
- * verification return; Bf16 serves only max_tokens > kMoeHelperMaxTokens (48), the prefill
- * return, and halves the bytes sent back over the link.
+ * verification return; Bf16 serves only max_tokens > kMoeHelperPersistentMaxTokens (48), the
+ * prefill return, and halves the bytes sent back over the link.
  */
 enum class MoeHelperOutputDtype : std::uint8_t { Fp32, Bf16 };
 
 /**
  * Activation profile of a call: the form of the gate/up input and the arithmetic of the grouped
  * route ("Numeric" at moe_helper_experts). A16 takes BF16 x at every max_tokens. A8 takes x as its
- * E4M3 row quantization (MoeHelperE4m3Rows) and serves only max_tokens > kMoeHelperMaxTokens
- * (48), the prefill extents; it is a private implementation profile of prefill, not a different
- * Op.
+ * E4M3 row quantization (MoeHelperE4m3Rows) and serves only max_tokens >
+ * kMoeHelperPersistentMaxTokens (48); it is a private implementation profile of prefill, not a
+ * different Op.
  */
 enum class MoeHelperActivationProfile : std::uint8_t { A16, A8 };
 
@@ -97,8 +97,8 @@ struct MoeHelperE4m3Rows {
 };
 
 /**
- * Completion signal of a call with max_tokens <= kMoeHelperMaxTokens (48), for an observer on
- * another agent (the expert-helper mailbox's response sequence):
+ * Completion signal of a call with max_tokens <= kMoeHelperPersistentMaxTokens (48), for an
+ * observer on another agent (the expert-helper mailbox's response sequence):
  *
  *   flag   U64, 8-byte aligned, may be host memory mapped into the device: receives *value.
  *   value  U64 [1], 8-byte aligned device memory, read on the device when the call executes.
@@ -241,7 +241,8 @@ private:
  * contributions are summed in FP32 in route-slot order j = 0..9, starting from +0. Calls with
  * max_tokens <= 48 sum the FP32 contributions; larger calls store each contribution rounded once
  * to BF16 (round to nearest even) and sum those, which adds about 1.5e-3 relative RMS error per
- * contribution (the prefill route's implementation profile, within the same criteria). An Fp32 y
+ * contribution (the grouped route's implementation profile, which prefill chunks and verify rounds
+ * wider than 48 columns share, within the same criteria). An Fp32 y
  * is that sum; a Bf16 y is its explicit output cast, one
  * round-to-nearest-even conversion to BF16, so it equals the BF16 rounding of the Fp32 y of the
  * same call bit for bit. No float atomics: y is bit-identical for identical inputs, routes,

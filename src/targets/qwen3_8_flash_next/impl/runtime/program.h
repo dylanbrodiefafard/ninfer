@@ -365,7 +365,11 @@ private:
     std::int32_t pending_k_   = 0;
     bool pending_batch_       = false;
     bool pending_speculative_ = false;
-    [[nodiscard]] std::int32_t choose_k(std::int32_t batch);
+    // The adaptive table's arm for a compact batch of `batch` requests: the widest arm its
+    // placement's row calibrated at or below min(startup ceiling, row default), so every round
+    // the table runs has a step-down reference.
+    [[nodiscard]] std::int32_t choose_k(std::int32_t batch) const;
+    [[nodiscard]] SpeculativePlacement placement() const noexcept;
     void initialize_speculative(Lane lane, RestorePhase phase = RestorePhase::Prompt);
 };
 

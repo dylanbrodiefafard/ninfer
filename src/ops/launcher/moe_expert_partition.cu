@@ -16,7 +16,9 @@ namespace {
 constexpr int kPartitionThreads = 256;
 constexpr int kRoutes           = kMoeHelperRoutesPerToken;
 constexpr int kRowUnits         = kMoeHidden / 8; // 16-byte units of one BF16 activation row
-static_assert(kMoeHelperMaxTokens <= 2 * kWarpSize);
+// Warps whose ballots cover every token of the widest round (three for 96 tokens).
+constexpr int kBallotWarps = (kMoeHelperMaxTokens + kWarpSize - 1) / kWarpSize;
+static_assert(kBallotWarps * kWarpSize <= kPartitionThreads);
 
 // The id moe_route promises ([0,512)), clamped so a violation still indexes the bitset.
 __device__ __forceinline__ int clamped_expert(int id) {
@@ -33,12 +35,12 @@ static_assert(kMoeExpertMaskWords == 2 * kPartitionWarps);
 // Grid 1, block 256. Phase 0: thread i decides locality of experts i and i + 256 (its static bit,
 // or resident: its table entry differs from its host record); the ballot of warp w over each half
 // is word w, respectively w + 8, of the layer's local set, which lane 0 stores in shared memory
-// and in routed_local. Phase 1, after a block barrier: thread t < T (warps 0 and 1) decides
-// whether token t participates; the two warp ballots, published in shared memory, give t its
-// compact row (participants of lower t). It writes compact_map[t] and the inverse source[row] =
-// t; thread 0 writes the count. Phase 2, after a block barrier: the block strides over the N
-// compact rows' 320 16-byte activation units (each a coalesced 16-byte copy) and their 10 route
-// entries.
+// and in routed_local. Phase 1, after a block barrier: thread t < T (warps 0 .. kBallotWarps - 1)
+// decides whether token t participates; the warp ballots, published in shared memory, give t its
+// compact row (participants of lower t: its own warp's lower lanes plus every lower warp). It
+// writes compact_map[t] and the inverse source[row] = t; thread 0 writes the count. Phase 2,
+// after a block barrier: the block strides over the N compact rows' 320 16-byte activation units
+// (each a coalesced 16-byte copy) and their 10 route entries.
 __global__ void __launch_bounds__(kPartitionThreads) moe_expert_partition_kernel(
     const std::uint16_t* __restrict__ x, const std::int32_t* __restrict__ expert_ids,
     const float* __restrict__ route_weights, const std::uint32_t* __restrict__ local_experts,
@@ -46,7 +48,7 @@ __global__ void __launch_bounds__(kPartitionThreads) moe_expert_partition_kernel
     std::uint32_t* __restrict__ routed_local, std::int32_t* __restrict__ compact_map,
     std::uint32_t* __restrict__ compact_count, std::uint16_t* __restrict__ compact_x,
     std::int32_t* __restrict__ compact_ids, float* __restrict__ compact_weights, int tokens) {
-    __shared__ unsigned ballots[2];
+    __shared__ unsigned ballots[kBallotWarps];
     __shared__ int source[kMoeHelperMaxTokens];
     __shared__ std::uint32_t local[kMoeExpertMaskWords];
     const int thread = static_cast<int>(threadIdx.x);
@@ -73,18 +75,21 @@ __global__ void __launch_bounds__(kPartitionThreads) moe_expert_partition_kernel
             participates |= !is_local(local, clamped_expert(expert_ids[thread * kRoutes + j]));
         }
     }
-    if (warp < 2) {
+    if (warp < kBallotWarps) {
         const unsigned ballot = __ballot_sync(kFullWarpMask, participates);
         if (lane == 0) { ballots[warp] = ballot; }
     }
     __syncthreads();
     if (thread < tokens) {
         const unsigned below = (1U << lane) - 1U;
-        const int row        = __popc(ballots[warp] & below) + (warp == 1 ? __popc(ballots[0]) : 0);
-        compact_map[thread]  = participates ? row : -1;
+        int row              = __popc(ballots[warp] & below);
+        for (int lower = 0; lower < warp; ++lower) { row += __popc(ballots[lower]); }
+        compact_map[thread] = participates ? row : -1;
         if (participates) { source[row] = thread; }
     }
-    const int count = __popc(ballots[0]) + __popc(ballots[1]);
+    int count = 0;
+#pragma unroll
+    for (int w = 0; w < kBallotWarps; ++w) { count += __popc(ballots[w]); }
     if (thread == 0) { *compact_count = static_cast<std::uint32_t>(count); }
     __syncthreads();
 

@@ -56,20 +56,27 @@ struct ExpertHelperCudaView {
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
 // One immutable helper and one serialized round owner for this Program. Construct after State,
-// DFlash and extents planning but before ExpertResidency/Forward. CUDA/HIP stream owners and the
+// DFlash and extents planning but before ExpertResidency/Forward. round_width is the startup-fixed
+// packed columns per request of the widest round, in [1, kDflashWidth]: the DFlash2 chain width
+// K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP stream owners and the
 // LoadedModel outlive it. Destruction cancels/joins before destroying graphs or any GPU storage.
 // Internal activation is startup-only; flag-off construction never calls this class.
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
     ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                 std::string_view pci, std::int32_t lanes, bool speculative,
+                 std::string_view pci, std::int32_t lanes, std::int32_t round_width,
                  std::uint32_t prefill_tokens, void* cuda_stream, std::size_t primary_flex_slots);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
+    // CUDA panel bytes for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens]
+    // columns and prefill requests of prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
                                                        std::uint32_t prefill_tokens);
+    // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
+    // lanes outside [1, kMaxLanes] or round_width outside [1, kDflashWidth].
+    [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
     [[nodiscard]] const ExpertSlotPlan& primary_plan() const noexcept;
     [[nodiscard]] const ExpertHelperPlacement& placement() const noexcept;
     [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;

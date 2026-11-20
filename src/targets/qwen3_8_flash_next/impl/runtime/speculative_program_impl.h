@@ -28,12 +28,20 @@ void Program::flush_context(std::span<const Lane> lanes) {
     if (dflash_) { dflash_->flush(lanes); }
 }
 
-std::int32_t Program::choose_k(std::int32_t batch) {
+SpeculativePlacement Program::placement() const noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) { return SpeculativePlacement::ExpertHelper; }
+#endif
+    return SpeculativePlacement::PrimaryOnly;
+}
+
+std::int32_t Program::choose_k(std::int32_t batch) const {
     if (!dflash_) { return 0; }
     const auto ceiling = static_cast<std::int32_t>(speculative_options_.draft_tokens);
     if (!speculative_options_.adaptive_draft) { return ceiling; }
     if (forced_adaptive_k_) { return static_cast<std::int32_t>(*forced_adaptive_k_); }
-    return std::min(ceiling, speculative_batch_policy(static_cast<std::size_t>(batch)).k);
+    const auto& policy = speculative_batch_policy(placement(), static_cast<std::size_t>(batch));
+    return policy.measured_arm_at_most(std::min(ceiling, policy.k));
 }
 
 SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
@@ -48,8 +56,13 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     }
     const auto batch    = static_cast<std::int32_t>(lanes.size());
     auto k              = choose_k(batch);
+    const auto& policy  = speculative_batch_policy(placement(), lanes.size());
     std::int32_t live_k = 0;
     std::array<const qwen3_6::OutputSession*, kMaxLanes> outputs{};
+    // Proposal tokens each row may verify within its output limit and funded slots, or 0 when a
+    // raw one-shot bitset cannot describe future prefixes (session-backed masks are filled
+    // independently for every valid hypothesis after proposal IDs exist).
+    std::array<std::int64_t, kMaxLanes> draft_room{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         if (open_control(lanes[row]).phase != LanePhase::Decoding || output_limits[row] == 0) {
             throw std::logic_error("Flash-Next round row is not decode-ready");
@@ -63,19 +76,21 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         round_sampling_[row] = config;
         const auto room      = state_.reserved_tokens(lanes[row]) - state_.committed(lanes[row]);
         if (room < 1) { throw std::logic_error("Flash-Next round has no funded root slot"); }
-        const auto request_k = dflash_ && speculative_options_.adaptive_draft && !forced_adaptive_k_
-                                   ? std::min(k, state_.dflash_lane(lanes[row]).policy.ceiling)
-                                   : k;
-        const auto extent = std::min({static_cast<std::int64_t>(request_k),
-                                      static_cast<std::int64_t>(output_limits[row]) - 1, room - 1});
         const auto& control = open_control(lanes[row]);
         outputs[row]        = control.mask_armed ? control.mask_output : nullptr;
-        // A raw one-shot bitset cannot describe future prefixes. Session-backed masks
-        // are filled independently for every valid hypothesis after proposal IDs exist.
-        pending_extents_[row] = config.allowed_token_words != nullptr && outputs[row] == nullptr
-                                    ? 0
-                                    : static_cast<std::int32_t>(extent);
-        if (pending_extents_[row] != 0) { live_k = std::max(live_k, request_k); }
+        draft_room[row] =
+            config.allowed_token_words != nullptr && outputs[row] == nullptr
+                ? 0
+                : std::min(static_cast<std::int64_t>(output_limits[row]) - 1, room - 1);
+        // A request ceiling from another batch size's row may name an arm this row did not
+        // calibrate; the request then votes for this row's widest calibrated arm below it.
+        const auto request_k = dflash_ && speculative_options_.adaptive_draft && !forced_adaptive_k_
+                                   ? policy.measured_arm_at_most(
+                                         std::min(k, state_.dflash_lane(lanes[row]).policy.ceiling))
+                                   : k;
+        if (std::min<std::int64_t>(request_k, draft_room[row]) > 0) {
+            live_k = std::max(live_k, request_k);
+        }
         pending_lanes_[row] = lanes[row];
     }
     // Fixed and forced arms retain their proposal width until every row is root-only. The
@@ -85,6 +100,17 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         k = live_k;
     } else if (live_k == 0) {
         k = 0;
+    }
+    // Every row drafts the full shared width its room allows. The drafter proposes K for every
+    // row and the round's dense and attention work covers K + 1 columns per row whatever a
+    // request's own ceiling; a row's unverified columns save only their routed-expert work,
+    // about 0.3 ms per column against a 35 ms C8 round at 100K-token contexts. A request below
+    // the width therefore only votes for it: holding back its columns would forfeit tokens the
+    // round already pays for. K0 remains each request's own root-cost step-down; the round
+    // narrows to it only when every request has stepped down.
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        pending_extents_[row] =
+            static_cast<std::int32_t>(std::min<std::int64_t>(k, draft_room[row]));
     }
     pending_k_           = k;
     pending_speculative_ = dflash_ != nullptr;
@@ -154,16 +180,21 @@ void Program::resolve_round(std::span<const std::int32_t> counts) {
             }
         }
         if (speculative_options_.adaptive_draft && !forced_adaptive_k_) {
-            auto& policy = state_.dflash_lane(pending_lanes_[row]).policy;
+            auto& policy   = state_.dflash_lane(pending_lanes_[row]).policy;
+            const auto cap = choose_k(static_cast<std::int32_t>(counts.size()));
             // A smaller batch during drain must not raise an existing request's draft window.
-            // Commit this deterministic cap only with publication, preserving rejection bytes.
-            policy.ceiling =
-                std::min(policy.ceiling, choose_k(static_cast<std::int32_t>(counts.size())));
+            // Commit this cap only with publication, preserving rejection bytes; applying it
+            // before observe keeps a batch-growth cap from reading as an acceptance step-down.
+            policy.ceiling = std::min(policy.ceiling, cap);
             // Matcher licensing can truncate a device walk even when every licensed
             // token is published. Such a prefix is not an acceptance observation.
             if (extent > 0 && counts[row] == pending_round_.raw_counts[row]) {
-                policy.observe(counts.size(), pending_k_, extent, pending_round_.accepted[row]);
+                policy.observe(placement(), counts.size(), pending_k_, extent,
+                               pending_round_.accepted[row]);
             }
+            policy.advance();
+            // A probe restores at most the same cap.
+            policy.ceiling = std::min(policy.ceiling, cap);
         }
         const auto& config = round_sampling_[row];
         if (pending_speculative_ && pending_k_ > 0 && extent > 0 && config.p_less != 0 &&
