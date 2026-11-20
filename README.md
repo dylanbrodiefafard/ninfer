@@ -302,7 +302,9 @@ cache takes the GPU memory left after it, so a smaller pool raises the expert hi
 `--kv-capacity auto` reserves `--max-concurrency × --max-context` tokens. Up to twelve requests
 run in one decode batch; a prompt is processed in 16,384-token steps, between which other
 requests decode and a short prompt may start. `--qsa-select-budget 512|1024|2048` sets the QSA
-blocks each query attends to (default 512).
+blocks each query attends to (default 512). Prefill runs the routed experts on BF16 activations
+(`--expert-prefill-activation a16`, the default); `a8` opts into E4M3 activations with FP32 row
+scales, faster but measured less accurate. Decode always uses BF16.
 
 Exact-prefix reuse retains complete QSA/GDN/PLE state and prefills only a new suffix. The shared
 RAM and inclusive SSD cache tiers preserve evicted continuations; RAM-on requests use funded
@@ -321,9 +323,10 @@ the base artifact wins the measured high-concurrency HTTP cases.
 ### Experimental R9700 expert helper
 
 Flash-Next alone accepts `--expert-helper-pci 0000:13:00.0` in a build configured with
-`-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 for an
-immutable subset of decode/verification experts; one RTX 5090 remains the primary. Prefill,
-routing, shared experts and the draft network stay on CUDA. This is not a general ROCm port or
+`-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 that computes
+an immutable subset of the routed experts in decode, verification and prefill; one RTX 5090
+remains the primary. Routing, shared experts, the draft network and all request state stay on
+CUDA. This is not a general ROCm port or
 a multi-GPU Engine. The flag defaults off; ordinary OFF builds discover no HIP toolchain and
 reject the option explicitly. See the [dual-card build recipe](docs/maintainer/code-quality.md#opt-in-dual-card-development-container).
 

@@ -237,13 +237,12 @@ private:
  * the down projection takes those codes and row scale the same way. Relative to the oracle, the
  * two E4M3 roundings (relative error at most 2^-4 per element) dominate: about 4e-2 relative L2.
  *
- * In both profiles each route's contribution w_j E_{e_j}(x_t) is computed in FP32, and a token's
- * contributions are summed in FP32 in route-slot order j = 0..9, starting from +0. Calls with
- * max_tokens <= 48 sum the FP32 contributions; larger calls store each contribution rounded once
- * to BF16 (round to nearest even) and sum those, which adds about 1.5e-3 relative RMS error per
- * contribution (the grouped route's implementation profile, which prefill chunks and verify rounds
- * wider than 48 columns share, within the same criteria). An Fp32 y
- * is that sum; a Bf16 y is its explicit output cast, one
+ * In both profiles each route's contribution w_j E_{e_j}(x_t) is computed in FP32 and stored by
+ * the contribution storage profile the RTX 5090's routed-expert Ops share
+ * (ninfer/ops/moe_expert_record.h): FP32 at max_tokens <= 48 (the persistent route), rounded once
+ * to BF16 by the grouped route of larger calls (prefill chunks and verification rounds wider than
+ * 48 columns). A token's contributions are summed in FP32 in route-slot order j = 0..9, starting
+ * from +0. An Fp32 y is that sum; a Bf16 y is its explicit output cast, one
  * round-to-nearest-even conversion to BF16, so it equals the BF16 rounding of the Fp32 y of the
  * same call bit for bit. No float atomics: y is bit-identical for identical inputs, routes,
  * max_tokens, profile and output dtype; at max_tokens <= 48 the path an expert takes depends on

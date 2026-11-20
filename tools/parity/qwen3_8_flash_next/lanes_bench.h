@@ -3,11 +3,10 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
     if (!options.calib_counts.empty() || options.expert_cache_mib != -1 || options.window != 1.0 ||
         options.window_min_tokens != 512 || options.profile_decode ||
         options.expert_staging != fn::ExpertStaging::Enabled ||
-        options.prefill_activation != ninfer::ops::MoeActivationProfile::A16 ||
         (options.super_chunk != 0 && options.super_chunk != 16384)) {
         throw std::invalid_argument(
             "lanes-bench uses production Engine planning, not private cache, "
-            "streaming-window, staging, prefill-activation, super-chunk or profiler controls");
+            "streaming-window, staging, super-chunk or profiler controls");
     }
     const auto prompt_tokens = options.prompt_lengths.front();
     if (prompt_tokens < 1 || options.prompt_offset < 0) {
@@ -45,6 +44,10 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
         engine_options.prefill_chunk     = static_cast<std::uint32_t>(options.chunk);
         engine_options.qsa_select_budget =
             ninfer::parse_qsa_select_budget_flag(std::to_string(options.budget));
+        engine_options.expert_prefill_activation =
+            options.prefill_activation == ninfer::ops::MoeActivationProfile::A8
+                ? ninfer::ExpertPrefillActivation::A8
+                : ninfer::ExpertPrefillActivation::A16;
         engine_options.kv_cache    = options.kv_format == ninfer::ops::QsaKvFormat::BF16
                                          ? ninfer::KvCacheStorage::BFloat16
                                          : ninfer::KvCacheStorage::Nvfp4;

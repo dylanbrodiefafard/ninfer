@@ -485,6 +485,7 @@ int main(int argc, char** argv) {
         engine_options.use_cuda_graph                  = options.use_cuda_graph;
         engine_options.ngram_table_path                = options.ngram_table_path;
         engine_options.qsa_select_budget               = options.qsa_select_budget;
+        engine_options.expert_prefill_activation       = options.expert_prefill_activation;
 
         ninfer::bench::BenchEnvironment env;
         env.artifact_path            = options.artifact_path;

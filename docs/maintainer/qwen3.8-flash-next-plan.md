@@ -1475,7 +1475,8 @@ books.
   other's transfers: on this trace a 2 + 3 split routes 11% more distinct experts per layer
   (123.3 against 111.3) against up to 13.5 ms per round of dense work to hide.
 - **Precision.** The caller selects `MoeActivationProfile`: A16 (BF16 activations; the Program
-  uses it everywhere) or A8, the prefill profile shared with the R9700 helper. A8 encodes every
+  uses it for decode, verification and, by default, prefill) or A8, the opt-in prefill profile
+  shared with the R9700 helper. A8 encodes every
   gate|up input row (`moe_activation_quantize`: FP32 scale max|x|/448, E4M3 codes by IEEE FP32
   division and RNE satfinite, zero row +0) and every assignment's BF16 gate/up product with the
   same codec, expands weight codes exactly to E4M3 and runs one E4M3 MMA per weight block (F3:
@@ -1486,8 +1487,9 @@ books.
   subnormal/narrow scales, outlier activations, deferral, graph replay, local partial, T up to
   16384) measures relative L2 4.2-4.5e-2 against the 7e-2 bound derived from u = 2^-4 (expected
   4.5e-2), and 1.7e-3 against the oracle on the represented A8 activations (the partial: 1e-7);
-  the codec is bit-exact against an independent host encoder. A8 model quality (study KL, needle
-  battery) is not measured; the Program does not select it yet. A4 is deferred because PCIe, not
+  the codec is bit-exact against an independent host encoder. Prefill selects A8 on request
+  ("A8 routed-expert prefill (2026-11-19, opt-in)", which holds its panel KL); the study-harness
+  KL and the needle battery are not measured for it. A4 is deferred because PCIe, not
   compute, bounds prefill while experts stream.
 - **A8 against A16 (2026-11-18, RTX 5090, `ninfer_moe_experts_bench --suite placement --config 0
   --activations both`, VRAM records, uniform routing, 32 NVFP4 + 480 F3, cold-L2 graph replay,
@@ -1498,6 +1500,44 @@ books.
   A8 encoders 0.07 + 0.22 ms. Down (five K chunks per item, a 32 KiB FP32 contribution store per
   item) and the merge over the FP32 contributions workspace bound the layer, so the next lever is
   removing that workspace, not more MMA rate.
+- **Down epilogue and merge (2026-11-19, same bench and ncu split).** ncu showed the down kernel
+  at 54% (A16) / 38% (A8) tensor-pipe activity with 43-44% of all stall samples on its epilogue:
+  every output element re-read `sorted[]`, divided by 11 and loaded its route weight, a chain of
+  two dependent loads that store aliasing kept from being hoisted. Each work item now loads its
+  slots' assignments and weights once into registers before the K loop and stores them to a
+  shared slot table after it; the per-sorted-position weights are written by the gate|up items of
+  tile group 0, whose setup already waits for the assignment (writing them from the one-CTA
+  grouping kernel cost it 68 us at T=16,384); KW = 1 down plans store contributions straight from
+  the MMA registers. Output is bit-identical to the previous kernels (A16/A8, ordinary, local
+  partial and deferral, T = 1..16,384). Down at T = 16,384: 6.69 -> 3.98 ms A16 (tensor pipe 91%
+  active), 5.67 -> 2.63 ms A8 (82%); layer T = 1,024 / 4,096 / 16,384: A16 954 / 3,004 / 11,292 ->
+  905 / 2,553 / 9,337 us, A8 909 / 2,419 / 9,163 -> 862 / 1,988 / 6,878 us (A8 over A16 1.05x /
+  1.28x / 1.36x); decode suite T = 16 / 48 unchanged within the 2 us timer step. The per-route
+  FP32 round trip itself cannot shrink under the slot-ordered FP32 sum: a token's ten routed
+  terms come from ten experts, so summing them in one CTA means reading weights per token
+  (token-major down) or per slot (slot-ordered passes, ten weight passes). Two fusions of the
+  merge (1.39 ms, DRAM-bound) were measured and rejected: the shared expert's down last with the
+  merge in its epilogue (-0.1 / -0.05 ms at T = 16,384, +5 to +25 us at T <= 4,096, decode +2 to
+  +8 us because the shared expert's K loop moved onto the critical path) and merge items appended
+  to the last down launch behind a per-CTA completion count (+0.15 / +0.2 ms at T = 16,384: the
+  two 128-thread matmul CTAs per SM keep fewer loads in flight than the standalone merge grid).
+  What remains is gate|up (7.65 / 4.84 ms), then down and the merge.
+- **BF16 contributions (2026-11-19, same bench, median of 20, baseline and candidate interleaved,
+  two rounds agreeing within 0.3%).** Calls above 48 tokens store each per-route contribution
+  rounded once to BF16 (computed in FP32, round to nearest even); the merge widens them exactly
+  and sums in FP32 in slot order. This is the one contribution storage profile of both cards
+  (`kMoeFp32ContributionMaxTokens` in `ninfer/ops/moe_expert_record.h`, which the R9700 grouped
+  route also follows, and whose boundary the helper contract asserts equal to the helper's
+  persistent route). Decode and verification calls of at most 48 columns keep FP32 contributions;
+  verification rounds of 49 to 96 columns (K4..K7 chains) store BF16 contributions on both cards,
+  the grouped route's profile, so both partials of their FP32 join agree;
+  `moe_experts_local_partial` follows the same boundary. The
+  workspace's contribution region halves (0.92 GB at T = 16,384). Layer T = 1,024 / 4,096 /
+  16,384: A16 906 / 2,554 / 9,383 -> 850 / 2,404 / 8,811 us (-6.2 / -5.9 / -6.1%), A8 862 / 1,989
+  / 6,897 -> 805 / 1,762 / 6,302 us (-6.6 / -11.4 / -8.6%); decode suite T = 16 / 48 unchanged
+  (172 / 367 us, every cache state within the 2 us timer step). The FP64-oracle Op test passes
+  with unchanged criteria, including bit-identical repeats and token-order independence at every
+  extent; the extra rounding is a documented implementation profile of the prefill route.
 - **Measured (RTX 5090, cold L2, graph replay, median per layer, 32 NVFP4 + 480 F3 records).**
   FP64-oracle suite (T 1..8192, subnormal and narrow scales, graph replay with changed tables)
   passes at 0.37-0.50 of its bound; memcheck/racecheck clean; pi Sol and Fable
@@ -1517,9 +1557,9 @@ books.
   shared-expert CTAs lookahead, and relieve register pressure (214 registers in gate|up C=16);
   profiling needs ncu access from the builder container. Above T=16 an expert with more tokens
   than one tile reads its record once per job, so host-resident experts at large T need the
-  prefill streaming window or a single-reader schedule. Prefill at 57% of the BF16 MMA roof is
-  limited by activation re-reads across row-tile CTAs; then the FP32 contributions workspace
-  (1.04 GB at T=8192, 1.85 GB at 16384), which with the down launch bounds the A8 profile.
+  prefill streaming window or a single-reader schedule. Prefill gate|up at 61% of the BF16 MMA
+  roof is limited by activation re-reads across row-tile CTAs; then the merge over the BF16
+  contributions workspace (0.46 GB at T=8192, 0.92 GB at 16384, see "BF16 contributions").
 
 ## Program measurements (2026-11-14, f3-fp8-nvfp4)
 
@@ -1639,6 +1679,57 @@ overlap it. 16K is the default: within 7% of 32K at half the stall.
 - **Transient window.** The 2.1 GB of dedicated windows cost that hit point all the time,
   prefill or not. The windows now borrow cache slots per windowed super-chunk; see "Transient
   streaming window (2026-11-15)".
+
+## A8 routed-expert prefill (2026-11-19, opt-in)
+
+Prefill sub-chunks can run the routed experts with A8 activations
+(`ForwardOptions::prefill_activation`, Engine `--expert-prefill-activation a8`), with and without
+the R9700 helper; decode and verification rounds stay A16 with FP32 contributions. A16 stays the
+default. A8 prefills faster: with the helper, 1.13x / 1.14x over A16 at 16K / 64K (bench below).
+But in the product configuration, helper on, it costs 0.7 points of top-1 against A16 on the same
+build (0.9550 against 0.9618) and 8% mean KL. The first panel, which led to approving A8, was more
+favourable; the re-run below is the evidence for keeping it opt-in. Open question: why the
+helper-on A8 path loses more top-1 than the 5090-only one (0.68 against 0.15 points), when both
+cards apply the same activation codec and contribution profile; the R9700's A8 grouped route
+(`moe_helper_experts`) is the place to look.
+
+Evidence:
+
+- **First panel (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, 2,044 positions,
+  before the BF16 per-route contributions; helper doc §11.2).** A8 is as close to the study
+  reference as A16: helper off, KL mean 0.01557 against 0.01683, top-1 0.9638 against 0.9604. Its
+  pairwise distance from A16 (mean 0.0151, p99 0.192) exceeds the route floor (OFF prefill against
+  OFF decode, mean 0.0113, p99 0.166), so A8 is a different implementation profile of the same
+  formula, not a reproduction of A16, and is gated against the reference rather than against
+  A16.
+- **Speed (package 10, helper on, 16K / 64K prompts, chunk 4096, super-chunk 16384).** A16 7,452 /
+  7,883 tok/s, A8 8,146 / 8,814 (1.09x / 1.12x); the Op-level A8 gain at T = 16,384 is 1.36x
+  after the down-epilogue hoist.
+- **Panel with BF16 contributions on both cards (2026-11-20, same panel, RTX 5090 + R9700,
+  `out/sol/gpu-train/prefill-batch.sh`).** KL against the reference (mean / p99 / top-1):
+
+  | Run | Prefill | Decode-forced |
+  |---|---|---|
+  | OFF A16 | 0.01481 / 0.239 / 0.9638 | 0.01405 / 0.192 / 0.9653 |
+  | OFF A8 | 0.01594 / 0.248 / 0.9623 | 0.01617 / 0.201 / 0.9628 |
+  | ON A16 | 0.01518 / 0.230 / 0.9618 | 0.01419 / 0.179 / 0.9658 |
+  | ON A8 | 0.01644 / 0.255 / 0.9550 | 0.01503 / 0.190 / 0.9638 |
+
+  Pairwise prefill means: A8 against A16 0.0159 (OFF) and 0.0137 (ON); A16 against the same
+  route with FP32 contributions 0.0120 / 0.0109; route floor (prefill against decode-forced, A16)
+  0.0111 / 0.0121. Decode-forced A16 is bit-identical to the FP32-contribution build, so decode
+  is unchanged; decode-forced A8 differs only through its one-token A8 prefill of position 0,
+  which alone moves the panel by a pairwise 0.0121 (about the floor) and its mean by 0.002. That
+  sensitivity bounds what the panel resolves: the BF16 contributions moved OFF A16 from 0.01683
+  to 0.01481. Against that spread A8 is 0.0011-0.0013 (7-8%) higher in mean KL than A16 on this
+  build, and ON A8 top-1 is 0.7 points below ON A16.
+- **Prefill bench on the same build (2026-11-20, `--mode bench`, 16K / 64K prompts, chunk 4096,
+  super-chunk 16384, NVFP4 KV, two passes alternating with the FP32-contribution A16 baseline,
+  means in tok/s).** Helper off: baseline 5,840 / 6,448, A16 with the down hoist and BF16
+  contributions 6,076 / 6,833 (1.04x / 1.06x), A8 6,135 / 7,130 (1.05x / 1.11x). Helper on:
+  baseline 7,413 / 7,864, A16 7,431 / 7,924 (1.00x / 1.01x), A8 8,363 / 9,046 (1.13x / 1.15x).
+  Off, the streaming windows bound prefill, so the faster down and merge show only partly; on,
+  the R9700 side bounds it and A8 pays through the halved activation link bytes.
 
 ## Lane-batched decode (2026-11-15)
 

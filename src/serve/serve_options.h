@@ -66,6 +66,7 @@ struct ServeOptions {
     std::filesystem::path expert_route_profile_path;
     std::optional<std::string> expert_helper_pci;
     std::optional<QsaSelectBudget> qsa_select_budget;
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;
