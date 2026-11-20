@@ -11,14 +11,22 @@
 #include "runtime/expert_residency.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <thread>
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// The mailbox's decode round deadline (ExpertMailbox::begin), applied to each mirror readback:
+// one 2 MB D2H takes well under a millisecond, so only a failed or hung helper reaches it.
+constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
+// Sleep between completion queries of a waiting readback.
+constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
 
 std::uint32_t checked_prefill_tokens(std::uint32_t tokens) {
     if (tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) ||
@@ -61,19 +69,62 @@ struct ExpertHelper::Impl {
         std::size_t offset   = 0;
     };
 
-    // One reservation can be unpublished at a time. The HIP stream drains first on teardown;
-    // ExpertResidency drains the CUDA consumer before the helper can release this allocation.
+    // Host staging of the mirror readbacks. done follows the latest readback on copy_stream;
+    // deadline belongs to the oldest one not yet seen finished (pending). Members are destroyed
+    // copy stream first, which drains it before the registration and the buffer go; the
+    // ExpertResidency, destroyed before the helper, drains the CUDA consumer of the bytes.
     struct MirrorStaging {
         PinnedHostBuffer bytes{ops::kMoeF3RecordBytes};
         HipHostRegistration registration{bytes.data(), bytes.size()};
         HipEvent done;
         HipStream copy_stream;
+        std::chrono::steady_clock::time_point deadline{};
+        bool pending = false;
     };
 
     std::vector<BankSlot> bank_slots;
     std::unique_ptr<ExpertHelperUploader> uploader;
     std::unique_ptr<MirrorStaging> mirror_staging;
     bool records_uploaded = false;
+    // A mirror readback failed or passed its deadline: the helper is poisoned for good.
+    bool mirror_failed = false;
+
+    // Whether the pending readback finished; throws HipError, poisoning the helper, on a HIP
+    // failure or once the deadline has passed.
+    [[nodiscard]] bool mirror_readback_finished() {
+        MirrorStaging& staging = *mirror_staging;
+        if (!staging.pending) { return true; }
+        bool finished = false;
+        try {
+            finished = staging.done.ready();
+        } catch (...) {
+            mirror_failed = true;
+            throw;
+        }
+        if (finished) {
+            staging.pending = false;
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= staging.deadline) {
+            mirror_failed = true;
+            throw HipError("expert helper mirror readback exceeded its " +
+                           std::to_string(kMirrorReadbackDeadline.count()) + " s deadline");
+        }
+        return false;
+    }
+
+    // Teardown: whether no readback can still write the staging or read the bank, waiting at
+    // most until the pending one's deadline. Never throws.
+    [[nodiscard]] bool mirror_staging_settled() noexcept {
+        if (!mirror_staging) { return true; }
+        if (mirror_failed) { return false; }
+        try {
+            while (!mirror_readback_finished()) {
+                std::this_thread::sleep_for(kMirrorReadbackPoll);
+            }
+            return true;
+        } catch (...) { return false; }
+    }
 
     void require_records() const {
         if (!records_uploaded) {
@@ -273,9 +324,11 @@ ExpertHelper::ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed
 
 ExpertHelper::~ExpertHelper() {
     cancel_and_drain();
-    // Keep banks, graph storage and both runtimes' panels together if a join failed. The
-    // mailbox stops its watchdog before retention; no resources can outlive their backing.
-    if (!impl_->mailbox.drained()) {
+    // Keep banks, graph storage, mirror staging and both runtimes' panels together if a join or
+    // a mirror readback failed. The mailbox stops its watchdog before retention; no resources
+    // can outlive their backing.
+    const bool staging_settled = impl_->mirror_staging_settled();
+    if (!impl_->mailbox.drained() || !staging_settled) {
         std::fprintf(stderr, "expert helper retaining unjoined resources %p until process exit\n",
                      static_cast<void*>(impl_.release()));
     }
@@ -347,21 +400,34 @@ void ExpertHelper::begin_mirror_readback(std::int32_t index) {
         (impl_->placement.mirror_mask[code / 32] >> (code % 32) & 1U) == 0) {
         throw std::logic_error("mirror readback needs an F3 record in the helper bank");
     }
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
     auto& staging = *impl_->mirror_staging;
     const auto* source =
         static_cast<const std::byte*>(impl_->records.data()) + impl_->bank_slots[code].offset;
-    hip_copy_to_host(staging.bytes.data(), source, staging.bytes.size(), staging.copy_stream);
-    staging.done.record(staging.copy_stream);
+    // An earlier readback still pending runs first on the stream and keeps its deadline.
+    if (!staging.pending) {
+        staging.deadline = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
+    }
+    try {
+        hip_copy_to_host(staging.bytes.data(), source, staging.bytes.size(), staging.copy_stream);
+        staging.done.record(staging.copy_stream);
+    } catch (...) {
+        impl_->mirror_failed = true;
+        throw;
+    }
+    staging.pending = true;
 }
 
-const void* ExpertHelper::mirror_readback(bool wait) {
-    auto& staging = *impl_->mirror_staging;
-    if (wait) {
-        staging.done.synchronize();
-    } else if (!staging.done.ready()) {
-        return nullptr;
+const void* ExpertHelper::mirror_readback(MirrorReadback mode) {
+    if (!impl_->mirror_staging) {
+        throw std::logic_error("mirror readback without mirror staging");
     }
-    return staging.bytes.data();
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
+    while (!impl_->mirror_readback_finished()) {
+        if (mode == MirrorReadback::Poll) { return nullptr; }
+        std::this_thread::sleep_for(kMirrorReadbackPoll);
+    }
+    return impl_->mirror_staging->bytes.data();
 }
 
 std::uint64_t ExpertHelper::begin_round(std::uint32_t tokens) {
@@ -425,6 +491,7 @@ void ExpertHelper::seal_prefill_round() {
 }
 
 void ExpertHelper::check_failure() const {
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
     const auto error = impl_->mailbox.failure();
     if (error.code != ExpertWireError::None) {
         throw HipError("expert helper poisoned sequence=" + std::to_string(error.sequence) +

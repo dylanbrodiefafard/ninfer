@@ -563,8 +563,10 @@ stream has waited for the transfer fence of each lane that last owned those page
 block-table unmap of its last owner. A lane's fence covers every host-tier transfer submitted for it
 (including detached rollback-image copies); returning a run never waits on other lanes' transfers. A background expert refill reserves an
 unpublished flex slot until its copy completes. Before reclaiming cache-held extents, the compute
-stream joins that one refill copy event and publishes or discards its reservation, then borrows
-the slots; there is no host synchronization or whole-copy-stream drain on the reclaim path.
+stream joins that one refill copy event and publishes or discards its reservation (with the
+expert helper, a mirror reservation whose copy from the helper was never queued is released),
+then borrows the slots; there is no host synchronization or whole-copy-stream drain on the
+reclaim path.
 
 With Flash-Next RAM enabled, `--kv-idle-timeout` (default 30 seconds, 0 disables) releases expired
 idle retention at a scheduler boundary, saving complete ordinary originals to RAM, or directly

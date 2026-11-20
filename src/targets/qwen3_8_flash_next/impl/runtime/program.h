@@ -309,7 +309,8 @@ public:
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Qualification only: at a settled boundary compare every resident mirror to its master.
-    // Joins pending refills and returns the number of exact comparisons; throws on mismatch.
+    // Settles an outstanding refill as a forced join does (ExpertResidency::join_refill), then
+    // returns the number of exact comparisons; throws on mismatch.
     [[nodiscard]] std::int32_t verify_helper_mirrors();
 #endif
 

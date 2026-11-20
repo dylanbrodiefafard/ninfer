@@ -56,6 +56,10 @@ struct ExpertHelperCudaView {
 
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
+// How ExpertHelper::mirror_readback treats an unfinished readback: Poll returns null at once,
+// Wait sleeps until it finishes. Both throw once its deadline has passed.
+enum class MirrorReadback : std::uint8_t { Poll, Wait };
+
 // One immutable helper and one serialized round owner for this Program. Construct after State,
 // DFlash and extents planning but before ExpertResidency/Forward. The constructor plans the
 // placement and allocates every helper resource, including the record bank; the bank's records
@@ -93,11 +97,17 @@ public:
     // every helper-owned record was queued.
     void upload_record(std::int32_t index, std::span<const std::byte> bytes);
     void finish_upload();
-    // One immutable F3 record from the bank on a separate HIP copy stream. The readback returns
-    // the dual-pinned host address, or null while pending when wait is false. Callers must not
-    // start another readback until every consumer of the staging bytes is finished.
+    // Mirror readback: begin queues the D2H of one immutable F3 bank record (index in the mirror
+    // domain, std::logic_error otherwise) on a HIP copy stream of its own into one
+    // 1,996,800-byte host buffer pinned by both runtimes. It never waits for the mailbox stream
+    // and the mailbox never waits for it. Readbacks run in call order; a caller must not begin
+    // one while a CUDA copy may still read the bytes of the previous one. mirror_readback
+    // returns the buffer once the latest readback finished, or null while it runs in Poll mode.
+    // The oldest readback not yet seen finished has the decode round's 30 s mailbox deadline:
+    // past it, either call throws HipError and poisons the helper (check_failure throws from
+    // then on), so a hung R9700 fails the Engine instead of stalling it.
     void begin_mirror_readback(std::int32_t index);
-    [[nodiscard]] const void* mirror_readback(bool wait);
+    [[nodiscard]] const void* mirror_readback(MirrorReadback mode);
     // No CPU per-layer work. begin launches the pre-instantiated 48-layer HIP graph before CUDA A.
     // finish joins both streams and reports any first error before callers may license output.
     [[nodiscard]] std::uint64_t begin_round(std::uint32_t tokens);

@@ -926,13 +926,19 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   settled round. With placement closed only lends and returns request it.
 - **Refill transfers.** Tail refills keep the mapped-host CUDA copy path. A mirror selection
   reserves its slot but emits no mapped copy. When CUDA selection feedback is ready, the runtime
-  launches HIP D2H from the immutable bank on a separate copy stream, into one 1,996,800-byte host
-  buffer registered with both runtimes. At a settled boundary it polls the HIP event and then
-  queues CUDA H2D to the reserved slot. Publication follows the CUDA event. New reservations
-  cannot race either transfer, and ordinary decode does not host-wait for a refill. Reclaim or
-  prefill can force an unfinished handoff, then orders its own work after the CUDA event and
-  publication. This bounds staging and outstanding traffic on the helper link without a host
-  copy of the mirror domain.
+  launches HIP D2H from the immutable bank on a separate HIP copy stream, into one
+  1,996,800-byte host buffer registered with both runtimes. At a settled boundary it polls the
+  HIP event and then queues the CUDA H2D to the reserved slot on a refill stream of the
+  residency's own, so KV-tier transfers on the shared copy stream never delay it. Publication
+  follows the CUDA event, and no readback starts before the previous H2D out of the staging has
+  completed. New reservations cannot race either transfer, and no refill path waits on the host.
+  KV reclaim, prefill and scoring settle the one reservation with stream waits: a queued copy
+  (tail fill or mirror H2D) publishes after it, and a mirror whose H2D was never queued is
+  released (`moe_expert_cache_refill_release_mirror`: slot empty, mirror count less one), to be
+  reselected at a later boundary. Each readback has the 30 s decode-round deadline of the
+  mailbox watchdog; past it the helper is poisoned and execution fails rather than stalls. This
+  bounds staging and outstanding traffic on the helper link without a host copy of the mirror
+  domain.
   Mirror lookups are counted only while the mirrors are active (placement open or a mirror slot
   held), so a full pool spends nothing on ranking candidates it cannot place; after placement
   reopens, a mirror again needs two counted lookups.

@@ -100,8 +100,9 @@ void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
     bool borrowed = false;
     for (std::size_t x = 0; x < lent_.size() && pool_.free_pages() < pages; ++x) {
         if (lent_[x]) { continue; }
-        // Join the reservation before borrow changes its owner or KV overwrites its bytes.
-        // A tail refill only needs a stream dependency; a mirror may still need its HIP leg.
+        // Settle the refill reservation before borrow changes its owner or KV overwrites its
+        // bytes, with stream waits only: a queued copy publishes after it, and a mirror whose
+        // CUDA copy was never queued is released instead (ExpertResidency::join_refill).
         cache.join_refill(stream_);
         Tensor expert_table               = cache.expert_table();
         const ops::MoeMirrorState mirrors = cache.mirror_state();

@@ -1722,8 +1722,11 @@ void engine_suite(const Inputs& inputs) {
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-// A real startup and controlled refill: seed one live frequency after KV has evicted every
-// warm mirror, so copy timing cannot change the identity of the selected bank record.
+// A real startup and controlled refill: every warm mirror equals its bank record; then seed one
+// live frequency after KV has evicted every warm mirror, so copy timing cannot change the
+// identity of the selected bank record, and check the refilled bytes against the bank. Finally
+// force reservations of that record through KV reclaim and prefill, before and after the
+// scheduler started their HIP leg.
 void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     constexpr std::int32_t kCapacity = 800000;
     ninfer::DeviceContext device(0);
@@ -1795,19 +1798,62 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
                 program.verify_helper_mirrors() == 1,
             "refilled bytes and resident slot must match the bank");
 
-    // Interrupt a second reservation with KV reclaim, before the scheduler starts its HIP leg.
-    program.close_lane(occupy_all());
+    // Forced joins. Each case starts from no resident mirror and reserves the same record again.
+    // Right after the reservation (phase Selection, its feedback unread) a forced join must
+    // release it on the device; once the scheduler has polled the feedback and started the HIP
+    // leg, the join releases it (readback running) or publishes it (CUDA copy queued). Either
+    // way the count equals the resident mirrors and every resident mirror equals its master.
     const std::int32_t zero = 0;
-    CUDA_CHECK(cudaMemcpy(count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
-    drain();
-    CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
-    cache.note_decode_round();
-    require(program.service_expert_refill(true), "second reservation must start");
+    const auto reserve      = [&](bool start_helper_leg) {
+        CUDA_CHECK(cudaMemcpy(count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+        drain();
+        require(read_entry(expert) == 1 && activity()[ninfer::ops::kMoeMirrorSlots] == 0,
+                "a forced-join case must start without a resident mirror");
+        CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
+        cache.note_decode_round();
+        require(program.service_expert_refill(true), "the reservation must start");
+        if (start_helper_leg) {
+            device.synchronize_all();
+            static_cast<void>(program.service_expert_refill(true));
+        }
+    };
+    const auto consistent = [&] {
+        const std::int32_t slots = activity()[ninfer::ops::kMoeMirrorSlots];
+        return slots == (read_entry(expert) != 1 ? 1 : 0) &&
+               cache.resident_mirrors(device.stream) == slots &&
+               program.verify_helper_mirrors() == slots;
+    };
+
+    program.close_lane(occupy_all());
+    reserve(false);
     const auto reclaimed = occupy_all();
     require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
-            "a pending bank refill must not publish after a KV reclaim");
+            "KV reclaim must release a reservation before its HIP leg");
     program.close_lane(reclaimed);
-    std::cout << "helper mirrors: " << warm << " exact warm copies, exact refill and reclaim: ok\n";
+    reserve(true);
+    const auto reclaimed_late = occupy_all();
+    require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
+            "KV reclaim must settle a reservation whose HIP leg started");
+    program.close_lane(reclaimed_late);
+
+    const Tokens prompt = prompt_tokens(128, 4409);
+    const auto prefill  = [&](bool start_helper_leg) {
+        // Opened first, so that only prefill_step joins the reservation.
+        const auto lane =
+            program.open_lane(static_cast<std::int64_t>(prompt.size()) + 1, fn::LaneSampling{});
+        require(lane.has_value(), "the prefill case needs a lane");
+        reserve(start_helper_leg);
+        const auto step = program.prefill_step(*lane, prompt);
+        require(step.complete, "the forced-join prompt must complete in one step");
+        program.close_lane(*lane);
+    };
+    prefill(false);
+    require(read_entry(expert) == 1 && consistent(),
+            "prefill must release a reservation before its HIP leg");
+    prefill(true);
+    require(consistent(), "prefill must settle a reservation whose HIP leg started");
+    std::cout << "helper mirrors: " << warm
+              << " exact warm copies, exact refill, reclaim and prefill joins: ok\n";
 }
 #endif
 

@@ -155,18 +155,18 @@ HipPinnedBuffer::~HipPinnedBuffer() {
 
 HipHostRegistration::HipHostRegistration(void* host, std::size_t bytes)
     : device_(current_device()) {
-    check(hipHostRegister(host, bytes, hipHostRegisterMapped), "register CUDA-owned mailbox");
+    check(hipHostRegister(host, bytes, hipHostRegisterMapped), "register CUDA-owned host memory");
     const hipError_t status = hipHostGetDevicePointer(&alias_, host, 0);
     if (status != hipSuccess) {
-        destroy_check(hipHostUnregister(host), "rollback mailbox registration");
-        check(status, "HIP mailbox alias");
+        destroy_check(hipHostUnregister(host), "roll back host memory registration");
+        check(status, "HIP alias of CUDA-owned host memory");
     }
     host_ = host;
 }
 
 HipHostRegistration::~HipHostRegistration() {
     destroy_check(hipSetDevice(device_), "bind registration owner");
-    destroy_check(hipHostUnregister(host_), "unregister mailbox");
+    destroy_check(hipHostUnregister(host_), "unregister CUDA-owned host memory");
 }
 
 HipGraph::HipGraph(const HipStream& stream) : stream_(stream.get()) {

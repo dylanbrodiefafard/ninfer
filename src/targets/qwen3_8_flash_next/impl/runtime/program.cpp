@@ -448,6 +448,8 @@ std::int32_t Program::verify_helper_mirrors() {
     if (!helper_ || pending_batch_ || pending_speculative_) {
         throw std::logic_error("mirror comparison requires an idle helper Program");
     }
+    // The stream synchronization below also completes any mirror copy the join published, so
+    // no readback overwrites staging a CUDA copy still reads.
     residency_.join_refill(stream_);
     const auto& domain = helper_->placement().mirror_mask;
     std::vector<std::uint64_t> addresses(domain.size() * 32);
@@ -464,7 +466,8 @@ std::int32_t Program::verify_helper_mirrors() {
         // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
         CUDA_CHECK(cudaMemcpy(copy.data(), reinterpret_cast<const void*>(address), copy.size(),
                               cudaMemcpyDeviceToHost));
-        if (std::memcmp(copy.data(), helper_->mirror_readback(true), copy.size()) != 0) {
+        if (std::memcmp(copy.data(), helper_->mirror_readback(MirrorReadback::Wait), copy.size()) !=
+            0) {
             throw std::logic_error("mirror bytes differ from helper bank at record " +
                                    std::to_string(code));
         }
@@ -728,8 +731,9 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::array lanes{lane};
         dflash_->flush(lanes);
     }
-    // Refill yields before a prefill window owns PCIe traffic. This joins at most one copy;
-    // the compute stream waits on its event rather than synchronizing the host.
+    // Refill yields before a prefill window owns PCIe traffic: the compute stream waits on the
+    // one reservation's queued copy, and a mirror whose bank readback has not delivered yet is
+    // released, so the host never waits (ExpertResidency::join_refill).
     residency_.join_refill(stream_);
     PrefillStep step;
     step.consumed =

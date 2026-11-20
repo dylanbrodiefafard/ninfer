@@ -26,6 +26,14 @@ std::array<std::int32_t, kCodecs> clock_firsts(const ExpertSlotPlan& plan, bool 
     return pinned ? plan.slots : std::array<std::int32_t, kCodecs>{};
 }
 
+// Whether the work before the event's latest record has finished; CUDA failures throw.
+bool event_complete(cudaEvent_t event) {
+    const cudaError_t status = cudaEventQuery(event);
+    if (status == cudaErrorNotReady) { return false; }
+    CUDA_CHECK(status);
+    return true;
+}
+
 bool bit_set(std::span<const std::uint32_t> bits, std::size_t entry) {
     return !bits.empty() && (bits[entry / 32] >> (entry % 32) & 1U) != 0;
 }
@@ -313,6 +321,10 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
     mirror_bits_.assign(tiers.mirror_domain.begin(), tiers.mirror_domain.end());
     mirrors_enabled_ =
         std::ranges::any_of(mirror_bits_, [](std::uint32_t word) { return word != 0; });
+    // Mirror refills copy out of the helper's staging only with a helper, a mirror and a slot.
+    if (helper_ != nullptr && mirrors_enabled_ && flex_slots_ != 0) {
+        mirror_copy_stream_.emplace();
+    }
 
     // Calibration warms fixed+flex slots in rank order; with tiers only flex slots take admitted
     // records, because the fixed slots hold P. With tiers include zero counts so the admitted
@@ -548,7 +560,8 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
 }
 
 ExpertResidency::~ExpertResidency() {
-    // Also covers an exception between queuing a copy and recording its completion event.
+    // Also covers an exception between queuing a copy and recording its completion event. The
+    // mirror copy stream drains in its own destructor.
     if (refill_copy_stream_) {
         // A sticky device fault is reported by execution; teardown cannot propagate it.
         static_cast<void>(cudaStreamSynchronize(*refill_copy_stream_));
@@ -609,37 +622,44 @@ std::int32_t ExpertResidency::resident_mirrors(cudaStream_t stream) {
     }));
 }
 
-bool ExpertResidency::advance_refill([[maybe_unused]] bool wait) {
+ExpertResidency::RefillResult ExpertResidency::refill_result() const noexcept {
+    RefillResult selected{};
+    std::memcpy(&selected, refill_result_.data(), sizeof(selected));
+    return selected;
+}
+
+bool ExpertResidency::advance_refill() {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (refill_phase_ == RefillPhase::Selection) {
-        if (wait) {
-            CUDA_CHECK(cudaEventSynchronize(refill_done_.get()));
-        } else {
-            const auto status = cudaEventQuery(refill_done_.get());
-            if (status == cudaErrorNotReady) { return false; }
-            CUDA_CHECK(status);
-        }
-        RefillResult selected{};
-        std::memcpy(&selected, refill_result_.data(), sizeof(selected));
+        if (!event_complete(refill_done_.get())) { return false; }
+        const RefillResult selected = refill_result();
         if (selected.code < 0 || !bit_set(mirror_bits_, static_cast<std::size_t>(selected.code))) {
             refill_phase_ = RefillPhase::LocalCopy;
             return true;
         }
+        // A forced join may have published the previous mirror after a stream wait only, so its
+        // CUDA copy can still be reading the staging the readback would overwrite.
+        if (!event_complete(mirror_copied_.get())) { return false; }
+        constexpr auto kFlexTag = tag_of(MoeExpertCodec::F3G32);
+        const std::int64_t flex_slot =
+            std::int64_t{selected.slot} - std::int64_t{plan_.slots[kFlexTag]};
+        if (flex_slot < 0 || flex_slot >= flex_slots_) {
+            throw std::logic_error("ExpertResidency: refill reserved slot " +
+                                   std::to_string(selected.slot) + " outside the flex range");
+        }
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): flex slots are stored as device addresses.
+        mirror_destination_ =
+            reinterpret_cast<void*>(flex_addresses_[static_cast<std::size_t>(flex_slot)]);
         helper_->begin_mirror_readback(selected.code);
         refill_phase_ = RefillPhase::HelperRead;
     }
     if (refill_phase_ == RefillPhase::HelperRead) {
-        const void* source = helper_->mirror_readback(wait);
+        const void* source = helper_->mirror_readback(MirrorReadback::Poll);
         if (source == nullptr) { return false; }
-        RefillResult selected{};
-        std::memcpy(&selected, refill_result_.data(), sizeof(selected));
-        constexpr auto kFlexTag = tag_of(MoeExpertCodec::F3G32);
-        const auto flex_slot    = static_cast<std::size_t>(selected.slot - plan_.slots[kFlexTag]);
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): flex slots are stored as device addresses.
-        auto* destination      = reinterpret_cast<void*>(flex_addresses_[flex_slot]);
-        const auto copy_stream = refill_copy_stream_.value();
-        CUDA_CHECK(cudaMemcpyAsync(destination, source, ops::kMoeF3RecordBytes,
+        const cudaStream_t copy_stream = mirror_copy_stream_.value().get();
+        CUDA_CHECK(cudaMemcpyAsync(mirror_destination_, source, ops::kMoeF3RecordBytes,
                                    cudaMemcpyHostToDevice, copy_stream));
+        CUDA_CHECK(cudaEventRecord(mirror_copied_.get(), copy_stream));
         CUDA_CHECK(cudaEventRecord(refill_done_.get(), copy_stream));
         refill_phase_ = RefillPhase::MirrorCopy;
     }
@@ -649,25 +669,31 @@ bool ExpertResidency::advance_refill([[maybe_unused]] bool wait) {
 
 void ExpertResidency::join_refill(cudaStream_t stream) {
     if (refill_phase_ == RefillPhase::Idle) { return; }
-    static_cast<void>(advance_refill(true));
+    // refill_done_ follows the selection feedback and the tail record's fill (LocalCopy,
+    // Selection, HelperRead) or the mirror's CUDA copy (MirrorCopy).
     CUDA_CHECK(cudaStreamWaitEvent(stream, refill_done_.get(), 0));
     Tensor table = expert_table();
+    if (refill_phase_ == RefillPhase::Selection || refill_phase_ == RefillPhase::HelperRead) {
+        // No CUDA copy of a mirror was queued, so a selected mirror's slot never received bytes:
+        // release it on the device; a selected tail record is left for the publish below. A
+        // released readback may still be running; the next one queues behind it on the helper's
+        // stream, and only that one's completion licenses a copy out of the staging.
+        ops::moe_expert_cache_refill_release_mirror(cache(), refill_state_, mirror_state(), stream);
+    }
     ops::moe_expert_cache_refill_publish(table, host_table(), cache(), refill_state_, stream);
     refill_phase_ = RefillPhase::Idle;
 }
 
 bool ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow) {
+    if (refill_copy_stream_ && *refill_copy_stream_ != copy_stream) {
+        throw std::invalid_argument("ExpertResidency: refill copy stream changed");
+    }
     if (refill_phase_ != RefillPhase::Idle) {
         // The reservation was gated when issued; finish its transfer even if new work arrived.
-        if (!advance_refill(false)) { return true; }
-        const auto status = cudaEventQuery(refill_done_.get());
-        if (status == cudaErrorNotReady) { return true; }
-        CUDA_CHECK(status);
+        if (!advance_refill() || !event_complete(refill_done_.get())) { return true; }
         // Feedback belongs to this completed selection. A subsequent give_back must not be
         // lost if this selection found no placement before those slots became available.
-        RefillResult selected{};
-        std::memcpy(&selected, refill_result_.data(), sizeof(selected));
-        if (selected.code < 0 && selected_generation_ == refill_generation_) {
+        if (refill_result().code < 0 && selected_generation_ == refill_generation_) {
             refill_requested_ = false;
         }
         join_refill(stream);

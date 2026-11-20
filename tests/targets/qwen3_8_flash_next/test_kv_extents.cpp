@@ -556,11 +556,12 @@ void test_pinned_extents() {
 }
 
 // Helper mirrors over three extents (252 flex slots): records 100 to 103 pinned, the tail records 0
-// to 9 (count 1) and the mirror domain records 200 to 499 (counts 400 down to 101). Warm start puts
+// to 9 (count 1 for record 0, 0 for the rest) and the mirror domain records 200 to 499 (counts 400
+// down to 101), which the store does not keep and the test preloads. Warm start puts
 // the tail in the 10 highest flex slots and the 242 hottest mirrors below them. Taking the low
 // extent back evicts only mirrors; taking all three back evicts everything. With the top two
-// returned, refill puts the tail into the highest slots. A counted admit cannot place a mirror
-// even when the gate is open. Taking back another extent closes placement with no resident
+// returned, refill copies the tail exactly into the highest slots. A counted admit cannot place a
+// mirror even when the gate is open. Taking back another extent closes placement with no resident
 // mirror: the activity is {0, 0} and mirror lookups are no longer counted.
 void test_mirror_extents() {
     ninfer::DeviceContext device(0);
@@ -574,8 +575,15 @@ void test_mirror_extents() {
     const std::vector<ops::MoeExpertCodec> codecs(fn::kRoutedExperts, ops::MoeExpertCodec::F3G32);
     std::array<std::uint32_t, ops::kMoeExpertMaskWords> eligibility{};
     eligibility[0] = (1U << kTail) - 1U;
-    const fn::ExpertHostStore store(codecs, std::size_t{256} << 20, eligibility);
+    fn::ExpertHostStore store(codecs, std::size_t{256} << 20, eligibility);
     std::vector<std::byte> record(kF3Bytes, std::byte{0x5a});
+    // Each tail record differs at both ends, so a refilled slot must hold its own record.
+    for (std::int32_t e = 0; e < kTail; ++e) {
+        record[0]            = static_cast<std::byte>(e);
+        record[kF3Bytes - 1] = static_cast<std::byte>(0xa0 + e);
+        store.write_record(0, e, record);
+    }
+    record[kF3Bytes - 1] = std::byte{0x5a};
     std::array<std::uint32_t, ops::kMoeExpertMaskWords> mirror_domain{};
     std::vector<std::uint64_t> calibration(fn::kRoutedExperts, 0);
     // Zero-count tail entries still take precedence; put one nonzero tail entry first.
@@ -637,6 +645,7 @@ void test_mirror_extents() {
     expect(warm, "warm start: tail in the highest flex slots, hottest mirrors below");
     const auto warm_table = download<std::uint64_t>(cache.expert_table().data, fn::kRoutedExperts);
     const auto warm_address = warm_table[200] & ~std::uint64_t{1};
+    expect(warm_address != 0, "the hottest mirror is published warm");
     if (warm_address != 0) {
         // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
         const auto* slot = reinterpret_cast<const void*>(warm_address);
@@ -669,6 +678,18 @@ void test_mirror_extents() {
     }
     expect(tail_resident() == kTail && cache.resident_mirrors(device.stream) == 0,
            "returned extents refill the tail, and mirrors need live counts");
+    const auto refilled = download<std::uint64_t>(cache.expert_table().data, fn::kRoutedExperts);
+    bool exact          = true;
+    for (std::int32_t e = 0; e < kTail; ++e) {
+        const auto address = refilled[static_cast<std::size_t>(e)] & ~std::uint64_t{1};
+        exact = exact && refilled[static_cast<std::size_t>(e)] != host[static_cast<std::size_t>(e)];
+        if (!exact) { break; }
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
+        const auto bytes  = download<std::byte>(reinterpret_cast<const void*>(address), kF3Bytes);
+        const auto source = store.record(0, e);
+        exact             = std::equal(bytes.begin(), bytes.end(), source.begin());
+    }
+    expect(exact, "refill copies every tail record exactly into its slot");
     expect(activity_is(true, 0), "two returned extents reopen placement");
 
     // Two counted decode admits of ten mirror records from `first` (and tail record 0, resident).

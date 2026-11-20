@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -155,10 +156,16 @@ plan_warm_mirrors(std::span<const std::uint32_t> admission, std::span<const std:
 //   admit_eligibility U32 [L,16] bitsets (bit e % 32 of word e / 32 of layer l's row): the records
 //                     the cache may admit, which are F3 records outside P and outside the helper's
 //                     bank (the tail). Only flex slots hold them.
-//   pinned_pools      the fixed pools already filled with P. Residency adopts them.
+//   pinned_pools      each codec's fixed-slot memory, already holding P at its primary slots
+//                     (slots * record bytes, nothing for a codec without fixed slots). Residency
+//                     adopts it; it is null exactly when the tiers are empty.
 //   mirror_domain     U32 [L,16] bitsets: helper F3 records that flex slots may hold as mirrors.
-//   warm_mirrors      caller-filled flex slots, from plan_warm_mirrors; residency publishes them.
-//   helper            immutable source bank and staging for mirror refills; outlives residency.
+//                     The store keeps none of them (address 0 with the codec tag).
+//   warm_mirrors      flex slots the caller already filled with these records, from
+//                     plan_warm_mirrors; residency publishes them.
+//   helper            the immutable source bank and readback staging of live mirror refills,
+//                     null without a helper (then refill never places a mirror); it outlives
+//                     residency.
 struct ExpertTiers {
     std::span<const std::int32_t> primary_slots;
     std::span<const std::uint32_t> admit_eligibility;
@@ -189,7 +196,8 @@ inline constexpr std::int32_t kMirrorPrimaryWeight = 10;
  *
  *   expert_table [512,L]: the address moe_experts reads each expert from (slot or mapped host
  *                         record, codec in bit 0); column l is that layer's MoeExpertBank table;
- *   host_table   [512,L]: every record's tagged mapped host address (read only);
+ *   host_table   [512,L]: every record's tagged mapped host address, or with tiers address 0
+ *                         and the codec tag for a record the store does not keep (read only);
  *   fill_table   [512,L]: pending fills of the current layer call (0 between calls), which
  *                         moe_expert_cache_fill copies and moe_expert_cache_commit publishes.
  *
@@ -228,7 +236,8 @@ inline constexpr std::int32_t kMirrorPrimaryWeight = 10;
  * only flex slots are lent. Nonempty calib_counts warms as many eligible F3 records as fit, the
  * hottest first and zero counts included, into the highest flex slots. The caller writes the
  * warm mirrors into slots below them before constructing residency. KvExpertExtents takes
- * those slots back first.
+ * those slots back first. Refill is off when no record is admit-eligible and, with a helper,
+ * the mirror domain is empty (without a helper, when no record is admit-eligible).
  *
  * Mirrors (tiers.mirror_domain nonempty): mirror records are copies of the helper's records, the
  * master. Only warm start and refill place them; refill replacement, KV reclaims and demand
@@ -284,11 +293,23 @@ public:
     [[nodiscard]] Tensor fill_table();
 
     // A returned empty flex run requests refill until no empty eligible placement remains.
-    // At a settled boundary service publishes only completed copies, then optionally reserves
-    // and copies one live-frequency candidate on copy_stream. Demand can run meanwhile; the slot
-    // remains protected until publication. join_refill orders the copy and publication before
-    // a KV reclaim or prefill window; it waits on the host only for an unfinished cross-runtime
-    // handoff. Streams and the flex address span must outlive this object.
+    // At a settled boundary service (on `stream`) advances the one outstanding reservation and
+    // publishes it once its copy is complete, then, when allowed, reserves one live-frequency
+    // candidate: select on `stream`, the tail record's mapped fill and the feedback on
+    // copy_stream. A mirror reservation then needs, over later boundaries, the helper's bank
+    // readback and a CUDA copy from its staging on a refill stream of this object's own, so tier
+    // traffic on copy_stream never delays it; service only polls their events. Demand can run
+    // meanwhile; the slot remains protected until publication. Returns whether a reservation is
+    // outstanding or more refill is wanted. Every call passes the same copy_stream
+    // (std::invalid_argument otherwise), which with `stream` and the flex address span must
+    // outlive this object.
+    //
+    // join_refill settles the reservation before a KV reclaim, a prefill window or scoring, with
+    // stream waits only and no host wait: a reservation whose copy is queued (a tail record's
+    // fill, or a mirror's CUDA copy) is published after `stream` waits on that copy; a mirror
+    // reservation whose CUDA copy was never queued (selection still unread, or bank readback
+    // running) is released (ops::moe_expert_cache_refill_release_mirror): its slot returns empty,
+    // the mirror count drops by one and the request stays set for a later boundary.
     void request_refill();
     [[nodiscard]] bool service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow);
     void join_refill(cudaStream_t stream);
@@ -338,11 +359,23 @@ public:
     }
 
 private:
+    // Selection feedback: the reserved record and its absolute F3 slot, or {-1,-1}.
+    struct RefillResult {
+        std::int32_t code;
+        std::int32_t slot;
+    };
+
+    static_assert(sizeof(RefillResult) == 2 * sizeof(std::int32_t));
+
     // Whether refill may place mirrors: a nonempty domain, and held flex beyond the tail's flex
     // demand by the margin.
     [[nodiscard]] bool mirror_room() const noexcept;
-    // Polls, or forces, a cross-runtime handoff. After it succeeds, the CUDA event orders publish.
-    [[nodiscard]] bool advance_refill(bool wait);
+    // The selection feedback the refill copy stream last delivered.
+    [[nodiscard]] RefillResult refill_result() const noexcept;
+    // Polls the reservation's handoff forward (selection feedback, bank readback, CUDA copy).
+    // Returns false while a step is unfinished; once it returns true, refill_done_ orders
+    // publication after every copy into the slot.
+    [[nodiscard]] bool advance_refill();
 
     std::int32_t layers_ = 0;
     ExpertSlotPlan plan_;
@@ -381,23 +414,29 @@ private:
     ExpertHelper* helper_ = nullptr;
     std::span<const std::uint64_t> flex_addresses_;
 
-    // Feedback identifies a remote reservation and stops empty scans; it does not publish.
-    struct RefillResult {
-        std::int32_t code;
-        std::int32_t slot;
-    };
-
-    static_assert(sizeof(RefillResult) == 2 * sizeof(std::int32_t));
-    enum class RefillPhase { Idle, LocalCopy, Selection, HelperRead, MirrorCopy };
+    // The outstanding reservation's progress. LocalCopy: its fill, if any, is queued and
+    // refill_done_ follows it (a tail record, or no record). Selection: placement was open, so the
+    // feedback must show whether a mirror was selected. HelperRead: the mirror's bank readback
+    // is running. MirrorCopy: its CUDA copy is queued and refill_done_ follows it.
+    enum class RefillPhase : std::uint8_t { Idle, LocalCopy, Selection, HelperRead, MirrorCopy };
     PinnedHostBuffer refill_result_{sizeof(RefillResult)};
     CudaEvent refill_selected_{cudaEventDisableTiming};
     CudaEvent refill_done_{cudaEventDisableTiming};
+    // Follows the latest mirror copy out of the helper's staging, which no later readback may
+    // overwrite before it completes (never recorded: complete).
+    CudaEvent mirror_copied_{cudaEventDisableTiming};
     std::optional<cudaStream_t> refill_copy_stream_;
+    // The selected mirror's slot, validated against the flex range, while HelperRead.
+    void* mirror_destination_          = nullptr;
     std::uint64_t refill_generation_   = 0;
     std::uint64_t selected_generation_ = 0;
     bool refill_requested_             = false;
     RefillPhase refill_phase_          = RefillPhase::Idle;
     bool refill_enabled_               = true;
+    // Carries mirror copies from the helper's staging into flex slots, created exactly when a
+    // helper and a nonempty mirror domain meet flex slots. Last member: its destruction drains it
+    // before the events and before the helper (destroyed after this object) frees the staging.
+    std::optional<CudaStream> mirror_copy_stream_;
 };
 
 } // namespace ninfer::targets::qwen3_8_flash_next
