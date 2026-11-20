@@ -278,6 +278,7 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
     }
     const std::uint32_t* mirror_domain = nullptr;
     std::int32_t mirror_min_count      = 1;
+    bool mirror_candidates             = false;
     if (mirrors != nullptr) {
         if (eligible == nullptr || mirrors->min_count < 1 || mirrors->primary_weight < 1 ||
             mirrors->primary_weight > kMoeCacheMaxPrimaryWeight) {
@@ -288,7 +289,8 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
         mirror_domain = validate_layer_bits(mirrors->domain, layers, "moe_expert_cache_refill",
                                             "the mirror domain");
         ranges.push_back(range_of(mirrors->domain));
-        mirror_min_count = mirrors->min_count;
+        mirror_min_count  = mirrors->min_count;
+        mirror_candidates = mirrors->placement == MoeRefillMirrorPlacement::Candidates;
     }
     require_disjoint(ranges, "moe_expert_cache_refill: operands overlap");
     detail::moe_expert_cache_refill_select_launch(
@@ -296,8 +298,8 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
         static_cast<const std::uint64_t*>(host_ptr.data),
         static_cast<std::int32_t*>(cache.slot_index.data), policy.counts, kMoeExperts * layers,
         pool, static_cast<std::int32_t*>(state.data), static_cast<std::uint64_t*>(source.data),
-        static_cast<std::uint64_t*>(destination.data), mask, mirror_domain, mirror_min_count,
-        mirrors != nullptr ? mirrors->primary_weight : 1, stream);
+        static_cast<std::uint64_t*>(destination.data), mask, mirror_domain, mirror_candidates,
+        mirror_min_count, mirrors != nullptr ? mirrors->primary_weight : 1, stream);
 }
 
 void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
@@ -373,11 +375,12 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
     detail::MoeAdmitMirrorArgs mirror_args;
     if (mirrors != nullptr) {
         constexpr const char* kOp = "moe_expert_cache_admit";
-        const bool counted        = mirrors->lookups == MoeMirrorLookups::Counted;
+        const bool paces          = mirrors->lookups == MoeMirrorLookups::CountedPacing;
+        const bool counted        = paces || mirrors->lookups == MoeMirrorLookups::Counted;
         if (eligible == nullptr || (mirrors->counters.data != nullptr && !counted)) {
             throw std::invalid_argument(std::string(kOp) +
                                         ": mirrors need eligible, and mirror counters need "
-                                        "MoeMirrorLookups::Counted");
+                                        "counted lookups");
         }
         if (policy.counts == nullptr || mirrors->primary_weight < 1 ||
             mirrors->primary_weight > kMoeCacheMaxPrimaryWeight) {
@@ -387,6 +390,7 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
         }
         mirror_args.domain  = validate_layer_bits(mirrors->domain, layers, kOp, "mirror domain");
         mirror_args.counted = counted;
+        mirror_args.paces   = paces;
         mirror_args.primary_weight = mirrors->primary_weight;
         ranges.push_back(range_of(mirrors->domain));
         if (mirrors->counters.data != nullptr) {

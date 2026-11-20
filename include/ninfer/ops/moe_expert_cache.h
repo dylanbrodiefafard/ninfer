@@ -131,6 +131,9 @@ struct MoeExpertCache {
 enum class MoeMirrorLookups : std::uint8_t {
     // Count them: the call's routes are decode/verification routes that rank mirror candidates.
     Counted,
+    // Count them and let them advance the halving period too: for a cache without eligible
+    // records (an empty admission domain), whose own lookups never advance it.
+    CountedPacing,
     // Do not count them (prefill): the domain still protects routed mirrors and weighs mirror
     // victims.
     Ignored,
@@ -146,9 +149,9 @@ enum class MoeMirrorLookups : std::uint8_t {
  *            (l, e) is a mirror record. Contiguous, read only. No admit's eligible bitset of any
  *            layer intersects it (precondition), so every routed record is in at most one domain.
  *   lookups  whether admit counts the call's routed mirror records (below).
- *   counters I64 [2] or null; with MoeMirrorLookups::Counted, counters[0] += the routed mirror
- *            records of the call and counters[1] += those of them resident in a slot (the mirror
- *            hits), modulo 2^64. Requires Counted.
+ *   counters I64 [2] or null; with counted lookups (Counted or CountedPacing), counters[0] +=
+ *            the routed mirror records of the call and counters[1] += those of them resident in a
+ *            slot (the mirror hits), modulo 2^64. Requires counted lookups.
  *   primary_weight W in [1, kMoeCacheMaxPrimaryWeight]: the benefit of one use of a resident
  *            primary (eligible) record relative to one use of a mirror. A primary record takes a
  *            mirror's slot only when W times its count is at least the mirror's count (admit and
@@ -163,9 +166,11 @@ enum class MoeMirrorLookups : std::uint8_t {
  * the CLOCK victim of miss u holds a mirror o, u is admitted only when W * counts[u] >= counts[o]
  * (counts after step 2; this replaces the FrequencyFilter comparison for that pair, under either
  * admission, and requires the frequency state); otherwise slot s is left unchanged and the hand
- * stays advanced, as for a filtered miss. With Counted, frequency
- * step 2 also counts every v in V, and lookups grows by |V| as well. V takes no part in hits,
- * misses, admission or the Lookups/Misses counters, whether its records are resident or not.
+ * stays advanced, as for a filtered miss. With counted lookups, frequency step 2 also counts every
+ * v in V; with Counted lookups grows only by |U|, so the halving period stays paced by the cache's
+ * own lookups and mirror traffic (which can outnumber them many times over) does not age the
+ * eligible records' counts faster; with CountedPacing it grows by |U| + |V|. V takes no part in
+ * hits, misses, admission or the Lookups/Misses counters, whether its records are resident or not.
  */
 struct MoeCacheMirrors {
     Tensor domain;
@@ -240,8 +245,8 @@ enum class MoeCacheAdmission : std::uint8_t {
  *   eligible every expert is eligible, which is the unrestricted Op.
  *   Mirrors (MoeCacheMirrors, requires eligible and the frequency state): the slots of routed
  *   mirror records are protected in step 3, a miss whose victim holds a mirror is admitted only
- *   under the primary_weight comparison, and with MoeMirrorLookups::Counted the routed mirror
- *   records enter step 2 and the mirror counters.
+ *   under the primary_weight comparison, and with counted lookups the routed mirror records enter
+ *   step 2 and the mirror counters.
  *
  * Logical shapes:
  *   ids I32 [10,T], T >= 1 with 10 T < 2^31, every id in [0,512); expert_ptr, host_ptr and
@@ -303,16 +308,26 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
                             Tensor* route_counts           = nullptr,
                             const MoeCacheMirrors* mirrors = nullptr);
 
+/** Whether moe_expert_cache_refill_select may place mirror records (MoeRefillMirrors). */
+enum class MoeRefillMirrorPlacement : std::uint8_t {
+    // Mirror records with the minimum count are candidates.
+    Candidates,
+    // No mirror record is a candidate: mirror-held slots only rank as slots a primary candidate
+    // may take.
+    DisplaceOnly,
+};
+
 /**
- * The mirror candidates of moe_expert_cache_refill_select: domain and primary_weight as in
- * MoeCacheMirrors (I32 [16,L], disjoint from the refill's eligible bitset), and min_count >= 1,
- * the live frequency count a nonresident mirror record needs to be a candidate (2 admits a record
- * on its second counted lookup since the counts were last halved).
+ * The mirrors of moe_expert_cache_refill_select: domain and primary_weight as in MoeCacheMirrors
+ * (I32 [16,L], disjoint from the refill's eligible bitset), whether mirror records are candidates,
+ * and min_count >= 1, the live frequency count a nonresident mirror record needs to be one (2
+ * admits a record on its second counted lookup since the counts were last halved).
  */
 struct MoeRefillMirrors {
     Tensor domain;
-    std::int32_t min_count      = 1;
-    std::int32_t primary_weight = 1;
+    MoeRefillMirrorPlacement placement = MoeRefillMirrorPlacement::Candidates;
+    std::int32_t min_count             = 1;
+    std::int32_t primary_weight        = 1;
 };
 
 /**
@@ -322,7 +337,8 @@ struct MoeRefillMirrors {
  * slot_index is -1; counts are the live frequency counts. Candidates come in two classes:
  *
  *   primary: the F3 records in eligible (all records without eligible), any count;
- *   mirror:  with mirrors, the F3 records of mirrors->domain whose count is >= min_count.
+ *   mirror:  with mirrors placed as Candidates, the F3 records of mirrors->domain whose count is
+ *            >= min_count.
  *
  * Let p be the primary candidate with the greatest count and m the mirror candidate with the
  * greatest count (ties to the lower layer-major code), when they exist. A mirror never takes a

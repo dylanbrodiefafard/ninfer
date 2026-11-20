@@ -95,6 +95,7 @@ struct CacheModel {
 struct MirrorModel {
     std::vector<bool> domain;
     bool counted                = false;
+    bool paces                  = false; // counted lookups also advance the halving period
     std::int32_t primary_weight = 1;
     std::array<std::int64_t, 2> counters{};
     std::int64_t weighted_refusals = 0; // misses whose mirror victim the weight kept
@@ -169,8 +170,10 @@ void model_admit(CacheModel& m, const std::vector<std::int32_t>& ids, std::int32
     if (!m.counts.empty()) {
         std::int32_t routed_count = 0;
         for (std::int32_t e = 0; e < kExperts; ++e) {
-            if (!routed[e] && !(mirror_routed[e] && mirrors->counted)) { continue; }
-            ++routed_count;
+            const bool counted_mirror = mirror_routed[e] && mirrors->counted;
+            if (!routed[e] && !counted_mirror) { continue; }
+            // Mirror lookups count but advance the halving period only when they pace it.
+            if (routed[e] || (counted_mirror && mirrors->paces)) { ++routed_count; }
             std::int32_t& count = m.counts[static_cast<std::size_t>(layer) * kExperts + e];
             if (count < 0x7fffffff) { ++count; }
         }
@@ -1119,8 +1122,9 @@ int run_pinned(std::uint32_t seed, cudaStream_t stream) {
 // domain E (3% of its records, the tail, fewer than the flex slots so that phases occur with the
 // whole tail resident) and a mirror domain M (about half of the rest); the initial flex slots hold
 // E records, M records and empty slots. Steps, each compared exactly with the model: admits with E
-// and M, counting the mirrors (with the mirror sums) on two of every three and ignoring them on
-// the third (a prefill admit), filtered by frequency on every other; flex extent borrows and
+// and M, counting the mirrors (with the mirror sums) on two of every three, one of them letting
+// the mirror lookups pace the halving, and ignoring them on the third (a prefill admit), filtered
+// by frequency on every other; flex extent borrows and
 // returns (a KV reclaim evicts mirrors with the rest); and refill select/publish against an
 // independent oracle of the contract's slot rule, sometimes with a demand admit between them. An
 // admit may evict a mirror but never one its call routes.
@@ -1208,8 +1212,10 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
 
     const auto admit = [&](std::int32_t step, std::int32_t layer) {
         const bool counted = step % 3 != 2;
+        const bool paces   = step % 3 == 0;
         const bool filter  = step % 2 == 1;
         mirrors.counted    = counted;
+        mirrors.paces      = paces;
         const auto ids =
             random_ids(std::uniform_int_distribution<std::int32_t>(1, 48)(rng), layer, rng);
         const auto tokens = static_cast<std::int32_t>(ids.size()) / kTopK;
@@ -1220,10 +1226,11 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         const Tensor row(static_cast<std::uint32_t*>(primary_buffer.data()) + row_words, DType::I32,
                          {ops::kMoeExpertMaskWords});
         std::vector<bool> eligible(primary.begin() + first, primary.begin() + first + kExperts);
-        const ops::MoeCacheMirrors view{.domain         = mirror_view,
-                                        .lookups        = counted ? ops::MoeMirrorLookups::Counted
-                                                                  : ops::MoeMirrorLookups::Ignored,
-                                        .counters       = counted ? sums_view : Tensor{},
+        const ops::MoeCacheMirrors view{.domain   = mirror_view,
+                                        .lookups  = paces     ? ops::MoeMirrorLookups::CountedPacing
+                                                    : counted ? ops::MoeMirrorLookups::Counted
+                                                              : ops::MoeMirrorLookups::Ignored,
+                                        .counters = counted ? sums_view : Tensor{},
                                         .primary_weight = mirrors.primary_weight};
         const auto mirrors_before = static_cast<std::int64_t>(mirror_owners().size());
         std::vector<bool> before_resident(entries);

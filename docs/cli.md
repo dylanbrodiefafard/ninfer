@@ -303,7 +303,8 @@ The helper owns immutable resident experts chosen from the compiled CALIB profil
 them in decode, verification and prefill; prefill sends it the routed-expert activations in the
 `--expert-prefill-activation` form (BF16 rows by default). Idle KV extents that the primary's tail
 cache does not need hold mirrors (copies) of helper F3 experts, refilled from live decode counts
-and displaced by tail records unless more than ten times hotter; a decode/verification route of a
+while the cache holds at least an extent beyond the tail's needs, and displaced by tail records
+unless more than ten times hotter; a decode/verification route of a
 mirrored expert runs on the RTX 5090 instead. Mirrors are the first flex records KV takes back, so
 they vanish as the KV pool fills. KV/cache pressure changes primary residency, never helper
 ownership.

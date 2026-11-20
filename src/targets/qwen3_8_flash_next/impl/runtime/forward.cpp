@@ -487,7 +487,8 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
                  )
     : model_(model), drafter_(drafter), state_(state), feeder_(feeder),
       expert_table_(experts.expert_table()), host_table_(experts.host_table()),
-      fill_table_(experts.fill_table()), cache_(experts.cache()), options_(validated(options)),
+      fill_table_(experts.fill_table()), cache_(experts.cache()),
+      decode_mirror_lookups_(experts.decode_mirror_lookups()), options_(validated(options)),
       stream_(stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       helper_(helper), helper_view_(helper ? helper->cuda_view() : ExpertHelperCudaView{}),
@@ -1642,11 +1643,11 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                 : Tensor{};
     const bool helper_round = helper_ && chunk.lane < 0;
     const ops::MoeCacheMirrors mirrors{
-        .domain   = helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.mirror_domain),
-                                     DType::I32, {ops::kMoeExpertMaskWords, kLayers})
-                            : Tensor{},
-        .lookups  = helper_round ? ops::MoeMirrorLookups::Counted : ops::MoeMirrorLookups::Ignored,
-        .counters = helper_round ? chunk_.decode_mirror_counters : Tensor{},
+        .domain         = helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.mirror_domain),
+                                           DType::I32, {ops::kMoeExpertMaskWords, kLayers})
+                                  : Tensor{},
+        .lookups        = helper_round ? decode_mirror_lookups_ : ops::MoeMirrorLookups::Ignored,
+        .counters       = helper_round ? chunk_.decode_mirror_counters : Tensor{},
         .primary_weight = kMirrorPrimaryWeight};
     // The round's local set, P union T union the resident mirrors, which the partition derives
     // from the tables and the local partial then uses; prefill runs the static split.

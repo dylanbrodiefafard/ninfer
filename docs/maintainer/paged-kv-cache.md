@@ -582,9 +582,10 @@ Whole free extents return highest first, retaining one spare extent of free KV p
 The bound is on owners, not one contiguous run or one fragmented extent per lane. Active lanes
 can keep high pages until they retire; there is no live defragmentation. Returned flex slots
 refill from live frequency counts, hottest into the highest empty slot (with the expert helper,
-tail records first, then mirrors of helper records into the lowest empty slots; with no empty slot
-either takes the coldest mirror's slot, a tail record unless the mirror is more than ten times
-hotter, a mirror only when hotter), one copy at a time,
+tail records first, then, while the held flex exceeds the tail's demand by at least an extent,
+mirrors of helper records into the lowest empty slots; with no empty slot either takes the
+coldest mirror's slot, a tail record unless the mirror is more than ten times hotter, a mirror
+only when hotter), one copy at a time,
 with zero local demand misses in the latest decode/verification round and no prefill window.
 Completed copies publish even when issuance is gated, without changing captured table addresses.
 

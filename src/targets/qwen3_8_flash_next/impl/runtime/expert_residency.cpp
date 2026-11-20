@@ -226,7 +226,8 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
         throw std::invalid_argument("ExpertResidency: flex addresses must be nonzero and 256-byte "
                                     "aligned");
     }
-    flex_slots_ = static_cast<std::int32_t>(flex_addresses.size());
+    flex_slots_      = static_cast<std::int32_t>(flex_addresses.size());
+    held_flex_slots_ = flex_slots_;
     for (std::size_t entry = 0; entry < experts; ++entry) {
         // Bit 0 of a host address is the record's codec tag.
         const bool f3 = (store.device_addresses()[entry] & 1U) == kFlexTag;
@@ -326,9 +327,13 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
     }
 
     const auto nonzero      = [](std::uint32_t w) { return w != 0; };
-    const bool any_admitted = !tiered || std::ranges::any_of(admit_eligibility, nonzero) ||
-                              std::ranges::any_of(tiers.mirror_domain, nonzero);
-    refill_enabled_         = any_admitted;
+    const bool admits       = !tiered || std::ranges::any_of(admit_eligibility, nonzero);
+    const bool any_admitted = admits || std::ranges::any_of(tiers.mirror_domain, nonzero);
+    // Without admittable records the cache's own lookups never advance the halving period, so
+    // decode mirror lookups pace it.
+    decode_mirror_lookups_ =
+        admits ? ops::MoeMirrorLookups::Counted : ops::MoeMirrorLookups::CountedPacing;
+    refill_enabled_                    = any_admitted;
     constexpr std::size_t kColumnBytes = kRoutedExperts * sizeof(std::uint64_t);
     constexpr std::size_t kStateOffset = 2 * kColumnBytes;
     constexpr std::size_t kMaskOffset  = kStateOffset + kMetadataAlignment;
@@ -457,6 +462,21 @@ void ExpertResidency::note_decode_round() {
     if (mirrors_enabled_) { request_refill(); }
 }
 
+void ExpertResidency::set_flex_held(std::int32_t held_slots, std::int32_t margin_slots) {
+    if (held_slots < 0 || held_slots > flex_slots_ || margin_slots < 0) {
+        throw std::invalid_argument("ExpertResidency: held flex slots out of range");
+    }
+    held_flex_slots_     = held_slots;
+    mirror_margin_slots_ = margin_slots;
+}
+
+bool ExpertResidency::mirror_room() const noexcept {
+    const std::int64_t tail_flex_demand =
+        std::max<std::int64_t>(0, admittable_f3_records_ - admit_fixed_f3_slots());
+    return mirrors_enabled_ &&
+           held_flex_slots_ - tail_flex_demand >= std::int64_t{mirror_margin_slots_};
+}
+
 Tensor ExpertResidency::mirror_domain() { return refill_mirrors_; }
 
 std::int32_t ExpertResidency::resident_mirrors(cudaStream_t stream) {
@@ -498,9 +518,15 @@ bool ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stre
     }
     if (allow && refill_requested_) {
         Tensor table = expert_table();
-        const ops::MoeRefillMirrors mirrors{.domain         = refill_mirrors_,
-                                            .min_count      = kMirrorAdmitCount,
-                                            .primary_weight = kMirrorPrimaryWeight};
+        // Without room, no mirror is a candidate and a tail candidate takes any mirror's slot it
+        // is not vastly colder than.
+        const bool room = mirror_room();
+        const ops::MoeRefillMirrors mirrors{
+            .domain         = refill_mirrors_,
+            .placement      = room ? ops::MoeRefillMirrorPlacement::Candidates
+                                   : ops::MoeRefillMirrorPlacement::DisplaceOnly,
+            .min_count      = kMirrorAdmitCount,
+            .primary_weight = room ? kMirrorPrimaryWeight : ops::kMoeCacheMaxPrimaryWeight};
         ops::moe_expert_cache_refill_select(
             table, host_table(), cache(), refill_state_, refill_source_, refill_destination_,
             stream, refill_eligible_.data != nullptr ? &refill_eligible_ : nullptr,

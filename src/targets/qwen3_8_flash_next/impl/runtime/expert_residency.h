@@ -210,7 +210,12 @@ inline constexpr std::int32_t kMirrorPrimaryWeight = 10;
  * tail records and removing unrouted mirrors, so the routed part stays exact.
  * Callers pass the domain to every admit (ops::MoeCacheMirrors, counted in decode/verification
  * rounds) and note_decode_round after each settled round, which requests a refill so that live
- * counts can replace cold mirrors (MoeRefillMirrors with kMirrorAdmitCount).
+ * counts can replace cold mirrors (MoeRefillMirrors with kMirrorAdmitCount). Refill places
+ * mirrors only while the flex slots the cache holds exceed the tail's flex demand (admittable F3
+ * records beyond the admit-fixed F3 slots) by at least the margin set_flex_held gives (one KV
+ * extent): as the KV pool takes extents back, mirror placement stops while the tail still fits
+ * after the next reclaim, and refill then serves only the tail (DisplaceOnly), whose candidates
+ * take leftover mirrors' slots under kMoeCacheMaxPrimaryWeight.
  *
  * The frequency halving period counts the slots of the CLOCK ranges, which are the slots that can
  * hold admitted records (fixed and flex without tiers, flex with them). Without any, the period
@@ -250,6 +255,9 @@ public:
     // After a settled decode/verification round: with a nonempty mirror domain its counted
     // lookups changed the live counts, so a refill is requested again.
     void note_decode_round();
+    // The flex slots the cache holds now (not lent to the KV pool) and the room mirrors require
+    // beyond the tail's flex demand; KvExpertExtents reports both after every lend or return.
+    void set_flex_held(std::int32_t held_slots, std::int32_t margin_slots);
 
     // The mirror domain, U32 [L,16] on the device (null data without mirrors).
     [[nodiscard]] Tensor mirror_domain();
@@ -279,15 +287,29 @@ public:
     // Mirror records warm start placed.
     [[nodiscard]] std::int32_t warm_mirrors() const noexcept { return warm_mirrors_; }
 
+    // How decode/verification admits count mirror lookups (ops::MoeCacheMirrors::lookups):
+    // Counted, or CountedPacing when no record is admittable, whose own lookups would never
+    // advance the halving period.
+    [[nodiscard]] ops::MoeMirrorLookups decode_mirror_lookups() const noexcept {
+        return decode_mirror_lookups_;
+    }
+
 private:
+    // Whether refill may place mirrors: a nonempty domain, and held flex beyond the tail's flex
+    // demand by the margin.
+    [[nodiscard]] bool mirror_room() const noexcept;
+
     std::int32_t layers_ = 0;
     ExpertSlotPlan plan_;
     std::int32_t flex_slots_            = 0;
     std::int64_t admittable_f3_records_ = 0;
     bool pinned_                        = false; // fixed slots hold the pinned tier
     std::int32_t warm_mirrors_          = 0;
-    std::vector<std::uint32_t> mirror_bits_; // host copy of the mirror domain, empty without
-    bool mirrors_enabled_ = false;           // the mirror domain has a record
+    std::vector<std::uint32_t> mirror_bits_;   // host copy of the mirror domain, empty without
+    bool mirrors_enabled_             = false; // the mirror domain has a record
+    std::int32_t held_flex_slots_     = 0;     // flex slots not lent to the KV pool (all at start)
+    std::int32_t mirror_margin_slots_ = 0;     // set_flex_held's margin
+    ops::MoeMirrorLookups decode_mirror_lookups_ = ops::MoeMirrorLookups::Counted;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> slots_;
     // Tables (each layer column 4096-byte aligned), the slot index, hands, the flex address table,
     // and per-pool owner and reference arrays (fixed and flex slots), carved once from metadata_.

@@ -46,14 +46,12 @@ __device__ __forceinline__ int candidate_code(std::uint64_t key) {
 // 0 then applies the contract's slot rule and writes the state, the fill entry and, for a replaced
 // mirror, its eviction. Counts are nonnegative I32 and slot indices and codes fit I32, so the
 // packed 64-bit keys order exactly. No warp-synchronous assumptions.
-__global__ void __launch_bounds__(kRefillThreads)
-    moe_expert_cache_refill_select_kernel(std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
-                                          std::int32_t* slot_index, const std::int32_t* counts,
-                                          std::int32_t records, MoeExpertSlotPoolArgs pool,
-                                          std::int32_t* state, std::uint64_t* source,
-                                          std::uint64_t* destination, const std::uint32_t* eligible,
-                                          const std::uint32_t* mirror_domain, int mirror_min_count,
-                                          int primary_weight) {
+__global__ void __launch_bounds__(kRefillThreads) moe_expert_cache_refill_select_kernel(
+    std::uint64_t* expert_ptr, const std::uint64_t* host_ptr, std::int32_t* slot_index,
+    const std::int32_t* counts, std::int32_t records, MoeExpertSlotPoolArgs pool,
+    std::int32_t* state, std::uint64_t* source, std::uint64_t* destination,
+    const std::uint32_t* eligible, const std::uint32_t* mirror_domain, bool mirror_candidates,
+    int mirror_min_count, int primary_weight) {
     __shared__ std::uint64_t primary_key[kRefillThreads];
     __shared__ std::uint64_t mirror_key[kRefillThreads];
     __shared__ std::uint64_t cold_key[kRefillThreads];
@@ -83,7 +81,7 @@ __global__ void __launch_bounds__(kRefillThreads)
         if (eligible == nullptr || bit_set(eligible, code)) {
             const std::uint64_t key = candidate_key(count, code);
             pk                      = key > pk ? key : pk;
-        } else if (mirror_domain != nullptr && bit_set(mirror_domain, code) &&
+        } else if (mirror_candidates && mirror_domain != nullptr && bit_set(mirror_domain, code) &&
                    count >= mirror_min_count) {
             const std::uint64_t key = candidate_key(count, code);
             mk                      = key > mk ? key : mk;
@@ -314,9 +312,10 @@ __device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPool
             const int expert = shared.misses[tag][assigned + rank];
             const int code   = layer_base + expert;
             // The filter pairs miss `rank` with this victim; a rejected miss leaves the slot. A
-            // mirror victim always meets the weighted comparison (MoeCacheMirrors).
-            const bool mirror_victim =
-                owner >= 0 && mirrors.domain != nullptr && bit_set(mirrors.domain, owner);
+            // mirror victim always meets the weighted comparison (MoeCacheMirrors; the wrapper
+            // admits mirrors only with the frequency state).
+            const bool mirror_victim = owner >= 0 && mirrors.domain != nullptr &&
+                                       policy.counts != nullptr && bit_set(mirrors.domain, owner);
             const bool admit =
                 mirror_victim
                     ? static_cast<std::int64_t>(mirrors.primary_weight) * policy.counts[code] >=
@@ -365,10 +364,11 @@ __device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPool
 // two counters in the grid); two __syncthreads_count barriers give every thread the call's counted
 // mirror lookups and hits, which thread 0 adds to the mirror counters. Phase 3 (frequency state
 // only): thread e counts its routed or counted mirror expert, thread 0 advances the lookups since
-// the last halving, and after a barrier every thread halves a strided share of the counts when
-// the period is reached. Phase 4 runs CLOCK for pool 0 then pool 1 (admit_pool), reading the
-// counts after the barrier that ends phase 3's writes; routed mirrors' slots are protected.
-// Barriers separate the phases; all global state lives in the arguments.
+// the last halving by the routed lookups (and, when they pace it, the mirror lookups), and after
+// a barrier every thread halves
+// a strided share of the counts when the period is reached. Phase 4 runs CLOCK for pool 0 then pool
+// 1 (admit_pool), reading the counts after the barrier that ends phase 3's writes; routed mirrors'
+// slots are protected. Barriers separate the phases; all global state lives in the arguments.
 __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
     const std::int32_t* __restrict__ ids, int id_count, std::uint64_t* __restrict__ expert_ptr,
     const std::uint64_t* __restrict__ host_ptr, std::uint64_t* __restrict__ fill_ptr,
@@ -470,15 +470,16 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
     }
     __syncthreads();
     if (policy.counts != nullptr) {
-        // Frequency: count the call's routed experts, then halve every count when the lookups
-        // since the last halving reach the period. Thread e owns entry e of the layer here.
+        // Frequency: count the call's routed experts and counted mirrors, then halve every count
+        // when the lookups since the last halving reach the period (routed ones, plus mirror ones
+        // only when they pace it). Thread e owns entry e of the layer here.
         if (lookup[0] || lookup[1] || mirror_lookup) {
             std::int32_t& count = policy.counts[layer * kMoeExperts + thread];
             if (count < 0x7fffffff) { ++count; }
         }
         if (thread == 0) {
-            const int seen =
-                *policy.lookups + shared.lookup_total[0] + shared.lookup_total[1] + mirror_lookups;
+            const int seen  = *policy.lookups + shared.lookup_total[0] + shared.lookup_total[1] +
+                              (mirrors.paces ? mirror_lookups : 0);
             shared.halve    = seen >= policy.halving_lookups ? 1 : 0;
             *policy.lookups = shared.halve != 0 ? 0 : seen;
         }
@@ -825,11 +826,11 @@ void moe_expert_cache_refill_select_launch(
     std::uint64_t* expert_ptr, const std::uint64_t* host_ptr, std::int32_t* slot_index,
     const std::int32_t* counts, std::int32_t records, MoeExpertSlotPoolArgs pool,
     std::int32_t* state, std::uint64_t* source, std::uint64_t* destination,
-    const std::uint32_t* eligible, const std::uint32_t* mirror_domain,
+    const std::uint32_t* eligible, const std::uint32_t* mirror_domain, bool mirror_candidates,
     std::int32_t mirror_min_count, std::int32_t primary_weight, cudaStream_t stream) {
     moe_expert_cache_refill_select_kernel<<<1, kRefillThreads, 0, stream>>>(
         expert_ptr, host_ptr, slot_index, counts, records, pool, state, source, destination,
-        eligible, mirror_domain, mirror_min_count, primary_weight);
+        eligible, mirror_domain, mirror_candidates, mirror_min_count, primary_weight);
     CUDA_CHECK(cudaGetLastError());
 }
 

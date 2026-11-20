@@ -273,6 +273,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                     sizeof(std::uint32_t)),
       speculative_options_(options.speculative), forced_adaptive_k_(options.forced_adaptive_k),
       expert_route_profile_path_(options.expert_route_profile_path) {
+    extents_.report_held(residency_);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
         std::cerr << "expert-helper mirrors domain-F3=" << helper_->placement().mirror_count

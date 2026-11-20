@@ -42,6 +42,7 @@ struct MoeAdmitPolicyArgs {
 struct MoeAdmitMirrorArgs {
     const std::uint32_t* domain = nullptr;
     bool counted                = false;
+    bool paces                  = false; // counted lookups also advance the halving period
     std::uint64_t* counters     = nullptr;
     std::int32_t primary_weight = 1;
 };
@@ -64,13 +65,14 @@ void moe_expert_cache_admit_launch(const std::int32_t* ids, std::int32_t id_coun
 // owner -2 without publishing the selected record; the source/destination columns hold at most
 // one fill. eligible is null or the U32 [L,16] primary bitsets; mirror_domain is null or the U32
 // [L,16] mirror bitsets (then eligible is not null), with mirror_min_count >= 1 and
-// primary_weight in [1, kMoeCacheMaxPrimaryWeight]. A replaced mirror is evicted through
-// expert_ptr and slot_index.
+// primary_weight in [1, kMoeCacheMaxPrimaryWeight]; mirror_candidates is false for
+// MoeRefillMirrorPlacement::DisplaceOnly. A replaced mirror is evicted through expert_ptr and
+// slot_index.
 void moe_expert_cache_refill_select_launch(
     std::uint64_t* expert_ptr, const std::uint64_t* host_ptr, std::int32_t* slot_index,
     const std::int32_t* counts, std::int32_t records, MoeExpertSlotPoolArgs pool,
     std::int32_t* state, std::uint64_t* source, std::uint64_t* destination,
-    const std::uint32_t* eligible, const std::uint32_t* mirror_domain,
+    const std::uint32_t* eligible, const std::uint32_t* mirror_domain, bool mirror_candidates,
     std::int32_t mirror_min_count, std::int32_t primary_weight, cudaStream_t stream);
 void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr, std::int32_t* slot_index,
                                             MoeExpertSlotPoolArgs pool, std::int32_t* state,

@@ -706,7 +706,7 @@ holding T. Mechanism:
   (the NVFP4 tail and the non-resident F3 tail) are read through mapped host memory, which is
   what a window copy read anyway but without the overlapped bulk copy; H runs on the helper (§11.2).
 - **Full coverage** (T empty): the admission mask is empty, P fills the fixed slots, and every
-  flex slot is available to mirrors.
+  flex slot is available to mirrors, whose lookups then pace the frequency halving (§11.4).
 
 The startup log's `expert-helper tiers` line reports per-codec P/H/T counts, bytes and CALIB routes,
 the fixed slots, the F3 flex slots and the admission-eligible count. The host still holds the full
@@ -850,7 +850,17 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   execution from the same cache state remain bit-identical; two runs agree only while their mirror
   histories do (lanes-check reports its graph/eager comparison with the helper).
 - **Admission.** Decode/verification admits count routed mirror-domain records in the live
-  frequency state (prefill admits do not). `moe_expert_cache_refill_select` ranks two classes: tail
+  frequency state (prefill admits do not), without advancing its halving period: helper-F3 lookups
+  outnumber tail lookups many times over (30 to 1 at high-fill C8), and pacing the halving by them
+  would age the tail's TinyLFU counts that much faster and degrade its admission filter. With full
+  coverage (T empty) nothing else advances the period, so there the mirror lookups pace it
+  (`MoeMirrorLookups::CountedPacing`).
+  Refill places mirrors only while the flex slots the cache holds exceed T's flex demand (admittable
+  F3 records beyond the admit-fixed F3 slots) by at least one extent
+  (`ExpertResidency::set_flex_held`, reported by `KvExpertExtents` after every lend or return).
+  As the KV pool fills, mirror placement stops while T still fits after the next reclaim; refill
+  then serves only T (`MoeRefillMirrorPlacement::DisplaceOnly`), whose candidates take a leftover
+  mirror's slot under `kMoeCacheMaxPrimaryWeight`. `moe_expert_cache_refill_select` ranks two classes: tail
   records first (any count), then mirror records with at least `kMirrorAdmitCount` = 2 counted
   lookups since the last halving, the second-hit gate: a mirror costs a 2 MB PCIe copy to save a few
   microseconds of helper time per later use. A tail record takes the highest empty flex slot, a
