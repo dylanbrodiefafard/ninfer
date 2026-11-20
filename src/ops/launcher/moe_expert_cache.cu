@@ -180,6 +180,21 @@ __global__ void moe_expert_cache_refill_publish_kernel(std::uint64_t* expert_ptr
     state[1] = -1;
 }
 
+// One thread releases a mirror reservation (state {code, slot} with code in the domain). Stream
+// order after select excludes concurrent writers of the slot, the state and the activity count.
+__global__ void moe_expert_cache_refill_release_mirror_kernel(MoeExpertSlotPoolArgs pool,
+                                                              std::int32_t* state,
+                                                              MoeMirrorStateArgs mirrors) {
+    const int code = state[0];
+    if (code < 0 || !bit_set(mirrors.domain, code)) { return; }
+    const int slot        = state[1];
+    pool.owner[slot]      = kMoeCacheEmptySlot;
+    pool.referenced[slot] = 0;
+    --mirrors.activity[kMoeMirrorSlots];
+    state[0] = -1;
+    state[1] = -1;
+}
+
 struct AdmitShared {
     // Bit e of the 512-bit set: expert e is routed by this call (after eligibility filtering,
     // the call's routed set U).
@@ -874,6 +889,13 @@ void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr, std::int3
                                             cudaStream_t stream) {
     moe_expert_cache_refill_publish_kernel<<<1, 1, 0, stream>>>(expert_ptr, slot_index, pool,
                                                                 state);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_expert_cache_refill_release_mirror_launch(MoeExpertSlotPoolArgs pool, std::int32_t* state,
+                                                   MoeMirrorStateArgs mirrors,
+                                                   cudaStream_t stream) {
+    moe_expert_cache_refill_release_mirror_kernel<<<1, 1, 0, stream>>>(pool, state, mirrors);
     CUDA_CHECK(cudaGetLastError());
 }
 

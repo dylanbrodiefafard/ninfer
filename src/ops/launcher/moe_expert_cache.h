@@ -84,6 +84,10 @@ void moe_expert_cache_refill_select_launch(
 void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr, std::int32_t* slot_index,
                                             MoeExpertSlotPoolArgs pool, std::int32_t* state,
                                             cudaStream_t stream);
+// Returns a reserved mirror slot empty and counts it out of mirrors.activity; any other state is
+// left unchanged.
+void moe_expert_cache_refill_release_mirror_launch(MoeExpertSlotPoolArgs pool, std::int32_t* state,
+                                                   MoeMirrorStateArgs mirrors, cudaStream_t stream);
 
 // Whether moe_expert_cache_lend_launch borrows (owner -2, evicting) or returns (owner -1).
 enum class MoeCacheLend : std::uint8_t { Borrow, Return };

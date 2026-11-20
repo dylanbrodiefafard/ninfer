@@ -374,7 +374,8 @@ struct MoeRefillMirrors {
 };
 
 /**
- * Op: moe_expert_cache_refill_select / moe_expert_cache_refill_publish
+ * Op: moe_expert_cache_refill_select / moe_expert_cache_refill_publish /
+ *     moe_expert_cache_refill_release_mirror
  *
  * Select reserves one F3 flex slot for one nonresident F3 record. A record is nonresident when
  * slot_index is -1; counts are the live frequency counts. Candidates come in two classes:
@@ -415,6 +416,14 @@ struct MoeRefillMirrors {
  * returned empty instead. In both cases state becomes {-1,-1}. Empty state is a no-op.
  * Counts and hands do not change. This is independent of demand's fill_ptr and commit columns.
  *
+ * Release withdraws a mirror reservation whose record was never copied into its slot, for a
+ * caller that must settle the reservation before that copy can run. When state names a record
+ * of mirrors.domain, owner[slot] = kMoeCacheEmptySlot, referenced[slot] = 0,
+ * activity[kMoeMirrorSlots] -= 1 and state becomes {-1,-1}; otherwise nothing changes, so a
+ * primary reservation (whose fill follows select on the device) is left for publish. A mirror
+ * that select evicted to make room stays evicted. Release follows select in stream order, and no
+ * copy into the slot may be pending or follow it.
+ *
  * Shapes/domain: expert_ptr, host_ptr, cache and its frequency state as for admit; state
  * contiguous I32 [2]; source, destination contiguous I64 [512]; optional eligible contiguous I32
  * [16,L] holding U32 bits; mirrors requires eligible. All operands and pool metadata are pairwise
@@ -434,6 +443,8 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
 void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
                                      const MoeExpertCache& cache, Tensor& state,
                                      cudaStream_t stream);
+void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor& state,
+                                            const MoeMirrorState& mirrors, cudaStream_t stream);
 
 /**
  * Op: moe_expert_cache_borrow / moe_expert_cache_return

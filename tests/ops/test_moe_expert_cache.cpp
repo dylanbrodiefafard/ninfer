@@ -473,6 +473,11 @@ public:
         ops::moe_expert_cache_refill_publish(expert_view_, host_view_, cache_, state, stream);
     }
 
+    void refill_release_mirror(Tensor& state, const ops::MoeMirrorState& mirrors,
+                               cudaStream_t stream) {
+        ops::moe_expert_cache_refill_release_mirror(cache_, state, mirrors, stream);
+    }
+
     void commit(std::int32_t layer, cudaStream_t stream) {
         ops::moe_expert_cache_commit(expert_view_, fill_view_, layer, stream);
     }
@@ -1129,7 +1134,8 @@ int run_pinned(std::uint32_t seed, cudaStream_t stream) {
 // the mirror lookups pace the halving, and ignoring them on the third (a prefill admit), filtered
 // by frequency on every other; flex extent borrows and
 // returns (a KV reclaim evicts mirrors with the rest); and refill select/publish against an
-// independent oracle of the contract's slot rule, sometimes with a demand admit between them. An
+// independent oracle of the contract's slot rule, sometimes with a demand admit between them and
+// on every third refill a release before the publish (a forced join of a mirror reservation). An
 // admit may evict a mirror but never one its call routes. The mirror activity follows a placement
 // gate the test opens and closes (closed: refill displaces only), and its slot count must equal
 // the model's mirror-held slots plus a pending mirror reservation after every step. One stretch
@@ -1434,7 +1440,27 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
             // A demand admit between select and publish (it may install a primary candidate).
             admit(step, want[0] / kExperts);
         }
-        if (want[0] >= 0) {
+        // Every third step a forced join releases the reservation before publish: a mirror
+        // reservation returns its slot empty and leaves the mirror count, while a primary one is
+        // unchanged and publish completes it.
+        const bool released_mirror = step % 3 == 1 && pending_mirror;
+        if (step % 3 == 1) {
+            device.refill_release_mirror(state, mirror_state, stream);
+            cuda_synchronize(stream);
+            if (released_mirror) {
+                const auto slot            = static_cast<std::size_t>(want[1]);
+                flex_pool.owner[slot]      = ops::kMoeCacheEmptySlot;
+                flex_pool.referenced[slot] = 0;
+                pending_mirror             = false;
+            }
+            failures +=
+                verify_exact((label + " released state").c_str(), from_device<int>(state.data, 2),
+                             want[0] >= 0 && !released_mirror ? std::vector<int>{want[0], want[1]}
+                                                              : std::vector<int>{-1, -1});
+            failures += device.compare(model, label + " released");
+            failures += check_activity(label + " released");
+        }
+        if (want[0] >= 0 && !released_mirror) {
             const auto code = static_cast<std::size_t>(want[0]);
             const auto slot = static_cast<std::size_t>(want[1]);
             if (model_slot_index(model)[code] < 0) {

@@ -326,6 +326,26 @@ void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
         static_cast<std::int32_t*>(state.data), stream);
 }
 
+void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor& state,
+                                            const MoeMirrorState& mirrors, cudaStream_t stream) {
+    const std::string op = "moe_expert_cache_refill_release_mirror";
+    // The slot index fixes L for the mirror domain; the Op reads no table.
+    const std::int32_t layers = cache.slot_index.ne[1];
+    if (layers < 1) { throw std::invalid_argument(op + ": slot_index must be I32 [512,L]"); }
+    (void)validate_slot_index(cache, layers, op);
+    if (!contiguous_2d(state, DType::I32, sizeof(std::int32_t)) || state.ne[0] != 2 ||
+        state.ne[1] != 1) {
+        throw std::invalid_argument(op + ": state must be contiguous I32 [2]");
+    }
+    std::vector<ByteRange> ranges{range_of(state)};
+    for (const auto& pool : cache.pools) { append_pool_ranges(pool, ranges); }
+    const auto pool = validate_pool(cache.pools[static_cast<int>(MoeExpertCodec::F3G32)], op);
+    const auto mirror_state = validate_mirror_state(mirrors, layers, op, ranges);
+    require_disjoint(ranges, "moe_expert_cache_refill_release_mirror: operands overlap");
+    detail::moe_expert_cache_refill_release_mirror_launch(
+        pool, static_cast<std::int32_t*>(state.data), mirror_state, stream);
+}
+
 void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor& host_ptr,
                             Tensor& fill_ptr, const MoeExpertCache& cache, std::int32_t layer,
                             MoeCacheAdmission admission, cudaStream_t stream, Tensor* counters,
