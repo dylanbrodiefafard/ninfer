@@ -143,8 +143,11 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    Otherwise use the existing two-pool split capped by remaining codec counts, GCLOCK and
    frequency filter. Flex slots retain fixed addresses/counts and ordinary borrow/return rules.
 
-Helper experts are excluded from warm start, admit lookups/frequency/counters and decode
-lookahead staging; §11.1 narrows the same eligibility further to the tail's F3 records. Extend `moe_expert_cache_admit` with an optional per-layer eligibility bitset;
+Helper experts are excluded from warm start, admit lookups/frequency/counters and `_stage`
+candidates; §11.1 narrows the same eligibility further to the tail's F3 records. The Program
+runs helper mode with predictive staging disabled (its tail candidates are about 0.1% of routes
+and their misses are hidden under the helper wait), so `_stage` eligibility is a contract of the
+Op, not a helper-mode path. Extend `moe_expert_cache_admit` with an optional per-layer eligibility bitset;
 its routed set U is intersected with that bitset **before all hit, protection, frequency and
 miss processing**. Extend `_stage` candidate eligibility likewise. Existing callers omit the
 bitset and retain their exact semantics. `_fill`, `_commit` and `_defer` consume already-filtered

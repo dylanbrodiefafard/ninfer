@@ -85,7 +85,8 @@ struct ForwardOptions {
     std::size_t expert_window_bytes = 0;
     std::int32_t window_min_tokens  = 512;
     // Predictive expert staging of decode and verification rounds (the Forward class comment); it
-    // changes no result, only when records cross PCIe. Disabled allocates no staging storage.
+    // changes no result, only when records cross PCIe. Disabled allocates no staging storage. The
+    // Program disables it with an expert helper (program.cpp, forward_options).
     ExpertStaging expert_staging = ExpertStaging::Enabled;
     // Activation profile of the routed experts of prefill sub-chunks (decode and verification
     // rounds are always A16). A16, the default, feeds the expert products BF16 activations; A8

@@ -161,6 +161,11 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
         // flex slots are not contiguous. Helper mode therefore streams no windows: prefill reads
         // every record outside P and the resident tail through mapped host memory.
         forward.expert_window_bytes = 0;
+        // Predictive staging could only cover the resident tail (the helper's admission domain),
+        // which carries about 0.1% of routes and whose mapped-host misses are hidden under the
+        // helper wait, while its predictor (a second router projection and route per layer) runs
+        // beside the pre-publish chain, which is on the critical path. It changes no result.
+        forward.expert_staging = ExpertStaging::Disabled;
     }
 #endif
     return forward;

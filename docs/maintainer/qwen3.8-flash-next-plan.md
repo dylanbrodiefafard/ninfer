@@ -2291,6 +2291,11 @@ reports `expert-cache=17.50 GiB+kv-lendable=5.15 GiB`:
 
 ## Predictive expert staging (2026-11-17)
 
+With the R9700 expert helper the Program disables staging (`forward_options`): its only candidates
+would be the tail's F3 records (about 0.1% of routes, misses already hidden under the helper
+wait), while the predictor adds a router projection and route per layer to the pre-publish
+chain. Primary-only execution is as described below; the measurements below are primary-only.
+
 Decode and verification rounds copy each layer's predicted non-resident experts into a VRAM
 staging span while the layer's dense mixer runs, so the layer's misses read from VRAM instead of
 the PCIe link. The overlay is policy-neutral: the cache state, routes, admissions and outputs are

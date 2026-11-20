@@ -87,7 +87,8 @@ Options:
                        largest layer's expert records (default 1; 0 disables streaming)
   --window-min-tokens N  narrowest super-chunk that streams through the windows (default 512)
   --expert-staging on|off  predictive expert staging of decode and verification rounds (default
-                       on); it changes when records cross PCIe, never a result
+                       on; the Program disables it with --expert-helper-pci); it changes when
+                       records cross PCIe, never a result
   --prefill-activation A16|A8  routed-expert activation profile of prefill (default A16, the
                        product default); with --expert-helper-pci it also sets the link form (A8
                        sends E4M3 codes and row scales). Decode and verification stay A16.
