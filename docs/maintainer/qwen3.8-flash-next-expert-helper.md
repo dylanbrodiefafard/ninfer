@@ -913,6 +913,32 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   with refill timing. There is no exact cross-placement contract to keep: helper-on decode is
   judged against the CUDA-only reference with the tolerance criterion of §8, and repeated
   helper-mode requests are equal only when the mirror set is.
+- **Measured** (e39de321 base against this design on e39de321, helper on, 1M KV, helper default
+  `--draft-tokens 5 --adaptive-draft`, one interleaved pass; round time is decode seconds per batch
+  round, yield is tokens per lane-round):
+
+  | Case | Round ms base → mirrors | Yield base / mirrors | tok/s base → mirrors | Mirror hits (of H) |
+  |---|---:|---:|---:|---:|
+  | C8, 4K prompts | 37.54 → 32.92 (−12.3%) | 2.757 / 2.698 | 587.5 → 655.7 | 24.6% |
+  | C4, 4K, offsets 0 / 5 / 11 | 27.92 / 29.86 / 32.01 → 25.21 / 26.33 / 26.66 | 3.68 / 4.02 / 2.99 → 3.60 / 3.38 / 3.18 | mean 479.8 → 520.6 | 27-30% |
+  | C1, 4K, offsets 0 / 5 / 11 | 13.02 / 12.86 / 12.50 → 11.97 / 12.20 / 11.30 | 5.08 / 2.76 / 2.31 → 5.29 / 2.44 / 2.65 | mean 263.2 → 292.1 | 31-40% |
+  | C8 high fill, 8 × 100K prompts | 25.48 → 26.01 (+2.1%) | 2.035 / 2.030 | 639.1 → 624.3 (−2.3%) | 1.9% |
+
+  Rounds are faster in every 4K case (5-17%). Greedy texts diverge with the routing numerics, and
+  their yield moves both ways (3 pairs higher, 4 lower), so per-offset tok/s varies more than the
+  round time; a text-matched acceptance control (`dflash-acceptance --kv-capacity`) is pending.
+  The decode-forced 4x512 panel, mirrors against base, has KL mean 0.0094 (top-1 agreement 97.2%),
+  below the helper's own on/off difference (0.0107); local demand misses are zero in every 4K case.
+  **Open: high fill regresses by 2.1% in round time at equal yield.** Warm-start mirrors are evicted
+  while the 800K-token prefill takes extents back; the only mirror hits are in the first decode
+  rounds, no refill runs during decode (every round has tail misses), and the occupancy gate and the
+  tail-paced halving clock left the result unchanged (identical mirror hits, 23,551 local misses
+  against 22,896). So refill churn is not the cause. What remains on the 5090 per layer is the
+  partition's reads of the two table columns and the admit's mirror phases, plus tail misses whose
+  base count is unmeasured (the base build has no miss counter). Next: measure the base's tail
+  misses and the high-fill per-layer critical path; if the fixed mirror work is the cost, gate it
+  with a device flag (no resident mirror and a closed gate: static partition, no mirror admit
+  phases), which stays graph-safe.
 - **Diagnostics.** At destruction the Program prints `expert-helper decode lookups P= H= T= H-F3=
   mirror-hits= resident-mirrors= local-misses=`: unique-per-layer-call decode/verification lookups
   by placement tier (routing, resident or not), the mirror hits as a share of H and of all lookups
