@@ -419,7 +419,9 @@ after each target layer's MoE inject (not an HC read).
   before layer 1, so a round is graph A (context append, propose, drafts to host, verify
   embedding + layer 0), a host draft-column row fetch, then graph B (layers 1..47, head, accept).
   Authoritative publication commits the input prefix and starts an asynchronous fetch for the next
-  anchor, using the last published output and a snapshot of the committed raw history. The next
+  anchor, using the last published output and a snapshot of the committed raw history. Its GDN
+  replay fold runs on a lowest-priority stream beside the next round's drafter, which reads no
+  GDN state ([GDN fold beside the drafter](#gdn-fold-beside-the-drafter-2026-11-20)). The next
   round consumes it only if lane, token and both predecessors match. Fetches do not advance raw
   histories; zero publication starts no fetch. Lane reset/restore joins the worker and invalidates
   that lane's entry, so retained/RAM/SSD/live restoration needs no pending I/O in its image.
@@ -931,6 +933,50 @@ Before a primary-only arm above three becomes selectable:
    ([dense A8](#dense-verify-projections-a8-at-k2560-2026-11-19-rejected), rejected because the
    K1 table kept full C8 rounds at T16, while A8 already wins at T24 and T48) end to end at the
    T = 24..96 rounds a selected K ≥ 4 arm produces.
+
+### GDN fold beside the drafter (2026-11-20)
+
+A speculative round's head phase ran serially: Engine publication, then the 36-layer GDN replay
+fold (`commit_verify`, 1.2 ms at C8), the PLE/tail-logit/pending-feature commits, the expert
+refill select, then the next round's drafter and draft head. The drafter reads no GDN state and
+no replay records (only the pending features, its cyclic context and token ids), and the fold
+reads only the records and GDN slots, so the two can run together. The next verify's first GDN
+layer is the first consumer of the folded state.
+
+- The fold follows the commit's other work on a lowest-priority fold stream. `State` owns a GDN
+  write fence: every Forward call and State GDN copy (open, pack/unpack, `copy_prefix`) orders its
+  stream after it, so RAM/SSD capture, suspension, retained lanes and forks see folded state;
+  graph A waits for it through a captured external event wait right before its first target
+  layer.
+- Graph A and the Engine's between-round expert refill run on Forward's highest-priority stream
+  (`fork_priority_stream`), forked from and joined back into the main stream. At equal priority
+  a grid queued behind the fold is dispatched only after the whole fold grid, which an nsys trace
+  showed for the refill select (and hence graph A) before the refill moved.
+- Committed state is unchanged: the fold kernel and its inputs are the same, the Flash-Next
+  DFlash Program/Engine/mask/tier/retained cases pass, and lanes-bench output tokens are
+  byte-identical to the base at C8 and C1.
+
+RTX 5090 + R9700 helper, Release `sm_120a`, base `e39de321` (`/build/prefill-batch`), helper on,
+1M NVFP4 KV, context 125000, adaptive default, `long_tokens.i32` 4096-token prompts, two
+alternating passes:
+
+| Workload | Base tok/s | Overlap tok/s | Change |
+|---|---:|---:|---:|
+| C8, 256 outputs (K3 table arm) | 586.3 / 587.1 | 589.7 / 590.2 | +0.5% |
+| C1, 128 outputs (K5) | 389.0 / 390.2 | 393.1 / 390.3 | +0.4% (25 rounds; noise ±1%) |
+
+The nsys C8 trace explains the small gain. The fold is now 86% covered by other kernels and the
+graph-A-to-graph-A period falls only from 36.6 to 36.0 ms. The fold saturates HBM and keeps up to
+the occupancy limit of CTAs resident on every SM, so the work beside it slows sharply: the refill
+select takes 515 µs instead of 98 µs and the first drafter projections take 130 µs instead of 20
+µs. Stream priority orders CTA dispatch but cannot reclaim SMs the fold's resident CTAs occupy.
+
+Follow-up candidate, unqualified: capping the fold's residency. A one-off experiment that reserved
+dynamic shared memory to limit fold CTAs per SM gave C8 590.8 (uncapped), 595.0 (3 per SM), 598.6
+(2 per SM) and 593.4 (1 per SM) tok/s, single runs. A grid-stride `GdnFoldResidency::Background`
+launch (two CTAs per SM, item order and arithmetic unchanged) implements that cap; it needs its
+Op-test, sanitizer and A/B qualification, plus a check that a K0 round after a fold, which has no
+drafter to overlap, does not lose more to the slower fold than the overlap gains.
 
 ### Rejected confidence gate and cost refit (2026-11-17)
 
