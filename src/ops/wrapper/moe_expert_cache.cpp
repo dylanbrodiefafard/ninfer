@@ -464,7 +464,7 @@ void moe_expert_cache_window(const Tensor& expert_ptr, const Tensor& host_ptr, s
 void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
                             const Tensor& expert_ptr, const Tensor& host_ptr, std::int32_t layer,
                             DeviceSpan staging, std::size_t budget_bytes, Tensor& stage_ptr,
-                            Tensor& source, cudaStream_t stream, const Tensor* eligible) {
+                            Tensor& source, cudaStream_t stream) {
     const std::string op("moe_expert_cache_stage");
     validate_tables(expert_ptr, host_ptr, layer, op, "expert_ptr", "host_ptr");
     if (!contiguous_2d(predicted, DType::I32, sizeof(std::int32_t)) ||
@@ -489,7 +489,6 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
     if (!empty) {
         ranges.push_back({reinterpret_cast<std::uintptr_t>(staging.data), staging.bytes});
     }
-    const std::uint32_t* const eligible_bits = validate_eligible(eligible, op.c_str(), ranges);
     require_disjoint(ranges, (op + ": tensors and the staging span must be disjoint").c_str());
     const std::size_t column = static_cast<std::size_t>(layer) * kMoeExperts;
     detail::moe_expert_cache_stage_launch(
@@ -498,7 +497,7 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
         static_cast<const std::uint64_t*>(host_ptr.data) + column,
         reinterpret_cast<std::uint64_t>(staging.data), budget_bytes,
         static_cast<std::uint64_t*>(stage_ptr.data), static_cast<std::uint64_t*>(source.data),
-        eligible_bits, stream);
+        stream);
 }
 
 void moe_expert_cache_defer(const Tensor& fill_ptr, std::int32_t layer, const Tensor& stage_ptr,
