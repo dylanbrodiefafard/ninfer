@@ -1497,6 +1497,31 @@ user chose A8 on this evidence:
 - **Speed (package 10, helper on, 16K / 64K prompts, chunk 4096, super-chunk 16384).** A16 7,452 /
   7,883 tok/s, A8 8,146 / 8,814 (1.09x / 1.12x); the Op-level A8 gain at T = 16,384 is 1.36x
   after the down-epilogue hoist.
+- **Panel with BF16 contributions on both cards (2026-11-20, same panel, RTX 5090 + R9700,
+  `out/sol/gpu-train/prefill-batch.sh`).** KL against the reference (mean / p99 / top-1):
+
+  | Run | Prefill | Decode-forced |
+  |---|---|---|
+  | OFF A16 | 0.01481 / 0.239 / 0.9638 | 0.01405 / 0.192 / 0.9653 |
+  | OFF A8 | 0.01594 / 0.248 / 0.9623 | 0.01617 / 0.201 / 0.9628 |
+  | ON A16 | 0.01518 / 0.230 / 0.9618 | 0.01419 / 0.179 / 0.9658 |
+  | ON A8 | 0.01644 / 0.255 / 0.9550 | 0.01503 / 0.190 / 0.9638 |
+
+  Pairwise prefill means: A8 against A16 0.0159 (OFF) and 0.0137 (ON); A16 against the same
+  route with FP32 contributions 0.0120 / 0.0109; route floor (prefill against decode-forced, A16)
+  0.0111 / 0.0121. Decode-forced A16 is bit-identical to the FP32-contribution build, so decode
+  is unchanged; decode-forced A8 differs only through its one-token A8 prefill of position 0,
+  which alone moves the panel by a pairwise 0.0121 (about the floor) and its mean by 0.002. That
+  sensitivity bounds what the panel resolves: the BF16 contributions moved OFF A16 from 0.01683
+  to 0.01481. Against that spread A8 is 0.0011-0.0013 (7-8%) higher in mean KL than A16 on this
+  build, and ON A8 top-1 is 0.7 points below ON A16.
+- **Prefill bench on the same build (2026-11-20, `--mode bench`, 16K / 64K prompts, chunk 4096,
+  super-chunk 16384, NVFP4 KV, two passes alternating with the FP32-contribution A16 baseline,
+  means in tok/s).** Helper off: baseline 5,840 / 6,448, A16 with the down hoist and BF16
+  contributions 6,076 / 6,833 (1.04x / 1.06x), A8 6,135 / 7,130 (1.05x / 1.11x). Helper on:
+  baseline 7,413 / 7,864, A16 7,431 / 7,924 (1.00x / 1.01x), A8 8,363 / 9,046 (1.13x / 1.15x).
+  Off, the streaming windows bound prefill, so the faster down and merge show only partly; on,
+  the R9700 side bounds it and A8 pays through the halved activation link bytes.
 
 ## Lane-batched decode (2026-11-15)
 

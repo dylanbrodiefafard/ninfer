@@ -784,7 +784,8 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
 
   ON A16 is at the floor against OFF A16. A8 is as close to the reference as A16 in mean and
   top-1, but its differences from A16 (mean 0.014 to 0.015) exceed the floor; the user accepted
-  that for the A8 default. Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
+  that for the A8 default. The panel re-run with BF16 contributions on both cards is in the plan
+  ("A8 routed-expert prefill default"). Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
   top-1 0.9653; ON 0.01556, 0.219, 0.9614.
 - **Interruption** stays at 16,384-token super-chunk boundaries. A helper prefill round
   completes or poisons like a decode round. There is no CUDA-only fallback. A super-chunk's sink,
