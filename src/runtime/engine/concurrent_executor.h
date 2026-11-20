@@ -2627,10 +2627,21 @@ private:
         } else
             return false;
 
+        // Returns the recipient's credit, which may have grown to the growth window above, to
+        // the window the recipient holds.
+        const auto restore_recipient_credit = [&] {
+            if (recipient && !recipient->completion_member) {
+                (void)instance_.program->reserve_suspension_credit(recipient->id,
+                                                                   recipient->suspension_bytes);
+            }
+        };
         // A retained lane whose save is still in flight funds the transaction at a later
         // boundary; suspending an active request meanwhile would trade live work for optional
         // cache state.
-        if (!reclaim_completed_gpu_cache(build_round_membership().empty())) { return false; }
+        if (!reclaim_completed_gpu_cache(build_round_membership().empty())) {
+            restore_recipient_credit();
+            return false;
+        }
         if (recipient && reclaim_unused_windows(needed, recipient.get())) {
             growth_priority_ = recipient->id;
             return true;
@@ -2715,10 +2726,7 @@ private:
                 if (replacement_claimed) release_completion_claim(replacement);
             }
         }
-        if (recipient && !recipient->completion_member) {
-            (void)instance_.program->reserve_suspension_credit(recipient->id,
-                                                               recipient->suspension_bytes);
-        }
+        restore_recipient_credit();
         return false;
     }
 
