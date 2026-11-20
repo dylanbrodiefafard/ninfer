@@ -60,9 +60,14 @@ struct ExpertHelperExecution::Impl {
             // alias. On the persistent route (T <= 48) the Op publishes the response sequence as
             // its completion signal; a wider round's grouped-route call takes no signal, so a
             // one-thread publish kernel follows it in stream order.
-            const bool signalled = t <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
-            const auto* staged   = static_cast<const std::uint64_t*>(publication.data());
+            const bool signalled =
+                t <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
+            const auto* staged = static_cast<const std::uint64_t*>(publication.data());
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
+                auto* const sequence = &mailbox.slots[layer].response->sequence;
+                const ops::MoeHelperCompletionSignal signal =
+                    signalled ? ops::MoeHelperCompletionSignal{.flag = sequence, .value = staged}
+                              : ops::MoeHelperCompletionSignal{};
                 expert_mailbox_hip_import(mailbox, layer, x.data(), ids.data(), weights.data(),
                                           static_cast<std::uint32_t*>(count.data()),
                                           static_cast<std::uint64_t*>(publication.data()), t,
@@ -79,10 +84,7 @@ struct ExpertHelperExecution::Impl {
                                        .matrix_scales = bank.matrix_scales,
                                        .f3_books      = bank.f3_books},
                         .y          = mailbox.slots[layer].partial,
-                        .completion = signalled ? ops::MoeHelperCompletionSignal{
-                                                      .flag = &mailbox.slots[layer].response->sequence,
-                                                      .value = staged}
-                                                : ops::MoeHelperCompletionSignal{}},
+                        .completion = signal},
                     workspace, static_cast<hipStream_t>(stream.get()));
                 if (!signalled) { expert_mailbox_hip_publish(mailbox, layer, staged, t, stream); }
             }

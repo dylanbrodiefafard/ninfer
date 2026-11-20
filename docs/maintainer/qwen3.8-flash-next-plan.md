@@ -443,8 +443,8 @@ after each target layer's MoE inject (not an HC read).
   9-15%; this model predicts every speculative arm loses at C=4. That is a study projection,
   not the native result. Native DFlash2 runs K in 0..7 (block 8); its measured per-batch defaults
   are K3 at C1–2, K2 at C3–5 and K1 above C5, with request-local acceptance step-down rather
-  than timed arm exploration. K4..K7 run as fixed arms until the
-  [K1..K7 calibration grid](#k0k7-chains-2026-11-19) measures them.
+  than timed arm exploration. K4..K7 run as fixed arms; their default is
+  [pending the online picker](#k0k7-chains-2026-11-19).
 
 ### Native DFlash2 qualification status
 
@@ -786,46 +786,58 @@ route); the grouped route has no completion signal, so a one-thread publish kern
 call and release-stores the staged round sequence, where the persistent route's Op publishes its
 own response. `moe_expert_partition`/`moe_expert_partial_join` admit T ≤ 96 (three warp ballots).
 Routing wide verify rounds through the both-card prefill ring was rejected: the ring returns BF16
-(a prefill-only implementation profile, whereas decode and verification stay FP32-joined),
+(a prefill-only implementation profile, whereas decode and verification stay FP32-joined; rounds
+above 48 columns do carry the grouped route's BF16-rounded per-route contributions into that FP32
+sum),
 serializes requests through a two-entry ring with host-enqueued copies, and would give one round
 two transports. One per-layer slot per round, the prequeued 48-layer HIP graph per round shape
 and the FP32 join remain the single verify design; prefill keeps its ring. With the K3 ceiling the
 capacity and every shape are unchanged (C12 is T48).
 
 **Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch
-`flash-next-dflash-k7`, DFlash companion, NVFP4 KV). Passing: the speculation-policy, State,
-tier-image, partition (plus memcheck, racecheck and synccheck) and startup unit tests; the
-cross-device mailbox suite with every failure mode at T1/T48/T96, the production helper graph at
-all 49 shapes of 12 lanes × 8 columns, and the helper Op FP64 oracle at T96 (mapped response),
-N70 of 96 and T20 on the 96-token workspace; the real `--verify-parity`, `--dflash-program`,
-`--dflash-engine`, `--dflash-masks`, `--dflash-mask-program`, live/RAM/SSD/retained tier cases
-and the helper smoke with eight concurrent K7 requests (mailbox capacity 64). These are
-correctness results, not speed results. An all-SKIP helper round (no compact tokens, DMA still
-moving all T rows) drains in 4.3 / 5.5 / 6.7 ms at T48 / T64 / T96, against 1.6 ms at T20: a
-fixed per-round transport cost that the calibration grid below must include.
+`flash-next-dflash-k7` after merging `qwen3.8-flash-next` at `db3b7610`, so with the Op-published
+response, the prefill ring and the grouped route's BF16 per-route contributions; DFlash
+companion, NVFP4 KV). Passing: the full fast suite (156 tests); the cross-device mailbox suite
+with every failure mode at T1/T20/T48/T96 (T ≤ 48 published by the stand-in Op's completion
+signal, wider rounds by the publish kernel), the production helper graph at all 49 shapes of
+12 lanes × 8 columns plus its zero-job exchange at T4..24 and T64/T96, the helper Op FP64 oracle
+at T96 (mapped response), N70 of 96 and T20 on the 96-token workspace, and the partition test;
+the real `--verify-parity` (W=2..8), `--dflash-engine`, the helper smoke with eight concurrent K7
+requests (mailbox capacity 64) and the helper `lanes-check` at C1/5/12. `--dflash-program`,
+`--dflash-masks`, `--dflash-mask-program` and the live/RAM/SSD/retained tier cases passed on the
+branch before that merge. These are correctness results. Before the merge an all-SKIP helper
+round (no compact tokens, DMA still moving all T rows) drained in 4.3 / 5.5 / 6.7 ms at
+T48 / T64 / T96, against 1.6 ms at T20: a fixed per-round transport cost that any K ≥ 4 selection
+must include.
 
-**Calibration procedure.** The default stays K3-capped until this grid is measured:
+**C1 spot check** (whether K > 3 pays at all; one fresh process each, helper on, 1M KV, context
+125000, `long_tokens.i32` prompt 0 of 4096 tokens, 128 greedy outputs, fixed arm):
 
-1. Build Release `sm_120a` with and without the helper. For each K in 0..7 run a fresh-process
-   fixed-arm `lanes-bench` (`--spec dflash --draft-tokens K`, no `--adaptive-draft`) at
-   C = 1..12 on the panel of the [per-batch table](#per-batch-speculation-table-2026-11-16)
-   (DFlash companion, int8 n-gram table, `long_tokens.i32`, 4096-token prompts, 512 greedy
-   outputs, chunk 4096, context 8192, NVFP4 KV), prompt offsets 0 and 5, and the 1M-KV helper
-   configuration of interest. Record tok/s, per-hop reached/accepted counts
-   (`accepted_per_position`, `rounds_per_draft`) and the round-time fit
-   `round_ms = a + c_d × drafted_columns` as in the cost refit below.
-2. Per C, the new default K is the arm with the highest tok/s on both offsets; a K above three
-   must beat the best K ≤ 3 by more than run-to-run spread on both offsets.
-3. Fill each batch row's `acceptance[K-1][hop]` with the conditional acceptance of that fixed arm
-   and `root_cost[K-1]` with its round time over the K0 round time, for every arm up to the
-   largest selected K; set `calibrated` to that K. Set the product startup ceiling
-   (`product::resolve_speculative_startup`) to the largest table K.
-4. Re-run `--verify-parity` (W=2..8 same-column floors), `--dflash-program`, `--dflash-engine`,
+| Arm | Decode tok/s | Round, ms | Committed drafts per round | Conditional acceptance, hops 1..K |
+|---|---:|---:|---:|---|
+| K3 | 288.9 | 12.21 | 2.50 | .92 .91 .90 |
+| K5 | 353.4 | 13.31 | 3.70 | .89 .92 .86 .95 .94 |
+| K7 | 415.5 | 14.55 | 5.05 | .95 .90 .94 .94 .88 .79 .91 |
+
+At C1 a round grows only about 0.6 ms per extra chain column, so on this high-acceptance prompt K7
+commits 2.0× the drafts of K3 for 1.19× the round time (+44% tok/s). With 21 to 36 rounds per arm
+and one prompt this shows that K > 3 can pay at C1, not by how much in general.
+
+**Default for K4..K7: pending the online picker.** The default stays K3-capped with the measured
+static per-batch table. Round times are still moving with kernel and verification work, so a
+static K4..K7 calibration grid would go stale; the next step replaces the table with the 27B's
+online picker, which measures round time live and can then select among K0..K7. Until then
+K4..K7 run only as fixed or forced arms. Once an arm above three is selectable:
+
+1. Re-run `--verify-parity` (W=2..8 same-column floors), `--dflash-program`, `--dflash-engine`,
    `--dflash-masks`, `--dflash-mask-program`, the live/RAM/SSD tier cases, the helper smoke and
-   matched default-versus-best-fixed lanes pairs, as for the K3 table.
-5. Dense A8 verify projections ([dense A8](#dense-verify-projections-a8-at-k2560-2026-11-19-rejected),
-   rejected because the K1 table kept full C8 rounds at T16, while A8 already wins at T24 and
-   T48) are re-screened end to end at the T = 24..96 rounds any adopted K ≥ 4 arm produces.
+   matched default-versus-best-fixed lanes pairs.
+2. Confirm on the helper-off default-KV configuration and at prompt offset 5, not only on the
+   1M-KV helper configuration.
+3. Re-screen dense A8 verify projections
+   ([dense A8](#dense-verify-projections-a8-at-k2560-2026-11-19-rejected), rejected because the
+   K1 table kept full C8 rounds at T16, while A8 already wins at T24 and T48) end to end at the
+   T = 24..96 rounds a selected K ≥ 4 arm produces.
 
 ### Rejected confidence gate and cost refit (2026-11-17)
 
