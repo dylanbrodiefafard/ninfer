@@ -1791,7 +1791,7 @@ public:
 
     [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id,
                                              bool may_block, bool* deferred,
-                                             std::span<const std::uint64_t> keep) override {
+                                             std::span<const std::uint64_t> keep = {}) override {
         std::lock_guard lock(mu_);
         Capture capture{.lane      = lane,
                         .may_block = may_block,
