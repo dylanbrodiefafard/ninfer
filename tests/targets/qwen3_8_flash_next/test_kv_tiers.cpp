@@ -65,6 +65,11 @@ void fill(fn::State& state, std::int32_t lane, ninfer::PinnedHostBuffer& image, 
         }
         calibration.policy.width   = fn::kDflashMaxK;
         calibration.policy.ceiling = static_cast<std::int32_t>(seed % fn::kDflashMaxK);
+        // The probe schedule travels with the windows: a restored request resumes its hold.
+        calibration.policy.restore      = fn::kDflashMaxK;
+        calibration.policy.held         = static_cast<std::uint32_t>(seed % 200);
+        calibration.policy.probe_rounds = 2 * fn::kSpeculativeProbeRounds;
+        calibration.policy.probing      = static_cast<std::uint32_t>(seed % 2);
     }
     state.pack_continuation(lane, image.data(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));

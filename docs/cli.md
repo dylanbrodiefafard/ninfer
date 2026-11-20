@@ -367,8 +367,11 @@ memory (less expert cache) and startup capture than the K3 default. Only a reque
 conditional per-hop acceptance drives additional step-down: two consecutive 32-observation windows
 below 55% of that width's calibration in the running placement's table trigger a step-down to the
 widest measured arm that omits the failing hop, including K0 when even perfect later hops cannot
-repay that placement's measured drafting cost. There is no cross-request timed exploration or
-upward probing: a published table choice also caps that request, so batch drain cannot raise K.
+repay that placement's measured drafting cost. Acceptance moves in long stretches, so a lowered
+ceiling holds 256 published rounds and then probes the earlier ceiling with fresh windows; a probe
+that steps down again doubles the next hold (up to 4096 rounds), and one that survives as long as
+it waited restores the 256-round hold. There is no cross-request timed exploration, and a
+published table choice caps that request, including a probe, so batch drain cannot raise K.
 The shared width is the largest request policy window among rows eligible to draft; output
 clipping alone does not change the symmetric proposal width. Request-local policy state
 survives live RAM suspension and resets for a new request. All graphs, features and draft context are funded

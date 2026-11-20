@@ -725,8 +725,12 @@ is not a K2 counterfactual. Rejected and partially published packets do not trai
 The compact batch width is the maximum request policy window among rows eligible to draft,
 so a poor request does not lower another request's ceiling; a root-only row still participates
 in the shared verifier width. Output clipping alone preserves proposal width. A published table
-choice caps the request for its remaining lifetime, so batch drain cannot raise its K. There are
-no upward probes. Fresh requests reset this policy; complete continuation transport
+choice caps the request for its remaining lifetime, so batch drain cannot raise its K. An
+acceptance step-down is not permanent: the lowered ceiling holds 256 published rounds, then the
+request probes its earlier ceiling (within the table cap) with fresh windows; a probe that steps
+down again doubles the next hold up to 4096 rounds, and one that survives as long as it waited
+restores the 256-round hold
+([high-fill C8](#helper-placement-table-2026-11-20)). Fresh requests reset this policy; complete continuation transport
 preserves it for live suspension inside the 256-byte metadata block. Fixed K and forced-adaptive K bypass request-local step-down and retain exact
 same-width output equality; different K values already produce different greedy streams in the
 baseline's width-dependent arithmetic profile.
@@ -835,9 +839,10 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
   covered by their Op oracles up to T65 or beyond. Same-column model qualification at W=2..8
   passes ([verification floors](#native-dflash2-qualification-status)).
 - Request policy arrays cover K1..K7; `SpeculativeBatchPolicy` stores K1..K7 acceptance and root
-  cost with a per-batch `calibrated` count (3 today). The table never selects, and step-down never
-  references, an arm above `calibrated` (a compile-time check); an uncalibrated arm runs only as
-  a fixed or forced arm. The request ceiling starts at seven and only decreases.
+  cost with a measured-arm mask per batch row. The table never selects, and step-down never
+  references, an unmeasured arm (a compile-time check); an unmeasured arm runs only as a fixed or
+  forced arm. The request ceiling starts at seven; batch-size caps lower it for the request's
+  lifetime, and acceptance step-downs until a probe.
 
 **Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
 (`kExpertMailboxMaxTokens`), with round-width request DMA (all T rows) for every round of at least

@@ -67,6 +67,39 @@ void cases() {
     }
     require(helper_first.ceiling == 1, "the helper's K3 root cost did not keep drafting at K1");
     require(primary_first.ceiling == 0, "the primary's K3 root cost did not fall back to K0");
+
+    // An acceptance step-down holds kSpeculativeProbeRounds published rounds, then probes the
+    // earlier ceiling; a probe that steps down again doubles the hold, and one that survives as
+    // long as it waited restores the base hold.
+    constexpr auto kBase = fn::kSpeculativeProbeRounds;
+    fn::SpeculativeRequestPolicy probe;
+    probe.ceiling       = 3; // The Program's C8 table cap.
+    const auto collapse = [&probe] {
+        for (std::int32_t round = 0; round < 64; ++round) {
+            probe.observe(kPrimary, 8, 3, 3, 0);
+            probe.advance();
+        }
+    };
+    collapse();
+    require(probe.ceiling == 0 && probe.restore == 3, "a first-hop collapse kept no probe");
+    // The collapsing round's advance already counted one held round.
+    for (std::uint32_t round = 2; round < kBase; ++round) { probe.advance(); }
+    require(probe.ceiling == 0, "a lowered ceiling probed before its hold");
+    probe.advance();
+    require(probe.ceiling == 3 && probe.probing == 1 && probe.restore == 0,
+            "a held ceiling did not probe its earlier ceiling");
+    collapse();
+    require(probe.ceiling == 0 && probe.probe_rounds == 2 * kBase,
+            "a failed probe did not double the next hold");
+    for (std::uint32_t round = 0; round < 2 * kBase; ++round) { probe.advance(); }
+    require(probe.ceiling == 3, "the doubled hold did not end in a probe");
+    for (std::uint32_t round = 0; round < 2 * kBase; ++round) {
+        probe.observe(kPrimary, 8, 3, 3, 3);
+        probe.advance();
+    }
+    require(probe.ceiling == 3 && probe.probing == 0, "a surviving probe did not end");
+    collapse();
+    require(probe.probe_rounds == kBase, "a step-down after a surviving probe kept the long hold");
     fn::SpeculativeRequestPolicy healthy, poor;
     // Both requests see the same C5 rounds; the failed request cannot train the healthy one.
     for (std::int32_t round = 0; round < 63; ++round) {

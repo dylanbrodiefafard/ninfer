@@ -150,13 +150,51 @@ speculative_batch_policy(SpeculativePlacement placement, std::size_t batch) {
                : detail::kExpertHelperRows.at(detail::kExpertHelperRowOfBatch.at(index));
 }
 
+// Rounds a ceiling lowered by acceptance holds before the request probes its earlier ceiling
+// again, and the cap of that hold after consecutive failed probes (each failure doubles it).
+// Acceptance moves in long stretches (a high-fill C8 request saw first-hop windows of 0.19-0.34
+// within a 0.59 average), so a permanent step-down forfeits the stretches that recover; a probe
+// costs at most the two 32-observation windows that step it down again.
+inline constexpr std::uint32_t kSpeculativeProbeRounds    = 256;
+inline constexpr std::uint32_t kSpeculativeMaxProbeRounds = 4096;
+
 // Request-owned continuation metadata. Only complete, published accept walks are observations;
 // rejected and truncated packets must not train the policy. No other request's timing or
-// acceptance participates. The ceiling only decreases, including after a batch-size change.
+// acceptance participates. A batch-size cap lowers the ceiling for the request's lifetime; an
+// acceptance step-down lowers it until a probe (advance) restores the earlier ceiling.
 struct SpeculativeRequestPolicy {
     std::array<std::uint32_t, kDflashMaxK> reached{}, accepted{}, low_windows{};
     std::int32_t width   = 0;
     std::int32_t ceiling = kDflashMaxK;
+    // The highest ceiling an acceptance step-down lowered since the last probe, or 0.
+    std::int32_t restore = 0;
+    // Published rounds since the latest step-down or probe.
+    std::uint32_t held = 0;
+    // Rounds the current lowered ceiling holds before its probe, in
+    // [kSpeculativeProbeRounds, kSpeculativeMaxProbeRounds].
+    std::uint32_t probe_rounds = kSpeculativeProbeRounds;
+    // 1 while a probe has run fewer than probe_rounds rounds without stepping down again.
+    std::uint32_t probing = 0;
+
+    // Once per published adaptive round of this request, after observe. A ceiling lowered by
+    // acceptance returns to `restore` after probe_rounds rounds, with fresh windows; a probe that
+    // survives as many rounds as it waited ends and restores the base hold. The Program's
+    // batch-size cap applies to the restored ceiling as to any other.
+    void advance() {
+        ++held;
+        if (probing == 0 && restore > ceiling && held >= probe_rounds) {
+            ceiling     = restore;
+            restore     = 0;
+            held        = 0;
+            probing     = 1;
+            reached     = {};
+            accepted    = {};
+            low_windows = {};
+        } else if (probing != 0 && held >= probe_rounds) {
+            probing      = 0;
+            probe_rounds = kSpeculativeProbeRounds;
+        }
+    }
 
     // k is the executed proposal width minus one, a measured arm of the placement's row for
     // `batch` (the adaptive path runs no other); extent is in [1,k] and accepted_tokens is in
@@ -194,7 +232,17 @@ struct SpeculativeRequestPolicy {
             // Even perfect later hops cannot repay this width's measured round cost. The
             // first-hop collapse therefore warrants K0 rather than another drafting arm.
             if (hop == 0 && 1 + k * rate < reference.root_cost[arm]) { limit = 0; }
-            ceiling            = std::min(ceiling, limit);
+            if (limit < ceiling) {
+                // A probe that steps down again doubles the next hold; further step-downs in
+                // the same hold keep it.
+                if (probing != 0) {
+                    probe_rounds = std::min(2 * probe_rounds, kSpeculativeMaxProbeRounds);
+                }
+                restore = std::max(restore, ceiling);
+                ceiling = limit;
+                held    = 0;
+                probing = 0;
+            }
             low_windows[index] = 0;
         }
     }

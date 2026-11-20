@@ -22,7 +22,8 @@ constexpr std::size_t kAlignment = 256;
 // struct padding: the pending feature count (I32), the p-less draft temperature (FP32), the
 // proposal calibration sums (FP64) and counts (U64) per grid temperature, then the request-local
 // speculation policy's per-hop reached, accepted and low-window counters (U32 [kDflashMaxK] each),
-// its observed width and its ceiling (I32). Bytes past the policy are zero.
+// its observed width, ceiling and restore ceiling (I32), and its held rounds, probe hold and
+// probing flag (U32). Bytes past the policy are zero.
 namespace dflash_metadata {
 constexpr std::size_t kBytes         = 256;
 constexpr std::size_t kGrid          = ops::kPLessProposalCalibrationTemperatureCount;
@@ -36,7 +37,11 @@ constexpr std::size_t kAccepted      = kReached + kHops * sizeof(std::uint32_t);
 constexpr std::size_t kLowWindows    = kAccepted + kHops * sizeof(std::uint32_t);
 constexpr std::size_t kPolicyWidth   = kLowWindows + kHops * sizeof(std::uint32_t);
 constexpr std::size_t kPolicyCeiling = kPolicyWidth + sizeof(std::int32_t);
-static_assert(kPolicyCeiling + sizeof(std::int32_t) <= kBytes);
+constexpr std::size_t kPolicyRestore = kPolicyCeiling + sizeof(std::int32_t);
+constexpr std::size_t kPolicyHeld    = kPolicyRestore + sizeof(std::int32_t);
+constexpr std::size_t kPolicyProbe   = kPolicyHeld + sizeof(std::uint32_t);
+constexpr std::size_t kPolicyProbing = kPolicyProbe + sizeof(std::uint32_t);
+static_assert(kPolicyProbing + sizeof(std::uint32_t) <= kBytes);
 } // namespace dflash_metadata
 
 // I32 entries per lane id: each id starts its own 16-byte group, the alignment the QSA Ops require
@@ -357,6 +362,13 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
         std::memcpy(bytes + m::kPolicyWidth, &metadata.policy.width, sizeof(metadata.policy.width));
         std::memcpy(bytes + m::kPolicyCeiling, &metadata.policy.ceiling,
                     sizeof(metadata.policy.ceiling));
+        std::memcpy(bytes + m::kPolicyRestore, &metadata.policy.restore,
+                    sizeof(metadata.policy.restore));
+        std::memcpy(bytes + m::kPolicyHeld, &metadata.policy.held, sizeof(metadata.policy.held));
+        std::memcpy(bytes + m::kPolicyProbe, &metadata.policy.probe_rounds,
+                    sizeof(metadata.policy.probe_rounds));
+        std::memcpy(bytes + m::kPolicyProbing, &metadata.policy.probing,
+                    sizeof(metadata.policy.probing));
     }
 }
 
@@ -384,9 +396,20 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
                     sizeof(restored.policy.width));
         std::memcpy(&restored.policy.ceiling, header + m::kPolicyCeiling,
                     sizeof(restored.policy.ceiling));
+        std::memcpy(&restored.policy.restore, header + m::kPolicyRestore,
+                    sizeof(restored.policy.restore));
+        std::memcpy(&restored.policy.held, header + m::kPolicyHeld, sizeof(restored.policy.held));
+        std::memcpy(&restored.policy.probe_rounds, header + m::kPolicyProbe,
+                    sizeof(restored.policy.probe_rounds));
+        std::memcpy(&restored.policy.probing, header + m::kPolicyProbing,
+                    sizeof(restored.policy.probing));
         if (restored.pending < 0 || restored.pending > kDflashWidth || restored.policy.width < 0 ||
             restored.policy.width > kDflashMaxK || restored.policy.ceiling < 0 ||
-            restored.policy.ceiling > kDflashMaxK || !std::isfinite(restored.draft_temperature) ||
+            restored.policy.ceiling > kDflashMaxK || restored.policy.restore < 0 ||
+            restored.policy.restore > kDflashMaxK ||
+            restored.policy.probe_rounds < kSpeculativeProbeRounds ||
+            restored.policy.probe_rounds > kSpeculativeMaxProbeRounds ||
+            restored.policy.probing > 1 || !std::isfinite(restored.draft_temperature) ||
             !std::all_of(restored.calibration_sum.begin(), restored.calibration_sum.end(),
                          [](double value) { return std::isfinite(value) && value >= 0.0; })) {
             throw std::invalid_argument(
