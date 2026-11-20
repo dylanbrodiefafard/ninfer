@@ -225,7 +225,7 @@ identities competing for four lanes and 8192 MiB of RAM, using
 `NINFER_FLASH_NEXT_BENCH_TOKENS` (at least 50,000 I32 token IDs).
 
 The manual `--verify-parity` mode is the native DFlash2 numerical gate, outside the default
-registered CTest suite. It teacher-forces packed W=2,3,4 chains on width-one greedy continuations,
+registered CTest suite. It teacher-forces packed W=2..8 chains on width-one greedy continuations,
 compares top-1 and KL against independent same-column B=W decode and W-wide ordinary-prefill
 floors, checks exact canonical continuation/frontier preservation on rejection, and checks
 subsequent ordinary decode. Accepted state is compared exactly with ordinary execution of the
@@ -234,10 +234,10 @@ same width. Cross-width greedy equality is not required. The floor is qualified;
 records the measurements. It also compares logical-width-one deferred commits exactly with
 ordinary width-one decode, and partial prefixes independently of rejected future columns.
 With the explicit DFlash2 companion artifact, `--dflash-program` checks fixed versus picker-forced
-K0..3, standard/p-less sampling, token-count histograms, partial publication, cyclic wrap and zero
-publication after pending context and root fallback. Two consecutive B2 K0 roots also match
-ordinary same-batch width-one complete images exactly, protecting refreshed record contents. `--dflash-engine` checks fixed/adaptive
-ragged packets, streamed logprobs, stop/cancel handling and unsupported context capture.
+K0..3, K5 and K7 at a shared ceiling, standard/p-less sampling, token-count histograms, partial
+publication, cyclic wrap and zero publication after pending context and root fallback. Two consecutive B2 K0 roots also match
+ordinary same-batch width-one complete images exactly, protecting refreshed record contents. `--dflash-engine` checks fixed
+K7/adaptive ragged packets, streamed logprobs, stop/cancel handling and unsupported context capture.
 `--dflash-retained`, `--dflash-ram-tiers`, `--dflash-disk-tiers` and `--dflash-live-tiers` run the
 corresponding ownership/restore cases with speculation enabled. Live cases include standard and
 p-less sampling, preserved calibration and all fifteen request rounds across suspension.
@@ -247,7 +247,7 @@ proposal reads and preservation through EOS before an ordinary decode. The CPU-o
 ordering and direct kernel/codebook words without a model artifact.
 
 `ninfer_flash_next_kv_tiers_test` needs no artifact: at real GDN/PLE/QSA geometry it checks the
-complete base (116,139,008-byte) and DFlash2 (158,184,704-byte) continuations and canonical QSA
+complete base (116,139,008-byte) and DFlash2 (158,287,104-byte) continuations and canonical QSA
 page images across RAM and reopened raw/Zstd disk stores, including current/rewrite/occupy
 rollback, pending features, seeded calibration and disjoint physical page mappings.
 

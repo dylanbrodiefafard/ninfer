@@ -86,11 +86,14 @@ inline constexpr std::int32_t kPleKeyRows   = ops::kPleChannels;
 inline constexpr std::int32_t kPleValueRows = ops::kPleHidden;
 
 
-// Native DFlash2's adaptive domain K=0..3 uses four-column chains.
+// Native DFlash2 drafts K in [0, kDflashMaxK] tokens per round, verified as one chain of K + 1
+// columns; the drafter's block of eight bounds K at seven. kDflashWidth is the widest chain and
+// the fixed pending-feature width of every lane's continuation; a Program's configured draft
+// ceiling may capture narrower chains only.
 inline constexpr std::int32_t kDflashLayers   = 5;
 inline constexpr std::int32_t kDflashFeatures = kDflashLayers * kHidden;
 inline constexpr std::int32_t kDflashWindow   = 2048;
-inline constexpr std::int32_t kDflashMaxK     = 3;
+inline constexpr std::int32_t kDflashMaxK     = 7;
 inline constexpr std::int32_t kDflashWidth    = kDflashMaxK + 1;
 inline constexpr std::array<std::int32_t, kDflashLayers> kDflashFeatureLayers{5, 15, 25, 35, 45};
 enum class DflashExecution : std::uint8_t { Disabled, Enabled };

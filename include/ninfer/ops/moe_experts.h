@@ -191,13 +191,13 @@ void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, cud
  * In both, the matrix scales, SiLU and the gate/up product are FP32; that product enters the down
  * projection rounded once to BF16; each per-route contribution (the scaled down output times its
  * route weight or shared scale) is computed in FP32 and stored by the shared contribution storage
- * profile (ninfer/ops/moe_expert_record.h): FP32 for T <= 48 (decode and verification), rounded
- * once to BF16 for larger T (prefill). The eleven per-token contributions are summed in FP32 in
- * slot order (j = 0..9, then the shared expert) and the sum is rounded once to BF16. No float
- * atomics: y is
- * bit-identical for identical inputs, profile and T, and a token's column depends only on its
- * own inputs, so permuting the tokens permutes y; the accumulation association and the
- * contribution storage may differ between extents.
+ * profile (ninfer/ops/moe_expert_record.h): FP32 for T <= 48 (decode and narrow verification
+ * rounds), rounded once to BF16 for larger T (verification rounds of 49 to 96 columns and
+ * prefill). The eleven per-token contributions are summed in FP32 in slot order (j = 0..9, then
+ * the shared expert) and the sum is rounded once to BF16. No float atomics: y is bit-identical
+ * for identical inputs, profile and T, and a token's column depends only on its own inputs, so
+ * permuting the tokens permutes y; the accumulation association and the contribution storage may
+ * differ between extents.
  *
  * Records are immutable while enqueued work may read them; the Op writes only y and its workspace.
  *
@@ -248,10 +248,12 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
  *
  * Numeric: moe_experts' implementation profiles, including its contribution storage, except that
  * each token's FP32 sum over its included slots in slot order (local routed j ascending, then the
- * shared expert) is stored as FP32, not rounded to BF16. Decode and verification rounds (T <= 48)
- * therefore sum FP32 contributions, as moe_expert_partial_join's FP32 join with the helper's FP32
- * partial requires; prefill extents sum BF16 contributions, as the helper's grouped route does
- * before the both-card join (docs/maintainer/qwen3.8-flash-next-expert-helper.md section 11.2).
+ * shared expert) is stored as FP32, not rounded to BF16. Both cards store a call's contributions
+ * alike, so each partial matches the helper's: rounds of at most 48 columns sum FP32
+ * contributions on both (the helper's persistent route); wider verification rounds (FP32 join by
+ * moe_expert_partial_join) and prefill extents (both-card join,
+ * docs/maintainer/qwen3.8-flash-next-expert-helper.md section 11.2) sum BF16 contributions on both,
+ * as the helper's grouped route does.
  * An all-local partial rounds to moe_experts' y of the same call bit for bit at every T.
  * Deterministic for identical inputs and T.
  */

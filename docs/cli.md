@@ -35,7 +35,8 @@ template's default. An artifact whose template does not expose effort rejects th
 GPU residency is frozen when the Engine starts:
 
 - omitting `--spec` selects adaptive DFlash2 K7 with the optimized head for Qwen3.8-27B NVFP4,
-  or adaptive K0..3 with the full shared head for Flash-Next, when the companion is present;
+  or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next, when the
+  companion is present;
   a base artifact stays non-speculative;
 - `--spec none` disables speculation; Flash-Next still validates and materializes a stored companion;
 - `--spec dflash` requires the registered target's complete DFlash2 companion;
@@ -116,9 +117,9 @@ long-decode, and long-context inputs.
 For Qwen3.8-27B, CLI startup inspects the artifact directory and enables adaptive DFlash2 with up to seven draft
 tokens and the optimized proposal head when its companion is present. Otherwise speculation stays
 off. `--spec none` explicitly disables it; explicit `--spec dflash` settings override the defaults.
-Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next supports K=0..3,
-including root-only K0, automatic chain width K+1, and a measured per-batch-size default with
-request-local acceptance step-down. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
+Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next supports K=0..7,
+including root-only K0, automatic chain width K+1, and a measured per-batch-size default (K1..K3
+on the primary alone, up to K5 with the expert helper) with request-local acceptance step-down. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
 MTP execution is disabled in the Engine,
 CLI, and server. Stored MTP tensors do not enable execution or affect the cache fingerprint.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
@@ -357,16 +358,27 @@ prefill and the latest decode/verification round's local demand misses: a nonzer
 blocks new refill copies. Their addresses become visible only after completion. Serve prints both parts on its KV capacity line as
 `expert-cache=<own slots>+kv-lendable=<lendable pool bytes>`, the CLI as `gpu expert cache`. A prompt is processed in 16,384-token super-chunks of `--prefill-chunk`-token
 steps; the super-chunk is the unit between which other requests decode and a short prompt may
-start. A complete DFlash2 companion enables adaptive K0..3 automatically, with a full shared
-proposal head. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K in [0,3], and
-`--adaptive-draft` turns that value into the ceiling. The default table selects K3 at batch sizes
-1–2, K2 at 3–5, and K1 at 6–12 (7 and 9–12 use the measured C8 policy). Only a request's own
+start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared
+proposal head and a K3 ceiling, or K5 with `--expert-helper-pci`. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
+in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
+the ceiling. On the primary alone the default table selects K3 at batch sizes 1–2, K2 at 3–5, and
+K1 at 6–12 (7 and 9–12 use the measured C8 policy), and has no K4..K7 entry, so a higher adaptive
+ceiling still selects at most K3. With the expert helper its own table selects K5 at 1–4, K3 at
+5–10 and K2 at 11–12. Each table runs only arms it measured; other arms run as fixed arms. Verification records, chain graphs and
+drafter transfer panels are sized for the configured ceiling, so a K7 ceiling costs more device
+memory (less expert cache) and startup capture than the K3 default. Only a request's own
 conditional per-hop acceptance drives additional step-down: two consecutive 32-observation windows
-below 55% of that width's calibration trigger a step-down, including K0 when even perfect later
-hops cannot repay the measured drafting cost. There is no cross-request timed exploration or
-upward probing: a published table choice also caps that request, so batch drain cannot raise K.
-The shared width is the largest request policy window among rows eligible to draft; output
-clipping alone does not change the symmetric proposal width. Request-local policy state
+below 55% of that width's calibration in the running placement's table trigger a step-down to the
+widest measured arm that omits the failing hop, including K0 when even perfect later hops cannot
+repay that placement's measured drafting cost. Acceptance moves in long stretches, so a lowered
+ceiling holds 256 published rounds and then probes the earlier ceiling with fresh windows; a probe
+that steps down again doubles the next hold (up to 4096 rounds), and one that survives as long as
+it waited restores the 256-round hold. There is no cross-request timed exploration, and a
+published table choice caps that request, including a probe, so batch drain cannot raise K.
+The shared width is the largest request policy window among rows eligible to draft, and every
+eligible row drafts that full width: a row's unverified columns would save only their
+routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping
+alone does not change the symmetric proposal width. Request-local policy state
 survives live RAM suspension and resets for a new request. All graphs, features and draft context are funded
 before sizing the expert cache. The target rejects `--lm-head-draft`, `--dflash-verify-width`, `--context-checkpoints`,
 `--vision`, `--kv-dtype int8`, `--sage`, `--keep-frac`, `--xattn-tau` and `--no-cuda-graph`;

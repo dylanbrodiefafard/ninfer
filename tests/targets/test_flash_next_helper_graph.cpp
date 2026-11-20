@@ -66,20 +66,22 @@ struct CudaBuffer {
 // exchange floor per layer.
 void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution, Primary& primary,
                        const HipStream& hip) {
-    constexpr std::size_t kCapacity = 48, kLayers = 48;
+    constexpr std::size_t kCapacity = kExpertMailboxMaxTokens, kLayers = 48;
     CudaBuffer x(kCapacity * kExpertActivationBytes), ids(kCapacity * 40), weights(kCapacity * 40),
         partial(kLayers * kCapacity * kExpertPartialBytes);
     check(cudaMemset(x.data, 0x3c, kCapacity * kExpertActivationBytes));
     check(cudaMemset(ids.data, 0xff, kCapacity * 40)); // kMoeHelperInactiveExpert in every entry
     check(cudaMemset(weights.data, 0, kCapacity * 40));
-    for (const std::uint32_t t : {4U, 16U, 24U}) {
+    // T4..24 take the mapped request copy and the Op's completion signal; T64 and T96 the request
+    // DMA, the grouped route and the mailbox's publish kernel.
+    for (const std::uint32_t t : {4U, 16U, 24U, 64U, 96U}) {
         const std::size_t layer_bytes = t * kExpertPartialBytes;
         std::vector<float> response(kLayers * layer_bytes / sizeof(float));
         check(cudaMemcpy(primary.count, &t, sizeof(t), cudaMemcpyHostToDevice));
         std::vector<double> rounds;
         for (unsigned round = 0; round < 21; ++round) {
             // Poison both the CUDA output and every response payload, so exact zeros prove that
-            // the Op wrote rows [0, T) before its completion signal published them.
+            // the Op wrote rows [0, T) before the response sequence published them.
             check(cudaMemset(partial.data, 0x7f, kLayers * layer_bytes));
             for (std::uint32_t l = 0; l < kLayers; ++l) {
                 check(cudaMemset(mailbox.cuda_view().slots[l].partial, 0x7f, layer_bytes));
@@ -132,18 +134,21 @@ int main() {
         hip_zero(tables.data(), tables.size(), hip);
         hip_zero(scales.data(), scales.size(), hip);
         hip.synchronize();
-        ExpertMailbox mailbox(48, 64);
+        // Twelve requests of eight-column K7 chains: the widest round, whose T49..96 shapes take
+        // the DMA request route and the helper Op's grouped route.
+        constexpr std::uint32_t kLanes = 12, kWidth = 8, kWidest = kLanes * kWidth;
+        ExpertMailbox mailbox(kWidest, 64);
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
                         .matrix_scales = static_cast<const float*>(scales.data()) + l * 512 * 3,
                         .f3_books      = {0x76543210U, 0x76543210U, 0x76543210U}};
         }
-        ExpertHelperExecution execution(mailbox.hip_view(), mailbox.hip_prefill_view(), banks, 12,
-                                        true, hip);
+        ExpertHelperExecution execution(mailbox.hip_view(), mailbox.hip_prefill_view(), banks,
+                                        kLanes, kWidth, hip);
         std::set<std::uint32_t> shapes;
-        for (std::uint32_t c = 1; c <= 12; ++c) {
-            for (std::uint32_t w = 1; w <= 4; ++w) { shapes.insert(c * w); }
+        for (std::uint32_t c = 1; c <= kLanes; ++c) {
+            for (std::uint32_t w = 1; w <= kWidth; ++w) { shapes.insert(c * w); }
         }
         for (unsigned replay = 0; replay < 2; ++replay) {
             for (const auto t : shapes) {
@@ -160,7 +165,7 @@ int main() {
                     execution.join();
                     mailbox.finish();
                     const auto done = std::chrono::steady_clock::now();
-                    if (t == 1 || t == 4 || t == 20 || t == 48) {
+                    if (t == 1 || t == 4 || t == 20 || t == 48 || t == 64 || t == kWidest) {
                         std::printf(
                             "helper all-SKIP T=%u replay=%u prequeue_us=%.3f drain_us=%.3f\n", t,
                             replay,
@@ -174,9 +179,9 @@ int main() {
             }
         }
         zero_job_exchange(mailbox, execution, primary, hip);
-        static_cast<void>(mailbox.begin(48, primary.stream, hip));
+        static_cast<void>(mailbox.begin(kWidest, primary.stream, hip));
         try {
-            execution.launch(48);
+            execution.launch(kWidest);
             mailbox.cancel();
             execution.join();
             bool cancelled = false;
@@ -192,7 +197,7 @@ int main() {
         }
         mailbox.cancel_and_drain(); // Recover the explicit cancelled finish at its idle boundary.
         execution.retire_joined_round();
-        for (const auto tokens : {1U, 48U}) {
+        for (const auto tokens : {1U, 48U, kWidest}) {
             bool original = false;
             try {
                 try {

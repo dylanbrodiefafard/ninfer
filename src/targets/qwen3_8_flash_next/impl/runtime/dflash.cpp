@@ -90,10 +90,13 @@ void reserve(WorkspaceLayoutBuilder& builder, std::size_t bytes) {
     if (bytes != 0) { static_cast<void>(builder.alloc_bytes(bytes, 256)); }
 }
 
-std::size_t plan_work_bytes(const ModelView& model, const State& state) {
+std::size_t plan_work_bytes(const ModelView& model, const State& state, std::int32_t chain_width) {
     if (!model.dflash || !state.has_dflash()) {
         throw std::invalid_argument(
             "Flash-Next drafter requires companion weights and context state");
+    }
+    if (chain_width < 1 || chain_width > kDflashWidth) {
+        throw std::invalid_argument("Flash-Next drafter chain width must be in [1,8]");
     }
     const auto& weights = *model.dflash;
     WorkspaceLayoutBuilder builder;
@@ -110,7 +113,7 @@ std::size_t plan_work_bytes(const ModelView& model, const State& state) {
                              std::max(kDflashWindow, kDflashWidth * state.lanes())));
     }
     for (std::int32_t batch = 1; batch <= state.lanes(); ++batch) {
-        for (std::int32_t width = 2; width <= kDflashWidth; ++width) {
+        for (std::int32_t width = 2; width <= chain_width; ++width) {
             auto scope = builder.scope();
             static_cast<void>(draft_scratch(builder, width, batch));
             std::size_t child = ops::swa_workspace_capacity_bytes(
@@ -136,14 +139,18 @@ std::size_t plan_work_bytes(const ModelView& model, const State& state) {
 
 } // namespace
 
-Dflash::Dflash(const ModelView& model, State& state, cudaStream_t stream)
-    : model_(model), weights_(model.dflash.value()), state_(state), stream_(stream),
-      work_(plan_work_bytes(model, state)),
-      // Both panel extents are multiples of 256 bytes at the registered dimensions.
+Dflash::Dflash(const ModelView& model, State& state, std::int32_t chain_width, cudaStream_t stream)
+    : model_(model), weights_(model.dflash.value()), state_(state), chain_width_(chain_width),
+      stream_(stream), work_(plan_work_bytes(model, state, chain_width)),
+      // Both panel extents are multiples of 256 bytes at the registered dimensions. A chain width
+      // of one leaves the head panel empty; propose() is then never admitted.
       transfers_(std::size_t{2} * static_cast<std::size_t>(state.lanes()) *
-                 (std::size_t{kHidden} * kDflashWidth + std::size_t{kVocabRows} * kDflashMaxK)),
-      proposal_residual_(transfers_.alloc(DType::BF16, {kHidden, kDflashWidth * state.lanes()})),
-      head_logits_(transfers_.alloc(DType::BF16, {kVocabRows, kDflashMaxK * state.lanes()})),
+                 (std::size_t{kHidden} * static_cast<std::size_t>(chain_width) +
+                  std::size_t{kVocabRows} * static_cast<std::size_t>(chain_width - 1))),
+      proposal_residual_(transfers_.alloc(DType::BF16, {kHidden, chain_width * state.lanes()})),
+      head_logits_(chain_width > 1 ? transfers_.alloc(DType::BF16, {kVocabRows, (chain_width - 1) *
+                                                                                    state.lanes()})
+                                   : Tensor()),
       inputs_(sizeof(HostInputs)),
       input_frame_(inputs_.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(HostInputs))})),
       input_staging_(sizeof(HostInputs)),
@@ -335,7 +342,7 @@ void Dflash::propose(std::int32_t width, const Tensor& anchors, const Tensor& fr
                      const ops::SamplingConfig* configs, Tensor& drafts, Tensor& selector_ids,
                      Tensor& selector_q) {
     const auto batch = lanes.ne[0];
-    if (width < 2 || width > kDflashWidth || batch < 1 || batch > state_.lanes()) {
+    if (width < 2 || width > chain_width_ || batch < 1 || batch > state_.lanes()) {
         throw std::invalid_argument("Flash-Next drafter proposal dimensions are invalid");
     }
     auto scope         = work_.scope();

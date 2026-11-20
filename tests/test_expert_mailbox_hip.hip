@@ -5,9 +5,9 @@
 
 // One CTA of 256 independent lanes checks every transported word, including odd-count metadata
 // tails, and writes a nonce-bearing output in place into the response payload (out is the slot's
-// HIP partial alias), as the helper Op does. It then publishes the response as the Op's
-// completion signal does: the barrier orders every lane's stores before the leader's system-scope
-// release store of *value into *flag. bad is an AMD-local atomic counter.
+// HIP partial alias), as the helper Op does. With a non-null flag it then publishes the response
+// as the Op's completion signal does: the barrier orders every lane's stores before the leader's
+// system-scope release store of *value into *flag. bad is an AMD-local atomic counter.
 __global__ void nonce(const void* x, const void* ids, const void* weights, void* out,
                       const std::uint32_t* count, std::uint64_t* flag, const std::uint64_t* value,
                       std::uint32_t* bad) {
@@ -29,7 +29,7 @@ __global__ void nonce(const void* x, const void* ids, const void* weights, void*
         static_cast<std::uint32_t*>(out)[i] = seed ^ i ^ 0xa5a5a5a5U;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0 && flag != nullptr) {
         __hip_atomic_store(flag, *value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }

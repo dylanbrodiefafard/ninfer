@@ -72,11 +72,21 @@ void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
 // [0, count) of response L in place through the slot's HIP partial alias and, as its completion
 // signal, release-stores *publication into the response sequence at system scope after its last
 // payload store. count and publication are read by the Op, rewritten by the next import. The
-// import is ceil(T / 4) CTAs below T48 (each copying four compact tokens' activation rows) and one
-// at T48, where fixed-T request DMA is ordered after the kernel.
+// import is ceil(T / 4) CTAs below kExpertMailboxDmaTokens (each copying four compact tokens'
+// activation rows) and one from there on, where DMA of all T request rows, whatever the compact
+// count, is ordered after the kernel. The Op's completion signal serves calls of at most
+// ops::kMoeHelperPersistentMaxTokens; a wider round's helper call is followed by
+// expert_mailbox_hip_publish, which publishes response L the same way.
 void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* ids,
                                void* weights, std::uint32_t* count, std::uint64_t* publication,
                                std::uint32_t tokens, const HipStream& stream);
+// Publishes response `layer` of a round whose helper call takes no completion signal (more than
+// ops::kMoeHelperPersistentMaxTokens columns): one thread, queued after that call in stream order,
+// release-stores *publication (the import's staged round sequence) into the response sequence at
+// system scope, which also writes back every earlier kernel's mapped payload stores.
+void expert_mailbox_hip_publish(ExpertMailboxView view, std::uint32_t layer,
+                                const std::uint64_t* publication, std::uint32_t tokens,
+                                const HipStream& stream);
 // Startup qualification's stand-in for the helper Op: writes rows [0, *count) of a VRAM partial
 // into response `layer`'s payload through the HIP alias with plain stores, then publishes it with
 // the Op's completion signal (a system-scope release store of *publication).

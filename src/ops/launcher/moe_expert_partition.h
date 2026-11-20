@@ -7,7 +7,7 @@
 namespace ninfer::ops::detail {
 
 // The launchers trust the wrapper's validation (ninfer/ops/moe_expert_partition.h): shapes,
-// alignment, disjointness, 1 <= tokens <= 48. local_experts is the U32 [16] bitset; the compact
+// alignment, disjointness, 1 <= tokens <= 96. local_experts is the U32 [16] bitset; the compact
 // outputs have room for `tokens` columns.
 void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* expert_ids,
                                  const float* route_weights, const std::uint32_t* local_experts,

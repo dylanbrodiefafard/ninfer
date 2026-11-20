@@ -58,17 +58,17 @@ struct MoeHelperExpertBank {
 
 /**
  * Storage type of the helper partial y. Fp32 serves every max_tokens and is the decode and
- * verification return; Bf16 serves only max_tokens > kMoeHelperMaxTokens (48), the prefill
- * return, and halves the bytes sent back over the link.
+ * verification return; Bf16 serves only max_tokens > kMoeHelperPersistentMaxTokens (48), the
+ * prefill return, and halves the bytes sent back over the link.
  */
 enum class MoeHelperOutputDtype : std::uint8_t { Fp32, Bf16 };
 
 /**
  * Activation profile of a call: the form of the gate/up input and the arithmetic of the grouped
  * route ("Numeric" at moe_helper_experts). A16 takes BF16 x at every max_tokens. A8 takes x as its
- * E4M3 row quantization (MoeHelperE4m3Rows) and serves only max_tokens > kMoeHelperMaxTokens
- * (48), the prefill extents; it is a private implementation profile of prefill, not a different
- * Op.
+ * E4M3 row quantization (MoeHelperE4m3Rows) and serves only max_tokens >
+ * kMoeHelperPersistentMaxTokens (48); it is a private implementation profile of prefill, not a
+ * different Op.
  */
 enum class MoeHelperActivationProfile : std::uint8_t { A16, A8 };
 
@@ -97,8 +97,8 @@ struct MoeHelperE4m3Rows {
 };
 
 /**
- * Completion signal of a call with max_tokens <= kMoeHelperMaxTokens (48), for an observer on
- * another agent (the expert-helper mailbox's response sequence):
+ * Completion signal of a call with max_tokens <= kMoeHelperPersistentMaxTokens (48), for an
+ * observer on another agent (the expert-helper mailbox's response sequence):
  *
  *   flag   U64, 8-byte aligned, may be host memory mapped into the device: receives *value.
  *   value  U64 [1], 8-byte aligned device memory, read on the device when the call executes.
@@ -239,13 +239,15 @@ private:
  *
  * In both profiles each route's contribution w_j E_{e_j}(x_t) is computed in FP32 and stored by
  * the contribution storage profile the RTX 5090's routed-expert Ops share
- * (ninfer/ops/moe_expert_record.h): FP32 at max_tokens <= 48, rounded once to BF16 by the grouped
- * route of larger calls. A token's contributions are summed in FP32 in route-slot order
- * j = 0..9, starting from +0. An Fp32 y is that sum; a Bf16 y is its explicit output cast, one
+ * (ninfer/ops/moe_expert_record.h): FP32 at max_tokens <= 48 (the persistent route), rounded once
+ * to BF16 by the grouped route of larger calls (prefill chunks and verification rounds wider than
+ * 48 columns). A token's contributions are summed in FP32 in route-slot order j = 0..9, starting
+ * from +0. An Fp32 y is that sum; a Bf16 y is its explicit output cast, one
  * round-to-nearest-even conversion to BF16, so it equals the BF16 rounding of the Fp32 y of the
  * same call bit for bit. No float atomics: y is bit-identical for identical inputs, routes,
  * max_tokens, profile and output dtype; at max_tokens <= 48 the path an expert takes depends on
- * how many tokens name it, and above it a token's row does not depend on the other tokens.
+ * how many route entries name it (always v_dot2 when max_tokens < 6), and above it a token's row
+ * does not depend on the other tokens.
  *
  * Execution: asynchronous kernel launches on `stream`, no host synchronization. N, routes,
  * tables, scales, records and the completion value are read on the device at execution, so a

@@ -1,8 +1,10 @@
 #include "runtime/expert_helper.h"
 
+#include "config.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "load/binder.h"
+#include "ninfer/ops/moe_helper_contract.h"
 #include "runtime/expert_helper_device.h"
 #include "runtime/expert_helper_profile.h"
 #include "runtime/expert_helper_upload.h"
@@ -15,17 +17,10 @@
 
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
-std::uint32_t capacity(std::int32_t lanes, bool speculative) {
-    if (lanes < 1 || lanes > 12) {
-        throw std::invalid_argument("expert helper lanes must be in [1,12]");
-    }
-    return static_cast<std::uint32_t>(lanes * (speculative ? 4 : 1));
-}
-
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 std::uint32_t checked_prefill_tokens(std::uint32_t tokens) {
-    if (tokens <= static_cast<std::uint32_t>(ops::kMoeHelperMaxTokens) ||
+    if (tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) ||
         tokens > kHelperPrefillMaxTokens) {
         throw std::invalid_argument("expert helper prefill tokens must be in [49,4096]");
     }
@@ -63,8 +58,8 @@ struct ExpertHelper::Impl {
     std::uint32_t prefill_requests = 0;
 
     Impl(const LoadedModel& model, const ExpertSlotPlan& fixed, std::string_view pci,
-         std::int32_t lanes, bool speculative, std::uint32_t prefill_tokens, void* cuda_stream,
-         std::size_t primary_flex_slots)
+         std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
+         void* cuda_stream, std::size_t primary_flex_slots)
         : device(pci), initial(device.info()), cuda_queue(cuda_stream),
           placement(plan_expert_helper(codec_map(model.experts()), kExpertHelperCalibCounts,
                                        fixed.slots, initial.free_bytes)),
@@ -73,10 +68,11 @@ struct ExpertHelper::Impl {
           // re-splitting rounded record bytes would incorrectly discard slot-granularity slack.
           primary(fixed), records(placement.helper_bytes[0] + placement.helper_bytes[1]),
           table(48 * 512 * sizeof(std::uint64_t)), scales(48 * 512 * 3 * sizeof(float)),
-          cuda_storage(ExpertHelper::cuda_device_bytes(capacity(lanes, speculative),
-                                                       checked_prefill_tokens(prefill_tokens))),
-          mailbox(capacity(lanes, speculative), prefill_tokens) {
-        const auto max_t = capacity(lanes, speculative);
+          cuda_storage(
+              ExpertHelper::cuda_device_bytes(ExpertHelper::round_capacity(lanes, round_width),
+                                              checked_prefill_tokens(prefill_tokens))),
+          mailbox(ExpertHelper::round_capacity(lanes, round_width), prefill_tokens) {
+        const auto max_t = ExpertHelper::round_capacity(lanes, round_width);
         cuda.mailbox     = mailbox.cuda_view();
         const auto eligibility =
             cuda_storage.alloc_bytes(placement.local_eligibility.size() * sizeof(std::uint32_t));
@@ -179,7 +175,7 @@ struct ExpertHelper::Impl {
         }
         qualify_expert_mailbox(mailbox, cuda_stream, stream);
         execution = std::make_unique<ExpertHelperExecution>(
-            mailbox.hip_view(), mailbox.hip_prefill_view(), banks, lanes, speculative, stream);
+            mailbox.hip_view(), mailbox.hip_prefill_view(), banks, lanes, round_width, stream);
         const auto after = device.info();
         const auto used =
             initial.free_bytes > after.free_bytes ? initial.free_bytes - after.free_bytes : 0;
@@ -199,13 +195,14 @@ struct ExpertHelper::Impl {
             stderr,
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
             "nonrecord=%zu (prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
-            "transport=decode:T1-47:mapped,T48:DMA prefill:%u-token DMA ring "
+            "decode-max=%u transport=decode:T1-%u:mapped,T%u-:DMA prefill:%u-token DMA ring "
             "upload=%.3fs checksum=ok nonce=ok\n",
             initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
             initial.runtime_version, initial.free_bytes, kHelperReserveBytes, used, records.size(),
             nonrecords, memory.prefill_device_bytes,
             kHelperReserveBytes - 2 * kHelperUploadStagingBytes, memory.cuda_device_bytes,
-            mailbox.bytes(), prefill_tokens, upload.seconds);
+            mailbox.bytes(), max_t, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
+            prefill_tokens, upload.seconds);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
         // slots; only the F3 records of T are admitted, into the flex slots.
         std::fprintf(
@@ -238,10 +235,10 @@ struct ExpertHelper::Impl {
 };
 
 ExpertHelper::ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                           std::string_view pci, std::int32_t lanes, bool speculative,
+                           std::string_view pci, std::int32_t lanes, std::int32_t round_width,
                            std::uint32_t prefill_tokens, void* cuda_stream,
                            std::size_t primary_flex_slots)
-    : impl_(std::make_unique<Impl>(model, fixed_primary, pci, lanes, speculative, prefill_tokens,
+    : impl_(std::make_unique<Impl>(model, fixed_primary, pci, lanes, round_width, prefill_tokens,
                                    cuda_stream, primary_flex_slots)) {}
 
 ExpertHelper::~ExpertHelper() {
@@ -254,10 +251,18 @@ ExpertHelper::~ExpertHelper() {
     }
 }
 
+std::uint32_t ExpertHelper::round_capacity(std::int32_t lanes, std::int32_t round_width) {
+    if (lanes < 1 || lanes > kMaxLanes || round_width < 1 || round_width > kDflashWidth) {
+        throw std::invalid_argument("expert helper lanes must be in [1,12] and round width in "
+                                    "[1,8]");
+    }
+    return static_cast<std::uint32_t>(lanes * round_width);
+}
+
 std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens,
                                             std::uint32_t prefill_tokens) {
-    if (max_tokens == 0 || max_tokens > 48) {
-        throw std::invalid_argument("expert helper CUDA capacity must be [1,48]");
+    if (max_tokens == 0 || max_tokens > kExpertMailboxMaxTokens) {
+        throw std::invalid_argument("expert helper CUDA capacity must be in [1,96]");
     }
     const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
     return 2 * 48 * 16 * sizeof(std::uint32_t) + 2 * aligned(max_tokens * kExpertPartialBytes) +

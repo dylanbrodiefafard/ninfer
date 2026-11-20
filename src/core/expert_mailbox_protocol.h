@@ -6,9 +6,14 @@
 #include <cstdint>
 
 namespace ninfer {
-inline constexpr std::uint32_t kExpertWireVersion      = 1;
-inline constexpr std::uint32_t kExpertMailboxLayers    = 48;
-inline constexpr std::uint32_t kExpertMailboxMaxTokens = 48;
+inline constexpr std::uint32_t kExpertWireVersion   = 1;
+inline constexpr std::uint32_t kExpertMailboxLayers = 48;
+// Packed columns of the widest round: twelve requests of eight DFlash2 chain columns.
+inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
+// Rounds of at least this many packed columns move all T request rows by DMA, whatever the compact
+// count (the measured faster route at 48); narrower rounds copy their populated prefix through
+// the mapped aliases.
+inline constexpr std::uint32_t kExpertMailboxDmaTokens = 48;
 inline constexpr std::size_t kExpertActivationBytes    = 5120;
 inline constexpr std::size_t kExpertMetadataBytes      = 80;
 inline constexpr std::size_t kExpertPartialBytes       = 10240;
@@ -91,7 +96,8 @@ struct ExpertMailboxSlot {
     void* ids;
     void* weights;
     void* partial;
-    // CPU aliases are only for host-enqueued T48 request DMA, never kernel dereference.
+    // CPU aliases are only for host-enqueued request DMA (rounds of at least
+    // kExpertMailboxDmaTokens), never kernel dereference.
     void* host_activations = nullptr;
     void* host_ids         = nullptr;
     void* host_weights     = nullptr;

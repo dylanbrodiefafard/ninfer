@@ -29,9 +29,9 @@ struct ExpertHelperExecution::Impl {
     std::map<std::uint32_t, std::unique_ptr<HipGraph>> graphs;
 
     Impl(ExpertMailboxView mailbox, ExpertPrefillView prefill_view,
-         const std::array<ExpertHelperBank, 48>& bank_table, std::int32_t lanes, bool speculative,
-         const HipStream& queue)
-        : stream(queue), capacity(static_cast<std::uint32_t>(lanes * (speculative ? 4 : 1))),
+         const std::array<ExpertHelperBank, 48>& bank_table, std::int32_t lanes,
+         std::int32_t round_width, const HipStream& queue)
+        : stream(queue), capacity(mailbox.capacity),
           x(capacity * kExpertActivationBytes), ids(static_cast<std::size_t>(capacity) * 40),
           weights(static_cast<std::size_t>(capacity) * 40), count(sizeof(std::int32_t)),
           publication(sizeof(std::uint64_t)), workspace(static_cast<std::int32_t>(capacity)),
@@ -48,7 +48,7 @@ struct ExpertHelperExecution::Impl {
         }
         stream.synchronize();
         std::set<std::uint32_t> shapes;
-        for (std::int32_t width = 1; width <= (speculative ? 4 : 1); ++width) {
+        for (std::int32_t width = 1; width <= round_width; ++width) {
             for (std::int32_t batch = 1; batch <= lanes; ++batch) {
                 shapes.insert(static_cast<std::uint32_t>(batch * width));
             }
@@ -57,8 +57,17 @@ struct ExpertHelperExecution::Impl {
             auto graph = std::make_unique<HipGraph>(stream);
             // Per layer: one import kernel (acquiring the request and staging the response) and
             // the helper Op, which writes the response payload in place through the mailbox's HIP
-            // alias and publishes the response sequence as its completion signal.
+            // alias. On the persistent route (T <= 48) the Op publishes the response sequence as
+            // its completion signal; a wider round's grouped-route call takes no signal, so a
+            // one-thread publish kernel follows it in stream order.
+            const bool signalled =
+                t <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
+            const auto* staged = static_cast<const std::uint64_t*>(publication.data());
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
+                auto* const sequence = &mailbox.slots[layer].response->sequence;
+                const ops::MoeHelperCompletionSignal signal =
+                    signalled ? ops::MoeHelperCompletionSignal{.flag = sequence, .value = staged}
+                              : ops::MoeHelperCompletionSignal{};
                 expert_mailbox_hip_import(mailbox, layer, x.data(), ids.data(), weights.data(),
                                           static_cast<std::uint32_t*>(count.data()),
                                           static_cast<std::uint64_t*>(publication.data()), t,
@@ -75,10 +84,9 @@ struct ExpertHelperExecution::Impl {
                                        .matrix_scales = bank.matrix_scales,
                                        .f3_books      = bank.f3_books},
                         .y          = mailbox.slots[layer].partial,
-                        .completion = {.flag  = &mailbox.slots[layer].response->sequence,
-                                       .value = static_cast<const std::uint64_t*>(
-                                           publication.data())}},
+                        .completion = signal},
                     workspace, static_cast<hipStream_t>(stream.get()));
+                if (!signalled) { expert_mailbox_hip_publish(mailbox, layer, staged, t, stream); }
             }
             graph->instantiate();
             graphs.emplace(t, std::move(graph));
@@ -88,17 +96,18 @@ struct ExpertHelperExecution::Impl {
 
 ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox, ExpertPrefillView prefill,
                                              const std::array<ExpertHelperBank, 48>& banks,
-                                             std::int32_t lanes, bool speculative,
+                                             std::int32_t lanes, std::int32_t round_width,
                                              const HipStream& stream) {
-    if (lanes < 1 || lanes > 12 ||
-        mailbox.capacity != static_cast<std::uint32_t>(lanes * (speculative ? 4 : 1))) {
-        throw std::invalid_argument("expert helper graph capacity/lanes");
+    if (lanes < 1 || round_width < 1 ||
+        mailbox.capacity != static_cast<std::uint32_t>(lanes * round_width) ||
+        mailbox.capacity > kExpertMailboxMaxTokens) {
+        throw std::invalid_argument("expert helper graph capacity/lanes/round width");
     }
-    if (prefill.capacity <= static_cast<std::uint32_t>(ops::kMoeHelperMaxTokens) ||
+    if (prefill.capacity <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) ||
         prefill.capacity > static_cast<std::uint32_t>(ops::kMoeHelperExpertsMaxTokens)) {
         throw std::invalid_argument("expert helper prefill capacity must exceed 48");
     }
-    impl_ = std::make_unique<Impl>(mailbox, prefill, banks, lanes, speculative, stream);
+    impl_ = std::make_unique<Impl>(mailbox, prefill, banks, lanes, round_width, stream);
 }
 
 ExpertHelperExecution::~ExpertHelperExecution() {
@@ -131,7 +140,7 @@ void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape) {
             .tokens     = static_cast<const std::int32_t*>(impl_->count.data()),
             // The grouped route serves max_tokens above 48; a shorter request still fits it.
             .max_tokens = static_cast<std::int32_t>(
-                std::max<std::uint32_t>(shape.tokens, ops::kMoeHelperMaxTokens + 1)),
+                std::max<std::uint32_t>(shape.tokens, ops::kMoeHelperPersistentMaxTokens + 1)),
             .activation = a8 ? ops::MoeHelperActivationProfile::A8
                              : ops::MoeHelperActivationProfile::A16,
             .x          = a8 ? nullptr : static_cast<const std::uint16_t*>(impl_->prefill_x.data()),

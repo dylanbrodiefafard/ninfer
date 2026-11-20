@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -31,11 +32,12 @@ using detail::WmmaF32;
 // --- Geometry ----------------------------------------------------------------------------------
 //
 // This file holds the public wrapper and the persistent route of calls with max_tokens <= 48
-// (decode and verify rounds); larger calls take the grouped route
-// (moe_helper_experts_grouped.hip). One launch serves the whole call. Its work items are (job, row
-// block) pairs, where a job is one expert with every compact-token route entry naming it. A
-// workgroup of four wave32 waves computes one item; each wave computes one *slice*: one 32-row tile
-// of a record plane over 640 consecutive K (five 128-K chunks), for the job's tokens.
+// (decode and narrow verify rounds); larger calls (wide verify rounds and prefill) take the
+// grouped route (moe_helper_experts_grouped.hip). One launch serves the whole call. Its work items
+// are (job, row block) pairs, where a job is one expert with every compact-token route entry
+// naming it. A workgroup of four wave32 waves computes one item; each wave computes one *slice*:
+// one 32-row tile of a record plane over 640 consecutive K (five 128-K chunks), for the job's
+// tokens.
 //
 //   gate|up item (job, tile r in [0,40)): wave w takes chunks 5w..5w+4 of gate|up tile r (gate
 //     and up rows 16r..16r+15, K = 640w..640w+639); the four K quarters are summed in the
@@ -50,7 +52,8 @@ using detail::WmmaF32;
 // gate|up items complete; since those were claimed earlier by running workgroups, which never wait
 // on later items, the wait cannot deadlock whatever the residency.
 //
-// A slice runs one of two paths, chosen per job by its token count:
+// A slice runs one of two paths, chosen per job by its token count (calls with max_tokens below
+// kWmmaMinTokens run SIMT only; see moe_helper_experts_kernel):
 //   SIMT (fewer than kWmmaMinTokens tokens): the wave holds all five chunks' record bytes in
 //     registers and, per token, decodes each row and accumulates v_dot2 products against the
 //     token's activations staged in LDS. Decode work scales with the tokens.
@@ -96,7 +99,7 @@ constexpr std::uint32_t kInvalidKey = 0xFFFFFFFFU;
 static_assert(kGateUpTiles * 20 == kMoeGateUpChunks && kDownGroups * kWaves * 5 == kMoeDownChunks);
 static_assert(kWaves * kSliceK == kMoeHidden && kSliceK == kMoeIntermediate);
 // Sort key: expert (9 bits) above the route entry index e = 10 t + j (9 bits).
-static_assert(kMoeHelperExperts <= 512 && kMoeHelperMaxTokens * kRoutes <= 512);
+static_assert(kMoeHelperExperts <= 512 && kMoeHelperPersistentMaxTokens * kRoutes <= 512);
 
 // Byte-permute tables of one 8-entry BF16 book: byte v of {lo[1]:lo[0]} and {hi[1]:hi[0]} is the
 // low and high byte of entry v.
@@ -134,8 +137,10 @@ struct alignas(16) Job {
 // Dynamic LDS of one workgroup, for max_tokens Tm:
 //   scratch [kWaves][kWaveScratchBytes]: each wave's SIMT stage or WMMA tile, then a gate|up
 //           item's partial sums. During the prologue it holds the sort keys U32 [10 N rounded
-//           up to a multiple of four] (then the job order keys) and, from byte
-//           kRouteEntryOffset, the expert-table entries of the active route entries U64 [10 Tm].
+//           up to a multiple of four], from byte kJobKeyOffset the job order keys U32 [jobs
+//           rounded up to a multiple of four], and from byte kExpertWordOffset one word per
+//           expert U64 [512]: its entry count (then its first sorted position) in bits 48..63
+//           and the tokens naming it in bits 0..47.
 //   jobs    Job [10 Tm]
 //   sorted  U16 [10 Tm]: route entry indices e = 10 t + j, grouped by expert, ascending e within
 //   mask    U16 [Tm]: bit j set when entry j of token t is active
@@ -161,10 +166,15 @@ constexpr LdsLayout lds_layout(int max_tokens) {
     return layout;
 }
 
-constexpr int kMaxRoutes        = kRoutes * kMoeHelperMaxTokens;
-constexpr int kRouteEntryOffset = 2048;
-static_assert(kMaxRoutes % 4 == 0 && kMaxRoutes * 4 <= kRouteEntryOffset &&
-              kRouteEntryOffset + kMaxRoutes * 8 <= kWaves * kWaveScratchBytes);
+constexpr int kMaxRoutes        = kRoutes * kMoeHelperPersistentMaxTokens;
+constexpr int kJobKeyOffset     = 2048;
+constexpr int kExpertWordOffset = 4096;
+static_assert(kMaxRoutes % 4 == 0 && kMaxRoutes * 4 <= kJobKeyOffset &&
+              kJobKeyOffset + kMaxRoutes * 4 <= kExpertWordOffset &&
+              kExpertWordOffset + kMoeHelperExperts * 8 <= kWaves * kWaveScratchBytes);
+// An expert word: the token mask in bits 0..47, the count or position in bits 48..63.
+constexpr int kExpertCountShift = 48;
+static_assert(kMoeHelperPersistentMaxTokens <= kExpertCountShift && kMaxRoutes < (1 << 16));
 
 // Device workspace for max_tokens Tm (offsets from the base, 256-byte aligned):
 //   control        U32 [2]: work-item claims, workgroup exits
@@ -724,8 +734,9 @@ __device__ __forceinline__ void write_gated(const Params& p, const std::uint8_t*
 // Both planes run the same multiply code (one Slice::multiply and one multiply_wmma per codec):
 // the plane only selects the record offset, the books, the activation source and the per-token
 // epilogue, so the instruction cache holds one body per codec whichever plane a workgroup of the
-// WGP runs. SIMT handles one token at a time; WMMA blocks of 16 tokens.
-template <class Codec>
+// WGP runs. SIMT handles one token at a time; WMMA blocks of 16 tokens. kWmma says whether the
+// kernel carries the WMMA path (moe_helper_experts_kernel); without it every job takes SIMT.
+template <class Codec, bool kWmma>
 __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, const JobView& job,
                                          bool down, int index, int& merge_count) {
     const int tid         = static_cast<int>(threadIdx.x);
@@ -762,7 +773,7 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
         p.contributions[static_cast<std::int64_t>(entry) * kMoeHidden + row] =
             sum * down_scale * weight;
     };
-    if (job.count >= kWmmaMinTokens) {
+    if (kWmma && job.count >= kWmmaMinTokens) {
         for (int first = 0; first < job.count; first += kWmmaTokens) {
             const int tokens = min(kWmmaTokens, job.count - first);
             WmmaF32 acc[2];
@@ -796,6 +807,22 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
             }
         }
     } else {
+        // Instruction prefetch. At wave launch the hardware prefetches at most 255 128-byte lines
+        // from the kernel entry (inst_pref_size). The F3 token loop lies past them (it ends about
+        // 13.6 KiB after this point, at about 42 KiB of the SIMT-only kernel and 70 KiB of the
+        // WMMA kernel); fetched on demand, its consecutive lines miss in turn while the waves on
+        // the WGP sit idle (rocprofv3 thread trace). s_prefetch_inst_pc_rel requests length + 1
+        // lines at its offset from here: 3 x 32 + 16 lines cover the 14 KiB that follow, which
+        // end inside the kernel's code (more than 2 KiB before its end in the SIMT-only kernel,
+        // where the loop lies last). The NVFP4 loop lies within the launch prefetch in both
+        // kernels. Measured on the R9700 (decode routing): 4-7 us less per call with F3 and mixed
+        // records at T1..T16; the same layout with s_nop in place of the prefetches is unchanged.
+        if constexpr (std::is_same_v<Codec, F3Codec>) {
+            asm volatile("s_prefetch_inst_pc_rel 0x0, null, 31\n\t"
+                         "s_prefetch_inst_pc_rel 0x1000, null, 31\n\t"
+                         "s_prefetch_inst_pc_rel 0x2000, null, 31\n\t"
+                         "s_prefetch_inst_pc_rel 0x3000, null, 15");
+        }
         // The first token's activations are requested before the record, so waiting for them
         // does not wait for the record loads (loads return in order).
         StageRegs regs;
@@ -891,6 +918,14 @@ __device__ __forceinline__ void wait_inputs(const Params& p, int item, int jobs)
     }
 }
 
+// The decode kernel's code alignment (see moe_helper_experts_kernel), applied to device code only:
+// on the host the attribute would pad the kernel's launch stub.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define NINFER_HELPER_KERNEL_CODE_ALIGN __attribute__((aligned(65536)))
+#else
+#define NINFER_HELPER_KERNEL_CODE_ALIGN
+#endif
+
 // Workgroups per workgroup processor (hipDeviceAttributeMultiprocessorCount counts WGPs on gfx12).
 // The kernel is compiled for seven waves per SIMD32 (amdgpu_waves_per_eu, at most 216 VGPRs), so
 // a WGP's four SIMDs hold seven four-wave workgroups. hipOccupancyMaxActiveBlocksPerMultiprocessor
@@ -906,11 +941,12 @@ static_assert(kWaves == 4);
 
 // Grid: kWorkgroupsPerUnit per WGP, at most one per item (moe_helper_experts), block kThreads.
 //
-// Prologue (every workgroup, identically): read N with the route entries of all max_tokens rows and
-// then the active entries' expert-table entries, sort the active route entries by
-// (expert, entry index) into `sorted` by rank counting, split them into jobs, order the jobs by
-// descending token count, attach each job's expert-table entry, and zero the output rows of
-// tokens without an active entry (token t by workgroup t mod grid).
+// Prologue (every workgroup, identically): read N with the route entries of all max_tokens rows,
+// sort the active route entries by (expert, entry index) into `sorted` by counting sort (count
+// and token mask per expert, a scan of the counts, which also makes the jobs, and placement by
+// the expert's earlier tokens, or by key rank when a token names an expert more than once),
+// order the jobs by descending token count, attach each job's expert-table entry, and zero the
+// output rows of tokens without an active entry (token t by workgroup t mod grid).
 //
 // Main loop: claim items from control[0]; the first claim is issued at entry and each next one
 // when an item starts, consumed when it ends, and thread 0 waits there for a down item's inputs
@@ -929,12 +965,28 @@ static_assert(kWaves == 4);
 // barrier is preceded by s_wait_storecnt 0 in every wave and the release store is global_wb
 // scope:SCOPE_SYS, s_wait_storecnt 0, then global_store_b64 scope:SCOPE_SYS: the writeback of
 // the device L2 that mapped y stores may still occupy precedes the flag.
-__global__ void __launch_bounds__(kThreads)
+//
+// kWmma: whether jobs of kWmmaMinTokens or more entries take the WMMA path. A call with
+// max_tokens below kWmmaMinTokens reaches that count only when a token names one expert several
+// times, so its kernel omits the path and every job takes SIMT. Without the WMMA code the SIMT
+// path measured 1.2-1.7 us faster per call with F3 records and 0.7-1.6 us with mixed records at
+// T1..T4 on the R9700 (bench/ops/r9700/moe_helper_experts_bench.hip, decode routing), and equal
+// with NVFP4.
+//
+// Code placement: each instantiation starts on a 64 KiB boundary of its code object, so the
+// instruction-cache sets its hot loops map to do not depend on what precedes it in the object.
+// The SIMT loops span about 15 KiB (NVFP4) and 12 KiB (F3) of code; at some start addresses lines
+// of the NVFP4 loop miss repeatedly (conflict misses): measured on the R9700 with the same ISA at
+// another offset, 12x the instruction cache misses (SQC_ICACHE_MISSES) and 3-5 us more per
+// NVFP4 call at T1..T16, the idle cycles concentrated on consecutive 128-byte lines of that loop
+// (rocprofv3 thread trace).
+template <bool kWmma>
+__global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
     __attribute__((amdgpu_waves_per_eu(kWorkgroupsPerUnit))) moe_helper_experts_kernel(const Params p) {
     extern __shared__ __attribute__((aligned(16))) std::uint8_t lds[];
     __shared__ int s_item[2];
-    __shared__ int s_valid;
     __shared__ int s_scan[kWaves];
+    __shared__ int s_repeat;
     __shared__ int s_merges;
     __shared__ int s_last;
 
@@ -964,17 +1016,18 @@ __global__ void __launch_bounds__(kThreads)
     const int tokens = __builtin_amdgcn_readfirstlane(min(max(*p.tokens, 0), p.max_tokens));
     const int routes = kRoutes * tokens;
     // Key count rounded up to whole rank_of reads; the padding keys are invalid.
-    const int padded    = (routes + 3) / 4 * 4;
-    auto* keys          = reinterpret_cast<std::uint32_t*>(lds);
-    auto* route_entries = reinterpret_cast<std::uint64_t*>(lds + kRouteEntryOffset);
-    auto* jobs          = reinterpret_cast<Job*>(lds + p.lds.jobs);
-    auto* sorted        = reinterpret_cast<std::uint16_t*>(lds + p.lds.sorted);
-    auto* mask          = reinterpret_cast<std::uint16_t*>(lds + p.lds.mask);
+    const int padded = (routes + 3) / 4 * 4;
+    auto* keys       = reinterpret_cast<std::uint32_t*>(lds);
+    auto* job_keys   = reinterpret_cast<std::uint32_t*>(lds + kJobKeyOffset);
+    auto* words      = reinterpret_cast<unsigned long long*>(lds + kExpertWordOffset);
+    auto* jobs       = reinterpret_cast<Job*>(lds + p.lds.jobs);
+    auto* sorted     = reinterpret_cast<std::uint16_t*>(lds + p.lds.sorted);
+    auto* mask       = reinterpret_cast<std::uint16_t*>(lds + p.lds.mask);
 
-    // Sort keys; an entry outside [0,512) is inactive. An active entry's expert-table entry is
-    // requested here and stored only after the sort, which hides its latency.
+    // Sort keys (expert << 9 | e; an entry outside [0,512) is inactive), and a zero word per
+    // expert (expert tid + kThreads k).
+    static_assert(kMoeHelperExperts == 4 * kThreads);
     std::uint32_t own_keys[4];
-    std::uint64_t own_entries[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int e       = tid + kThreads * k;
@@ -983,10 +1036,10 @@ __global__ void __launch_bounds__(kThreads)
         own_keys[k]       = active ? (static_cast<std::uint32_t>(expert) << 9) |
                                    static_cast<std::uint32_t>(e)
                                    : kInvalidKey;
-        own_entries[k]    = active ? p.expert_table[expert] : 0;
         if (e < padded) { keys[e] = own_keys[k]; }
+        words[tid + kThreads * k] = 0;
     }
-    if (tid == 0) { s_valid = 0; }
+    if (tid == 0) { s_repeat = 0; }
     lds_barrier();
     for (int t = tid; t < tokens; t += kThreads) {
         int bits = 0;
@@ -995,31 +1048,29 @@ __global__ void __launch_bounds__(kThreads)
         }
         mask[t] = static_cast<std::uint16_t>(bits);
     }
-    // Rank of each active key among the distinct keys is its sorted position.
-    int active = 0;
+    // Each active entry counts itself and sets its token's bit in its expert's word; a bit found
+    // already set means a token names that expert twice (placement below then ranks keys).
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         if (own_keys[k] == kInvalidKey) { continue; }
-        sorted[rank_of(keys, padded, own_keys[k])] =
-            static_cast<std::uint16_t>(tid + kThreads * k);
-        ++active;
+        auto* word       = &words[own_keys[k] >> 9];
+        const auto token = static_cast<unsigned>((tid + kThreads * k) / kRoutes);
+        atomicAdd(word, 1ULL << kExpertCountShift);
+        if (((atomicOr(word, 1ULL << token) >> token) & 1U) != 0) { s_repeat = 1; }
     }
-    atomicAdd(&s_valid, active);
     lds_barrier();
 
-    // Job heads: positions whose expert differs from the previous position's. Thread i owns
-    // positions 4 i .. 4 i + 3 (10 * 48 <= 4 * kThreads); a block scan numbers the heads.
-    const int valid = s_valid;
-    int heads = 0;
+    // Thread i owns experts 4 i .. 4 i + 3. A block scan of their entry and job counts, packed as
+    // entries | jobs << 16 (each total at most 480), gives each expert's first sorted position and
+    // each present expert's job index (jobs in expert order).
+    std::uint64_t own_words[4];
+    int own = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int position = 4 * tid + i;
-        if (position < valid &&
-            (position == 0 || (keys[sorted[position]] >> 9) != (keys[sorted[position - 1]] >> 9))) {
-            heads |= 1 << i;
-        }
+        own_words[i]    = words[4 * tid + i];
+        const int count = static_cast<int>(own_words[i] >> kExpertCountShift);
+        own += count | (count != 0 ? 1 << 16 : 0);
     }
-    const int own = __builtin_popcount(heads);
     int inclusive = own;
 #pragma unroll
     for (int offset = 1; offset < kWaveSize; offset *= 2) {
@@ -1028,62 +1079,76 @@ __global__ void __launch_bounds__(kThreads)
     }
     if (lane == kWaveSize - 1) { s_scan[wave] = inclusive; }
     lds_barrier();
-    int job_count = 0;
-    int job       = inclusive - own;
+    int total  = 0;
+    int prefix = inclusive - own;
 #pragma unroll
     for (int w = 0; w < kWaves; ++w) {
-        job_count += s_scan[w];
-        if (w < wave) { job += s_scan[w]; }
+        total += s_scan[w];
+        if (w < wave) { prefix += s_scan[w]; }
+    }
+    const int job_count = total >> 16;
+    // Each job's order key: descending token count, ties by job index (expert order), so the
+    // items that compute longest are claimed first and the call ends on one-token items. Count
+    // and index are below 2^9; the padding keys up to whole rank_of reads are invalid. The order
+    // is a pure function of the routes, identical in every workgroup, as the job indices of the
+    // work items and job_done require. A job's expert-table entry is requested here and stored
+    // with the job at the end of the prologue, which hides its latency.
+    static_assert(kMaxRoutes < 512);
+    const int padded_jobs = (job_count + 3) / 4 * 4;
+    int position          = prefix & 0xFFFF;
+    int job               = prefix >> 16;
+    Job owned[4];
+    int owned_job[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const auto count = static_cast<std::uint32_t>(own_words[i] >> kExpertCountShift);
+        if (count == 0) { continue; }
+        const int expert = 4 * tid + i;
+        owned[i].entry   = p.expert_table[expert];
+        owned[i].expert  = expert;
+        owned[i].begin   = static_cast<std::uint16_t>(position);
+        owned[i].count   = static_cast<std::uint16_t>(count);
+        owned_job[i]     = job;
+        // The count field takes the first sorted position.
+        words[expert] = (own_words[i] & ((1ULL << kExpertCountShift) - 1)) |
+                        static_cast<std::uint64_t>(position) << kExpertCountShift;
+        job_keys[job] = ((static_cast<std::uint32_t>(kMaxRoutes) - count) << 9) |
+                        static_cast<std::uint32_t>(job);
+        position += static_cast<int>(count);
+        ++job;
+    }
+    if (job_count + tid < padded_jobs) { job_keys[job_count + tid] = kInvalidKey; }
+    lds_barrier();
+
+    // Sorted position of each active entry e = 10 t + j: its expert's first position plus the
+    // entries of that expert at smaller e. Without repeated experts in a token, those are one per
+    // earlier token naming the expert (the mask bits below t); otherwise the entry's rank among
+    // all keys counts them.
+    const bool repeat = s_repeat != 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (own_keys[k] == kInvalidKey) { continue; }
+        const int e = tid + kThreads * k;
+        int at      = 0;
+        if (repeat) {
+            at = rank_of(keys, padded, own_keys[k]);
+        } else {
+            const std::uint64_t word  = words[own_keys[k] >> 9];
+            const std::uint64_t below = (1ULL << (e / kRoutes)) - 1;
+            at = static_cast<int>(word >> kExpertCountShift) + __popcll(word & below);
+        }
+        sorted[at] = static_cast<std::uint16_t>(e);
+    }
+    int rank[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if ((own_words[i] >> kExpertCountShift) != 0) {
+            rank[i] = rank_of(job_keys, padded_jobs, job_keys[owned_job[i]]);
+        }
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        if ((heads >> i) & 1) {
-            const int position = 4 * tid + i;
-            jobs[job].expert   = static_cast<std::int32_t>(keys[sorted[position]] >> 9);
-            jobs[job].begin    = static_cast<std::uint16_t>(position);
-            ++job;
-        }
-    }
-    lds_barrier();
-    // Job counts, and each job's order key in the bytes of the sort keys, which are no longer
-    // read: descending token count, ties by job index (expert order), so the items that compute
-    // longest are claimed first and the call ends on one-token items. Count and index are below
-    // 2^9; the padding keys are invalid. The order is a pure function of the routes, identical in
-    // every workgroup, as the job indices of the work items and job_done require.
-    static_assert(kMaxRoutes < 512);
-    const int padded_jobs = (job_count + 3) / 4 * 4;
-    for (int j = tid; j < padded_jobs; j += kThreads) {
-        if (j < job_count) {
-            const int end   = j + 1 < job_count ? jobs[j + 1].begin : valid;
-            const int count = end - jobs[j].begin;
-            jobs[j].count   = static_cast<std::uint16_t>(count);
-            keys[j] = (static_cast<std::uint32_t>(kMaxRoutes - count) << 9) |
-                      static_cast<std::uint32_t>(j);
-        } else {
-            keys[j] = kInvalidKey;
-        }
-    }
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        if (own_keys[k] != kInvalidKey) { route_entries[tid + kThreads * k] = own_entries[k]; }
-    }
-    lds_barrier();
-    // Thread i owns jobs i + kThreads k (k < 4).
-    Job owned[4];
-    int rank[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int j = tid + kThreads * k;
-        if (j >= job_count) { continue; }
-        owned[k] = jobs[j];
-        rank[k]  = rank_of(keys, padded_jobs, keys[j]);
-    }
-    lds_barrier();
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        if (tid + kThreads * k >= job_count) { continue; }
-        owned[k].entry = route_entries[sorted[owned[k].begin]];
-        jobs[rank[k]]  = owned[k];
+        if ((own_words[i] >> kExpertCountShift) != 0) { jobs[rank[i]] = owned[i]; }
     }
     for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
         if (mask[t] != 0) { continue; }
@@ -1112,9 +1177,9 @@ __global__ void __launch_bounds__(kThreads)
         const int per_job  = down ? kDownGroups : kGateUpTiles;
         const JobView view = view_job(jobs, local / per_job);
         if (view.f3) {
-            run_item<F3Codec>(p, lds, view, down, local % per_job, s_merges);
+            run_item<F3Codec, kWmma>(p, lds, view, down, local % per_job, s_merges);
         } else {
-            run_item<Nvfp4Codec>(p, lds, view, down, local % per_job, s_merges);
+            run_item<Nvfp4Codec, kWmma>(p, lds, view, down, local % per_job, s_merges);
         }
         if (!down) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -1178,10 +1243,10 @@ struct WorkspaceSplit {
 
 WorkspaceSplit workspace_split(std::int32_t max_tokens) {
     WorkspaceSplit split{};
-    split.persistent_tokens = std::min(max_tokens, kMoeHelperMaxTokens);
+    split.persistent_tokens = std::min(max_tokens, kMoeHelperPersistentMaxTokens);
     split.grouped           = workspace_layout(split.persistent_tokens).bytes;
     split.bytes             = split.grouped;
-    if (max_tokens > kMoeHelperMaxTokens) {
+    if (max_tokens > kMoeHelperPersistentMaxTokens) {
         split.bytes += detail::moe_helper_grouped_workspace_bytes(max_tokens);
     }
     return split;
@@ -1250,7 +1315,9 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
         }
         break;
     case MoeHelperActivationProfile::A8:
-        if (max_tokens <= kMoeHelperMaxTokens) { reject("A8 requires max_tokens > 48"); }
+        if (max_tokens <= kMoeHelperPersistentMaxTokens) {
+            reject("A8 requires max_tokens > 48");
+        }
         if (args.x_e4m3.codes == nullptr || args.x_e4m3.scales == nullptr) {
             reject("A8 requires x_e4m3 codes and scales");
         }
@@ -1272,14 +1339,16 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
         output_bytes = sizeof(float);
         break;
     case MoeHelperOutputDtype::Bf16:
-        if (max_tokens <= kMoeHelperMaxTokens) { reject("BF16 output requires max_tokens > 48"); }
+        if (max_tokens <= kMoeHelperPersistentMaxTokens) {
+            reject("BF16 output requires max_tokens > 48");
+        }
         output_bytes = sizeof(std::uint16_t);
         break;
     default:
         reject("invalid output dtype");
     }
     if (args.completion.flag != nullptr &&
-        (max_tokens > kMoeHelperMaxTokens || args.completion.value == nullptr ||
+        (max_tokens > kMoeHelperPersistentMaxTokens || args.completion.value == nullptr ||
          !aligned(args.completion.flag, 8) || !aligned(args.completion.value, 8))) {
         reject("a completion signal requires max_tokens <= 48 and an aligned flag and value");
     }
@@ -1314,7 +1383,7 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     if (device != workspace.device()) { reject("workspace belongs to another device"); }
 
     const WorkspaceSplit split = workspace_split(workspace.max_tokens());
-    if (max_tokens > kMoeHelperMaxTokens) {
+    if (max_tokens > kMoeHelperPersistentMaxTokens) {
         detail::moe_helper_experts_grouped(args, workspace.base() + split.grouped,
                                            workspace.max_tokens(), device, stream);
         return;
@@ -1349,9 +1418,11 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
     // runtime's last-error state.
     void* kernel_args[] = {&params};
-    hip_check(hipLaunchKernel(reinterpret_cast<const void*>(&moe_helper_experts_kernel),
-                              dim3(static_cast<unsigned>(grid)), dim3(kThreads), kernel_args,
-                              static_cast<std::size_t>(params.lds.bytes), stream),
+    const void* kernel = max_tokens >= kWmmaMinTokens
+                             ? reinterpret_cast<const void*>(&moe_helper_experts_kernel<true>)
+                             : reinterpret_cast<const void*>(&moe_helper_experts_kernel<false>);
+    hip_check(hipLaunchKernel(kernel, dim3(static_cast<unsigned>(grid)), dim3(kThreads),
+                              kernel_args, static_cast<std::size_t>(params.lds.bytes), stream),
               "kernel launch");
 }
 

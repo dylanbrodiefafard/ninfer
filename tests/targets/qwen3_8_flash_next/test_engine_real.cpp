@@ -338,16 +338,20 @@ void verify_parity(const Inputs& inputs) {
     options.context_tokens           = 8192;
     options.lanes                    = 11;
     options.kv_capacity_tokens       = 11 * 8192;
-    options.forward.max_verify_width = 4;
+    options.forward.max_verify_width = fn::kDflashWidth;
     fn::Program program(model, options, device);
-    constexpr std::int32_t steps = 256;
-    std::array<VerifyRouteErrors, 3> verify_errors;
-    std::array<VerifyRouteErrors, 3> floor_errors;
-    std::array<VerifyRouteErrors, 3> prefill_errors;
-    ninfer::DeviceBuffer prefill_hidden(std::size_t{4} * fn::kHidden * sizeof(std::uint16_t));
-    ninfer::DeviceBuffer prefill_logits(std::size_t{4} * fn::kVocabRows * sizeof(std::uint16_t));
-    ninfer::WorkspaceArena prefill_work(ninfer::ops::hyper_connection_read_workspace_bytes(4));
-    constexpr std::array<std::size_t, 3> floor_starts{0, 2, 5};
+    // Chains of every width 2..kDflashWidth start at offsets spaced by the widest chain.
+    constexpr std::int32_t steps  = 256;
+    constexpr std::int32_t widest = fn::kDflashWidth;
+    constexpr auto arms           = static_cast<std::size_t>(widest - 1);
+    static_assert(steps % widest == 0);
+    std::array<VerifyRouteErrors, arms> verify_errors;
+    std::array<VerifyRouteErrors, arms> floor_errors;
+    std::array<VerifyRouteErrors, arms> prefill_errors;
+    ninfer::DeviceBuffer prefill_hidden(std::size_t{widest} * fn::kHidden * sizeof(std::uint16_t));
+    ninfer::DeviceBuffer prefill_logits(std::size_t{widest} * fn::kVocabRows *
+                                        sizeof(std::uint16_t));
+    ninfer::WorkspaceArena prefill_work(ninfer::ops::hyper_connection_read_workspace_bytes(widest));
     for (const std::uint32_t seed : {73U, 901U}) {
         const Tokens prompt = prompt_tokens(seed == 73U ? 1024U : 4097U, seed);
         const auto open     = [&] {
@@ -379,7 +383,7 @@ void verify_parity(const Inputs& inputs) {
         program.close_lane(reference_lane);
         const auto [lane, repeated_first] = open();
         require(repeated_first == first, "verify parity cold prefill was not reproducible");
-        std::array<fn::Lane, 9> floor_lanes{};
+        std::array<fn::Lane, widest> floor_lanes{};
         for (auto& floor_lane : floor_lanes) {
             floor_lane = program.open_lane(8192, fn::LaneSampling{}).value();
         }
@@ -388,7 +392,7 @@ void verify_parity(const Inputs& inputs) {
         ninfer::PinnedHostBuffer before(program.state().continuation_bytes());
         ninfer::PinnedHostBuffer after(program.state().continuation_bytes());
         ninfer::PinnedHostBuffer committed(program.state().continuation_bytes());
-        for (std::int32_t offset = 0; offset < steps; offset += 4) {
+        for (std::int32_t offset = 0; offset < steps; offset += widest) {
             const auto frontier = program.state().committed(lane);
             if (offset == 0) {
                 program.state().pack_continuation(lane, before.data(), device.stream);
@@ -415,7 +419,7 @@ void verify_parity(const Inputs& inputs) {
                                    fn::LaneSampling{}, before.data());
                 static_cast<void>(program.finish_prompt(lane));
             }
-            for (std::int32_t width = 2; width <= 4; ++width) {
+            for (std::int32_t width = 2; width <= widest; ++width) {
                 const std::array lanes{lane};
                 const std::array valid{width};
                 const auto input = std::span<const std::int32_t>(chain).subspan(
@@ -543,22 +547,48 @@ void verify_parity(const Inputs& inputs) {
                     }
                 }
             }
-            for (std::int32_t column = 0; column < 4; ++column) {
-                const auto index =
-                    static_cast<std::size_t>(offset) + static_cast<std::size_t>(column);
-                // Each floor row starts from an independently committed width-one checkpoint
-                // at its own logical position. No verification records become floor inputs.
-                for (std::size_t arm = 0; arm < floor_starts.size(); ++arm) {
-                    if (static_cast<std::size_t>(column) >= arm + 2) { continue; }
-                    const auto destination =
-                        floor_lanes[floor_starts[arm] + static_cast<std::size_t>(column)];
-                    program.state().copy_prefix(destination, lane, program.committed(lane),
+            // Each B=W floor row starts from an independently committed width-one checkpoint at
+            // its own logical position. A walker lane, restarted from this offset for every
+            // width, commits the columns ordinarily; no verification records become floor inputs.
+            const auto walker = prefill_lane;
+            for (std::int32_t width = 2; width <= widest; ++width) {
+                program.state().copy_prefix(walker, lane, frontier, device.stream);
+                program.reuse_lane(walker, 8192, prefix, fn::LaneSampling{});
+                static_cast<void>(program.finish_prompt(walker));
+                Tokens walked = prefix;
+                for (std::int32_t column = 0; column < width; ++column) {
+                    const auto index =
+                        static_cast<std::size_t>(offset) + static_cast<std::size_t>(column);
+                    const auto destination = floor_lanes[static_cast<std::size_t>(column)];
+                    program.state().copy_prefix(destination, walker, program.committed(walker),
                                                 device.stream);
-                    program.reuse_lane(destination, 8192, prefix, fn::LaneSampling{});
+                    program.reuse_lane(destination, 8192, walked, fn::LaneSampling{});
                     const auto restored = program.finish_prompt(destination);
                     require(restored.next_token == chain[index],
                             "copied floor checkpoint changed its tail sampling");
+                    if (column + 1 == width) { break; }
+                    const std::array walker_lanes{walker};
+                    const std::array tokens{chain[index]};
+                    std::array<std::int32_t, 1> next{};
+                    program.decode(walker_lanes, tokens, next);
+                    walked.push_back(chain[index]);
                 }
+                const auto count  = static_cast<std::size_t>(width);
+                const auto lanes  = std::span<const fn::Lane>(floor_lanes).first(count);
+                const auto tokens = std::span<const std::int32_t>(chain).subspan(
+                    static_cast<std::size_t>(offset), count);
+                std::array<std::int32_t, widest> next{};
+                program.decode(lanes, tokens, std::span<std::int32_t>(next).first(count));
+                const auto arm = static_cast<std::size_t>(width - 2);
+                for (std::size_t column = 0; column < count; ++column) {
+                    floor_errors[arm].add(distribution_difference(
+                        logits(program, lanes[column]),
+                        reference[static_cast<std::size_t>(offset) + column]));
+                }
+            }
+            for (std::int32_t column = 0; column < widest; ++column) {
+                const auto index =
+                    static_cast<std::size_t>(offset) + static_cast<std::size_t>(column);
                 const std::array lanes{lane};
                 const std::array tokens{chain[index]};
                 std::array<std::int32_t, 1> next{};
@@ -566,20 +596,6 @@ void verify_parity(const Inputs& inputs) {
                 require(next[0] == chain[index + 1],
                         "ordinary decode changed after provisional chain verification");
                 prefix.push_back(chain[index]);
-            }
-            for (std::size_t arm = 0; arm < floor_starts.size(); ++arm) {
-                const auto width = arm + 2;
-                const auto lanes =
-                    std::span<const fn::Lane>(floor_lanes).subspan(floor_starts[arm], width);
-                const auto tokens = std::span<const std::int32_t>(chain).subspan(
-                    static_cast<std::size_t>(offset), width);
-                std::array<std::int32_t, 4> next{};
-                program.decode(lanes, tokens, std::span<std::int32_t>(next).first(width));
-                for (std::size_t column = 0; column < width; ++column) {
-                    floor_errors[arm].add(distribution_difference(
-                        logits(program, lanes[column]),
-                        reference[static_cast<std::size_t>(offset) + column]));
-                }
             }
         }
         for (const auto floor_lane : floor_lanes) { program.close_lane(floor_lane); }
@@ -1725,7 +1741,37 @@ void helper_smoke(const Inputs& inputs, std::string_view pci) {
         require(engine.runtime_stats().decode_rounds >= 2,
                 "helper smoke did not run consecutive rounds");
     }
-    std::cout << "helper Engine startup, consecutive rounds, repeated request and teardown: ok\n";
+    if (ninfer::artifact::Reader(inputs.artifact).find("dflash/feature_projection") == nullptr) {
+        std::cout << "helper K7 verification skipped: the artifact has no DFlash2 companion\n";
+    } else {
+        // Eight concurrent fixed-K7 rows verify up to 64 packed columns per round, above the
+        // persistent route's 48: fixed-capacity request DMA and the helper Op's grouped route.
+        Inputs speculative                   = enabled;
+        speculative.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+        speculative.speculative.draft_tokens = fn::kDflashMaxK;
+        constexpr std::uint32_t rows         = 8;
+        ninfer::Engine engine(engine_options(speculative, rows, 2048, rows * 2048));
+        std::vector<ninfer::GenerationHandle> handles;
+        handles.reserve(rows);
+        for (std::uint32_t row = 0; row < rows; ++row) {
+            handles.push_back(engine.submit(
+                engine.prepare_tokens(prompt_tokens(256, 6200 + row), false), greedy(96)));
+        }
+        std::uint64_t widest_rounds = 0;
+        for (auto& handle : handles) {
+            const auto result = handle.wait();
+            require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                        result.speculative.drafted_tokens > 0,
+                    "helper K7 request did not draft through its output limit");
+            widest_rounds += result.speculative.rounds_per_draft.at(fn::kDflashMaxK);
+        }
+        // A mean decode batch above six proves rounds of at least seven K7 rows (T >= 56).
+        const auto stats = engine.runtime_stats();
+        require(widest_rounds > 0 && stats.decode_row_rounds > 6 * stats.decode_rounds,
+                "helper K7 smoke ran no verify round above the persistent route's 48 columns");
+    }
+    std::cout << "helper Engine startup, consecutive rounds, repeated request, concurrent K7 "
+                 "verification and teardown: ok\n";
 }
 } // namespace
 
@@ -1776,9 +1822,10 @@ int main(int argc, char** argv) {
             }
         } else if (mode == "--dflash-ram-tiers" || mode == "--dflash-disk-tiers" ||
                    mode == "--dflash-live-tiers" || mode == "--dflash-retained") {
-            Inputs speculative                   = inputs;
-            speculative.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
-            speculative.speculative.draft_tokens = 3;
+            Inputs speculative              = inputs;
+            speculative.speculative.backend = ninfer::SpeculativeBackend::DFlash;
+            // Fixed K7 carries the full eight-column pending state through every tier.
+            speculative.speculative.draft_tokens = fn::kDflashMaxK;
             if (mode == "--dflash-live-tiers") {
                 live_tier_suite(speculative);
             } else if (mode == "--dflash-retained") {

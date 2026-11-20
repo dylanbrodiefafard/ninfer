@@ -147,13 +147,16 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
                                sizeof(SpecEgress), cudaMemcpyDeviceToHost, stream_));
 }
 
+// One graph A and two graph B topologies per K in [0, max_verify_width - 1] and batch size: the
+// configured draft ceiling, never wider chains the Program cannot select.
 void Forward::capture_spec_graphs() {
-    const auto size = std::size_t{kDflashWidth} * static_cast<std::size_t>(state_.lanes());
+    const auto size = static_cast<std::size_t>(options_.max_verify_width) *
+                      static_cast<std::size_t>(state_.lanes());
     spec_a_definitions_.resize(size);
     spec_b_definitions_.resize(2 * size);
     spec_a_graphs_.resize(size);
     spec_b_graphs_.resize(2 * size);
-    for (std::int32_t k = 0; k <= kDflashMaxK; ++k) {
+    for (std::int32_t k = 0; k < options_.max_verify_width; ++k) {
         for (std::int32_t rows = 1; rows <= state_.lanes(); ++rows) {
             const auto index =
                 static_cast<std::size_t>(k) * static_cast<std::size_t>(state_.lanes()) +
@@ -179,10 +182,10 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                                    std::span<const ops::SamplingConfig> configs, std::int32_t k,
                                    std::span<const std::int32_t> extents, RoundLogprobs logprobs,
                                    std::span<const qwen3_6::OutputSession* const> outputs) {
-    if (drafter_ == nullptr || speculative_pending_ || k < 0 || k > kDflashMaxK || lanes.empty() ||
-        lanes.size() > static_cast<std::size_t>(state_.lanes()) || anchors.size() != lanes.size() ||
-        configs.size() != lanes.size() || extents.size() != lanes.size() ||
-        outputs.size() != lanes.size()) {
+    if (drafter_ == nullptr || speculative_pending_ || k < 0 || k >= options_.max_verify_width ||
+        lanes.empty() || lanes.size() > static_cast<std::size_t>(state_.lanes()) ||
+        anchors.size() != lanes.size() || configs.size() != lanes.size() ||
+        extents.size() != lanes.size() || outputs.size() != lanes.size()) {
         throw std::invalid_argument("Flash-Next speculative round has invalid membership or state");
     }
     const bool exchange_masks = std::any_of(outputs.begin(), outputs.end(), [](const auto* output) {

@@ -43,7 +43,7 @@ void dflash_mask_cases(const Inputs& inputs) {
         options.speculative = {};
         if (speculative) {
             options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
-            options.speculative.draft_tokens = 3;
+            options.speculative.draft_tokens = 7;
         }
         ninfer::Engine engine(options);
         std::uint64_t budget_accepted = 0;
@@ -61,7 +61,7 @@ void dflash_mask_cases(const Inputs& inputs) {
             } else {
                 require(result.speculative.rounds > 0 && result.speculative.drafted_tokens > 0,
                         "session-backed output mask disabled DFlash drafting");
-                // K3 verifies four columns per round and K0 one, so their arithmetic differs and
+                // K7 verifies eight columns per round and K0 one, so their arithmetic differs and
                 // free-running greedy identity is not a contract (plan, "Packed verification").
                 // Exact per-column mask eligibility is proven by --dflash-mask-program; here the
                 // first divergence is reported only.
@@ -233,7 +233,16 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
             require(mask_token_counts(program, lane, device) == expected,
                     "root retry after hypothetical clamp changed token counts");
         }
-        require(same_policy(before_policy, program.state().dflash_lane(lane).policy),
+        // Publishing the clamped prefix commits the batch table's cap on the request ceiling (a
+        // K7 ceiling falls to the primary-only C1 arm); it must not record an acceptance
+        // observation.
+        auto expected_policy = before_policy;
+        if (suppress_close) {
+            expected_policy.ceiling =
+                std::min(expected_policy.ceiling,
+                         fn::speculative_batch_policy(fn::SpeculativePlacement::PrimaryOnly, 1).k);
+        }
+        require(same_policy(expected_policy, program.state().dflash_lane(lane).policy),
                 "rejected or matcher-clamped walk trained the adaptive policy");
     }
     program.close_lane(lane);
@@ -241,7 +250,8 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
 
 // Target-level evidence observes actual compact packets before frontend clipping.
 // Physical membership [3,1,0,2] mixes session, one-shot and unmasked rows with
-// extents [3,0,2,1], then drains them independently. Both greedy and p-less run.
+// extents [7,0,4,2] at the K7 width, then drains them independently. Both greedy and p-less
+// run. The adaptive clamp case below runs under the same K7 ceiling at the table's K3 arm.
 void dflash_mask_program_cases(const Inputs& inputs) {
     namespace family = ninfer::targets::qwen3_6;
     ninfer::DeviceContext device(0);
@@ -254,14 +264,15 @@ void dflash_mask_program_cases(const Inputs& inputs) {
     options.context_tokens           = 2048;
     options.kv_capacity_tokens       = 8192;
     options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
-    options.speculative.draft_tokens = 3;
+    options.speculative.draft_tokens = fn::kDflashMaxK;
     {
         fn::Program program(model, options, device);
         constexpr std::size_t words = (family::kTokenDomain + 31) / 32;
+        constexpr auto chain        = static_cast<std::size_t>(fn::kDflashWidth);
         const std::array<ninfer::TokenId, 1> root{0};
         const std::array<std::int32_t, 1> root_parent{-1};
-        const std::array<std::int32_t, 4> parents{-1, 0, 1, 2};
-        std::vector<std::uint32_t> root_mask(words), masks(4 * words), one_shot(words, 0);
+        const std::array<std::int32_t, chain> parents{-1, 0, 1, 2, 3, 4, 5, 6};
+        std::vector<std::uint32_t> root_mask(words), masks(chain * words), one_shot(words, 0);
         constexpr ninfer::TokenId fixed_token = 42;
         one_shot[fixed_token / 32]            = 1U << (fixed_token % 32);
         for (const bool p_less : {false, true}) {
@@ -346,7 +357,7 @@ void dflash_mask_program_cases(const Inputs& inputs) {
                     lanes.push_back(owners[lane]);
                     inputs_now.push_back(anchors[lane]);
                     const std::uint32_t width =
-                        lane == 3 ? 4U : (lane == 0 ? 3U : (lane == 1 ? 1U : 2U));
+                        lane == 3 ? 8U : (lane == 0 ? 5U : (lane == 1 ? 1U : 3U));
                     limits.push_back(std::min(remaining[lane], width));
                 }
                 if (lanes.empty()) { break; }
@@ -355,8 +366,8 @@ void dflash_mask_program_cases(const Inputs& inputs) {
                     program.decode_round(lanes, inputs_now, limits, fn::RoundLogprobs::Skip);
                 std::vector<std::int32_t> committed(packet.counts.begin(), packet.counts.end());
                 std::array<bool, 4> rejected{};
-                ragged =
-                    ragged || (packet.width == 4 && lanes.size() == 4 && packet.counts[1] == 1);
+                ragged = ragged || (packet.width == fn::kDflashWidth && lanes.size() == 4 &&
+                                    packet.counts[1] == 1);
                 for (std::size_t row = 0; row < lanes.size(); ++row) {
                     const auto lane = static_cast<std::size_t>(lanes[row]);
                     require(packet.row_errors.empty() || !packet.row_errors[row],
@@ -365,7 +376,7 @@ void dflash_mask_program_cases(const Inputs& inputs) {
                         packet.tokens.subspan(row * static_cast<std::size_t>(packet.width),
                                               static_cast<std::size_t>(packet.counts[row]));
                     if (lane == 0 || lane == 3) {
-                        std::array<ninfer::TokenId, 4> nodes{anchors[lane]};
+                        std::array<ninfer::TokenId, chain> nodes{anchors[lane]};
                         for (std::size_t node = 1; node < tokens.size(); ++node) {
                             nodes[node] = tokens[node - 1];
                         }
