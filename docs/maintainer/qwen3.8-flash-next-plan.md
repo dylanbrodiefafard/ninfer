@@ -507,28 +507,32 @@ in-vocabulary deterministic prompts (seeds 73 and 901, lengths 1024 and 4097) ea
 ordinary autoregressive steps; packed chains are teacher-forced on those sampled IDs, so
 rejection cannot hide a target-distribution mismatch.
 
-The table below predates the K7 extension: it measured W=2,3,4 with chains starting every four
-positions and one floor lane set per width. The W=2..8 run is pending
-([K0..K7 chains](#k0k7-chains-2026-11-19)).
-
-RTX 5090 / PCIe Gen5 / CUDA 13.1, Release `sm_120a`, companion artifact
-`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer`, per-lane context 8192, 11-lane diagnostic Program
-with 90,112 shared NVFP4 KV tokens. Separate lanes hold independent width-one checkpoints for
-B=W lane-batched decode and ordinary W-wide prefill. Both references consume exactly the same
-teacher-forced columns as verification, never its records. The empirical floor is the envelope
-of those valid routes: verification's mismatch count and KL median/p95/p99/maximum must not
-exceed the respective measured-floor values (KL evaluation allowance `1e-12`). There is no
-statistical confidence claim about these correlated fixed-panel observations.
+RTX 5090 / PCIe Gen5 / CUDA 13.1, Release `sm_120a`, branch `flash-next-dflash-k7`, companion
+artifact `qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer`, per-lane context 8192, 11-lane
+diagnostic Program with 90,112 shared NVFP4 KV tokens. Each width has 32 chain starts per prompt.
+Separate lanes hold independent width-one checkpoints for B=W lane-batched decode (a walker lane
+restarted at each chain start commits them ordinarily) and ordinary W-wide prefill. Both
+references consume exactly the same teacher-forced columns as verification, never its records.
+The empirical floor is the envelope of those valid routes: verification's mismatch count and KL
+median/p95/p99/maximum must not exceed the respective measured-floor values (KL evaluation
+allowance `1e-12`). There is no statistical confidence claim about these correlated fixed-panel
+observations.
 
 | Width | Verify and W-prefill top-1 | B=W decode top-1 | Verify and W-prefill KL median / p95 / p99 / maximum |
 |---|---:|---:|---|
-| 2 | 255 / 256 | 254 / 256 | 0.000004559 / 0.003890 / 0.012943 / 0.145681 |
-| 3 | 380 / 384 | 381 / 384 | 0.000014176 / 0.005183 / 0.034562 / 0.156775 |
-| 4 | 506 / 512 | 509 / 512 | 0.000016349 / 0.007720 / 0.036512 / 0.190148 |
+| 2 | 128 / 128 | 128 / 128 | 0.0000306 / 0.013388 / 0.031122 / 0.074545 |
+| 3 | 191 / 192 | 190 / 192 | 0.0001280 / 0.005751 / 0.046905 / 0.058110 |
+| 4 | 254 / 256 | 252 / 256 | 0.0001265 / 0.005751 / 0.046905 / 0.415244 |
+| 5 | 318 / 320 | 316 / 320 | 0.0001265 / 0.006627 / 0.046905 / 0.415244 |
+| 6 | 380 / 384 | 379 / 384 | 0.0001265 / 0.006996 / 0.046905 / 0.415244 |
+| 7 | 443 / 448 | 441 / 448 | 0.0001022 / 0.007187 / 0.054071 / 0.675661 |
+| 8 | 503 / 512 | 504 / 512 | 0.0001332 / 0.007792 / 0.054071 / 0.675661 |
 
-The same-width ordinary-prefill reference reproduces the verification statistics at every
-reported quantile, including the tails. B=W decode alone is a narrower floor at W=3/4; that
-comparison omits the accumulated within-window recurrent arithmetic.
+Every width passes. The same-width ordinary-prefill reference reproduces the verification
+statistics exactly at every reported quantile, including the tails, so W=5..8 verification adds
+no error beyond ordinary W-wide prefill arithmetic. B=W decode alone is a narrower KL floor; that
+comparison omits the accumulated within-window recurrent arithmetic. The 6.2-minute run replaced
+a W=2,3,4 run with chain starts every four positions (top-1 255/256, 380/384, 506/512).
 
 The complete 116,139,008-byte canonical continuation is unchanged at both initial frontiers for
 every width. All 512 subsequent ordinary sampled IDs equal the independent ordinary run after
@@ -753,8 +757,8 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
   propose/verify/accept/commit path found every one admitting W ≤ 8, B ≤ 12 and T ≤ 96 at the real
   shapes, with no fixed-width rejection. Routes first reached above T48 (NVFP4 W4A8 panels 7–8 of
   the attention input and drafter gate/up, `bf16_projection` GEMM, NVFP4 M64 tiles) are already
-  covered by their Op oracles up to T65 or beyond. Same-column model qualification at W5..8 is the
-  `--verify-parity` run below.
+  covered by their Op oracles up to T65 or beyond. Same-column model qualification at W=2..8
+  passes ([verification floors](#native-dflash2-qualification-status)).
 - Request policy arrays cover K1..K7; `SpeculativeBatchPolicy` stores K1..K7 acceptance and root
   cost with a per-batch `calibrated` count (3 today). The table never selects, and step-down never
   references, an arm above `calibrated` (a compile-time check); an uncalibrated arm runs only as
@@ -771,6 +775,18 @@ whereas decode and verification stay FP32-joined), serializes requests through a
 with host-enqueued copies, and would give one round two transports. One per-layer slot per round,
 the prequeued 48-layer HIP graph per round shape and the FP32 join remain the single verify
 design. With the K3 ceiling the capacity and every shape are unchanged (C12 is T48).
+
+**Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch
+`flash-next-dflash-k7`, DFlash companion, NVFP4 KV). Passing: the speculation-policy, State,
+tier-image, partition (plus memcheck, racecheck and synccheck) and startup unit tests; the
+cross-device mailbox suite with every failure mode at T1/T48/T96, the production helper graph at
+all 49 shapes of 12 lanes × 8 columns, and the helper Op FP64 oracle at T96 (mapped response),
+N70 of 96 and T20 on the 96-token workspace; the real `--verify-parity`, `--dflash-program`,
+`--dflash-engine`, `--dflash-masks`, `--dflash-mask-program`, live/RAM/SSD/retained tier cases
+and the helper smoke with eight concurrent K7 requests (mailbox capacity 64). These are
+correctness results, not speed results. An all-SKIP helper round (no compact tokens, DMA still
+moving all T rows) drains in 4.3 / 5.5 / 6.7 ms at T48 / T64 / T96, against 1.6 ms at T20: a
+fixed per-round transport cost that the calibration grid below must include.
 
 **Calibration procedure.** The default stays K3-capped until this grid is measured:
 
