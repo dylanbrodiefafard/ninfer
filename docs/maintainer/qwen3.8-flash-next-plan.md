@@ -442,9 +442,10 @@ after each target layer's MoE inject (not an HC read).
   C=1 160 tok/s at K=2 against 147 autoregressive at 19.95 GB (190 against 165 at 23.4 GB),
   9-15%; this model predicts every speculative arm loses at C=4. That is a study projection,
   not the native result. Native DFlash2 runs K in 0..7 (block 8); its measured per-batch defaults
-  are K3 at C1–2, K2 at C3–5 and K1 above C5, with request-local acceptance step-down rather
-  than timed arm exploration. K4..K7 run as fixed arms; their default is
-  [pending the online picker](#k0k7-chains-2026-11-19).
+  are K3 at C1–2, K2 at C3–5 and K1 above C5 on the primary alone, and K5 at C1–4, K3 at C5–10
+  and K2 at C11–12 with the R9700 helper
+  ([helper-placement table](#helper-placement-table-2026-11-20)), with request-local acceptance
+  step-down rather than timed arm exploration.
 
 ### Native DFlash2 qualification status
 
@@ -747,6 +748,66 @@ diagnostics) and changed-file quality checks pass. No kernel or Forward path cha
 Raw fixed grids: `out/sol/picker-table-fixed-offset{0,5}-k{0,1,2,3}/lanes_bench.json`.
 Complete A/B tables, qualification and limitations: `out/sol/picker-table-report.md`.
 
+### Helper-placement table (2026-11-20)
+
+With the R9700 expert helper the Program uses its own per-batch rows
+(`SpeculativePlacement::ExpertHelper` in `speculative_policy.h`): the helper keeps most expert
+records in VRAM, so a wider verification round costs far less relative to K0 than on the primary
+alone, where it reads more of the routed tail from host memory. Each placement's rows carry
+their own conditional acceptance and root cost, so request-local step-down and the first-hop K0
+check use the running placement's calibration. The primary-only rows above are unchanged and
+stay K ≤ 3 until their own K4..K7 measurements exist. The product startup ceiling is the widest
+default arm of the running placement's table: K3 on the primary alone, K5 with the helper.
+
+Fixed-arm fresh-process `lanes-bench`, helper on (`--expert-helper-pci`), 1,000,000-token KV pool,
+context 125000, chunk 4096, super-chunk 16384, NVFP4 KV, DFlash companion,
+`out/flashnext/long_tokens.i32`, 4096-token prompts, greedy outputs; RTX 5090 + R9700, Release,
+build `/build/dflash-k7-dual` (`flash-next-dflash-k7` at `8ee59bb0`). C1 and C2 average prompt
+offsets 0, 5 and 11 at 128 outputs; C4 and above use offset 0 at 256 outputs, where the lanes
+already mix several prompts. C4 K2, C6 K1/K3, C8 K1/K2, C10 K1/K3 and C12 K1/K2/K3 come from the
+same workload on `/build/flash-next-merged` (`qwen3.8-flash-next` before the small-T helper
+kernel). Decode tok/s:
+
+| C | K0 | K1 | K2 | K3 | K4 | K5 | K7 | Default K |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 129.5 | 184.0 | — | 250.3 | — | **269.3** | 269.7 | 5 |
+| 2 | 215.3 | 277.3 | — | 344.7 | — | **369.2** | 346.7 | 5 |
+| 4 | 330.0 | 431.3 | 511.6 | 472.8 | — | **554.1** | — | 5 |
+| 6 | 402.9 | 513.4 | — | **601.1** | — | — | — | 3 |
+| 8 | 454.0 | 560.5 | 594.7 | **582.1** | 612.5 | 567.1 | — | 3 |
+| 10 | 504.0 | 615.4 | — | **622.5** | — | — | — | 3 |
+| 12 | 550.0 | 672.2 | **686.0** | 667.1 | — | — | — | 2 |
+
+C1 per offset (0 / 5 / 11): K3 300.4 / 225.7 / 224.7, K5 354.4 / 216.0 / 237.4, K7 422.3 /
+163.0 / 223.8. K7 ties K5 on the mean but loses badly on the low-acceptance prompt, so C1 takes
+K5. Root cost (round time over the K0 round at the same C; round time = C × tokens per lane-round
+/ tok/s):
+
+| C | K1 | K2 | K3 | K4 | K5 | K7 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1.25 | — | 1.45 | — | 1.64 | 1.80 |
+| 2 | 1.35 | — | 1.71 | — | 1.97 | 2.25 |
+| 4 | 1.36 | 1.66 | 2.02 | — | 2.32 | — |
+| 6 | 1.43 | — | 1.98 | — | — | — |
+| 8 | 1.47 | 1.78 | 2.17 | 2.58 | 2.82 | — |
+| 10 | 1.49 | — | 2.39 | — | — | — |
+| 12 | 1.49 | 1.97 | 2.40 | — | — | — |
+
+The primary-only K3 root costs are 1.78–3.09, so with them the first-hop check
+(`1 + k × rate < root_cost`) dropped helper requests to K0 at first-hop rates the helper's K3
+round repays: a high-fill C8 run (8 × 100K-token prompts, 12000 outputs) spent 37% of its rounds
+at K0 and ran at 444.7 tok/s against 530.0 for fixed K3.
+
+Run-to-run spread is large on this shared host: the same greedy C4 K3 and C8 K3 cells measured
+522.3 and 630.3 tok/s on the earlier build and 472.8 and 582.1 here. Defaults above three were
+therefore taken only where they beat every narrower arm by more than that spread across rows
+(C1, C2 and C4 by 7–8%). C8 keeps K3: K4's 612.5 does not clear the earlier K3 run. Arms are not
+measured contiguously, so the rows carry a measured mask: a request ceiling or step-down limit
+maps to the widest measured arm of the current row at or below it (a failing third hop at C1
+steps from K3 to K1), and observations of unmeasured arms are rejected. C3 takes the C4 row, C5
+and C7 the K3 rows of C6 and C8, C9 the C8 row and C11 the C12 row. Raw results:
+`out/sol/gpu-train/helper-table/`, `k-c8`, `k-c6c12` and `k-c10c12`.
+
 ### K0..K7 chains (2026-11-19)
 
 K was capped at three because rejected drafts route to their own experts, whose misses crossed
@@ -823,11 +884,12 @@ At C1 a round grows only about 0.6 ms per extra chain column, so on this high-ac
 commits 2.0× the drafts of K3 for 1.19× the round time (+44% tok/s). With 21 to 36 rounds per arm
 and one prompt this shows that K > 3 can pay at C1, not by how much in general.
 
-**Default for K4..K7: pending the online picker.** The default stays K3-capped with the measured
-static per-batch table. Round times are still moving with kernel and verification work, so a
-static K4..K7 calibration grid would go stale; the next step replaces the table with the 27B's
-online picker, which measures round time live and can then select among K0..K7. Until then
-K4..K7 run only as fixed or forced arms. Once an arm above three is selectable:
+**Defaults for K4..K7.** With the expert helper the
+[helper-placement table](#helper-placement-table-2026-11-20) selects K5 at C1–C4. On the primary
+alone the default stays K3-capped with the measured static per-batch table until its own K4..K7
+measurements exist; round times are still moving with kernel and verification work, and the next
+step replaces both static tables with the 27B's online picker, which measures round time live.
+Before a primary-only arm above three becomes selectable:
 
 1. Re-run `--verify-parity` (W=2..8 same-column floors), `--dflash-program`, `--dflash-engine`,
    `--dflash-masks`, `--dflash-mask-program`, the live/RAM/SSD tier cases, the helper smoke and

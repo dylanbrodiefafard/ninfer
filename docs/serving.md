@@ -25,7 +25,8 @@ server must accept image or video input. Speculative residency is likewise froze
 `--spec none|dflash` and `--draft-tokens`. Omitting `--spec` inspects the artifact directory:
 a supported Qwen3.8-27B NVFP4 file containing DFlash2 selects seven draft tokens, adaptive drafting
 and the optimized proposal head. A Flash-Next companion selects adaptive drafting with a K3
-ceiling (its calibrated arms) and the full shared head. A base file stays non-speculative. `--spec none` disables
+ceiling, or K5 with `--expert-helper-pci` (the widest default arm of the running placement's table),
+and the full shared head. A base file stays non-speculative. `--spec none` disables
 speculation explicitly. MTP execution is disabled.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen3.8-27B DFlash2 is available
 when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes
@@ -1256,10 +1257,11 @@ preserves its source and suppresses checkpoint captures; disposable idle state i
 The shared RAM tier and inclusive SSD tier preserve complete QSA/GDN/PLE/tail-logit images,
 including saved rewrite/occupy boundaries. System-prefix anchors remain RAM-only. An ordinary
 source may migrate to RAM to make a disposable destination feasible; the branch itself does
-not persist. A complete DFlash2 companion enables chain-only adaptive drafting with a K3 ceiling,
-with the full shared FP8 head. Fixed K in 0..7 is selected with `--spec dflash --draft-tokens K`;
-`--adaptive-draft` uses that value as the ceiling. The measured per-batch-size table chooses only
-the calibrated K1..K3 arms, with request-local acceptance step-down
+not persist. A complete DFlash2 companion enables chain-only adaptive drafting with a K3 ceiling (K5
+with the expert helper), with the full shared FP8 head. Fixed K in 0..7 is selected with `--spec dflash --draft-tokens K`;
+`--adaptive-draft` uses that value as the ceiling. The measured per-batch-size table of the running
+placement chooses only its measured arms (K1..K3 on the primary alone, up to K5 with the helper),
+with request-local acceptance step-down
 ([CLI](cli.md#speculative-decoding)). Its cyclic KV, pending features and calibration accompany retained,
 RAM and SSD continuations; live resume preserves request counters and sampling history. K0 still
 maintains this context and defers publication. `--lm-head-draft`, `--dflash-verify-width` and context

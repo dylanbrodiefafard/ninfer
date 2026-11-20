@@ -18,7 +18,8 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path,
         reader.identity().weights_id == "f3-fp8-nvfp4") {
         SpeculativeOptions resolved;
         resolved.backend        = SpeculativeBackend::DFlash;
-        resolved.draft_tokens   = 3;
+        resolved.draft_tokens   = expert_helper_pci ? targets::kFlashNextHelperDraftCeiling
+                                                    : targets::kFlashNextPrimaryDraftCeiling;
         resolved.adaptive_draft = true;
         return resolved;
     }

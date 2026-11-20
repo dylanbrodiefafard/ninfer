@@ -28,12 +28,20 @@ void Program::flush_context(std::span<const Lane> lanes) {
     if (dflash_) { dflash_->flush(lanes); }
 }
 
-std::int32_t Program::choose_k(std::int32_t batch) {
+SpeculativePlacement Program::placement() const noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) { return SpeculativePlacement::ExpertHelper; }
+#endif
+    return SpeculativePlacement::PrimaryOnly;
+}
+
+std::int32_t Program::choose_k(std::int32_t batch) const {
     if (!dflash_) { return 0; }
     const auto ceiling = static_cast<std::int32_t>(speculative_options_.draft_tokens);
     if (!speculative_options_.adaptive_draft) { return ceiling; }
     if (forced_adaptive_k_) { return static_cast<std::int32_t>(*forced_adaptive_k_); }
-    return std::min(ceiling, speculative_batch_policy(static_cast<std::size_t>(batch)).k);
+    const auto& policy = speculative_batch_policy(placement(), static_cast<std::size_t>(batch));
+    return policy.measured_arm_at_most(std::min(ceiling, policy.k));
 }
 
 SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
@@ -48,6 +56,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     }
     const auto batch    = static_cast<std::int32_t>(lanes.size());
     auto k              = choose_k(batch);
+    const auto& policy  = speculative_batch_policy(placement(), lanes.size());
     std::int32_t live_k = 0;
     std::array<const qwen3_6::OutputSession*, kMaxLanes> outputs{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -63,8 +72,11 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         round_sampling_[row] = config;
         const auto room      = state_.reserved_tokens(lanes[row]) - state_.committed(lanes[row]);
         if (room < 1) { throw std::logic_error("Flash-Next round has no funded root slot"); }
+        // A request ceiling from another batch size's row may name an arm this row did not
+        // calibrate; the request then runs this row's widest calibrated arm below it.
         const auto request_k = dflash_ && speculative_options_.adaptive_draft && !forced_adaptive_k_
-                                   ? std::min(k, state_.dflash_lane(lanes[row]).policy.ceiling)
+                                   ? policy.measured_arm_at_most(
+                                         std::min(k, state_.dflash_lane(lanes[row]).policy.ceiling))
                                    : k;
         const auto extent = std::min({static_cast<std::int64_t>(request_k),
                                       static_cast<std::int64_t>(output_limits[row]) - 1, room - 1});
@@ -162,7 +174,8 @@ void Program::resolve_round(std::span<const std::int32_t> counts) {
             // Matcher licensing can truncate a device walk even when every licensed
             // token is published. Such a prefix is not an acceptance observation.
             if (extent > 0 && counts[row] == pending_round_.raw_counts[row]) {
-                policy.observe(counts.size(), pending_k_, extent, pending_round_.accepted[row]);
+                policy.observe(placement(), counts.size(), pending_k_, extent,
+                               pending_round_.accepted[row]);
             }
         }
         const auto& config = round_sampling_[row];
