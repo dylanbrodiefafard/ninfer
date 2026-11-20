@@ -233,7 +233,14 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
             require(mask_token_counts(program, lane, device) == expected,
                     "root retry after hypothetical clamp changed token counts");
         }
-        require(same_policy(before_policy, program.state().dflash_lane(lane).policy),
+        // Publishing the clamped prefix commits the batch table's cap on the request ceiling (a
+        // K7 ceiling falls to the C1 arm); it must not record an acceptance observation.
+        auto expected_policy = before_policy;
+        if (suppress_close) {
+            expected_policy.ceiling =
+                std::min(expected_policy.ceiling, fn::speculative_batch_policy(1).k);
+        }
+        require(same_policy(expected_policy, program.state().dflash_lane(lane).policy),
                 "rejected or matcher-clamped walk trained the adaptive policy");
     }
     program.close_lane(lane);
