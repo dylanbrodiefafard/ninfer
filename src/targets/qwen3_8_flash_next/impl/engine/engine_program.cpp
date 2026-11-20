@@ -126,6 +126,16 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     throw std::invalid_argument("invalid QSA select budget");
 }
 
+[[nodiscard]] ops::MoeActivationProfile moe_activation_profile(ExpertPrefillActivation activation) {
+    switch (activation) {
+    case ExpertPrefillActivation::A8:
+        return ops::MoeActivationProfile::A8;
+    case ExpertPrefillActivation::A16:
+        return ops::MoeActivationProfile::A16;
+    }
+    throw std::invalid_argument("invalid expert prefill activation");
+}
+
 [[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
     out.ngram_table               = options.ngram_table_path;
@@ -140,6 +150,10 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     out.kv_format                = qsa_kv_format(options.kv_cache);
     out.forward.max_chunk_tokens = static_cast<std::int32_t>(options.prefill_chunk);
     out.forward.select_budget    = qsa_select_budget(options.qsa_select_budget);
+    // Unset keeps the Program's default profile (A16).
+    if (options.expert_prefill_activation) {
+        out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
+    }
     return out;
 }
 

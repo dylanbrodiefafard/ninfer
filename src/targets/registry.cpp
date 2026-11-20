@@ -118,10 +118,12 @@ void reject_flash_next_options(const EngineOptions& options, std::string_view ta
                                     "not to target '" +
                                     std::string(target_key) + "'");
     }
-    if (!options.ngram_table_path.empty() || options.qsa_select_budget.has_value()) {
-        throw std::invalid_argument("--ngram-table and --qsa-select-budget apply only to "
-                                    "qwen3.8-flash-next, not to target '" +
-                                    std::string(target_key) + "'");
+    if (!options.ngram_table_path.empty() || options.qsa_select_budget.has_value() ||
+        options.expert_prefill_activation.has_value()) {
+        throw std::invalid_argument(
+            "--ngram-table, --qsa-select-budget and --expert-prefill-activation apply only to "
+            "qwen3.8-flash-next, not to target '" +
+            std::string(target_key) + "'");
     }
 }
 

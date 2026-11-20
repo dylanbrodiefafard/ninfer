@@ -46,11 +46,12 @@ constexpr std::size_t align_up(std::size_t bytes) {
 }
 
 // Region sizes of the workspace layout in detail::MoeExpertsWorkspace, in allocation order; the
-// four A8 encodings are zero for A16.
+// four A8 encodings are zero for A16, and the contributions are FP32 or BF16 by the token count.
 struct WorkspaceBytes {
     std::size_t jobs;
     std::size_t schedule;
     std::size_t sorted;
+    std::size_t weights;
     std::size_t gated;
     std::size_t x_codes;
     std::size_t x_scales;
@@ -68,20 +69,23 @@ constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens, MoeActivationProfi
     return {max_jobs * sizeof(detail::MoeJob),
             sizeof(detail::MoeJobSchedule),
             assignments * sizeof(std::int32_t),
+            assignments * sizeof(float),
             assignments * kMoeIntermediate * sizeof(std::uint16_t),
             a8 ? rows * kMoeHidden : 0,
             a8 ? rows * sizeof(float) : 0,
             a8 ? assignments * kMoeIntermediate : 0,
             a8 ? assignments * sizeof(float) : 0,
-            assignments * kMoeHidden * sizeof(float)};
+            assignments * kMoeHidden *
+                (moe_bf16_contributions(tokens) ? sizeof(std::uint16_t) : sizeof(float))};
 }
 
 // High-water bytes from a 256-byte aligned cursor: internal alignment gaps, no trailing padding.
 constexpr std::size_t workspace_total(std::int32_t tokens, MoeActivationProfile profile) {
     const WorkspaceBytes bytes = workspace_bytes(tokens, profile);
     return align_up(bytes.jobs) + align_up(bytes.schedule) + align_up(bytes.sorted) +
-           align_up(bytes.gated) + align_up(bytes.x_codes) + align_up(bytes.x_scales) +
-           align_up(bytes.gated_codes) + align_up(bytes.gated_scales) + bytes.contributions;
+           align_up(bytes.weights) + align_up(bytes.gated) + align_up(bytes.x_codes) +
+           align_up(bytes.x_scales) + align_up(bytes.gated_codes) + align_up(bytes.gated_scales) +
+           bytes.contributions;
 }
 
 } // namespace
@@ -92,7 +96,8 @@ std::size_t moe_experts_workspace_capacity_bytes(std::int32_t max_tokens,
         throw std::invalid_argument(
             "moe_experts_workspace_capacity_bytes: max_tokens must be in [1,16384]");
     }
-    // The A16 job bound is not monotone in T (the token tile widens with T), so take the maximum.
+    // The workspace is not monotone in T (the A16 token tile widens with T, and the contributions
+    // narrow to BF16 above 48 tokens), so take the maximum.
     std::size_t capacity = 0;
     for (std::int32_t tokens = 1; tokens <= max_tokens; ++tokens) {
         capacity = std::max(capacity, workspace_total(tokens, profile));
@@ -167,6 +172,7 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
     scratch.jobs     = static_cast<detail::MoeJob*>(carve(bytes.jobs));
     scratch.schedule = static_cast<detail::MoeJobSchedule*>(carve(bytes.schedule));
     scratch.sorted   = static_cast<std::int32_t*>(carve(bytes.sorted));
+    scratch.weights  = static_cast<float*>(carve(bytes.weights));
     scratch.gated    = static_cast<std::uint16_t*>(carve(bytes.gated));
     if (profile == MoeActivationProfile::A8) {
         scratch.x_codes      = static_cast<std::uint8_t*>(carve(bytes.x_codes));
@@ -174,7 +180,11 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
         scratch.gated_codes  = static_cast<std::uint8_t*>(carve(bytes.gated_codes));
         scratch.gated_scales = static_cast<float*>(carve(bytes.gated_scales));
     }
-    scratch.contributions = static_cast<float*>(carve(bytes.contributions));
+    if (moe_bf16_contributions(tokens)) {
+        scratch.contributions_bf16 = static_cast<std::uint16_t*>(carve(bytes.contributions));
+    } else {
+        scratch.contributions = static_cast<float*>(carve(bytes.contributions));
+    }
 
     detail::MoeExpertsOperands operands;
     operands.profile       = profile;

@@ -4,6 +4,8 @@
 // partition, local-partial and join Ops and the HIP helper Op
 // (docs/maintainer/qwen3.8-flash-next-expert-helper.md). No device-runtime dependency.
 
+#include "ninfer/ops/moe_expert_record.h"
+
 #include <cstdint>
 
 namespace ninfer::ops {
@@ -19,6 +21,12 @@ inline constexpr std::int32_t kMoeHelperExperts        = 512;
 // kMoeHelperMaxTokens, and prefill chunks) take the grouped route, the only one that also offers
 // the BF16 return and the A8 profile.
 inline constexpr std::int32_t kMoeHelperPersistentMaxTokens = 48;
+
+// The persistent route is exactly the FP32-contribution band of the shared contribution storage
+// profile (ninfer/ops/moe_expert_record.h): rounds of at most 48 columns sum FP32 contributions on
+// both cards, and every wider call (the grouped route: verification rounds up to
+// kMoeHelperMaxTokens and prefill chunks) stores BF16 contributions on both cards.
+static_assert(kMoeHelperPersistentMaxTokens == kMoeFp32ContributionMaxTokens);
 
 // Expert id of a compact route entry the helper does not own. Every id outside [0,512) is
 // inactive; this is the value producers write.

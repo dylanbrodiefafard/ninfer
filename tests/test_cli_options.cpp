@@ -157,10 +157,13 @@ int main() {
 
     const ninfer::cli::Options flash_next =
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--ngram-table", "table.bin",
-               "--qsa-select-budget", "2048", "--expert-route-profile", "routes.json"});
+               "--qsa-select-budget", "2048", "--expert-route-profile", "routes.json",
+               "--expert-prefill-activation", "a16"});
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks2048,
                       "--ngram-table / --qsa-select-budget were not parsed");
+    failures += check(flash_next.expert_prefill_activation == ninfer::ExpertPrefillActivation::A16,
+                      "--expert-prefill-activation was not parsed");
     failures += check(flash_next.expert_route_profile_path == "routes.json",
                       "--expert-route-profile was not parsed");
     bool empty_profile = false;
@@ -168,14 +171,21 @@ int main() {
         (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-route-profile", ""});
     } catch (const std::invalid_argument&) { empty_profile = true; }
     failures += check(empty_profile, "an empty --expert-route-profile was accepted");
-    failures += check(!on.qsa_select_budget.has_value() && on.ngram_table_path.empty() &&
-                          on.expert_route_profile_path.empty(),
-                      "omitted Flash-Next options were not left unset");
+    failures +=
+        check(!on.qsa_select_budget.has_value() && on.ngram_table_path.empty() &&
+                  on.expert_route_profile_path.empty() && !on.expert_prefill_activation.has_value(),
+              "omitted Flash-Next options were not left unset");
     bool bad_budget = false;
     try {
         (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--qsa-select-budget", "768"});
     } catch (const std::invalid_argument&) { bad_budget = true; }
     failures += check(bad_budget, "an unsupported --qsa-select-budget was accepted");
+    bool bad_activation = false;
+    try {
+        (void)parse(
+            {"ninfer", "model.ninfer", "--prompt", "hi", "--expert-prefill-activation", "A8"});
+    } catch (const std::invalid_argument&) { bad_activation = true; }
+    failures += check(bad_activation, "an unsupported --expert-prefill-activation was accepted");
 
     failures += check(ninfer::cli::usage_text("ninfer").find("--capture-context-checkpoint") !=
                           std::string::npos,
