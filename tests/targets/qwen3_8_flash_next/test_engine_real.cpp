@@ -1038,6 +1038,10 @@ void retained_suite(const Inputs& inputs) {
             "cancelled suffix prefill lost its exact occupy frontier");
 
     // Interleaved turns retain four distinct continuations and then join a compact decode batch.
+    // Victim order releases short continuations before the retained 16K-token one, so a
+    // disposable request that needs almost the whole pool first reclaims every idle lane by
+    // page pressure; it releases its own lane first because it writes no cache.
+    (void)reusable(engine, prompt_tokens(54000, 11999), 1, false);
     std::vector<Tokens> agents;
     for (std::uint32_t i = 0; i < 4; ++i) {
         agents.push_back(prompt_tokens(1024 + i * 64, 10000 + i));
