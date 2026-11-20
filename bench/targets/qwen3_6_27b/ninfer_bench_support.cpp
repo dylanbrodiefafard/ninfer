@@ -346,7 +346,7 @@ std::string usage_text(std::string_view program) {
         << "  --qsa-select-budget <512|1024|2048>  QSA blocks per query (qwen3.8-flash-next,\n"
         << "                              default: 512)\n"
         << "  --expert-prefill-activation <a8|a16>  routed-expert prefill activations\n"
-        << "                              (qwen3.8-flash-next, default: a8)\n"
+        << "                              (qwen3.8-flash-next, default: a16)\n"
         << "  --profile-measured          bracket measured repetition or contention with CUDA "
            "profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"

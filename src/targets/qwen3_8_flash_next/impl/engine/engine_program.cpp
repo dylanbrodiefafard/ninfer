@@ -150,7 +150,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     out.kv_format                = qsa_kv_format(options.kv_cache);
     out.forward.max_chunk_tokens = static_cast<std::int32_t>(options.prefill_chunk);
     out.forward.select_budget    = qsa_select_budget(options.qsa_select_budget);
-    // Unset keeps the Program's default profile (A8).
+    // Unset keeps the Program's default profile (A16).
     if (options.expert_prefill_activation) {
         out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
     }

@@ -1277,8 +1277,8 @@ books.
   other's transfers: on this trace a 2 + 3 split routes 11% more distinct experts per layer
   (123.3 against 111.3) against up to 13.5 ms per round of dense work to hide.
 - **Precision.** The caller selects `MoeActivationProfile`: A16 (BF16 activations; the Program
-  uses it for decode and verification) or A8, the Program's default prefill profile, shared with
-  the R9700 helper. A8 encodes every
+  uses it for decode, verification and, by default, prefill) or A8, the opt-in prefill profile
+  shared with the R9700 helper. A8 encodes every
   gate|up input row (`moe_activation_quantize`: FP32 scale max|x|/448, E4M3 codes by IEEE FP32
   division and RNE satfinite, zero row +0) and every assignment's BF16 gate/up product with the
   same codec, expands weight codes exactly to E4M3 and runs one E4M3 MMA per weight block (F3:
@@ -1289,9 +1289,9 @@ books.
   subnormal/narrow scales, outlier activations, deferral, graph replay, local partial, T up to
   16384) measures relative L2 4.2-4.5e-2 against the 7e-2 bound derived from u = 2^-4 (expected
   4.5e-2), and 1.7e-3 against the oracle on the represented A8 activations (the partial: 1e-7);
-  the codec is bit-exact against an independent host encoder. The Program selects A8 for prefill
-  by default ("A8 routed-expert prefill default (2026-11-19)", which holds its panel KL); the
-  study-harness KL and the needle battery are not measured for it. A4 is deferred because PCIe, not
+  the codec is bit-exact against an independent host encoder. Prefill selects A8 on request
+  ("A8 routed-expert prefill (2026-11-19, opt-in)", which holds its panel KL); the study-harness
+  KL and the needle battery are not measured for it. A4 is deferred because PCIe, not
   compute, bounds prefill while experts stream.
 - **A8 against A16 (2026-11-18, RTX 5090, `ninfer_moe_experts_bench --suite placement --config 0
   --activations both`, VRAM records, uniform routing, 32 NVFP4 + 480 F3, cold-L2 graph replay,
@@ -1480,14 +1480,22 @@ overlap it. 16K is the default: within 7% of 32K at half the stall.
   prefill or not. The windows now borrow cache slots per windowed super-chunk; see "Transient
   streaming window (2026-11-15)".
 
-## A8 routed-expert prefill default (2026-11-19)
+## A8 routed-expert prefill (2026-11-19, opt-in)
 
-Prefill sub-chunks run the routed experts with A8 activations by default
-(`ForwardOptions::prefill_activation`, Engine `--expert-prefill-activation a8|a16`), with and
-without the R9700 helper; decode and verification rounds stay A16 with FP32 contributions. The
-user chose A8 on this evidence:
+Prefill sub-chunks can run the routed experts with A8 activations
+(`ForwardOptions::prefill_activation`, Engine `--expert-prefill-activation a8`), with and without
+the R9700 helper; decode and verification rounds stay A16 with FP32 contributions. A16 stays the
+default. A8 is measured faster (helper-on prefill 1.13x / 1.14x over A16 at 16K / 64K, below) but, with the helper on,
+the product configuration, it costs 0.7 points of top-1 (0.9550 against 0.9618) and 8% mean KL
+against A16 on the same build. The first panel, which led to approving A8, was more favourable;
+the re-run below is the evidence for keeping it opt-in. Open question: why the helper-on A8 path
+loses more top-1 than the 5090-only one (0.68 against 0.15 points), when both cards apply the
+same activation codec and contribution profile; the R9700's A8 grouped route
+(`moe_helper_experts`) is the place to look.
 
-- **Accuracy (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, 2,044 positions,
+Evidence:
+
+- **First panel (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, 2,044 positions,
   before the BF16 per-route contributions; helper doc §11.2).** A8 is as close to the study
   reference as A16: helper off, KL mean 0.01557 against 0.01683, top-1 0.9638 against 0.9604. Its
   pairwise distance from A16 (mean 0.0151, p99 0.192) exceeds the route floor (OFF prefill against

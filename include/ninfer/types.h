@@ -252,7 +252,7 @@ struct EngineOptions {
     std::optional<std::string> expert_helper_pci;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.
     std::optional<QsaSelectBudget> qsa_select_budget;
-    // qwen3.8-flash-next only; unset selects A8. Other targets reject a value.
+    // qwen3.8-flash-next only; unset selects A16. Other targets reject a value.
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
