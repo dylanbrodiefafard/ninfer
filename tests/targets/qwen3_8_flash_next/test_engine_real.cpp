@@ -402,7 +402,8 @@ void verify_parity(const Inputs& inputs) {
                 const std::array lanes{lane};
                 const std::array<std::int32_t, 1> valid{1};
                 const auto input = std::span<const std::int32_t>(chain).first(1);
-                static_cast<void>(program.forward().verify(lanes, input, 1, valid));
+                static_cast<void>(
+                    program.forward().verify(lanes, input, 1, valid, fn::RoundSchedule::Policy));
                 program.forward().commit_verify(valid);
                 program.state().pack_continuation(lane, after.data(), device.stream);
                 CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -424,7 +425,8 @@ void verify_parity(const Inputs& inputs) {
                 const std::array valid{width};
                 const auto input = std::span<const std::int32_t>(chain).subspan(
                     static_cast<std::size_t>(offset), static_cast<std::size_t>(width));
-                const auto actual = program.forward().verify(lanes, input, width, valid);
+                const auto actual =
+                    program.forward().verify(lanes, input, width, valid, fn::RoundSchedule::Policy);
                 std::vector<std::uint16_t> values(static_cast<std::size_t>(fn::kVocabRows) *
                                                   static_cast<std::size_t>(width));
                 CUDA_CHECK(cudaMemcpy(values.data(), actual.data, values.size() * sizeof(values[0]),
@@ -502,13 +504,16 @@ void verify_parity(const Inputs& inputs) {
                         } catch (const std::logic_error&) { rejected = true; }
                         require(rejected, "a shared-logit writer left a stale verify frame live");
                     };
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     static_cast<void>(program.finish_prompt(prefill_lane));
                     require_stale_rejected();
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     static_cast<void>(program.forward().score(prefill_lane, input.first(2)));
                     require_stale_rejected();
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     program.forward().commit_verify(valid);
                     require(program.state().committed(lane) == frontier + width,
                             "accepted verification has an incorrect frontier");
@@ -528,7 +533,8 @@ void verify_parity(const Inputs& inputs) {
                     };
                     for (std::int32_t count = 1; count < width; ++count) {
                         const std::array prefix_count{count};
-                        static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                        static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                                   fn::RoundSchedule::Policy));
                         program.forward().commit_verify(prefix_count);
                         program.state().pack_continuation(lane, after.data(), device.stream);
                         CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -536,8 +542,8 @@ void verify_parity(const Inputs& inputs) {
                         // A non-speculative teacher-forced same-width route has only this
                         // prefix available and commits all of it. Invalid future columns must
                         // not affect the accepted canonical image.
-                        static_cast<void>(
-                            program.forward().verify(lanes, input, width, prefix_count));
+                        static_cast<void>(program.forward().verify(
+                            lanes, input, width, prefix_count, fn::RoundSchedule::Policy));
                         program.forward().commit_verify(prefix_count);
                         program.state().pack_continuation(lane, committed.data(), device.stream);
                         CUDA_CHECK(cudaStreamSynchronize(device.stream));

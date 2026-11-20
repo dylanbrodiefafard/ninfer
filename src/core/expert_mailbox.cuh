@@ -17,14 +17,17 @@ __device__ inline std::uint64_t now_ns() {
 
 // The round's ingress line, host-written before either runtime's graph launches and constant
 // until both join. A polling or publishing leader reads it once (one mapped round trip) and
-// passes the values on.
+// passes the values on. `tokens` is the columns of the packet the view's ring carries this round
+// (expert_packet_tokens; 0 when the ring carries none).
 struct Ingress {
     std::uint64_t sequence;
     std::uint32_t tokens;
 };
 
-__device__ inline Ingress ingress(const ExpertWireLines& view) {
-    return {view.control->sequence, view.control->tokens};
+__device__ inline Ingress ingress(const ExpertMailboxView& view) {
+    const auto sequence = view.control->sequence;
+    const auto tokens = view.control->tokens, first = view.control->first_tokens;
+    return {sequence, expert_packet_tokens(view.ring, tokens, first)};
 }
 
 __device__ inline void fail(const ExpertWireLines& view, std::uint32_t layer,
@@ -96,7 +99,10 @@ __device__ inline void publish_request(const ExpertMailboxView& view, std::uint3
         header->layer          = layer;
         header->tokens         = round.tokens;
         header->compact_tokens = count;
-        const bool invalid     = count > round.tokens;
+        // A ring without a packet this round (tokens 0) cannot publish, nor can a packet wider
+        // than the ring's slots.
+        const bool invalid =
+            (count > round.tokens) | (round.tokens == 0) | (round.tokens > view.capacity);
         if (invalid) { fail(view, layer, ExpertWireError::Protocol); }
         header->status = (invalid || cancelled(view, round.sequence))
                              ? ExpertWireStatus::Failed
@@ -107,7 +113,7 @@ __device__ inline void publish_request(const ExpertMailboxView& view, std::uint3
 }
 
 // Leader only, after the sequence matched: the header must describe exactly this layer's Work
-// response for count compact tokens. Reads nothing but the header.
+// response of the ring's packet for count compact tokens. Reads nothing but the header.
 // Every field is loaded before any comparison (non-short-circuit &), so the loads issue together.
 __device__ inline bool response_matches(const ExpertWireHeader& header, std::uint32_t layer,
                                         std::uint32_t count, Ingress round) {

@@ -65,7 +65,7 @@ Required:
 Options:
   --sequences S        sequences in a raw token file (default 1)
   --mode MODE          prefill (default), split, decode-forced, bench, trace, lanes-check,
-                       lanes-bench, lanes-trace or dflash-acceptance
+                       lanes-bench, lanes-trace, dflash-acceptance or pipeline-check
   --logits WHICH       last (default) or all (prefill mode)
   --residuals          also dump the residual after every layer (prefill mode)
   --split K            split mode: prefill T-K tokens, then K single-token steps (default 8)
@@ -94,8 +94,12 @@ Options:
                        lanes-bench passes it as the Engine's --expert-prefill-activation
   --calib-counts PATH  CUDA-only cache warm-start '<i8' .npy [48,512] counts
                       helper mode uses its compiled profile; trace modes are CUDA-only
+  --helper-pipeline on|off
+                      with a helper, pipeline the rounds its policy admits as two lane halves
+                      (default on); pipeline-check compares on against unsplit rounds itself
   --kv-format F        QSA state format: nvfp4 (default) or bf16
-  --lanes L,..         lanes-check: batch sizes (default 2,4,12); lanes-bench: concurrencies
+  --lanes L,..         lanes-check and pipeline-check: batch sizes (default 2,4,12);
+                       lanes-bench: concurrencies
   --kv-capacity N      bench/lanes-bench: shared QSA pool tokens (default: every lane's context)
   --spec none|dflash   lanes-bench/lanes-trace: disabled (default) or native DFlash2
   --draft-tokens K     fixed K in [0,7]; lanes-bench also uses it as the adaptive ceiling
@@ -168,9 +172,10 @@ struct Options {
     bool lanes_bench_mode       = false;
     bool dflash_acceptance_mode = false;
     ninfer::SpeculativeOptions speculative{};
-    bool lanes_trace_mode = false;
-    std::int32_t bucket   = 128;
-    bool teacher          = false;
+    bool lanes_trace_mode    = false;
+    bool pipeline_check_mode = false;
+    std::int32_t bucket      = 128;
+    bool teacher             = false;
     std::vector<std::int32_t> prompt_lengths{1024, 4096, 16384};
     std::int32_t decode_tokens = 2048;
     bool profile_decode        = false;
@@ -198,6 +203,9 @@ struct Options {
     std::filesystem::path interleave_file;
     // lanes-bench: lane i's prompt is prompt index i + prompt_offset of the token stream.
     std::int32_t prompt_offset = 0;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    fn::HelperPipeline helper_pipeline = fn::HelperPipeline::Enabled;
+#endif
 };
 
 std::int32_t parse_int(std::string_view text, std::string_view flag) {
@@ -250,9 +258,11 @@ Options parse(std::span<char*> args) {
             const std::string_view mode = value();
             if (mode != "prefill" && mode != "split" && mode != "decode-forced" &&
                 mode != "bench" && mode != "trace" && mode != "lanes-check" &&
-                mode != "lanes-bench" && mode != "lanes-trace" && mode != "dflash-acceptance") {
+                mode != "lanes-bench" && mode != "lanes-trace" && mode != "dflash-acceptance" &&
+                mode != "pipeline-check") {
                 throw std::invalid_argument("--mode: prefill, split, bench, trace, lanes-check, "
-                                            "lanes-bench, lanes-trace or dflash-acceptance");
+                                            "lanes-bench, lanes-trace, dflash-acceptance or "
+                                            "pipeline-check");
             }
             options.split_mode             = mode == "split";
             options.decode_forced_mode     = mode == "decode-forced";
@@ -262,6 +272,7 @@ Options parse(std::span<char*> args) {
             options.lanes_bench_mode       = mode == "lanes-bench";
             options.dflash_acceptance_mode = mode == "dflash-acceptance";
             options.lanes_trace_mode       = mode == "lanes-trace";
+            options.pipeline_check_mode    = mode == "pipeline-check";
         } else if (flag == "--logits") {
             const std::string_view which = value();
             if (which != "last" && which != "all") {
@@ -288,6 +299,18 @@ Options parse(std::span<char*> args) {
             options.speculative.draft_tokens = static_cast<std::uint32_t>(parse_int(value(), flag));
         } else if (flag == "--adaptive-draft") {
             options.speculative.adaptive_draft = true;
+        } else if (flag == "--helper-pipeline") {
+            const std::string_view which = value();
+            if (which != "on" && which != "off") {
+                throw std::invalid_argument("--helper-pipeline: on or off");
+            }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            options.helper_pipeline =
+                which == "on" ? fn::HelperPipeline::Enabled : fn::HelperPipeline::Disabled;
+#else
+            throw std::invalid_argument(
+                "--helper-pipeline requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
         } else if (flag == "--expert-helper-pci") {
             options.expert_helper_pci = ninfer::normalize_helper_pci(value());
         } else if (flag == "--profile-decode") {
@@ -565,6 +588,9 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
         .expert_cache_bytes   = std::nullopt,
         .calib_counts         = calib_counts,
         .expert_helper_pci    = options.expert_helper_pci,
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        .helper_pipeline = options.helper_pipeline,
+#endif
     };
     if (options.expert_cache_mib >= 0) {
         program_options.expert_cache_bytes = static_cast<std::size_t>(options.expert_cache_mib)
@@ -1000,6 +1026,125 @@ struct LaneComparison {
         json << "]}";
     }
 };
+
+// pipeline-check: lane-split pipelining of helper verification rounds (helper_round_split.h).
+// For every batch size B of --lanes and chain width W in [1, max verify width] whose round the
+// helper's policy pipelines, lanes 0 .. B-1 prefill their prompts (lane i: tokens [i P, (i + 1) P
+// - W) of the stream, P the first --prompt-lengths value) and verify the next W stream tokens
+// three ways, back to back (verification leaves canonical state unchanged): pipelined (the
+// policy), unsplit (RoundSchedule::Whole), and each half alone, unsplit. A pipelined half computes
+// exactly what that half alone computes up to the head, which runs once over all T columns; the
+// report counts the columns bit-identical to the half alone (all of them where the head's and
+// the final hyper-connection read's routes coincide at T and at the half's width) and compares
+// the pipelined columns with the unsplit round's (KL(unsplit || pipelined), top-1), whose per-lane
+// arithmetic differs where an Op's route depends on T.
+int run_pipeline_check(const Options& options, std::span<const std::int32_t> stream_tokens) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (!options.expert_helper_pci) {
+        throw std::invalid_argument("pipeline-check needs --expert-helper-pci");
+    }
+    const std::int32_t prompt_tokens = options.prompt_lengths.front();
+    const std::int32_t lanes_max     = std::ranges::max(options.lane_counts);
+    if (std::ranges::min(options.lane_counts) < 1 || lanes_max > fn::kMaxLanes) {
+        throw std::invalid_argument("--lanes: batch sizes in [1, 12]");
+    }
+    if (static_cast<std::size_t>(prompt_tokens) * static_cast<std::size_t>(lanes_max) >
+        stream_tokens.size()) {
+        throw std::invalid_argument("pipeline-check: the token file holds too few prompts");
+    }
+    std::filesystem::create_directories(options.out);
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(options.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::Program program(model,
+                        program_options_for(options, std::max(prompt_tokens + 1, options.context),
+                                            fn::LogitColumns::Last, {}, lanes_max,
+                                            options.kv_capacity),
+                        device);
+    print_plan(program);
+    fn::Forward& forward = program.forward();
+    // The verify capacity: the DFlash2 chain width of the draft ceiling.
+    const std::int32_t widest =
+        options.speculative.backend == ninfer::SpeculativeBackend::None
+            ? 1
+            : static_cast<std::int32_t>(options.speculative.draft_tokens) + 1;
+    constexpr auto kVocab = static_cast<std::size_t>(fn::kVocabRows);
+    std::ofstream report(options.out / "pipeline_check.json");
+    report << std::setprecision(6) << "{\"prompt_tokens\": " << prompt_tokens
+           << ", \"shapes\": [\n";
+    bool first_shape  = true;
+    std::int64_t lost = 0;
+    for (const std::int32_t rows : options.lane_counts) {
+        for (std::int32_t width = 1; width <= widest; ++width) {
+            if (forward.round_split(rows, width) != fn::HelperRoundSplit::Halves) { continue; }
+            const std::int32_t prefix = prompt_tokens - width;
+            std::vector<fn::Lane> lanes;
+            std::vector<std::int32_t> chain;
+            for (std::int32_t i = 0; i < rows; ++i) {
+                const auto prompt = stream_tokens.subspan(
+                    static_cast<std::size_t>(i) * static_cast<std::size_t>(prompt_tokens),
+                    static_cast<std::size_t>(prompt_tokens));
+                lanes.push_back(open_greedy(program, prompt_tokens + 1));
+                static_cast<void>(prefill_prompt(program, lanes.back(),
+                                                 prompt.first(static_cast<std::size_t>(prefix))));
+                chain.insert(chain.end(), prompt.begin() + prefix, prompt.end());
+            }
+            const std::vector<std::int32_t> valid(static_cast<std::size_t>(rows), width);
+            const auto run = [&](std::span<const fn::Lane> subset,
+                                 std::span<const std::int32_t> tokens, fn::RoundSchedule schedule) {
+                const ninfer::Tensor logits = forward.verify(
+                    subset, tokens, width,
+                    std::span<const std::int32_t>(valid).first(subset.size()), schedule);
+                return download_bf16(logits, device.stream);
+            };
+            const std::vector<std::uint16_t> pipelined =
+                run(lanes, chain, fn::RoundSchedule::Policy);
+            const std::vector<std::uint16_t> whole = run(lanes, chain, fn::RoundSchedule::Whole);
+            const auto first_rows = static_cast<std::size_t>(fn::helper_first_half_rows(rows));
+            const auto columns    = static_cast<std::size_t>(width);
+            std::vector<std::uint16_t> halves;
+            for (const auto& [begin, count] :
+                 {std::pair{std::size_t{0}, first_rows},
+                  std::pair{first_rows, static_cast<std::size_t>(rows) - first_rows}}) {
+                const std::vector<std::uint16_t> part = run(
+                    std::span<const fn::Lane>(lanes).subspan(begin, count),
+                    std::span<const std::int32_t>(chain).subspan(begin * columns, count * columns),
+                    fn::RoundSchedule::Whole);
+                halves.insert(halves.end(), part.begin(), part.end());
+            }
+            LaneComparison versus_whole{.rows = rows * width};
+            std::int64_t identical  = 0;
+            const std::size_t total = static_cast<std::size_t>(rows) * columns;
+            for (std::size_t c = 0; c < total; ++c) {
+                const std::span<const std::uint16_t> p(pipelined.data() + c * kVocab, kVocab);
+                const std::span<const std::uint16_t> h(halves.data() + c * kVocab, kVocab);
+                const std::span<const std::uint16_t> w(whole.data() + c * kVocab, kVocab);
+                identical += std::ranges::equal(p, h) ? 1 : 0;
+                versus_whole.add(compare(w, p));
+            }
+            lost += static_cast<std::int64_t>(total) - identical;
+            std::cerr << "B=" << rows << " W=" << width << " (T=" << total
+                      << "): pipelined vs half alone " << identical << " / " << total
+                      << " columns bit-identical; pipelined vs unsplit ";
+            report << (first_shape ? "" : ",\n") << "  {\"lanes\": " << rows
+                   << ", \"width\": " << width << ", \"columns\": " << total
+                   << ", \"half_alone_identical_columns\": " << identical
+                   << ", \"pipelined_vs_unsplit\": ";
+            versus_whole.report(std::cerr, report);
+            report << "}";
+            first_shape = false;
+            for (const fn::Lane lane : lanes) { program.close_lane(lane); }
+        }
+    }
+    report << "\n], \"columns_differing_from_half_alone\": " << lost << "}\n";
+    return 0;
+#else
+    static_cast<void>(options);
+    static_cast<void>(stream_tokens);
+    throw std::invalid_argument(
+        "pipeline-check requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
+}
 
 // lanes-check: per-lane correctness of lane-batched decode. Lane i's prompt is tokens [i P,
 // (i + 1) P) of the token stream (P = the first --prompt-lengths value). Each lane is first run
@@ -1466,6 +1611,7 @@ int run(const Options& options) {
     if (options.lanes_bench_mode) { return run_lanes_bench(options, all_tokens); }
     if (options.dflash_acceptance_mode) { return run_dflash_acceptance(options, token_file); }
     if (options.lanes_trace_mode) { return run_lanes_trace(options, all_tokens); }
+    if (options.pipeline_check_mode) { return run_pipeline_check(options, all_tokens); }
     if (options.trace_mode) { return run_trace(options, all_tokens); }
     const auto length =
         static_cast<std::int32_t>(all_tokens.size() / static_cast<std::size_t>(sequences));

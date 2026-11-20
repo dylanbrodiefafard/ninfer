@@ -106,18 +106,19 @@ constexpr std::uint32_t import_blocks(std::uint32_t tokens) {
 }
 
 // Leader only, after the request sequence matched: the compact count of a header that describes
-// exactly this layer's request for the round's shape, or nullopt. The system acquire fence makes
+// exactly this layer's request for the packet the view's ring carries this round (`packet`
+// columns, expert_packet_tokens, which the graph's `tokens` must equal), or nullopt. The system acquire fence makes
 // the matching relaxed sequence load the acquire, so the header and payload reads that follow
 // observe the CUDA writer's stores. Every field is loaded before any comparison.
 __device__ std::optional<std::uint32_t> request_compact(const ExpertWireHeader& header,
                                                         std::uint32_t layer, std::uint32_t tokens,
-                                                        std::uint32_t round) {
+                                                        std::uint32_t packet) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const auto version = header.version, at = header.layer, shape = header.tokens,
                compact = header.compact_tokens;
     const auto status  = header.status;
     const bool matches = (version == kExpertWireVersion) & (at == layer) & (shape == tokens) &
-                         (shape == round) & (compact <= tokens) &
+                         (shape == packet) & (compact <= tokens) &
                          (status == (compact == 0 ? ExpertWireStatus::Skip : ExpertWireStatus::Work));
     return matches ? std::optional<std::uint32_t>(compact) : std::nullopt;
 }
@@ -138,8 +139,9 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
                                          std::uint32_t* count, std::uint64_t* publication,
                                          std::uint32_t tokens, std::uint64_t deadline_ticks) {
     const std::uint64_t sequence = view.control->sequence;
-    const std::uint32_t round    = view.control->tokens;
-    const auto start             = static_cast<std::uint64_t>(wall_clock64());
+    const std::uint32_t packet =
+        expert_packet_tokens(view.ring, view.control->tokens, view.control->first_tokens);
+    const auto start = static_cast<std::uint64_t>(wall_clock64());
     auto* header                 = view.slots[layer].request;
     std::optional<std::uint32_t> n;
     for (;;) {
@@ -149,7 +151,7 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
         // is staged Failed, so the Op consumes nothing of a stopping round.
         if (stop) { break; }
         if (seen == sequence) {
-            n = request_compact(*header, layer, tokens, round);
+            n = request_compact(*header, layer, tokens, packet);
             if (!n) { fail(view, layer, ExpertWireError::Protocol); }
             break;
         }
@@ -200,12 +202,13 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
 __device__ std::uint32_t observe_request(const ExpertMailboxView& view, std::uint32_t layer,
                                          std::uint32_t tokens) {
     const std::uint64_t sequence = view.control->sequence;
-    const std::uint32_t round    = view.control->tokens;
-    auto* header                 = view.slots[layer].request;
+    const std::uint32_t packet =
+        expert_packet_tokens(view.ring, view.control->tokens, view.control->first_tokens);
+    auto* header = view.slots[layer].request;
     for (;;) {
         const auto seen = relaxed(&header->sequence);
         const bool stop = cancelled(view, sequence);
-        if (seen == sequence) { return request_compact(*header, layer, tokens, round).value_or(0); }
+        if (seen == sequence) { return request_compact(*header, layer, tokens, packet).value_or(0); }
         if (stop) { return 0; }
         __builtin_amdgcn_s_sleep(1);
     }

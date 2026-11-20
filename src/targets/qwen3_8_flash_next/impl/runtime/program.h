@@ -72,6 +72,11 @@ struct ProgramOptions {
     // builds reject a supplied PCI address before allocating lane state; nullopt preserves the
     // ordinary path.
     std::optional<std::string> expert_helper_pci;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // With a helper, whether decode and verification rounds the policy admits run as two
+    // pipelined halves (helper_round_split.h). Disabled serves the unsplit comparison.
+    HelperPipeline helper_pipeline = HelperPipeline::Enabled;
+#endif
 };
 
 // Throws std::invalid_argument for unsupported backend, chain or proposal-head options.

@@ -160,44 +160,47 @@ void Forward::prepare_verify(std::span<const std::int32_t> lanes,
 }
 
 Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std::int32_t> tokens,
-                       std::int32_t width, std::span<const std::int32_t> valid_columns) {
+                       std::int32_t width, std::span<const std::int32_t> valid_columns,
+                       RoundSchedule schedule) {
     prepare_verify(lanes, tokens, width, valid_columns);
+    const auto rows = static_cast<std::int32_t>(lanes.size());
+    const HelperRoundSplit split =
+        schedule == RoundSchedule::Whole ? HelperRoundSplit::Whole : round_split(rows, width);
     auto& ingress = *static_cast<VerifyIngress*>(verify_ingress_staging_.value().data());
     state_.order_after_gdn_writes(stream_);
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) {
-            static_cast<void>(helper_->begin_round(static_cast<std::uint32_t>(tokens.size())));
-        }
+        if (helper_) { static_cast<void>(helper_->begin_round(rows, width, split)); }
 #endif
         CUDA_CHECK(cudaMemcpyAsync(verify_.ingress.data, &ingress, sizeof(ingress),
                                    cudaMemcpyHostToDevice, stream_));
         const Tensor canonical_ple = state_.ple_history();
         CUDA_CHECK(cudaMemcpyAsync(verify_.ple_states.data, canonical_ple.data,
                                    canonical_ple.bytes(), cudaMemcpyDeviceToDevice, stream_));
-        feature_offset_  = 0;
-        feature_columns_ = width * static_cast<std::int32_t>(lanes.size());
-        const std::array batch{verify_batch(width, static_cast<std::int32_t>(lanes.size()))};
-        const SubChunk& chunk = batch.front();
-        Tensor embedded       = columns(chunk_.block_input, kHidden, chunk.tokens());
+        feature_offset_      = 0;
+        feature_columns_     = width * static_cast<std::int32_t>(lanes.size());
+        const SubChunk chunk = verify_batch(width, rows);
+        Tensor embedded      = columns(chunk_.block_input, kHidden, chunk.tokens());
         ops::embedding(chunk.token_ids, model_.embedding, embedded, stream_);
         Tensor residual = residual_columns(chunk);
         ops::hyper_connection_broadcast(embedded, residual, stream_);
-        enqueue_layer_loop(batch, false, RowSource::Resident, {}, nullptr, 0, kPleLayer);
+        enqueue_layer_loop(enqueue_round_chunks(chunk, split), false, RowSource::Resident, {},
+                           nullptr, 0, kPleLayer);
 
         // Layer zero needs no n-gram rows. Its device work overlaps the host's gather; histories
         // are copied before drafting so rejected columns never advance the committed raw-token
         // history.
         const auto gather_start = std::chrono::steady_clock::now();
-        auto rows =
+        auto ngram_rows =
             std::span<std::uint8_t>(static_cast<std::uint8_t*>(decode_rows_.data()),
                                     tokens.size() * static_cast<std::size_t>(kNgramTokenBytes));
-        feeder_.gather_proposals(lanes, tokens, width, rows);
+        feeder_.gather_proposals(lanes, tokens, width, ngram_rows);
         last_gather_seconds_ =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - gather_start).count();
-        CUDA_CHECK(cudaMemcpyAsync(chunk_.ple_rows.data, rows.data(), rows.size(),
+        CUDA_CHECK(cudaMemcpyAsync(chunk_.ple_rows.data, ngram_rows.data(), ngram_rows.size(),
                                    cudaMemcpyHostToDevice, stream_));
-        enqueue_layer_loop(batch, false, RowSource::Resident, {}, nullptr, kPleLayer, kLayers);
+        enqueue_layer_loop(enqueue_round_chunks(chunk, split), false, RowSource::Resident, {},
+                           nullptr, kPleLayer, kLayers);
         head(0, chunk.tokens());
         enqueue_round_cache_counts();
         CUDA_CHECK(cudaStreamSynchronize(stream_));

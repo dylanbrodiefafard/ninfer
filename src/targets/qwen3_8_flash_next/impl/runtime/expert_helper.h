@@ -2,7 +2,10 @@
 
 #include "core/expert_mailbox.h"
 #include "runtime/expert_helper_placement.h"
+#include "runtime/helper_round_split.h"
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <string_view>
 
@@ -19,15 +22,43 @@ struct ExpertHelperMemory {
     std::array<std::int32_t, 2> record_counts{};
 };
 
-struct ExpertHelperCudaView {
+// The 5090 panels of one decode ring's packets, all for the ring's packet capacity C: an unsplit
+// round uses the primary ring's, the halves of a pipelined round one ring each (first half on the
+// primary ring). Compact VRAM sources: partition writes compact_*, then core owns the guarded
+// mapped copy; the local and the landed remote FP32 partials feed the join.
+struct ExpertRoundPanels {
     ExpertMailboxView mailbox;
+    float* local_partial;
+    float* remote_partial;
+    std::uint16_t* compact_x;
+    std::int32_t* compact_ids;
+    float* compact_weights;
+    std::int32_t* compact_map;
+    std::uint32_t* compact_count;
+    // Pipelined halves only (null without a split ring). The MoE hyper-connection write scales
+    // FP32 [4,C], which the half's deferred join reads after the other half's mixer has rewritten
+    // the shared ones, and the half's round inputs copied out of the round's ingress into
+    // 16-byte-aligned storage (the QSA and route Ops require aligned bases; rope requires
+    // axis-major [C_h,3] positions): lanes, valid columns and PLE snapshot slots I32 [12], slots
+    // I32 [C], QSA positions I32 [3C] and rope positions I32 [3C].
+    float* write_scale;
+    std::int32_t* lanes;
+    std::int32_t* valid_columns;
+    std::int32_t* ple_snapshot_slots;
+    std::int32_t* slots;
+    std::int32_t* qsa_positions;
+    std::int32_t* rope_positions;
+};
+
+struct ExpertHelperCudaView {
+    // Indexed by ExpertDecodeRing; the split ring's panels exist only with HelperPipeline::Enabled
+    // and at least one pipelined round shape.
+    std::array<ExpertRoundPanels, 2> rounds;
     // Layer-major U32[48,16] device bitsets. local_eligibility is P union T and selects the routes
     // the 5090 computes; admission_eligibility is the F3 records of T, the only records its cache
     // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped).
     const std::uint32_t* local_eligibility;
     const std::uint32_t* admission_eligibility;
-    float* local_partial;
-    float* remote_partial;
     // Prefill link panels, all for `prefill_tokens` columns. The sub-chunk's activation codes and
     // scales (A8 only), its helper route planes, the landing buffer of the helper's BF16
     // partial and two rings (indexed by request parity) of the FP32 local partial and the
@@ -40,12 +71,6 @@ struct ExpertHelperCudaView {
     std::uint16_t* prefill_remote;
     std::array<float*, kExpertPrefillRing> prefill_partial;
     std::array<float*, kExpertPrefillRing> prefill_write_scale;
-    // Compact VRAM sources: partition writes these, then core owns the guarded mapped copy.
-    std::uint16_t* compact_x;
-    std::int32_t* compact_ids;
-    float* compact_weights;
-    std::int32_t* compact_map;
-    std::uint32_t* compact_count;
 };
 
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
@@ -55,20 +80,30 @@ inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 // packed columns per request of the widest round, in [1, kDflashWidth]: the DFlash2 chain width
 // K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP stream owners and the
 // LoadedModel outlive it. Destruction cancels/joins before destroying graphs or any GPU storage.
-// Internal activation is startup-only; flag-off construction never calls this class.
+// Internal activation is startup-only; flag-off construction never calls this class. The helper
+// owns the round-split policy (round_split), so the CUDA graphs Forward captures and the HIP graph
+// a round launches always agree on it.
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
     ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
                  std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                 std::uint32_t prefill_tokens, void* cuda_stream, std::size_t primary_flex_slots);
+                 std::uint32_t prefill_tokens, HelperPipeline pipeline, void* cuda_stream,
+                 std::size_t primary_flex_slots);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
     // CUDA panel bytes for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens]
-    // columns and prefill requests of prefill_tokens.
+    // columns, the second halves of pipelined rounds of up to split_tokens in
+    // [0, kExpertMailboxMaxTokens] columns (0: no pipelined round) and prefill requests of
+    // prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
+                                                       std::uint32_t split_tokens,
                                                        std::uint32_t prefill_tokens);
+    // Columns of the widest second half among the round shapes (batch in [1, lanes], width in
+    // [1, round_width]) the policy pipelines: the split ring's capacity, 0 when none qualifies.
+    [[nodiscard]] static std::uint32_t split_capacity(HelperPipeline pipeline, std::int32_t lanes,
+                                                      std::int32_t round_width);
     // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
     // lanes outside [1, kMaxLanes] or round_width outside [1, kDflashWidth].
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
@@ -76,9 +111,15 @@ public:
     [[nodiscard]] const ExpertHelperPlacement& placement() const noexcept;
     [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;
     [[nodiscard]] ExpertHelperMemory memory() const noexcept;
-    // No CPU per-layer work. begin launches the pre-instantiated 48-layer HIP graph before CUDA A.
-    // finish joins both streams and reports any first error before callers may license output.
-    [[nodiscard]] std::uint64_t begin_round(std::uint32_t tokens);
+    // The split this Program's policy selects for a round of `rows` rows of `width` columns.
+    [[nodiscard]] HelperRoundSplit round_split(std::int32_t rows,
+                                               std::int32_t width) const noexcept;
+    // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
+    // layer programs, or 96 for a pipelined round: each layer's first half, then its second)
+    // before CUDA A; a Halves split must be one round_split selects. finish joins both streams and
+    // reports any first error before callers may license output.
+    [[nodiscard]] std::uint64_t begin_round(std::int32_t rows, std::int32_t width,
+                                            HelperRoundSplit split);
     void finish_round();
     // Prefill round of `requests` requests, one per layer and sub-chunk in publication order.
     // submit_prefill enqueues, on the CUDA stream, the DMA of the sub-chunk's planes and the

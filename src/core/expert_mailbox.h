@@ -11,23 +11,34 @@ namespace ninfer {
 class ExpertMailbox {
 public:
     // CUDA context and the selected HIP context must already exist. No expert-store registration.
-    // capacity is the decode round's token capacity in [1,48]; prefill_capacity is the token
-    // capacity of one prefill ring entry (0: no prefill ring).
-    ExpertMailbox(std::uint32_t capacity, std::uint32_t prefill_capacity);
+    // capacity is the primary decode ring's packet capacity in [1,96] (the widest round);
+    // split_capacity is the split ring's, in [0,96] (0: no split ring, every round is unsplit);
+    // prefill_capacity is the token capacity of one prefill ring entry (0: no prefill ring).
+    ExpertMailbox(std::uint32_t capacity, std::uint32_t split_capacity,
+                  std::uint32_t prefill_capacity);
     ~ExpertMailbox();
     ExpertMailbox(const ExpertMailbox&)            = delete;
     ExpertMailbox& operator=(const ExpertMailbox&) = delete;
-    [[nodiscard]] ExpertMailboxView cuda_view() const noexcept;
-    [[nodiscard]] ExpertMailboxView hip_view() const noexcept;
+    // The split ring's views exist only with a split ring (std::logic_error otherwise).
+    [[nodiscard]] ExpertMailboxView cuda_view(ExpertDecodeRing ring) const;
+    [[nodiscard]] ExpertMailboxView hip_view(ExpertDecodeRing ring) const;
     [[nodiscard]] ExpertPrefillView cuda_prefill_view() const noexcept;
     [[nodiscard]] ExpertPrefillView hip_prefill_view() const noexcept;
     [[nodiscard]] std::size_t bytes() const noexcept;
+    // The split ring's packet capacity; 0 when the mailbox has no split ring.
+    [[nodiscard]] std::uint32_t split_capacity() const noexcept;
     [[nodiscard]] static std::size_t allocation_bytes(std::uint32_t capacity,
+                                                      std::uint32_t split_capacity,
                                                       std::uint32_t prefill_capacity);
-    // Single host owner, idle boundary only; flags are never reset. Stream owners must outlive
-    // this mailbox. GPU submissions follow begin; finish joins both before slot/ingress reuse.
-    [[nodiscard]] std::uint64_t begin(std::uint32_t tokens, void* cuda_stream,
-                                      const HipStream& hip_stream);
+    // Decode round of `tokens` packed columns. first_tokens 0 sends every layer's request on the
+    // primary ring (tokens <= capacity); otherwise the round is split, the primary ring carrying
+    // packets of first_tokens columns and the split ring packets of tokens - first_tokens columns
+    // (each within its ring's capacity), and the round completes when both rings' 48 responses
+    // are published. Single host owner, idle boundary only; flags are never reset. Stream owners
+    // must outlive this mailbox. GPU submissions follow begin; finish joins both before
+    // slot/ingress reuse.
+    [[nodiscard]] std::uint64_t begin(std::uint32_t tokens, std::uint32_t first_tokens,
+                                      void* cuda_stream, const HipStream& hip_stream);
     // Prefill round of `requests` ring requests (one per layer and sub-chunk, in publication
     // order), under the 300 s round deadline; otherwise as begin. Requires a prefill ring.
     [[nodiscard]] std::uint64_t begin_prefill(std::uint32_t requests, void* cuda_stream,
@@ -52,21 +63,25 @@ private:
 };
 
 // Startup-only exact nonce exchange qualifying both aliases, payload directions and 64-bit
-// sequence atomics before graph capture/readiness. Leaves the mailbox idle; failures poison it.
+// sequence atomics before graph capture/readiness, on the primary ring and, when present, on both
+// rings of a split round. Leaves the mailbox idle; failures poison it.
 void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream, const HipStream& hip_stream);
 
-// Capturable raw transfers. These own no expert semantics. Input/output are CUDA VRAM planes.
-// Publish is one CTA and uses the current ingress sequence. Acquire spreads the response copy
-// over ceil(capacity / 4) CTAs of four columns, each acquiring the sequence before it reads; it
-// skips N=0 without polling/reading a response.
+// Capturable raw transfers on the ring `view` names. These own no expert semantics. Input/output
+// are CUDA VRAM planes. Publish is one CTA and uses the current ingress sequence; the packet's
+// columns follow from the ingress line and the view's ring (expert_packet_tokens), and a ring
+// without a packet this round publishes a Failed header. Acquire spreads the response copy over
+// ceil(capacity / 4) CTAs of four columns, each acquiring the sequence before it reads; it skips
+// N=0 without polling/reading a response.
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
                                  const void* ids, const void* weights, const std::uint32_t* count,
                                  void* stream);
 void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
                                  const std::uint32_t* count, void* partial, void* stream);
 
-// HIP side of a round, in stream order per layer L: expert_mailbox_hip_import(L) acquires request
-// L into caller-owned VRAM staging (x, ids and weights planes; count is always zero on SKIP/error,
+// HIP side of a round, in stream order per layer L and ring: expert_mailbox_hip_import(L) acquires
+// request L of the view's ring, whose packet must have `tokens` columns, into caller-owned VRAM
+// staging (x, ids and weights planes; count is always zero on SKIP/error,
 // and downstream Op kernels must consume it) and stages response L, its header fields and, in the
 // caller-owned VRAM word *publication, the round sequence. The helper Op then writes rows
 // [0, count) of response L in place through the slot's HIP partial alias and, as its completion

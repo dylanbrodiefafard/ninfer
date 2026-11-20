@@ -21,6 +21,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/expert_route_profile.h"
+#include "runtime/helper_round_split.h"
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper.h"
@@ -347,6 +348,10 @@ public:
                                      DecodeExecution execution       = DecodeExecution::Graph,
                                      const ForwardObserver* observer = nullptr);
 
+    // The split the helper's policy selects for a round of `rows` rows of `width` columns (Whole
+    // without a helper).
+    [[nodiscard]] HelperRoundSplit round_split(std::int32_t rows,
+                                               std::int32_t width) const noexcept;
     /**
      * Evaluates packed chain inputs [width, lanes.size()] without committing their GDN, PLE,
      * n-gram histories or logical frontiers. Requires distinct open lanes, width in
@@ -354,11 +359,14 @@ public:
      * QSA capacity. Invalid-tail tokens must still be valid vocabulary IDs. Provisional QSA slots
      * beyond the frontier are overwritten by subsequent execution. The returned vocabulary logits
      * cover every physical column and are valid until the next forward call; invalid tails are
-     * unspecified. Synchronizes the stream. Recording buffers belong to this Forward.
+     * unspecified. Synchronizes the stream. Recording buffers belong to this Forward. `schedule`
+     * Whole runs the round unsplit even where the helper's policy would pipeline it, for the
+     * pipelined-versus-unsplit qualification.
      */
     [[nodiscard]] Tensor verify(std::span<const std::int32_t> lanes,
                                 std::span<const std::int32_t> tokens, std::int32_t width,
-                                std::span<const std::int32_t> valid_columns);
+                                std::span<const std::int32_t> valid_columns,
+                                RoundSchedule schedule);
 
     // Commits each row's prefix of the most recent verify() call, before any other forward.
     // Counts in [0,valid_columns[b]] are authoritative Engine publication counts. Zero is a
@@ -507,6 +515,13 @@ private:
         StateMode state_mode = StateMode::Commit;
         Tensor valid_columns;      // I32 [B], recording only.
         Tensor ple_snapshot_slots; // I32 [B], recording only.
+        // A half of a pipelined helper round (enqueue_round_chunks): its index (0 first, 1
+        // second; -1 for any other chunk), first row within the round, and the round's rows.
+        // `offset` is then its first column in the round, and its input tensors are aligned
+        // copies in the half's ExpertRoundPanels.
+        std::int32_t half       = -1;
+        std::int32_t row_offset = 0;
+        std::int32_t round_rows = 0;
 
         [[nodiscard]] std::int32_t tokens() const noexcept { return width * rows; }
     };
@@ -687,11 +702,21 @@ private:
     // part is uploaded; `streamed` routes the MoE blocks through the windows.
     void enqueue_layers(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                         std::span<const std::int32_t> next_tokens, const ForwardObserver* observer);
-    // enqueue_layers' 48 layers over `chunks`, between the window borrow and return.
+    // enqueue_layers' 48 layers over `chunks`, between the window borrow and return. The two
+    // halves of a pipelined round run skewed across layers (helper_round_split.h): each half's
+    // layer l follows its own layer-l-1 join, and the order is A's join of l-1, A's layer l through
+    // its local experts, B's join of l-1, B's layer l, so the 5090 runs one half's layer while the
+    // R9700 runs the other half's experts; both halves are joined after past_layer - 1.
     void enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                             std::span<const std::int32_t> next_tokens,
                             const ForwardObserver* observer, std::int32_t first_layer = 0,
                             std::int32_t past_layer = kLayers);
+    // The chunks a round's layer loop runs: `whole` itself, or with HelperRoundSplit::Halves its
+    // two halves, whose inputs this enqueues on the stream as copies from `whole`'s into the
+    // halves' aligned panels. Call before each enqueue_layer_loop over them (a copy, not a view:
+    // the QSA and route Ops need 16-byte-aligned bases and rope axis-major [T_h,3] positions).
+    [[nodiscard]] std::vector<SubChunk> enqueue_round_chunks(const SubChunk& whole,
+                                                             HelperRoundSplit split);
     // The super-chunk residual's columns of `chunk`: BF16 [2560,4,T].
     [[nodiscard]] Tensor residual_columns(const SubChunk& chunk) const;
     void gdn_mixer(std::int32_t layer, const SubChunk& chunk);
@@ -708,6 +733,11 @@ private:
     // Collects request `request`'s helper partial, joins it with the local partial moe left in the
     // request's ring entry and injects the MoE output into the residual.
     void moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request);
+    // Acquires the helper response of a helper round's `chunk` at `layer` from the chunk's ring,
+    // joins it with the local partial and injects the MoE output into the residual; moe calls it
+    // directly for an unsplit round and enqueue_layer_loop after the other half for a pipelined
+    // one.
+    void moe_join_round(std::int32_t layer, const SubChunk& chunk);
 #endif
     [[nodiscard]] bool windowed(std::int32_t tokens) const noexcept;
     // borrow_windows lends 2 window_slots_ consecutive F3 slots out of the cache, starting at the

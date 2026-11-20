@@ -44,6 +44,13 @@ std::size_t stride(std::uint32_t capacity) {
 
 std::size_t align128(std::size_t n) { return (n + 127) / 128 * 128; }
 
+std::size_t ring_index(ExpertDecodeRing ring, std::uint32_t split_capacity) {
+    if (ring == ExpertDecodeRing::Split && split_capacity == 0) {
+        throw std::logic_error("expert mailbox has no split ring");
+    }
+    return static_cast<std::size_t>(ring);
+}
+
 // Prefill ring entry: request and response headers, then the planes in this order, each
 // 128-byte aligned.
 constexpr std::array<std::size_t, 5> kPrefillPlaneBytes = {
@@ -64,11 +71,16 @@ std::size_t prefill_stride(std::uint32_t capacity) {
     return 256 + prefill_plane_offsets(capacity).back();
 }
 
-std::size_t decode_bytes(std::uint32_t capacity) {
-    return 512 + kExpertMailboxLayers * stride(capacity);
+// Lines, then the primary ring's 48 slots, then the split ring's (none when split is 0).
+std::size_t ring_bytes(std::uint32_t capacity) {
+    return capacity == 0 ? 0 : kExpertMailboxLayers * stride(capacity);
 }
 
-ExpertPrefillView prefill_view_at(void* base, std::uint32_t capacity, std::uint32_t prefill) {
+std::size_t decode_bytes(std::uint32_t capacity, std::uint32_t split) {
+    return 512 + ring_bytes(capacity) + ring_bytes(split);
+}
+
+ExpertPrefillView prefill_view_at(void* base, std::size_t decode, std::uint32_t prefill) {
     auto* p = static_cast<std::byte*>(base);
     ExpertPrefillView result{};
     result.control      = reinterpret_cast<ExpertWireControl*>(p);
@@ -79,7 +91,7 @@ ExpertPrefillView prefill_view_at(void* base, std::uint32_t capacity, std::uint3
     if (prefill == 0) { return result; }
     const auto offsets = prefill_plane_offsets(prefill);
     for (std::uint32_t i = 0; i < kExpertPrefillRing; ++i) {
-        auto* entry     = p + decode_bytes(capacity) + i * prefill_stride(prefill);
+        auto* entry     = p + decode + i * prefill_stride(prefill);
         auto* planes    = entry + 256;
         result.slots[i] = {.request     = reinterpret_cast<ExpertWireHeader*>(entry),
                            .response    = reinterpret_cast<ExpertWireHeader*>(entry + 128),
@@ -92,26 +104,34 @@ ExpertPrefillView prefill_view_at(void* base, std::uint32_t capacity, std::uint3
     return result;
 }
 
-ExpertMailboxView view_at(void* base, std::uint32_t capacity) {
+// The view of `ring` in a mailbox whose primary ring has `capacity` columns per slot and whose
+// split ring has `split` (the split ring's view needs a nonzero `split`).
+ExpertMailboxView view_at(void* base, std::uint32_t capacity, std::uint32_t split,
+                          ExpertDecodeRing ring) {
     auto* p = static_cast<std::byte*>(base);
     ExpertMailboxView result{};
     result.control      = reinterpret_cast<ExpertWireControl*>(p);
     result.cancellation = reinterpret_cast<ExpertWireCancellation*>(p + 128);
     result.failure      = reinterpret_cast<ExpertWireFailure*>(p + 256);
     result.peer_failure = reinterpret_cast<ExpertWireFailure*>(p + 384);
-    result.capacity     = capacity;
+    result.ring         = ring;
+    const bool primary  = ring == ExpertDecodeRing::Primary;
+    const auto columns  = primary ? capacity : split;
+    result.capacity     = columns;
+    auto* const first   = p + 512 + (primary ? 0 : ring_bytes(capacity));
     const auto aligned  = [](std::size_t n) { return (n + 127) / 128 * 128; };
+    const auto ids      = 256 + aligned(columns * kExpertActivationBytes);
+    const auto weights  = ids + aligned(std::size_t{columns} * 40);
+    const auto partial  = weights + aligned(std::size_t{columns} * 40);
     for (std::uint32_t i = 0; i < kExpertMailboxLayers; ++i) {
-        auto* slot      = p + 512 + i * stride(capacity);
+        auto* slot      = first + i * stride(columns);
         result.slots[i] = {
             .request     = reinterpret_cast<ExpertWireHeader*>(slot),
             .response    = reinterpret_cast<ExpertWireHeader*>(slot + 128),
             .activations = slot + 256,
-            .ids         = slot + 256 + aligned(capacity * kExpertActivationBytes),
-            .weights     = slot + 256 + aligned(capacity * kExpertActivationBytes) +
-                           aligned(std::size_t{capacity} * 40),
-            .partial     = slot + 256 + aligned(capacity * kExpertActivationBytes) +
-                           2 * aligned(std::size_t{capacity} * 40),
+            .ids         = slot + ids,
+            .weights     = slot + weights,
+            .partial     = slot + partial,
         };
     }
     return result;
@@ -137,19 +157,22 @@ struct CudaMappedMemory {
 } // namespace
 
 struct ExpertMailbox::Impl {
-    std::uint32_t capacity, prefill_capacity;
+    std::uint32_t capacity, split_capacity, prefill_capacity;
     std::size_t bytes;
     CudaMappedMemory storage;
     HipHostRegistration registration;
-    ExpertMailboxView host, cuda, hip;
+    // Indexed by ExpertDecodeRing; the split ring's entries are unused without a split ring.
+    std::array<ExpertMailboxView, 2> host{}, cuda{}, hip{};
     ExpertPrefillView host_prefill, cuda_prefill, hip_prefill;
     // Requests of the active prefill round; 0 for a decode round.
     std::uint32_t prefill_requests = 0;
-    cudaStream_t cuda_stream       = nullptr;
-    const HipStream* hip_stream    = nullptr;
-    bool active                    = false;
-    bool drained                   = true;
-    bool host_cancel_requested     = false;
+    // Decode rings the active decode round publishes on: 1 (unsplit) or 2 (split).
+    std::uint32_t round_rings   = 1;
+    cudaStream_t cuda_stream    = nullptr;
+    const HipStream* hip_stream = nullptr;
+    bool active                 = false;
+    bool drained                = true;
+    bool host_cancel_requested  = false;
     ExpertWireFailure host_failure{.code = ExpertWireError::None, .side = ExpertWireSide::Host};
     std::mutex mutex;
     std::condition_variable_any wake;
@@ -159,17 +182,30 @@ struct ExpertMailbox::Impl {
     // Nonzero high word makes the startup exchange qualify the complete 64-bit sequence.
     std::uint64_t sequence = std::uint64_t{1} << 32;
 
-    Impl(std::uint32_t cap, std::uint32_t prefill)
-        : capacity(cap), prefill_capacity(prefill), bytes(allocation_bytes(cap, prefill)),
-          storage(bytes), registration(storage.host, bytes), host(view_at(storage.host, cap)),
-          hip(view_at(registration.alias(), cap)),
-          host_prefill(prefill_view_at(storage.host, cap, prefill)),
-          hip_prefill(prefill_view_at(registration.alias(), cap, prefill)) {
+    Impl(std::uint32_t cap, std::uint32_t split, std::uint32_t prefill)
+        : capacity(cap), split_capacity(split), prefill_capacity(prefill),
+          bytes(allocation_bytes(cap, split, prefill)), storage(bytes),
+          registration(storage.host, bytes),
+          host_prefill(prefill_view_at(storage.host, decode_bytes(cap, split), prefill)),
+          hip_prefill(prefill_view_at(registration.alias(), decode_bytes(cap, split), prefill)) {
         void* alias = nullptr;
         check(cudaHostGetDevicePointer(&alias, storage.host, 0), "CUDA alias");
-        cuda         = view_at(alias, cap);
-        cuda_prefill = prefill_view_at(alias, cap, prefill);
-        std::swap(hip.failure, hip.peer_failure);
+        for (const auto ring : {ExpertDecodeRing::Primary, ExpertDecodeRing::Split}) {
+            const auto r = static_cast<std::size_t>(ring);
+            if (ring == ExpertDecodeRing::Split && split == 0) { continue; }
+            host[r] = view_at(storage.host, cap, split, ring);
+            cuda[r] = view_at(alias, cap, split, ring);
+            hip[r]  = view_at(registration.alias(), cap, split, ring);
+            std::swap(hip[r].failure, hip[r].peer_failure);
+            for (std::uint32_t i = 0; i < kExpertMailboxLayers; ++i) {
+                for (auto* view : {&cuda[r], &hip[r]}) {
+                    view->slots[i].host_activations = host[r].slots[i].activations;
+                    view->slots[i].host_ids         = host[r].slots[i].ids;
+                    view->slots[i].host_weights     = host[r].slots[i].weights;
+                }
+            }
+        }
+        cuda_prefill = prefill_view_at(alias, decode_bytes(cap, split), prefill);
         std::swap(hip_prefill.failure, hip_prefill.peer_failure);
         for (std::uint32_t i = 0; prefill != 0 && i < kExpertPrefillRing; ++i) {
             for (auto* view : {&cuda_prefill, &hip_prefill}) {
@@ -178,13 +214,6 @@ struct ExpertMailbox::Impl {
                 view->slots[i].host_ids         = host_prefill.slots[i].ids;
                 view->slots[i].host_weights     = host_prefill.slots[i].weights;
                 view->slots[i].host_result      = host_prefill.slots[i].result;
-            }
-        }
-        for (std::uint32_t i = 0; i < kExpertMailboxLayers; ++i) {
-            for (auto* view : {&cuda, &hip}) {
-                view->slots[i].host_activations = host.slots[i].activations;
-                view->slots[i].host_ids         = host.slots[i].ids;
-                view->slots[i].host_weights     = host.slots[i].weights;
             }
         }
         watchdog = std::jthread([this](const std::stop_token& stop) {
@@ -203,12 +232,19 @@ struct ExpertMailbox::Impl {
                                    .load(std::memory_order_acquire) ==
                                expert_prefill_ticket(sequence, last);
                 } else {
-                    while (pending < kExpertMailboxLayers &&
-                           std::atomic_ref<std::uint64_t>(host.slots[pending].response->sequence)
-                                   .load(std::memory_order_acquire) == sequence) {
-                        ++pending;
+                    // Every layer's response on every ring the round publishes on; `pending`
+                    // ends at the first unpublished layer of the first incomplete ring.
+                    complete = true;
+                    for (std::uint32_t r = 0; complete && r < round_rings; ++r) {
+                        pending = 0;
+                        while (pending < kExpertMailboxLayers &&
+                               std::atomic_ref<std::uint64_t>(
+                                   host[r].slots[pending].response->sequence)
+                                       .load(std::memory_order_acquire) == sequence) {
+                            ++pending;
+                        }
+                        complete = pending == kExpertMailboxLayers;
                     }
-                    complete = pending == kExpertMailboxLayers;
                 }
                 // Completion, not a later host finish call, ends the round's watchdog interval.
                 if (complete) {
@@ -221,7 +257,7 @@ struct ExpertMailbox::Impl {
                                     .side     = ExpertWireSide::Host,
                                     .sequence = sequence,
                                     .layer    = pending};
-                    std::atomic_ref<std::uint64_t>(host.cancellation->sequence)
+                    std::atomic_ref<std::uint64_t>(host[0].cancellation->sequence)
                         .store(sequence, std::memory_order_release);
                     armed = false;
                     continue;
@@ -234,18 +270,20 @@ struct ExpertMailbox::Impl {
     }
 
     // Idle, unpoisoned boundary only (the caller checks). `requests` is 0 for a decode round of
-    // `tokens` tokens. Tickets shift the round sequence by 20 bits, which bounds it below 2^44
-    // (never reached in practice).
-    std::uint64_t start_round(std::uint32_t tokens, std::uint32_t requests,
-                              std::chrono::nanoseconds deadline, void* cuda_queue,
-                              const HipStream& hip_queue) {
+    // `tokens` tokens whose primary packet has `first_tokens` columns (0: unsplit); a prefill
+    // round has first_tokens 0. Tickets shift the round sequence by 20 bits, which bounds it below
+    // 2^44 (never reached in practice).
+    std::uint64_t start_round(std::uint32_t tokens, std::uint32_t first_tokens,
+                              std::uint32_t requests, std::chrono::nanoseconds deadline,
+                              void* cuda_queue, const HipStream& hip_queue) {
         if (sequence >= (std::uint64_t{1} << 44)) {
             throw HipError("expert mailbox sequence exhausted");
         }
-        cuda_stream            = static_cast<cudaStream_t>(cuda_queue);
-        hip_stream             = &hip_queue;
-        host.control->tokens   = tokens;
-        host.control->sequence = ++sequence;
+        cuda_stream                   = static_cast<cudaStream_t>(cuda_queue);
+        hip_stream                    = &hip_queue;
+        host[0].control->tokens       = tokens;
+        host[0].control->first_tokens = first_tokens;
+        host[0].control->sequence     = ++sequence;
         std::atomic_thread_fence(std::memory_order_release);
         {
             std::lock_guard lock(mutex);
@@ -253,6 +291,7 @@ struct ExpertMailbox::Impl {
             drained               = false;
             host_cancel_requested = false;
             prefill_requests      = requests;
+            round_rings           = first_tokens == 0 ? 1 : 2;
             round_deadline        = std::chrono::steady_clock::now() + deadline;
             armed                 = true;
         }
@@ -278,26 +317,31 @@ struct ExpertMailbox::Impl {
             return error.code == ExpertWireError::None ||
                    (error.code == ExpertWireError::Cancelled && error.sequence == sequence);
         };
-        if (!benign(*host.failure) || !benign(*host.peer_failure)) { return false; }
-        for (std::uint32_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
-            if (std::atomic_ref<std::uint64_t>(host.slots[layer].request->copy_guard)
-                    .load(std::memory_order_acquire) != 0) {
-                host_failure = {.code     = ExpertWireError::Protocol,
-                                .side     = ExpertWireSide::Host,
-                                .sequence = sequence,
-                                .layer    = layer};
-                return false;
+        if (!benign(*host[0].failure) || !benign(*host[0].peer_failure)) { return false; }
+        const std::uint32_t rings = split_capacity == 0 ? 1 : 2;
+        for (std::uint32_t r = 0; r < rings; ++r) {
+            for (std::uint32_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+                if (std::atomic_ref<std::uint64_t>(host[r].slots[layer].request->copy_guard)
+                        .load(std::memory_order_acquire) != 0) {
+                    host_failure = {.code     = ExpertWireError::Protocol,
+                                    .side     = ExpertWireSide::Host,
+                                    .sequence = sequence,
+                                    .layer    = layer};
+                    return false;
+                }
             }
         }
-        for (auto* error : {host.failure, host.peer_failure}) {
+        for (auto* error : {host[0].failure, host[0].peer_failure}) {
             std::atomic_ref<ExpertWireError>(error->code)
                 .store(ExpertWireError::None, std::memory_order_release);
         }
-        for (auto& slot : host.slots) {
-            std::atomic_ref<std::uint64_t>(slot.response->copy_guard)
-                .store(0, std::memory_order_release);
+        for (std::uint32_t r = 0; r < rings; ++r) {
+            for (auto& slot : host[r].slots) {
+                std::atomic_ref<std::uint64_t>(slot.response->copy_guard)
+                    .store(0, std::memory_order_release);
+            }
         }
-        std::atomic_ref<std::uint64_t>(host.cancellation->sequence)
+        std::atomic_ref<std::uint64_t>(host[0].cancellation->sequence)
             .store(0, std::memory_order_release);
         host_failure.code     = ExpertWireError::None;
         host_cancel_requested = false;
@@ -311,17 +355,21 @@ struct ExpertMailbox::Impl {
     }
 };
 
-std::size_t ExpertMailbox::allocation_bytes(std::uint32_t capacity,
+std::size_t ExpertMailbox::allocation_bytes(std::uint32_t capacity, std::uint32_t split_capacity,
                                             std::uint32_t prefill_capacity) {
     if (capacity == 0 || capacity > kExpertMailboxMaxTokens) {
         throw std::invalid_argument("expert mailbox capacity must be in [1,96]");
     }
-    return decode_bytes(capacity) +
+    if (split_capacity > kExpertMailboxMaxTokens) {
+        throw std::invalid_argument("expert mailbox split capacity must be in [0,96]");
+    }
+    return decode_bytes(capacity, split_capacity) +
            (prefill_capacity == 0 ? 0 : kExpertPrefillRing * prefill_stride(prefill_capacity));
 }
 
-ExpertMailbox::ExpertMailbox(std::uint32_t capacity, std::uint32_t prefill_capacity)
-    : impl_(std::make_unique<Impl>(capacity, prefill_capacity)) {}
+ExpertMailbox::ExpertMailbox(std::uint32_t capacity, std::uint32_t split_capacity,
+                             std::uint32_t prefill_capacity)
+    : impl_(std::make_unique<Impl>(capacity, split_capacity, prefill_capacity)) {}
 
 ExpertMailbox::~ExpertMailbox() {
     cancel_and_drain();
@@ -361,9 +409,13 @@ void ExpertMailbox::cancel_and_drain() noexcept {
     }
 }
 
-ExpertMailboxView ExpertMailbox::cuda_view() const noexcept { return impl_->cuda; }
+ExpertMailboxView ExpertMailbox::cuda_view(ExpertDecodeRing ring) const {
+    return impl_->cuda[ring_index(ring, impl_->split_capacity)];
+}
 
-ExpertMailboxView ExpertMailbox::hip_view() const noexcept { return impl_->hip; }
+ExpertMailboxView ExpertMailbox::hip_view(ExpertDecodeRing ring) const {
+    return impl_->hip[ring_index(ring, impl_->split_capacity)];
+}
 
 ExpertPrefillView ExpertMailbox::cuda_prefill_view() const noexcept { return impl_->cuda_prefill; }
 
@@ -371,14 +423,21 @@ ExpertPrefillView ExpertMailbox::hip_prefill_view() const noexcept { return impl
 
 std::size_t ExpertMailbox::bytes() const noexcept { return impl_->bytes; }
 
-std::uint64_t ExpertMailbox::begin(std::uint32_t tokens, void* cuda_stream,
-                                   const HipStream& hip_stream) {
+std::uint32_t ExpertMailbox::split_capacity() const noexcept { return impl_->split_capacity; }
+
+std::uint64_t ExpertMailbox::begin(std::uint32_t tokens, std::uint32_t first_tokens,
+                                   void* cuda_stream, const HipStream& hip_stream) {
     if (impl_->active) { throw std::logic_error("expert mailbox round still active"); }
-    if (tokens == 0 || tokens > impl_->capacity) {
-        throw std::invalid_argument("expert mailbox round shape exceeds capacity");
+    const bool whole = first_tokens == 0 && tokens != 0 && tokens <= impl_->capacity;
+    const bool split = first_tokens != 0 && first_tokens < tokens &&
+                       first_tokens <= impl_->capacity &&
+                       tokens - first_tokens <= impl_->split_capacity;
+    if (!whole && !split) {
+        throw std::invalid_argument("expert mailbox round shape exceeds its rings' capacity");
     }
     if (failure().code != ExpertWireError::None) { throw HipError("expert mailbox is poisoned"); }
-    return impl_->start_round(tokens, 0, std::chrono::seconds(30), cuda_stream, hip_stream);
+    return impl_->start_round(tokens, first_tokens, 0, std::chrono::seconds(30), cuda_stream,
+                              hip_stream);
 }
 
 std::uint64_t ExpertMailbox::begin_prefill(std::uint32_t requests, void* cuda_stream,
@@ -391,7 +450,7 @@ std::uint64_t ExpertMailbox::begin_prefill(std::uint32_t requests, void* cuda_st
         throw std::invalid_argument("expert mailbox prefill round request count out of range");
     }
     if (failure().code != ExpertWireError::None) { throw HipError("expert mailbox is poisoned"); }
-    return impl_->start_round(impl_->prefill_capacity, requests,
+    return impl_->start_round(impl_->prefill_capacity, 0, requests,
                               std::chrono::nanoseconds(kExpertPrefillRoundNs), cuda_stream,
                               hip_stream);
 }
@@ -399,7 +458,7 @@ std::uint64_t ExpertMailbox::begin_prefill(std::uint32_t requests, void* cuda_st
 void ExpertMailbox::cancel() noexcept {
     if (impl_->active) {
         impl_->host_cancel_requested = true;
-        std::atomic_ref<std::uint64_t>(impl_->host.cancellation->sequence)
+        std::atomic_ref<std::uint64_t>(impl_->host[0].cancellation->sequence)
             .store(impl_->sequence, std::memory_order_release);
     }
 }
@@ -410,8 +469,8 @@ ExpertWireFailure ExpertMailbox::failure() const {
         throw std::logic_error("mailbox failure details require a joined boundary");
     }
     if (impl_->host_failure.code != ExpertWireError::None) { return impl_->host_failure; }
-    const auto& cuda = *impl_->host.failure;
-    const auto& hip  = *impl_->host.peer_failure;
+    const auto& cuda = *impl_->host[0].failure;
+    const auto& hip  = *impl_->host[0].peer_failure;
     if (cuda.code == ExpertWireError::None) { return hip; }
     if (hip.code == ExpertWireError::None) { return cuda; }
     // A cascading cancellation must not hide a peer's fatal cause.
@@ -466,7 +525,7 @@ void ExpertMailbox::finish() {
                        " side=Host: " + cudaGetErrorString(status != cudaSuccess ? status : query));
     }
     if (failure().code == ExpertWireError::None &&
-        std::atomic_ref<std::uint64_t>(impl_->host.cancellation->sequence)
+        std::atomic_ref<std::uint64_t>(impl_->host[0].cancellation->sequence)
                 .load(std::memory_order_acquire) == impl_->sequence) {
         impl_->host_failure = {.code     = ExpertWireError::Cancelled,
                                .side     = ExpertWireSide::Host,
@@ -514,28 +573,55 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
     check(cudaMemcpy(count.pointer, &n, 4, cudaMemcpyHostToDevice), "nonce count");
     hip_copy_to_device(hp.data(), output.data(), kExpertPartialBytes, hip_stream);
     hip_stream.synchronize();
-    try {
-        static_cast<void>(mailbox.begin(1, cuda_stream, hip_stream));
-        expert_mailbox_hip_import(mailbox.hip_view(), 0, hx.data(), hi.data(), hw.data(),
+    // One unsplit round on the primary ring, then, with a split ring, one split round of a
+    // one-column packet on each ring. Every exchange moves the same nonce payloads.
+    const auto exchange = [&](ExpertDecodeRing ring, void* destination) {
+        expert_mailbox_hip_import(mailbox.hip_view(ring), 0, hx.data(), hi.data(), hw.data(),
                                   static_cast<std::uint32_t*>(hn.data()),
                                   static_cast<std::uint64_t*>(publication.data()), 1, hip_stream);
         expert_mailbox_hip_store_partial(
-            mailbox.hip_view(), 0, hp.data(), static_cast<std::uint32_t*>(hn.data()),
+            mailbox.hip_view(ring), 0, hp.data(), static_cast<std::uint32_t*>(hn.data()),
             static_cast<std::uint64_t*>(publication.data()), 1, hip_stream);
-        expert_mailbox_cuda_publish(mailbox.cuda_view(), 0, x.pointer, ids.pointer, weights.pointer,
-                                    static_cast<std::uint32_t*>(count.pointer), cuda_stream);
-        expert_mailbox_cuda_acquire(mailbox.cuda_view(), 0,
-                                    static_cast<std::uint32_t*>(count.pointer), partial.pointer,
+        expert_mailbox_cuda_publish(mailbox.cuda_view(ring), 0, x.pointer, ids.pointer,
+                                    weights.pointer, static_cast<std::uint32_t*>(count.pointer),
                                     cuda_stream);
+        expert_mailbox_cuda_acquire(mailbox.cuda_view(ring), 0,
+                                    static_cast<std::uint32_t*>(count.pointer), destination,
+                                    cuda_stream);
+    };
+    const auto check_response = [&](const DeviceAllocation& response) {
+        std::vector<std::uint32_t> actual(2560);
+        check(cudaMemcpy(actual.data(), response.pointer, kExpertPartialBytes,
+                         cudaMemcpyDeviceToHost),
+              "nonce response");
+        if (actual != output) { throw HipError("expert helper startup nonce response mismatch"); }
+    };
+    const bool split = mailbox.split_capacity() != 0;
+    try {
+        static_cast<void>(mailbox.begin(1, 0, cuda_stream, hip_stream));
+        exchange(ExpertDecodeRing::Primary, partial.pointer);
         mailbox.finish();
     } catch (...) {
         mailbox.cancel_and_drain();
         throw;
     }
+    check_response(partial);
+    if (split) {
+        DeviceAllocation second(kExpertPartialBytes);
+        check(cudaMemset(partial.pointer, 0, kExpertPartialBytes), "nonce clear");
+        try {
+            static_cast<void>(mailbox.begin(2, 1, cuda_stream, hip_stream));
+            exchange(ExpertDecodeRing::Primary, partial.pointer);
+            exchange(ExpertDecodeRing::Split, second.pointer);
+            mailbox.finish();
+        } catch (...) {
+            mailbox.cancel_and_drain();
+            throw;
+        }
+        check_response(partial);
+        check_response(second);
+    }
     std::vector<std::uint32_t> actual(2560);
-    check(cudaMemcpy(actual.data(), partial.pointer, kExpertPartialBytes, cudaMemcpyDeviceToHost),
-          "nonce response");
-    if (actual != output) { throw HipError("expert helper startup nonce response mismatch"); }
     hip_copy_to_host(actual.data(), hx.data(), kExpertActivationBytes, hip_stream);
     hip_stream.synchronize();
     if (!std::equal(input.begin(), input.end(), actual.begin())) {

@@ -8,6 +8,11 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
             "lanes-bench uses production Engine planning, not private cache, "
             "streaming-window, staging, super-chunk or profiler controls");
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (options.helper_pipeline != fn::HelperPipeline::Enabled) {
+        throw std::invalid_argument("lanes-bench runs the Engine's helper pipelining policy");
+    }
+#endif
     const auto prompt_tokens = options.prompt_lengths.front();
     if (prompt_tokens < 1 || options.prompt_offset < 0) {
         throw std::invalid_argument(

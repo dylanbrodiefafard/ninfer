@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(kCopyThreads)
     __shared__ expert_wire_cuda::Ingress round;
     if (!expert_wire_cuda::begin_request(view, layer, round)) { return; }
     const auto n = *count;
-    if (n <= round.tokens) {
+    if (n <= round.tokens && round.tokens <= view.capacity) {
         copy_bytes(view.slots[layer].activations, x, n * kExpertActivationBytes);
         copy_bytes(view.slots[layer].ids, ids, n * 40);
         copy_bytes(view.slots[layer].weights, weights, n * 40);

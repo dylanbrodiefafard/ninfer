@@ -277,7 +277,7 @@ record is read through its mapped host address.
 
 ## 5. Mailbox, helper scheduling and failures
 
-Allocate one fixed-capacity slot per layer, sized for `Tmax = lanes × (DFlash ? K_c + 1 : 1)`
+Allocate one fixed-capacity slot per layer (and, for pipelined rounds, a second ring of 48 slots: §12), sized for `Tmax = lanes × (DFlash ? K_c + 1 : 1)`
 (at most 96), not per physical request lane. Each slot has disjoint input/output payloads and 128-byte-separated
 producer/consumer header lines. CUDA is the only request writer; HIP is the only response writer.
 A separate host-written cancellation line is not a second writer to either sequence flag.
@@ -837,3 +837,63 @@ Peak extra host memory is 256 MiB plus the residue.
 Package 8 precedes 9 (the loader needs the masks). Package 10 can proceed in parallel with 9.
 The idle-timeout eviction and background refill (branch `flash-next-flex-reclaim`) are separate
 and apply to both configurations.
+
+## 12. Lane-split pipelining of decode and verification rounds
+
+As built (branch `flash-next-helper-microbatch`; GPU qualification pending). In the unsplit
+schedule, the R9700 waits while the 5090 runs each layer's mixer, router and publish. The 5090
+then waits for the R9700's experts. The R9700 idles about a quarter of every layer (C8 K1 trace:
+145 of 438 us), even though it is the critical side at every concurrency.
+
+**Schedule.** A pipelined round runs its lanes as two halves. The first half is the first `rows / 2`
+rows; the second half is the rest. The two halves are skewed across layers. Half A's layer l needs
+only half A's join of layer l - 1. The 5090 therefore runs in this order:
+
+1. A's join of layer l - 1.
+2. A's layer l through its local experts.
+3. B's join of layer l - 1.
+4. B's layer l.
+
+The R9700 runs A(l), B(l), A(l+1) and so on back to back, while the 5090 runs the other half's layer.
+Per-layer split-and-join, with both halves joined before the next layer, gains nothing. The 5090's
+per-call layer chain is almost all fixed cost (103/121/127 us at T 4/12/16), so it does not shrink
+with the half's width, and the R9700 gains only that difference minus its own per-call floor.
+
+**Policy.** `helper_round_split.h`: `rows >= 3` and `18 <= T <= 48`. This comes from the
+per-layer timeline model (`out/sol/microbatch-pipeline-design.md`): -20% to -25% of the layer
+phase at the helper table's default shapes, and no loss in any modeled scenario. Above 48 columns,
+the whole round takes the grouped route. `ExpertHelper` owns the rule (`round_split`), and Forward
+asks it, so the CUDA graphs and the HIP graph agree. `ProgramOptions::helper_pipeline` disables it.
+
+**Wire.**
+- The split ring is a second ring of 48 decode slots, sized for the widest second half
+  (`ExpertHelper::split_capacity`).
+- The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
+- Both runtimes derive each ring's packet width (`expert_packet_tokens`), and headers carry it
+  (wire version 2).
+- A split round completes when both rings' 48 responses are published.
+- The startup nonce exchange covers a split round.
+- The HIP graph of a pipelined shape (T, F) has 96 layer programs: import and Op of F columns on
+  the primary ring, then of T - F on the split ring. Both use the persistent route, and each
+  publishes its own response.
+
+**5090.**
+- `Forward::enqueue_round_chunks` copies each half's lanes, slots, QSA positions, valid columns,
+  PLE snapshot slots and axis-major rope positions into aligned per-half panels
+  (`ExpertRoundPanels`). The QSA and route Ops require 16-byte-aligned bases.
+- Each half has its own compact, partial and remote panels, and its own MoE write scale, which
+  must survive the other half's mixer.
+- `moe` stops after the cache commit. `moe_join_round` acquires, joins and injects.
+- GDN records use the half's row offset.
+- Admission uses the whole round's row count.
+- Expert staging is off for halves; it is a residency overlay and changes no result.
+
+**Numerics.** Each half computes exactly what a round of only its lanes computes. That differs
+from the unsplit round wherever an Op's route depends on T:
+- QSA selected attention's split-KV partition (every width);
+- the FP8 GDN-input and mixer-output tiers and the hyper-connection read's tiers;
+- the R9700 Op's per-expert WMMA/SIMT choice, which depends on route entry counts.
+
+This is the same class of difference that batch composition already causes. The head runs once
+over all columns after both joins. `parity --mode pipeline-check` reports, per pipelined shape,
+the columns bit-identical to the half alone and KL/top-1 against the unsplit round.

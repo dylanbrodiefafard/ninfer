@@ -2,12 +2,14 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -84,18 +86,20 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
             // the Op wrote rows [0, T) before the response sequence published them.
             check(cudaMemset(partial.data, 0x7f, kLayers * layer_bytes));
             for (std::uint32_t l = 0; l < kLayers; ++l) {
-                check(cudaMemset(mailbox.cuda_view().slots[l].partial, 0x7f, layer_bytes));
+                check(cudaMemset(mailbox.cuda_view(ExpertDecodeRing::Primary).slots[l].partial,
+                                 0x7f, layer_bytes));
             }
             check(cudaDeviceSynchronize());
             const auto start = std::chrono::steady_clock::now();
-            static_cast<void>(mailbox.begin(t, primary.stream, hip));
+            static_cast<void>(mailbox.begin(t, 0, primary.stream, hip));
             try {
-                execution.launch(t);
+                execution.launch(t, 0);
                 for (std::uint32_t l = 0; l < kLayers; ++l) {
-                    expert_mailbox_cuda_publish(mailbox.cuda_view(), l, x.data, ids.data,
-                                                weights.data, primary.count, primary.stream);
+                    expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
+                                                x.data, ids.data, weights.data, primary.count,
+                                                primary.stream);
                     expert_mailbox_cuda_acquire(
-                        mailbox.cuda_view(), l, primary.count,
+                        mailbox.cuda_view(ExpertDecodeRing::Primary), l, primary.count,
                         static_cast<std::byte*>(partial.data) + l * layer_bytes, primary.stream);
                 }
                 execution.join();
@@ -123,6 +127,74 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
     const std::uint32_t zero = 0;
     check(cudaMemcpy(primary.count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
 }
+
+// Zero-job exchange of pipelined rounds through the production split graphs: per layer the first
+// half's packet on the primary ring, then the second half's on the split ring, published and
+// acquired in the order the 5090's skewed layer loop uses for one layer (both publishes precede
+// both acquires). Every response row of both halves must be exactly zero.
+void split_zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
+                             Primary& primary, const HipStream& hip) {
+    constexpr std::size_t kLayers = 48;
+    CudaBuffer x(kExpertMailboxMaxTokens * kExpertActivationBytes),
+        ids(kExpertMailboxMaxTokens * 40), weights(kExpertMailboxMaxTokens * 40),
+        partial(2 * kExpertMailboxMaxTokens * kExpertPartialBytes), second_count(4);
+    check(cudaMemset(x.data, 0x3c, kExpertMailboxMaxTokens * kExpertActivationBytes));
+    check(cudaMemset(ids.data, 0xff, kExpertMailboxMaxTokens * 40));
+    check(cudaMemset(weights.data, 0, kExpertMailboxMaxTokens * 40));
+    const std::array<ExpertDecodeRing, 2> rings{ExpertDecodeRing::Primary, ExpertDecodeRing::Split};
+    // (rows, width): T18 split 6+12, T32 16+16, T36 18+18 (the C3 K5, C8 K3 and C12 K2 shapes).
+    for (const auto& [rows, width] : {std::pair{3, 6}, std::pair{8, 4}, std::pair{12, 3}}) {
+        if (!helper_round_pipelined(HelperPipeline::Enabled, rows, width)) {
+            throw std::logic_error("split exchange shape is not pipelined by the policy");
+        }
+        const auto t     = static_cast<std::uint32_t>(rows * width);
+        const auto first = static_cast<std::uint32_t>(helper_first_half_rows(rows) * width);
+        const std::array<std::uint32_t, 2> counts{first, t - first};
+        const std::array<std::uint32_t*, 2> count_planes{
+            primary.count, static_cast<std::uint32_t*>(second_count.data)};
+        for (std::size_t r = 0; r < 2; ++r) {
+            check(cudaMemcpy(count_planes[r], &counts[r], 4, cudaMemcpyHostToDevice));
+        }
+        std::vector<float> response(t * kExpertPartialBytes / sizeof(float));
+        for (unsigned round = 0; round < 3; ++round) {
+            check(
+                cudaMemset(partial.data, 0x7f, 2 * kExpertMailboxMaxTokens * kExpertPartialBytes));
+            check(cudaDeviceSynchronize());
+            static_cast<void>(mailbox.begin(t, first, primary.stream, hip));
+            try {
+                execution.launch(t, first);
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    for (std::size_t r = 0; r < 2; ++r) {
+                        expert_mailbox_cuda_publish(mailbox.cuda_view(rings[r]), l, x.data,
+                                                    ids.data, weights.data, count_planes[r],
+                                                    primary.stream);
+                    }
+                    // The halves land in one [T] panel at their column offsets.
+                    for (std::size_t r = 0; r < 2; ++r) {
+                        expert_mailbox_cuda_acquire(mailbox.cuda_view(rings[r]), l, count_planes[r],
+                                                    static_cast<std::byte*>(partial.data) +
+                                                        (r == 0 ? 0 : first * kExpertPartialBytes),
+                                                    primary.stream);
+                    }
+                }
+                execution.join();
+                mailbox.finish();
+            } catch (...) {
+                mailbox.cancel_and_drain();
+                throw;
+            }
+            check(cudaMemcpy(response.data(), partial.data, t * kExpertPartialBytes,
+                             cudaMemcpyDeviceToHost));
+            if (!std::all_of(response.begin(), response.end(),
+                             [](float value) { return value == 0.0F; })) {
+                throw std::runtime_error("split zero-job helper response is not exactly zero");
+            }
+        }
+        std::printf("helper split zero-job exchange T=%u first=%u ok\n", t, first);
+    }
+    const std::uint32_t zero = 0;
+    check(cudaMemcpy(primary.count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+}
 } // namespace
 
 int main() {
@@ -137,15 +209,28 @@ int main() {
         // Twelve requests of eight-column K7 chains: the widest round, whose T49..96 shapes take
         // the DMA request route and the helper Op's grouped route.
         constexpr std::uint32_t kLanes = 12, kWidth = 8, kWidest = kLanes * kWidth;
-        ExpertMailbox mailbox(kWidest, 64);
+        std::uint32_t split_capacity = 0;
+        for (std::uint32_t c = 1; c <= kLanes; ++c) {
+            for (std::uint32_t w = 1; w <= kWidth; ++w) {
+                const auto rows = static_cast<std::int32_t>(c);
+                if (helper_round_pipelined(HelperPipeline::Enabled, rows,
+                                           static_cast<std::int32_t>(w))) {
+                    split_capacity = std::max(
+                        split_capacity,
+                        static_cast<std::uint32_t>(rows - helper_first_half_rows(rows)) * w);
+                }
+            }
+        }
+        ExpertMailbox mailbox(kWidest, split_capacity, 64);
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
                         .matrix_scales = static_cast<const float*>(scales.data()) + l * 512 * 3,
                         .f3_books      = {0x76543210U, 0x76543210U, 0x76543210U}};
         }
-        ExpertHelperExecution execution(mailbox.hip_view(), mailbox.hip_prefill_view(), banks,
-                                        kLanes, kWidth, hip);
+        ExpertHelperExecution execution(
+            mailbox.hip_view(ExpertDecodeRing::Primary), mailbox.hip_view(ExpertDecodeRing::Split),
+            mailbox.hip_prefill_view(), banks, kLanes, kWidth, HelperPipeline::Enabled, hip);
         std::set<std::uint32_t> shapes;
         for (std::uint32_t c = 1; c <= kLanes; ++c) {
             for (std::uint32_t w = 1; w <= kWidth; ++w) { shapes.insert(c * w); }
@@ -153,13 +238,14 @@ int main() {
         for (unsigned replay = 0; replay < 2; ++replay) {
             for (const auto t : shapes) {
                 const auto start = std::chrono::steady_clock::now();
-                static_cast<void>(mailbox.begin(t, primary.stream, hip));
+                static_cast<void>(mailbox.begin(t, 0, primary.stream, hip));
                 try {
-                    execution.launch(t);
+                    execution.launch(t, 0);
                     const auto queued = std::chrono::steady_clock::now();
                     for (std::uint32_t l = 0; l < 48; ++l) {
-                        expert_mailbox_cuda_publish(mailbox.cuda_view(), l, nullptr, nullptr,
-                                                    nullptr, primary.count, primary.stream);
+                        expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
+                                                    nullptr, nullptr, nullptr, primary.count,
+                                                    primary.stream);
                     }
                     const auto drain_start = std::chrono::steady_clock::now();
                     execution.join();
@@ -179,9 +265,10 @@ int main() {
             }
         }
         zero_job_exchange(mailbox, execution, primary, hip);
-        static_cast<void>(mailbox.begin(kWidest, primary.stream, hip));
+        split_zero_job_exchange(mailbox, execution, primary, hip);
+        static_cast<void>(mailbox.begin(kWidest, 0, primary.stream, hip));
         try {
-            execution.launch(kWidest);
+            execution.launch(kWidest, 0);
             mailbox.cancel();
             execution.join();
             bool cancelled = false;
@@ -201,10 +288,11 @@ int main() {
             bool original = false;
             try {
                 try {
-                    static_cast<void>(mailbox.begin(tokens, primary.stream, hip));
-                    execution.launch(tokens);
-                    expert_mailbox_cuda_publish(mailbox.cuda_view(), 0, nullptr, nullptr, nullptr,
-                                                primary.count, primary.stream);
+                    static_cast<void>(mailbox.begin(tokens, 0, primary.stream, hip));
+                    execution.launch(tokens, 0);
+                    expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), 0,
+                                                nullptr, nullptr, nullptr, primary.count,
+                                                primary.stream);
                     throw std::runtime_error("injected host gather failure");
                 } catch (...) {
                     mailbox.cancel_and_drain();
@@ -219,17 +307,18 @@ int main() {
                 throw std::runtime_error(
                     "helper host-abort drain lost its cause or stayed poisoned");
             }
-            static_cast<void>(mailbox.begin(tokens, primary.stream, hip));
-            execution.launch(tokens);
+            static_cast<void>(mailbox.begin(tokens, 0, primary.stream, hip));
+            execution.launch(tokens, 0);
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
-                expert_mailbox_cuda_publish(mailbox.cuda_view(), layer, nullptr, nullptr, nullptr,
-                                            primary.count, primary.stream);
+                expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), layer,
+                                            nullptr, nullptr, nullptr, primary.count,
+                                            primary.stream);
             }
             mailbox.finish();
             execution.retire_joined_round();
         }
         std::printf("production helper graph shapes=%zu replays=2 layers=48 all-SKIP drain=ok "
-                    "zero-job exchange=ok cancellation/host-exception reuse=ok\n",
+                    "zero-job exchange=ok split exchange=ok cancellation/host-exception reuse=ok\n",
                     shapes.size());
         return 0;
     } catch (const std::exception& e) {

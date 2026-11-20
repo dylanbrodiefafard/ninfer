@@ -145,6 +145,8 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
     if (options.expert_helper_pci) {
         forward.expert_helper_device_bytes = ExpertHelper::cuda_device_bytes(
             ExpertHelper::round_capacity(options.lanes, round_width(options)),
+            ExpertHelper::split_capacity(options.helper_pipeline, options.lanes,
+                                         round_width(options)),
             helper_prefill_tokens(options));
     }
 #endif
@@ -241,7 +243,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                   ? std::make_unique<ExpertHelper>(
                         model, slot_plan(model, options, state_), *options.expert_helper_pci,
                         options.lanes, round_width(options), helper_prefill_tokens(options),
-                        device.stream, extents_.flex_addresses().size())
+                        options.helper_pipeline, device.stream, extents_.flex_addresses().size())
                   : nullptr),
       residency_(
           model.experts(), helper_ ? helper_->primary_plan() : slot_plan(model, options, state_),
