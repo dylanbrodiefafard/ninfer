@@ -20,14 +20,25 @@ struct ExpertHelperBank {
 
 class ExpertHelperExecution {
 public:
-    // Instantiates one 48-layer graph per round shape batch * width, batch in [1, lanes] and width
-    // in [1, round_width]; mailbox.capacity must equal lanes * round_width.
-    ExpertHelperExecution(ExpertMailboxView mailbox, const std::array<ExpertHelperBank, 48>& banks,
-                          std::int32_t lanes, std::int32_t round_width, const HipStream& stream);
+    // Instantiates one 48-layer decode graph per round shape batch * width, batch in [1, lanes] and
+    // width in [1, round_width]; mailbox.capacity must equal lanes * round_width. prefill_tokens
+    // is the token capacity of one prefill request, in [49, 4096]; the prefill workspace and
+    // planes are allocated for it.
+    ExpertHelperExecution(ExpertMailboxView mailbox, ExpertPrefillView prefill,
+                          const std::array<ExpertHelperBank, 48>& banks, std::int32_t lanes,
+                          std::int32_t round_width, const HipStream& stream);
     ~ExpertHelperExecution();
     ExpertHelperExecution(const ExpertHelperExecution&)            = delete;
     ExpertHelperExecution& operator=(const ExpertHelperExecution&) = delete;
     void launch(std::uint32_t tokens);
+    // Queues the helper's end of one prefill request on the fixed stream: wait and import,
+    // moe_helper_experts (BF16 return; the E4M3 profile when shape.row_scales), export. Requests
+    // of a round are launched in publication order, each after its CUDA publication was enqueued;
+    // seal_prefill_round after the last one records the completion event join waits for.
+    void launch_prefill(const ExpertPrefillShape& shape);
+    void seal_prefill_round();
+    // Device bytes of the prefill workspace and planes.
+    [[nodiscard]] std::size_t prefill_device_bytes() const noexcept;
     // Joins the completion event on the constructor's fixed stream; no CPU polling tax.
     void join();
     // The fixed stream must already have synchronized successfully. Retires pending-event

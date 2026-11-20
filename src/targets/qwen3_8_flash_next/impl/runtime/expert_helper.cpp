@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "load/binder.h"
+#include "ninfer/ops/moe_helper_contract.h"
 #include "runtime/expert_helper_device.h"
 #include "runtime/expert_helper_profile.h"
 #include "runtime/expert_helper_upload.h"
@@ -17,6 +18,14 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+std::uint32_t checked_prefill_tokens(std::uint32_t tokens) {
+    if (tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) ||
+        tokens > kHelperPrefillMaxTokens) {
+        throw std::invalid_argument("expert helper prefill tokens must be in [49,4096]");
+    }
+    return tokens;
+}
 
 std::vector<ops::MoeExpertCodec> codec_map(const ExpertHostStore& store) {
     if (store.layers() != 48) {
@@ -45,10 +54,12 @@ struct ExpertHelper::Impl {
     ExpertHelperCudaView cuda{};
     ExpertHelperMemory memory;
     std::unique_ptr<ExpertHelperExecution> execution;
+    // Requests the active prefill round declared; its watchdog completes on the last of them.
+    std::uint32_t prefill_requests = 0;
 
     Impl(const LoadedModel& model, const ExpertSlotPlan& fixed, std::string_view pci,
-         std::int32_t lanes, std::int32_t round_width, void* cuda_stream,
-         std::size_t primary_flex_slots)
+         std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
+         void* cuda_stream, std::size_t primary_flex_slots)
         : device(pci), initial(device.info()), cuda_queue(cuda_stream),
           placement(plan_expert_helper(codec_map(model.experts()), kExpertHelperCalibCounts,
                                        fixed.slots, initial.free_bytes)),
@@ -58,8 +69,9 @@ struct ExpertHelper::Impl {
           primary(fixed), records(placement.helper_bytes[0] + placement.helper_bytes[1]),
           table(48 * 512 * sizeof(std::uint64_t)), scales(48 * 512 * 3 * sizeof(float)),
           cuda_storage(
-              ExpertHelper::cuda_device_bytes(ExpertHelper::round_capacity(lanes, round_width))),
-          mailbox(ExpertHelper::round_capacity(lanes, round_width)) {
+              ExpertHelper::cuda_device_bytes(ExpertHelper::round_capacity(lanes, round_width),
+                                              checked_prefill_tokens(prefill_tokens))),
+          mailbox(ExpertHelper::round_capacity(lanes, round_width), prefill_tokens) {
         const auto max_t = ExpertHelper::round_capacity(lanes, round_width);
         cuda.mailbox     = mailbox.cuda_view();
         const auto eligibility =
@@ -82,6 +94,23 @@ struct ExpertHelper::Impl {
             static_cast<std::int32_t*>(cuda_storage.alloc_bytes(max_t * sizeof(std::int32_t)).data);
         cuda.compact_count =
             static_cast<std::uint32_t*>(cuda_storage.alloc_bytes(sizeof(std::uint32_t)).data);
+        cuda.prefill_tokens = prefill_tokens;
+        cuda.prefill_codes  = static_cast<std::uint8_t*>(
+            cuda_storage.alloc_bytes(prefill_tokens * (kExpertActivationBytes / 2)).data);
+        cuda.prefill_scales = static_cast<float*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillScaleBytes).data);
+        cuda.prefill_ids = static_cast<std::int32_t*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillPlaneBytes).data);
+        cuda.prefill_weights = static_cast<float*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillPlaneBytes).data);
+        cuda.prefill_remote = static_cast<std::uint16_t*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillResultBytes).data);
+        for (std::uint32_t entry = 0; entry < kExpertPrefillRing; ++entry) {
+            cuda.prefill_partial[entry] = static_cast<float*>(
+                cuda_storage.alloc_bytes(prefill_tokens * kExpertPartialBytes).data);
+            cuda.prefill_write_scale[entry] = static_cast<float*>(
+                cuda_storage.alloc_bytes(std::size_t{prefill_tokens} * 4 * sizeof(float)).data);
+        }
         CUDA_CHECK(cudaMemsetAsync(cuda_storage.base(), 0, cuda_storage.capacity(),
                                    static_cast<cudaStream_t>(cuda_stream)));
         CUDA_CHECK(cudaMemcpyAsync(eligibility.data, placement.local_eligibility.data(),
@@ -145,8 +174,8 @@ struct ExpertHelper::Impl {
             throw;
         }
         qualify_expert_mailbox(mailbox, cuda_stream, stream);
-        execution        = std::make_unique<ExpertHelperExecution>(mailbox.hip_view(), banks, lanes,
-                                                                   round_width, stream);
+        execution = std::make_unique<ExpertHelperExecution>(
+            mailbox.hip_view(), mailbox.hip_prefill_view(), banks, lanes, round_width, stream);
         const auto after = device.info();
         const auto used =
             initial.free_bytes > after.free_bytes ? initial.free_bytes - after.free_bytes : 0;
@@ -158,18 +187,22 @@ struct ExpertHelper::Impl {
                   .reserve_bytes          = kHelperReserveBytes,
                   .record_bytes           = records.size(),
                   .nonrecord_device_bytes = nonrecords,
+                  .prefill_device_bytes   = execution->prefill_device_bytes(),
                   .cuda_device_bytes      = cuda_storage.capacity(),
                   .mailbox_host_bytes     = mailbox.bytes(),
                   .record_counts          = placement.helper_counts};
         std::fprintf(
             stderr,
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
-            "nonrecord=%zu cuda=%zu mailbox=%zu max-tokens=%u transport=T1-%u:mapped,T%u-:DMA "
+            "nonrecord=%zu (prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
+            "decode-max=%u transport=decode:T1-%u:mapped,T%u-:DMA prefill:%u-token DMA ring "
             "upload=%.3fs checksum=ok nonce=ok\n",
             initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
             initial.runtime_version, initial.free_bytes, kHelperReserveBytes, used, records.size(),
-            nonrecords, memory.cuda_device_bytes, mailbox.bytes(), max_t,
-            kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens, upload.seconds);
+            nonrecords, memory.prefill_device_bytes,
+            kHelperReserveBytes - 2 * kHelperUploadStagingBytes, memory.cuda_device_bytes,
+            mailbox.bytes(), max_t, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
+            prefill_tokens, upload.seconds);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
         // slots; only the F3 records of T are admitted, into the flex slots.
         std::fprintf(
@@ -203,9 +236,10 @@ struct ExpertHelper::Impl {
 
 ExpertHelper::ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
                            std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                           void* cuda_stream, std::size_t primary_flex_slots)
-    : impl_(std::make_unique<Impl>(model, fixed_primary, pci, lanes, round_width, cuda_stream,
-                                   primary_flex_slots)) {}
+                           std::uint32_t prefill_tokens, void* cuda_stream,
+                           std::size_t primary_flex_slots)
+    : impl_(std::make_unique<Impl>(model, fixed_primary, pci, lanes, round_width, prefill_tokens,
+                                   cuda_stream, primary_flex_slots)) {}
 
 ExpertHelper::~ExpertHelper() {
     cancel_and_drain();
@@ -225,14 +259,22 @@ std::uint32_t ExpertHelper::round_capacity(std::int32_t lanes, std::int32_t roun
     return static_cast<std::uint32_t>(lanes * round_width);
 }
 
-std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens) {
+std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens,
+                                            std::uint32_t prefill_tokens) {
     if (max_tokens == 0 || max_tokens > kExpertMailboxMaxTokens) {
         throw std::invalid_argument("expert helper CUDA capacity must be in [1,96]");
     }
+    const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
     return 2 * 48 * 16 * sizeof(std::uint32_t) + 2 * aligned(max_tokens * kExpertPartialBytes) +
            aligned(max_tokens * kExpertActivationBytes) +
            2 * aligned(max_tokens * (kExpertMetadataBytes / 2)) +
-           aligned(max_tokens * sizeof(std::int32_t)) + aligned(sizeof(std::uint32_t));
+           aligned(max_tokens * sizeof(std::int32_t)) + aligned(sizeof(std::uint32_t)) +
+           aligned(prefill * (kExpertActivationBytes / 2)) +
+           aligned(prefill * kExpertPrefillScaleBytes) +
+           2 * aligned(prefill * kExpertPrefillPlaneBytes) +
+           aligned(prefill * kExpertPrefillResultBytes) +
+           kExpertPrefillRing *
+               (aligned(prefill * kExpertPartialBytes) + aligned(prefill * 4 * sizeof(float)));
 }
 
 const ExpertSlotPlan& ExpertHelper::primary_plan() const noexcept { return impl_->primary; }
@@ -261,10 +303,44 @@ void ExpertHelper::finish_round() {
         impl_->mailbox.finish();
         // The stream is already joined; retire the execution's pending event for the next round.
         impl_->execution->join();
+        impl_->prefill_requests = 0;
     } catch (...) {
         cancel_and_drain();
         throw;
     }
+}
+
+std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
+    impl_->device.bind();
+    const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream);
+    impl_->prefill_requests = requests;
+    return sequence;
+}
+
+void ExpertHelper::submit_prefill(const ExpertPrefillShape& shape, const void* activations,
+                                  const void* scales, const void* ids, const void* weights) {
+    if (shape.request >= impl_->prefill_requests) {
+        throw std::logic_error("expert helper prefill request exceeds the round's declared count");
+    }
+    impl_->device.bind();
+    expert_mailbox_cuda_prefill_publish(impl_->mailbox.cuda_prefill_view(), shape, activations,
+                                        scales, ids, weights, impl_->cuda_queue);
+    // The helper's kernels may start waiting only for work already enqueued ahead of them on the
+    // CUDA stream, so the round can never wait on a publication the host has yet to enqueue.
+    impl_->execution->launch_prefill(shape);
+}
+
+void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result) {
+    if (shape.request >= impl_->prefill_requests) {
+        throw std::logic_error("expert helper prefill request exceeds the round's declared count");
+    }
+    expert_mailbox_cuda_prefill_acquire(impl_->mailbox.cuda_prefill_view(), shape, result,
+                                        impl_->cuda_queue);
+}
+
+void ExpertHelper::seal_prefill_round() {
+    impl_->device.bind();
+    impl_->execution->seal_prefill_round();
 }
 
 void ExpertHelper::check_failure() const {
@@ -280,6 +356,7 @@ void ExpertHelper::check_failure() const {
 void ExpertHelper::cancel_round() noexcept { impl_->mailbox.cancel(); }
 
 void ExpertHelper::cancel_and_drain() noexcept {
+    impl_->prefill_requests = 0;
     impl_->mailbox.cancel_and_drain();
     if (impl_->mailbox.drained()) { impl_->execution->retire_joined_round(); }
 }

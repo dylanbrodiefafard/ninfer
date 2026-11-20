@@ -6,6 +6,9 @@
 #endif
 
 #include <cuda_runtime.h>
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "ninfer/ops/moe_helper_contract.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -104,6 +107,20 @@ std::int64_t pool_tokens(const ProgramOptions& options) {
     return std::int64_t{options.lanes} * lane_pages * ops::kQsaPageTokens;
 }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// Token capacity of the helper's prefill link: the widest prefill sub-chunk, at least the grouped
+// route's 49 tokens.
+std::uint32_t helper_prefill_tokens(const ProgramOptions& options) {
+    const std::int32_t chunk = options.forward.max_chunk_tokens;
+    if (chunk < 1 || chunk > static_cast<std::int32_t>(kHelperPrefillMaxTokens)) {
+        throw std::invalid_argument("qwen3_8_flash_next Program: an expert helper prefills "
+                                    "sub-chunks of at most " +
+                                    std::to_string(kHelperPrefillMaxTokens) + " tokens");
+    }
+    return static_cast<std::uint32_t>(std::max(chunk, ops::kMoeHelperPersistentMaxTokens + 1));
+}
+#endif
+
 // The Forward options with the window size: expert_window_layers of the largest layer's record
 // bytes, so a full window streams every non-resident record of any layer.
 ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& options) {
@@ -127,7 +144,8 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
     forward.expert_helper_device_bytes = 0;
     if (options.expert_helper_pci) {
         forward.expert_helper_device_bytes = ExpertHelper::cuda_device_bytes(
-            ExpertHelper::round_capacity(options.lanes, round_width(options)));
+            ExpertHelper::round_capacity(options.lanes, round_width(options)),
+            helper_prefill_tokens(options));
     }
 #endif
     if (speculative_enabled(options)) {
@@ -220,10 +238,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       extents_(state_.pool(), options.kv_format, device.stream, device.copy_stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       helper_(options.expert_helper_pci
-                  ? std::make_unique<ExpertHelper>(model, slot_plan(model, options, state_),
-                                                   *options.expert_helper_pci, options.lanes,
-                                                   round_width(options), device.stream,
-                                                   extents_.flex_addresses().size())
+                  ? std::make_unique<ExpertHelper>(
+                        model, slot_plan(model, options, state_), *options.expert_helper_pci,
+                        options.lanes, round_width(options), helper_prefill_tokens(options),
+                        device.stream, extents_.flex_addresses().size())
                   : nullptr),
       residency_(
           model.experts(), helper_ ? helper_->primary_plan() : slot_plan(model, options, state_),

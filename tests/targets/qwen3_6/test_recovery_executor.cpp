@@ -1791,7 +1791,7 @@ public:
 
     [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id,
                                              bool may_block, bool* deferred,
-                                             std::span<const std::uint64_t> keep) override {
+                                             std::span<const std::uint64_t> keep = {}) override {
         std::lock_guard lock(mu_);
         Capture capture{.lane      = lane,
                         .may_block = may_block,
@@ -3961,7 +3961,11 @@ public:
     [[nodiscard]] BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const RoundBudget> budgets) override {
-        if ((require_peer || wait_for_queue) && starts == 1) {
+        // No round decodes before the test has queued every request. Waiting only while one
+        // request is bound would let a peer admitted before the first round start decoding with
+        // the rest still unsubmitted, and those early requests could finish before the
+        // remaining ones bind.
+        if ((require_peer || wait_for_queue) && !peer_submitted.load()) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (!peer_submitted.load()) {
                 if (std::chrono::steady_clock::now() >= deadline) {

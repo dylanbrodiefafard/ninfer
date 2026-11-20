@@ -73,10 +73,24 @@ int run_fp8_a16() {
         Invocation{129, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{300, CallForm::Policy, ops::LinearPolicy::AllowA4},
         Invocation{17, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+        // Flash-Next proposal head: T = lanes * K for K=1..3 and up to twelve lanes.
+        Invocation{3, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{6, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{12, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{24, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{36, CallForm::Policy, ops::LinearPolicy::A16Only},
     };
     failures +=
         run_shape("FP8_A16 K=2560", ActivationCompute::A16, make_fp8_weight,
                   {248320, 2560, 827U, Comparison::Sampled, true, vocabulary_2560_invocations});
+    // Flash-Next proposal head: packed drafts of W=1..3 columns over up to twelve lanes (T<=36,
+    // one SmallT launch) equal that launch exactly.
+    constexpr std::array kProposalBatches{1, 2, 5, 8, 12};
+    for (const std::int32_t width : {1, 2, 3}) {
+        failures += run_packed_sequences_matches_single_launch(
+            "FP8_A16 proposal head packed", make_fp8_weight, 248320, 2560,
+            831U + static_cast<std::uint32_t>(width), width, kProposalBatches);
+    }
     // The Flash-Next GDN/attention output [2560,6144], compared in full: the T=1 GEMV, every SIMT
     // width T=2..8, the 16-, 24-, 32-, and 48-column small-T MMA tiles, the 32x64 GEMM through
     // T=384, and the 64x64 GEMM beyond, each on both sides of its boundary.

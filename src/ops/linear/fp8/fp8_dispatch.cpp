@@ -58,6 +58,12 @@ void launch_vocabulary(const Tensor& x, const Weight& weight, Tensor& out, cudaS
 
 } // namespace
 
+bool is_fp8_flash_next_vocabulary_problem(std::int32_t output_rows,
+                                          std::int32_t input_rows) noexcept {
+    return output_rows == Fp8Vocabulary2560Geometry::kOutputRows &&
+           input_rows == Fp8Vocabulary2560Geometry::kInputRows;
+}
+
 std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t output_rows, std::int32_t input_rows,
                                                 LinearPolicy policy, std::int32_t min_tokens,
                                                 std::int32_t max_tokens) {

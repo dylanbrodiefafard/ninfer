@@ -28,13 +28,22 @@ identity. It requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`, selects one R9700 by
 and leaves the RTX 5090 primary. OFF builds and other identities reject it; omission preserves
 the ordinary path. The [helper plan](qwen3.8-flash-next-expert-helper.md) specifies compiled-CALIB
 exclusive decode placement, immutable original record bytes, partial arithmetic, guarded
-mailboxes and failure drains. Prefill/shared experts/drafting remain local; Engine scheduling
+mailboxes and failure drains. Prefill runs on both cards (below); shared experts and drafting remain local; Engine scheduling
 and continuation formats do not change. Helper memory is reported separately from CUDA KV/cache.
 
 In helper mode the primary's fixed expert slots hold the pinned hot set P (written once, never
 evicted), its flex slots hold only the F3 tail records that admission and refill place, and prefill
-streams no windows: every other record is read through mapped host memory
+streams no windows
 ([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement)).
+
+Helper prefill ([11.2](qwen3.8-flash-next-expert-helper.md#112-prefill-on-both-cards)) sends the
+helper-owned routes of every prefill sub-chunk (at most 4,096 tokens; wider `--prefill-chunk`
+values are rejected with a helper) to the R9700's grouped expert route through a two-entry
+pinned-host DMA ring, and joins its BF16 partial with the 5090's FP32 local partial. The helper
+works on sub-chunk s while the 5090 runs the mixer and local experts of sub-chunk s + 1, so each
+layer exposes only its last sub-chunk's round trip. The tail records stay mapped reads. Prefill
+chunks of 1 to 4,096 tokens all use the helper. Prefill rounds fail like decode rounds: a latched
+error poisons the Engine, with no fallback.
 
 Startup logs selected hardware/toolchain, memory and record inventory, the P/H/T tiers, CALIB share, upload
 checksums and the exchange nonce. Invalid selection or exchange fails before readiness, never
@@ -442,8 +451,13 @@ after each target layer's MoE inject (not an HC read).
 The append converter and optional binder support a complete 66-tensor companion (32 NVFP4
 matrices, 34 BF16 tensors), preserving base payloads. See the
 [artifact contract](qwen3.8-flash-next-artifact.md#10-optional-dflash2-companion). CLI/server startup
-enables adaptive drafting with a K3 ceiling when that companion is present. The native drafter uses its five layers,
-independent committed-context projections and full shared FP8 head. Graph A appends pending
+enables adaptive drafting with a K3 ceiling when that companion is present. The native drafter
+uses its five layers, independent committed-context projections and full shared FP8 head, which
+every lane's draft columns read in SmallT launches of whole chains of at most 41 columns (an
+Op-contract exception: the FP8 packed-sequence rule keeps independent routes elsewhere, but
+`linear_packed_sequences` aggregates this head, so the default `C*K<=36` costs one head read
+instead of C; a lane's logits may round differently from a solo launch, drafts are proposals and
+verification is authoritative, and a fixed batch is deterministic). Graph A appends pending
 context, proposes, exports IDs and starts target layer zero; host draft-column n-gram reads
 overlap that layer. Anchor rows are fetched after the preceding publication (or prompt sampling),
 independently of the next proposal. Graph B finishes verification and acceptance. Its shared
@@ -764,17 +778,19 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
   references, an arm above `calibrated` (a compile-time check); an uncalibrated arm runs only as
   a fixed or forced arm. The request ceiling starts at seven and only decreases.
 
-**Helper transport.** The decode mailbox capacity grows from 48 to `lanes × W_c` ≤ 96 tokens
-(`kExpertMailboxMaxTokens`), with fixed round-width request DMA (all T rows) for every round of at least 48
-columns (`kExpertMailboxDmaTokens`; previously exactly T48). On the R9700, rounds above 48 columns
-take the helper Op's grouped route with the FP32 return (`kMoeHelperPersistentMaxTokens` = 48
-remains the persistent route's bound); `moe_expert_partition`/`moe_expert_partial_join` admit
-T ≤ 96 (three warp ballots). Routing wide verify rounds through the both-card prefill ring was
-rejected: that ring is not on this branch, returns BF16 (a prefill-only implementation profile,
-whereas decode and verification stay FP32-joined), serializes requests through a two-entry ring
-with host-enqueued copies, and would give one round two transports. One per-layer slot per round,
-the prequeued 48-layer HIP graph per round shape and the FP32 join remain the single verify
-design. With the K3 ceiling the capacity and every shape are unchanged (C12 is T48).
+**Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
+(`kExpertMailboxMaxTokens`), with round-width request DMA (all T rows) for every round of at least
+48 columns (`kExpertMailboxDmaTokens`). On the R9700, rounds above 48 columns take the helper Op's
+grouped route with the FP32 return (`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent
+route); the grouped route has no completion signal, so a one-thread publish kernel follows its
+call and release-stores the staged round sequence, where the persistent route's Op publishes its
+own response. `moe_expert_partition`/`moe_expert_partial_join` admit T ≤ 96 (three warp ballots).
+Routing wide verify rounds through the both-card prefill ring was rejected: the ring returns BF16
+(a prefill-only implementation profile, whereas decode and verification stay FP32-joined),
+serializes requests through a two-entry ring with host-enqueued copies, and would give one round
+two transports. One per-layer slot per round, the prequeued 48-layer HIP graph per round shape
+and the FP32 join remain the single verify design; prefill keeps its ring. With the K3 ceiling the
+capacity and every shape are unchanged (C12 is T48).
 
 **Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch
 `flash-next-dflash-k7`, DFlash companion, NVFP4 KV). Passing: the speculation-policy, State,

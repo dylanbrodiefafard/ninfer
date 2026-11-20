@@ -13,6 +13,8 @@ struct ExpertSlotPlan;
 struct ExpertHelperMemory {
     std::size_t free_at_start_bytes = 0, reserve_bytes = kHelperReserveBytes;
     std::size_t record_bytes = 0, nonrecord_device_bytes = 0;
+    // Of the non-record bytes, the prefill workspace and planes on the helper.
+    std::size_t prefill_device_bytes = 0;
     std::size_t cuda_device_bytes = 0, mailbox_host_bytes = 0;
     std::array<std::int32_t, 2> record_counts{};
 };
@@ -26,6 +28,18 @@ struct ExpertHelperCudaView {
     const std::uint32_t* admission_eligibility;
     float* local_partial;
     float* remote_partial;
+    // Prefill link panels, all for `prefill_tokens` columns. The sub-chunk's activation codes and
+    // scales (A8 only), its helper route planes, the landing buffer of the helper's BF16
+    // partial and two rings (indexed by request parity) of the FP32 local partial and the
+    // hyper-connection write scales a deferred join still needs.
+    std::uint32_t prefill_tokens;
+    std::uint8_t* prefill_codes;
+    float* prefill_scales;
+    std::int32_t* prefill_ids;
+    float* prefill_weights;
+    std::uint16_t* prefill_remote;
+    std::array<float*, kExpertPrefillRing> prefill_partial;
+    std::array<float*, kExpertPrefillRing> prefill_write_scale;
     // Compact VRAM sources: partition writes these, then core owns the guarded mapped copy.
     std::uint16_t* compact_x;
     std::int32_t* compact_ids;
@@ -33,6 +47,8 @@ struct ExpertHelperCudaView {
     std::int32_t* compact_map;
     std::uint32_t* compact_count;
 };
+
+inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
 // One immutable helper and one serialized round owner for this Program. Construct after State,
 // DFlash and extents planning but before ExpertResidency/Forward. round_width is the startup-fixed
@@ -42,14 +58,17 @@ struct ExpertHelperCudaView {
 // Internal activation is startup-only; flag-off construction never calls this class.
 class ExpertHelper {
 public:
+    // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
     ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
                  std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                 void* cuda_stream, std::size_t primary_flex_slots);
+                 std::uint32_t prefill_tokens, void* cuda_stream, std::size_t primary_flex_slots);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
-    // CUDA panel bytes for rounds of up to max_tokens in [1, kExpertMailboxMaxTokens] columns.
-    [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens);
+    // CUDA panel bytes for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens]
+    // columns and prefill requests of prefill_tokens.
+    [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
+                                                       std::uint32_t prefill_tokens);
     // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
     // lanes outside [1, kMaxLanes] or round_width outside [1, kDflashWidth].
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
@@ -61,6 +80,17 @@ public:
     // finish joins both streams and reports any first error before callers may license output.
     [[nodiscard]] std::uint64_t begin_round(std::uint32_t tokens);
     void finish_round();
+    // Prefill round of `requests` requests, one per layer and sub-chunk in publication order.
+    // submit_prefill enqueues, on the CUDA stream, the DMA of the sub-chunk's planes and the
+    // request header, then queues the helper's end of the request; collect_prefill enqueues the
+    // wait for its response and the DMA of its BF16 partial into `result`. Ring entry
+    // request % 2 is reused by request + 2, so the caller collects request k before submitting
+    // request k + 2. finish_round joins both runtimes; a failed round poisons the helper.
+    [[nodiscard]] std::uint64_t begin_prefill_round(std::uint32_t requests);
+    void submit_prefill(const ExpertPrefillShape& shape, const void* activations,
+                        const void* scales, const void* ids, const void* weights);
+    void collect_prefill(const ExpertPrefillShape& shape, void* result);
+    void seal_prefill_round();
     // Idle-boundary check used by every Forward entry point; poisoned state cannot be reused.
     void check_failure() const;
     void cancel_round() noexcept;

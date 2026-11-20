@@ -344,6 +344,93 @@ int join_case(int tokens, double participating, std::uint32_t seed, cudaStream_t
     return failures;
 }
 
+// moe_expert_prefill_routes: an exact per-entry selection. Entry (j,t) keeps its expert and
+// weight bits when the expert is helper-owned, else {-1, +0}.
+int prefill_routes_case(int tokens, Locality locality, std::uint32_t seed, cudaStream_t stream) {
+    std::mt19937 rng(seed);
+    const std::string label =
+        std::string("moe_expert_prefill_routes T=") + std::to_string(tokens) + " " + name(locality);
+    const auto extent                    = static_cast<std::size_t>(tokens);
+    const RoundInputs in                 = make_round(tokens, rng);
+    const std::vector<bool> local        = make_locality(locality, rng);
+    const std::vector<std::int32_t> mask = locality_words(local);
+    std::vector<std::int32_t> expected_ids(extent * kRoutes);
+    std::vector<std::uint32_t> expected_weights(extent * kRoutes);
+    for (std::size_t i = 0; i < expected_ids.size(); ++i) {
+        const bool helper   = !local[static_cast<std::size_t>(in.ids[i])];
+        expected_ids[i]     = helper ? in.ids[i] : -1;
+        expected_weights[i] = helper ? to_bits(in.weights[i]) : 0U;
+    }
+    const DeviceBuffer ids     = to_device(in.ids);
+    const DeviceBuffer weights = to_device(in.weights);
+    const DeviceBuffer words   = to_device(mask);
+    GuardedDeviceBuffer helper_ids(extent * kRoutes * 4);
+    GuardedDeviceBuffer helper_weights(extent * kRoutes * 4);
+    helper_ids.fill(kPoison);
+    helper_weights.fill(kPoison);
+    Tensor ids_view(helper_ids.data(), DType::I32, {kRoutes, tokens});
+    Tensor weights_view(helper_weights.data(), DType::FP32, {kRoutes, tokens});
+    ops::moe_expert_prefill_routes(Tensor(ids.p, DType::I32, {kRoutes, tokens}),
+                                   Tensor(weights.p, DType::FP32, {kRoutes, tokens}),
+                                   Tensor(words.p, DType::I32, {ops::kMoeExpertMaskWords}),
+                                   ids_view, weights_view, stream);
+    cuda_synchronize(stream);
+    int failures =
+        verify_exact((label + " helper_ids").c_str(),
+                     from_device<std::int32_t>(helper_ids.data(), extent * kRoutes), expected_ids);
+    failures += verify_exact((label + " helper_weights").c_str(),
+                             from_device<std::uint32_t>(helper_weights.data(), extent * kRoutes),
+                             expected_weights);
+    failures += helper_ids.verify_guards(label + " helper_ids");
+    failures += helper_weights.verify_guards(label + " helper_weights");
+    return failures;
+}
+
+// moe_expert_prefill_join: one FP32 addition of the local partial and the widened BF16 helper
+// row, rounded once to BF16 (ties in both directions, signed zeros). The oracle repeats that
+// arithmetic on the host.
+int prefill_join_case(int tokens, std::uint32_t seed, cudaStream_t stream) {
+    std::mt19937 rng(seed);
+    const std::string label = "moe_expert_prefill_join T=" + std::to_string(tokens);
+    const auto extent       = static_cast<std::size_t>(tokens) * kHidden;
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::uniform_int_distribution<std::uint32_t> low(0, 0xffff);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    std::vector<float> partial(extent);
+    std::vector<std::uint16_t> helper(extent);
+    for (std::size_t i = 0; i < extent; ++i) {
+        const float base  = bf16_to_f32(f32_to_bf16(normal(rng)));
+        const double roll = unit(rng);
+        partial[i]        = from_bits(to_bits(base) | low(rng));
+        helper[i]         = f32_to_bf16(normal(rng));
+        if (roll < 0.25) {
+            const float half = std::ldexp(1.0F, std::ilogb(base) - 8);
+            partial[i]       = base;
+            helper[i]        = f32_to_bf16((low(rng) & 1U) != 0 ? half : -half);
+        } else if (roll < 0.27) {
+            partial[i] = (low(rng) & 1U) != 0 ? -0.0F : 0.0F;
+            helper[i]  = (low(rng) & 1U) != 0 ? 0x8000U : 0U;
+        }
+    }
+    std::vector<std::uint16_t> expected(extent);
+    for (std::size_t i = 0; i < extent; ++i) {
+        expected[i] = f32_to_bf16(partial[i] + bf16_to_f32(helper[i]));
+    }
+    const DeviceBuffer partial_device = to_device(partial);
+    const DeviceBuffer helper_device  = to_device(helper);
+    GuardedDeviceBuffer y(extent * 2);
+    y.fill(0xff);
+    Tensor y_view(y.data(), DType::BF16, {kHidden, tokens});
+    ops::moe_expert_prefill_join(Tensor(partial_device.p, DType::FP32, {kHidden, tokens}),
+                                 Tensor(helper_device.p, DType::BF16, {kHidden, tokens}), y_view,
+                                 stream);
+    cuda_synchronize(stream);
+    int failures =
+        verify_exact(label.c_str(), from_device<std::uint16_t>(y.data(), extent), expected);
+    failures += y.verify_guards(label + " y");
+    return failures;
+}
+
 // Validation rejects these calls before any device access, so the views only need valid
 // addresses.
 int invalid_argument_cases() {
@@ -391,6 +478,8 @@ int main(int argc, char** argv) {
             failures += partition_case(96, Locality::Half, 101U, stream);
             failures += partition_case(5, Locality::All, 103U, stream);
             failures += join_case(96, 0.6, 105U, stream);
+            failures += prefill_routes_case(517, Locality::Half, 107U, stream);
+            failures += prefill_join_case(33, 109U, stream);
         } else {
             failures += invalid_argument_cases();
             std::uint32_t seed = 11;
@@ -404,6 +493,13 @@ int main(int argc, char** argv) {
             failures += partition_graph_case(20, seed++, stream);
             failures += partition_graph_case(48, seed++, stream);
             failures += partition_graph_case(96, seed++, stream);
+            for (const int tokens : {1, 49, 512, 4096}) {
+                for (const Locality locality :
+                     {Locality::All, Locality::None, Locality::Half, Locality::Most}) {
+                    failures += prefill_routes_case(tokens, locality, seed++, stream);
+                }
+                failures += prefill_join_case(tokens, seed++, stream);
+            }
             for (const int tokens : {1, 4, 20, 48, 96}) {
                 for (const double participating : {0.0, 0.5, 1.0}) {
                     failures += join_case(tokens, participating, seed++, stream);

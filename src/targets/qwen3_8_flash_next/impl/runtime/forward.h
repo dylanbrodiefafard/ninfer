@@ -87,6 +87,12 @@ struct ForwardOptions {
     // Predictive expert staging of decode and verification rounds (the Forward class comment); it
     // changes no result, only when records cross PCIe. Disabled allocates no staging storage.
     ExpertStaging expert_staging = ExpertStaging::Enabled;
+    // Activation profile of the routed experts of prefill sub-chunks (decode and verification
+    // rounds are always A16). A16 feeds the expert products BF16 activations; A8 quantizes each
+    // gate/up and down input row to E4M3 with an FP32 row scale (moe_activation_quantize's codec,
+    // shared by both cards). With an expert helper the profile also fixes the link form: A16 sends
+    // the BF16 activations, A8 the E4M3 codes and row scales (half the bytes).
+    ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A16;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Program-owned stable CUDA helper panels; included in device_bytes before fixed-slot
     // planning, but allocated by ExpertHelper rather than this Forward's arenas.
@@ -641,6 +647,11 @@ private:
                          std::span<const std::int32_t> next_tokens, bool final_super_chunk,
                          const LogitsSink& sink, const ForwardObserver* observer,
                          std::span<const std::int32_t> score_targets);
+    // run_super_chunk's work: the inputs, the layers and the head or scoring.
+    void enqueue_super_chunk(std::int32_t lane, std::span<const std::int32_t> tokens,
+                             std::span<const std::int32_t> next_tokens, bool final_super_chunk,
+                             const LogitsSink& sink, const ForwardObserver* observer,
+                             std::span<const std::int32_t> score_targets);
     // The sub-chunks of a super-chunk of `tokens` tokens of `lane` at first_position.
     [[nodiscard]] std::vector<SubChunk> sub_chunks(std::int32_t lane, std::int32_t tokens,
                                                    std::int32_t first_position) const;
@@ -672,8 +683,16 @@ private:
     void ple(const SubChunk& chunk);
     void capture_features(std::int32_t layer, const SubChunk& chunk);
     // `streamed`: the super-chunk streams through the windows; `last`: chunk is its last sub-chunk.
+    // `request`: with a helper, the round-local index of this prefill sub-chunk's helper request
+    // (layer * sub-chunks + chunk.index); a prefill sub-chunk then ends after its local experts,
+    // and moe_join_prefill completes it once the helper's partial has arrived.
     void moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool last,
-             const ForwardObserver* observer);
+             const ForwardObserver* observer, std::uint32_t request);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Collects request `request`'s helper partial, joins it with the local partial moe left in the
+    // request's ring entry and injects the MoE output into the residual.
+    void moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request);
+#endif
     [[nodiscard]] bool windowed(std::int32_t tokens) const noexcept;
     // borrow_windows lends 2 window_slots_ consecutive F3 slots out of the cache, starting at the
     // CLOCK hand, or at slot 0 when the run would wrap; it synchronizes stream_ to read the hand.
