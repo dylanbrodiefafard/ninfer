@@ -117,7 +117,80 @@ __global__ void __launch_bounds__(kJoinThreads)
                          *reinterpret_cast<const unsigned*>(&high)));
 }
 
+constexpr int kRoutesThreads = 256;
+
+// Grid ceil(10 T / 256), block 256: thread i owns entry i of the [10,T] route planes.
+__global__ void __launch_bounds__(kRoutesThreads)
+    moe_expert_prefill_routes_kernel(const std::int32_t* __restrict__ expert_ids,
+                                     const float* __restrict__ route_weights,
+                                     const std::uint32_t* __restrict__ local_experts,
+                                     std::int32_t* __restrict__ helper_ids,
+                                     float* __restrict__ helper_weights, int entries) {
+    const int i = static_cast<int>(blockIdx.x) * kRoutesThreads + static_cast<int>(threadIdx.x);
+    if (i >= entries) { return; }
+    const int expert  = clamped_expert(expert_ids[i]);
+    const bool helper = !is_local(local_experts, expert);
+    helper_ids[i]     = helper ? expert : kMoeHelperInactiveExpert;
+    helper_weights[i] = helper ? route_weights[i] : 0.0F;
+}
+
+constexpr int kPrefillJoinThreads    = 256;
+constexpr int kJoinElementsPerThread = 8;
+
+// Grid ceil(2560 T / 8 / 256), block 256: thread i adds elements 8 i .. 8 i + 7 of the flat
+// [T][2560] partial and helper (2560 is a multiple of 8, so a vector never straddles a token) in
+// FP32 and rounds each sum once to BF16 (two float4 and one 16-byte load, one 16-byte store).
+__global__ void __launch_bounds__(kPrefillJoinThreads)
+    moe_expert_prefill_join_kernel(const float* __restrict__ partial,
+                                   const std::uint16_t* __restrict__ helper,
+                                   std::uint16_t* __restrict__ y, std::int64_t vectors) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * kPrefillJoinThreads +
+                           static_cast<std::int64_t>(threadIdx.x);
+    if (i >= vectors) { return; }
+    const std::int64_t base = i * kJoinElementsPerThread;
+    const float4 a          = load_vec<float4>(partial + base);
+    const float4 b          = load_vec<float4>(partial + base + 4);
+    const uint4 h           = load_vec<uint4>(helper + base);
+    const auto widen        = [](unsigned bits, bool high) {
+        return __uint_as_float(high ? (bits & 0xffff0000U) : (bits << 16U));
+    };
+    uint4 out;
+    const float sums[8] = {a.x + widen(h.x, false), a.y + widen(h.x, true),
+                           a.z + widen(h.y, false), a.w + widen(h.y, true),
+                           b.x + widen(h.z, false), b.y + widen(h.z, true),
+                           b.z + widen(h.w, false), b.w + widen(h.w, true)};
+    unsigned packed[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const __nv_bfloat162 pair = __floats2bfloat162_rn(sums[2 * k], sums[2 * k + 1]);
+        packed[k]                 = *reinterpret_cast<const unsigned*>(&pair);
+    }
+    out = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    store_vec(y + base, out);
+}
+
 } // namespace
+
+void moe_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
+                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,
+                                      float* helper_weights, std::int32_t tokens,
+                                      cudaStream_t stream) {
+    const int entries = tokens * kRoutes;
+    moe_expert_prefill_routes_kernel<<<(entries + kRoutesThreads - 1) / kRoutesThreads,
+                                       kRoutesThreads, 0, stream>>>(
+        expert_ids, route_weights, local_experts, helper_ids, helper_weights, entries);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_expert_prefill_join_launch(const float* partial, const std::uint16_t* helper,
+                                    std::uint16_t* y, std::int32_t tokens, cudaStream_t stream) {
+    const std::int64_t vectors =
+        static_cast<std::int64_t>(tokens) * kMoeHidden / kJoinElementsPerThread;
+    moe_expert_prefill_join_kernel<<<static_cast<unsigned>((vectors + kPrefillJoinThreads - 1) /
+                                                           kPrefillJoinThreads),
+                                     kPrefillJoinThreads, 0, stream>>>(partial, helper, y, vectors);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* expert_ids,
                                  const float* route_weights, const std::uint32_t* local_experts,

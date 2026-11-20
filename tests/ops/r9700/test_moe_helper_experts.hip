@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -54,12 +56,15 @@ constexpr int kPrefillCapacity = 4096;
 // projection rounded to BF16 (8 significant bits; relative RMS error about 2^-7 / sqrt(12) / 1.5
 // ~= 1.5e-3 for values spread over a binade). Its independent element errors pass through the
 // down matrix with the same gain as the product itself, so each route's contribution carries
-// about 1.5e-3 relative RMS error, and so does their weighted sum. An FP32 output adds no output
-// rounding; FP32 sums over K = 2560 and 640, the per-group E4M3 scaling and the FP32 SiLU stay
-// below 1e-5. Expected relative L2 is about 1.5e-3; the bound allows 3e-3. Pointwise, the error
-// is Gaussian-like with RMS near 1.5e-3 rms(y) ~= 4e-4 max|y| (rms/max ~ 1/4 for these sums), so
-// six deviations stay under 2.5e-3 max|y|; the gross cap is 4e-3 of the largest reference
-// magnitude of the case, an absolute bound that elements cancelling to near zero also meet.
+// about 1.5e-3 relative RMS error, and so does their weighted sum. At prefill extents the route
+// also stores each contribution rounded to BF16 before the sum, an independent error of the same
+// size: about 2.1e-3 in quadrature. An FP32 output adds no output rounding; FP32 sums over
+// K = 2560 and 640, the per-group E4M3 scaling and the FP32 SiLU stay below 1e-5. Expected
+// relative L2 is about 1.5e-3 (decode extents) or 2.1e-3 (prefill); the bound allows 3e-3.
+// Pointwise, the error is Gaussian-like with RMS near 2.1e-3 rms(y) ~= 5e-4 max|y| (rms/max ~ 1/4
+// for these sums), so six deviations stay under 3.2e-3 max|y|; the gross cap is 4e-3 of the
+// largest reference magnitude of the case, an absolute bound that elements cancelling to near zero
+// also meet.
 constexpr test::ReductionCriterion kCriterion{/*relative_l2*/ 3.0e-3, /*gross_absolute*/ 0.0,
                                               /*gross_relative_to_max_reference*/ 4.0e-3};
 
@@ -93,8 +98,9 @@ constexpr test::ReductionCriterion bf16_criterion(const test::ReductionCriterion
 //     both for small g (SiLU ~ g / 2) and for large g (SiLU ~ ReLU), so h carries sqrt(2) e_q.
 //   down input: the row quantization adds an independent e_q, so D h, each route's contribution,
 //     and the token's weighted sum of independently erring routes carry sqrt(3) e_q ~= 0.041.
-// The BF16 product rounding (1.5e-3) adds in quadrature (0.04 percent). As for A16 the bound
-// allows twice the expected relative L2, and the gross cap 2.7 times it (six deviations of an
+// The BF16 roundings of the product and, at prefill extents, of each stored contribution (about
+// 1.5e-3 each) add in quadrature (about 0.1 percent). The bound allows twice the expected
+// relative L2, and the gross cap 2.7 times it (six deviations of an
 // error RMS of e rms(y) ~= e max|y| / 4); every sampled token's own relative L2 must also stay
 // below 1.5 times the bound, so a token with a misapplied scale cannot hide in the aggregate.
 constexpr double kE4m3UnitRoundoff = 0x1p-4;
@@ -186,6 +192,8 @@ public:
     MappedHostArray& operator=(const MappedHostArray&) = delete;
 
     [[nodiscard]] T* data() const noexcept { return alias_; }
+
+    [[nodiscard]] T* host() const noexcept { return host_; }
 
     [[nodiscard]] std::vector<T> download() const { return std::vector<T>(host_, host_ + count_); }
 
@@ -842,7 +850,9 @@ int queued_calls(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
 
 // A decode-extent call whose y is host memory mapped into the device (the expert-helper
 // mailbox's response payload, which the Op writes in place): the oracle's criterion, and the
-// bits of the same call with a device y.
+// bits of the same call with a device y. The same call with a completion signal into mapped host
+// memory: the host, an observer on another agent, acquires the signal value while the call may
+// still be draining and must then read exactly those bits of y.
 int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
                   ops::MoeHelperExpertsWorkspace& workspace, const BankState& bank) {
     const char* label   = "T16 y in mapped host memory";
@@ -855,6 +865,28 @@ int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store
     int failures                              = 0;
     if (device.invoke(workspace) != expected) {
         std::cerr << label << ": y differs from the device-memory call\n";
+        ++failures;
+    }
+    constexpr std::uint64_t kSignal = 0x9e3779b97f4a7c15ULL;
+    MappedHostArray<std::uint64_t> flag(1);
+    DeviceArray<std::uint64_t> value(1);
+    value.upload(&kSignal, 1);
+    flag.fill_bytes(0);
+    mapped.poison();
+    auto args       = mapped.args();
+    args.completion = {.flag = flag.data(), .value = value.data()};
+    ops::moe_helper_experts(args, workspace, nullptr);
+    const auto start = std::chrono::steady_clock::now();
+    bool signalled   = false;
+    while (!signalled && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+        signalled = std::atomic_ref<std::uint64_t>(*flag.host()).load(std::memory_order_acquire) ==
+                    kSignal;
+    }
+    const std::vector<std::uint32_t> observed = mapped.output();
+    hip_check(hipDeviceSynchronize(), "signalled moe_helper_experts");
+    if (!signalled || observed != expected) {
+        std::cerr << label << ": completion signal " << (signalled ? "preceded y" : "missing")
+                  << "\n";
         ++failures;
     }
     std::vector<Output> outputs;
@@ -1186,6 +1218,17 @@ int run() {
         args.y    = static_cast<std::uint16_t*>(args.y) + 1;
         ops::moe_helper_experts(args, workspace, nullptr);
     });
+    DeviceArray<std::uint64_t> signal_words(2);
+    failures += expect_rejected("completion signal without a value", [&] {
+        auto args       = valid.args();
+        args.completion = {.flag = signal_words.data(), .value = nullptr};
+        ops::moe_helper_experts(args, workspace, nullptr);
+    });
+    failures += expect_rejected("completion flag inside y", [&] {
+        auto args       = valid.args();
+        args.completion = {.flag = static_cast<std::uint64_t*>(args.y), .value = signal_words.data()};
+        ops::moe_helper_experts(args, workspace, nullptr);
+    });
     failures += expect_rejected("y aliases x", [&] {
         auto args = valid.args();
         args.y    = const_cast<std::uint16_t*>(args.x);
@@ -1195,6 +1238,11 @@ int run() {
     const Inputs prefill_inputs = make_inputs(wide, 60, 64, Routing::Skewed, 22U);
     Run a8(*fixture, store, prefill_inputs, OutputDtype::Bf16, Profile::A8);
     a8.set_bank(wide);
+    failures += expect_rejected("completion signal on a prefill extent", [&] {
+        auto args       = a8.args();
+        args.completion = {.flag = signal_words.data(), .value = signal_words.data() + 1};
+        ops::moe_helper_experts(args, prefill, nullptr);
+    });
     failures += expect_rejected("A8 on decode extent", [&] {
         auto args       = a8.args();
         args.max_tokens = ops::kMoeHelperMaxTokens;

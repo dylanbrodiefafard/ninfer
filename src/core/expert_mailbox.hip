@@ -8,18 +8,29 @@
 
 namespace ninfer {
 namespace {
-__device__ std::uint64_t load(const std::uint64_t* p) {
+// Polling loads are relaxed, so independent loads are in flight together (one mapped round trip),
+// where each system acquire would wait for its own round trip and cache invalidation. Drain and
+// failure flags guard no data; a matching request sequence becomes the acquire of the payload
+// through the system acquire fence that follows the match (request_compact).
+__device__ std::uint64_t relaxed(const std::uint64_t* p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// The prefill ring's one-thread waits, one per sub-chunk request rather than per decode layer,
+// acquire their ticket with a plain system-scope acquire load.
+__device__ std::uint64_t acquire(const std::uint64_t* p) {
     return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-__device__ bool failed(ExpertMailboxView view) {
-    return __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.failure->code),
-                             __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0 ||
-           __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.peer_failure->code),
-                             __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0;
+__device__ bool failed(const ExpertWireLines& view) {
+    const auto own  = __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.failure->code),
+                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const auto peer = __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.peer_failure->code),
+                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return (own != 0) | (peer != 0);
 }
 
-__device__ void fail(ExpertMailboxView view, std::uint32_t layer, ExpertWireError code) {
+__device__ void fail(const ExpertWireLines& view, std::uint32_t layer, ExpertWireError code) {
     // One HIP stream, one leader per serialized kernel; never RMW a CUDA/CPU-owned line.
     // Fatal causes, including a seal timeout, supersede only benign cancellation records.
     const auto own = static_cast<ExpertWireError>(
@@ -36,15 +47,16 @@ __device__ void fail(ExpertMailboxView view, std::uint32_t layer, ExpertWireErro
         view.failure->side     = ExpertWireSide::Hip;
         view.failure->sequence = view.control->sequence;
         view.failure->layer    = layer;
-        __threadfence_system();
+        // The system-scope release store orders the detail stores before the code.
         __hip_atomic_store(reinterpret_cast<std::uint32_t*>(&view.failure->code),
                            static_cast<std::uint32_t>(code), __ATOMIC_RELEASE,
                            __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
-__device__ bool cancelled(ExpertMailboxView view) {
-    return load(&view.cancellation->sequence) == view.control->sequence || failed(view);
+__device__ bool cancelled(const ExpertWireLines& view, std::uint64_t sequence) {
+    const auto cancel = relaxed(&view.cancellation->sequence);
+    return (cancel == sequence) | failed(view);
 }
 
 constexpr std::uint32_t kCopyThreads = 256;
@@ -82,116 +94,225 @@ __device__ void copy_bytes(void* destination, const void* source, std::uint32_t 
     }
 }
 
-// No response to publish ahead of an import (the round's first layer).
-constexpr std::uint32_t kNoResponse = 0xFFFFFFFFU;
+// Compact tokens whose activation rows one import CTA copies below T48: 4 x 5120 bytes are 1280
+// uint4 units, five per thread, all in flight together.
+constexpr std::uint32_t kImportTokens = 4;
 
-// Leader only: publishes the response of `layer` for its n compact tokens. The payload rows
-// [0, n) were written in place through the HIP alias (ExpertMailboxSlot::partial) by earlier
-// kernels of this stream, the helper Op or the qualification store. Stream order completes those
-// stores before this kernel starts, and the system-scope release fence ahead of the sequence store
-// (gfx12: global_wb scope:SCOPE_SYS, then s_wait_storecnt 0) writes back any of them still held in
-// the device L2, so a consumer that acquires the sequence reads the payload. A failed or cancelled
-// round publishes Failed; its payload is not licensed whatever it holds.
-__device__ void publish_response(ExpertMailboxView view, std::uint32_t layer, std::uint32_t n,
-                                 std::uint32_t tokens) {
-    if (load(&view.cancellation->sequence) == view.control->sequence) {
-        fail(view, layer, ExpertWireError::Cancelled);
-    }
-    auto* header           = view.slots[layer].response;
-    header->version        = kExpertWireVersion;
-    header->layer          = layer;
-    header->tokens         = tokens;
-    header->compact_tokens = n;
-    header->status         = failed(view) ? ExpertWireStatus::Failed
-                                          : (n == 0 ? ExpertWireStatus::Skip : ExpertWireStatus::Work);
-    __threadfence_system();
-    __hip_atomic_store(&header->sequence, view.control->sequence, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+// Import CTAs of a T-token graph: one at T48 (fixed request DMA follows the kernel), otherwise one
+// per kImportTokens compact-token columns of capacity T.
+constexpr std::uint32_t import_blocks(std::uint32_t tokens) {
+    return tokens == kExpertMailboxMaxTokens ? 1 : (tokens + kImportTokens - 1) / kImportTokens;
 }
 
-// One 256-thread CTA per layer. The leader first publishes the previous layer's response (respond
-// != kNoResponse; *count still holds that layer's compact count), then performs the bounded
-// system acquire of this layer's request; a shared count and barrier transfer acquisition to all
-// payload readers. No mapped payload access on SKIP/error. The wall clock has the constant
-// frequency queried by the host (not the variable shader clock).
-__global__ void __launch_bounds__(kCopyThreads)
-    import_packet(ExpertMailboxView view, std::uint32_t layer, std::uint32_t respond, void* x,
-                  void* ids, void* weights, std::uint32_t* count, std::uint32_t tokens,
-                  std::uint64_t deadline_ticks) {
-    __shared__ std::uint32_t n;
-    if (threadIdx.x == 0) {
-        if (respond != kNoResponse) { publish_response(view, respond, *count, tokens); }
-        n                = 0;
-        const auto start = static_cast<std::uint64_t>(wall_clock64());
-        auto* header     = view.slots[layer].request;
-        bool valid       = true;
-        while (load(&header->sequence) != view.control->sequence) {
-            if (cancelled(view)) {
-                fail(view, layer, ExpertWireError::Cancelled);
-                valid = false;
-                break;
-            }
-            if (static_cast<std::uint64_t>(wall_clock64()) - start >= deadline_ticks) {
+// Leader only, after the request sequence matched: the compact count of a header that describes
+// exactly this layer's request for the round's shape, or nullopt. The system acquire fence makes
+// the matching relaxed sequence load the acquire, so the header and payload reads that follow
+// observe the CUDA writer's stores. Every field is loaded before any comparison.
+__device__ std::optional<std::uint32_t> request_compact(const ExpertWireHeader& header,
+                                                        std::uint32_t layer, std::uint32_t tokens,
+                                                        std::uint32_t round) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const auto version = header.version, at = header.layer, shape = header.tokens,
+               compact = header.compact_tokens;
+    const auto status  = header.status;
+    const bool matches = (version == kExpertWireVersion) & (at == layer) & (shape == tokens) &
+                         (shape == round) & (compact <= tokens) &
+                         (status == (compact == 0 ? ExpertWireStatus::Skip : ExpertWireStatus::Work));
+    return matches ? std::optional<std::uint32_t>(compact) : std::nullopt;
+}
+
+// Leader of import CTA 0, the layer's single HIP failure writer. Performs the bounded system
+// acquire of request `layer` (each poll issues the sequence and drain-flag loads together, one
+// mapped round trip; a drain flag stops it), writes the compact count the helper Op consumes
+// (zero on SKIP/error), and stages response `layer`: its header fields (Failed when the import
+// failed or was cancelled) and, in *publication, the round sequence that the helper Op's
+// completion signal release-stores into the response sequence after the Op's last payload store.
+// A request observed published and valid is imported even if cancellation arrives later: its
+// writer completed every payload store before publishing the sequence and publishes a layer once
+// per round, so no writer store can race the import or the fixed T48 DMA; the CUDA consumer
+// checks the drain flags after it acquires the response, and the host licenses no cancelled
+// round. The wall clock has the constant frequency queried by the host (not the variable shader
+// clock).
+__device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uint32_t layer,
+                                         std::uint32_t* count, std::uint64_t* publication,
+                                         std::uint32_t tokens, std::uint64_t deadline_ticks) {
+    const std::uint64_t sequence = view.control->sequence;
+    const std::uint32_t round    = view.control->tokens;
+    const auto start             = static_cast<std::uint64_t>(wall_clock64());
+    auto* header                 = view.slots[layer].request;
+    std::optional<std::uint32_t> n;
+    for (;;) {
+        const auto seen = relaxed(&header->sequence);
+        const bool stop = cancelled(view, sequence);
+        // A drain flag seen with the match still drains: the count stays zero and the response
+        // is staged Failed, so the Op consumes nothing of a stopping round.
+        if (stop) { break; }
+        if (seen == sequence) {
+            n = request_compact(*header, layer, tokens, round);
+            if (!n) { fail(view, layer, ExpertWireError::Protocol); }
+            break;
+        }
+        if (static_cast<std::uint64_t>(wall_clock64()) - start >= deadline_ticks) {
+            fail(view, layer, ExpertWireError::Deadline);
+            break;
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+    if (!n) {
+        fail(view, layer, ExpertWireError::Cancelled);
+        // Failed T48 imports still have fixed DMA nodes. Seal the source against future
+        // writers, joining an already-claimed writer before those DMA nodes may execute.
+        __hip_atomic_store(&view.slots[layer].response->copy_guard, sequence, __ATOMIC_SEQ_CST,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+        __threadfence_system();
+        const auto seal_start = static_cast<std::uint64_t>(wall_clock64());
+        while (__hip_atomic_load(&header->copy_guard, __ATOMIC_SEQ_CST,
+                                 __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
+            if (static_cast<std::uint64_t>(wall_clock64()) - seal_start >= deadline_ticks) {
+                // The round is poisoned and count stays zero. Never abort the process for a
+                // failed publisher; fixed DMA bytes cannot license any helper jobs.
                 fail(view, layer, ExpertWireError::Deadline);
-                valid = false;
                 break;
             }
             __builtin_amdgcn_s_sleep(1);
         }
-        if (valid && !cancelled(view)) {
-            if (header->version != kExpertWireVersion || header->layer != layer ||
-                header->tokens != tokens || header->tokens != view.control->tokens ||
-                header->compact_tokens > tokens ||
-                (header->compact_tokens == 0 ? header->status != ExpertWireStatus::Skip
-                                             : header->status != ExpertWireStatus::Work)) {
-                fail(view, layer, ExpertWireError::Protocol);
-            } else {
-                n = header->compact_tokens;
-            }
-        }
-        if (cancelled(view)) {
-            fail(view, layer, ExpertWireError::Cancelled);
-            // Failed T48 imports still have fixed DMA nodes. Seal the source against future
-            // writers, joining an already-claimed writer before those DMA nodes may execute.
-            __hip_atomic_store(&view.slots[layer].response->copy_guard, view.control->sequence,
-                               __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
-            __threadfence_system();
-            const auto seal_start = static_cast<std::uint64_t>(wall_clock64());
-            while (__hip_atomic_load(&header->copy_guard, __ATOMIC_SEQ_CST,
-                                     __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
-                if (static_cast<std::uint64_t>(wall_clock64()) - seal_start >= deadline_ticks) {
-                    // The round is poisoned and count stays zero. Never abort the process for
-                    // a failed publisher; fixed DMA bytes cannot license any helper jobs.
-                    fail(view, layer, ExpertWireError::Deadline);
-                    break;
-                }
-                __builtin_amdgcn_s_sleep(1);
-            }
-            n = 0;
-        }
-        *count = n;
+    }
+    const std::uint32_t compact = n.value_or(0);
+    *count                      = compact;
+    auto* response              = view.slots[layer].response;
+    response->version           = kExpertWireVersion;
+    response->layer             = layer;
+    response->tokens            = tokens;
+    response->compact_tokens    = compact;
+    response->status            = !n ? ExpertWireStatus::Failed
+                                     : (compact == 0 ? ExpertWireStatus::Skip : ExpertWireStatus::Work);
+    *publication                = sequence;
+    return compact;
+}
+
+// Leader of every other import CTA: the same acquire and header check, but no deadline, no
+// failure record and no staging. CTA 0 runs in every import, and every way its leader
+// stops without the request sequence becoming visible (cancellation, deadline, seal) leaves a
+// cancellation or failure code that cancelled() observes, so this wait ends within that leader's
+// deadline. A CTA that stops early copies nothing; that happens only in a cancelled or failed
+// round, whose response the CUDA consumer and the host never license.
+__device__ std::uint32_t observe_request(const ExpertMailboxView& view, std::uint32_t layer,
+                                         std::uint32_t tokens) {
+    const std::uint64_t sequence = view.control->sequence;
+    const std::uint32_t round    = view.control->tokens;
+    auto* header                 = view.slots[layer].request;
+    for (;;) {
+        const auto seen = relaxed(&header->sequence);
+        const bool stop = cancelled(view, sequence);
+        if (seen == sequence) { return request_compact(*header, layer, tokens, round).value_or(0); }
+        if (stop) { return 0; }
+        __builtin_amdgcn_s_sleep(1);
+    }
+}
+
+// Grid import_blocks(tokens), block kCopyThreads. The leader of CTA b acquires request `layer`
+// itself (CTA 0 as the failure writer and response stager, the others as observers), and a
+// shared count and barrier transfer that acquisition to the CTA's payload readers. Below T48, CTA
+// b copies the activation rows of compact tokens [4 b, min(4 b + 4, N)) and CTA 0 also the ID and
+// weight planes; at T48 the fixed request DMA follows the kernel. No mapped payload access on
+// SKIP/error.
+__global__ void __launch_bounds__(kCopyThreads)
+    import_packet(ExpertMailboxView view, std::uint32_t layer, std::byte* x, void* ids,
+                  void* weights, std::uint32_t* count, std::uint64_t* publication,
+                  std::uint32_t tokens, std::uint64_t deadline_ticks) {
+    __shared__ std::uint32_t n;
+    if (threadIdx.x == 0) {
+        n = blockIdx.x == 0
+                ? acquire_request(view, layer, count, publication, tokens, deadline_ticks)
+                : observe_request(view, layer, tokens);
     }
     __syncthreads();
-    if (tokens != 48) {
-        copy_bytes(x, view.slots[layer].activations, n * kExpertActivationBytes);
+    if (tokens == kExpertMailboxMaxTokens) { return; }
+    const std::uint32_t first = blockIdx.x * kImportTokens;
+    if (first < n) {
+        const auto offset = static_cast<std::size_t>(first) * kExpertActivationBytes;
+        const std::uint32_t rows = n - first < kImportTokens ? n - first : kImportTokens;
+        copy_bytes(x + offset, static_cast<const std::byte*>(view.slots[layer].activations) + offset,
+                   rows * kExpertActivationBytes);
+    }
+    if (blockIdx.x == 0) {
         copy_bytes(ids, view.slots[layer].ids, n * 40);
         copy_bytes(weights, view.slots[layer].weights, n * 40);
     }
 }
 
-// One thread publishes the response of `layer` (the round's last), as import_packet does for the
-// layers before it.
-__global__ void respond_packet(ExpertMailboxView view, std::uint32_t layer,
-                               const std::uint32_t* count, std::uint32_t tokens) {
-    publish_response(view, layer, *count, tokens);
-}
-
 // One 256-thread CTA writes rows [0, *count) of a VRAM partial into the slot's response payload
-// through the HIP alias with plain stores, as the helper Op writes it (startup qualification).
+// through the HIP alias with plain stores and then publishes the response as the helper Op's
+// completion signal does (startup qualification): the barrier orders every thread's stores before
+// the leader's system-scope release store of *publication into the response sequence.
 __global__ void __launch_bounds__(kCopyThreads)
     store_partial(ExpertMailboxView view, std::uint32_t layer, const void* partial,
-                  const std::uint32_t* count) {
+                  const std::uint32_t* count, const std::uint64_t* publication) {
     copy_bytes(view.slots[layer].partial, partial, *count * kExpertPartialBytes);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __hip_atomic_store(&view.slots[layer].response->sequence, *publication, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+// One thread. Bounded wait for prefill request `request`, then *count = tokens when the request is
+// the expected well-formed Work packet and 0 after any wait failure or latched error. The wall
+// clock has the constant frequency queried by the host.
+__global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t request,
+                                      std::uint32_t layer, std::uint32_t tokens,
+                                      std::uint32_t* count, std::uint64_t deadline_ticks) {
+    const auto* header           = view.slots[request % kExpertPrefillRing].request;
+    const std::uint64_t sequence = view.control->sequence;
+    const auto ticket            = expert_prefill_ticket(sequence, request);
+    const auto start             = static_cast<std::uint64_t>(wall_clock64());
+    bool valid                   = true;
+    while (acquire(&header->sequence) != ticket) {
+        if (cancelled(view, sequence)) {
+            fail(view, layer, ExpertWireError::Cancelled);
+            valid = false;
+            break;
+        }
+        if (static_cast<std::uint64_t>(wall_clock64()) - start >= deadline_ticks) {
+            fail(view, layer, ExpertWireError::Deadline);
+            valid = false;
+            break;
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+    if (valid && cancelled(view, sequence)) {
+        fail(view, layer, ExpertWireError::Cancelled);
+        valid = false;
+    }
+    if (valid && (header->version != kExpertWireVersion || header->layer != layer ||
+                  header->tokens != tokens || header->compact_tokens != tokens ||
+                  header->status != ExpertWireStatus::Work)) {
+        fail(view, layer, ExpertWireError::Protocol);
+        valid = false;
+    }
+    *count = valid ? tokens : 0;
+}
+
+// One thread, after the response payload's DMA completed in stream order. A failed round
+// publishes a Failed header so the waiting CUDA side stops instead of timing out.
+__global__ void prefill_export_packet(ExpertPrefillView view, std::uint32_t request,
+                                      std::uint32_t layer, std::uint32_t tokens,
+                                      const std::uint32_t* count) {
+    auto* header                 = view.slots[request % kExpertPrefillRing].response;
+    const std::uint64_t sequence = view.control->sequence;
+    __threadfence_system();
+    if (relaxed(&view.cancellation->sequence) == sequence) {
+        fail(view, layer, ExpertWireError::Cancelled);
+    }
+    header->version        = kExpertWireVersion;
+    header->layer          = layer;
+    header->tokens         = tokens;
+    header->compact_tokens = tokens;
+    header->status = (failed(view) || *count != tokens) ? ExpertWireStatus::Failed
+                                                        : ExpertWireStatus::Work;
+    __threadfence_system();
+    __hip_atomic_store(&header->sequence, expert_prefill_ticket(sequence, request),
+                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 // One CTA reduces an exact position-sensitive U64 checksum, with modular addition. Records are
@@ -228,25 +349,22 @@ void validate(std::uint32_t layer, std::uint32_t tokens, ExpertMailboxView view)
 }
 } // namespace
 
-void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer,
-                               std::optional<std::uint32_t> respond, void* x, void* ids,
-                               void* weights, std::uint32_t* count, std::uint32_t tokens,
-                               const HipStream& stream) {
+void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* ids,
+                               void* weights, std::uint32_t* count, std::uint64_t* publication,
+                               std::uint32_t tokens, const HipStream& stream) {
     stream.bind();
     validate(layer, tokens, view);
-    if (respond.has_value() != (layer != 0) || (respond && *respond + 1 != layer)) {
-        throw std::invalid_argument(
-            "expert HIP mailbox import must respond for exactly the previous layer");
-    }
     int device = 0, khz = 0;
     check(hipGetDevice(&device), "current device");
     check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device), "wall clock rate");
     if (khz <= 0) { throw HipError("expert helper has no constant wall clock"); }
     const auto ticks = static_cast<std::uint64_t>(khz) * (kExpertLayerDeadlineNs / 1'000'000);
-    import_packet<<<1, kCopyThreads, 0, static_cast<hipStream_t>(stream.get())>>>(
-        view, layer, respond.value_or(kNoResponse), x, ids, weights, count, tokens, ticks);
+    import_packet<<<import_blocks(tokens), kCopyThreads, 0,
+                    static_cast<hipStream_t>(stream.get())>>>(view, layer, static_cast<std::byte*>(x),
+                                                              ids, weights, count, publication,
+                                                              tokens, ticks);
     check(hipGetLastError(), "import launch");
-    if (tokens == 48) {
+    if (tokens == kExpertMailboxMaxTokens) {
         hip_copy_to_device(x, view.slots[layer].host_activations, tokens * kExpertActivationBytes,
                            stream);
         hip_copy_to_device(ids, view.slots[layer].host_ids, static_cast<std::size_t>(tokens) * 40,
@@ -256,24 +374,55 @@ void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer,
     }
 }
 
-void expert_mailbox_hip_respond(ExpertMailboxView view, std::uint32_t layer,
-                                const std::uint32_t* count, std::uint32_t tokens,
-                                const HipStream& stream) {
-    stream.bind();
-    validate(layer, tokens, view);
-    respond_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(view, layer, count,
-                                                                        tokens);
-    check(hipGetLastError(), "respond launch");
-}
-
 void expert_mailbox_hip_store_partial(ExpertMailboxView view, std::uint32_t layer,
                                       const void* partial, const std::uint32_t* count,
-                                      std::uint32_t tokens, const HipStream& stream) {
+                                      const std::uint64_t* publication, std::uint32_t tokens,
+                                      const HipStream& stream) {
     stream.bind();
     validate(layer, tokens, view);
-    store_partial<<<1, kCopyThreads, 0, static_cast<hipStream_t>(stream.get())>>>(view, layer,
-                                                                                  partial, count);
+    store_partial<<<1, kCopyThreads, 0, static_cast<hipStream_t>(stream.get())>>>(
+        view, layer, partial, count, publication);
     check(hipGetLastError(), "partial store launch");
+}
+
+void expert_mailbox_hip_prefill_import(ExpertPrefillView view, const ExpertPrefillShape& shape,
+                                       void* activations, void* scales, void* ids, void* weights,
+                                       std::uint32_t* count, const HipStream& stream) {
+    stream.bind();
+    if (!expert_prefill_shape_valid(shape, view.capacity)) {
+        throw std::invalid_argument("expert HIP mailbox prefill shape out of range");
+    }
+    int device = 0, khz = 0;
+    check(hipGetDevice(&device), "current device");
+    check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device), "wall clock rate");
+    if (khz <= 0) { throw HipError("expert helper has no constant wall clock"); }
+    const auto ticks = static_cast<std::uint64_t>(khz) * (kExpertPrefillWaitNs / 1'000'000);
+    prefill_import_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
+        view, shape.request, shape.layer, shape.tokens, count, ticks);
+    check(hipGetLastError(), "prefill import launch");
+    const auto& entry = view.slots[shape.request % kExpertPrefillRing];
+    hip_copy_to_device(activations, entry.host_activations,
+                       shape.tokens * shape.activation_row_bytes, stream);
+    if (shape.row_scales) {
+        hip_copy_to_device(scales, entry.host_scales, shape.tokens * kExpertPrefillScaleBytes,
+                           stream);
+    }
+    hip_copy_to_device(ids, entry.host_ids, shape.tokens * kExpertPrefillPlaneBytes, stream);
+    hip_copy_to_device(weights, entry.host_weights, shape.tokens * kExpertPrefillPlaneBytes, stream);
+}
+
+void expert_mailbox_hip_prefill_export(ExpertPrefillView view, const ExpertPrefillShape& shape,
+                                       const void* result, const std::uint32_t* count,
+                                       const HipStream& stream) {
+    stream.bind();
+    if (!expert_prefill_shape_valid(shape, view.capacity)) {
+        throw std::invalid_argument("expert HIP mailbox prefill shape out of range");
+    }
+    hip_copy_to_host(view.slots[shape.request % kExpertPrefillRing].host_result, result,
+                     shape.tokens * kExpertPrefillResultBytes, stream);
+    prefill_export_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
+        view, shape.request, shape.layer, shape.tokens, count);
+    check(hipGetLastError(), "prefill export launch");
 }
 
 void expert_mailbox_hip_checksum(const void* data, std::size_t bytes, std::uint64_t* result,

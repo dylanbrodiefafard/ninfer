@@ -1,11 +1,14 @@
 #include "runtime/expert_helper_device.h"
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace ninfer;
 using namespace ninfer::targets::qwen3_8_flash_next;
@@ -41,6 +44,83 @@ struct Primary {
         }
     }
 };
+
+struct CudaBuffer {
+    void* data = nullptr;
+
+    explicit CudaBuffer(std::size_t bytes) { check(cudaMalloc(&data, bytes)); }
+
+    ~CudaBuffer() {
+        if (cudaFree(data) != cudaSuccess) { std::terminate(); }
+    }
+
+    CudaBuffer(const CudaBuffer&)            = delete;
+    CudaBuffer& operator=(const CudaBuffer&) = delete;
+};
+
+// Zero-job exchange through the production graph: N = T compact tokens whose route entries are
+// all inactive, so every layer moves the full request and response payloads while the helper Op
+// computes no job and writes exact zero rows. CUDA serializes publish -> acquire per layer, so
+// one round is 48 complete exchange round trips with no expert arithmetic on either card. Every
+// layer's response rows [0, T) must be exactly zero, and the median round wall time measures the
+// exchange floor per layer.
+void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution, Primary& primary,
+                       const HipStream& hip) {
+    constexpr std::size_t kCapacity = 48, kLayers = 48;
+    CudaBuffer x(kCapacity * kExpertActivationBytes), ids(kCapacity * 40), weights(kCapacity * 40),
+        partial(kLayers * kCapacity * kExpertPartialBytes);
+    check(cudaMemset(x.data, 0x3c, kCapacity * kExpertActivationBytes));
+    check(cudaMemset(ids.data, 0xff, kCapacity * 40)); // kMoeHelperInactiveExpert in every entry
+    check(cudaMemset(weights.data, 0, kCapacity * 40));
+    for (const std::uint32_t t : {4U, 16U, 24U}) {
+        const std::size_t layer_bytes = t * kExpertPartialBytes;
+        std::vector<float> response(kLayers * layer_bytes / sizeof(float));
+        check(cudaMemcpy(primary.count, &t, sizeof(t), cudaMemcpyHostToDevice));
+        std::vector<double> rounds;
+        for (unsigned round = 0; round < 21; ++round) {
+            // Poison both the CUDA output and every response payload, so exact zeros prove that
+            // the Op wrote rows [0, T) before its completion signal published them.
+            check(cudaMemset(partial.data, 0x7f, kLayers * layer_bytes));
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                check(cudaMemset(mailbox.cuda_view().slots[l].partial, 0x7f, layer_bytes));
+            }
+            check(cudaDeviceSynchronize());
+            const auto start = std::chrono::steady_clock::now();
+            static_cast<void>(mailbox.begin(t, primary.stream, hip));
+            try {
+                execution.launch(t);
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    expert_mailbox_cuda_publish(mailbox.cuda_view(), l, x.data, ids.data,
+                                                weights.data, primary.count, primary.stream);
+                    expert_mailbox_cuda_acquire(
+                        mailbox.cuda_view(), l, primary.count,
+                        static_cast<std::byte*>(partial.data) + l * layer_bytes, primary.stream);
+                }
+                execution.join();
+                mailbox.finish();
+            } catch (...) {
+                mailbox.cancel_and_drain();
+                throw;
+            }
+            const auto done = std::chrono::steady_clock::now();
+            if (round != 0) {
+                rounds.push_back(std::chrono::duration<double, std::micro>(done - start).count());
+            }
+            check(cudaMemcpy(response.data(), partial.data, kLayers * layer_bytes,
+                             cudaMemcpyDeviceToHost));
+            if (!std::all_of(response.begin(), response.end(),
+                             [](float value) { return value == 0.0F; })) {
+                throw std::runtime_error("zero-job helper response is not exactly zero");
+            }
+        }
+        std::nth_element(rounds.begin(), rounds.begin() + rounds.size() / 2, rounds.end());
+        const double median = rounds[rounds.size() / 2];
+        std::printf("helper zero-job exchange T=%u rounds=%zu round_us=%.1f layer_us=%.2f\n", t,
+                    rounds.size(), median, median / kLayers);
+    }
+    const std::uint32_t zero = 0;
+    check(cudaMemcpy(primary.count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+}
 } // namespace
 
 int main() {
@@ -52,14 +132,15 @@ int main() {
         hip_zero(tables.data(), tables.size(), hip);
         hip_zero(scales.data(), scales.size(), hip);
         hip.synchronize();
-        ExpertMailbox mailbox(48);
+        ExpertMailbox mailbox(48, 64);
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
                         .matrix_scales = static_cast<const float*>(scales.data()) + l * 512 * 3,
                         .f3_books      = {0x76543210U, 0x76543210U, 0x76543210U}};
         }
-        ExpertHelperExecution execution(mailbox.hip_view(), banks, 12, true, hip);
+        ExpertHelperExecution execution(mailbox.hip_view(), mailbox.hip_prefill_view(), banks, 12,
+                                        true, hip);
         std::set<std::uint32_t> shapes;
         for (std::uint32_t c = 1; c <= 12; ++c) {
             for (std::uint32_t w = 1; w <= 4; ++w) { shapes.insert(c * w); }
@@ -92,6 +173,7 @@ int main() {
                 }
             }
         }
+        zero_job_exchange(mailbox, execution, primary, hip);
         static_cast<void>(mailbox.begin(48, primary.stream, hip));
         try {
             execution.launch(48);
@@ -142,7 +224,7 @@ int main() {
             execution.retire_joined_round();
         }
         std::printf("production helper graph shapes=%zu replays=2 layers=48 all-SKIP drain=ok "
-                    "cancellation/host-exception reuse=ok\n",
+                    "zero-job exchange=ok cancellation/host-exception reuse=ok\n",
                     shapes.size());
         return 0;
     } catch (const std::exception& e) {

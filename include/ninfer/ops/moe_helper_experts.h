@@ -97,6 +97,23 @@ struct MoeHelperE4m3Rows {
 };
 
 /**
+ * Completion signal of a call with max_tokens <= kMoeHelperMaxTokens (48), for an observer on
+ * another agent (the expert-helper mailbox's response sequence):
+ *
+ *   flag   U64, 8-byte aligned, may be host memory mapped into the device: receives *value.
+ *   value  U64 [1], 8-byte aligned device memory, read on the device when the call executes.
+ *
+ * The call's last workgroup to finish stores *value to *flag with one system-scope release store,
+ * after which the call writes no memory an observer may read: every store that precedes the call
+ * in stream order and every store of y (including mapped y) happens-before any system-scope
+ * acquire that reads that value. A null flag means no signal.
+ */
+struct MoeHelperCompletionSignal {
+    std::uint64_t* flag        = nullptr;
+    const std::uint64_t* value = nullptr;
+};
+
+/**
  * Device operands of one moe_helper_experts call, with N = min(*tokens, max_tokens) compact tokens
  * read on the device when the call executes.
  *
@@ -116,10 +133,12 @@ struct MoeHelperE4m3Rows {
  *   y           output_dtype [max_tokens][2560], 16-byte aligned, disjoint from every other
  *               operand: rows [0,N) receive the output; rows [N,max_tokens) are not written. y
  *               may be host memory mapped into the device (the expert-helper mailbox's response
- *               payload): the call writes it with plain stores, complete when its kernels
- *               complete, so an observer on another agent needs a later system-scope release in
+ *               payload): the call writes it with plain stores, so an observer on another agent
+ *               needs a system-scope release after them, the completion signal or a later one in
  *               stream order (a fence that writes back the device L2, then the publishing store).
  *   output_dtype y's element type: Fp32 at every max_tokens, Bf16 only at max_tokens > 48.
+ *   completion  MoeHelperCompletionSignal, only at max_tokens <= 48; flag disjoint from every
+ *               other operand, value disjoint from y.
  */
 struct MoeHelperExpertsArgs {
     const std::int32_t* tokens            = nullptr;
@@ -131,15 +150,16 @@ struct MoeHelperExpertsArgs {
     MoeHelperExpertBank bank;
     void* y                           = nullptr;
     MoeHelperOutputDtype output_dtype = MoeHelperOutputDtype::Fp32;
+    MoeHelperCompletionSignal completion;
 };
 
 /**
  * Device workspace of moe_helper_experts for every call with max_tokens <= this max_tokens:
  * work-item and completion counters, route grouping, the gate/up products, the A8 profile's
  * quantized down input and the per-route contributions; device_bytes(max_tokens) bytes, about
- * 119 KiB per token above max_tokens 48 (481 MiB at 4096; the per-route FP32 contributions are
- * 100 KiB of it). Allocated on the device
- * current at construction, with the counters zeroed; every completed call leaves them zero again.
+ * 69 KiB per token above max_tokens 48 (281 MiB at 4096; the per-route BF16 contributions are
+ * 50 KiB of it). Allocated on the device current at construction, with the counters zeroed;
+ * every completed call leaves them zero again.
  * Calls sharing a workspace must be ordered (one stream, or explicit dependencies): it serves one
  * call at a time. A call that does not complete (an aborted launch or graph, a device fault) may
  * leave the counters of calls with max_tokens <= 48 in an arbitrary state, and such a call would
@@ -217,19 +237,24 @@ private:
  * the down projection takes those codes and row scale the same way. Relative to the oracle, the
  * two E4M3 roundings (relative error at most 2^-4 per element) dominate: about 4e-2 relative L2.
  *
- * In both profiles each route's contribution is FP32, and a token's contributions are summed in
- * route-slot order j = 0..9. An Fp32 y is that sum; a Bf16 y is its explicit output cast, one
+ * In both profiles each route's contribution w_j E_{e_j}(x_t) is computed in FP32, and a token's
+ * contributions are summed in FP32 in route-slot order j = 0..9, starting from +0. Calls with
+ * max_tokens <= 48 sum the FP32 contributions; larger calls store each contribution rounded once
+ * to BF16 (round to nearest even) and sum those, which adds about 1.5e-3 relative RMS error per
+ * contribution (the prefill route's implementation profile, within the same criteria). An Fp32 y
+ * is that sum; a Bf16 y is its explicit output cast, one
  * round-to-nearest-even conversion to BF16, so it equals the BF16 rounding of the Fp32 y of the
  * same call bit for bit. No float atomics: y is bit-identical for identical inputs, routes,
  * max_tokens, profile and output dtype; at max_tokens <= 48 the path an expert takes depends on
  * how many tokens name it, and above it a token's row does not depend on the other tokens.
  *
  * Execution: asynchronous kernel launches on `stream`, no host synchronization. N, routes,
- * tables, scales and records are read on the device at execution, so a captured HIP graph stays
- * valid while their contents change; its shape depends only on max_tokens. The workspace must
- * belong to the current device and have max_tokens() >= args.max_tokens. Invalid extents,
- * profile, input form, output dtype, alignment, aliasing or workspace throw std::invalid_argument
- * before any work is queued; a launch failure throws std::runtime_error.
+ * tables, scales, records and the completion value are read on the device at execution, so a
+ * captured HIP graph stays valid while their contents change; its shape depends only on max_tokens.
+ * The workspace must belong to the current device and have max_tokens() >= args.max_tokens. Invalid
+ * extents, profile, input form, output dtype, completion signal, alignment, aliasing or workspace
+ * throw std::invalid_argument before any work is queued; a launch failure throws
+ * std::runtime_error.
  */
 void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorkspace& workspace,
                         hipStream_t stream);

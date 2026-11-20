@@ -5,9 +5,12 @@
 
 // One CTA of 256 independent lanes checks every transported word, including odd-count metadata
 // tails, and writes a nonce-bearing output in place into the response payload (out is the slot's
-// HIP partial alias), as the helper Op does. No shared state; bad is an AMD-local atomic counter.
+// HIP partial alias), as the helper Op does. It then publishes the response as the Op's
+// completion signal does: the barrier orders every lane's stores before the leader's system-scope
+// release store of *value into *flag. bad is an AMD-local atomic counter.
 __global__ void nonce(const void* x, const void* ids, const void* weights, void* out,
-                      const std::uint32_t* count, std::uint32_t* bad) {
+                      const std::uint32_t* count, std::uint64_t* flag, const std::uint64_t* value,
+                      std::uint32_t* bad) {
     const auto n      = *count;
     const auto* input = static_cast<const std::uint32_t*>(x);
     const auto seed   = n == 0 ? 0U : input[0];
@@ -25,6 +28,10 @@ __global__ void nonce(const void* x, const void* ids, const void* weights, void*
     for (std::uint32_t i = threadIdx.x; i < n * 2560; i += blockDim.x) {
         static_cast<std::uint32_t*>(out)[i] = seed ^ i ^ 0xa5a5a5a5U;
     }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __hip_atomic_store(flag, *value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 }
 
 // A single lane introduces a bounded helper delay without modifying transport flags.
@@ -36,9 +43,10 @@ __global__ void delay(std::uint64_t ticks) {
 }
 
 void mailbox_test_nonce(const void* x, const void* ids, const void* weights, void* out,
-                        const std::uint32_t* count, std::uint32_t* bad,
-                        const ninfer::HipStream& stream) {
-    nonce<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(x, ids, weights, out, count, bad);
+                        const std::uint32_t* count, std::uint64_t* flag, const std::uint64_t* value,
+                        std::uint32_t* bad, const ninfer::HipStream& stream) {
+    nonce<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(x, ids, weights, out, count, flag,
+                                                                  value, bad);
     const auto status = hipGetLastError();
     if (status != hipSuccess) {
         throw ninfer::HipError(std::string("nonce launch: ") + hipGetErrorString(status));
@@ -50,7 +58,6 @@ __global__ void inject_failure(ninfer::ExpertMailboxView view) {
     view.failure->side     = ninfer::ExpertWireSide::Hip;
     view.failure->sequence = view.control->sequence;
     view.failure->layer    = 0;
-    __threadfence_system();
     __hip_atomic_store(reinterpret_cast<std::uint32_t*>(&view.failure->code),
                        static_cast<std::uint32_t>(ninfer::ExpertWireError::Helper),
                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -74,4 +81,18 @@ void mailbox_test_delay(const ninfer::HipStream& stream) {
                                                                20);
     status = hipGetLastError();
     if (status != hipSuccess) { throw ninfer::HipError("nonce delay launch failed"); }
+}
+
+// One CTA. The prefill test's stand-in for the expert Op: result word i of the n imported BF16
+// rows (1280 words per row) is the activation word XOR seed. n is *count (0 after a failure).
+__global__ void prefill_echo(const std::uint32_t* x, std::uint32_t* out, const std::uint32_t* count,
+                             std::uint32_t seed) {
+    for (std::uint32_t i = threadIdx.x; i < *count * 1280; i += blockDim.x) { out[i] = x[i] ^ seed; }
+}
+
+void mailbox_test_prefill_echo(const void* x, void* out, const std::uint32_t* count,
+                               std::uint32_t seed, const ninfer::HipStream& stream) {
+    prefill_echo<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(
+        static_cast<const std::uint32_t*>(x), static_cast<std::uint32_t*>(out), count, seed);
+    if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("prefill echo launch failed"); }
 }

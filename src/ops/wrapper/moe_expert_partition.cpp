@@ -3,6 +3,7 @@
 #include "ninfer/ops/moe_expert_partition.h"
 
 #include "ninfer/ops/moe_expert_record.h"
+#include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
 #include "ops/launcher/moe_expert_partition.h"
 
@@ -106,6 +107,54 @@ void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, c
     detail::moe_expert_partial_join_launch(static_cast<const float*>(partial.data),
                                            static_cast<const std::int32_t*>(compact_map.data),
                                            static_cast<const float*>(helper.data), capacity,
+                                           static_cast<std::uint16_t*>(y.data), tokens, stream);
+}
+
+void moe_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weights,
+                               const Tensor& local_experts, Tensor& helper_ids,
+                               Tensor& helper_weights, cudaStream_t stream) {
+    constexpr const char* kOp = "moe_expert_prefill_routes";
+    const std::int32_t tokens = expert_ids.ne[1];
+    require(tokens >= 1 && tokens <= kMoeMaxTokens, kOp, "T must be in [1,16384]");
+    require(is_tensor(expert_ids, DType::I32, kMoeHelperRoutesPerToken, tokens), kOp,
+            "expert_ids must be aligned contiguous I32 [10,T]");
+    require(is_tensor(route_weights, DType::FP32, kMoeHelperRoutesPerToken, tokens), kOp,
+            "route_weights must be aligned contiguous FP32 [10,T]");
+    require(is_tensor(local_experts, DType::I32, kMoeExpertMaskWords, 1), kOp,
+            "local_experts must be aligned contiguous I32 [16]");
+    require(is_tensor(helper_ids, DType::I32, kMoeHelperRoutesPerToken, tokens), kOp,
+            "helper_ids must be aligned contiguous I32 [10,T]");
+    require(is_tensor(helper_weights, DType::FP32, kMoeHelperRoutesPerToken, tokens), kOp,
+            "helper_weights must be aligned contiguous FP32 [10,T]");
+    require(!overlaps(helper_ids, helper_weights), kOp, "the outputs must be disjoint");
+    for (const Tensor* input : {&expert_ids, &route_weights, &local_experts}) {
+        require(!overlaps(helper_ids, *input) && !overlaps(helper_weights, *input), kOp,
+                "the outputs must be disjoint from every input");
+    }
+    detail::moe_expert_prefill_routes_launch(static_cast<const std::int32_t*>(expert_ids.data),
+                                             static_cast<const float*>(route_weights.data),
+                                             static_cast<const std::uint32_t*>(local_experts.data),
+                                             static_cast<std::int32_t*>(helper_ids.data),
+                                             static_cast<float*>(helper_weights.data), tokens,
+                                             stream);
+}
+
+void moe_expert_prefill_join(const Tensor& partial, const Tensor& helper, Tensor& y,
+                             cudaStream_t stream) {
+    constexpr const char* kOp = "moe_expert_prefill_join";
+    const std::int32_t tokens = partial.ne[1];
+    require(tokens >= 1 && tokens <= kMoeMaxTokens, kOp, "T must be in [1,16384]");
+    require(is_tensor(partial, DType::FP32, kMoeHidden, tokens), kOp,
+            "partial must be aligned contiguous FP32 [2560,T]");
+    require(is_tensor(helper, DType::BF16, kMoeHidden, tokens), kOp,
+            "helper must be aligned contiguous BF16 [2560,T]");
+    require(is_tensor(y, DType::BF16, kMoeHidden, tokens), kOp,
+            "y must be aligned contiguous BF16 [2560,T]");
+    for (const Tensor* input : {&partial, &helper}) {
+        require(!overlaps(y, *input), kOp, "y must be disjoint from every input");
+    }
+    detail::moe_expert_prefill_join_launch(static_cast<const float*>(partial.data),
+                                           static_cast<const std::uint16_t*>(helper.data),
                                            static_cast<std::uint16_t*>(y.data), tokens, stream);
 }
 
