@@ -3,7 +3,9 @@
 #include "core/expert_mailbox.h"
 #include "runtime/expert_helper_placement.h"
 
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <string_view>
 
 namespace ninfer::targets::qwen3_8_flash_next {
@@ -51,11 +53,15 @@ struct ExpertHelperCudaView {
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
 // One immutable helper and one serialized round owner for this Program. Construct after State,
-// DFlash and extents planning but before ExpertResidency/Forward. round_width is the startup-fixed
-// packed columns per request of the widest round, in [1, kDflashWidth]: the DFlash2 chain width
-// K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP stream owners and the
-// LoadedModel outlive it. Destruction cancels/joins before destroying graphs or any GPU storage.
-// Internal activation is startup-only; flag-off construction never calls this class.
+// DFlash and extents planning but before ExpertResidency/Forward. The constructor plans the
+// placement and allocates every helper resource, including the record bank; the bank's records
+// then arrive through upload_record (the Program streams each record of the artifact to its
+// placement's destination) and finish_upload verifies them. No round may begin before
+// finish_upload. round_width is the startup-fixed packed columns per request of the widest
+// round, in [1, kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft ceiling, or 1
+// without speculation. CUDA/HIP stream owners and the LoadedModel outlive it. Destruction
+// cancels/joins before destroying graphs or any GPU storage. Internal activation is startup-only;
+// flag-off construction never calls this class.
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
@@ -76,6 +82,13 @@ public:
     [[nodiscard]] const ExpertHelperPlacement& placement() const noexcept;
     [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;
     [[nodiscard]] ExpertHelperMemory memory() const noexcept;
+    // Startup record upload. upload_record queues the record with layer-major index
+    // `layer * 512 + expert` of the helper's bank (std::logic_error unless the placement gives it
+    // to the helper); the span is copied before the call returns, and calls are thread-safe.
+    // finish_upload joins the transfers and verifies every record against its CPU checksum, once
+    // every helper-owned record was queued.
+    void upload_record(std::int32_t index, std::span<const std::byte> bytes);
+    void finish_upload();
     // No CPU per-layer work. begin launches the pre-instantiated 48-layer HIP graph before CUDA A.
     // finish joins both streams and reports any first error before callers may license output.
     [[nodiscard]] std::uint64_t begin_round(std::uint32_t tokens);

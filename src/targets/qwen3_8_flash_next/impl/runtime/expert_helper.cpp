@@ -8,6 +8,7 @@
 #include "runtime/expert_helper_device.h"
 #include "runtime/expert_helper_profile.h"
 #include "runtime/expert_helper_upload.h"
+#include "runtime/expert_residency.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -27,16 +28,11 @@ std::uint32_t checked_prefill_tokens(std::uint32_t tokens) {
     return tokens;
 }
 
-std::vector<ops::MoeExpertCodec> codec_map(const ExpertHostStore& store) {
-    if (store.layers() != 48) {
+std::vector<ops::MoeExpertCodec> codec_map(const ExpertRecordSource& records) {
+    if (records.layers() != 48) {
         throw std::invalid_argument("expert helper needs all 48 expert layers");
     }
-    std::vector<ops::MoeExpertCodec> result;
-    result.reserve(48 * 512);
-    for (std::int32_t l = 0; l < 48; ++l) {
-        for (std::int32_t e = 0; e < 512; ++e) { result.push_back(store.codec(l, e)); }
-    }
-    return result;
+    return {records.codecs().begin(), records.codecs().end()};
 }
 } // namespace
 
@@ -57,11 +53,29 @@ struct ExpertHelper::Impl {
     // Requests the active prefill round declared; its watchdog completes on the last of them.
     std::uint32_t prefill_requests = 0;
 
+    // Position of each helper-owned record in the bank: its ordinal in layer-major order and its
+    // byte offset; ordinal -1 for every record the helper does not own. Records arrive from the
+    // loader in file order, so the bank layout is fixed here, before any record is read.
+    struct BankSlot {
+        std::int64_t ordinal = -1;
+        std::size_t offset   = 0;
+    };
+
+    std::vector<BankSlot> bank_slots;
+    std::unique_ptr<ExpertHelperUploader> uploader;
+    bool records_uploaded = false;
+
+    void require_records() const {
+        if (!records_uploaded) {
+            throw std::logic_error("expert helper round before its records were uploaded");
+        }
+    }
+
     Impl(const LoadedModel& model, const ExpertSlotPlan& fixed, std::string_view pci,
          std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
          void* cuda_stream, std::size_t primary_flex_slots)
         : device(pci), initial(device.info()), cuda_queue(cuda_stream),
-          placement(plan_expert_helper(codec_map(model.experts()), kExpertHelperCalibCounts,
+          placement(plan_expert_helper(codec_map(model.expert_records()), kExpertHelperCalibCounts,
                                        fixed.slots, initial.free_bytes)),
           // Placement never removes the protected F entries of either codec. Capping the
           // original two-pool plan by remaining counts therefore leaves its capacities intact;
@@ -121,29 +135,29 @@ struct ExpertHelper::Impl {
                                    cudaMemcpyHostToDevice, static_cast<cudaStream_t>(cuda_stream)));
         CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream)));
 
-        std::vector<ExpertHelperUpload> uploads;
         std::vector<std::uint64_t> addresses(48 * 512, 0);
-        std::size_t offset = 0;
-        const auto base    = reinterpret_cast<std::uintptr_t>(records.data());
+        bank_slots.resize(addresses.size());
+        const std::vector<ops::MoeExpertCodec> codecs = codec_map(model.expert_records());
+        std::size_t offset                            = 0;
+        std::int64_t owned                            = 0;
+        const auto base = reinterpret_cast<std::uintptr_t>(records.data());
         if (base % 256 != 0) {
             throw HipError("expert helper record allocation is not 256-byte aligned");
         }
         for (std::size_t i = 0; i < addresses.size(); ++i) {
             if (!placement.helper_owns(i)) { continue; }
-            const auto l      = static_cast<std::int32_t>(i / 512),
-                       e      = static_cast<std::int32_t>(i % 512);
-            const auto record = model.experts().record(l, e);
-            uploads.push_back({record, offset});
-            addresses[i] =
-                (base + offset) | static_cast<std::uint64_t>(model.experts().codec(l, e));
-            offset += record.size();
+            bank_slots[i] = {owned++, offset};
+            addresses[i]  = (base + offset) | static_cast<std::uint64_t>(codecs[i]);
+            offset += static_cast<std::size_t>(ops::moe_expert_record_bytes(codecs[i]));
         }
         if (offset != records.size() ||
-            uploads.size() != static_cast<std::size_t>(placement.helper_counts[0]) +
-                                  static_cast<std::size_t>(placement.helper_counts[1])) {
+            static_cast<std::size_t>(owned) !=
+                static_cast<std::size_t>(placement.helper_counts[0]) +
+                    static_cast<std::size_t>(placement.helper_counts[1])) {
             throw HipError("expert helper record inventory mismatch");
         }
-        const auto upload = upload_expert_helper_records(uploads, records, stream);
+        uploader = std::make_unique<ExpertHelperUploader>(records, stream,
+                                                          static_cast<std::size_t>(owned));
         std::vector<float> matrix_scales(48 * 512 * 3);
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
@@ -196,13 +210,13 @@ struct ExpertHelper::Impl {
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
             "nonrecord=%zu (prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
             "decode-max=%u transport=decode:T1-%u:mapped,T%u-:DMA prefill:%u-token DMA ring "
-            "upload=%.3fs checksum=ok nonce=ok\n",
+            "nonce=ok\n",
             initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
             initial.runtime_version, initial.free_bytes, kHelperReserveBytes, used, records.size(),
             nonrecords, memory.prefill_device_bytes,
             kHelperReserveBytes - 2 * kHelperUploadStagingBytes, memory.cuda_device_bytes,
             mailbox.bytes(), max_t, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
-            prefill_tokens, upload.seconds);
+            prefill_tokens);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
         // slots; only the F3 records of T are admitted, into the flex slots.
         std::fprintf(
@@ -285,7 +299,30 @@ ExpertHelperCudaView ExpertHelper::cuda_view() const noexcept { return impl_->cu
 
 ExpertHelperMemory ExpertHelper::memory() const noexcept { return impl_->memory; }
 
+void ExpertHelper::upload_record(std::int32_t index, std::span<const std::byte> bytes) {
+    const auto at = static_cast<std::size_t>(index);
+    if (index < 0 || at >= impl_->bank_slots.size() || impl_->bank_slots[at].ordinal < 0 ||
+        impl_->records_uploaded) {
+        throw std::logic_error("expert helper upload of a record the helper does not own");
+    }
+    const Impl::BankSlot& slot = impl_->bank_slots[at];
+    // The loader's worker threads each bind the helper device before their first HIP call.
+    impl_->device.bind();
+    impl_->uploader->add(static_cast<std::size_t>(slot.ordinal), bytes, slot.offset);
+}
+
+void ExpertHelper::finish_upload() {
+    if (impl_->records_uploaded) { throw std::logic_error("expert helper records uploaded twice"); }
+    impl_->device.bind();
+    const ExpertHelperUploadStats upload = impl_->uploader->finish();
+    impl_->uploader.reset();
+    impl_->records_uploaded = true;
+    std::fprintf(stderr, "expert-helper upload records=%zu bytes=%zu seconds=%.3f checksum=ok\n",
+                 upload.records, upload.bytes, upload.seconds);
+}
+
 std::uint64_t ExpertHelper::begin_round(std::uint32_t tokens) {
+    impl_->require_records();
     impl_->device.bind();
     const auto sequence = impl_->mailbox.begin(tokens, impl_->cuda_queue, impl_->stream);
     try {
@@ -311,6 +348,7 @@ void ExpertHelper::finish_round() {
 }
 
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
+    impl_->require_records();
     impl_->device.bind();
     const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream);
     impl_->prefill_requests = requests;

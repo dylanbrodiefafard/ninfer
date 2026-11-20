@@ -28,13 +28,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
+
+// What the startup record pass leaves on the host and in VRAM: the pinned host store holding the
+// records the 5090 reads through mapped memory (every record, or with an expert helper only the
+// tail) and, with a helper, the 5090's pinned fixed-slot pools filled with P (empty otherwise).
+struct ExpertRecords {
+    ExpertHostStore store;
+    std::array<DeviceBuffer, ops::kMoeCacheCodecTags> pinned_pools;
+};
 
 struct ProgramOptions {
     std::filesystem::path ngram_table;
@@ -72,6 +82,9 @@ struct ProgramOptions {
     // builds reject a supplied PCI address before allocating lane state; nullopt preserves the
     // ordinary path.
     std::optional<std::string> expert_helper_pci;
+    // Receives the startup record pass's "experts" phase (record bytes delivered so far, total)
+    // from the constructing thread; empty for none.
+    std::function<void(std::string_view, std::uint64_t, std::uint64_t)> load_progress;
 };
 
 // Throws std::invalid_argument for unsupported backend, chain or proposal-head options.
@@ -148,10 +161,14 @@ struct ProgramMemory {
 /**
  * Owns the parts of the Program and wires them in dependency order: the NgramTable (whose hash
  * constants must equal the artifact's), the State of every lane, the PleRowFeeder, the
- * KvExpertExtents over the State's QSA pool, the ExpertResidency with those extents' flex slots,
- * and the Forward with its decode graphs. With helper placement enabled, ExpertHelper is built
- * after fixed-capacity planning and before ExpertResidency: it owns the immutable HIP banks,
- * mailbox and stable CUDA panels, and its records are excluded from the residency's warm start.
+ * KvExpertExtents over the State's QSA pool, the routed-expert records (ExpertRecords), the
+ * ExpertResidency with those extents' flex slots, and the Forward with its decode graphs. With
+ * helper placement enabled, ExpertHelper is built after fixed-capacity planning and before the
+ * records: it owns the immutable HIP banks, mailbox and stable CUDA panels, and its records are
+ * excluded from the residency's warm start. The artifact's records are read once, after the
+ * placement is final, and each goes only to its destination: with a helper P into the 5090's
+ * fixed slots, H into the helper's bank and T into the pinned host store, so the host holds no
+ * copy of a record some device holds; without one, every record goes into the host store.
  * Every lane operation that maps QSA pages first takes
  * back the extents it needs (KvExpertExtents::make_room), and every one that releases pages lends
  * fully free extents back (give_back), so only pages no lane reserves hold expert records. The
@@ -331,6 +348,7 @@ private:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::unique_ptr<ExpertHelper> helper_;
 #endif
+    ExpertRecords records_;
     ExpertResidency residency_;
     FlexDemand flex_demand_;
     Forward forward_;

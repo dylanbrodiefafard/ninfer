@@ -8,11 +8,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
-#include <chrono>
 #include <cmath>
-#include <future>
 #include <memory>
 #include <cstddef>
 #include <cstdint>
@@ -441,7 +438,8 @@ void bind_routed_tables(artifact::Binder& binder, ModelPlan& plan) {
                                   .shape  = {kExpertMatrices * ops::kMoeExperts, kLayers},
                                   .format = NumericFormat::FP32};
 
-    // Records are read from the file into the host store, not materialized.
+    // Records are streamed from the file to their placement's destinations (ExpertRecordSource),
+    // not materialized.
     plan.e2m1_records = binder.require_tensor(
         kE2m1Records, NumericFormat::E2M1G16_E4M3FN, artifact::StorageLayout::MoeExpertTilesV1,
         std::array<std::uint64_t, 3>{static_cast<std::uint64_t>(plan.e2m1_count), u64(kHidden),
@@ -555,72 +553,6 @@ ModelPlan bind_model(artifact::Binder& binder) {
     return plan;
 }
 
-// Streams every routed record from the artifact into the host store with direct I/O. A records
-// tensor holds the experts of its codec in layer-major order, so each streamed chunk of whole
-// records maps onto consecutive entries of that codec's slice of the codec map. The store copy of
-// a chunk runs on its own thread while the reader fills the next bounce buffer; a buffer is
-// reused once its copy has finished. Distinct records are written by distinct chunks, so
-// write_record needs no lock. The calling thread reports the record bytes written so far to
-// `progress` (phase "experts") after every chunk and once more at the end.
-void fill_expert_store(const artifact::Reader& reader, const artifact::Binder& binder,
-                       const ModelPlan& plan, ExpertHostStore& store,
-                       const artifact::LoadProgress* progress) {
-    struct Source {
-        artifact::PayloadSpan tensor;
-        std::size_t record_bytes = 0;
-        std::vector<std::int32_t> experts; // layer-major global indices, in file order
-    };
-
-    std::array<Source, 2> sources{
-        Source{
-            binder.payload(plan.e2m1_records),
-            static_cast<std::size_t>(ops::moe_expert_record_bytes(ops::MoeExpertCodec::Nvfp4G16)),
-            {}},
-        Source{binder.payload(plan.f3_records),
-               static_cast<std::size_t>(ops::moe_expert_record_bytes(ops::MoeExpertCodec::F3G32)),
-               {}},
-    };
-    for (std::int32_t i = 0; i < kRoutedExpertsTotal; ++i) {
-        sources.at(static_cast<std::size_t>(plan.codecs.at(static_cast<std::size_t>(i))))
-            .experts.push_back(i);
-    }
-    std::uint64_t total = 0;
-    for (const Source& source : sources) {
-        if (source.experts.size() * source.record_bytes != source.tensor.data.size()) {
-            throw artifact::ArtifactError("routed-expert record count differs from the codec map");
-        }
-        total += source.tensor.data.size();
-    }
-
-    const bool report = progress != nullptr && progress->callback;
-    std::atomic<std::uint64_t> written{0};
-    artifact::PinnedReadBuffers staging;
-    for (const Source& source : sources) {
-        if (source.tensor.data.empty()) { continue; }
-        const auto consume = [&](artifact::PayloadSpan chunk,
-                                 std::size_t) -> artifact::Reader::Completion {
-            const std::size_t first = static_cast<std::size_t>(
-                (chunk.absolute_offset - source.tensor.absolute_offset) / source.record_bytes);
-            auto copy = std::async(std::launch::async, [&source, &store, &written, chunk, first] {
-                for (std::size_t j = 0; j * source.record_bytes < chunk.data.size(); ++j) {
-                    const std::int32_t index = source.experts.at(first + j);
-                    store.write_record(
-                        index / ops::kMoeExperts, index % ops::kMoeExperts,
-                        chunk.data.subspan(j * source.record_bytes, source.record_bytes));
-                }
-                written.fetch_add(chunk.data.size(), std::memory_order_relaxed);
-            });
-            if (report) {
-                progress->callback("experts", written.load(std::memory_order_relaxed), total);
-            }
-            return [copy = std::make_shared<std::future<void>>(std::move(copy))] { copy->get(); };
-        };
-        (void)reader.stream({source.tensor.absolute_offset, source.tensor.data.size()},
-                            staging.views(), consume, source.record_bytes);
-    }
-    if (report) { progress->callback("experts", written.load(std::memory_order_relaxed), total); }
-}
-
 } // namespace
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
@@ -649,8 +581,12 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         .video_preprocessor_config_json = take_resource(5),
     };
 
-    experts_ = std::make_unique<ExpertHostStore>(plan.codecs, kExpertHostChunkBytes);
-    fill_expert_store(reader, binder, plan, *experts_, progress);
+    const auto record_range = [&](const ObjectHandle records) {
+        const artifact::PayloadSpan payload = binder.payload(records);
+        return artifact::FileRange{payload.absolute_offset, payload.data.size()};
+    };
+    experts_ = std::make_unique<ExpertRecordSource>(
+        reader.path(), plan.codecs, record_range(plan.e2m1_records), record_range(plan.f3_records));
 
     const auto& d   = dense_;
     view_.embedding = materialize_matrix(d, plan.embedding);

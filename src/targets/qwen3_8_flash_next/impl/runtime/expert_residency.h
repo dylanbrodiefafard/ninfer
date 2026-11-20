@@ -1,10 +1,11 @@
 #pragma once
 
 // Qwen3.8-Flash-Next routed-expert residency (docs/maintainer/qwen3.8-flash-next-plan.md, "Expert
-// residency design"): every routed-expert record in device-mapped pinned host memory, a VRAM slot
-// cache of two record size classes, and the device tables that ops::moe_expert_cache_admit/commit
-// and ops::moe_experts read. Replacement runs on the device inside those Ops; this file owns the
-// storage, its sizing and the initial state.
+// residency design"): the routed-expert records the 5090 reads from device-mapped pinned host
+// memory (every record, or only the tail with an expert helper), a VRAM slot cache of two record
+// size classes, and the device tables that ops::moe_expert_cache_admit/commit and ops::moe_experts
+// read. Replacement runs on the device inside those Ops; this file owns the storage, its sizing
+// and the initial state.
 
 #include "runtime/cuda_event.h"
 
@@ -30,21 +31,26 @@ inline constexpr std::int32_t kRoutedExperts = ops::kMoeExperts;
 inline constexpr std::size_t kExpertHostChunkBytes = std::size_t{4} << 30;
 
 /**
- * Pinned, device-mapped host memory holding one record per routed (layer, expert).
+ * Pinned, device-mapped host memory holding the kept routed-expert records.
  *
  * codecs gives the codec of every expert, layer-major ([layer * 512 + expert]); its size is
- * layers * 512 with 1 <= layers <= 48. Records of ops::moe_expert_record_bytes(codec) bytes are
- * packed in that order, at 256-byte aligned offsets, into HostPinnedArena chunks of at most
- * chunk_bytes (a chunk always holds at least one record). Records start zeroed. Invalid arguments
- * throw std::invalid_argument; allocation and CUDA registration failures propagate.
+ * layers * 512 with 1 <= layers <= 48. kept is empty (every record is kept) or U32 [layers, 16]
+ * bitsets (bit e % 32 of word e / 32 of layer l's row) selecting the records the store holds; the
+ * others have no host copy. Kept records of ops::moe_expert_record_bytes(codec) bytes are packed
+ * in layer-major order, at 256-byte aligned offsets, into HostPinnedArena chunks of at most
+ * chunk_bytes (a chunk always holds at least one record; no kept record means no chunk). Records
+ * start zeroed. Invalid arguments throw std::invalid_argument; allocation and CUDA registration
+ * failures propagate.
  *
- * The binder fills each record once with write_record before device work reads it; concurrent
- * write_record calls for distinct records are safe. Records are then immutable: moe_experts reads
- * them through device_addresses() while the store lives. Moving the store keeps every address.
+ * The loader fills each kept record once with write_record before device work reads it;
+ * concurrent write_record calls for distinct records are safe. Records are then immutable:
+ * moe_experts reads them through device_addresses() while the store lives. Moving the store keeps
+ * every address.
  */
 class ExpertHostStore {
 public:
-    ExpertHostStore(std::span<const ops::MoeExpertCodec> codecs, std::size_t chunk_bytes);
+    ExpertHostStore(std::span<const ops::MoeExpertCodec> codecs, std::size_t chunk_bytes,
+                    std::span<const std::uint32_t> kept = {});
 
     ExpertHostStore(const ExpertHostStore&)            = delete;
     ExpertHostStore& operator=(const ExpertHostStore&) = delete;
@@ -53,30 +59,38 @@ public:
     ~ExpertHostStore()                                 = default;
 
     // Copies record, whose size must equal the expert's record bytes, into the store. Throws
-    // std::out_of_range or std::invalid_argument.
+    // std::out_of_range (out of range or not kept) or std::invalid_argument.
     void write_record(std::int32_t layer, std::int32_t expert, std::span<const std::byte> record);
 
+    // The kept record's bytes; std::out_of_range for a record that is not kept.
     [[nodiscard]] std::span<const std::byte> record(std::int32_t layer, std::int32_t expert) const;
     [[nodiscard]] ops::MoeExpertCodec codec(std::int32_t layer, std::int32_t expert) const;
+    [[nodiscard]] bool kept(std::int32_t layer, std::int32_t expert) const;
 
     [[nodiscard]] std::int32_t layers() const noexcept { return layers_; }
 
     [[nodiscard]] std::size_t chunk_count() const noexcept { return chunks_.size(); }
 
-    // Every record's device-mapped address with its codec in bit 0, layer-major.
+    // Record bytes the store holds.
+    [[nodiscard]] std::size_t kept_bytes() const noexcept { return kept_bytes_; }
+
+    // Every record's device-mapped address with its codec in bit 0, layer-major; a record that is
+    // not kept has address 0 (only its codec tag), which no Op may read through.
     [[nodiscard]] std::span<const std::uint64_t> device_addresses() const noexcept {
         return device_addresses_;
     }
 
-    // Records of each codec, indexed by ops::MoeExpertCodec.
+    // Records of each codec over all entries (kept or not), indexed by ops::MoeExpertCodec.
     [[nodiscard]] std::array<std::int32_t, ops::kMoeCacheCodecTags> codec_counts() const noexcept {
         return codec_counts_;
     }
 
 private:
     [[nodiscard]] std::size_t index(std::int32_t layer, std::int32_t expert) const;
+    [[nodiscard]] std::size_t kept_record_index(std::int32_t layer, std::int32_t expert) const;
 
-    std::int32_t layers_ = 0;
+    std::int32_t layers_    = 0;
+    std::size_t kept_bytes_ = 0;
     std::vector<HostPinnedArena> chunks_;
     std::vector<ops::MoeExpertCodec> codecs_;
     std::vector<std::byte*> records_;
@@ -126,9 +140,14 @@ inline constexpr std::int64_t kFrequencyHalvingSlots = 8;
 //   admit_eligibility U32 [L,16] bitsets (bit e % 32 of word e / 32 of layer l's row): the records
 //                     the cache may admit, which are F3 records outside P and outside the helper's
 //                     bank. Only flex slots hold them.
+//   pinned_pools      the fixed-slot memory of each codec's pool, already holding every pinned
+//                     record of that codec at its primary slot (slots * record bytes, nothing
+//                     for a codec without fixed slots). The residency adopts it, so P never
+//                     passes through the host store; it is null exactly when the tiers are empty.
 struct ExpertTiers {
     std::span<const std::int32_t> primary_slots;
     std::span<const std::uint32_t> admit_eligibility;
+    std::array<DeviceBuffer, ops::kMoeCacheCodecTags>* pinned_pools = nullptr;
 };
 
 /**
@@ -163,27 +182,30 @@ struct ExpertTiers {
  * entry names the host record. The constructor copies the warm records on stream and synchronizes
  * it; it throws std::invalid_argument for invalid arguments and propagates CUDA failures.
  *
- * With tiers, the pinned records P are written once into their fixed slots and are never a
- * victim (the Op's pinning, ops::MoeExpertSlotPool): each such slot has owner
- * kMoeCacheBorrowedSlot for the object's lifetime, its expert_table entry names the slot
- * permanently, its slot_index stays -1 because no owner code names the slot, and each pool's
- * CLOCK range starts past its fixed slots (clock_first = F), so admit visits only the F3 flex
- * slots and the NVFP4 pool admits nothing. P records lie outside every admit_eligibility domain,
- * so the Ops that read the eligibility (admit, stage, refill select) never look at them: that
- * exclusion, not the slot state, keeps the Op domain's "table names the slot iff slot_index >= 0"
- * invariant true for every record those Ops touch. Callers must pass tiers.admit_eligibility to
- * every admit and stage, and must never borrow or return a fixed slot (the streaming windows);
- * only flex slots are lent. Warm start and refill consider only admit-eligible records, so a
- * nonempty calib_counts warms the hottest eligible F3 records into flex slots. Refill is off when
- * no record is admit-eligible.
+ * With tiers, the pinned records P sit in their fixed slots (written by the caller before
+ * construction, tiers.pinned_pools) and are never a victim (the Op's pinning,
+ * ops::MoeExpertSlotPool): each such slot has owner kMoeCacheBorrowedSlot for the object's
+ * lifetime, its expert_table entry names the slot permanently, its slot_index stays -1 because no
+ * owner code names the slot, and each pool's CLOCK range starts past its fixed slots (clock_first =
+ * F), so admit visits only the F3 flex slots and the NVFP4 pool admits nothing. P records lie
+ * outside every admit_eligibility domain, so the Ops that read the eligibility (admit, stage,
+ * refill select) never look at them: that exclusion, not the slot state, keeps the Op domain's
+ * "table names the slot iff slot_index >= 0" invariant true for every record those Ops touch.
+ * Callers must pass tiers.admit_eligibility to every admit and stage, and must never borrow or
+ * return a fixed slot (the streaming windows); only flex slots are lent. Warm start and refill
+ * consider only admit-eligible records, so a nonempty calib_counts warms the hottest eligible F3
+ * records into flex slots. Refill is off when no record is admit-eligible.
  *
  * The frequency halving period counts the slots of the CLOCK ranges, which are the slots that can
  * hold admitted records (fixed and flex without tiers, flex with them). Without any, the period
  * is ops::kMoeCacheMaxHalvingLookups: the counts then decide nothing, and no halving pass runs in
  * practice.
  *
- * The store must outlive this object. The views stay valid for its lifetime; the Program passes
- * them to the moe_expert_cache Ops and moe_experts, which own every later state change.
+ * The store holds the records the 5090 reads through mapped memory or copies into slots: warm
+ * records and admitted ones, so with tiers at least every admission-eligible record, and without
+ * them every record. It must outlive this object. The views stay valid for its lifetime; the
+ * Program passes them to the moe_expert_cache Ops and moe_experts, which own every later state
+ * change.
  */
 class ExpertResidency {
 public:

@@ -7,6 +7,7 @@
 // next to the expert-helper's pinned fixed slots (tail misses with every extent taken back, then
 // refill reservation and publication beside the pinned slots), which never change.
 
+#include "pinned_pools.h"
 #include "runtime/expert_residency.h"
 #include "runtime/kv_extents.h"
 #include "runtime/state.h"
@@ -367,16 +368,20 @@ void test_borrow_restarts_refill() {
     fn::KvExpertExtents extents(state.pool(), ops::QsaKvFormat::NVFP4G16, device.stream,
                                 device.copy_stream);
     const std::vector<ops::MoeExpertCodec> codecs(fn::kRoutedExperts, ops::MoeExpertCodec::F3G32);
-    const fn::ExpertHostStore store(codecs, std::size_t{256} << 20);
-    fn::ExpertSlotPlan plan;
-    plan.slots = {0, 4};
     std::array<std::uint32_t, ops::kMoeExpertMaskWords> eligibility{};
     eligibility[0] = (1U << 10) - 1U;
+    const fn::ExpertHostStore store(codecs, std::size_t{256} << 20, eligibility);
+    fn::ExpertSlotPlan plan;
+    plan.slots = {0, 4};
     // Records 100 to 103 are pinned in the four fixed slots; the tail is records 0 to 9.
     std::vector<std::int32_t> primary_slots(fn::kRoutedExperts, -1);
     std::iota(primary_slots.begin() + 100, primary_slots.begin() + 104, 0);
+    const std::vector<std::byte> pinned_record(
+        static_cast<std::size_t>(ops::moe_expert_record_bytes(ops::MoeExpertCodec::F3G32)));
+    auto pools = fn::filled_pinned_pools(plan, codecs, primary_slots,
+                                         [&](std::size_t) { return std::span(pinned_record); });
     fn::ExpertResidency cache(store, plan, extents.flex_addresses(), {}, device.stream,
-                              {primary_slots, eligibility});
+                              {primary_slots, eligibility, &pools});
     std::array<std::int32_t, ops::kMoeTopK> ids{};
     std::iota(ids.begin(), ids.end(), 0);
     ninfer::DeviceBuffer routes_storage(sizeof(ids));
@@ -431,22 +436,26 @@ void test_pinned_extents() {
     fn::KvExpertExtents extents(state.pool(), ops::QsaKvFormat::NVFP4G16, device.stream,
                                 device.copy_stream);
     const std::vector<ops::MoeExpertCodec> codecs(fn::kRoutedExperts, ops::MoeExpertCodec::F3G32);
-    fn::ExpertHostStore store(codecs, std::size_t{256} << 20);
+    std::array<std::uint32_t, ops::kMoeExpertMaskWords> eligibility{};
+    eligibility[0] = (1U << kTail) - 1U;
+    // The host store holds only the tail, as a helper-mode Program's does.
+    fn::ExpertHostStore store(codecs, std::size_t{256} << 20, eligibility);
     std::vector<std::byte> record(kF3Bytes, std::byte{0x3c});
     for (std::int32_t e = 0; e < kTail; ++e) {
         record[0] = static_cast<std::byte>(e);
         store.write_record(0, e, record);
     }
-    std::array<std::uint32_t, ops::kMoeExpertMaskWords> eligibility{};
-    eligibility[0] = (1U << kTail) - 1U;
     std::vector<std::int32_t> primary_slots(fn::kRoutedExperts, -1);
     std::iota(primary_slots.begin() + 100, primary_slots.begin() + 100 + kFixed, 0);
     std::vector<std::uint64_t> calibration(fn::kRoutedExperts, 0);
     std::fill(calibration.begin(), calibration.begin() + kTail, 1);
     fn::ExpertSlotPlan plan;
     plan.slots = {0, kFixed};
+    const std::vector<std::byte> pinned_record(record.size());
+    auto pools = fn::filled_pinned_pools(plan, codecs, primary_slots,
+                                         [&](std::size_t) { return std::span(pinned_record); });
     fn::ExpertResidency cache(store, plan, extents.flex_addresses(), calibration, device.stream,
-                              {primary_slots, eligibility});
+                              {primary_slots, eligibility, &pools});
     const std::span<const std::uint64_t> host = store.device_addresses();
     const std::size_t total =
         static_cast<std::size_t>(kFixed) + static_cast<std::size_t>(cache.flex_slots());

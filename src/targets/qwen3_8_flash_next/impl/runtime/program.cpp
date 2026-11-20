@@ -128,13 +128,14 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
         throw std::invalid_argument("qwen3_8_flash_next Program: expert_window_layers must lie "
                                     "in [0, 1]");
     }
-    const ExpertHostStore& store = model.experts();
-    std::size_t largest          = 0;
-    for (std::int32_t layer = 0; layer < store.layers(); ++layer) {
+    const std::span<const ops::MoeExpertCodec> codecs = model.expert_records().codecs();
+    std::size_t largest                               = 0;
+    for (std::int32_t layer = 0; layer < model.expert_records().layers(); ++layer) {
         std::size_t bytes = 0;
         for (std::int32_t expert = 0; expert < kRoutedExperts; ++expert) {
-            bytes +=
-                static_cast<std::size_t>(ops::moe_expert_record_bytes(store.codec(layer, expert)));
+            bytes += static_cast<std::size_t>(ops::moe_expert_record_bytes(
+                codecs[static_cast<std::size_t>(layer) * kRoutedExperts +
+                       static_cast<std::size_t>(expert)]));
         }
         largest = std::max(largest, bytes);
     }
@@ -192,7 +193,88 @@ ExpertSlotPlan slot_plan(const LoadedModel& model, const ProgramOptions& options
         }
         budget = free_bytes - needed;
     }
-    return plan_expert_slots(budget, model.experts().codec_counts());
+    return plan_expert_slots(budget, model.expert_records().codec_counts());
+}
+
+// Reads every routed-expert record of the artifact once and delivers it to its destination.
+// Without a helper the host store keeps every record. With one the placement is final: each P
+// record is copied into its slot of the 5090's pinned pools, each H record is uploaded to the
+// helper's bank, and only the T records enter the host store, so no host byte exists for a record
+// a device holds. The pinned pools are allocated here, before the stream, and handed to the
+// ExpertResidency, which adopts them as its fixed slots.
+ExpertRecords load_expert_records(const LoadedModel& model, const ProgramOptions& options,
+                                  const DeviceContext& device
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                                  ,
+                                  ExpertHelper* helper
+#endif
+) {
+    const ExpertRecordSource& source = model.expert_records();
+    std::vector<std::uint32_t> tail;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const ExpertHelperPlacement* placement = helper != nullptr ? &helper->placement() : nullptr;
+    if (placement != nullptr) {
+        // T: the records the 5090 computes (P union T) that are not pinned.
+        tail.resize(placement->local_eligibility.size());
+        for (std::size_t word = 0; word < tail.size(); ++word) {
+            tail[word] = placement->local_eligibility[word] & ~placement->primary_mask[word];
+        }
+    }
+#endif
+    ExpertRecords records{ExpertHostStore(source.codecs(), kExpertHostChunkBytes, tail), {}};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (placement != nullptr) {
+        const ExpertSlotPlan& fixed = helper->primary_plan();
+        for (std::size_t tag = 0; tag < records.pinned_pools.size(); ++tag) {
+            if (fixed.slots[tag] > 0) {
+                records.pinned_pools[tag] =
+                    DeviceBuffer(static_cast<std::size_t>(fixed.slots[tag]) *
+                                 static_cast<std::size_t>(ops::moe_expert_record_bytes(
+                                     static_cast<ops::MoeExpertCodec>(tag))));
+            }
+        }
+    }
+#endif
+    // Chunks run on worker threads: bind them to the device, and settle the chunk's pinned-slot
+    // copies before its bounce buffer is refilled.
+    const auto deliver = [&](std::span<const ExpertRecordView> chunk) {
+        device.bind_to_current_thread();
+        bool copied = false;
+        for (const ExpertRecordView& record : chunk) {
+            const std::int32_t layer  = record.index / kRoutedExperts;
+            const std::int32_t expert = record.index % kRoutedExperts;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            if (placement != nullptr) {
+                switch (placement->tier(static_cast<std::size_t>(record.index))) {
+                case ExpertPlacementTier::Primary: {
+                    const auto index = static_cast<std::size_t>(record.index);
+                    const auto tag   = static_cast<std::size_t>(source.codecs()[index]);
+                    auto* slot       = static_cast<std::byte*>(records.pinned_pools[tag].p) +
+                                       static_cast<std::size_t>(placement->primary_slot[index]) *
+                                           record.bytes.size();
+                    CUDA_CHECK(cudaMemcpyAsync(slot, record.bytes.data(), record.bytes.size(),
+                                               cudaMemcpyHostToDevice, device.stream));
+                    copied = true;
+                    continue;
+                }
+                case ExpertPlacementTier::Helper:
+                    helper->upload_record(record.index, record.bytes);
+                    continue;
+                case ExpertPlacementTier::Tail:
+                    break;
+                }
+            }
+#endif
+            records.store.write_record(layer, expert, record.bytes);
+        }
+        if (copied) { CUDA_CHECK(cudaStreamSynchronize(device.stream)); }
+    };
+    const artifact::LoadProgress progress{.callback = options.load_progress};
+    source.stream(deliver, options.load_progress ? &progress : nullptr);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper != nullptr) { helper->finish_upload(); }
+#endif
+    return records;
 }
 
 void validate_sampling(const LaneSampling& sampling) {
@@ -243,16 +325,19 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                         options.lanes, round_width(options), helper_prefill_tokens(options),
                         device.stream, extents_.flex_addresses().size())
                   : nullptr),
+      records_(load_expert_records(model, options, device, helper_.get())),
       residency_(
-          model.experts(), helper_ ? helper_->primary_plan() : slot_plan(model, options, state_),
+          records_.store, helper_ ? helper_->primary_plan() : slot_plan(model, options, state_),
           extents_.flex_addresses(),
           helper_ ? std::span<const std::uint64_t>(kExpertHelperCalibCounts) : options.calib_counts,
           device.stream,
           helper_ ? ExpertTiers{.primary_slots     = helper_->placement().primary_slot,
-                                .admit_eligibility = helper_->placement().admission_mask}
+                                .admit_eligibility = helper_->placement().admission_mask,
+                                .pinned_pools      = &records_.pinned_pools}
                   : ExpertTiers{}),
 #else
-      residency_(model.experts(), slot_plan(model, options, state_), extents_.flex_addresses(),
+      records_(load_expert_records(model, options, device)),
+      residency_(records_.store, slot_plan(model, options, state_), extents_.flex_addresses(),
                  options.calib_counts, device.stream),
 #endif
       flex_demand_(plan_flex_demand(residency_.admittable_f3_records(),

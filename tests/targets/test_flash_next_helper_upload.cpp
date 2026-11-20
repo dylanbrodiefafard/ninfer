@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -13,8 +14,14 @@ int main() {
     try {
         HipDevice device("0000:13:00.0");
         HipStream stream;
+
+        struct Upload {
+            std::span<const std::byte> source;
+            std::size_t destination_offset;
+        };
+
         std::vector<std::vector<std::byte>> source;
-        std::vector<ExpertHelperUpload> uploads;
+        std::vector<Upload> uploads;
         std::size_t bytes = 0;
         for (std::size_t record = 0; record < 7; ++record) {
             const auto size = static_cast<std::size_t>(record % 2 == 0 ? ops::kMoeF3RecordBytes
@@ -29,7 +36,12 @@ int main() {
         HipBuffer destination(bytes);
         hip_zero(destination.data(), destination.size(), stream);
         stream.synchronize();
-        const auto result = upload_expert_helper_records(uploads, destination, stream);
+        // Records arrive in any order, as the loader's file order differs from the bank layout.
+        ExpertHelperUploader uploader(destination, stream, uploads.size());
+        for (std::size_t i = uploads.size(); i-- > 0;) {
+            uploader.add(i, uploads[i].source, uploads[i].destination_offset);
+        }
+        const auto result = uploader.finish();
         std::vector<std::byte> actual(bytes);
         hip_copy_to_host(actual.data(), destination.data(), bytes, stream);
         stream.synchronize();
@@ -51,9 +63,8 @@ int main() {
         }
         bool invalid = false;
         try {
-            const ExpertHelperUpload bad{uploads.front().source, 1};
-            static_cast<void>(
-                upload_expert_helper_records(std::span(&bad, 1), destination, stream));
+            ExpertHelperUploader bad(destination, stream, 1);
+            bad.add(0, uploads.front().source, 1);
         } catch (const std::invalid_argument&) { invalid = true; }
         if (!invalid) { throw std::runtime_error("helper upload accepted misaligned record"); }
         std::printf("upload records=%zu bytes=%zu staging=2x%zu seconds=%.6f checksum=ok "

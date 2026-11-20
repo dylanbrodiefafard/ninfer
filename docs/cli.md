@@ -342,7 +342,9 @@ executables (244 MiB for adaptive drafting up to seven tokens and four-way concu
 processing a full prefill chunk uses the already reserved runtime storage.
 **qwen3.8-flash-next.** The second registered identity, `qwen3.8-flash-next/f3-fp8-nvfp4`, keeps
 its routed experts in pinned host memory (about 50 GB; a load needs at least 70 GB of free host
-RAM) behind a VRAM expert cache, and requires `--ngram-table`. Its KV pool is the QSA attention
+RAM) behind a VRAM expert cache; with `--expert-helper-pci` the host keeps only the tail records
+neither GPU holds (about 6 GB at `--kv-capacity 800000`, more as the capacity grows), so that load
+needs the tail plus `--kv-ram-capacity` and about 5 GB of other host state instead, and requires `--ngram-table`. Its KV pool is the QSA attention
 state of all requests: `--kv-dtype nvfp4` (default, about 11.4 KiB per token) or `bf16` (about
 28.6 KiB); `--kv-capacity N` shares N tokens among the lanes and `auto` reserves
 `--max-concurrency` × `--max-context` tokens. The expert cache takes every byte left after the

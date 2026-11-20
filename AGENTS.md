@@ -116,7 +116,9 @@ prefill. The NVIDIA primary retains routing, shared experts, drafting and all re
 In helper mode the primary's fixed expert slots hold a pinned hot set, its flex slots only the
 tail, and prefill streams no windows: each prefill sub-chunk of at most 4,096 tokens sends its
 helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return), overlapped with the
-primary's work on the next sub-chunk, while the tail is read from mapped host memory.
+primary's work on the next sub-chunk, while the tail is read from mapped host memory. Startup
+reads each routed record from the artifact once, after placement, straight to its one destination,
+so host memory pins only the tail records neither GPU holds.
 Helper completion joins settled rounds; failures poison execution without fallback.
 Compiled routing counts are placement policy, not artifact metadata or continuation state.
 Helper-enabled inference/performance qualification remains pending; default execution is unchanged.

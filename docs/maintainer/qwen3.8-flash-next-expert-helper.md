@@ -13,8 +13,8 @@ partial per participating decode/verification token. The 5090 retains the router
 all non-MoE work, remaining expert cache/misses, proposal network and sampler. No CPU expert
 execution, peer access, requantization, runtime repacking, ownership swaps or new Engine
 scheduler. Prefill also runs the helper-owned records on the R9700, through its own DMA ring and
-with a BF16 return (§11.2); exclusive placement means persistent routed-expert residency, not the
-immutable host backing store.
+with a BF16 return (§11.2); exclusive placement means persistent routed-expert residency, and the
+host holds only the tail T (§11.1, §11.3).
 
 Use CUDA-owned mapped pinned mailboxes registered with HIP, separate request/response cache
 lines, and system-scope release/acquire. **Prequeue a HIP graph containing all 48 layer programs
@@ -293,8 +293,8 @@ Headers contain protocol version, layer, T, N, execution status and a 64-bit rou
 Qualify 64-bit system atomics on both devices in the startup protocol test; phase 0b's measured
 flag round trip alone does not establish this extended packet protocol. Aligned payloads use
 `uint4` transactions. At T96 all 48 payload slots total 71.2 MB plus headers, at T48 35.6 MB,
-at C1 K3 about 3.0 MB. These are small exchange allocations relative to 50.3 GB of pinned
-experts, not a second expert arena. Compact CUDA source panels add at most 499,712 device bytes
+at C1 K3 about 3.0 MB. These are small exchange allocations next to the pinned host store of
+the tail, not a second expert arena. Compact CUDA source panels add at most 499,712 device bytes
 (T96); they are not another host exchange allocation. Initialize backing storage once so
 fixed-capacity DMA never reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HIP.
 
@@ -446,13 +446,16 @@ save/restore and branch source preservation remain exact transport/state contrac
 
 ## 7. Startup, RAM and diagnostics
 
-After loading `ExpertHostStore` once, initialize the requested HIP device and exchange resources,
-calculate fixed-primary placement, then copy selected records from `ExpertHostStore::record`
-through **two reusable 16 MiB HIP-owned pinned staging buffers**. CPU memcpy into staging,
-HIP H2D copy, event before buffer reuse. Those staging buffers do not need CUDA registration.
-Copy exact record spans with 256-byte-aligned destinations; transfer matrix-scale words and
-per-layer books unchanged into separate helper metadata. Release startup staging after the fill;
-never create a second 25–33 GB host copy or HIP-register the 4 GiB CUDA host chunks.
+Startup is ordered by placement, so no host copy of a device-resident record exists (§11.3). The
+Program plans the fixed primary slots, initializes the requested HIP device and its exchange
+resources, computes the placement and allocates the helper bank, the pinned P pools and the host
+store of T. It then reads the artifact's records once: P records are copied into the 5090's
+fixed-slot pools, H records go to the bank through **two reusable 16 MiB HIP-owned pinned staging
+buffers** (CPU memcpy into staging, HIP H2D copy, event before buffer reuse; the staging buffers
+need no CUDA registration), and T records are written into the store. Exact record spans land at
+256-byte-aligned destinations whose bank layout is fixed before the first record is read; matrix
+scales and per-layer books transfer unchanged into separate helper metadata. Release the staging
+after the fill; never create a second host copy or HIP-register the 4 GiB CUDA host chunks.
 
 At the measured 6.472 GB/s host→R9700 rate, 25.7–33.2 GB costs **4.0–5.1 seconds bandwidth-only**,
 plus CPU staging and allocation. This is an incremental startup estimate, not load-time evidence.
@@ -465,10 +468,13 @@ registration/system visibility. That exchange qualifies the wire (aliases, paylo
 Op's multi-workgroup publication path is covered by the Op's mapped-output test and the
 production-graph exchange tests, not at startup. An enabled runtime device/API failure must surface before serving.
 
-The host has 124 GB; routed records already occupy 50.289 GB (~46.8 GiB), with embedding,
-checkpoint slabs, RAM tier, OS and table page cache in addition. Incremental startup staging is
-32 MiB and maximum exchange memory ~34 MiB, plus small metadata; helper records live in AMD
-VRAM, not another pinned RAM arena. Preserve `EngineProgram::Impl`'s available-RAM check and
+The host has 124 GB. The routed records occupy 50.289 GB (~46.8 GiB) in the artifact, but the host
+holds only T: 50.289 GB minus the P pool and the helper bank, which is 6.1 GB at the measured
+`--kv-capacity 800000` placement (P 13.7 GB, H 30.5 GB) and larger as KV capacity grows
+(P shrinks), plus the embedding, checkpoint slabs, RAM tier, OS and table page cache. Startup
+staging is 32 MiB of HIP staging and four 64 MiB read buffers, and maximum exchange memory ~34
+MiB, plus small metadata; helper records live in AMD VRAM, not another pinned RAM arena, so the
+peak host footprint is the steady one. Preserve `EngineProgram::Impl`'s available-RAM check and
 4 GiB floor, accounting for enabled-only allocations and configured RAM capacity. At C12 with
 DFlash, three continuation slots alone are ~5.69 GB. Do not infer safety from physical RAM
 minus experts or from phase 0's unloaded ~98 GiB availability. No whole-arena registration test
@@ -647,8 +653,8 @@ only this document; it does not execute any of the implementation or GPU-verific
 
 Starts after the decode qualification of §8 passes. It changes the product contract above:
 with a helper, prefill also runs on both cards, and host RAM holds only the experts neither card
-keeps. The CUDA-only configuration keeps its pinned 50.3 GB store and streaming windows; only
-its load path changes (11.3).
+keeps. The CUDA-only configuration keeps its pinned 50.3 GB store and streaming windows; its
+records are read by the same loader (11.3).
 
 ### 11.1 Three-tier placement
 
@@ -707,8 +713,19 @@ holding T. Mechanism:
   and decode is the former full-coverage path.
 
 The startup log's `expert-helper tiers` line reports per-codec P/H/T counts, bytes and CALIB routes,
-the fixed slots, the F3 flex slots and the admission-eligible count. The host still holds the full
-pinned store; the residue-only store waits for package 9.
+the fixed slots, the F3 flex slots and the admission-eligible count. The host store holds exactly
+T (`ExpertHostStore` with a kept set; no chunk when T is empty). Read-path audit behind this: with
+a helper, the 5090 reads a record from host memory only when `moe_experts` or
+`moe_experts_local_partial` takes a T record through its mapped address (every NVFP4 record of T,
+and the F3 records of T while non-resident), when an admission, stage fill or refill copies an
+admission-eligible record (F3 of T) from `host_table`, when a KV extent borrow restores a flex
+occupant's table entry (flex occupants are admission-eligible), and when the warm start copies
+admission-eligible records. P is read from its fixed slot and H is never read on the 5090 (the
+local Op leaves non-local table entries unread); no streaming window exists in helper mode. The
+tables therefore hold address 0 with the codec tag for P and H records in `host_table`, and the
+codec tag still drives the route profile. A host-store read of any other record is a placement
+bug: `ExpertHostStore::record` throws for it, and an Op that dereferenced address 0 would fault
+rather than read stale bytes.
 
 ### 11.2 Prefill on both cards
 
@@ -812,14 +829,22 @@ Unaligned range edges are read as whole 4096-byte blocks and trimmed, so a consu
 the requested bytes, in order, in chunks that are a whole number of records. A buffer is refilled
 only after the completion its consumer returned has run: a device copy completes on a CUDA event
 recorded after its copies, a CPU copy on its future. The target decides each chunk's destination:
-a P slot (CUDA H2D on the copy stream), an H bank (HIP H2D), or the host residue (CPU copy).
-Peak extra host memory is 256 MiB plus the residue.
+a P slot (CUDA H2D, on the compute stream, settled before the bounce buffer is reused), an H
+bank (HIP H2D through the uploader's two staging buffers) or the host residue (CPU copy). Peak
+extra host memory is 256 MiB plus the residue.
 
 - Non-expert tensors (`artifact::materialize`) use the same reader for device tensors, the mapped
   host embedding and retained resources; only the small directory is read through the mapping.
-- The CUDA-only configuration streams into its pinned store the same way
-  (`fill_expert_store`: each chunk's records are copied by a worker thread while the reader fills
-  the next buffer), which removes the page-cache copy of 55 GB but keeps the 50.3 GB store.
+- Both configurations use one loader, `ExpertRecordSource::stream`, which the Program calls after
+  its placement is final (`load_expert_records`): each chunk's records go to a worker thread
+  while the reader fills the next buffer. The CUDA-only configuration copies every record into
+  its 50.3 GB store, which removes the page-cache copy of 55 GB; the helper configuration sends
+  each record to one destination only. The record source reopens the artifact by path, so it
+  outlives the `artifact::Reader` that bound the model.
+- Mirrors (`flash-next-helper-mirrors`) copy P-candidate or H records to the other card from the
+  host store; on this layout the mirror source must be the mirror domain kept in the store (add
+  those records to the kept set) or the R9700 bank itself, because H and P records no longer
+  have a host copy.
 - Verification: the existing bounded per-record checksum readback, extended to P slots and the
   residue, against CPU checksums of the read file bytes. The reader itself is checked bytewise
   against a buffered `pread` of both record tensors (`ninfer_artifact_direct_stream_real_test`).
@@ -830,8 +855,8 @@ Peak extra host memory is 256 MiB plus the residue.
 
 | Package | Deliverable | Verification |
 |---|---|---|
-| 8. Placement v2 and residue | P/H/T placement, pinned P region, T-only admission/flex (cache side done; windows off in helper mode), residue store (pending, with 9); AGENTS.md and plan contract wording | CPU placement oracle (exact masks/bytes at small KV and 1M/8 lanes); admission never evicts P; full-coverage case has no residue; decode exact versus §8's qualified helper build when T is empty |
-| 9. Streaming loader | `O_DIRECT` bounce-buffer reader for all tensors, direct dispatch to P/H/residue/store | Exact record checksums on every destination; peak RSS and load time on the host |
+| 8. Placement v2 and residue | P/H/T placement, pinned P region, T-only admission/flex (cache side done; windows off in helper mode), residue store (done with 9); AGENTS.md and plan contract wording | CPU placement oracle (exact masks/bytes at small KV and 1M/8 lanes); admission never evicts P; full-coverage case has no residue; decode exact versus §8's qualified helper build when T is empty |
+| 9. Streaming loader (built for routed records; GPU qualification pending) | `O_DIRECT` bounce-buffer reader, direct dispatch of every routed record to P/H/residue/store after placement | Exact record checksums on every destination; peak RSS and load time on the host |
 | 10. Both-card prefill (built) | Forward prefill rounds, mailbox prefill transport, BF16-return variant of the grouped Op (owner: Op/kernel owner), window removal in helper mode | FP64 Op oracle for the BF16-return route; frozen OFF-versus-ON panel gate; prefill/decode state exactness, interruption and tiers; prefill tok/s at 1.7K, 16K and 64K tokens, ON versus OFF |
 
 Package 8 precedes 9 (the loader needs the masks). Package 10 can proceed in parallel with 9.

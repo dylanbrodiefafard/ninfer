@@ -287,7 +287,9 @@ mixture-of-experts model whose 24,576 routed experts live in pinned host RAM beh
 cache, with its 8-bit n-gram table read from an SSD. Qwen3.8-27B remains the recommended model.
 The [artifact guide](docs/maintainer/qwen3.8-flash-next-artifact.md) covers the conversion; the
 52 GB n-gram table (`ngram_table.int8.bin`) stays outside the artifact. Loading takes about a
-minute and needs at least 70 GB of free host RAM, of which the experts pin about 50 GB.
+minute and needs at least 70 GB of free host RAM, of which the experts pin about 50 GB. With the
+experimental expert helper (`--expert-helper-pci`) the host pins only the tail records neither GPU
+holds, about 6 GB at `--kv-capacity 800000`.
 
 ```bash
 build/apps/ninfer-serve models/qwen3.8-flash-next-f3-fp8-nvfp4.ninfer \

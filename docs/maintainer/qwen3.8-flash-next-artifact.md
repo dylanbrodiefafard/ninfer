@@ -264,7 +264,7 @@ without changing it; the BF16 checkpoint's routed-expert tensors are never read.
 
 The optional startup-selected gfx1201 expert helper changes placement, not this artifact.
 `--expert-helper-pci` copies selected records, matrix scales and books byte-for-byte into an
-immutable helper bank; the pinned host store remains the local-prefill backing. Its compiled
+immutable helper bank, and the host keeps only the tail records neither device holds (Section 9). Its compiled
 CALIB routing profile is target-private performance policy, not weight metadata or an artifact
 object. There is no runtime placement JSON sidecar. Ownership is fixed for the Program lifetime,
 while primary cache residency may change. Helper PCI/placement does not enter the continuation
@@ -361,11 +361,17 @@ extra or mismatched objects.
 - NVFP4 dense parents bind with their stored `d_w` and `input_scale_divisor = 0`: the artifact
   stores no activation divisor, and the Flash-Next NVFP4 projections accept that as A16-only
   weights, whose routes never quantize the activation.
-- Every routed-expert record is copied into the device-mapped pinned host store
-  (`ExpertHostStore`; record `i` of a codec tensor at `base + i * record_bytes`, 256-byte
-  aligned) and addressed through the per-layer device expert tables; each layer's shared-expert
-  record and its multipliers stay in device memory, as `moe_experts` `shared_record` and
-  `shared_matrix_scales`.
+- The routed-expert records are not materialized by the binder: `LoadedModel` keeps the codec
+  map and the file ranges of the two record tensors (`ExpertRecordSource`; record `i` of a codec
+  tensor at `base + i * record_bytes`, 256-byte aligned), and the Program reads every record once,
+  after its placement is final, with the sequential direct-I/O stream. Without the expert helper
+  each record is copied into the device-mapped pinned host store (`ExpertHostStore`) and
+  addressed through the per-layer device expert tables. With it, the Program's placement sends a
+  P record straight into its fixed slot of the 5090, an H record to the R9700's bank and only a
+  T record into the store, so the host holds the tail alone (the store's address for any other
+  record is 0 with the codec tag, and no Op reads through it) and startup never holds the full
+  50.3 GB. Each layer's shared-expert record and its multipliers stay in device memory, as
+  `moe_experts` `shared_record` and `shared_matrix_scales`.
 - The n-gram hash constants are read on the host (`LoadedModel::ngram_constants`) for comparison
   with the table header; every other tensor is device-resident.
 - Presence of `dflash/feature_projection` requires all 66 companion objects from Section 10.

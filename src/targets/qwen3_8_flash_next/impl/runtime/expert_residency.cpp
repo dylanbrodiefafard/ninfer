@@ -83,22 +83,31 @@ Tensor table_view(const DeviceSpan& table, std::int32_t layers) {
 
 } // namespace
 
-ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::size_t chunk_bytes)
+ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::size_t chunk_bytes,
+                                 std::span<const std::uint32_t> kept)
     : layers_(checked_layers(codecs.size())), codecs_(codecs.begin(), codecs.end()) {
-    for (const MoeExpertCodec codec : codecs_) {
+    if (!kept.empty() && kept.size() != codecs_.size() / 32) {
+        throw std::invalid_argument("ExpertHostStore: kept must be empty or U32 [layers, 16]");
+    }
+    std::vector<bool> is_kept(codecs_.size(), true);
+    for (std::size_t index = 0; index < codecs_.size(); ++index) {
+        const MoeExpertCodec codec = codecs_[index];
         if (codec != MoeExpertCodec::Nvfp4G16 && codec != MoeExpertCodec::F3G32) {
             throw std::invalid_argument("ExpertHostStore: unknown expert codec");
         }
         ++codec_counts_[tag_of(codec)];
+        if (!kept.empty()) { is_kept[index] = (kept[index / 32] >> (index % 32) & 1U) != 0; }
     }
 
-    // Chunk layout: consecutive records while the chunk stays within chunk_bytes. Record sizes are
-    // multiples of 256 and chunks start page aligned, so every record is 256-byte aligned.
+    // Chunk layout: the kept records in order, consecutive while the chunk stays within
+    // chunk_bytes. Record sizes are multiples of 256 and chunks start page aligned, so every
+    // record is 256-byte aligned.
     std::vector<std::size_t> offsets(codecs_.size());
     std::vector<std::size_t> chunk_of(codecs_.size());
     std::vector<std::size_t> chunk_sizes;
     std::size_t used = 0;
     for (std::size_t index = 0; index < codecs_.size(); ++index) {
+        if (!is_kept[index]) { continue; }
         const std::size_t bytes = record_bytes(codecs_[index]);
         if (chunk_sizes.empty() || used + bytes > chunk_bytes) {
             if (!chunk_sizes.empty()) { chunk_sizes.back() = used; }
@@ -108,8 +117,9 @@ ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::si
         offsets[index]  = used;
         chunk_of[index] = chunk_sizes.size() - 1;
         used += bytes;
+        kept_bytes_ += bytes;
     }
-    chunk_sizes.back() = used;
+    if (!chunk_sizes.empty()) { chunk_sizes.back() = used; }
 
     chunks_.reserve(chunk_sizes.size());
     std::vector<std::byte*> host_bases;
@@ -128,9 +138,14 @@ ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::si
         device_bases.push_back(reinterpret_cast<std::uint64_t>(device));
     }
 
-    records_.resize(codecs_.size());
+    records_.assign(codecs_.size(), nullptr);
     device_addresses_.resize(codecs_.size());
     for (std::size_t index = 0; index < codecs_.size(); ++index) {
+        // A record that is not kept has no address, only its codec tag.
+        if (!is_kept[index]) {
+            device_addresses_[index] = tag_of(codecs_[index]);
+            continue;
+        }
         records_[index] = host_bases[chunk_of[index]] + offsets[index];
         device_addresses_[index] =
             (device_bases[chunk_of[index]] + offsets[index]) | tag_of(codecs_[index]);
@@ -144,9 +159,21 @@ std::size_t ExpertHostStore::index(std::int32_t layer, std::int32_t expert) cons
     return static_cast<std::size_t>(layer) * kRoutedExperts + static_cast<std::size_t>(expert);
 }
 
+bool ExpertHostStore::kept(std::int32_t layer, std::int32_t expert) const {
+    return records_[index(layer, expert)] != nullptr;
+}
+
+std::size_t ExpertHostStore::kept_record_index(std::int32_t layer, std::int32_t expert) const {
+    const std::size_t at = index(layer, expert);
+    if (records_[at] == nullptr) {
+        throw std::out_of_range("ExpertHostStore: the record is not kept");
+    }
+    return at;
+}
+
 void ExpertHostStore::write_record(std::int32_t layer, std::int32_t expert,
                                    std::span<const std::byte> record) {
-    const std::size_t at = index(layer, expert);
+    const std::size_t at = kept_record_index(layer, expert);
     if (record.size() != record_bytes(codecs_[at])) {
         throw std::invalid_argument("ExpertHostStore: record size does not match its codec");
     }
@@ -154,7 +181,7 @@ void ExpertHostStore::write_record(std::int32_t layer, std::int32_t expert,
 }
 
 std::span<const std::byte> ExpertHostStore::record(std::int32_t layer, std::int32_t expert) const {
-    const std::size_t at = index(layer, expert);
+    const std::size_t at = kept_record_index(layer, expert);
     return {records_[at], record_bytes(codecs_[at])};
 }
 
@@ -203,6 +230,10 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
         (tiers.primary_slots.size() != experts || tiers.admit_eligibility.size() != experts / 32)) {
         throw std::invalid_argument(
             "ExpertResidency: tiers must give I32[L*512] primary slots and U32[L,16] eligibility");
+    }
+    if (tiered != (tiers.pinned_pools != nullptr)) {
+        throw std::invalid_argument(
+            "ExpertResidency: tiers must come with the filled pinned pools, and only tiers do");
     }
     const std::span<const std::uint32_t> admit_eligibility = tiers.admit_eligibility;
     const auto eligible                                    = [&](std::size_t entry) {
@@ -296,7 +327,17 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
         const std::size_t slots = pool_slots(plan_, flex_addresses.size(), tag);
         if (slots == 0) { continue; }
         if (fixed != 0) {
-            slots_[tag] = DeviceBuffer(fixed * record_bytes(static_cast<MoeExpertCodec>(tag)));
+            const std::size_t fixed_bytes = fixed * record_bytes(static_cast<MoeExpertCodec>(tag));
+            if (tiered) {
+                // The fixed slots are the pinned tier, which the caller already filled.
+                slots_[tag] = std::move((*tiers.pinned_pools)[tag]);
+                if (slots_[tag].bytes != fixed_bytes) {
+                    throw std::invalid_argument(
+                        "ExpertResidency: a pinned pool must hold exactly its fixed slots");
+                }
+            } else {
+                slots_[tag] = DeviceBuffer(fixed_bytes);
+            }
         }
         owner_[tag]      = metadata_.alloc_bytes(slots * sizeof(std::int32_t), kMetadataAlignment);
         referenced_[tag] = metadata_.alloc_bytes(slots, kMetadataAlignment);
@@ -346,15 +387,7 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
             if (pinned_slot < 0 || (host[entry] & 1U) != tag) { continue; }
             const std::uint64_t address = slot_address(static_cast<std::size_t>(pinned_slot));
             owner[static_cast<std::size_t>(pinned_slot)] = ops::kMoeCacheBorrowedSlot;
-            // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address as the Op tables hold it.
-            void* const destination = reinterpret_cast<void*>(address);
-            const auto code         = static_cast<std::int32_t>(entry);
-            check_cuda(
-                cudaMemcpyAsync(destination,
-                                store.record(code / kRoutedExperts, code % kRoutedExperts).data(),
-                                record, cudaMemcpyHostToDevice, stream),
-                "pinned record copy");
-            expert_table[entry] = address | tag;
+            expert_table[entry]                          = address | tag;
         }
         for (std::size_t rank = 0; rank < warm[tag].size(); ++rank) {
             const std::int32_t code                    = warm[tag][rank];
