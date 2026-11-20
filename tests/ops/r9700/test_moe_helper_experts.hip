@@ -363,8 +363,9 @@ struct Inputs {
 // How a case routes its tokens. Skewed: moe_route-like top-10 of biased logits, so popular
 // experts repeat across tokens; the entries the bank does not own are inactive. Concentrated:
 // every token routes the same ten experts (in its own order), so each expert has T tokens.
-// Mixed48: skewed plus the special tokens make_inputs lists.
-enum class Routing : std::uint8_t { Skewed, Concentrated, Mixed48 };
+// Mixed48: skewed plus the special tokens make_inputs lists. Repeated: skewed, with token 0
+// naming one expert in seven of its slots.
+enum class Routing : std::uint8_t { Skewed, Concentrated, Mixed48, Repeated };
 
 void route_token(Inputs& inputs, const BankState& bank, int t, const std::vector<int>& ids,
                  std::mt19937& rng) {
@@ -427,6 +428,11 @@ Inputs make_inputs(const BankState& bank, int tokens, int max_tokens, Routing ro
         // Ids at and above 512 are inactive like -1 (the contract's "outside [0,512)").
         inputs.routes[3 * kRoutes + 4].expert = kExperts;
         inputs.routes[3 * kRoutes + 7].expert = 0x7FFFFFFF;
+    }
+    if (routing == Routing::Repeated) {
+        // A job of seven entries from one token: past the WMMA threshold (six) at a max_tokens
+        // whose kernel runs every job on SIMT.
+        route_token(inputs, bank, 0, {41, 41, 41, 50, 41, 41, 61, 41, 41, 70}, rng);
     }
     return inputs;
 }
@@ -1129,6 +1135,7 @@ int run() {
         {"T40 concentrated", &wide, 40, 40, Routing::Concentrated, 20U, &workspace},
         {"T20 concentrated subnormal", &subnormal, 20, 20, Routing::Concentrated, 22U, &workspace},
         {"N0 of max 48", &wide, 0, 48, Routing::Skewed, 17U, &workspace},
+        {"T2 one expert seven times in a token", &wide, 2, 2, Routing::Repeated, 33U, &workspace},
         // Prefill extents (max_tokens > 48) on the prefill workspace, after a decode-round call
         // on it: the route boundary at max_tokens 48 / 49, specials (no helper route, only helper
         // routes, a repeated expert, ids >= 512), jobs of 128 + 128 + 44 tokens per expert,
