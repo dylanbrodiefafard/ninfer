@@ -20,10 +20,15 @@ namespace ninfer::ops {
 /**
  * Op: moe_expert_partition
  *
- * With H the experts whose local_experts bit is clear, token t participates when one of its route
- * entries expert_ids[j,t] is in H. The N participating tokens, in ascending t, get compact rows
- * 0..N-1:
+ * The layer's local experts are L = {e : local_experts bit e set} united with {e : expert_ptr[e]
+ * != host_ptr[e]}, the experts resident in an RTX 5090 slot: a resident helper-owned expert is a
+ * mirror of the helper's record (ninfer/ops/moe_expert_cache.h, MoeCacheMirrors), so its routes
+ * run locally. routed_local receives L as a bitset (bit e % 32 of word e / 32), the local set
+ * moe_experts_local_partial then computes. With H the experts outside L, token t participates
+ * when one of its route entries expert_ids[j,t] is in H. The N participating tokens, in ascending
+ * t, get compact rows 0..N-1:
  *
+ *   routed_local[w]         = the U32 word w of L
  *   compact_map[t]          = the compact row of t, or -1 when t does not participate
  *   compact_count[0]        = N
  *   compact_x[:,r]          = x[:,t]                                  (r = compact_map[t] >= 0)
@@ -40,22 +45,32 @@ namespace ninfer::ops {
  *
  * Shapes: x BF16 [2560,T]; expert_ids I32 [10,T] with ids in [0,512) (moe_route's output; an id
  * outside is clamped into [0,512), the Op then reads only documented buffers); route_weights FP32
- * [10,T]; local_experts I32 [16]; compact_map I32 [T]; compact_count I32 [1] (a U32 count
- * consumers may read as such); compact_x BF16 [2560,C], compact_ids I32 [10,C] and
- * compact_weights FP32 [10,C] for a capacity C >= T; 1 <= T <= kMoeHelperMaxTokens. All are
- * contiguous and 16-byte aligned; every output is disjoint from every input and from the other
- * outputs.
+ * [10,T]; local_experts I32 [16]; expert_ptr and host_ptr I64 [512], the layer's columns of the
+ * expert cache's tables (ninfer/ops/moe_expert_cache.h); routed_local I32 [16]; compact_map I32
+ * [T]; compact_count I32 [1] (a U32 count consumers may read as such); compact_x BF16 [2560,C],
+ * compact_ids I32 [10,C] and compact_weights FP32 [10,C] for a capacity C >= T; 1 <= T <=
+ * kMoeHelperMaxTokens. All are contiguous and 16-byte aligned; every output is disjoint from
+ * every input and from the other outputs.
+ *
+ * Residency: the schedule must not make a routed expert of this layer leave or enter L between
+ * this call and the layer's moe_experts_local_partial, which uses routed_local. The Flash-Next
+ * schedule guarantees it: refill and KV reclaims add or remove mirrors only at settled round
+ * boundaries, the layer's admit never evicts the slot of an expert its call routes (eligible or
+ * mirror), and a record admit adds is local already. An unrouted expert of routed_local that admit
+ * evicts is read by nobody.
  *
  * Execution: one CTA of 256 threads on `stream`, asynchronous, no host synchronization or
- * workspace; inputs (including local_experts) are read on the device, so a captured graph stays
- * valid while their contents change. The outputs are complete in stream order; publishing them
- * to the helper (and the fences that requires) belongs to the transport. Invalid shapes, dtypes,
- * alignment or aliasing throw std::invalid_argument before any work is queued.
+ * workspace; inputs (including local_experts and the tables) are read on the device, so a
+ * captured graph stays valid while their contents change. The outputs are complete in stream
+ * order; publishing them to the helper (and the fences that requires) belongs to the transport.
+ * Invalid shapes, dtypes, alignment or aliasing throw std::invalid_argument before any work is
+ * queued.
  */
 void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
-                          const Tensor& local_experts, Tensor& compact_map, Tensor& compact_count,
-                          Tensor& compact_x, Tensor& compact_ids, Tensor& compact_weights,
-                          cudaStream_t stream);
+                          const Tensor& local_experts, const Tensor& expert_ptr,
+                          const Tensor& host_ptr, Tensor& routed_local, Tensor& compact_map,
+                          Tensor& compact_count, Tensor& compact_x, Tensor& compact_ids,
+                          Tensor& compact_weights, cudaStream_t stream);
 
 /**
  * Op: moe_expert_partial_join

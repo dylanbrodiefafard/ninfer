@@ -302,6 +302,11 @@ private:
     // Runs only under exclusive Program ownership after the round transaction has settled.
     // Forced writes serve startup and destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Destruction diagnostic: lifetime decode lookups by tier and the share mirrors moved from
+    // the helper to the 5090. Synchronizes the stream; CUDA failures propagate.
+    void report_helper_routes();
+#endif
 
     enum class LanePhase : std::uint8_t { Closed, Prompt, Decoding };
 

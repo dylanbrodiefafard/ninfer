@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -240,7 +241,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
           helper_ ? std::span<const std::uint64_t>(kExpertHelperCalibCounts) : options.calib_counts,
           device.stream,
           helper_ ? ExpertTiers{.primary_slots     = helper_->placement().primary_slot,
-                                .admit_eligibility = helper_->placement().admission_mask}
+                                .admit_eligibility = helper_->placement().admission_mask,
+                                .mirror_domain     = helper_->placement().mirror_mask}
                   : ExpertTiers{}),
 #else
       residency_(model.experts(), slot_plan(model, options, state_), extents_.flex_addresses(),
@@ -262,15 +264,48 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                     sizeof(std::uint32_t)),
       speculative_options_(options.speculative), forced_adaptive_k_(options.forced_adaptive_k),
       expert_route_profile_path_(options.expert_route_profile_path) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        std::cerr << "expert-helper mirrors domain-F3=" << helper_->placement().mirror_count
+                  << " warm=" << residency_.warm_mirrors() << " flex-F3=" << residency_.flex_slots()
+                  << " tail-F3=" << residency_.admittable_f3_records() << '\n';
+    }
+#endif
     write_route_profile(true);
 }
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+void Program::report_helper_routes() {
+    // Decode/verification lookups (unique per layer call) by tier; mirror hits are H lookups
+    // computed on the 5090 from a mirror.
+    const ExpertRouteProfile profile       = forward_.expert_route_profile();
+    const Forward::MirrorCounts mirrors    = forward_.expert_mirror_counts();
+    const ExpertHelperPlacement& placement = helper_->placement();
+    std::array<std::uint64_t, 3> tiers{};
+    for (std::size_t entry = 0; entry < profile.decode_lookups.size(); ++entry) {
+        tiers[static_cast<std::size_t>(placement.tier(entry))] += profile.decode_lookups[entry];
+    }
+    const std::uint64_t total = tiers[0] + tiers[1] + tiers[2];
+    const auto share          = [](std::uint64_t part, std::uint64_t whole) {
+        return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
+    };
+    std::cerr << "expert-helper decode lookups P=" << tiers[0] << " H=" << tiers[1]
+              << " T=" << tiers[2] << " H-F3=" << mirrors.lookups << " mirror-hits=" << mirrors.hits
+              << " (" << share(mirrors.hits, tiers[1]) << "% of H, " << share(mirrors.hits, total)
+              << "% of all moved H to P)"
+              << " resident-mirrors=" << residency_.resident_mirrors(stream_) << '\n';
+}
+#endif
 
 Program::~Program() {
     try {
         write_route_profile(true);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_) { report_helper_routes(); }
+#endif
     } catch (const std::exception& error) {
-        // Destruction cannot propagate; a failed final diagnostic write is visible to the user.
-        std::cerr << "expert route profile final write failed: " << error.what() << '\n';
+        // Destruction cannot propagate; a failed final diagnostic is visible to the user.
+        std::cerr << "expert route profile or helper report failed: " << error.what() << '\n';
     }
 }
 
@@ -279,9 +314,11 @@ bool Program::service_expert_refill(bool allow) {
         throw std::logic_error("expert refill requires a settled round");
     }
     // Each boundary consumes the demand state of the round that just ended, so a boundary that
-    // ran no decode round (idle, prefill-only) never inherits an older round's misses.
-    const bool demand_misses = forward_.take_round_demand_misses();
-    return residency_.service_refill(stream_, copy_stream_, allow && !demand_misses);
+    // ran no decode round (idle, prefill-only) never inherits an older round's misses. A settled
+    // round's counted mirror lookups may rank a new mirror candidate.
+    const Forward::RoundDemand demand = forward_.take_round_demand();
+    if (demand.settled) { residency_.note_decode_round(); }
+    return residency_.service_refill(stream_, copy_stream_, allow && !demand.misses);
 }
 
 void Program::write_route_profile(bool force) {

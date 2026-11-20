@@ -415,7 +415,10 @@ Forward::ChunkStorage Forward::allocate_chunk(Allocator& allocator, const Forwar
     storage.decode_cache_counters =
         allocator.alloc(DType::I64, {ops::kMoeCacheCounterKinds, ops::kMoeCacheCodecTags});
     storage.decode_route_counts = allocator.alloc(DType::I64, {ops::kMoeExperts, kLayers});
-    storage.window_columns      = allocator.alloc(DType::I64, {ops::kMoeExperts, 2});
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    storage.decode_mirror_counters = allocator.alloc(DType::I64, {2});
+#endif
+    storage.window_columns = allocator.alloc(DType::I64, {ops::kMoeExperts, 2});
     if (options.dflash_features == DflashExecution::Enabled) {
         storage.dflash_features = allocator.alloc(DType::BF16, {kDflashFeatures, kDflashWindow});
     }
@@ -559,6 +562,10 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
                                chunk_.decode_cache_counters.bytes(), stream_));
     CUDA_CHECK(cudaMemsetAsync(chunk_.decode_route_counts.data, 0,
                                chunk_.decode_route_counts.bytes(), stream_));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    CUDA_CHECK(cudaMemsetAsync(chunk_.decode_mirror_counters.data, 0,
+                               chunk_.decode_mirror_counters.bytes(), stream_));
+#endif
     clear_expert_cache_counts();
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     // Capture reads no staging contents and needs no idle feeder (thread-local capture mode), so
@@ -627,6 +634,16 @@ ExpertRouteProfile Forward::expert_route_profile() {
     return out;
 }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+Forward::MirrorCounts Forward::expert_mirror_counts() {
+    std::array<std::uint64_t, 2> counts{};
+    CUDA_CHECK(cudaMemcpyAsync(counts.data(), chunk_.decode_mirror_counters.data, sizeof(counts),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return {.lookups = counts[0], .hits = counts[1]};
+}
+#endif
+
 void Forward::enqueue_round_cache_counts() {
     CUDA_CHECK(cudaMemcpyAsync(round_cache_counts_.data(), chunk_.decode_cache_counters.data,
                                round_cache_counts_.size(), cudaMemcpyDeviceToHost, stream_));
@@ -635,6 +652,7 @@ void Forward::enqueue_round_cache_counts() {
 void Forward::settle_round_cache_counts() {
     const auto* counts        = static_cast<const std::uint64_t*>(round_cache_counts_.data());
     last_round_demand_misses_ = false;
+    round_settled_            = true;
     for (std::size_t codec = 0; codec < ops::kMoeCacheCodecTags; ++codec) {
         const auto miss = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Misses);
         last_round_demand_misses_ |= counts[miss] != previous_round_cache_counts_[miss];
@@ -1613,13 +1631,26 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                          DType::I32, {ops::kMoeExpertMaskWords})
                 : Tensor{};
     // Admission covers only the F3 records of T: P is pinned (outside this domain and the CLOCK
-    // ranges of cache_, ExpertResidency) and H is remote.
+    // ranges of cache_, ExpertResidency) and H is remote. The F3 records of H may be resident as
+    // mirrors, which refill places: every admit protects the slots of the mirrors it routes, and
+    // decode/verification rounds count their lookups for refill's ranking (ExpertResidency,
+    // "Mirrors").
     const Tensor admit_eligible =
         helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.admission_eligibility) +
                              static_cast<std::size_t>(layer) * ops::kMoeExpertMaskWords,
                          DType::I32, {ops::kMoeExpertMaskWords})
                 : Tensor{};
     const bool helper_round = helper_ && chunk.lane < 0;
+    const ops::MoeCacheMirrors mirrors{
+        .domain   = helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.mirror_domain),
+                                     DType::I32, {ops::kMoeExpertMaskWords, kLayers})
+                            : Tensor{},
+        .lookups  = helper_round ? ops::MoeMirrorLookups::Counted : ops::MoeMirrorLookups::Ignored,
+        .counters = helper_round ? chunk_.decode_mirror_counters : Tensor{},
+        .primary_weight = kMirrorPrimaryWeight};
+    // The round's local set, P union T union the resident mirrors, which the partition derives
+    // from the tables and the local partial then uses; prefill runs the static split.
+    Tensor routed_local(helper_view_.routed_local, DType::I32, {ops::kMoeExpertMaskWords});
     if (helper_prefill) {
         // Every token of the sub-chunk goes to the helper with its helper-owned routes (nearly
         // every token has one), in the form the profile fixes: BF16 activations, or E4M3 codes
@@ -1651,8 +1682,11 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         Tensor compact_x(helper_view_.compact_x, DType::BF16, {kHidden, tokens});
         Tensor compact_ids(helper_view_.compact_ids, DType::I32, {ops::kMoeTopK, tokens});
         Tensor compact_weights(helper_view_.compact_weights, DType::FP32, {ops::kMoeTopK, tokens});
-        ops::moe_expert_partition(x, s.expert_ids, s.route_weights, eligible, map, count, compact_x,
-                                  compact_ids, compact_weights, stream_);
+        ops::moe_expert_partition(x, s.expert_ids, s.route_weights, eligible,
+                                  expert_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
+                                  host_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
+                                  routed_local, map, count, compact_x, compact_ids, compact_weights,
+                                  stream_);
         expert_mailbox_cuda_publish(helper_view_.mailbox, static_cast<std::uint32_t>(layer),
                                     compact_x.data, compact_ids.data, compact_weights.data,
                                     helper_view_.compact_count, stream_);
@@ -1670,7 +1704,13 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
 #else
         nullptr,
 #endif
-        chunk.lane < 0 ? &chunk_.decode_route_counts : nullptr);
+        chunk.lane < 0 ? &chunk_.decode_route_counts : nullptr,
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        helper_ ? &mirrors : nullptr
+#else
+        nullptr
+#endif
+    );
     CUDA_CHECK(cudaEventRecord(admitted_.get(), stream_));
     CUDA_CHECK(cudaStreamWaitEvent(fs, admitted_.get(), 0));
     if (staged) {
@@ -1720,7 +1760,8 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                              : Tensor(helper_view_.prefill_partial[request % kExpertPrefillRing],
                                       DType::FP32, {kHidden, tokens});
         ops::moe_experts_local_partial(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
-                                       profile, eligible, partial, work_, stream_, &deferral);
+                                       profile, helper_round ? routed_local : eligible, partial,
+                                       work_, stream_, &deferral);
     } else
 #endif
     {

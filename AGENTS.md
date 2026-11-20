@@ -109,10 +109,16 @@ proposal head. Complete retained, RAM and SSD continuations include its cyclic d
 pending features and calibration; live suspension also preserves request statistics. It rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
 sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201
-R9700 in an opt-in HIP-enabled build for immutable expert placement in decode, verification and
+R9700 in an opt-in HIP-enabled build for static expert ownership in decode, verification and
 prefill. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state.
-In helper mode the primary's fixed expert slots hold a pinned hot set, its flex slots only the
-tail, and prefill streams no windows: each prefill sub-chunk of at most 4,096 tokens sends its
+In helper mode the primary's fixed expert slots hold a pinned hot set; its flex slots hold the
+tail first and, in the flex capacity the tail leaves, mirrors of helper-owned F3 records, which
+background refill places from live decode/verification counts (second-hit gate, under the refill
+rules above) and KV reclaims evict first. A decode/verification route whose record is resident
+on the primary, mirrors included, runs there; the helper keeps every master copy. A mirror never
+takes a tail record's slot; a tail record takes a mirror's when ten times its count is at least
+the mirror's (benefit per use), and demand never evicts a mirror the current layer routes. Prefill keeps the static split and streams no windows:
+each prefill sub-chunk of at most 4,096 tokens sends its
 helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return), overlapped with the
 primary's work on the next sub-chunk, while the tail is read from mapped host memory.
 Helper completion joins settled rounds; failures poison execution without fallback.

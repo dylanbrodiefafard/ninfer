@@ -153,11 +153,11 @@ placements and need no new policy. `_window` remains unfiltered; helper mode str
 their routes to the R9700 (§11.2). No foreign pointer
 or helper tag enters `expert_table`; nonresident helper entries remain valid CUDA host addresses.
 
-No Strata swaps in v1. A static mask avoids transfers, double ownership, graph-bank replacement
-and state races at runtime. KV pressure changes only local residency, never ownership; flex
-reclaims cannot remove the helper's records. There is no primary per-layer bypass threshold in
-v1: a helper-owned row always executes remotely. Changing that would require a different
-placement/execution policy and must be earned by measurements, not hidden in a fallback.
+No Strata swaps. A static ownership mask avoids transfers, double ownership, graph-bank
+replacement and state races at runtime. KV pressure changes only local residency, never
+ownership; flex reclaims cannot remove the helper's records. A helper-owned route executes
+remotely unless the primary holds a mirror of its record (§11.4): a copy in a flex slot, while the
+helper keeps the master, so dropping a mirror never needs the helper.
 
 ### Capacity and hit-rate estimate
 
@@ -652,8 +652,9 @@ served route-profile JSON.
 - **H, on the R9700:** as in §3, taken outside P in descending `count / record_bytes` until the
   31 GiB budget is full.
 - **T, the tail:** everything else. It lives in a pinned, device-mapped **host residue** that
-  holds only T. On the 5090, T uses only flex slots, filled on demand and by the background
-  refill of `flash-next-flex-reclaim`. When a T record is not resident, `moe_experts` reads it
+  holds only T. On the 5090, T uses flex slots, filled at startup, on demand and by the background
+  refill of `flash-next-flex-reclaim`; the flex slots T leaves hold mirrors of H (§11.4). When a T
+  record is not resident, `moe_experts` reads it
   through its mapped host address, as it does today. NVFP4 records of T are always read through
   mapped memory, because flex slots are F3-only.
 
@@ -685,17 +686,18 @@ holding T. Mechanism:
   takes every extent back a miss would spin K + 1 = 9 laps of the whole pool per layer call.
   Admit gives up its remaining misses after one lap of its range in which every slot is protected,
   so tail misses with all flex slots lent cost one pass over the flex slots and stay mapped reads.
-- **Flex only.** Warm start (compiled profile counts) and refill place only admission-eligible
-  records, and only flex slots are free, so T occupies flex slots alone. The frequency halving
-  period counts flex slots only (the longest period the Op accepts when there are none). Refill
-  is off when T has no F3 record.
+- **Flex only.** Warm start (compiled profile counts) places every admission-eligible record, zero
+  counts included, then mirrors (§11.4); refill places admission-eligible records before mirrors,
+  and only flex slots are free, so T occupies flex slots alone. The frequency halving period
+  counts flex slots only (the longest period the Op accepts when there are none). Refill is off
+  when T has no F3 record and H has none either.
 - **Windows.** In helper mode `expert_window_bytes` is 0: the windows are borrowed *fixed* F3
   slots (a window must be one contiguous run, which flex slots are not), and fixed slots are P.
   Prefill therefore borrows nothing and evicts nothing; records outside P and the resident tail
   (the NVFP4 tail and the non-resident F3 tail) are read through mapped host memory, which is
   what a window copy read anyway but without the overlapped bulk copy; H runs on the helper (§11.2).
-- **Full coverage** (T empty): the admission mask is empty, refill is off, P fills the fixed slots,
-  and decode is the former full-coverage path.
+- **Full coverage** (T empty): the admission mask is empty, P fills the fixed slots, and every
+  flex slot is available to mirrors.
 
 The startup log's `expert-helper tiers` line reports per-codec P/H/T counts, bytes and CALIB routes,
 the fixed slots, the F3 flex slots and the admission-eligible count. The host still holds the full
@@ -809,7 +811,86 @@ Peak extra host memory is 256 MiB plus the residue.
 - Load time: measure the host's native sequential read rate of the artifact. The VM's 2-minute
   read is a virtio `cache=none` figure, not a host one.
 
-### 11.4 Packages
+### 11.4 Mirrors of helper records in flex slots
+
+The flex slots are idle KV extents (`KvExpertExtents`); the fixed slots hold P. At
+`--kv-capacity 1000000` with 8 lanes the startup log reads `fixed-slots=522/5860
+flex-slots-F3=5376 admit-F3=1913`: all 5376 flex slots (64 extents of 84) are KV, and T needs 1913
+of them, so up to about 3,460 flex slots hold nothing T can use. They now hold mirrors: copies of
+F3 records of H (`ExpertHelperPlacement::mirror_mask`, `mirror-domain-F3=` in the tiers line).
+NVFP4 records of H cannot be mirrored (flex slots are F3-only).
+
+- **Execution.** `moe_expert_partition` takes the layer's `expert_table` and `host_table` columns and
+  makes every resident expert local: the round's local set is P union T union the resident mirrors.
+  It writes that set (`ExpertHelperCudaView::routed_local`), which `moe_experts_local_partial` reads,
+  so a mirrored route runs on the 5090 from the slot copy and is absent from the mailbox request.
+  The tables are read on the device, so captured graphs need no recapture.
+- **When the split changes.** Only warm start and refill (settled boundaries) place a mirror;
+  refill replacement, KV reclaims (`moe_expert_cache_borrow`) and demand admission remove one.
+  Every admit receives the mirror domain (`ops::MoeCacheMirrors`): it protects the slots of the
+  mirrors its call routes, like routed tail records, so the partition's local set stays valid
+  until the layer's local partial; any other mirror is an ordinary CLOCK candidate. Graph and eager
+  execution from the same cache state remain bit-identical; two runs agree only while their mirror
+  histories do (lanes-check reports its graph/eager comparison with the helper).
+- **Admission.** Decode/verification admits count routed mirror-domain records in the live
+  frequency state (prefill admits do not). `moe_expert_cache_refill_select` ranks two classes: tail
+  records first (any count), then mirror records with at least `kMirrorAdmitCount` = 2 counted
+  lookups since the last halving, the second-hit gate: a mirror costs a 2 MB PCIe copy to save a few
+  microseconds of helper time per later use. A tail record takes the highest empty flex slot, a
+  mirror the lowest; with no empty slot either takes the coldest mirror's slot, a tail record when
+  `kMirrorPrimaryWeight` = 10 times its count is at least the mirror's, otherwise the hottest
+  mirror candidate when its count is strictly greater. A mirror never takes a tail record's slot.
+- **Benefit weight.** One use of a resident tail record avoids a 2.0 MB mapped read inside the
+  5090's expert kernel (about 42 µs at 47-49 GB/s); one use of a mirror saves the R9700 about
+  4.3 µs (C8 attribution). The tail read hides under the join wait while the R9700 is critical (C8)
+  but not when the 5090 is (C1), so the weight takes the 5090-critical ratio, 10: a hot tail record
+  never yields to a colder mirror, and a mirror outlives a tail record only when it is used more
+  than ten times as often. The same weight decides demand admission when a tail miss's CLOCK victim is a
+  mirror (W × count of the miss ≥ count of the mirror, counts after the call's own lookup); other
+  victims keep the frequency filter. Refill keeps its rules: one
+  unpublished copy at a time, at settled boundaries, with zero local demand misses in the latest
+  round and no active prefill. `ExpertResidency::note_decode_round` requests a refill after every
+  settled round, so live counts keep replacing cold mirrors one copy per round.
+- **Warm start.** The compiled profile warms every tail F3 record (zero counts included) into the
+  highest flex slots, then the hottest mirror records into the slots below (`warm=` in the
+  `expert-helper mirrors` startup line). The gain exists from the first round; live counts then
+  replace mirrors the workload does not use.
+- **Eviction order: mirrors first.** The tail is read through mapped memory when absent, a 40 µs
+  read on the 5090 per layer call; a missing mirror only returns its route to the helper. So mirrors
+  use only the capacity the tail leaves: they gather in the low slots, which `make_room` takes back
+  first (lowest extent first); refill places the tail before any mirror and lets it displace one
+  unless the mirror is more than ten times hotter; hits never raise a mirror's CLOCK counter, so a tail miss
+  (fill-on-miss, as before) reaches unreferenced mirrors before referenced tail records and takes
+  them under the weight; and `FlexDemand` (idle-lane RAM eviction)
+  counts only T, so no retained KV is evicted for mirrors. Evicting a mirror loses nothing: its
+  routes return to the helper.
+- **Capacity at realistic fill.** Flex slots exist only over unreserved KV extents: (pool − reserved
+  tokens) / 15,616 tokens per extent × 84 slots. With 1M tokens and 8 chats of 100K tokens (800K
+  reserved) about 12 extents (about 1,000 slots) remain, fewer than T's 1,913 records, so no mirror
+  survives; at 125K or more per chat the flex region is gone. Mirrors therefore help when the KV pool
+  is mostly idle (short chats, or a pool sized beyond the workload) and degrade to the former
+  T-only flex use as the pool fills. Fixed device memory is not used for mirrors: the fixed slots
+  already go to P, which is the better use of guaranteed memory (pinned, no copies), the 1 GiB
+  device reserve covers driver and fragmentation headroom, and the workspaces are live every round.
+  A smaller `--kv-capacity` is the user's lever: it moves memory into fixed slots, so into P.
+- **Prefill** keeps the static split: `moe_expert_prefill_routes` and the prefill local partial use
+  `local_eligibility`, so mirrored records still run on the helper during prefill (it holds the
+  master); prefill admits protect the mirrors they route and weigh other mirror victims like
+  decode admits. Mirroring prefill routes would move
+  compute-bound prefill work onto the 5090, whose prefill is not idle, and would touch the prefill
+  kernels; it was not done.
+- **Numerics.** A mirror is an exact copy (`moe_expert_cache_fill`), so a mirrored route equals the
+  same record computed as a P or T record bit for bit (`moe_experts` test, mirror split). Moving a
+  route changes which FP32 partial it joins (local slots plus shared, or helper) and which device's
+  qualified profile computes it, so helper-mode decode now depends on the mirror set, which evolves
+  with refill timing. There is no exact cross-placement contract to keep: helper-on decode is
+  judged against the CUDA-only reference with the tolerance criterion of §8, and repeated
+  helper-mode requests are equal only when the mirror set is.
+- **Diagnostics.** At destruction the Program prints `expert-helper decode lookups P= H= T= H-F3=
+  mirror-hits=`: unique-per-layer-call decode/verification lookups by tier and the mirror hits, as a
+  share of H and of all lookups (the share moved from H to P), and the resident mirror count.
+
+### 11.5 Packages
 
 | Package | Deliverable | Verification |
 |---|---|---|

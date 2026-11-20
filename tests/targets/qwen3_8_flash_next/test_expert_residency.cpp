@@ -86,10 +86,12 @@ void test_plan() {
 }
 
 // Three tiers over plan {1 NVFP4, 2 F3} fixed slots: NVFP4 301 and F3 0 and 1 are pinned, the
-// admission domain is the F3 records 2 and 7, and every other record (NVFP4 5, helper or tail)
-// keeps its mapped host address. Pinned slots are protected for good: owner -2, table entry at the
-// slot, slot index -1, outside the CLOCK ranges. Calibrated warm start fills only flex slots with
-// eligible records, never a fixed slot and never the hotter ineligible record 300. A stage under
+// admission domain is the F3 records 2, 7, 9, 11 and 13, and every other record (NVFP4 5, helper or
+// tail) keeps its mapped host address. Pinned slots are protected for good: owner -2, table entry
+// at the slot, slot index -1, outside the CLOCK ranges. Calibrated warm start fills only flex
+// slots with eligible records, zero counts included, hottest highest: 7, 9, 11 and 13 take the
+// four flex slots and the zero-count 2 does not fit; never a fixed slot and never the hotter
+// ineligible record 300. A stage under
 // the admission mask places only eligible records; an admit takes only the eligible miss; with
 // every flex slot lent, eligible misses stay mapped with exact counters and unmoved hands; once
 // the slots return, admission resumes at the hand. Pinned owners and table entries never change.
@@ -103,9 +105,12 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
     primary_slots[1]   = 0;
     primary_slots[0]   = 1;
     std::array<std::uint32_t, 16> admit{};
-    admit[0] = (1U << 2) | (1U << 7);
+    admit[0] = (1U << 2) | (1U << 7) | (1U << 9) | (1U << 11) | (1U << 13);
     std::vector<std::uint64_t> tier_counts(512, 0);
     tier_counts[7]   = 9;
+    tier_counts[9]   = 5;
+    tier_counts[11]  = 4;
+    tier_counts[13]  = 3;
     tier_counts[300] = 1000;
     fn::ExpertResidency tiered(store, fn::ExpertSlotPlan{{1, 2}}, flex_addresses, tier_counts,
                                stream, {primary_slots, admit});
@@ -123,10 +128,12 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
     expect(owner[0] == ops::kMoeCacheBorrowedSlot && owner[1] == ops::kMoeCacheBorrowedSlot &&
                nv_own[0] == ops::kMoeCacheBorrowedSlot,
            "pinned slots are protected");
-    expect(owner[2 + flex - 1] == 7 && index[7] == static_cast<std::int32_t>(1 + flex) &&
+    expect(flex == 4 && owner[2 + flex - 1] == 7 && owner[2 + flex - 2] == 9 &&
+               owner[2 + flex - 3] == 11 && owner[2 + flex - 4] == 13 &&
+               index[7] == static_cast<std::int32_t>(1 + flex) &&
                table[7] == (flex_addresses[flex - 1] | 1U) && table[300] == addresses[300] &&
                table[5] == addresses[5] && table[2] == addresses[2],
-           "only the eligible record is warm, in the highest flex slot");
+           "only eligible records are warm, hottest in the highest flex slot");
     for (const std::size_t e : {std::size_t{0}, std::size_t{1}}) {
         // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address as the tables hold it.
         const auto* const slot = reinterpret_cast<const void*>(table[e] & ~std::uint64_t{1});
@@ -146,7 +153,7 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
            "hands start at their ranges");
 
     // Routing pinned, ineligible and one missing eligible record admits only the eligible one,
-    // into the first flex slot, where the F3 hand starts.
+    // into the first flex slot, where the F3 hand starts (evicting the coldest warm record, 13).
     ninfer::DeviceBuffer tier_ids(10 * sizeof(std::int32_t));
     const std::vector<std::int32_t> routed{2, 0, 1, 5, 301, 3, 2, 0, 1, 5};
     tier_ids.copy_from_host(routed.data(), tier_ids.bytes);
@@ -188,6 +195,7 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
                after[5] == addresses[5] && after[3] == addresses[3] &&
                after[2] == (flex_addresses[0] | 1U),
            "admission leaves pinned and ineligible entries and admits record 2");
+    expect(after[13] == addresses[13], "the coldest warm record is the victim");
     expect(after_owner[0] == ops::kMoeCacheBorrowedSlot &&
                after_owner[1] == ops::kMoeCacheBorrowedSlot && after_owner[2] == 2,
            "admission never takes a pinned slot");

@@ -41,9 +41,10 @@ bool overlaps(const Tensor& a, const Tensor& b) {
 } // namespace
 
 void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
-                          const Tensor& local_experts, Tensor& compact_map, Tensor& compact_count,
-                          Tensor& compact_x, Tensor& compact_ids, Tensor& compact_weights,
-                          cudaStream_t stream) {
+                          const Tensor& local_experts, const Tensor& expert_ptr,
+                          const Tensor& host_ptr, Tensor& routed_local, Tensor& compact_map,
+                          Tensor& compact_count, Tensor& compact_x, Tensor& compact_ids,
+                          Tensor& compact_weights, cudaStream_t stream) {
     constexpr const char* kOp   = "moe_expert_partition";
     const std::int32_t tokens   = x.ne[1];
     const std::int32_t capacity = compact_x.ne[1];
@@ -56,6 +57,11 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
             "route_weights must be aligned contiguous FP32 [10,T]");
     require(is_tensor(local_experts, DType::I32, kMoeExpertMaskWords, 1), kOp,
             "local_experts must be aligned contiguous I32 [16]");
+    require(is_tensor(expert_ptr, DType::I64, kMoeHelperExperts, 1) &&
+                is_tensor(host_ptr, DType::I64, kMoeHelperExperts, 1),
+            kOp, "expert_ptr and host_ptr must be aligned contiguous I64 [512]");
+    require(is_tensor(routed_local, DType::I32, kMoeExpertMaskWords, 1), kOp,
+            "routed_local must be aligned contiguous I32 [16]");
     require(is_tensor(compact_map, DType::I32, tokens, 1), kOp,
             "compact_map must be aligned contiguous I32 [T]");
     require(is_tensor(compact_count, DType::I32, 1, 1), kOp,
@@ -66,10 +72,11 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
             "compact_ids must be aligned contiguous I32 [10,C]");
     require(is_tensor(compact_weights, DType::FP32, kMoeHelperRoutesPerToken, capacity), kOp,
             "compact_weights must be aligned contiguous FP32 [10,C]");
-    const Tensor* outputs[] = {&compact_map, &compact_count, &compact_x, &compact_ids,
-                               &compact_weights};
+    const Tensor* outputs[] = {&routed_local, &compact_map, &compact_count,
+                               &compact_x,    &compact_ids, &compact_weights};
     for (std::size_t i = 0; i < std::size(outputs); ++i) {
-        for (const Tensor* input : {&x, &expert_ids, &route_weights, &local_experts}) {
+        for (const Tensor* input :
+             {&x, &expert_ids, &route_weights, &local_experts, &expert_ptr, &host_ptr}) {
             require(!overlaps(*outputs[i], *input), kOp, "outputs must be disjoint from inputs");
         }
         for (std::size_t k = i + 1; k < std::size(outputs); ++k) {
@@ -80,6 +87,9 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
                                         static_cast<const std::int32_t*>(expert_ids.data),
                                         static_cast<const float*>(route_weights.data),
                                         static_cast<const std::uint32_t*>(local_experts.data),
+                                        static_cast<const std::uint64_t*>(expert_ptr.data),
+                                        static_cast<const std::uint64_t*>(host_ptr.data),
+                                        static_cast<std::uint32_t*>(routed_local.data),
                                         static_cast<std::int32_t*>(compact_map.data),
                                         static_cast<std::uint32_t*>(compact_count.data),
                                         static_cast<std::uint16_t*>(compact_x.data),
