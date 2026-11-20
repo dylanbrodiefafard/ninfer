@@ -372,8 +372,10 @@ ceiling holds 256 published rounds and then probes the earlier ceiling with fres
 that steps down again doubles the next hold (up to 4096 rounds), and one that survives as long as
 it waited restores the 256-round hold. There is no cross-request timed exploration, and a
 published table choice caps that request, including a probe, so batch drain cannot raise K.
-The shared width is the largest request policy window among rows eligible to draft; output
-clipping alone does not change the symmetric proposal width. Request-local policy state
+The shared width is the largest request policy window among rows eligible to draft, and every
+eligible row drafts that full width: a row's unverified columns would save only their
+routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping
+alone does not change the symmetric proposal width. Request-local policy state
 survives live RAM suspension and resets for a new request. All graphs, features and draft context are funded
 before sizing the expert cache. The target rejects `--lm-head-draft`, `--dflash-verify-width`, `--context-checkpoints`,
 `--vision`, `--kv-dtype int8`, `--sage`, `--keep-frac`, `--xattn-tau` and `--no-cuda-graph`;

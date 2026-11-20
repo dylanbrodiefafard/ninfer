@@ -723,8 +723,10 @@ one, or to zero when even perfect later hops cannot repay the grid's measured ro
 to K0. Width changes reset observation windows, not the ceiling: a symmetric K3 proposal prefix
 is not a K2 counterfactual. Rejected and partially published packets do not train the policy.
 The compact batch width is the maximum request policy window among rows eligible to draft,
-so a poor request does not lower another request's ceiling; a root-only row still participates
-in the shared verifier width. Output clipping alone preserves proposal width. A published table
+so a poor request does not lower another request's ceiling, and every eligible row drafts that
+full width: its padded columns would save only their routed-expert work (about 0.3 ms per column
+in a 35 ms high-fill C8 round), so a request's lower ceiling only votes for the width, and the
+round narrows to K0 only when every request's own root-cost check has stepped it down. Output clipping alone preserves proposal width. A published table
 choice caps the request for its remaining lifetime, so batch drain cannot raise its K. An
 acceptance step-down is not permanent: the lowered ceiling holds 256 published rounds, then the
 request probes its earlier ceiling (within the table cap) with fresh windows; a probe that steps

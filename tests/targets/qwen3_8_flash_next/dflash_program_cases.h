@@ -109,8 +109,11 @@ void dflash_program_cases(const Inputs& inputs) {
             if (ceiling != 2) { program.state().dflash_lane(lanes[1]).policy.ceiling = ceiling; }
             const auto round =
                 program.decode_round(lanes, anchors, limits, fn::RoundLogprobs::Skip);
-            require(round.width == ceiling + 1 && round.counts[0] == 1,
-                    "request step-down did not bound the shared width and root-only row");
+            // Lane 1's ceiling sets the shared width; the stepped-down rows vote for nothing
+            // but still draft that full width.
+            require(round.width == ceiling + 1 && round.counts[0] >= 1 &&
+                        round.counts[0] <= round.width,
+                    "request step-down did not bound the shared width");
             std::array<std::int32_t, 3> counts{round.counts[0], round.counts[1], round.counts[2]};
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 anchors[row] = round.tokens[row * static_cast<std::size_t>(round.width) +
@@ -129,8 +132,11 @@ void dflash_program_cases(const Inputs& inputs) {
         }
         const auto root     = program.speculative_stats(lanes[0]);
         const auto drafting = program.speculative_stats(lanes[1]);
-        require(root.drafted_tokens == 0 && root.fallback_steps == 3 &&
-                    drafting.rounds_per_draft[2] == 2 && drafting.rounds_per_draft[1] == 1 &&
+        require(root.drafted_tokens == 3 && root.rounds == 2 && root.fallback_steps == 1 &&
+                    root.rounds_per_draft[2] == 1 && root.rounds_per_draft[1] == 1 &&
+                    root.rounds_per_draft[0] == 1,
+                "a stepped-down row did not draft the shared width");
+        require(drafting.rounds_per_draft[2] == 2 && drafting.rounds_per_draft[1] == 1 &&
                     drafting.rounds_per_draft[0] == 1,
                 "request-local step-down changed the other row's arm history");
         for (const auto lane : lanes) { program.close_lane(lane); }
