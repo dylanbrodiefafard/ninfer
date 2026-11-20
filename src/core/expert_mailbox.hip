@@ -72,7 +72,7 @@ __device__ void copy_units(uint4* __restrict__ destination, const uint4* __restr
 
 // uint4 units cover the aligned prefix; the final two I32/FP32 metadata elements of an odd
 // compact count (40 N bytes) use scalar copies. Bases are 16-byte aligned; shape products
-// <= 48 * 10240 bytes.
+// <= 96 * 10240 bytes.
 __device__ void copy_bytes(void* destination, const void* source, std::uint32_t bytes) {
     copy_units<16>(static_cast<uint4*>(destination), static_cast<const uint4*>(source), bytes / 16);
     auto* tail_dst       = static_cast<std::uint32_t*>(destination);
@@ -151,8 +151,8 @@ __global__ void __launch_bounds__(kCopyThreads)
         }
         if (cancelled(view)) {
             fail(view, layer, ExpertWireError::Cancelled);
-            // Failed T48 imports still have fixed DMA nodes. Seal the source against future
-            // writers, joining an already-claimed writer before those DMA nodes may execute.
+            // Failed DMA-route imports still have fixed DMA nodes. Seal the source against
+            // future writers, joining an already-claimed writer before those nodes may execute.
             __hip_atomic_store(&view.slots[layer].response->copy_guard, view.control->sequence,
                                __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
             __threadfence_system();
@@ -172,7 +172,7 @@ __global__ void __launch_bounds__(kCopyThreads)
         *count = n;
     }
     __syncthreads();
-    if (tokens != 48) {
+    if (tokens < kExpertMailboxDmaTokens) {
         copy_bytes(x, view.slots[layer].activations, n * kExpertActivationBytes);
         copy_bytes(ids, view.slots[layer].ids, n * 40);
         copy_bytes(weights, view.slots[layer].weights, n * 40);
@@ -246,7 +246,7 @@ void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer,
     import_packet<<<1, kCopyThreads, 0, static_cast<hipStream_t>(stream.get())>>>(
         view, layer, respond.value_or(kNoResponse), x, ids, weights, count, tokens, ticks);
     check(hipGetLastError(), "import launch");
-    if (tokens == 48) {
+    if (tokens >= kExpertMailboxDmaTokens) {
         hip_copy_to_device(x, view.slots[layer].host_activations, tokens * kExpertActivationBytes,
                            stream);
         hip_copy_to_device(ids, view.slots[layer].host_ids, static_cast<std::size_t>(tokens) * 40,

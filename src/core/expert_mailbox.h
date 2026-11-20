@@ -64,7 +64,8 @@ void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
 // import, or expert_mailbox_hip_respond after the round's last layer, publishes response L with
 // a system-scope release. respond is exactly L - 1 (std::nullopt for L = 0), and count is the
 // buffer the import of L - 1 wrote, unmodified since (the Op only reads it): the publication
-// reports that count. T48 fixed-capacity request DMA is ordered after the import kernel.
+// reports that count. Rounds of at least kExpertMailboxDmaTokens tokens move all T request rows,
+// whatever the compact count, by DMA ordered after the import kernel.
 void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer,
                                std::optional<std::uint32_t> respond, void* x, void* ids,
                                void* weights, std::uint32_t* count, std::uint32_t tokens,

@@ -18,7 +18,7 @@ static_assert(kAcquireColumns * kColumnUnits == kAcquireUnitsPerLane * kCopyThre
 // One CTA of kCopyThreads copies `units` uint4 units: thread i owns units i + k * kCopyThreads.
 // Every batch issues its kBatch loads before any of their stores, so a latency-bound source
 // (mapped host memory, or VRAM feeding posted mapped stores) keeps kBatch x 4 KiB in flight per
-// CTA instead of the 4 KiB of a load-store loop. Shape products <= 48 * 10240 bytes.
+// CTA instead of the 4 KiB of a load-store loop. Shape products <= 96 * 10240 bytes.
 template <std::uint32_t kBatch>
 __device__ void copy_units(uint4* __restrict__ destination, const uint4* __restrict__ source,
                            std::uint32_t units) {

@@ -206,7 +206,7 @@ struct ExpertMailbox::Impl {
 
 std::size_t ExpertMailbox::allocation_bytes(std::uint32_t capacity) {
     if (capacity == 0 || capacity > kExpertMailboxMaxTokens) {
-        throw std::invalid_argument("expert mailbox capacity must be in [1,48]");
+        throw std::invalid_argument("expert mailbox capacity must be in [1,96]");
     }
     return 512 + kExpertMailboxLayers * stride(capacity);
 }

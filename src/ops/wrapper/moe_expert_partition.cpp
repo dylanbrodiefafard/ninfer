@@ -46,7 +46,7 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
     constexpr const char* kOp   = "moe_expert_partition";
     const std::int32_t tokens   = x.ne[1];
     const std::int32_t capacity = compact_x.ne[1];
-    require(tokens >= 1 && tokens <= kMoeHelperMaxTokens, kOp, "T must be in [1,48]");
+    require(tokens >= 1 && tokens <= kMoeHelperMaxTokens, kOp, "T must be in [1,96]");
     require(is_tensor(x, DType::BF16, kMoeHidden, tokens), kOp,
             "x must be aligned contiguous BF16 [2560,T]");
     require(is_tensor(expert_ids, DType::I32, kMoeHelperRoutesPerToken, tokens), kOp,
@@ -91,7 +91,7 @@ void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, c
     constexpr const char* kOp   = "moe_expert_partial_join";
     const std::int32_t tokens   = partial.ne[1];
     const std::int32_t capacity = helper.ne[1];
-    require(tokens >= 1 && tokens <= kMoeHelperMaxTokens, kOp, "T must be in [1,48]");
+    require(tokens >= 1 && tokens <= kMoeHelperMaxTokens, kOp, "T must be in [1,96]");
     require(is_tensor(partial, DType::FP32, kMoeHidden, tokens), kOp,
             "partial must be aligned contiguous FP32 [2560,T]");
     require(is_tensor(compact_map, DType::I32, tokens, 1), kOp,

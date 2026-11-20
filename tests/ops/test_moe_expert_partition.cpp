@@ -139,7 +139,7 @@ Partition oracle_partition(const RoundInputs& in, int tokens, const std::vector<
     return out;
 }
 
-// Device buffers of one round: inputs, the bitset and the partition outputs at capacity 48.
+// Device buffers of one round: inputs, the bitset and the partition outputs at capacity 96.
 class PartitionRun {
 public:
     PartitionRun(const RoundInputs& in, int tokens, const std::vector<bool>& local)
@@ -375,7 +375,7 @@ int invalid_argument_cases() {
                                          Tensor(partial.p, DType::FP32, {kHidden, kCapacity + 1}),
                                          y, nullptr);
         },
-        "moe_expert_partial_join accepted T=49");
+        "moe_expert_partial_join accepted T=97");
     return failures;
 }
 
@@ -388,13 +388,14 @@ int main(int argc, char** argv) {
         cudaStream_t stream = context.stream;
         int failures        = 0;
         if (sanitizer_scope(argc, argv)) {
-            failures += partition_case(48, Locality::Half, 101U, stream);
+            failures += partition_case(96, Locality::Half, 101U, stream);
             failures += partition_case(5, Locality::All, 103U, stream);
-            failures += join_case(48, 0.6, 105U, stream);
+            failures += join_case(96, 0.6, 105U, stream);
         } else {
             failures += invalid_argument_cases();
             std::uint32_t seed = 11;
-            for (const int tokens : {1, 2, 4, 12, 20, 31, 32, 33, 47, 48}) {
+            // Warp-ballot boundaries at 32 and 64, the narrow-route 48 and the widest round 96.
+            for (const int tokens : {1, 2, 4, 12, 20, 31, 32, 33, 47, 48, 63, 64, 65, 80, 95, 96}) {
                 for (const Locality locality :
                      {Locality::All, Locality::None, Locality::Half, Locality::Most}) {
                     failures += partition_case(tokens, locality, seed++, stream);
@@ -402,7 +403,8 @@ int main(int argc, char** argv) {
             }
             failures += partition_graph_case(20, seed++, stream);
             failures += partition_graph_case(48, seed++, stream);
-            for (const int tokens : {1, 4, 20, 48}) {
+            failures += partition_graph_case(96, seed++, stream);
+            for (const int tokens : {1, 4, 20, 48, 96}) {
                 for (const double participating : {0.0, 0.5, 1.0}) {
                     failures += join_case(tokens, participating, seed++, stream);
                 }

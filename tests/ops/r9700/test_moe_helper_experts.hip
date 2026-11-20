@@ -1,6 +1,6 @@
 // moe_helper_experts Op test on the R9700 (gfx1201) against an independent FP64 oracle at the
-// Qwen3.8-Flash-Next record geometry, for decode-round extents (max_tokens <= 48) and prefill
-// extents up to the Op's capacity, in both activation profiles (A16 and, at prefill extents, A8),
+// Qwen3.8-Flash-Next record geometry, for persistent-route extents (max_tokens <= 48), the widest
+// verification round (96) and prefill extents up to the Op's capacity, in both activation profiles (A16 and, at prefill extents, A8),
 // plus an exact check of the A8 row quantizer the grouped route applies to the down input.
 //
 // Test experts are canonical codes and E4M3 scales written into the documented record layout by
@@ -792,7 +792,7 @@ int queued_calls(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
     std::vector<std::unique_ptr<Run>> runs;
     std::vector<std::vector<std::uint32_t>> expected;
     for (const Inputs* inputs : {&a, &b, &c, &d, &e}) {
-        const bool prefill = inputs->max_tokens > ops::kMoeHelperMaxTokens;
+        const bool prefill = inputs->max_tokens > ops::kMoeHelperPersistentMaxTokens;
         runs.push_back(std::make_unique<Run>(fixture, store, *inputs,
                                              prefill ? prefill_dtype : OutputDtype::Fp32,
                                              inputs == &e ? Profile::A8 : Profile::A16));
@@ -843,10 +843,12 @@ int queued_calls(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
 // A decode-extent call whose y is host memory mapped into the device (the expert-helper
 // mailbox's response payload, which the Op writes in place): the oracle's criterion, and the
 // bits of the same call with a device y.
+// The helper writes its FP32 response in place into the mailbox's mapped host payload, on the
+// persistent route (decode and narrow verification rounds) and the grouped route (wide ones).
 int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
-                  ops::MoeHelperExpertsWorkspace& workspace, const BankState& bank) {
-    const char* label   = "T16 y in mapped host memory";
-    const Inputs inputs = make_inputs(bank, 16, 16, Routing::Skewed, 33U);
+                  ops::MoeHelperExpertsWorkspace& workspace, const BankState& bank, int tokens) {
+    const std::string label = "T" + std::to_string(tokens) + " y in mapped host memory";
+    const Inputs inputs     = make_inputs(bank, tokens, tokens, Routing::Skewed, 33U);
     Run device(fixture, store, inputs);
     Run mapped(fixture, store, inputs, OutputDtype::Fp32, Profile::A16, YMemory::MappedHost);
     device.set_bank(bank);
@@ -1066,7 +1068,7 @@ int run() {
         store.upload(record.data(), record.size(), fixture->offsets[r]);
     }
     // A decode-round workspace, and a prefill workspace that also serves decode-round extents.
-    ops::MoeHelperExpertsWorkspace workspace(ops::kMoeHelperMaxTokens);
+    ops::MoeHelperExpertsWorkspace workspace(ops::kMoeHelperPersistentMaxTokens);
     ops::MoeHelperExpertsWorkspace prefill(kPrefillCapacity);
     const BankState wide      = make_bank(RecordSet::Wide, 7U);
     const BankState subnormal = make_bank(RecordSet::Subnormal, 8U);
@@ -1112,7 +1114,7 @@ int run() {
     };
     const auto check_case = [&](const Case& c) {
         const Inputs inputs  = make_inputs(*c.bank, c.tokens, c.max_tokens, c.routing, c.seed);
-        const bool prefill   = c.max_tokens > ops::kMoeHelperMaxTokens;
+        const bool prefill   = c.max_tokens > ops::kMoeHelperPersistentMaxTokens;
         std::vector<Output> outputs;
         for (const auto profile : {Profile::A16, Profile::A8}) {
             if (profile == Profile::A8 && !prefill) { continue; }
@@ -1137,7 +1139,19 @@ int run() {
     };
     for (const Case& c : cases) { check_case(c); }
 
-    failures += mapped_output(*fixture, store, workspace, wide);
+    failures += mapped_output(*fixture, store, workspace, wide, 16);
+    {
+        // The production helper's workspace for twelve requests of eight verify columns: the
+        // persistent route below 49 tokens and the grouped route up to 96, FP32 at every extent.
+        ops::MoeHelperExpertsWorkspace verify(ops::kMoeHelperMaxTokens);
+        check_case({"T20 on the widest verify workspace", &wide, 20, 20, Routing::Skewed, 36U,
+                    &verify});
+        check_case({"T96 widest verify round", &wide, 96, ops::kMoeHelperMaxTokens,
+                    Routing::Mixed48, 37U, &verify});
+        check_case({"N70 of max 96", &wide, 70, ops::kMoeHelperMaxTokens, Routing::Skewed, 38U,
+                    &verify});
+        failures += mapped_output(*fixture, store, verify, wide, ops::kMoeHelperMaxTokens);
+    }
     for (const auto dtype : {OutputDtype::Fp32, OutputDtype::Bf16}) {
         failures += queued_calls(*fixture, store, prefill, wide, dtype);
         for (const auto profile : {Profile::A16, Profile::A8}) {
@@ -1197,7 +1211,7 @@ int run() {
     a8.set_bank(wide);
     failures += expect_rejected("A8 on decode extent", [&] {
         auto args       = a8.args();
-        args.max_tokens = ops::kMoeHelperMaxTokens;
+        args.max_tokens = ops::kMoeHelperPersistentMaxTokens;
         ops::moe_helper_experts(args, workspace, nullptr);
     });
     failures += expect_rejected("A8 with x", [&] {

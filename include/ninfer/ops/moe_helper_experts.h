@@ -20,6 +20,11 @@ namespace ninfer::ops {
 // Token capacity of one moe_helper_experts call: a prefill chunk of up to 16384 tokens.
 inline constexpr std::int32_t kMoeHelperExpertsMaxTokens = 16384;
 
+// Largest max_tokens of the persistent route (a decode or narrow verification round). Calls with a
+// larger max_tokens (wide verification rounds up to kMoeHelperMaxTokens, and prefill chunks) take
+// the grouped route, the only one that also offers the BF16 return and the A8 profile.
+inline constexpr std::int32_t kMoeHelperPersistentMaxTokens = 48;
+
 /**
  * The route entries of the compact tokens as two planes (the expert-helper wire's layout), entry
  * e = 10 t + j holding route slot j of compact token t:
@@ -58,17 +63,17 @@ struct MoeHelperExpertBank {
 
 /**
  * Storage type of the helper partial y. Fp32 serves every max_tokens and is the decode and
- * verification return; Bf16 serves only max_tokens > kMoeHelperMaxTokens (48), the prefill
- * return, and halves the bytes sent back over the link.
+ * verification return; Bf16 serves only max_tokens > kMoeHelperPersistentMaxTokens (48), the
+ * prefill return, and halves the bytes sent back over the link.
  */
 enum class MoeHelperOutputDtype : std::uint8_t { Fp32, Bf16 };
 
 /**
  * Activation profile of a call: the form of the gate/up input and the arithmetic of the grouped
  * route ("Numeric" at moe_helper_experts). A16 takes BF16 x at every max_tokens. A8 takes x as its
- * E4M3 row quantization (MoeHelperE4m3Rows) and serves only max_tokens > kMoeHelperMaxTokens
- * (48), the prefill extents; it is a private implementation profile of prefill, not a different
- * Op.
+ * E4M3 row quantization (MoeHelperE4m3Rows) and serves only max_tokens >
+ * kMoeHelperPersistentMaxTokens (48); it is a private implementation profile of prefill, not a
+ * different Op.
  */
 enum class MoeHelperActivationProfile : std::uint8_t { A16, A8 };
 

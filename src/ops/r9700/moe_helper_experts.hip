@@ -31,8 +31,8 @@ using detail::WmmaF32;
 // --- Geometry ----------------------------------------------------------------------------------
 //
 // This file holds the public wrapper and the persistent route of calls with max_tokens <= 48
-// (decode and verify rounds); larger calls take the grouped route
-// (moe_helper_experts_grouped.hip). One launch serves the whole call. Its work items are (job, row
+// (decode and narrow verify rounds); larger calls (wide verify rounds and prefill) take the
+// grouped route (moe_helper_experts_grouped.hip). One launch serves the whole call. Its work items are (job, row
 // block) pairs, where a job is one expert with every compact-token route entry naming it. A
 // workgroup of four wave32 waves computes one item; each wave computes one *slice*: one 32-row tile
 // of a record plane over 640 consecutive K (five 128-K chunks), for the job's tokens.
@@ -96,7 +96,7 @@ constexpr std::uint32_t kInvalidKey = 0xFFFFFFFFU;
 static_assert(kGateUpTiles * 20 == kMoeGateUpChunks && kDownGroups * kWaves * 5 == kMoeDownChunks);
 static_assert(kWaves * kSliceK == kMoeHidden && kSliceK == kMoeIntermediate);
 // Sort key: expert (9 bits) above the route entry index e = 10 t + j (9 bits).
-static_assert(kMoeHelperExperts <= 512 && kMoeHelperMaxTokens * kRoutes <= 512);
+static_assert(kMoeHelperExperts <= 512 && kMoeHelperPersistentMaxTokens * kRoutes <= 512);
 
 // Byte-permute tables of one 8-entry BF16 book: byte v of {lo[1]:lo[0]} and {hi[1]:hi[0]} is the
 // low and high byte of entry v.
@@ -159,7 +159,7 @@ constexpr LdsLayout lds_layout(int max_tokens) {
     return layout;
 }
 
-static_assert(kRoutes * kMoeHelperMaxTokens * 4 <= kWaves * kWaveScratchBytes); // keys fit
+static_assert(kRoutes * kMoeHelperPersistentMaxTokens * 4 <= kWaves * kWaveScratchBytes); // keys fit
 
 // Device workspace for max_tokens Tm (offsets from the base, 256-byte aligned):
 //   control        U32 [2]: work-item claims, workgroup exits
@@ -950,7 +950,7 @@ __global__ void __launch_bounds__(kThreads)
     // Job heads: positions whose expert differs from the previous position's. Thread i owns
     // positions 4 i .. 4 i + 3 (10 * 48 <= 4 * kThreads); a block scan numbers the heads.
     const int valid = s_valid;
-    static_assert(kRoutes * kMoeHelperMaxTokens <= 4 * kThreads);
+    static_assert(kRoutes * kMoeHelperPersistentMaxTokens <= 4 * kThreads);
     int heads = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1106,10 +1106,10 @@ struct WorkspaceSplit {
 
 WorkspaceSplit workspace_split(std::int32_t max_tokens) {
     WorkspaceSplit split{};
-    split.persistent_tokens = std::min(max_tokens, kMoeHelperMaxTokens);
+    split.persistent_tokens = std::min(max_tokens, kMoeHelperPersistentMaxTokens);
     split.grouped           = workspace_layout(split.persistent_tokens).bytes;
     split.bytes             = split.grouped;
-    if (max_tokens > kMoeHelperMaxTokens) {
+    if (max_tokens > kMoeHelperPersistentMaxTokens) {
         split.bytes += detail::moe_helper_grouped_workspace_bytes(max_tokens);
     }
     return split;
@@ -1178,7 +1178,9 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
         }
         break;
     case MoeHelperActivationProfile::A8:
-        if (max_tokens <= kMoeHelperMaxTokens) { reject("A8 requires max_tokens > 48"); }
+        if (max_tokens <= kMoeHelperPersistentMaxTokens) {
+            reject("A8 requires max_tokens > 48");
+        }
         if (args.x_e4m3.codes == nullptr || args.x_e4m3.scales == nullptr) {
             reject("A8 requires x_e4m3 codes and scales");
         }
@@ -1200,7 +1202,9 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
         output_bytes = sizeof(float);
         break;
     case MoeHelperOutputDtype::Bf16:
-        if (max_tokens <= kMoeHelperMaxTokens) { reject("BF16 output requires max_tokens > 48"); }
+        if (max_tokens <= kMoeHelperPersistentMaxTokens) {
+            reject("BF16 output requires max_tokens > 48");
+        }
         output_bytes = sizeof(std::uint16_t);
         break;
     default:
@@ -1226,7 +1230,7 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     if (device != workspace.device()) { reject("workspace belongs to another device"); }
 
     const WorkspaceSplit split = workspace_split(workspace.max_tokens());
-    if (max_tokens > kMoeHelperMaxTokens) {
+    if (max_tokens > kMoeHelperPersistentMaxTokens) {
         detail::moe_helper_experts_grouped(args, workspace.base() + split.grouped,
                                            workspace.max_tokens(), device, stream);
         return;

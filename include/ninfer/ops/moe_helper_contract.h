@@ -8,9 +8,9 @@
 
 namespace ninfer::ops {
 
-// Tokens of one helper round (one decode or verify round of up to twelve requests, four columns
-// each), route entries per token (moe_route's top-k), and the routed experts of one layer.
-inline constexpr std::int32_t kMoeHelperMaxTokens      = 48;
+// Tokens of one helper round (one decode or verify round of up to twelve requests, eight chain
+// columns each), route entries per token (moe_route's top-k), and the routed experts of one layer.
+inline constexpr std::int32_t kMoeHelperMaxTokens      = 96;
 inline constexpr std::int32_t kMoeHelperRoutesPerToken = 10;
 inline constexpr std::int32_t kMoeHelperExperts        = 512;
 
