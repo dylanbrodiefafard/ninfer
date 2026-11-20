@@ -246,7 +246,8 @@ private:
  * round-to-nearest-even conversion to BF16, so it equals the BF16 rounding of the Fp32 y of the
  * same call bit for bit. No float atomics: y is bit-identical for identical inputs, routes,
  * max_tokens, profile and output dtype; at max_tokens <= 48 the path an expert takes depends on
- * how many tokens name it, and above it a token's row does not depend on the other tokens.
+ * how many route entries name it (always v_dot2 when max_tokens < 6), and above it a token's row
+ * does not depend on the other tokens.
  *
  * Execution: asynchronous kernel launches on `stream`, no host synchronization. N, routes,
  * tables, scales, records and the completion value are read on the device at execution, so a
