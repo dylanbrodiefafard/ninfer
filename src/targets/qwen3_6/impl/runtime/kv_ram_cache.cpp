@@ -1463,11 +1463,7 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
     header.entry_bytes  = align_up(cursor, kDeviceAlign);
     header.header_bytes = header_bytes;
 
-    if (header.entry_bytes > arena_.capacity()) {
-        ++drops_;
-        bump_version();
-        return {RamCaptureStatus::Dropped};
-    }
+    if (header.entry_bytes > arena_.capacity()) { return {RamCaptureStatus::Oversize}; }
 
     void* block = nullptr;
     {
@@ -1533,11 +1529,7 @@ RamCaptureResult KVRamCache::capture(const RamCaptureSource& source) try {
             begin   = offset + bytes;
         }
         largest = std::max(largest, arena_.capacity() - begin);
-        if (header.entry_bytes > largest) {
-            ++drops_;
-            bump_version();
-            return {RamCaptureStatus::Dropped};
-        }
+        if (header.entry_bytes > largest) { return {RamCaptureStatus::Oversize}; }
         return {RamCaptureStatus::NeedsEviction};
     }
 

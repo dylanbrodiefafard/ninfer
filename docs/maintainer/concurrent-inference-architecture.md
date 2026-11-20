@@ -1150,7 +1150,13 @@ limit, and output state are always created by the new request.
 
 Retained state occupies actual state-pool memory but not an active control slot, and does not keep future
 growth reservation. Active admission has priority; before cache occupancy blocks an otherwise feasible
-request, the retained entries on free lanes are evicted first. VRAM retained physical state stays on its
+request, the retained entries on free lanes are evicted first. Every eviction outside admission (an
+active request's output-window growth, KV-pressure planning, a live resume onto a dirty lane)
+first captures the lane to the host tiers (blocking on a disk write only when no other request is
+admitted), waits for the RAM tier's pending copies (normally just that capture's page D2H), and
+keeps a lane whose capture is still in flight for a later boundary; window growth releases lanes
+one at a time in victim order, skipping such lanes, until its grant fits, and KV-pressure
+planning waits for them instead of suspending an active request. VRAM retained physical state stays on its
 original lane, and the Planner selects the largest legal reuse among the free lanes. Ordinary consuming hits do not copy or migrate GPU page mappings; disposable forks
 copy payloads into independently owned mappings. Equal reuse prefers a free lane with no retained
 bundle; among equal-reuse dirty free lanes disposable state precedes ordinary state, then it covers the least-recently-admitted retained chat
@@ -1351,7 +1357,9 @@ The planner picks the larger `reusable_prompt_tokens` between VRAM and RAM; equa
 VRAM. VRAM `FullReset` and RAM restore both prefer a free lane with no retained bundle and cover a
 dirty lane only when no empty lane is feasible. Among those equal-reuse dirty lanes, the victim is
 disposable before ordinary retention, then the least-recently-admitted bundle and lowest lane
-index. Page-reclaim eviction of other free retained lanes uses the same order and never captures the selected lane twice.
+index. Flash-Next orders ordinary retention by release cost before recency: a continuation shorter
+than one 16,384-token super-chunk (title, tag and other side requests) first, then one already
+durable on disk, then the rest, and last one whose direct disk spill failed. Page-reclaim eviction of other free retained lanes uses the same order and never captures the selected lane twice.
 The admitted `RequestPlan` is the winner: RAM pass 1 keeps `evict_retained=false` even if the
 target lane is dirty, and restore captures that lane's old bundle. `GenerationResult` uses
 `prefix_reuse_source` for `none` / `vram_resident` / `host_ram` / `host_disk`; `prefix_reuse_path` still describes
@@ -1370,8 +1378,11 @@ missing system prefix. See `paged-kv-cache.md` for ownership and eviction detail
 
 `--kv-disk-capacity` adds an inclusive SSD third tier beside the RAM FIFO. Disk is considered in
 both admission passes after the RAM strictly-greater check; equal reuse keeps VRAM then RAM. C=1
-disk restore never enqueues RestoreRead until the VRAM victim is evicted. Orderly shutdown captures
-retained VRAM, flushes not-durable RAM, and fsyncs before aborting occupied lanes. When
+disk restore never enqueues RestoreRead until the VRAM victim is evicted. Orderly shutdown first
+retains every settled active request's reusable state as a cancellation does (a lane in a copy
+hold or live transfer excepted), then captures retained VRAM, flushes not-durable RAM, and fsyncs
+before aborting occupied lanes. A Flash-Next continuation too large for RAM is written straight to
+disk during that capture, so the stop grace period must cover gigabytes of SSD writes. When
 `EngineOptions.load_progress` is set, that callback reports `kv-disk copy active chats`,
 `kv-disk save cache entries`, and `kv-disk finish disk writes` during shutdown.
 

@@ -88,7 +88,8 @@ left plus whole extents of pool pages no request reserves, which the pool takes 
 them. It serves one to twelve requests under the same Engine scheduling, interrupts prefill only
 at 16,384-token super-chunk boundaries, and retains idle lanes for exact-prefix reuse at the current
 frontier or a complete saved rewrite/occupy checkpoint. With RAM enabled, Flash-Next evicts idle
-retention to complete-state RAM after `--kv-idle-timeout` seconds (default 30; 0 disables), exempting
+retention to complete-state RAM (or straight to the SSD tier when the complete state exceeds what
+RAM can hold) after `--kv-idle-timeout` seconds (default 30; 0 disables), exempting
 the most recently idle lane, and only while the KV extents the expert cache can hold (lendable)
 are fewer than its flex demand (admittable F3 records beyond the fixed F3 slots, in whole
 extents) plus `--kv-idle-headroom` tokens (default 200000, rounded up to extents); disposable
@@ -101,7 +102,8 @@ demand misses in the latest decode/verification round and no active prefill.
 Retention includes QSA pages, exact GDN and PLE state, raw n-gram history and committed tokens;
 disposable turns fork independent state and
 preserve their source. Shared RAM and inclusive SSD tiers transport its complete GDN/PLE/logit
-continuation and QSA pages; RAM-on execution uses funded output windows and secured live suspension.
+continuation and QSA pages; a retained continuation larger than the RAM tier can hold is written
+directly from VRAM to SSD before its lane is released, and SSD restores never need RAM; RAM-on execution uses funded output windows and secured live suspension.
 Its optional DFlash2 companion enables chain-only adaptive K0–3 speculation with the full shared
 proposal head. Complete retained, RAM and SSD continuations include its cyclic draft context,
 pending features and calibration; live suspension also preserves request statistics. It rejects

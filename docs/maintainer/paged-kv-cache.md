@@ -567,10 +567,11 @@ stream joins that one refill copy event and publishes or discards its reservatio
 the slots; there is no host synchronization or whole-copy-stream drain on the reclaim path.
 
 With Flash-Next RAM enabled, `--kv-idle-timeout` (default 30 seconds, 0 disables) releases expired
-idle retention at a scheduler boundary, saving complete ordinary originals to RAM and releasing
-disposable state. The most recently idle retained lane is exempt; activity cancels its timer and
+idle retention at a scheduler boundary, saving complete ordinary originals to RAM, or directly
+to SSD when the RAM tier cannot hold them (§10.5), and releasing disposable state. The most recently idle retained lane is exempt; activity cancels its timer and
 becoming idle restarts it. Ordinary expiry captures continuation and pages on the copy stream,
-retaining the source and claiming its RAM image until a later boundary observes completion.
+retaining the source and claiming its RAM image until a later boundary observes completion; a
+direct SSD spill likewise keeps the source until the entry is durable.
 Other decoding lanes never wait on that D2H. A failed capture keeps its source resident and retries
 after a full timeout, without changing idle recency. Expiry starts only while
 the lendable extents (`KvExpertExtents::lendable_extents`) are fewer than the expert cache's flex
@@ -1027,9 +1028,11 @@ The optional pinned-host tier holds an ordinary exclusive FIFO of completed reta
 that are not on a VRAM lane. Capture happens at the executor admission site that is about to
 destroy that bundle and appends a fresh D2H image at the FIFO tail. A capture that does not fit
 the host budget increments `drops` once and the incoming request still proceeds. Capture reports
-`Captured`, `NeedsEviction`, or `Dropped`; only `NeedsEviction` permits the caller to spill/evict
-residents and retry. An image larger than the entire arena is `Dropped` without evicting any
-resident. D2H/H2D run on
+`Captured`, `NeedsEviction`, `Oversize`, or `Dropped`; only `NeedsEviction` permits the caller to
+spill/evict residents and retry. `Oversize` means the image exceeds the entire arena or every
+interval that evicting all evictable residents could free; it evicts nothing and counts nothing,
+and the caller either records the drop or, for a Flash-Next retained continuation with an SSD
+tier, persists it directly to disk (§10.5). D2H/H2D run on
 `DeviceContext::copy_stream`. Rewrite-image and ladder-head copies between pinned host buffers
 run as host callbacks (4 MiB chunks) on the tier's own startup host-copy stream, ordered only
 after each image's fence, so they overlap the entry's KV/GDN D2H or H2D; that stream then joins
@@ -1051,7 +1054,8 @@ a retired entry's never-harvested copies count only toward the lifetime totals.
 Both then follow the same checkpoint decision as VRAM prefix reuse.
 Before requesting capacity eviction, capture checks whether the image can fit a contiguous
 arena interval after removing unclaimed residents. A claimed restore source divides the arena
-into fixed gaps; if none can fit the image, capture drops once and preserves the other residents.
+into fixed gaps; if none can fit the image, capture reports `Oversize` and preserves the other
+residents.
 Retired blocks and idle-spill I/O pins are temporary and do not count against this decision. A
 blocking reclaim waits for a victim's copies or a retired block's fence; a non-blocking reclaim
 selects only victims whose copies have landed and otherwise defers the admission.
@@ -1128,7 +1132,35 @@ immutable entry, and each unlocked payload read acquires a per-extent lease. The
 directly into the selected VRAM lane and never parks the restored bundle in the RAM FIFO.
 Consuming the claim releases request ownership but does not delete the durable entry; a later VRAM or RAM hit likewise leaves the disk copy
 available. C=1 does not submit restore reads until the selected retained victim has been captured
-and its GPU pages released.
+and its GPU pages released. A restore streams pages through the store's page-sized pinned window
+slots and decodes state into the destination's own pinned images, so it never needs RAM-tier
+room, however large the entry.
+
+A Flash-Next retained continuation whose RAM capture reports `Oversize` (a 150K-260K-token chat is
+about 1.7-3 GB of NVFP4 QSA pages plus up to three 116-158 MB continuation images, against a host
+arena of a few GiB that system prompts and fragmentation share) is persisted by a **direct device
+spill** instead of being dropped. `KVDiskCache::begin_device_spill` takes the same capture source;
+the disk worker prepares it at emergency priority after the source's fences, encodes the lane's
+pinned continuation images in place, and copies the QSA pages from VRAM a batch of at most
+`kSpillPageBatchPages` (8) logical pages at a time through one pinned bounce buffer on its own
+stream. Records are byte-identical to a RAM-sourced spill (each logical page packs to the
+concatenated plane slices of a host image page), so the format, CRCs, planning, Create /
+Extend / Refresh / Branch sharing from the lane's `disk_entry_id`, eviction and restore are
+unchanged, and the inclusive-tier rule still holds for every entry RAM can hold. One direct spill
+runs at a time; it cancels a write-behind spill and waits behind a blocking RAM emergency. A
+spill stopped by other cache work (a claim of the entry it extends, a quarantined source) settles
+`Yielded` rather than `Failed`, and the adapter plans a new one (a Branch when the parent is
+claimed) instead of giving the state up. The retained lane is immutable until the ticket
+settles: while it is pending, admission captures defer (or wait when nothing else decodes) and
+idle expiry keeps the lane, polling every 10 ms. Any request that reuses or releases the lane first
+ends the ticket, which cancels a pending spill and returns only once the worker no longer reads
+the pages or images; the cancelled spill publishes nothing unless the cancellation lands after
+its metadata rename and the rollback fails. A durable result releases the lane without a RAM
+copy while its entry stays plannable and covers the frontier the caller saves (a complete
+original also covers its rewrite cut); the lane's `disk_entry_id` names the entry its next spill
+extends. An expiry whose complete original is already claimed in RAM releases the lane without a
+second capture. Live
+suspension and source-preserving disposable turns still require RAM.
 
 Disk format v9 stores objects in reusable, 4 KiB-aligned extents in per-kind pack files of at
 most 1 GiB under `packs/1`. `PACKSET` selects an object-index epoch and reserves monotonically
@@ -1285,13 +1317,15 @@ because readers do not survive a restart.
 Eviction uses durable tombstones so an uncertain
 metadata publication cannot make a referenced object reusable. Capacity and quarantine
 eviction are two-phase: victims are selected under the mutex (capacity eviction projects the
-unique bytes released by FIFO victims so one round covers the shortfall) and made unavailable
+unique bytes released by the least recently used victims so one round covers the shortfall;
+an entry moves to the most recently used end when an extension or refresh republishes it and
+when a restore consumes it) and made unavailable
 to planning, claims, spill tickets, and RAM durability; their tombstones are written, synced
 and renamed, and the tombstone directory fsynced once per round, with the mutex released.
 Only a durably tombstoned victim then drops its object references and index position under
 the mutex; a victim whose tombstone did not become durable keeps its references, has any
 tombstone its attempt renamed removed, and returns to service unless it is quarantined. Capacity
-eviction then moves on to the next FIFO candidate, and it waits for another thread's in-flight
+eviction then moves on to the next least recently used candidate, and it waits for another thread's in-flight
 round instead of evicting around victims whose bytes are about to be released. A tombstone is released only after a store fsync that
 follows the unlocked scan finding its entry directory gone, and only when no entry, skipped
 tree, or object reference still needs it. Before capacity eviction, admission

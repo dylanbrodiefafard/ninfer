@@ -119,6 +119,11 @@ capture_or_evict(ninfer::targets::qwen3_6::detail::KVRamCache& cache,
         if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured) {
             return result.entry_id;
         }
+        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Oversize) {
+            // The production fallback without a direct disk route records the drop.
+            cache.record_drop();
+            return std::nullopt;
+        }
         if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Dropped) {
             return std::nullopt;
         }
@@ -543,7 +548,7 @@ int test_system_prompt_retention(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
     oversized.tail_hidden        = &extra_tensor;
     oversized.tail_hidden_valid  = true;
     oversized.stream             = ctx.copy_stream;
-    if (bounded.capture(oversized).status != Status::Dropped ||
+    if (bounded.capture(oversized).status != Status::Oversize ||
         bounded.snapshot().entry_count != before.entry_count ||
         bounded.snapshot().evictions != before.evictions) {
         return fail("ordinary impossible capture reclaimed entries around a retained system");
