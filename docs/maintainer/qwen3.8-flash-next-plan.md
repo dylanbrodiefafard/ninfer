@@ -814,6 +814,30 @@ steps from K3 to K1), and observations of unmeasured arms are rejected. C3 takes
 and C7 the K3 rows of C6 and C8, C9 the C8 row and C11 the C12 row. Raw results:
 `out/sol/gpu-train/helper-table/`, `k-c8`, `k-c6c12` and `k-c10c12`.
 
+**Validation** (build `/build/dflash-k7-dual` at `3a1a0e07`, helper on, 1M KV; adaptive arms use
+`--spec dflash --draft-tokens 5 --adaptive-draft`, the helper startup default):
+
+| Workload | Adaptive default | Best fixed arm |
+|---|---:|---:|
+| C1, offsets 0 / 5 / 11, 128 outputs | 354.9 / 213.0 / 236.9 (mean 268.3) | K5 mean 269.3 |
+| C8, offset 0, 256 outputs | 607.0 (all K3 rounds) | K3 582.1–630.3, K4 612.5 |
+| C8 high fill: 8 × 100K-token prompts (`long_tokens_x8.i32`), 12000 outputs | 473.6 | K3 549.5 |
+| Same, adaptive with a K3 ceiling | **547.4** (99.6%) | K3 549.5 |
+
+Greedy streams depend on the verification width. At high fill the K5 default runs its first
+rounds at K5 while the other lanes are still prefilling 100K-token prompts. Its eight streams
+diverge from fixed K3's within 0–49 tokens, and both runs then settle into different repetitive
+loops (distinct 8-gram ratios 0.02–0.12). Its round time matches fixed K3 (35.7 against 35.4 ms),
+and 98% of lane-rounds draft, but tokens per lane-round differ with the text (2.12 against 2.43).
+The K3-ceiling run reproduces fixed K3's 96,000 tokens exactly. It isolates the policy itself and
+loses 0.4%.
+
+Before the re-probe and full-width rows, the same high-fill default ran at 424.8 tok/s with 68% of
+lane-rounds root-only. Five of eight requests stepped 3 → 0 on two first-hop windows of 0.19–0.34
+(helper K3 root cost 2.17) and never recovered. A request below the shared width also held back
+columns that cost only their routed-expert work: about 0.9 ms per row of three columns in a
+35 ms round.
+
 ### K0..K7 chains (2026-11-19)
 
 K was capped at three because rejected drafts route to their own experts, whose misses crossed
