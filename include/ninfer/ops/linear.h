@@ -111,7 +111,8 @@ enum class LinearPolicy : std::uint8_t {
  * per16 E4M3 scales remain unchanged: exact code expansion and separately scaled K16 partials
  * introduce no additional weight quantization. The canonical oracle retains original BF16 inputs;
  * independent codec attribution supplements its check. Every FP8 problem accepts every policy and
- * always uses A16. FP8 packed sequences retain independent per-sequence routes.
+ * always uses A16. FP8 packed sequences retain independent per-sequence routes, except the
+ * Flash-Next proposal head `[248320,2560]` (see `linear_packed_sequences`).
  * Callers that pack B independent sequences as `T = sequence_width * B` must use
  * `linear_packed_sequences`, which preserves the C=1 route by default and owns explicitly
  * qualified aggregate exceptions.
@@ -154,8 +155,11 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
  * launches one Linear per sequence by default. Qualified exceptions aggregate the A16 W8
  * vocabulary W=2..8 profile in passes of at most 48 same-reduction columns, aggregate every NVFP4
  * A16 MMA problem at W>=2 (Flash-Next narrow drafter W<=16 in passes of at most sixteen
- * same-reduction columns, the other profiles in one pass), and aggregate the 27B NVFP4 DFlash conv
- * projection
+ * same-reduction columns, the other profiles in one pass), aggregate the Flash-Next FP8 proposal
+ * head `[248320,2560]` in passes of at most 41 columns (one SmallT MMA launch per pass, so all
+ * lanes read the head once; a lane's columns are not bit-identical to a solo `T=width` launch,
+ * which is acceptable because drafts are proposals and verification is authoritative, and a fixed
+ * batch is deterministic), and aggregate the 27B NVFP4 DFlash conv projection
  * `[1280,5120]` (passes of at most 32 columns), the W>=2 W4A4 DFlash MLP, and the Q4 27B draft-head
  * profiles. `T` must be a positive multiple of `sequence_width`.
  * Tensor, weight, aliasing, policy, and workspace requirements match `linear`.

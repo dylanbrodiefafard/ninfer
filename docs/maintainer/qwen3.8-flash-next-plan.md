@@ -451,7 +451,12 @@ The append converter and optional binder support a complete 66-tensor companion 
 matrices, 34 BF16 tensors), preserving base payloads. See the
 [artifact contract](qwen3.8-flash-next-artifact.md#10-optional-dflash2-companion). CLI/server startup
 enables adaptive K0..3 when that companion is present. The native drafter uses its five layers,
-independent committed-context projections and full shared FP8 head. Graph A appends pending
+independent committed-context projections and full shared FP8 head, which every lane's draft
+columns read in one SmallT launch (an Op-contract exception: the FP8 packed-sequence rule keeps
+independent routes elsewhere, but `linear_packed_sequences` aggregates this head in passes of at
+most 41 columns, so `C*K<=36` costs one head read instead of C; a lane's logits may round
+differently from a solo launch, drafts are proposals and verification is authoritative, and a
+fixed batch is deterministic). Graph A appends pending
 context, proposes, exports IDs and starts target layer zero; host draft-column n-gram reads
 overlap that layer. Anchor rows are fetched after the preceding publication (or prompt sampling),
 independently of the next proposal. Graph B finishes verification and acceptance. Its shared

@@ -1,5 +1,6 @@
 #include "ninfer/ops/linear.h"
 
+#include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
@@ -87,10 +88,27 @@ std::int32_t w8_vocabulary_group_width(const Tensor& x, const Weight& w,
     return std::min(x.ne[1], kSameReductionTokens / sequence_width * sequence_width);
 }
 
+// The Flash-Next FP8 proposal head [248320,2560] is a SmallT MMA launch at every T below the GEMM
+// crossover, so packed drafts share weight passes of at most that many columns: each pass reads
+// the head once. A request's columns may round differently from a solo-lane launch; drafts are
+// proposals and verification is authoritative.
+std::int32_t fp8_proposal_head_group_width(const Tensor& x, const Weight& w,
+                                           std::int32_t sequence_width) {
+    constexpr std::int32_t kPassTokens = detail::kFp8VocabularyFirstA16GemmT - 1;
+    if (w.qtype != QType::FP8_E4M3FN_ROW_BF16S ||
+        !detail::is_fp8_flash_next_vocabulary_problem(w.n, w.k) || sequence_width > kPassTokens) {
+        return 0;
+    }
+    return std::min(x.ne[1], kPassTokens / sequence_width * sequence_width);
+}
+
 std::int32_t packed_sequence_group_width(const Tensor& x, const Weight& w,
                                          std::int32_t sequence_width, LinearPolicy policy) {
     if (const std::int32_t group = w8_vocabulary_group_width(x, w, sequence_width, policy);
         group > 0) {
+        return group;
+    }
+    if (const std::int32_t group = fp8_proposal_head_group_width(x, w, sequence_width); group > 0) {
         return group;
     }
     if (w.qtype == QType::NVFP4 && sequence_width >= 2 &&
