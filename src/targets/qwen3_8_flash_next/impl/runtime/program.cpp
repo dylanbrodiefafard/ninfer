@@ -285,10 +285,13 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 void Program::report_helper_routes() {
-    // Decode/verification lookups (unique per layer call) by tier; mirror hits are H lookups
-    // computed on the 5090 from a mirror.
+    // Decode/verification lookups (unique per layer call) by placement tier, whether resident or
+    // not; mirror hits are H lookups computed on the 5090 from a mirror; local misses are the
+    // admit counters' demand misses (P is pinned, so they are T records read from mapped host
+    // memory) since the last diagnostic clear.
     const ExpertRouteProfile profile       = forward_.expert_route_profile();
     const Forward::MirrorCounts mirrors    = forward_.expert_mirror_counts();
+    const ExpertCacheCounts cache          = forward_.expert_cache_counts();
     const ExpertHelperPlacement& placement = helper_->placement();
     std::array<std::uint64_t, 3> tiers{};
     for (std::size_t entry = 0; entry < profile.decode_lookups.size(); ++entry) {
@@ -302,7 +305,8 @@ void Program::report_helper_routes() {
               << " T=" << tiers[2] << " H-F3=" << mirrors.lookups << " mirror-hits=" << mirrors.hits
               << " (" << share(mirrors.hits, tiers[1]) << "% of H, " << share(mirrors.hits, total)
               << "% of all moved H to P)"
-              << " resident-mirrors=" << residency_.resident_mirrors(stream_) << '\n';
+              << " resident-mirrors=" << residency_.resident_mirrors(stream_)
+              << " local-misses=" << cache.misses[0] + cache.misses[1] << '\n';
 }
 #endif
 

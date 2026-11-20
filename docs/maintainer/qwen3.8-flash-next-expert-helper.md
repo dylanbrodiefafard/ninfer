@@ -897,8 +897,10 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   judged against the CUDA-only reference with the tolerance criterion of §8, and repeated
   helper-mode requests are equal only when the mirror set is.
 - **Diagnostics.** At destruction the Program prints `expert-helper decode lookups P= H= T= H-F3=
-  mirror-hits=`: unique-per-layer-call decode/verification lookups by tier and the mirror hits, as a
-  share of H and of all lookups (the share moved from H to P), and the resident mirror count.
+  mirror-hits= resident-mirrors= local-misses=`: unique-per-layer-call decode/verification lookups
+  by placement tier (routing, resident or not), the mirror hits as a share of H and of all lookups
+  (the share moved from H to P), the resident mirror count, and the local demand misses (T records
+  read from mapped host memory; P is pinned).
 
 ### 11.5 Packages
 
