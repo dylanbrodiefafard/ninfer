@@ -163,6 +163,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
                        std::int32_t width, std::span<const std::int32_t> valid_columns) {
     prepare_verify(lanes, tokens, width, valid_columns);
     auto& ingress = *static_cast<VerifyIngress*>(verify_ingress_staging_.value().data());
+    state_.order_after_gdn_writes(stream_);
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) {
@@ -258,11 +259,7 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
         at(verify_.commit_ingress, offsetof(VerifyCommitIngress, selectors), DType::I32, {rows});
     const Tensor enabled =
         at(verify_.commit_ingress, offsetof(VerifyCommitIngress, enabled), DType::I32, {rows});
-    const SubChunk batch = verify_batch(width, rows);
-    ops::gdn_replay_fold(
-        verify_records(width), state_.gdn_all_layers(),
-        std::span<const ops::GdnReplayFoldRow>(fold.data(), static_cast<std::size_t>(rows)),
-        stream_);
+    const SubChunk batch            = verify_batch(width, rows);
     constexpr std::int32_t ple_rows = 9 * kPleKeyRows;
     const std::size_t canonical_bytes =
         static_cast<std::size_t>(state_.lanes()) * ple_rows * sizeof(std::uint16_t);
@@ -286,6 +283,17 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
         ops::scatter_bf16_batch(dflash_features().view({kDflashFeatures, width, rows}), batch.lanes,
                                 counts, destination, stream_);
     }
+    // The fold reads only the records and GDN slots, which nothing above touches. Starting it
+    // after the selects keeps their kernels from queueing behind the fold grid at equal priority;
+    // the next speculative drafter, which needs the pending features, runs beside it.
+    cudaStream_t fold_stream = fold_stream_.value().get();
+    CUDA_CHECK(cudaEventRecord(fold_fork_.get(), stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(fold_stream, fold_fork_.get(), 0));
+    ops::gdn_replay_fold(
+        verify_records(width), state_.gdn_all_layers(),
+        std::span<const ops::GdnReplayFoldRow>(fold.data(), static_cast<std::size_t>(rows)),
+        fold_stream);
+    state_.record_gdn_writes(fold_stream);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     const auto lanes =
         std::span<const std::int32_t>(ingress.lanes).first(static_cast<std::size_t>(rows));

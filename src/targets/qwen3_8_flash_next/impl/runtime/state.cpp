@@ -218,6 +218,7 @@ std::optional<std::int32_t> State::open(std::int64_t reserve_tokens, cudaStream_
     PagedKVAllocation allocation = pool_->reserve(pages);
     allocation.materialize_pages(pages, stream);
     allocation.bind_row(lane, stream);
+    order_after_gdn_writes(stream);
     gdn_.zero_slot(lane, stream);
     const Tensor history = ple_history_.slice(2, lane, 1);
     CUDA_CHECK(cudaMemsetAsync(history.data, 0, history.bytes(), stream));
@@ -327,6 +328,7 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
     static_cast<void>(open_lane(lane));
     auto* bytes            = static_cast<std::byte*>(destination);
     const std::size_t conv = gdn_.conv_host_image_bytes();
+    order_after_gdn_writes(stream);
     gdn_.pack_slot_to_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdn_.recurrent_host_image_bytes();
     const Tensor ple = ple_history_.slice(2, lane, 1);
@@ -417,6 +419,7 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
         }
     }
     const std::size_t conv = gdn_.conv_host_image_bytes();
+    order_after_gdn_writes(stream);
     gdn_.unpack_slot_from_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdn_.recurrent_host_image_bytes();
     const Tensor ple = ple_history_.slice(2, lane, 1);
@@ -445,6 +448,7 @@ void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int3
     auto& to = lane_states_.at(static_cast<std::size_t>(destination));
     copy_paged_kv_allocation(from.pages, to.pages, *pool_,
                              static_cast<std::uint32_t>(pages_of(frontier)), stream);
+    order_after_gdn_writes(stream);
     gdn_.copy_slot(source, destination, stream);
     const Tensor ple_from = ple_history_.slice(2, source, 1);
     const Tensor ple_to   = ple_history_.slice(2, destination, 1);
@@ -476,6 +480,18 @@ void State::set_dflash_pending_count(std::int32_t lane, std::int32_t count) {
         throw std::invalid_argument("Flash-Next DFlash pending prefix is invalid");
     }
     lane_states_.at(static_cast<std::size_t>(lane)).dflash.pending = count;
+}
+
+void State::record_gdn_writes(cudaStream_t writer) {
+    CUDA_CHECK(cudaEventRecord(gdn_written_.get(), writer));
+}
+
+void State::order_after_gdn_writes(cudaStream_t consumer) const {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(consumer, &capture));
+    CUDA_CHECK(cudaStreamWaitEvent(
+        consumer, gdn_written_.get(),
+        capture == cudaStreamCaptureStatusActive ? cudaEventWaitExternal : cudaEventWaitDefault));
 }
 
 Tensor State::gdn_convolution_pool(std::int32_t gdn_layer) const {

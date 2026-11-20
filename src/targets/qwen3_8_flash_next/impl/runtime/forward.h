@@ -178,7 +178,10 @@ struct SampledRows {
 /**
  * Runs the lanes' tokens through the 48 layers and the head on one stream, with the expert-cache
  * copies forked onto a second one and joined before the moe_experts that reads them, so every
- * call returns with the second stream joined.
+ * call returns with the second stream joined. Two exceptions: commit_verify returns with its GDN
+ * replay fold possibly still running on the fold stream (State::order_after_gdn_writes orders
+ * every later GDN access after it), and a speculative round runs its graph A on the draft stream,
+ * joined back into the main stream before the call continues.
  *
  * Prefill appends one lane's tokens in super-chunks of at most super_chunk_tokens tokens, each cut
  * into sub-chunks of at most max_chunk_tokens. Per super-chunk at positions [p, p + T): the
@@ -357,7 +360,11 @@ public:
 
     // Commits each row's prefix of the most recent verify() call, before any other forward.
     // Counts in [0,valid_columns[b]] are authoritative Engine publication counts. Zero is a
-    // strict no-op on canonical model and raw-token state. Calls synchronize before returning.
+    // strict no-op on canonical model and raw-token state. The PLE, tail-logit and pending
+    // feature commits complete on the stream before the call returns; the GDN replay fold, which
+    // follows them on the fold stream, may still run. State::record_gdn_writes marks its end:
+    // every Forward call and State GDN copy orders its stream after it, and the next speculative
+    // round's drafter runs beside it (speculate()).
     void commit_verify(std::span<const std::int32_t> commit_counts);
     // Most recent call's feature columns, in chronological/request-major order. Prefill retains
     // only its final 2048 columns; decode and verification retain every physical column.
@@ -750,6 +757,17 @@ private:
     // Shared output-policy transport; bindings change only between synchronized rounds.
     std::unique_ptr<qwen3_6::TokenMaskExchange> token_masks_;
     CudaStream mask_stream_;
+    // commit_verify's GDN replay fold runs on fold_stream_ (present with verification), ordered
+    // after the round's records and the commit's other work on stream_ by fold_fork_. Graph A of
+    // the next speculative round runs on draft_stream_ (present with the drafter), forked from
+    // stream_ by round_fork_ and joined back by round_join_: at the highest priority, its drafter
+    // CTAs are dispatched ahead of the pending fold CTAs instead of after the whole fold grid, and
+    // the graph waits for the fold (State::order_after_gdn_writes) before its first GDN layer.
+    std::optional<CudaStream> fold_stream_;
+    std::optional<CudaStream> draft_stream_;
+    CudaEvent fold_fork_{cudaEventDisableTiming};
+    CudaEvent round_fork_{cudaEventDisableTiming};
+    CudaEvent round_join_{cudaEventDisableTiming};
     // Graph B has an unmasked and a mask-exchange topology per (K, batch).
     std::vector<DecodeGraphDefinition> spec_a_definitions_, spec_b_definitions_;
     std::vector<DecodeGraphExecutable> spec_a_graphs_, spec_b_graphs_;

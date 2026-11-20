@@ -7,6 +7,7 @@
 // them.
 
 #include "config.h"
+#include "runtime/cuda_event.h"
 #include "runtime/speculative_policy.h"
 
 #include "core/arena.h"
@@ -61,7 +62,11 @@ namespace ninfer::targets::qwen3_8_flash_next {
  *
  * All device work is enqueued on the caller's stream in call order; host bookkeeping is immediate
  * and safe because every later use of a returned page is enqueued after its release on the same
- * stream. Not thread-safe.
+ * stream. The one exception is the GDN slots, which Forward's replay fold rewrites on its own
+ * stream (record_gdn_writes): every enqueue that reads or writes a GDN slot on any other stream
+ * first orders that stream after the latest such write (order_after_gdn_writes), and this class's
+ * own GDN copies (open, pack/unpack_continuation, copy_prefix) do so on their stream. Not
+ * thread-safe.
  */
 struct DflashLaneState {
     std::int32_t pending    = 0;
@@ -148,6 +153,14 @@ public:
 
     [[nodiscard]] Tensor sampling_counts_pool() const noexcept { return token_counts_; }
 
+    // Marks the end of the GDN slot writes enqueued so far on `writer`, a stream that no other
+    // GDN access is ordered after by stream order.
+    void record_gdn_writes(cudaStream_t writer);
+    // Orders `consumer` after the writes of the latest record_gdn_writes (a no-op before the
+    // first). While `consumer` captures a graph, the wait is an external event wait node, which
+    // waits for the latest record made before each launch of the graph.
+    void order_after_gdn_writes(cudaStream_t consumer) const;
+
     [[nodiscard]] Tensor gdn_convolution_pool(std::int32_t gdn_layer) const;
     [[nodiscard]] Tensor gdn_recurrent_pool(std::int32_t gdn_layer) const;
     [[nodiscard]] Tensor gdn_convolution(std::int32_t gdn_layer, std::int32_t lane) const;
@@ -206,6 +219,7 @@ private:
     Tensor tail_logits_;
     std::unique_ptr<CyclicKVCache> dflash_cache_;
     Tensor dflash_pending_features_;
+    CudaEvent gdn_written_{cudaEventDisableTiming};
     // Declared after pool_ so that every allocation is released before the pool is destroyed.
     std::vector<LaneState> lane_states_;
 };

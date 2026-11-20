@@ -529,6 +529,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     if (options_.max_verify_width != 0) {
         verify_ingress_staging_.emplace(sizeof(VerifyIngress));
         verify_commit_staging_.emplace(sizeof(VerifyCommitIngress));
+        fold_stream_.emplace(StreamPriority::Lowest);
         std::construct_at(static_cast<VerifyIngress*>(verify_ingress_staging_->data()));
         std::construct_at(static_cast<VerifyCommitIngress*>(verify_commit_staging_->data()));
     }
@@ -547,6 +548,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         std::construct_at(static_cast<SpecIngress*>(spec_ingress_staging_->data()));
         std::construct_at(static_cast<SpecEgress*>(spec_egress_staging_->data()));
         drafts_ready_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
+        draft_stream_.emplace(StreamPriority::Highest);
         token_masks_ = std::make_unique<qwen3_6::TokenMaskExchange>(
             verify_.token_masks, verify_.mask_sampling, verify_.mask_nodes, stream_);
         CUDA_CHECK(
@@ -576,6 +578,8 @@ Forward::~Forward() {
     static_cast<void>(cudaStreamSynchronize(stream_));
     static_cast<void>(cudaStreamSynchronize(fill_stream_.get()));
     static_cast<void>(cudaStreamSynchronize(mask_stream_.get()));
+    if (fold_stream_) { static_cast<void>(cudaStreamSynchronize(fold_stream_->get())); }
+    if (draft_stream_) { static_cast<void>(cudaStreamSynchronize(draft_stream_->get())); }
 }
 
 void Forward::clear_expert_cache_counts() {
@@ -710,6 +714,7 @@ std::int32_t Forward::prefill_step(std::int32_t lane, std::span<const std::int32
         feeder_.cancel();
         feeder_.begin(lane, chunk, options_.max_chunk_tokens);
     }
+    state_.order_after_gdn_writes(stream_);
     run_super_chunk(lane, chunk, next, n == remaining.size() || tail == PrefillTail::Capture, sink,
                     observer, {});
     // The step's device work is complete on return, so its caller's wall clock measures it and a
@@ -750,6 +755,7 @@ std::vector<float> Forward::score(std::int32_t lane, std::span<const std::int32_
     }
     const auto span = static_cast<std::size_t>(options_.super_chunk_tokens);
     std::vector<float> out(inputs.size());
+    state_.order_after_gdn_writes(stream_);
     feeder_.cancel();
     feeder_.begin(lane, inputs.first(std::min(span, inputs.size())), options_.max_chunk_tokens);
     for (std::size_t begin = 0; begin < inputs.size(); begin += span) {
@@ -1226,6 +1232,7 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
     const auto batch = static_cast<std::int32_t>(rows);
     feature_offset_  = 0;
     feature_columns_ = batch;
+    state_.order_after_gdn_writes(stream_);
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) { static_cast<void>(helper_->begin_round(static_cast<std::uint32_t>(batch))); }
@@ -1778,13 +1785,18 @@ void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::u
 void Forward::drain_helper_round() {
     const auto original = std::current_exception();
     helper_->cancel_and_drain();
-    const auto status = cudaStreamSynchronize(fill_stream_.get());
+    auto status = cudaStreamSynchronize(fill_stream_.get());
+    if (draft_stream_) {
+        // A speculative graph A cancelled with the round may still run on its own stream.
+        const auto draft = cudaStreamSynchronize(draft_stream_->get());
+        if (status == cudaSuccess) { status = draft; }
+    }
     // Successful host-abort cleanup leaves the helper reusable and lets the caller rethrow
     // its original exception. A real cleanup failure keeps that root cause nested as well.
     try {
         helper_->check_failure();
         if (status != cudaSuccess) {
-            throw HipError(std::string("expert helper fill-stream drain: ") +
+            throw HipError(std::string("expert helper fill/draft-stream drain: ") +
                            cudaGetErrorString(status));
         }
     } catch (const std::exception& cleanup) {

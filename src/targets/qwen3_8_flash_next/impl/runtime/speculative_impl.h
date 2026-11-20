@@ -57,6 +57,9 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
     ops::embedding(chunk.token_ids, model_.embedding, embedded, stream_);
     Tensor residual = residual_columns(chunk);
     ops::hyper_connection_broadcast(embedded, residual, stream_);
+    // The previous commit's replay fold may still be rewriting the GDN slots this round's layers
+    // read and the records they overwrite; nothing above touches either.
+    state_.order_after_gdn_writes(stream_);
     enqueue_layer_loop(batch, false, RowSource::Resident, {}, nullptr, 0, kPleLayer);
 }
 
@@ -254,7 +257,14 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
         feature_offset_  = 0;
         feature_columns_ = width * rows;
-        spec_a_graphs_.at(index).launch(stream_);
+        // Graph A runs beside the previous commit's GDN fold (the draft_stream_ member comment);
+        // stream_ resumes after the whole graph.
+        cudaStream_t draft = draft_stream_.value().get();
+        CUDA_CHECK(cudaEventRecord(round_fork_.get(), stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(draft, round_fork_.get(), 0));
+        spec_a_graphs_.at(index).launch(draft);
+        CUDA_CHECK(cudaEventRecord(round_join_.get(), draft));
+        CUDA_CHECK(cudaStreamWaitEvent(stream_, round_join_.get(), 0));
         CUDA_CHECK(cudaEventSynchronize(drafts_ready_.value().get()));
         auto& verify_ingress = *static_cast<VerifyIngress*>(verify_ingress_staging_.value().data());
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -290,6 +300,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             throw;
         }
 #endif
+        CUDA_CHECK(cudaStreamSynchronize(draft_stream_.value().get()));
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         CUDA_CHECK(cudaStreamSynchronize(fill_stream_.get()));
         CUDA_CHECK(cudaStreamSynchronize(mask_stream_.get()));
