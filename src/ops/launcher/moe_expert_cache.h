@@ -33,14 +33,21 @@ struct MoeAdmitPolicyArgs {
     std::int32_t layers          = 0;
 };
 
-// The mirror domain of an admit (MoeCacheMirrors): domain is null (no mirrors) or the U32
-// [L,16] bitsets of every layer, whose row `layer` protects the routed mirrors' slots; counted
-// adds the routed mirror records to the frequency state and, when counters is not null, to its two
-// U64 sums (routed mirror records, resident ones).
+// The cache's mirror state (MoeMirrorState): domain is null (no mirrors) or the U32 [L,16]
+// bitsets of every layer, and then activity is its I32 [2] activity, whose
+// kMoeMirrorPlacementOpen entry the kernels read and whose kMoeMirrorSlots entry they keep.
+struct MoeMirrorStateArgs {
+    const std::uint32_t* domain = nullptr;
+    std::int32_t* activity      = nullptr;
+};
+
+// The mirrors of an admit (MoeCacheMirrors): the state, whose domain row `layer` protects the
+// routed mirrors' slots; counted adds the routed mirror records to the frequency state and, when
+// counters is not null, to its two U64 sums (routed mirror records, resident ones).
 // primary_weight weighs an eligible miss against a mirror victim (MoeCacheMirrors). A non-null
 // domain requires the frequency state (MoeAdmitPolicyArgs::counts).
 struct MoeAdmitMirrorArgs {
-    const std::uint32_t* domain = nullptr;
+    MoeMirrorStateArgs state;
     bool counted                = false;
     bool paces                  = false; // counted lookups also advance the halving period
     std::uint64_t* counters     = nullptr;
@@ -63,16 +70,16 @@ void moe_expert_cache_admit_launch(const std::int32_t* ids, std::int32_t id_coun
 
 // Refill state is {layer-major record code, absolute F3 slot}, or {-1,-1}. Select reserves
 // owner -2 without publishing the selected record; the source/destination columns hold at most
-// one fill. eligible is null or the U32 [L,16] primary bitsets; mirror_domain is null or the U32
-// [L,16] mirror bitsets (then eligible is not null), with mirror_min_count >= 1 and
-// primary_weight in [1, kMoeCacheMaxPrimaryWeight]; mirror_candidates is false for
+// one fill. eligible is null or the U32 [L,16] primary bitsets; mirrors.domain is null or the
+// mirror state (then eligible is not null), with mirror_min_count >= 1 and primary_weight in [1,
+// kMoeCacheMaxPrimaryWeight]; mirror_candidates is false for
 // MoeRefillMirrorPlacement::DisplaceOnly. A replaced mirror is evicted through expert_ptr and
 // slot_index.
 void moe_expert_cache_refill_select_launch(
     std::uint64_t* expert_ptr, const std::uint64_t* host_ptr, std::int32_t* slot_index,
     const std::int32_t* counts, std::int32_t records, MoeExpertSlotPoolArgs pool,
     std::int32_t* state, std::uint64_t* source, std::uint64_t* destination,
-    const std::uint32_t* eligible, const std::uint32_t* mirror_domain, bool mirror_candidates,
+    const std::uint32_t* eligible, MoeMirrorStateArgs mirrors, bool mirror_candidates,
     std::int32_t mirror_min_count, std::int32_t primary_weight, cudaStream_t stream);
 void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr, std::int32_t* slot_index,
                                             MoeExpertSlotPoolArgs pool, std::int32_t* state,
@@ -82,11 +89,12 @@ void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr, std::int3
 enum class MoeCacheLend : std::uint8_t { Borrow, Return };
 
 // Lends slots [first, first + count) of `pool`, an absolute slot range. expert_ptr, host_ptr
-// and slot_index are the tables a borrow evicts through, null for a return.
+// and slot_index are the tables a borrow evicts through, null for a return; a borrow with a
+// mirror state counts the mirrors it evicts out of it.
 void moe_expert_cache_lend_launch(MoeExpertSlotPoolArgs pool, std::uint64_t* expert_ptr,
                                   const std::uint64_t* host_ptr, std::int32_t* slot_index,
-                                  std::int32_t first, std::int32_t count, MoeCacheLend lend,
-                                  cudaStream_t stream);
+                                  MoeMirrorStateArgs mirrors, std::int32_t first,
+                                  std::int32_t count, MoeCacheLend lend, cudaStream_t stream);
 
 // source_ptr names mapped host or device records (codec in bit 0); blocks is in [1, 1024].
 void moe_expert_cache_fill_launch(const std::uint64_t* source_ptr, const std::uint64_t* fill_ptr,

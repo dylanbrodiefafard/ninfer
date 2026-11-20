@@ -756,6 +756,8 @@ private:
     Tensor host_table_;
     Tensor fill_table_;
     ops::MoeExpertCache cache_;
+    // The cache's mirror domain and activity (ExpertResidency), null without mirrors.
+    ops::MoeMirrorState mirror_state_;
     // How decode/verification admits count mirror lookups (ExpertResidency).
     ops::MoeMirrorLookups decode_mirror_lookups_;
     ForwardOptions options_;

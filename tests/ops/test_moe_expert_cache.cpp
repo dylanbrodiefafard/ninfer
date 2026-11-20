@@ -19,7 +19,9 @@
 // weigh mirror victims against misses and count routed mirrors only when asked, KV extents evict
 // mirrors, and refill_select places primary records before mirrors, never evicts a primary record
 // and replaces the coldest mirror with a weighted primary record or a hotter mirror, against an
-// independent oracle of its slot rule. The lookup and miss counters are
+// independent oracle of its slot rule; the mirror slot count every Op keeps matches the model
+// exactly, and admits with inactive mirrors (no mirror slot, placement closed) leave every mirror
+// count and sum alone. The lookup and miss counters are
 // compared exactly after every admit that takes them (they accumulate from a random start; admits
 // without them must leave them alone). After each exact comparison the model, and so the device
 // state, is checked against the cache's consistency invariant; the host checks of the lend regions
@@ -450,11 +452,12 @@ public:
     }
 
     void lend(std::int32_t pool, ops::MoeCacheSlotRegion region, std::int32_t first,
-              std::int32_t count, bool borrow, cudaStream_t stream) {
+              std::int32_t count, bool borrow, cudaStream_t stream,
+              const ops::MoeMirrorState* mirrors = nullptr) {
         const auto codec = static_cast<ops::MoeExpertCodec>(pool);
         if (borrow) {
             ops::moe_expert_cache_borrow(expert_view_, host_view_, cache_, codec, region, first,
-                                         count, stream);
+                                         count, stream, mirrors);
         } else {
             ops::moe_expert_cache_return(cache_, codec, region, first, count, stream);
         }
@@ -1127,7 +1130,11 @@ int run_pinned(std::uint32_t seed, cudaStream_t stream) {
 // by frequency on every other; flex extent borrows and
 // returns (a KV reclaim evicts mirrors with the rest); and refill select/publish against an
 // independent oracle of the contract's slot rule, sometimes with a demand admit between them. An
-// admit may evict a mirror but never one its call routes.
+// admit may evict a mirror but never one its call routes. The mirror activity follows a placement
+// gate the test opens and closes (closed: refill displaces only), and its slot count must equal
+// the model's mirror-held slots plus a pending mirror reservation after every step. One stretch
+// lends every extent with the gate closed: the count drops to zero and the admits there are
+// inactive, so the model applies them without mirrors.
 int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     constexpr std::int32_t kLayers   = 4;
     constexpr std::int32_t kExtent   = 36;
@@ -1184,12 +1191,16 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     GuardedDeviceBuffer primary_buffer(primary_words.size() * sizeof(std::uint32_t));
     GuardedDeviceBuffer mirror_buffer(mirror_words.size() * sizeof(std::uint32_t));
     GuardedDeviceBuffer mirror_sums(2 * sizeof(std::int64_t));
+    GuardedDeviceBuffer activity_buffer(ops::kMoeMirrorActivityEntries * sizeof(std::int32_t));
     primary_buffer.copy_from_host(primary_words.data(), primary_buffer.bytes());
     mirror_buffer.copy_from_host(mirror_words.data(), mirror_buffer.bytes());
     mirror_sums.copy_from_host(mirrors.counters.data(), mirror_sums.bytes());
     const Tensor primary_view(primary_buffer.data(), DType::I32, {16, kLayers});
     const Tensor mirror_view(mirror_buffer.data(), DType::I32, {16, kLayers});
     const Tensor sums_view(mirror_sums.data(), DType::I64, {2});
+    const ops::MoeMirrorState mirror_state{
+        .domain   = mirror_view,
+        .activity = Tensor(activity_buffer.data(), DType::I32, {ops::kMoeMirrorActivityEntries})};
     GuardedDeviceBuffer state_buffer(2 * sizeof(std::int32_t));
     GuardedDeviceBuffer source_buffer(kExperts * sizeof(std::uint64_t));
     GuardedDeviceBuffer destination_buffer(kExperts * sizeof(std::uint64_t));
@@ -1206,9 +1217,34 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         }
         return owners;
     };
+    // The placement gate the test sets (activity[kMoeMirrorPlacementOpen]) and whether a mirror
+    // reservation awaits its publish; with the mirror-held slots they give the expected count.
+    bool placement_open     = true;
+    bool pending_mirror     = false;
+    const auto mirror_slots = [&] {
+        return static_cast<std::int32_t>(mirror_owners().size()) + (pending_mirror ? 1 : 0);
+    };
+    const std::array<std::int32_t, ops::kMoeMirrorActivityEntries> initial_activity{1,
+                                                                                    mirror_slots()};
+    activity_buffer.copy_from_host(initial_activity.data(), activity_buffer.bytes());
+    const auto set_placement = [&](bool open) {
+        placement_open          = open;
+        const std::int32_t gate = open ? 1 : 0;
+        activity_buffer.copy_from_host(&gate, sizeof(gate),
+                                       ops::kMoeMirrorPlacementOpen * sizeof(std::int32_t));
+    };
+    const auto check_activity = [&](const std::string& label) {
+        return verify_exact(
+            (label + " mirror activity").c_str(),
+            from_device<std::int32_t>(activity_buffer.data(), ops::kMoeMirrorActivityEntries),
+            std::vector<std::int32_t>{placement_open ? 1 : 0, mirror_slots()});
+    };
     int failures = check_consistency(model, "mirrors initial");
     // Mirrors that demand admits evicted (each step's mirror-held slots before minus after).
     std::int64_t demand_evictions = 0;
+    // Admits with the gate closed while mirrors remained, and admits with inactive mirrors.
+    std::int64_t closed_active_admits = 0;
+    std::int64_t inactive_admits      = 0;
 
     const auto admit = [&](std::int32_t step, std::int32_t layer) {
         const bool counted = step % 3 != 2;
@@ -1226,7 +1262,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         const Tensor row(static_cast<std::uint32_t*>(primary_buffer.data()) + row_words, DType::I32,
                          {ops::kMoeExpertMaskWords});
         std::vector<bool> eligible(primary.begin() + first, primary.begin() + first + kExperts);
-        const ops::MoeCacheMirrors view{.domain   = mirror_view,
+        const ops::MoeCacheMirrors view{.state    = mirror_state,
                                         .lookups  = paces     ? ops::MoeMirrorLookups::CountedPacing
                                                     : counted ? ops::MoeMirrorLookups::Counted
                                                               : ops::MoeMirrorLookups::Ignored,
@@ -1237,16 +1273,24 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         for (std::size_t entry = 0; entry < entries; ++entry) {
             before_resident[entry] = model.expert[entry] != model.host[entry];
         }
+        // The activity the call reads when it starts decides whether its mirrors take part.
+        const bool active = placement_open || mirror_slots() != 0;
+        if (!active) {
+            ++inactive_admits;
+        } else if (!placement_open) {
+            ++closed_active_admits;
+        }
         device.admit(Tensor(ids_storage.data(), DType::I32, {kTopK, tokens}), layer, true, filter,
                      stream, &row, &view);
         cuda_synchronize(stream);
-        model_admit(model, ids, layer, true, filter, &eligible, &mirrors);
-        const std::string label =
-            "mirrors step " + std::to_string(step) + (counted ? " counted" : " ignored");
+        model_admit(model, ids, layer, true, filter, &eligible, active ? &mirrors : nullptr);
+        const std::string label = "mirrors step " + std::to_string(step) +
+                                  (counted ? " counted" : " ignored") + (active ? "" : " inactive");
         failures += device.compare(model, label + " admit");
         failures += verify_exact(
             (label + " mirror sums").c_str(), from_device<std::int64_t>(mirror_sums.data(), 2),
             std::vector<std::int64_t>(mirrors.counters.begin(), mirrors.counters.end()));
+        failures += check_activity(label + " admit");
         for (const std::int32_t id : ids) {
             const auto entry =
                 static_cast<std::size_t>(layer) * kExperts + static_cast<std::size_t>(id);
@@ -1268,7 +1312,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     // reservation and any eviction to the model.
     // Empty slots, primary replacements, mirror swaps, and primary candidates the weight kept out.
     std::array<std::int32_t, 4> placements{};
-    const auto oracle_select = [&]() -> std::array<std::int32_t, 2> {
+    const auto oracle_select = [&](bool candidates) -> std::array<std::int32_t, 2> {
         const std::vector<std::int32_t> index = model_slot_index(model);
         std::int32_t best_primary = -1, best_mirror = -1;
         const auto better = [&](std::int32_t code, std::int32_t best) {
@@ -1280,7 +1324,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
             const auto c = static_cast<std::int32_t>(code);
             if (primary[code]) {
                 if (better(c, best_primary)) { best_primary = c; }
-            } else if (mirrors.domain[code] && model.counts[code] >= kMinCount &&
+            } else if (candidates && mirrors.domain[code] && model.counts[code] >= kMinCount &&
                        better(c, best_mirror)) {
                 best_mirror = c;
             }
@@ -1338,17 +1382,24 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         flex_pool.referenced[static_cast<std::size_t>(slot)] = 0;
         return {code, slot};
     };
-    const ops::MoeRefillMirrors refill_mirrors{
-        .domain = mirror_view, .min_count = kMinCount, .primary_weight = mirrors.primary_weight};
     const auto refill = [&](std::int32_t step) {
-        const std::string label = "mirrors step " + std::to_string(step) + " refill";
+        const std::string label = "mirrors step " + std::to_string(step) + " refill" +
+                                  (placement_open ? "" : " displace-only");
+        // A closed gate is the caller's DisplaceOnly placement.
+        const ops::MoeRefillMirrors refill_mirrors{
+            .state          = mirror_state,
+            .placement      = placement_open ? ops::MoeRefillMirrorPlacement::Candidates
+                                             : ops::MoeRefillMirrorPlacement::DisplaceOnly,
+            .min_count      = kMinCount,
+            .primary_weight = mirrors.primary_weight};
         std::vector<bool> primary_resident(entries);
         for (std::size_t entry = 0; entry < entries; ++entry) {
             primary_resident[entry] = primary[entry] && model.expert[entry] != model.host[entry];
         }
         device.refill_select(state, source, destination, stream, &primary_view, &refill_mirrors);
         cuda_synchronize(stream);
-        const std::array<std::int32_t, 2> want = oracle_select();
+        const std::array<std::int32_t, 2> want = oracle_select(placement_open);
+        pending_mirror = want[0] >= 0 && mirrors.domain[static_cast<std::size_t>(want[0])];
         // However hot a mirror candidate is, a select never evicts a primary (tail) record.
         const std::vector<std::uint64_t> selected = device.expert_table(entries);
         for (std::size_t entry = 0; entry < entries; ++entry) {
@@ -1371,6 +1422,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
                                  from_device<std::uint64_t>(destination.data, kExperts),
                                  expected_destination);
         failures += device.compare(model, label + " unpublished");
+        failures += check_activity(label + " unpublished");
         if (want[0] >= 0 && step % 4 == 0) {
             // A demand admit between select and publish (it may install a primary candidate).
             admit(step, want[0] / kExperts);
@@ -1387,28 +1439,45 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
                 flex_pool.referenced[slot] = 0;
             }
         }
+        pending_mirror = false;
         device.refill_publish(state, stream);
         cuda_synchronize(stream);
         failures += device.compare(model, label + " published");
+        failures += check_activity(label + " published");
         failures += check_consistency(model, label);
     };
 
     std::array<bool, 3> lent{};
+    const auto lend = [&](std::int32_t step, std::size_t extent, bool borrow) {
+        lent[extent] = borrow;
+        device.lend(1, kFlex, static_cast<std::int32_t>(extent) * kExtent, kExtent, borrow, stream,
+                    &mirror_state);
+        model_lend(model, 1, kFlex, static_cast<std::int32_t>(extent) * kExtent, kExtent, borrow);
+        cuda_synchronize(stream);
+        const std::string label = "mirrors step " + std::to_string(step) + " lend";
+        failures += device.compare(model, label);
+        failures += check_activity(label);
+    };
     // Refills dominate and extents toggle rarely, so the flex region runs full for long stretches
-    // and every slot-rule branch occurs.
+    // and every slot-rule branch occurs. Steps 240 to 319 close the gate with mirrors resident;
+    // steps 403 to 482 lend every extent with the gate closed.
+    constexpr std::int32_t kAllLentFirst = 403;
+    constexpr std::int32_t kAllLentEnd   = 483;
     for (std::int32_t step = 0; step < 640 && failures == 0; ++step) {
         const std::int32_t phase = step % 8;
+        const bool all_lent      = step >= kAllLentFirst && step < kAllLentEnd;
+        const bool open          = !all_lent && (step < 240 || step >= 320);
+        if (open != placement_open) { set_placement(open); }
+        if (step == kAllLentFirst || step == kAllLentEnd) {
+            for (std::size_t extent = 0; extent < lent.size(); ++extent) {
+                if (lent[extent] != all_lent) { lend(step, extent, all_lent); }
+            }
+        }
         if (phase < 3) {
             admit(step, step % kLayers);
-        } else if (phase == 3 && step % 40 == 3) {
+        } else if (phase == 3 && step % 40 == 3 && !all_lent) {
             const auto extent = std::uniform_int_distribution<std::size_t>(0, lent.size() - 1)(rng);
-            lent[extent]      = !lent[extent];
-            device.lend(1, kFlex, static_cast<std::int32_t>(extent) * kExtent, kExtent,
-                        lent[extent], stream);
-            model_lend(model, 1, kFlex, static_cast<std::int32_t>(extent) * kExtent, kExtent,
-                       lent[extent]);
-            cuda_synchronize(stream);
-            failures += device.compare(model, "mirrors step " + std::to_string(step) + " lend");
+            lend(step, extent, !lent[extent]);
         } else {
             refill(step);
         }
@@ -1418,15 +1487,18 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     // demand evicted unrouted mirrors, and the weight kept some mirror victims.
     if (failures == 0 &&
         (placements[0] == 0 || placements[1] == 0 || placements[2] == 0 || placements[3] == 0 ||
-         demand_evictions == 0 || mirrors.weighted_refusals == 0)) {
+         demand_evictions == 0 || mirrors.weighted_refusals == 0 || closed_active_admits == 0 ||
+         inactive_admits == 0)) {
         std::cerr << "mirrors: branches not exercised: refill " << placements[0] << ' '
                   << placements[1] << ' ' << placements[2] << ' ' << placements[3]
                   << ", demand evictions " << demand_evictions << ", weighted refusals "
-                  << mirrors.weighted_refusals << '\n';
+                  << mirrors.weighted_refusals << ", closed-gate admits " << closed_active_admits
+                  << ", inactive admits " << inactive_admits << '\n';
         ++failures;
     }
     failures += state_buffer.verify_guards("mirrors refill state");
     failures += mirror_sums.verify_guards("mirror sums");
+    failures += activity_buffer.verify_guards("mirror activity");
     return failures;
 }
 

@@ -333,10 +333,13 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
     // decode mirror lookups pace it.
     decode_mirror_lookups_ =
         admits ? ops::MoeMirrorLookups::Counted : ops::MoeMirrorLookups::CountedPacing;
-    refill_enabled_                    = any_admitted;
-    constexpr std::size_t kColumnBytes = kRoutedExperts * sizeof(std::uint64_t);
-    constexpr std::size_t kStateOffset = 2 * kColumnBytes;
-    constexpr std::size_t kMaskOffset  = kStateOffset + kMetadataAlignment;
+    refill_enabled_                      = any_admitted;
+    constexpr std::size_t kColumnBytes   = kRoutedExperts * sizeof(std::uint64_t);
+    constexpr std::size_t kStateOffset   = 2 * kColumnBytes;
+    constexpr std::size_t kStateBytes    = 2 * sizeof(std::int32_t);
+    constexpr std::size_t kActivityBytes = ops::kMoeMirrorActivityEntries * sizeof(std::int32_t);
+    constexpr std::size_t kMaskOffset    = kStateOffset + kMetadataAlignment;
+    static_assert(kStateBytes + kActivityBytes <= kMetadataAlignment);
     // Both bitsets are multiples of 64 bytes (16 words per layer), so the mirror domain after the
     // admission bitset stays 4-byte aligned.
     const std::size_t mirror_offset = kMaskOffset + admit_eligibility.size_bytes();
@@ -359,6 +362,15 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
                                    tiers.mirror_domain.size_bytes(), cudaMemcpyHostToDevice,
                                    stream),
                    "mirror domain upload");
+        // Every flex slot is held until KvExpertExtents reports otherwise, with no margin yet.
+        placement_open_  = mirror_room();
+        mirror_activity_ = Tensor(refill_base + kStateOffset + kStateBytes, DType::I32,
+                                  {ops::kMoeMirrorActivityEntries});
+        const std::array<std::int32_t, ops::kMoeMirrorActivityEntries> activity{
+            placement_open_ ? 1 : 0, warm_mirrors_};
+        check_cuda(cudaMemcpyAsync(mirror_activity_.data, activity.data(), kActivityBytes,
+                                   cudaMemcpyHostToDevice, stream),
+                   "mirror activity upload");
     }
 
     // Every allocation precedes the first transfer. Pageable sources are staged before
@@ -459,15 +471,24 @@ void ExpertResidency::request_refill() {
 }
 
 void ExpertResidency::note_decode_round() {
-    if (mirrors_enabled_) { request_refill(); }
+    if (placement_open_) { request_refill(); }
 }
 
-void ExpertResidency::set_flex_held(std::int32_t held_slots, std::int32_t margin_slots) {
+void ExpertResidency::set_flex_held(std::int32_t held_slots, std::int32_t margin_slots,
+                                    cudaStream_t stream) {
     if (held_slots < 0 || held_slots > flex_slots_ || margin_slots < 0) {
         throw std::invalid_argument("ExpertResidency: held flex slots out of range");
     }
     held_flex_slots_     = held_slots;
     mirror_margin_slots_ = margin_slots;
+    const bool open      = mirror_room();
+    if (open == placement_open_) { return; }
+    placement_open_         = open;
+    const std::int32_t flag = open ? 1 : 0;
+    // A pageable source is staged before cudaMemcpyAsync returns, so the local may go out of scope.
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(mirror_activity_.data) +
+                                   ops::kMoeMirrorPlacementOpen,
+                               &flag, sizeof(flag), cudaMemcpyHostToDevice, stream));
 }
 
 bool ExpertResidency::mirror_room() const noexcept {
@@ -477,7 +498,9 @@ bool ExpertResidency::mirror_room() const noexcept {
            held_flex_slots_ - tail_flex_demand >= std::int64_t{mirror_margin_slots_};
 }
 
-Tensor ExpertResidency::mirror_domain() { return refill_mirrors_; }
+ops::MoeMirrorState ExpertResidency::mirror_state() {
+    return {.domain = refill_mirrors_, .activity = mirror_activity_};
+}
 
 std::int32_t ExpertResidency::resident_mirrors(cudaStream_t stream) {
     constexpr auto kFlexTag = tag_of(MoeExpertCodec::F3G32);
@@ -518,11 +541,11 @@ bool ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stre
     }
     if (allow && refill_requested_) {
         Tensor table = expert_table();
-        // Without room, no mirror is a candidate and a tail candidate takes any mirror's slot it
-        // is not vastly colder than.
-        const bool room = mirror_room();
+        // Without room (placement closed, as the device activity says), no mirror is a candidate
+        // and a tail candidate takes any mirror's slot it is not vastly colder than.
+        const bool room = placement_open_;
         const ops::MoeRefillMirrors mirrors{
-            .domain         = refill_mirrors_,
+            .state          = mirror_state(),
             .placement      = room ? ops::MoeRefillMirrorPlacement::Candidates
                                    : ops::MoeRefillMirrorPlacement::DisplaceOnly,
             .min_count      = kMirrorAdmitCount,

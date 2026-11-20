@@ -488,6 +488,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     : model_(model), drafter_(drafter), state_(state), feeder_(feeder),
       expert_table_(experts.expert_table()), host_table_(experts.host_table()),
       fill_table_(experts.fill_table()), cache_(experts.cache()),
+      mirror_state_(experts.mirror_state()),
       decode_mirror_lookups_(experts.decode_mirror_lookups()), options_(validated(options)),
       stream_(stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -1642,10 +1643,11 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                          DType::I32, {ops::kMoeExpertMaskWords})
                 : Tensor{};
     const bool helper_round = helper_ && chunk.lane < 0;
+    // Mirrors exist only with a helper whose bank has F3 records. Their device activity keeps the
+    // mirror steps of admit and partition off while no slot holds one and placement is closed.
+    const bool mirrored = helper_ && mirror_state_.domain.data != nullptr;
     const ops::MoeCacheMirrors mirrors{
-        .domain         = helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.mirror_domain),
-                                           DType::I32, {ops::kMoeExpertMaskWords, kLayers})
-                                  : Tensor{},
+        .state          = mirror_state_,
         .lookups        = helper_round ? decode_mirror_lookups_ : ops::MoeMirrorLookups::Ignored,
         .counters       = helper_round ? chunk_.decode_mirror_counters : Tensor{},
         .primary_weight = kMirrorPrimaryWeight};
@@ -1683,11 +1685,13 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         Tensor compact_x(helper_view_.compact_x, DType::BF16, {kHidden, tokens});
         Tensor compact_ids(helper_view_.compact_ids, DType::I32, {ops::kMoeTopK, tokens});
         Tensor compact_weights(helper_view_.compact_weights, DType::FP32, {ops::kMoeTopK, tokens});
+        const ops::MoePartitionMirrors residency{
+            .expert_ptr = expert_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
+            .host_ptr   = host_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
+            .activity   = mirror_state_.activity};
         ops::moe_expert_partition(x, s.expert_ids, s.route_weights, eligible,
-                                  expert_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
-                                  host_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
-                                  routed_local, map, count, compact_x, compact_ids, compact_weights,
-                                  stream_);
+                                  mirrored ? &residency : nullptr, routed_local, map, count,
+                                  compact_x, compact_ids, compact_weights, stream_);
         expert_mailbox_cuda_publish(helper_view_.mailbox, static_cast<std::uint32_t>(layer),
                                     compact_x.data, compact_ids.data, compact_weights.data,
                                     helper_view_.compact_count, stream_);
@@ -1707,7 +1711,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
 #endif
         chunk.lane < 0 ? &chunk_.decode_route_counts : nullptr,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        helper_ ? &mirrors : nullptr
+        mirrored ? &mirrors : nullptr
 #else
         nullptr
 #endif

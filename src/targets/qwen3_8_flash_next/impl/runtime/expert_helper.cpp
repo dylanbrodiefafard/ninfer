@@ -80,10 +80,7 @@ struct ExpertHelper::Impl {
         const auto admission =
             cuda_storage.alloc_bytes(placement.admission_mask.size() * sizeof(std::uint32_t));
         cuda.admission_eligibility = static_cast<const std::uint32_t*>(admission.data);
-        const auto mirror =
-            cuda_storage.alloc_bytes(placement.mirror_mask.size() * sizeof(std::uint32_t));
-        cuda.mirror_domain = static_cast<const std::uint32_t*>(mirror.data);
-        cuda.routed_local  = static_cast<std::uint32_t*>(
+        cuda.routed_local          = static_cast<std::uint32_t*>(
             cuda_storage.alloc_bytes(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)).data);
         cuda.local_partial =
             static_cast<float*>(cuda_storage.alloc_bytes(max_t * kExpertPartialBytes).data);
@@ -123,9 +120,6 @@ struct ExpertHelper::Impl {
                                    cudaMemcpyHostToDevice, static_cast<cudaStream_t>(cuda_stream)));
         CUDA_CHECK(cudaMemcpyAsync(admission.data, placement.admission_mask.data(),
                                    placement.admission_mask.size() * sizeof(std::uint32_t),
-                                   cudaMemcpyHostToDevice, static_cast<cudaStream_t>(cuda_stream)));
-        CUDA_CHECK(cudaMemcpyAsync(mirror.data, placement.mirror_mask.data(),
-                                   placement.mirror_mask.size() * sizeof(std::uint32_t),
                                    cudaMemcpyHostToDevice, static_cast<cudaStream_t>(cuda_stream)));
         CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream)));
 
@@ -274,7 +268,7 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens,
         throw std::invalid_argument("expert helper CUDA capacity must be in [1,96]");
     }
     const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
-    return 3 * 48 * 16 * sizeof(std::uint32_t) +
+    return 2 * 48 * 16 * sizeof(std::uint32_t) +
            aligned(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)) +
            2 * aligned(max_tokens * kExpertPartialBytes) +
            aligned(max_tokens * kExpertActivationBytes) +

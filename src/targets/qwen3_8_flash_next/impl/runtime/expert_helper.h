@@ -23,11 +23,10 @@ struct ExpertHelperCudaView {
     ExpertMailboxView mailbox;
     // Layer-major U32[48,16] device bitsets. local_eligibility is P union T, the routes the 5090
     // always computes; admission_eligibility is the F3 records of T, the only records its cache
-    // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped);
-    // mirror_domain is the F3 records of H, which refill may mirror into flex slots.
+    // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped). The
+    // mirror domain, the F3 records of H, belongs to the cache (ExpertResidency::mirror_state).
     const std::uint32_t* local_eligibility;
     const std::uint32_t* admission_eligibility;
-    const std::uint32_t* mirror_domain;
     // U32[16]: the current layer's routed local set, P union T union the resident mirrors, that
     // moe_expert_partition writes and moe_experts_local_partial reads (stream ordered per layer).
     std::uint32_t* routed_local;

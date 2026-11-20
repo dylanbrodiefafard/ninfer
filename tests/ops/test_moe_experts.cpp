@@ -9,6 +9,7 @@
 // its own criterion; the A8 profile is additionally checked against the same FP64 formula
 // evaluated on its represented activations (the host A8 codec of x and of the BF16 gated rows), a
 // supplementary control with the tight A16-like criterion.
+#include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/moe_expert_partition.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ops/moe_a8_activation_reference.h"
@@ -1006,21 +1007,33 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     DeviceBuffer routed_local(ops::kMoeExpertMaskWords * sizeof(std::int32_t));
     const DeviceBuffer resident = to_device(resident_column);
     const DeviceBuffer host     = to_device(host_column);
+    // The cache's mirror activity: placement closed, and a slot count that is nonzero exactly when
+    // some expert is resident. It may over-count the mirrors (resident static-local experts), which
+    // the partition's contract allows: only a zero count promises that nothing outside the static
+    // set is resident.
+    std::array<std::int32_t, ops::kMoeMirrorActivityEntries> activity_words{};
+    for (std::size_t e = 0; e < resident_column.size(); ++e) {
+        if (resident_column[e] != host_column[e]) { ++activity_words[ops::kMoeMirrorSlots]; }
+    }
+    const DeviceBuffer activity =
+        to_device(std::vector<std::int32_t>(activity_words.begin(), activity_words.end()));
     {
         Tensor x(run.x_data(), DType::BF16, {kHidden, c.tokens});
         Tensor ids(run.ids_data(), DType::I32, {kTopK, c.tokens});
         Tensor weights(run.weights_data(), DType::FP32, {kTopK, c.tokens});
         Tensor bits(mask.p, DType::I32, {ops::kMoeExpertMaskWords});
-        Tensor resident_view(resident.p, DType::I64, {kExperts});
-        Tensor host_view(host.p, DType::I64, {kExperts});
+        const ops::MoePartitionMirrors mirrors{
+            .expert_ptr = Tensor(resident.p, DType::I64, {kExperts}),
+            .host_ptr   = Tensor(host.p, DType::I64, {kExperts}),
+            .activity   = Tensor(activity.p, DType::I32, {ops::kMoeMirrorActivityEntries})};
         Tensor routed_view(routed_local.p, DType::I32, {ops::kMoeExpertMaskWords});
         Tensor map(compact_map.p, DType::I32, {c.tokens});
         Tensor count(compact_count.p, DType::I32, {1});
         Tensor cx(compact_x.p, DType::BF16, {kHidden, c.tokens});
         Tensor cids(compact_ids.p, DType::I32, {kTopK, c.tokens});
         Tensor cweights(compact_weights.p, DType::FP32, {kTopK, c.tokens});
-        ops::moe_expert_partition(x, ids, weights, bits, resident_view, host_view, routed_view, map,
-                                  count, cx, cids, cweights, nullptr);
+        ops::moe_expert_partition(x, ids, weights, bits, &mirrors, routed_view, map, count, cx,
+                                  cids, cweights, nullptr);
     }
     cuda_synchronize();
     int failures = verify_exact((label + " routed_local").c_str(),

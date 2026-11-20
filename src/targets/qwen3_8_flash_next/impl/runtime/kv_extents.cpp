@@ -103,11 +103,12 @@ void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
         // A refill reserves an unpublished slot. Join only its bounded copy before borrow
         // changes that reservation or KV overwrites its bytes; no host synchronization.
         cache.join_refill(stream_);
-        Tensor expert_table = cache.expert_table();
-        ops::moe_expert_cache_borrow(expert_table, cache.host_table(), cache.cache(), kFlexCodec,
-                                     ops::MoeCacheSlotRegion::Flex,
-                                     static_cast<std::int32_t>(x) * slots_per_extent_,
-                                     slots_per_extent_, stream_);
+        Tensor expert_table               = cache.expert_table();
+        const ops::MoeMirrorState mirrors = cache.mirror_state();
+        ops::moe_expert_cache_borrow(
+            expert_table, cache.host_table(), cache.cache(), kFlexCodec,
+            ops::MoeCacheSlotRegion::Flex, static_cast<std::int32_t>(x) * slots_per_extent_,
+            slots_per_extent_, stream_, mirrors.domain.data != nullptr ? &mirrors : nullptr);
         pool_.restore_pages(extent_first_page(x), extent_pages_);
         lent_[x] = true;
         borrowed = true;
@@ -122,7 +123,8 @@ void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
 }
 
 void KvExpertExtents::report_held(ExpertResidency& cache) const {
-    cache.set_flex_held((extents() - lent_extents()) * slots_per_extent_, slots_per_extent_);
+    cache.set_flex_held((extents() - lent_extents()) * slots_per_extent_, slots_per_extent_,
+                        stream_);
 }
 
 void KvExpertExtents::record_tier_copy(cudaEvent_t done) const {

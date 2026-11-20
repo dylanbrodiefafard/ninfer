@@ -842,9 +842,20 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   It writes that set (`ExpertHelperCudaView::routed_local`), which `moe_experts_local_partial` reads,
   so a mirrored route runs on the 5090 from the slot copy and is absent from the mailbox request.
   The tables are read on the device, so captured graphs need no recapture.
+- **Activity.** The cache's `ops::MoeMirrorState` carries, beside the domain, a device word pair
+  `activity`: whether placement is open (the gate below, which `ExpertResidency::set_flex_held`
+  writes in stream order when it changes) and the number of flex slots that hold a mirror or a
+  pending refill reservation of one. The Ops keep that count exact: refill select adds the mirror it
+  reserves and subtracts the mirror it replaces, admit subtracts every mirror victim, and the KV
+  reclaim's borrow subtracts every mirror it evicts; warm start sets it. While the count is 0 the
+  partition reads neither table column and uses the static split; while both words are 0 (a filled
+  KV pool after its reclaims took the last mirror) admits run without any mirror step and settled
+  rounds request no refill. Both decisions are device reads inside the captured kernels, so graph
+  topology and addresses do not change; with no mirror resident the round is the base round, bit for
+  bit, and pays one extra read of the activity per partition and admit.
 - **When the split changes.** Only warm start and refill (settled boundaries) place a mirror;
   refill replacement, KV reclaims (`moe_expert_cache_borrow`) and demand admission remove one.
-  Every admit receives the mirror domain (`ops::MoeCacheMirrors`): it protects the slots of the
+  Every admit receives the mirror state (`ops::MoeCacheMirrors`): it protects the slots of the
   mirrors its call routes, like routed tail records, so the partition's local set stays valid
   until the layer's local partial; any other mirror is an ordinary CLOCK candidate. Graph and eager
   execution from the same cache state remain bit-identical; two runs agree only while their mirror
@@ -876,8 +887,12 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   mirror (W × count of the miss ≥ count of the mirror, counts after the call's own lookup); other
   victims keep the frequency filter. Refill keeps its rules: one
   unpublished copy at a time, at settled boundaries, with zero local demand misses in the latest
-  round and no active prefill. `ExpertResidency::note_decode_round` requests a refill after every
-  settled round, so live counts keep replacing cold mirrors one copy per round.
+  round and no active prefill. While placement is open, `ExpertResidency::note_decode_round`
+  requests a refill after every settled round, so live counts keep replacing cold mirrors one copy
+  per round; with placement closed only lends and returns request one, as without mirrors.
+  Mirror lookups are counted only while the mirrors are active (placement open or a mirror slot
+  held), so a full pool spends nothing on ranking candidates it cannot place; after placement
+  reopens, a mirror again needs two counted lookups.
 - **Warm start.** The compiled profile warms every tail F3 record (zero counts included) into the
   highest flex slots, then the hottest mirror records into the slots below (`warm=` in the
   `expert-helper mirrors` startup line). The gain exists from the first round; live counts then
@@ -929,19 +944,22 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   round time; a text-matched acceptance control (`dflash-acceptance --kv-capacity`) is pending.
   The decode-forced 4x512 panel, mirrors against base, has KL mean 0.0094 (top-1 agreement 97.2%),
   below the helper's own on/off difference (0.0107); local demand misses are zero in every 4K case.
-  **Open: high fill regresses by 2.1% in round time at equal yield.** Warm-start mirrors are evicted
-  while the 800K-token prefill takes extents back; the only mirror hits are in the first decode
-  rounds, no refill runs during decode (every round has tail misses), and the occupancy gate and the
-  tail-paced halving clock left the result unchanged (identical mirror hits, 23,551 local misses
-  against 22,896). So refill churn is not the cause. What remains on the 5090 per layer is the
-  partition's reads of the two table columns and the admit's mirror phases, plus tail misses whose
-  base count is unmeasured (the base build has no miss counter). Next: measure the base's tail
-  misses and the high-fill per-layer critical path; if the fixed mirror work is the cost, gate it
-  with a device flag (no resident mirror and a closed gate: static partition, no mirror admit
-  phases), which stays graph-safe.
+  **High fill regressed by 2.1% in round time at equal yield** in this table. Warm-start mirrors are
+  evicted while the 800K-token prefill takes extents back; the only mirror hits are in the first
+  decode rounds, no refill runs during decode (every round has tail misses), and the occupancy gate
+  and the tail-paced halving clock left the result unchanged (identical mirror hits, 23,551 local
+  misses against 22,896). So refill churn is not the cause. What remained on the 5090 per layer
+  call, with no mirror resident, was fixed mirror work: the partition's dependent reads of both
+  table columns (8 KiB) and an extra barrier ahead of the mailbox publish, and in the admit the
+  mirror-domain read, the routed mirrors' table reads, a second `__syncthreads_count`, thread 0's
+  mirror-counter read-modify-write and the frequency increments of every routed helper-F3 record.
+  The activity above removes all of it when no mirror can exist (and the partition loads its
+  route ids before its first barrier). Qualification of that change (high-fill A/B against the
+  base, the 4K A/Bs, bit identity without mirrors) is pending.
 - **Diagnostics.** At destruction the Program prints `expert-helper decode lookups P= H= T= H-F3=
   mirror-hits= resident-mirrors= local-misses=`: unique-per-layer-call decode/verification lookups
-  by placement tier (routing, resident or not), the mirror hits as a share of H and of all lookups
+  by placement tier (routing, resident or not; `H-F3` counts only rounds with active mirrors), the
+  mirror hits as a share of H and of all lookups
   (the share moved from H to P), the resident mirror count, and the local demand misses (T records
   read from mapped host memory; P is pinned).
 
