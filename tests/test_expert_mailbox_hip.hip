@@ -58,6 +58,7 @@ __global__ void inject_failure(ninfer::ExpertMailboxView view) {
     view.failure->side     = ninfer::ExpertWireSide::Hip;
     view.failure->sequence = view.control->sequence;
     view.failure->layer    = 0;
+    view.failure->ring     = view.ring;
     __hip_atomic_store(reinterpret_cast<std::uint32_t*>(&view.failure->code),
                        static_cast<std::uint32_t>(ninfer::ExpertWireError::Helper),
                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);

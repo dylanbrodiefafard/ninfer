@@ -31,6 +31,7 @@ void check_failure(const ExpertWireFailure& error) {
             "expert mailbox failure code=" + std::to_string(static_cast<unsigned>(error.code)) +
             " sequence=" + std::to_string(error.sequence) +
             " layer=" + std::to_string(error.layer) +
+            " ring=" + std::to_string(static_cast<unsigned>(error.ring)) +
             " side=" + std::to_string(static_cast<unsigned>(error.side)));
     }
 }
@@ -221,8 +222,9 @@ struct ExpertMailbox::Impl {
             while (!stop.stop_requested()) {
                 wake.wait(lock, stop, [this] { return armed; });
                 if (stop.stop_requested()) { break; }
-                std::uint32_t pending = 0;
-                bool complete         = false;
+                std::uint32_t pending         = 0;
+                ExpertDecodeRing pending_ring = ExpertDecodeRing::Primary;
+                bool complete                 = false;
                 if (prefill_requests != 0) {
                     // The final request's response, published after every earlier one in the
                     // helper's stream order, completes a prefill round.
@@ -233,10 +235,12 @@ struct ExpertMailbox::Impl {
                                expert_prefill_ticket(sequence, last);
                 } else {
                     // Every layer's response on every ring the round publishes on; `pending`
-                    // ends at the first unpublished layer of the first incomplete ring.
+                    // ends at the first unpublished layer of the first incomplete ring,
+                    // `pending_ring`.
                     complete = true;
                     for (std::uint32_t r = 0; complete && r < round_rings; ++r) {
-                        pending = 0;
+                        pending      = 0;
+                        pending_ring = static_cast<ExpertDecodeRing>(r);
                         while (pending < kExpertMailboxLayers &&
                                std::atomic_ref<std::uint64_t>(
                                    host[r].slots[pending].response->sequence)
@@ -256,7 +260,8 @@ struct ExpertMailbox::Impl {
                     host_failure = {.code     = ExpertWireError::Deadline,
                                     .side     = ExpertWireSide::Host,
                                     .sequence = sequence,
-                                    .layer    = pending};
+                                    .layer    = pending,
+                                    .ring     = pending_ring};
                     std::atomic_ref<std::uint64_t>(host[0].cancellation->sequence)
                         .store(sequence, std::memory_order_release);
                     armed = false;
@@ -326,7 +331,8 @@ struct ExpertMailbox::Impl {
                     host_failure = {.code     = ExpertWireError::Protocol,
                                     .side     = ExpertWireSide::Host,
                                     .sequence = sequence,
-                                    .layer    = layer};
+                                    .layer    = layer,
+                                    .ring     = static_cast<ExpertDecodeRing>(r)};
                     return false;
                 }
             }

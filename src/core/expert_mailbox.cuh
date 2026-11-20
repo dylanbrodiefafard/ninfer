@@ -30,7 +30,7 @@ __device__ inline Ingress ingress(const ExpertMailboxView& view) {
     return {sequence, expert_packet_tokens(view.ring, tokens, first)};
 }
 
-__device__ inline void fail(const ExpertWireLines& view, std::uint32_t layer,
+__device__ inline void fail(const ExpertWireLines& view, ExpertDecodeRing ring, std::uint32_t layer,
                             ExpertWireError code) {
     // One CUDA stream and one failure-writing leader per serialized kernel (observe_response
     // never calls this): the line has a single writer.
@@ -46,8 +46,20 @@ __device__ inline void fail(const ExpertWireLines& view, std::uint32_t layer,
         view.failure->side     = ExpertWireSide::Cuda;
         view.failure->sequence = view.control->sequence;
         view.failure->layer    = layer;
+        view.failure->ring     = ring;
         Error(view.failure->code).store(code, cuda::memory_order_release);
     }
+}
+
+// A decode slot's failure names its ring; a prefill entry's names the primary ring.
+__device__ inline void fail(const ExpertMailboxView& view, std::uint32_t layer,
+                            ExpertWireError code) {
+    fail(view, view.ring, layer, code);
+}
+
+__device__ inline void fail(const ExpertPrefillView& view, std::uint32_t layer,
+                            ExpertWireError code) {
+    fail(view, ExpertDecodeRing::Primary, layer, code);
 }
 
 // Drain flags only: no data they guard is read on their account, so relaxed loads suffice, and

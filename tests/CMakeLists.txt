@@ -749,6 +749,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-exception-reuse)
   set_tests_properties(ninfer_expert_mailbox_host_exception_reuse_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_split_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> split)
+  set_tests_properties(ninfer_expert_mailbox_split_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
   add_test(NAME ninfer_expert_mailbox_late_finish_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> late-finish)
   set_tests_properties(ninfer_expert_mailbox_late_finish_test PROPERTIES

@@ -97,11 +97,14 @@ struct alignas(128) ExpertWireCancellation {
     std::uint64_t sequence;
 };
 
+// The first fatal record of a side. `ring` names the decode ring of the failing slot; prefill-ring
+// failures record Primary, which the round's kind tells apart.
 struct alignas(128) ExpertWireFailure {
     ExpertWireError code;
     ExpertWireSide side;
     std::uint64_t sequence;
     std::uint32_t layer;
+    ExpertDecodeRing ring;
 };
 
 static_assert(sizeof(ExpertWireHeader) == 128);

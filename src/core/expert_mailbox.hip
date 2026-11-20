@@ -30,7 +30,8 @@ __device__ bool failed(const ExpertWireLines& view) {
     return (own != 0) | (peer != 0);
 }
 
-__device__ void fail(const ExpertWireLines& view, std::uint32_t layer, ExpertWireError code) {
+__device__ void fail(const ExpertWireLines& view, ExpertDecodeRing ring, std::uint32_t layer,
+                     ExpertWireError code) {
     // One HIP stream, one leader per serialized kernel; never RMW a CUDA/CPU-owned line.
     // Fatal causes, including a seal timeout, supersede only benign cancellation records.
     const auto own = static_cast<ExpertWireError>(
@@ -47,11 +48,21 @@ __device__ void fail(const ExpertWireLines& view, std::uint32_t layer, ExpertWir
         view.failure->side     = ExpertWireSide::Hip;
         view.failure->sequence = view.control->sequence;
         view.failure->layer    = layer;
+        view.failure->ring     = ring;
         // The system-scope release store orders the detail stores before the code.
         __hip_atomic_store(reinterpret_cast<std::uint32_t*>(&view.failure->code),
                            static_cast<std::uint32_t>(code), __ATOMIC_RELEASE,
                            __HIP_MEMORY_SCOPE_SYSTEM);
     }
+}
+
+// A decode slot's failure names its ring; a prefill entry's names the primary ring.
+__device__ void fail(const ExpertMailboxView& view, std::uint32_t layer, ExpertWireError code) {
+    fail(view, view.ring, layer, code);
+}
+
+__device__ void fail(const ExpertPrefillView& view, std::uint32_t layer, ExpertWireError code) {
+    fail(view, ExpertDecodeRing::Primary, layer, code);
 }
 
 __device__ bool cancelled(const ExpertWireLines& view, std::uint64_t sequence) {
@@ -107,9 +118,9 @@ constexpr std::uint32_t import_blocks(std::uint32_t tokens) {
 
 // Leader only, after the request sequence matched: the compact count of a header that describes
 // exactly this layer's request for the packet the view's ring carries this round (`packet`
-// columns, expert_packet_tokens, which the graph's `tokens` must equal), or nullopt. The system acquire fence makes
-// the matching relaxed sequence load the acquire, so the header and payload reads that follow
-// observe the CUDA writer's stores. Every field is loaded before any comparison.
+// columns, expert_packet_tokens, which the graph's `tokens` must equal), or nullopt. The system
+// acquire fence makes the matching relaxed sequence load the acquire, so the header and payload
+// reads that follow observe the CUDA writer's stores. Every field is loaded before any comparison.
 __device__ std::optional<std::uint32_t> request_compact(const ExpertWireHeader& header,
                                                         std::uint32_t layer, std::uint32_t tokens,
                                                         std::uint32_t packet) {
@@ -208,7 +219,9 @@ __device__ std::uint32_t observe_request(const ExpertMailboxView& view, std::uin
     for (;;) {
         const auto seen = relaxed(&header->sequence);
         const bool stop = cancelled(view, sequence);
-        if (seen == sequence) { return request_compact(*header, layer, tokens, packet).value_or(0); }
+        if (seen == sequence) {
+            return request_compact(*header, layer, tokens, packet).value_or(0);
+        }
         if (stop) { return 0; }
         __builtin_amdgcn_s_sleep(1);
     }
