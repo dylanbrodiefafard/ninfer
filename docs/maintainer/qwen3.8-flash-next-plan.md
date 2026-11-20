@@ -228,7 +228,7 @@ transport and target-owned window/suspension semantics are described below.
 - Registration: `ActiveTarget` and `Engine::Impl` become a two-alternative variant (27B,
   Flash-Next) dispatched with `std::visit`; a Flash-Next package header, a split
   `LoadedModel` load protocol, `EngineOptions::ngram_table_path` (`--ngram-table`) and
-  `--qsa-select-budget`. Flash-Next supports optional native DFlash2 K0..3 and rejects vision,
+  `--qsa-select-budget`. Flash-Next supports optional native DFlash2 K0..7 and rejects vision,
   context checkpoints, INT8 KV and sparse or Sage attention. AGENTS.md's product contract and
   ownership table and the concurrency document are amended together when the target is
   registered. Status: done (2026-11-14). `EngineProgram`
@@ -432,16 +432,17 @@ after each target layer's MoE inject (not an HC read).
   simulator (strict capacity, fill on miss, 26.8 GB/s) and modeling dense time at the roof gives
   C=1 160 tok/s at K=2 against 147 autoregressive at 19.95 GB (190 against 165 at 23.4 GB),
   9-15%; this model predicts every speculative arm loses at C=4. That is a study projection,
-  not the native result. Native DFlash2 runs K in {0, 1, 2, 3}; its measured per-batch defaults
+  not the native result. Native DFlash2 runs K in 0..7 (block 8); its measured per-batch defaults
   are K3 at C1–2, K2 at C3–5 and K1 above C5, with request-local acceptance step-down rather
-  than timed arm exploration.
+  than timed arm exploration. K4..K7 run as fixed arms until the
+  [K1..K7 calibration grid](#k0k7-chains-2026-11-19) measures them.
 
 ### Native DFlash2 qualification status
 
 The append converter and optional binder support a complete 66-tensor companion (32 NVFP4
 matrices, 34 BF16 tensors), preserving base payloads. See the
 [artifact contract](qwen3.8-flash-next-artifact.md#10-optional-dflash2-companion). CLI/server startup
-enables adaptive K0..3 when that companion is present. The native drafter uses its five layers,
+enables adaptive drafting with a K3 ceiling when that companion is present. The native drafter uses its five layers,
 independent committed-context projections and full shared FP8 head. Graph A appends pending
 context, proposes, exports IDs and starts target layer zero; host draft-column n-gram reads
 overlap that layer. Anchor rows are fetched after the preceding publication (or prompt sampling),
@@ -500,11 +501,15 @@ contract, just as [27B verification differs by K](../performance.md).
 
 The target-owned chain-recording path uses read-only GDN convolution/recurrent sources and PLE
 snapshots in independent storage. Its startup-fixed `ForwardOptions::max_verify_width` is zero
-by default. `ninfer_qwen3_8_flash_next_engine_real_test --verify-parity` evaluates W=2,3,4 at C=1
-against ordinary width-one decode, using the same represented weights and NVFP4 KV. Two
+by default. `ninfer_qwen3_8_flash_next_engine_real_test --verify-parity` evaluates W=2..8 at C=1,
+chains starting every eight positions, against ordinary width-one decode, using the same represented weights and NVFP4 KV. Two
 in-vocabulary deterministic prompts (seeds 73 and 901, lengths 1024 and 4097) each contribute 256
 ordinary autoregressive steps; packed chains are teacher-forced on those sampled IDs, so
 rejection cannot hide a target-distribution mismatch.
+
+The table below predates the K7 extension: it measured W=2,3,4 with chains starting every four
+positions and one floor lane set per width. The W=2..8 run is pending
+([K0..K7 chains](#k0k7-chains-2026-11-19)).
 
 RTX 5090 / PCIe Gen5 / CUDA 13.1, Release `sm_120a`, companion artifact
 `qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer`, per-lane context 8192, 11-lane diagnostic Program
@@ -531,15 +536,16 @@ provisional verification; the n-gram feeder's repeated-proposal and EOS tests al
 
 Exact contracts remain separate: rejected verification preserves canonical state byte-for-byte;
 accepted commits equal non-speculative execution with the same width; picker-forced K equals
-fixed K in output. Native Program tests cover fixed/forced K0..3, greedy, standard and p-less
+fixed K in output. Native Program tests cover fixed/forced K0..3, K5 and K7, greedy, standard and p-less
 sampling, exact token-count histograms, partial publication, cyclic wrap, and zero publication
 after pending context and root-only fallback. The cyclic backup gathers 128-element head/slot
 rows from physical `[128,2048,8,lanes]` storage, never a fictitious contiguous 1024-element slot.
 
-The complete continuation is 116,139,008 bytes without speculation and 158,184,704 bytes with
-DFlash2: cyclic KV, four pending feature columns and 256 bytes of explicit calibration metadata
-extend the base image. The metadata includes the request-local speculation ceiling and
-conditional-acceptance hysteresis windows. RAM and reopened raw/Zstd SSD transport current/rewrite/rollback images
+The complete continuation is 116,139,008 bytes without speculation and 158,287,104 bytes with
+DFlash2: cyclic KV, eight pending feature columns (the K7 chain width, independent of the
+configured ceiling) and 256 bytes of explicit calibration metadata extend the base image. The
+metadata includes the request-local speculation ceiling and seven hops of conditional-acceptance
+hysteresis windows (228 bytes used). RAM and reopened raw/Zstd SSD transport current/rewrite/rollback images
 and QSA pages byte-for-byte. Engine tests cover fixed/adaptive streamed logprobs, caller stops,
 cancellation, retained lanes, RAM/SSD reuse and source-preserving disposable turns. Live RAM
 suspension preserves standard and p-less sampled IDs, calibration, counts and cumulative request
@@ -558,8 +564,9 @@ represented artifact weights are used here. The study's speed estimates are not 
 cover the product default, the base control and Strata at C=1-6 and 8, with separate RAM
 conversation TTFT. The base artifact is faster in the measured C5/C6/C8 HTTP cases.
 
-The drafter owns initialized proposal-residual and physical-head transfer panels (1,510,400
-bytes per configured lane), separate from reused context scratch. CUDA 13.1 initcheck can flag
+The drafter owns initialized proposal-residual and physical-head transfer panels
+(2 × (2560 W + 248,320 K) bytes per configured lane for the ceiling's chain width W = K + 1:
+1,510,400 at K3, 3,517,440 at K7), separate from reused context scratch. CUDA 13.1 initcheck can flag
 large captured memcpy sources despite an ordered producer; an exact Cast/crop reproducer
 reports errors only in the large graph route, not eager execution. No sanitizer check is disabled
 and no input or arithmetic workspace is zeroed to hide a read. Focused native initcheck at C1/C2
@@ -701,8 +708,7 @@ so a poor request does not lower another request's ceiling; a root-only row stil
 in the shared verifier width. Output clipping alone preserves proposal width. A published table
 choice caps the request for its remaining lifetime, so batch drain cannot raise its K. There are
 no upward probes. Fresh requests reset this policy; complete continuation transport
-preserves it for live suspension. The 256-byte metadata block and total continuation size are
-unchanged. Fixed K and forced-adaptive K bypass request-local step-down and retain exact
+preserves it for live suspension inside the 256-byte metadata block. Fixed K and forced-adaptive K bypass request-local step-down and retain exact
 same-width output equality; different K values already produce different greedy streams in the
 baseline's width-dependent arithmetic profile.
 
@@ -722,6 +728,72 @@ diagnostics) and changed-file quality checks pass. No kernel or Forward path cha
 
 Raw fixed grids: `out/sol/picker-table-fixed-offset{0,5}-k{0,1,2,3}/lanes_bench.json`.
 Complete A/B tables, qualification and limitations: `out/sol/picker-table-report.md`.
+
+### K0..K7 chains (2026-11-19)
+
+K was capped at three because rejected drafts route to their own experts, whose misses crossed
+Gen4 PCIe. On Gen5 with the R9700 helper nearly every expert is VRAM-resident (at 1M KV only about
+1,950 tail records stay in host RAM), so that cost is gone, while the study's committed length
+grows from 2.59 at K3 to 3.44 at K7. The drafter's block of eight bounds K at seven.
+
+Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
+
+- `kDflashMaxK` 3 → 7, `kDflashWidth` 4 → 8: Program/CLI/server/parity `--draft-tokens` and
+  forced K admit 0..7. State always holds eight pending feature columns per lane, so the
+  continuation is 158,287,104 bytes (102,400 more) at every ceiling; the SSD fingerprint binds the
+  image extent, so older entries miss rather than misread. The 256-byte metadata block holds seven
+  hops of reached/accepted/low-window counters at computed offsets (228 bytes used).
+- `ForwardOptions::max_verify_width` is W_c in [1,8] (it was fixed at four): verification
+  records, chain targets, selector panels, token masks, the accept workspace and one graph A plus
+  two graph B topologies per K in [0, K_c] and batch size are sized for the ceiling, not for K7.
+  The drafter's proposal workspace and transfer panels follow W_c; its pending-append path and
+  cyclic backup stay eight columns wide. The K3 default therefore keeps its memory, graph count
+  and startup capture; a K7 ceiling captures 8 × lanes × 3 graphs.
+- Packed verification reaches T = 12 × 8 = 96 columns. A read-only audit of every Op on the
+  propose/verify/accept/commit path found every one admitting W ≤ 8, B ≤ 12 and T ≤ 96 at the real
+  shapes, with no fixed-width rejection. Routes first reached above T48 (NVFP4 W4A8 panels 7–8 of
+  the attention input and drafter gate/up, `bf16_projection` GEMM, NVFP4 M64 tiles) are already
+  covered by their Op oracles up to T65 or beyond. Same-column model qualification at W5..8 is the
+  `--verify-parity` run below.
+- Request policy arrays cover K1..K7; `SpeculativeBatchPolicy` stores K1..K7 acceptance and root
+  cost with a per-batch `calibrated` count (3 today). The table never selects, and step-down never
+  references, an arm above `calibrated` (a compile-time check); an uncalibrated arm runs only as
+  a fixed or forced arm. The request ceiling starts at seven and only decreases.
+
+**Helper transport.** The decode mailbox capacity grows from 48 to `lanes × W_c` ≤ 96 tokens
+(`kExpertMailboxMaxTokens`), with fixed round-width request DMA (all T rows) for every round of at least 48
+columns (`kExpertMailboxDmaTokens`; previously exactly T48). On the R9700, rounds above 48 columns
+take the helper Op's grouped route with the FP32 return (`kMoeHelperPersistentMaxTokens` = 48
+remains the persistent route's bound); `moe_expert_partition`/`moe_expert_partial_join` admit
+T ≤ 96 (three warp ballots). Routing wide verify rounds through the both-card prefill ring was
+rejected: that ring is not on this branch, returns BF16 (a prefill-only implementation profile,
+whereas decode and verification stay FP32-joined), serializes requests through a two-entry ring
+with host-enqueued copies, and would give one round two transports. One per-layer slot per round,
+the prequeued 48-layer HIP graph per round shape and the FP32 join remain the single verify
+design. With the K3 ceiling the capacity and every shape are unchanged (C12 is T48).
+
+**Calibration procedure.** The default stays K3-capped until this grid is measured:
+
+1. Build Release `sm_120a` with and without the helper. For each K in 0..7 run a fresh-process
+   fixed-arm `lanes-bench` (`--spec dflash --draft-tokens K`, no `--adaptive-draft`) at
+   C = 1..12 on the panel of the [per-batch table](#per-batch-speculation-table-2026-11-16)
+   (DFlash companion, int8 n-gram table, `long_tokens.i32`, 4096-token prompts, 512 greedy
+   outputs, chunk 4096, context 8192, NVFP4 KV), prompt offsets 0 and 5, and the 1M-KV helper
+   configuration of interest. Record tok/s, per-hop reached/accepted counts
+   (`accepted_per_position`, `rounds_per_draft`) and the round-time fit
+   `round_ms = a + c_d × drafted_columns` as in the cost refit below.
+2. Per C, the new default K is the arm with the highest tok/s on both offsets; a K above three
+   must beat the best K ≤ 3 by more than run-to-run spread on both offsets.
+3. Fill each batch row's `acceptance[K-1][hop]` with the conditional acceptance of that fixed arm
+   and `root_cost[K-1]` with its round time over the K0 round time, for every arm up to the
+   largest selected K; set `calibrated` to that K. Set the product startup ceiling
+   (`product::resolve_speculative_startup`) to the largest table K.
+4. Re-run `--verify-parity` (W=2..8 same-column floors), `--dflash-program`, `--dflash-engine`,
+   `--dflash-masks`, `--dflash-mask-program`, the live/RAM/SSD tier cases, the helper smoke and
+   matched default-versus-best-fixed lanes pairs, as for the K3 table.
+5. Dense A8 verify projections ([dense A8](#dense-verify-projections-a8-at-k2560-2026-11-19-rejected),
+   rejected because the K1 table kept full C8 rounds at T16, while A8 already wins at T24 and
+   T48) are re-screened end to end at the T = 24..96 rounds any adopted K ≥ 4 arm produces.
 
 ### Rejected confidence gate and cost refit (2026-11-17)
 

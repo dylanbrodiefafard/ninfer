@@ -1107,8 +1107,9 @@ Flash-Next stores its target-owned complete continuation image in named current/
 rollback state sections, independently of the family's GDN/hidden sections. The exact image is
 all 36 GDN convolution/recurrent slots, BF16 PLE history, and BF16 tail logits, in the layout
 owned by its `State`; raw n-gram history is reconstructed from the committed token ledger. The
-base image is 116,139,008 bytes. DFlash2 extends it to 158,184,704 bytes with five-layer cyclic
-KV, four pending feature columns and explicitly serialized calibration metadata. Pending features
+base image is 116,139,008 bytes. DFlash2 extends it to 158,287,104 bytes with five-layer cyclic
+KV, eight pending feature columns (the K7 chain width, whatever the configured ceiling) and a
+256-byte explicitly serialized calibration and request-policy block. Pending features
 must either accompany the image or be appended before retaining its lane; zero publication
 restores any materialized cyclic slots and their pending count. New requests reset calibration;
 live RAM resume preserves it and carries cumulative request statistics in the saved request record.

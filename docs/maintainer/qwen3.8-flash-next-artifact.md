@@ -434,8 +434,8 @@ not exist; a failed run can leave an incomplete file, which must be removed expl
 retrying. `tests/targets/qwen3_8_flash_next/test_dflash_conversion.py` checks append transport,
 fused row order, direct kernel/codebook bytes and incompatible-input rejection.
 
-The companion enables native chain-only DFlash2 serving with a full shared FP8 head and
-adaptive K0..3. Conversion/binding tests are separate from the native same-column numerical-floor,
+The companion enables native chain-only DFlash2 serving with a full shared FP8 head, fixed
+K0..7 and an adaptive default over the calibrated K0..3 arms. Conversion/binding tests are separate from the native same-column numerical-floor,
 accepted-prefix, forced-picker and complete-state continuation qualifications in the
 [Program plan](qwen3.8-flash-next-plan.md#native-dflash2-qualification-status).
 The optimized proposal-head flag and explicit verification widths are unsupported.

@@ -102,7 +102,8 @@ HIP/toolchain, actual memory use, record inventory, compiled-profile share and c
 validation. Enabled inference qualification and speed results remain pending.
 
 The ON-only `ninfer_qwen3_8_flash_next_helper_real_test` runs the public Engine's helper smoke
-with two repeated requests and consecutive decode rounds. Set
+with two repeated requests and consecutive decode rounds, then eight concurrent fixed-K7 DFlash2
+requests whose verify rounds exceed the helper's 48-column persistent route. Set
 `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS`, `NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE` and
 `NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI` explicitly; absent prerequisites skip with code 77. It
 requires both devices and is not a CPU or R9700-only test. The target parity driver also accepts

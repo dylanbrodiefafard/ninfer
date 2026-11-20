@@ -21,7 +21,7 @@ Use CUDA-owned mapped pinned mailboxes registered with HIP, separate request/res
 lines, and system-scope release/acquire. **Prequeue a HIP graph containing all 48 layer programs
 before launching CUDA graph A**, rather than implementing another persistent expert engine.
 There is no CPU per-layer dispatch. Small-round requests use vectorized mapped transfers and
-T48 requests prequeued DMA; the helper Op writes every response in place in mapped memory. The helper is idle between rounds, not a permanently spinning controller.
+T≥48 requests prequeued DMA; the helper Op writes every response in place in mapped memory. The helper is idle between rounds, not a permanently spinning controller.
 
 Evidence, all on this host, is the Strata study and phase reports under
 `out/sol/dual-gpu/{report,phase0-report,phase0b-report}.md`. Phase 0b supersedes phase 0's ~250 µs
@@ -223,7 +223,7 @@ mathematics in the target:
    synchronization in core rather than introducing a second guarded partition implementation.
    For N compact tokens this adds a 5200 N-byte local VRAM read/write staging pair, not another
    PCIe transfer: the same 5200 N bytes are sent to mapped host memory. Maximum compact storage
-   is 249,856 aligned bytes at T48; it is reused only after the layer's response/join.
+   is 499,712 aligned bytes at T96; it is reused only after the layer's response/join.
    No host route readback or CUDA callback.
 2. **Local branch.** Admit/stage see only eligible local experts. Existing admitted/fill-stream
    fork, resident work, mapped misses, deferred slot work and commit remain ordered as in
@@ -257,8 +257,8 @@ shares private grouping/matmul machinery with it, rather than maintaining a seco
 engine. New Op workspace planning must include both partial buffers and preserve work-arena
 lifetimes through the final join.
 
-Ordinary decode has T=C. Verify uses `t = row * W + column`, W=K+1, K=0..3 and C=1..12:
-T≤48. Only this target verify computation uses the helper; DFlash's five-layer proposal network
+Ordinary decode has T=C. Verify uses `t = row * W + column`, W=K+1, K=0..K_c (the startup
+draft ceiling, at most 7) and C=1..12: T≤96. Only this target verify computation uses the helper; DFlash's five-layer proposal network
 and full FP8 head remain wholly CUDA. Preserve existing copied routes for padded columns and
 compute their partition consistently; do not omit a helper contribution while local padded
 columns still execute. Identical source rows may be deduplicated only as a separately verified
@@ -275,8 +275,8 @@ record is read through its mapped host address.
 
 ## 5. Mailbox, helper scheduling and failures
 
-Allocate one fixed-capacity slot per layer, sized for `Tmax = lanes × (DFlash ? 4 : 1)`, not
-per physical request lane. Each slot has disjoint input/output payloads and 128-byte-separated
+Allocate one fixed-capacity slot per layer, sized for `Tmax = lanes × (DFlash ? K_c + 1 : 1)`
+(at most 96), not per physical request lane. Each slot has disjoint input/output payloads and 128-byte-separated
 producer/consumer header lines. CUDA is the only request writer; HIP is the only response writer.
 A separate host-written cancellation line is not a second writer to either sequence flag.
 Obtain CPU, CUDA and HIP aliases explicitly; a CUDA device pointer is not a HIP pointer.
@@ -286,20 +286,21 @@ the output is **10,240 FP32 bytes**. The original-token map stays in CUDA, so it
 Headers contain protocol version, layer, T, N, execution status and a 64-bit round sequence.
 Qualify 64-bit system atomics on both devices in the startup protocol test; phase 0b's measured
 flag round trip alone does not establish this extended packet protocol. Aligned payloads use
-`uint4` transactions. At T48 all 48 payload slots total 35.6 MB plus headers;
+`uint4` transactions. At T96 all 48 payload slots total 71.2 MB plus headers, at T48 35.6 MB,
 at C1 K3 about 3.0 MB. These are small exchange allocations relative to 50.3 GB of pinned
-experts, not a second expert arena. Compact CUDA source panels add at most 249,856 device bytes;
-they are not another host exchange allocation. Initialize backing storage once so fixed-capacity DMA never
-reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HIP.
+experts, not a second expert arena. Compact CUDA source panels add at most 499,712 device bytes
+(T96); they are not another host exchange allocation. Initialize backing storage once so
+fixed-capacity DMA never reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HIP.
 
 For every round, target `ExpertHelper::begin_round(T)` launches a pre-instantiated HIP graph,
 serialized on one helper stream with reusable VRAM scratch: per layer L, one import kernel
 (publishing response L − 1, then the bounded wait/import of request L) and the helper Op, which
 takes the imported ID and weight planes as they arrive and writes its FP32 rows directly into
 response L's mapped payload through the HIP alias; one respond kernel publishes layer 47. For
-T<48 the import kernel copies populated request prefixes through the mapped aliases; at T48
-fixed-T H2D DMA into VRAM staging follows the request acquire, matching the measured winning
-large-T route. Initialize VRAM DMA staging as well as host backing once. The response needs no
+T<48 the import kernel copies populated request prefixes through the mapped aliases; at T≥48
+(`kExpertMailboxDmaTokens`) fixed-T H2D DMA into VRAM staging follows the request acquire,
+matching the measured winning large-T route. Rounds above 48 columns (K ≥ 4 ceilings) run the
+helper Op's grouped route with the FP32 return; the persistent route serves T ≤ 48. Initialize VRAM DMA staging as well as host backing once. The response needs no
 copy at any T: the Op's epilogue stores spread over its workgroups and overlap its own compute
 (an export kernel copying the payload with one CTA cost 48 µs per layer at 8-lane K1, T16).
 T21–47 remain on the mapped request path because no measured crossover is established there.
@@ -310,11 +311,11 @@ per-layer CPU thread dispatch or GPU-wide resident-worker barriers.
 If N=0, CUDA publishes a sequence-stamped SKIP header only and casts its local FP32 partial
 directly to the BF16 MoE output: **no CUDA wait, remote output read or helper-vector add**. HIP consumes/acknowledges SKIP, zeroes job
 counts, and its Op kernels do no jobs. The mapped path transfers no token payload. Prequeued
-T48 request DMA nodes still move fixed initialized capacity even for SKIP; do not claim device-conditional
+T≥48 request DMA nodes still move fixed initialized capacity even for SKIP; do not claim device-conditional
 DMA or zero helper-side cost. Measure that queue overhead and the round-end drain explicitly.
 Per-layer slots prevent consecutive skipped layers from overwriting unconsumed headers.
 Join the HIP completion event before reusing any slot for the next round, including an all-SKIP
-round; CUDA's skip alone does not grant host reuse. For sparse T48 traffic this fixed DMA route
+round; CUDA's skip alone does not grant host reuse. For sparse T≥48 traffic this fixed DMA route
 is a qualification risk, not permission to add a CPU dispatcher silently.
 
 Sequence equality, layer and shape checks reject stale/late responses; flags are not reset per
@@ -395,8 +396,8 @@ capacity or buffer-address changes require an idle full Program reconstruction, 
 The helper has **no per-request or continuation state**. Its immutable records are weight
 placement; its activations, job lists and partials die at round completion. Do not add helper
 fields to `State`, GDN/PLE snapshots, retained lanes, RAM/SSD images, live-suspension statistics,
-raw n-gram history or DFlash pending features/calibration. Existing 116,139,008-byte base and
-158,184,704-byte DFlash continuation payloads remain unchanged. Tier operations already occur
+raw n-gram history or DFlash pending features/calibration. The 116,139,008-byte base and
+158,287,104-byte DFlash continuation payloads carry no helper fields. Tier operations already occur
 at settled boundaries; helper completion joins that boundary. DFlash acceptance and
 `resolve_speculative`/`commit_verify` remain authoritative and unchanged.
 

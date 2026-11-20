@@ -104,8 +104,9 @@ disposable turns fork independent state and
 preserve their source. Shared RAM and inclusive SSD tiers transport its complete GDN/PLE/logit
 continuation and QSA pages; a retained continuation larger than the RAM tier can hold is written
 directly from VRAM to SSD before its lane is released, and SSD restores never need RAM; RAM-on execution uses funded output windows and secured live suspension.
-Its optional DFlash2 companion enables chain-only adaptive K0–3 speculation with the full shared
-proposal head. Complete retained, RAM and SSD continuations include its cyclic draft context,
+Its optional DFlash2 companion enables chain-only K0–7 speculation with the full shared proposal
+head: the default adaptive ceiling and per-batch table use only the calibrated K0–3 arms, and
+K4–7 run as explicit fixed arms until they are calibrated. Complete retained, RAM and SSD continuations include its cyclic draft context,
 pending features and calibration; live suspension also preserves request statistics. It rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
 sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201
