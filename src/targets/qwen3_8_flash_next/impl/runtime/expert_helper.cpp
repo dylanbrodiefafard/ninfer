@@ -61,8 +61,18 @@ struct ExpertHelper::Impl {
         std::size_t offset   = 0;
     };
 
+    // One reservation can be unpublished at a time. The HIP stream drains first on teardown;
+    // ExpertResidency drains the CUDA consumer before the helper can release this allocation.
+    struct MirrorStaging {
+        PinnedHostBuffer bytes{ops::kMoeF3RecordBytes};
+        HipHostRegistration registration{bytes.data(), bytes.size()};
+        HipEvent done;
+        HipStream copy_stream;
+    };
+
     std::vector<BankSlot> bank_slots;
     std::unique_ptr<ExpertHelperUploader> uploader;
+    std::unique_ptr<MirrorStaging> mirror_staging;
     bool records_uploaded = false;
 
     void require_records() const {
@@ -94,6 +104,8 @@ struct ExpertHelper::Impl {
         const auto admission =
             cuda_storage.alloc_bytes(placement.admission_mask.size() * sizeof(std::uint32_t));
         cuda.admission_eligibility = static_cast<const std::uint32_t*>(admission.data);
+        cuda.routed_local          = static_cast<std::uint32_t*>(
+            cuda_storage.alloc_bytes(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)).data);
         cuda.local_partial =
             static_cast<float*>(cuda_storage.alloc_bytes(max_t * kExpertPartialBytes).data);
         cuda.remote_partial =
@@ -190,6 +202,9 @@ struct ExpertHelper::Impl {
         qualify_expert_mailbox(mailbox, cuda_stream, stream);
         execution = std::make_unique<ExpertHelperExecution>(
             mailbox.hip_view(), mailbox.hip_prefill_view(), banks, lanes, round_width, stream);
+        if (primary_flex_slots != 0 && placement.mirror_count != 0) {
+            mirror_staging = std::make_unique<MirrorStaging>();
+        }
         const auto after = device.info();
         const auto used =
             initial.free_bytes > after.free_bytes ? initial.free_bytes - after.free_bytes : 0;
@@ -218,12 +233,13 @@ struct ExpertHelper::Impl {
             mailbox.bytes(), max_t, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
             prefill_tokens);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
-        // slots; only the F3 records of T are admitted, into the flex slots.
+        // slots; the F3 records of T are admitted into the flex slots, and the F3 records of H
+        // (the mirror domain) may be mirrored into flex slots the tail leaves.
         std::fprintf(
             stderr,
             "expert-helper tiers P=%d/%d (%zu/%zu B, %llu routes) H=%d/%d (%zu/%zu B, %llu) "
             "T=%d/%d (%zu/%zu B, %llu) of %llu routes; fixed-slots=%d/%d flex-slots-F3=%zu "
-            "admit-F3=%d full-coverage=%d\n",
+            "admit-F3=%d mirror-domain-F3=%d full-coverage=%d\n",
             placement.primary_counts[0], placement.primary_counts[1], placement.primary_bytes[0],
             placement.primary_bytes[1], static_cast<unsigned long long>(placement.primary_routes),
             placement.helper_counts[0], placement.helper_counts[1], placement.helper_bytes[0],
@@ -231,7 +247,7 @@ struct ExpertHelper::Impl {
             placement.tail_counts[0], placement.tail_counts[1], placement.tail_bytes[0],
             placement.tail_bytes[1], static_cast<unsigned long long>(placement.tail_routes),
             static_cast<unsigned long long>(placement.total_routes), primary.slots[0],
-            primary.slots[1], primary_flex_slots, placement.admission_count,
+            primary.slots[1], primary_flex_slots, placement.admission_count, placement.mirror_count,
             placement.full_coverage);
         const auto toolchain = expert_helper_toolchain();
         std::fprintf(stderr,
@@ -279,7 +295,9 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens,
         throw std::invalid_argument("expert helper CUDA capacity must be in [1,96]");
     }
     const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
-    return 2 * 48 * 16 * sizeof(std::uint32_t) + 2 * aligned(max_tokens * kExpertPartialBytes) +
+    return 2 * 48 * 16 * sizeof(std::uint32_t) +
+           aligned(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)) +
+           2 * aligned(max_tokens * kExpertPartialBytes) +
            aligned(max_tokens * kExpertActivationBytes) +
            2 * aligned(max_tokens * (kExpertMetadataBytes / 2)) +
            aligned(max_tokens * sizeof(std::int32_t)) + aligned(sizeof(std::uint32_t)) +
@@ -320,6 +338,30 @@ void ExpertHelper::finish_upload() {
     std::fprintf(
         stderr, "expert-helper upload records=%zu bytes=%zu record-pass-seconds=%.3f checksum=ok\n",
         upload.records, upload.bytes, upload.elapsed_seconds);
+}
+
+void ExpertHelper::begin_mirror_readback(std::int32_t index) {
+    impl_->require_records();
+    const auto code = static_cast<std::size_t>(index);
+    if (index < 0 || code >= impl_->bank_slots.size() || !impl_->mirror_staging ||
+        (impl_->placement.mirror_mask[code / 32] >> (code % 32) & 1U) == 0) {
+        throw std::logic_error("mirror readback needs an F3 record in the helper bank");
+    }
+    auto& staging = *impl_->mirror_staging;
+    const auto* source =
+        static_cast<const std::byte*>(impl_->records.data()) + impl_->bank_slots[code].offset;
+    hip_copy_to_host(staging.bytes.data(), source, staging.bytes.size(), staging.copy_stream);
+    staging.done.record(staging.copy_stream);
+}
+
+const void* ExpertHelper::mirror_readback(bool wait) {
+    auto& staging = *impl_->mirror_staging;
+    if (wait) {
+        staging.done.synchronize();
+    } else if (!staging.done.ready()) {
+        return nullptr;
+    }
+    return staging.bytes.data();
 }
 
 std::uint64_t ExpertHelper::begin_round(std::uint32_t tokens) {

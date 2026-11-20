@@ -5,7 +5,9 @@
 // (borrowed and returned flex owners, evicted table entries and slot index) after make_room and
 // give_back, including the one-extent spare that give_back keeps free; and the same transitions
 // next to the expert-helper's pinned fixed slots (tail misses with every extent taken back, then
-// refill reservation and publication beside the pinned slots), which never change.
+// refill reservation and publication beside the pinned slots), which never change; and helper
+// mirrors over the extents (preloaded below the tail with no host copy, evicted first by KV
+// reclaims, and counted only while active). The helper-mirrors real test exercises bank refills.
 
 #include "pinned_pools.h"
 #include "runtime/expert_residency.h"
@@ -553,6 +555,174 @@ void test_pinned_extents() {
     device.synchronize_all();
 }
 
+// Helper mirrors over three extents (252 flex slots): records 100 to 103 pinned, the tail records 0
+// to 9 (count 1) and the mirror domain records 200 to 499 (counts 400 down to 101). Warm start puts
+// the tail in the 10 highest flex slots and the 242 hottest mirrors below them. Taking the low
+// extent back evicts only mirrors; taking all three back evicts everything. With the top two
+// returned, refill puts the tail into the highest slots. A counted admit cannot place a mirror
+// even when the gate is open. Taking back another extent closes placement with no resident
+// mirror: the activity is {0, 0} and mirror lookups are no longer counted.
+void test_mirror_extents() {
+    ninfer::DeviceContext device(0);
+    constexpr std::uint32_t kExtent = 244;
+    constexpr std::uint32_t kPages  = 40 + 3 * kExtent;
+    constexpr std::int32_t kFixed   = 4;
+    constexpr std::int32_t kTail    = 10;
+    fn::State state(1, 64, std::int64_t{kPages} * 64, ops::QsaKvFormat::NVFP4G16);
+    fn::KvExpertExtents extents(state.pool(), ops::QsaKvFormat::NVFP4G16, device.stream,
+                                device.copy_stream);
+    const std::vector<ops::MoeExpertCodec> codecs(fn::kRoutedExperts, ops::MoeExpertCodec::F3G32);
+    std::array<std::uint32_t, ops::kMoeExpertMaskWords> eligibility{};
+    eligibility[0] = (1U << kTail) - 1U;
+    const fn::ExpertHostStore store(codecs, std::size_t{256} << 20, eligibility);
+    std::vector<std::byte> record(kF3Bytes, std::byte{0x5a});
+    std::array<std::uint32_t, ops::kMoeExpertMaskWords> mirror_domain{};
+    std::vector<std::uint64_t> calibration(fn::kRoutedExperts, 0);
+    // Zero-count tail entries still take precedence; put one nonzero tail entry first.
+    calibration[0] = 1;
+    for (std::int32_t e = 200; e < 500; ++e) {
+        mirror_domain[static_cast<std::size_t>(e / 32)] |= 1U << (e % 32);
+        calibration[static_cast<std::size_t>(e)] = static_cast<std::uint64_t>(600 - e);
+    }
+    std::vector<std::int32_t> primary_slots(fn::kRoutedExperts, -1);
+    std::iota(primary_slots.begin() + 100, primary_slots.begin() + 100 + kFixed, 0);
+    fn::ExpertSlotPlan plan;
+    plan.slots = {0, kFixed};
+    auto pools = fn::filled_pinned_pools(plan, codecs, primary_slots,
+                                         [&](std::size_t) { return std::span(record); });
+    const auto flex_addresses = extents.flex_addresses();
+    const auto warm_plan =
+        fn::plan_warm_mirrors(eligibility, mirror_domain, calibration, flex_addresses.size());
+    for (const fn::WarmExpertMirror& mirror : warm_plan) {
+        record[0] = static_cast<std::byte>(mirror.code & 0xff);
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): the flex table stores device addresses.
+        void* const slot = reinterpret_cast<void*>(flex_addresses[mirror.flex_slot]);
+        CUDA_CHECK(cudaMemcpy(slot, record.data(), record.size(), cudaMemcpyHostToDevice));
+    }
+    fn::ExpertResidency cache(store, plan, flex_addresses, calibration, device.stream,
+                              {primary_slots, eligibility, &pools, mirror_domain, warm_plan});
+    extents.report_held(cache);
+    const std::int32_t slots = extents.slots_per_extent();
+    const std::int32_t flex  = cache.flex_slots();
+    const auto owners        = [&] {
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        const auto all = download<std::int32_t>(cache.cache().pools[1].owner.data,
+                                                static_cast<std::size_t>(kFixed) +
+                                                    static_cast<std::size_t>(flex));
+        return std::vector<std::int32_t>(all.begin() + kFixed, all.end());
+    };
+    const auto tail_resident = [&] {
+        const auto flex_owners = owners();
+        return std::ranges::count_if(flex_owners,
+                                     [](std::int32_t o) { return o >= 0 && o < kTail; });
+    };
+    const auto activity = [&] {
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        return download<std::int32_t>(cache.mirror_state().activity.data,
+                                      ops::kMoeMirrorActivityEntries);
+    };
+    const auto activity_is = [&](bool open, std::int32_t mirrors) {
+        const auto words = activity();
+        return (words[ops::kMoeMirrorPlacementOpen] != 0) == open &&
+               words[ops::kMoeMirrorSlots] == mirrors &&
+               cache.resident_mirrors(device.stream) == mirrors;
+    };
+    auto start = owners();
+    bool warm  = cache.warm_mirrors() == flex - kTail;
+    for (std::int32_t j = 0; j < flex; ++j) {
+        const std::int32_t rank     = flex - 1 - j;
+        const std::int32_t expected = rank < kTail ? rank : 200 + rank - kTail;
+        warm                        = warm && start[static_cast<std::size_t>(j)] == expected;
+    }
+    expect(warm, "warm start: tail in the highest flex slots, hottest mirrors below");
+    const auto warm_table = download<std::uint64_t>(cache.expert_table().data, fn::kRoutedExperts);
+    const auto warm_address = warm_table[200] & ~std::uint64_t{1};
+    if (warm_address != 0) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
+        const auto bytes =
+            download<std::byte>(reinterpret_cast<const void*>(warm_address), kF3Bytes);
+        record[0] = std::byte{200};
+        expect(bytes == record, "publication preserves preloaded mirror bytes");
+    }
+    expect(cache.resident_mirrors(device.stream) == flex - kTail, "warm mirrors are resident");
+    expect(activity_is(true, flex - kTail), "the activity counts the warm mirrors, gate open");
+
+    extents.make_room(state.pool().free_pages() + 1, cache);
+    expect(extents.lent_extents() == 1 && extents.lent(0), "the low extent goes back first");
+    expect(cache.resident_mirrors(device.stream) == flex - kTail - slots &&
+               tail_resident() == kTail,
+           "a KV reclaim of the low extent evicts mirrors only");
+    expect(activity_is(true, flex - kTail - slots), "the reclaim counts its mirrors out");
+    extents.make_room(kPages, cache);
+    expect(cache.resident_mirrors(device.stream) == 0 && tail_resident() == 0,
+           "taking every extent back evicts mirrors and tail");
+    expect(activity_is(false, 0), "with every extent lent the mirrors are inactive");
+    const auto host    = store.device_addresses();
+    const auto evicted = download<std::uint64_t>(cache.expert_table().data, fn::kRoutedExperts);
+    expect(std::equal(evicted.begin() + 200, evicted.begin() + 500, host.begin() + 200),
+           "evicted mirrors restore the codec-only sentinel, not a host address");
+
+    extents.give_back(cache);
+    expect(extents.lent_extents() == 1 && extents.lent(0), "the top two extents return");
+    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+        device.synchronize_all();
+    }
+    expect(tail_resident() == kTail && cache.resident_mirrors(device.stream) == 0,
+           "returned extents refill the tail, and mirrors need live counts");
+    expect(activity_is(true, 0), "two returned extents reopen placement");
+
+    // Two counted decode admits of ten mirror records from `first` (and tail record 0, resident).
+    std::array<std::int32_t, 2 * ops::kMoeTopK> ids{};
+    ninfer::DeviceBuffer routes_storage(sizeof(ids));
+    const auto route_mirrors = [&](std::int32_t first) {
+        std::iota(ids.begin(), ids.begin() + ops::kMoeTopK, first);
+        std::fill(ids.begin() + ops::kMoeTopK, ids.end(), 0);
+        routes_storage.copy_from_host(ids.data(), sizeof(ids));
+    };
+    route_mirrors(300);
+    const ninfer::Tensor routes(routes_storage.p, ninfer::DType::I32, {ops::kMoeTopK, 2});
+    ninfer::DeviceBuffer mask_storage(sizeof(eligibility));
+    mask_storage.copy_from_host(eligibility.data(), sizeof(eligibility));
+    const ninfer::Tensor mask(mask_storage.p, ninfer::DType::I32, {ops::kMoeExpertMaskWords});
+    ninfer::DeviceBuffer sums(2 * sizeof(std::int64_t));
+    sums.fill(0);
+    const ops::MoeCacheMirrors counted{.state    = cache.mirror_state(),
+                                       .lookups  = ops::MoeMirrorLookups::Counted,
+                                       .counters = ninfer::Tensor(sums.p, ninfer::DType::I64, {2})};
+    auto table                = cache.expert_table();
+    auto fills                = cache.fill_table();
+    const auto counted_rounds = [&] {
+        for (int round = 0; round < 2; ++round) {
+            ops::moe_expert_cache_admit(routes, table, cache.host_table(), fills, cache.cache(), 0,
+                                        ops::MoeCacheAdmission::EveryMiss, device.stream, nullptr,
+                                        &mask, nullptr, &counted);
+            ops::moe_expert_cache_commit(table, fills, 0, device.stream);
+            cache.note_decode_round();
+        }
+    };
+    counted_rounds();
+    const auto demand = download<std::uint64_t>(table.data, fn::kRoutedExperts);
+    expect(std::equal(demand.begin() + 300, demand.begin() + 310, host.begin() + 300),
+           "demand never admits a mirror record");
+    expect(download<std::int64_t>(sums.p, 2) == std::vector<std::int64_t>{20, 0},
+           "counted mirror lookups, none resident");
+    extents.make_room(state.pool().free_pages() + 1, cache);
+    expect(extents.lent_extents() == 2 && tail_resident() == kTail,
+           "reclaiming the lower extent preserves the tail in the top extent");
+    expect(activity_is(false, 0), "a closed gate without mirrors leaves them inactive");
+    device.synchronize_all();
+    route_mirrors(320);
+    counted_rounds();
+    expect(download<std::int64_t>(sums.p, 2) == std::vector<std::int64_t>{20, 0},
+           "inactive mirrors count no lookup");
+    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+        device.synchronize_all();
+    }
+    expect(cache.resident_mirrors(device.stream) == 0 && tail_resident() == kTail,
+           "with less than an extent beyond the tail's demand, refill places no mirror");
+    device.synchronize_all();
+}
+
 } // namespace
 
 int main() {
@@ -563,6 +733,7 @@ int main() {
         test_idle_reclaim_refill();
         test_borrow_restarts_refill();
         test_pinned_extents();
+        test_mirror_extents();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

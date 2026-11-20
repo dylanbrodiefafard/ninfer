@@ -108,6 +108,11 @@ public:
     // only extent again.
     void give_back(ExpertResidency& cache);
 
+    // Tells the cache the flex slots it holds and one extent's slots, the mirrors' margin
+    // (ExpertResidency::set_flex_held). make_room and give_back report after every change; the
+    // owner reports once when both objects exist.
+    void report_held(ExpertResidency& cache) const;
+
     // Joins the event's previous record, including detached host-image copies, into the copy
     // stream, then records its final use of a lane's pages and images. The caller owns the
     // nonnull event and preserves it through the corresponding wait. These

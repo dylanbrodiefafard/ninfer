@@ -97,6 +97,7 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
     result.local_eligibility.assign(kEntries / 32, ~std::uint32_t{0});
     result.primary_mask.assign(kEntries / 32, 0);
     result.admission_mask.assign(kEntries / 32, 0);
+    result.mirror_mask.assign(kEntries / 32, 0);
     result.primary_slot.assign(kEntries, -1);
     std::array<std::vector<std::size_t>, 2> by_codec;
     for (std::size_t i = 0; i < kEntries; ++i) {
@@ -154,6 +155,10 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
         }
         left -= bytes;
         result.local_eligibility[i / 32] &= ~(std::uint32_t{1} << (i % 32));
+        if (codecs[i] == ops::MoeExpertCodec::F3G32) {
+            result.mirror_mask[i / 32] |= std::uint32_t{1} << (i % 32);
+            ++result.mirror_count;
+        }
         ++result.helper_counts[tag];
         --result.remaining_counts[tag];
         result.helper_bytes[tag] += bytes;

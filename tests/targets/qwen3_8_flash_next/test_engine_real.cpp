@@ -180,6 +180,10 @@ void flex_refill_parity(const Inputs& inputs) {
         options.context_tokens     = 32768;
         options.kv_capacity_tokens = (40 + 2 * 244) * 64;
         options.lanes              = 2;
+        options.expert_helper_pci  = inputs.expert_helper_pci;
+        // With a helper, leave a real admitted tail even at this small KV capacity. After
+        // reclaim only one extent returns: its slots are needed by the tail, not mirrors.
+        if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
         fn::Program program(model, options, device);
         const auto lane   = program.open_lane(33 * 64, fn::LaneSampling{}).value();
         const auto filler = program.open_lane((40 + 2 * 244 - 33) * 64, fn::LaneSampling{}).value();
@@ -898,7 +902,9 @@ void idle_headroom_suite(const Inputs& inputs) {
         auto options                  = engine_options(inputs, 3, 4096, kPoolTokens);
         options.kv_ram_capacity_bytes = std::size_t{512} << 20;
         options.kv_idle_timeout       = 1;
-        options.kv_idle_headroom      = 0;
+        // The smaller helper tail need not demand all five extents. In that mode require the
+        // same lendable region through explicit headroom rather than depending on placement.
+        options.kv_idle_headroom = inputs.expert_helper_pci ? kRegionTokens : 0;
         return std::make_unique<ninfer::Engine>(options);
     };
     const auto settle = [](ninfer::Engine& engine, std::chrono::seconds window) {
@@ -910,8 +916,9 @@ void idle_headroom_suite(const Inputs& inputs) {
         // lendable: every timer expires, yet no lane is captured or released.
         const auto engine = make_engine();
         const auto memory = engine->memory_summary();
-        require(memory.expert_flex_region_extents == 5 && memory.expert_flex_demand_extents == 5,
-                "idle-headroom suite needs the flex demand to cover its five-extent region");
+        require(memory.expert_flex_region_extents == 5 &&
+                    (inputs.expert_helper_pci || memory.expert_flex_demand_extents == 5),
+                "idle-headroom suite needs demand plus headroom to cover its five-extent region");
         for (std::uint32_t seed = 281; seed < 284; ++seed) {
             (void)reusable(*engine, prompt_tokens(512, seed));
         }
@@ -1714,6 +1721,96 @@ void engine_suite(const Inputs& inputs) {
     cross_batch_teacher_forcing(inputs, observations);
 }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// A real startup and controlled refill: seed one live frequency after KV has evicted every
+// warm mirror, so copy timing cannot change the identity of the selected bank record.
+void helper_mirrors(const Inputs& inputs, std::string_view pci) {
+    constexpr std::int32_t kCapacity = 800000;
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::ProgramOptions options;
+    options.ngram_table        = inputs.ngram_table;
+    options.context_tokens     = kCapacity;
+    options.kv_capacity_tokens = kCapacity;
+    options.expert_helper_pci  = ninfer::normalize_helper_pci(pci);
+    fn::Program program(model, options, device);
+    auto& cache     = program.experts();
+    const auto warm = program.verify_helper_mirrors();
+    require(warm > 0 && warm == cache.warm_mirrors(), "every warm stream copy must match its bank");
+
+    const auto activity = [&] {
+        std::array<std::int32_t, ninfer::ops::kMoeMirrorActivityEntries> words{};
+        const auto view = cache.mirror_state().activity;
+        CUDA_CHECK(cudaMemcpyAsync(words.data(), view.data, sizeof(words), cudaMemcpyDeviceToHost,
+                                   device.stream));
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        return words;
+    };
+    const auto occupy_all = [&] {
+        const auto lane = program.open_lane(kCapacity, fn::LaneSampling{});
+        require(lane.has_value(), "qualification lane must reclaim all extents");
+        require(activity() == decltype(activity()){} && cache.resident_mirrors(device.stream) == 0,
+                "reclaim must clear both the gate and the mirror count");
+        return *lane;
+    };
+    const auto drain = [&] {
+        const auto deadline = Clock::now() + std::chrono::seconds(30);
+        while (program.service_expert_refill(true)) {
+            require(Clock::now() < deadline, "background refill did not quiesce");
+            device.synchronize_all();
+        }
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    };
+    program.close_lane(occupy_all());
+    drain(); // Return the tail first; the live counts are still zero.
+    require(activity() == decltype(activity()){1, 0}, "return must reopen mirror placement");
+    const auto domain = cache.mirror_state().domain;
+    std::vector<std::uint32_t> mask(static_cast<std::size_t>(fn::kExpertLayers) *
+                                    ninfer::ops::kMoeExpertMaskWords);
+    CUDA_CHECK(cudaMemcpy(mask.data(), domain.data, mask.size() * sizeof(std::uint32_t),
+                          cudaMemcpyDeviceToHost));
+    const auto word = std::ranges::find_if(mask, [](std::uint32_t bits) { return bits != 0; });
+    require(word != mask.end(), "qualification requires an F3 bank record");
+    std::int32_t bit = 0;
+    while ((*word >> bit & 1U) == 0) { ++bit; }
+    const auto code       = (word - mask.begin()) * 32 + bit;
+    const auto* host      = static_cast<const std::uint64_t*>(cache.host_table().data) + code;
+    const auto* expert    = static_cast<const std::uint64_t*>(cache.expert_table().data) + code;
+    const auto read_entry = [](const std::uint64_t* entry) {
+        std::uint64_t tagged = 0;
+        CUDA_CHECK(cudaMemcpy(&tagged, entry, sizeof(tagged), cudaMemcpyDeviceToHost));
+        return tagged;
+    };
+    require(read_entry(host) == 1 && read_entry(expert) == 1, "no retained host copy for H");
+    auto* count            = static_cast<std::int32_t*>(cache.cache().frequency.counts.data) + code;
+    const std::int32_t hot = fn::kMirrorAdmitCount;
+    CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
+    cache.note_decode_round();
+    require(program.service_expert_refill(true), "live count must start a refill");
+    require(activity() == decltype(activity()){1, 1} && read_entry(expert) == 1,
+            "reservation must count exactly but remain unpublished");
+    drain();
+    require(activity() == decltype(activity()){1, 1} && read_entry(expert) != 1 &&
+                program.verify_helper_mirrors() == 1,
+            "refilled bytes and resident slot must match the bank");
+
+    // Interrupt a second reservation with KV reclaim, before the scheduler starts its HIP leg.
+    program.close_lane(occupy_all());
+    const std::int32_t zero = 0;
+    CUDA_CHECK(cudaMemcpy(count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+    drain();
+    CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
+    cache.note_decode_round();
+    require(program.service_expert_refill(true), "second reservation must start");
+    const auto reclaimed = occupy_all();
+    require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
+            "a pending bank refill must not publish after a KV reclaim");
+    program.close_lane(reclaimed);
+    std::cout << "helper mirrors: " << warm << " exact warm copies, exact refill and reclaim: ok\n";
+}
+#endif
+
 // The public helper startup/teardown smoke uses one fixed placement and identical geometry
 // across both requests. It does not compare different arithmetic profiles or claim model parity.
 void helper_smoke(const Inputs& inputs, std::string_view pci) {
@@ -1776,8 +1873,19 @@ void helper_smoke(const Inputs& inputs, std::string_view pci) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const Inputs inputs{.artifact    = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS"),
-                        .ngram_table = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE")};
+    Inputs inputs{.artifact    = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS"),
+                  .ngram_table = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE")};
+    // Explicit opt-in keeps existing suites helper-off by default, including on dual test hosts.
+    if (argc >= 2 && std::string_view(argv[1]) == "--with-helper") {
+        const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+        if (pci == nullptr || *pci == '\0') {
+            std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+            return 77;
+        }
+        inputs.expert_helper_pci = ninfer::normalize_helper_pci(pci);
+        --argc;
+        ++argv;
+    }
     if (inputs.artifact == nullptr || *inputs.artifact == '\0' || inputs.ngram_table == nullptr ||
         *inputs.ngram_table == '\0') {
         std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS and "
@@ -1786,6 +1894,17 @@ int main(int argc, char** argv) {
     }
     try {
         const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (mode == "--helper-mirrors") {
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_mirrors(inputs, pci);
+            return 0;
+        }
+#endif
         if (mode == "--helper-smoke") {
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {
@@ -1854,7 +1973,8 @@ int main(int argc, char** argv) {
         } else {
             std::cerr
                 << "usage: " << argv[0]
-                << " [--helper-smoke|--program-parity|--reuse-parity|--verify-parity|"
+                << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
+                   "--reuse-parity|--verify-parity|"
                    "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
                    "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"

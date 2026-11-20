@@ -39,13 +39,15 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 
 // What the startup record pass leaves: the pinned host store the 5090 reads through mapped memory
-// and, with an expert helper, its pinned fixed-slot pools filled with P (empty otherwise). Without
+// and, with a helper, its fixed pools filled with P and the H mirrors filled in the KV pool.
+// Without
 // a helper `shared` is the model's shared full store (`tail` is empty); with one the Program owns
 // `tail`, a store of only the tail records neither GPU holds, and `shared` is null.
 struct ExpertRecords {
     std::optional<ExpertHostStore> tail;
     const ExpertHostStore* shared = nullptr;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> pinned_pools;
+    std::vector<WarmExpertMirror> warm_mirrors;
 
     [[nodiscard]] ExpertHostStore& store() { return *tail; }
 
@@ -305,6 +307,12 @@ public:
 
     [[nodiscard]] ExpertResidency& experts() noexcept { return residency_; }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Qualification only: at a settled boundary compare every resident mirror to its master.
+    // Joins pending refills and returns the number of exact comparisons; throws on mismatch.
+    [[nodiscard]] std::int32_t verify_helper_mirrors();
+#endif
+
     [[nodiscard]] const KvExpertExtents& extents() const noexcept { return extents_; }
 
     // The expert cache's demand for flex slots, in the KV extents that would hold them. Static
@@ -325,6 +333,11 @@ private:
     // Runs only under exclusive Program ownership after the round transaction has settled.
     // Forced writes serve startup and destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Destruction diagnostic: lifetime decode lookups by tier and the share mirrors moved from
+    // the helper to the 5090. Synchronizes the stream; CUDA failures propagate.
+    void report_helper_routes();
+#endif
 
     enum class LanePhase : std::uint8_t { Closed, Prompt, Decoding };
 

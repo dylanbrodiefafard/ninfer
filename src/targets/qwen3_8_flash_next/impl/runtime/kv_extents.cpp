@@ -100,14 +100,15 @@ void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
     bool borrowed = false;
     for (std::size_t x = 0; x < lent_.size() && pool_.free_pages() < pages; ++x) {
         if (lent_[x]) { continue; }
-        // A refill reserves an unpublished slot. Join only its bounded copy before borrow
-        // changes that reservation or KV overwrites its bytes; no host synchronization.
+        // Join the reservation before borrow changes its owner or KV overwrites its bytes.
+        // A tail refill only needs a stream dependency; a mirror may still need its HIP leg.
         cache.join_refill(stream_);
-        Tensor expert_table = cache.expert_table();
-        ops::moe_expert_cache_borrow(expert_table, cache.host_table(), cache.cache(), kFlexCodec,
-                                     ops::MoeCacheSlotRegion::Flex,
-                                     static_cast<std::int32_t>(x) * slots_per_extent_,
-                                     slots_per_extent_, stream_);
+        Tensor expert_table               = cache.expert_table();
+        const ops::MoeMirrorState mirrors = cache.mirror_state();
+        ops::moe_expert_cache_borrow(
+            expert_table, cache.host_table(), cache.cache(), kFlexCodec,
+            ops::MoeCacheSlotRegion::Flex, static_cast<std::int32_t>(x) * slots_per_extent_,
+            slots_per_extent_, stream_, mirrors.domain.data != nullptr ? &mirrors : nullptr);
         pool_.restore_pages(extent_first_page(x), extent_pages_);
         lent_[x] = true;
         borrowed = true;
@@ -118,6 +119,12 @@ void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
     if (borrowed && std::ranges::any_of(lent_, [](bool lent) { return !lent; })) {
         cache.request_refill();
     }
+    if (borrowed) { report_held(cache); }
+}
+
+void KvExpertExtents::report_held(ExpertResidency& cache) const {
+    cache.set_flex_held((extents() - lent_extents()) * slots_per_extent_, slots_per_extent_,
+                        stream_);
 }
 
 void KvExpertExtents::record_tier_copy(cudaEvent_t done) const {
@@ -140,6 +147,7 @@ void KvExpertExtents::give_back(ExpertResidency& cache) {
         lent_[x] = false;
         cache.request_refill();
     }
+    report_held(cache);
 }
 
 } // namespace ninfer::targets::qwen3_8_flash_next

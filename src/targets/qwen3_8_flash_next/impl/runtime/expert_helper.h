@@ -23,11 +23,15 @@ struct ExpertHelperMemory {
 
 struct ExpertHelperCudaView {
     ExpertMailboxView mailbox;
-    // Layer-major U32[48,16] device bitsets. local_eligibility is P union T and selects the routes
-    // the 5090 computes; admission_eligibility is the F3 records of T, the only records its cache
-    // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped).
+    // Layer-major U32[48,16] device bitsets. local_eligibility is P union T, the routes the 5090
+    // always computes; admission_eligibility is the F3 records of T, the only records its cache
+    // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped). The
+    // mirror domain, the F3 records of H, belongs to the cache (ExpertResidency::mirror_state).
     const std::uint32_t* local_eligibility;
     const std::uint32_t* admission_eligibility;
+    // U32[16]: the current layer's routed local set, P union T union the resident mirrors, that
+    // moe_expert_partition writes and moe_experts_local_partial reads (stream ordered per layer).
+    std::uint32_t* routed_local;
     float* local_partial;
     float* remote_partial;
     // Prefill link panels, all for `prefill_tokens` columns. The sub-chunk's activation codes and
@@ -89,6 +93,11 @@ public:
     // every helper-owned record was queued.
     void upload_record(std::int32_t index, std::span<const std::byte> bytes);
     void finish_upload();
+    // One immutable F3 record from the bank on a separate HIP copy stream. The readback returns
+    // the dual-pinned host address, or null while pending when wait is false. Callers must not
+    // start another readback until every consumer of the staging bytes is finished.
+    void begin_mirror_readback(std::int32_t index);
+    [[nodiscard]] const void* mirror_readback(bool wait);
     // No CPU per-layer work. begin launches the pre-instantiated 48-layer HIP graph before CUDA A.
     // finish joins both streams and reports any first error before callers may license output.
     [[nodiscard]] std::uint64_t begin_round(std::uint32_t tokens);

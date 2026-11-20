@@ -301,8 +301,13 @@ cause. The dual-card container script sets both.
 
 The helper owns immutable resident experts chosen from the compiled CALIB profile and computes
 them in decode, verification and prefill; prefill sends it the routed-expert activations in the
-`--expert-prefill-activation` form (BF16 rows by default). KV/cache pressure changes primary
-residency, never helper ownership.
+`--expert-prefill-activation` form (BF16 rows by default). Idle KV extents that the primary's tail
+cache does not need hold mirrors (copies) of helper F3 experts, refilled from live decode counts
+while the cache holds at least an extent beyond the tail's needs, and displaced by tail records
+unless more than ten times hotter; a decode/verification route of a
+mirrored expert runs on the RTX 5090 instead. Mirrors are the first flex records KV takes back, so
+they vanish as the KV pool fills. KV/cache pressure changes primary residency, never helper
+ownership.
 `--expert-route-profile PATH` writes statistics and is **not** a helper placement input flag.
 There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
 cross-device nonce before readiness; missing/unsupported devices, allocation, registration or
@@ -312,8 +317,9 @@ round/Engine rather than licensing results or retrying on CUDA.
 Host overhead includes 32 MiB upload staging (released after upload) and up to about 34 MiB of
 mailboxes. Helper memory is reported separately; its CUDA panels are already included in
 workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
-5090. The local/remote FP32 join changes reduction association before the BF16 MoE boundary;
-bitwise equivalence across modes is not promised. Helper inference and speed qualification are
+5090. The local/remote FP32 join changes reduction association before the BF16 MoE boundary, and
+which experts run locally depends on the current mirrors; bitwise equivalence across modes, or
+between helper runs with different mirrors, is not promised. Helper inference and speed qualification are
 pending; this flag is experimental, not a recommendation or a qualified performance result.
 
 ## Context and memory
@@ -345,7 +351,9 @@ its routed experts in pinned host memory (about 50 GB; a load needs at least 70 
 RAM) behind a VRAM expert cache, and requires `--ngram-table`. With `--expert-helper-pci` the host
 keeps only the tail records neither GPU holds (about 6 GB at `--kv-capacity 800000`, more as the
 capacity grows), so that load needs the tail plus `--kv-ram-capacity` and about 5 GB of other host
-state instead of 70 GB. Its KV pool is the QSA attention state of all requests: `--kv-dtype nvfp4` (default, about 11.4 KiB per token) or `bf16` (about
+state instead of 70 GB. Mirrors in spare GPU slots add no records to the host store; one reusable
+2 MB staging buffer serves refills from the helper bank. The KV pool is the QSA attention state
+of all requests: `--kv-dtype nvfp4` (default, about 11.4 KiB per token) or `bf16` (about
 28.6 KiB); `--kv-capacity N` shares N tokens among the lanes and `auto` reserves
 `--max-concurrency` × `--max-context` tokens. The expert cache takes every byte left after the
 weights, that pool, the Program's activations and workspace and a 1 GiB reserve (prefill
@@ -355,9 +363,11 @@ NVFP4 pages (15,616 tokens, 84 expert records) or 122 BF16 pages, and takes an e
 request maps its pages, so an `auto` pool sized for every lane's whole context costs the cache only
 what requests actually reserve. Allocation, growth and tier restores take the lowest free page IDs;
 active pages are never compacted. Returned flex slots refill one record at a time from live cache
-frequencies at settled round boundaries, hottest into the highest empty flex slot. Copies yield to
-prefill and the latest decode/verification round's local demand misses: a nonzero miss count
-blocks new refill copies. Their addresses become visible only after completion. Serve prints both parts on its KV capacity line as
+frequencies at settled round boundaries, hottest into the highest empty flex slot (with the expert
+helper, tail records first; helper mirrors take the lowest empty slots or replace a colder
+mirror). New reservations yield to prefill and the latest decode/verification round's local
+demand misses: a nonzero miss count blocks new refills. Their addresses become visible only
+after the transfer completes. Serve prints both parts on its KV capacity line as
 `expert-cache=<own slots>+kv-lendable=<lendable pool bytes>`, the CLI as `gpu expert cache`. A prompt is processed in 16,384-token super-chunks of `--prefill-chunk`-token
 steps; the super-chunk is the unit between which other requests decode and a short prompt may
 start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared

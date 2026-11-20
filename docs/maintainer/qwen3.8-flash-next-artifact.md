@@ -367,10 +367,11 @@ extra or mismatched objects.
   after its placement is final, with the sequential direct-I/O stream. Without the expert helper
   each record is copied into the device-mapped pinned host store (`ExpertHostStore`) and
   addressed through the per-layer device expert tables. With it, the Program's placement sends a
-  P record straight into its fixed slot of the 5090, an H record to the R9700's bank and only a
-  T record into the store, so the host holds the tail alone (the store's address for any other
-  record is 0 with the codec tag, and no Op reads through it) and startup never holds the full
-  50.3 GB. Each layer's shared-expert record and its multipliers stay in device memory, as
+  P record straight into its fixed slot of the 5090, an H record to the R9700's bank (and to a
+  5090 flex slot if selected for a warm mirror), and only a T record into the store. The store's
+  address for any other record is 0 with the codec tag, and no Op reads through it. Startup
+  never holds the full 50.3 GB. Later mirror refills use the R9700 bank rather than the store;
+  see [Mirrors of helper records](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots). Each layer's shared-expert record and its multipliers stay in device memory, as
   `moe_experts` `shared_record` and `shared_matrix_scales`.
 - The n-gram hash constants are read on the host (`LoadedModel::ngram_constants`) for comparison
   with the table header; every other tensor is device-resident.
