@@ -758,10 +758,11 @@ __device__ __forceinline__ void with_column_blocks(int count, Body&& body) {
 // One work item: job job_index (up to C assignments of one expert) and the RW 32-row tiles of tile
 // group tile_group, on a CTA of KW * RW warps (P::kThreads). A deferred job reads its record at
 // deferred[expert] with the codec of its table entry. Dynamic shared memory: kBuffers activation
-// stages of C slots x KW chunks x 256 (A16) or 128 (A8) bytes (reused after the K loop as the FP32
-// reduction buffer [KW][C][RW*32 + 4]), the column table (C ints of source rows, -1 for an empty
-// slot), then the slot table read by the epilogue: for A8 the C activation row scales, for Down
-// the C sorted assignments and their weights (zero for an empty slot). Thread `slot`
+// stages of C slots x KW chunks x 256 (A16) or 128 (A8) bytes (reused after the K loop, except by
+// KW = 1 Down plans, as the FP32 reduction buffer [KW][C][RW*32 + 4]), the column table (C ints of
+// source rows, -1 for an empty slot), then the slot table read by the epilogue: for A8 the C
+// activation row scales, for Down the C sorted assignments and their weights (zero for an empty
+// slot). Thread `slot`
 // (C <= P::kThreads) loads its slot's table entries into registers before the K loop and stores
 // them after it, so their global latency overlaps the K loop. Barriers: after the column table,
 // one per stage, after the slot table, and unless the item stores directly one more after the

@@ -46,7 +46,7 @@ static_assert(kMoeF3RecordBytes == 1996800 && kMoeNvfp4RecordBytes == 2764800);
  * shared expert's) is computed in FP32. A call of at most kMoeFp32ContributionMaxTokens tokens, the
  * decode and verification band of twelve lanes of four columns (every expert-helper round), keeps
  * it in FP32. A wider call, a prefill sub-chunk, stores it rounded once to BF16 (round to nearest
- * even; relative error at most 2^-9, about 1.5e-3 relative RMS per contribution). Either way a
+ * even; relative error at most 2^-8, about 1.5e-3 relative RMS per contribution). Either way a
  * token's contributions are summed in FP32 in slot order, so a token's output depends only on its
  * own inputs. The Ops' FP64-oracle criteria cover both storages unchanged.
  */
