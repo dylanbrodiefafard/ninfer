@@ -32,10 +32,10 @@ mailboxes and failure drains. Prefill runs on both cards (below); shared experts
 and continuation formats do not change. Helper memory is reported separately from CUDA KV/cache.
 
 In helper mode the primary's fixed expert slots hold the pinned hot set P (written once, never
-evicted), its flex slots hold the F3 tail records that admission and refill place and, in the flex
-capacity the tail leaves, mirrors of helper-owned F3 records that refill places from live
-decode/verification counts and KV reclaims evict first; decode/verification routes of a resident
-mirror run on the 5090. Prefill keeps the static split and streams no windows
+evicted). F3 tail records and mirrors of helper-owned F3 records share flex slots by weighted
+value at warm start and during refill. KV reclaims low extents first, regardless of class;
+decode/verification routes of a resident mirror run on the 5090. Prefill keeps the static split
+and streams no windows
 ([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement),
 [mirrors](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots)).
 

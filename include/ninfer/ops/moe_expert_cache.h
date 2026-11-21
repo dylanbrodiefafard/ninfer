@@ -156,7 +156,7 @@ inline constexpr std::int32_t kMoeMirrorActivityEntries = 2;
  *            layer intersects it (precondition), so every routed record is in at most one domain.
  *   activity I32 [2], contiguous:
  *            activity[kMoeMirrorPlacementOpen] is nonzero while the caller lets refill place
- *            mirrors (MoeRefillMirrorPlacement::Candidates). Only the caller writes it, between
+ *            mirrors. Only the caller writes it, between
  *            Op calls in stream order; the Ops only read it.
  *            activity[kMoeMirrorSlots] = S, the slots whose owner is a mirror record plus the slot
  *            of a pending refill reservation of one. The Ops keep S exact whenever they receive
@@ -186,17 +186,16 @@ struct MoeMirrorState {
  *            the routed mirror records of the call and counters[1] += those of them resident in a
  *            slot (the mirror hits), modulo 2^64. Requires counted lookups.
  *   primary_weight W in [1, kMoeCacheMaxPrimaryWeight]: the benefit of one use of a resident
- *            primary (eligible) record relative to one use of a mirror. A primary record takes a
- *            mirror's slot only when W times its count is at least the mirror's count (admit and
- *            refill alike); a mirror never takes a primary record's slot, and a mirror used more
- *            than W times as often as a primary record outlives it.
+ *            primary (eligible) record relative to one use of a mirror. The values of primary
+ *            and mirror records are W times their count and their count, respectively.
  *
  * Effects on moe_expert_cache_admit, with V = R intersected with row `layer` of domain (the
  * call's routed mirror records, taken before eligibility filtering): the slot of every v in V is
  * protected like the slot of a routed eligible expert; every other mirror-held slot is a CLOCK
  * candidate, with the weighted filter below. Hits never raise a mirror's reference counter
  * (V is outside U), so CLOCK reaches unreferenced mirrors before referenced eligible records. When
- * the CLOCK victim of miss u holds a mirror o, u is admitted only when W * counts[u] >= counts[o]
+ * the CLOCK victim of miss u holds a mirror o, u is admitted only when
+ * W * counts[u] > counts[o] + kMoeCacheReplacementMargin
  * (counts after step 2; this replaces the FrequencyFilter comparison for that pair, under either
  * admission, and requires the frequency state); otherwise slot s is left unchanged and the hand
  * stays advanced, as for a filtered miss. With counted lookups, frequency step 2 also counts every
@@ -221,6 +220,9 @@ struct MoeCacheMirrors {
 // Largest MoeCacheMirrors / MoeRefillMirrors primary_weight; weighted counts are compared in 64
 // bits.
 inline constexpr std::int32_t kMoeCacheMaxPrimaryWeight = 1024;
+// Leave a one-unit deadband in weighted count space to avoid replacing on ties or a one-unit
+// advantage. Refill applies this to all its swaps; demand applies it only to mirror victims.
+inline constexpr std::int32_t kMoeCacheReplacementMargin = 1;
 
 /** Which misses moe_expert_cache_admit admits into the pools. */
 enum class MoeCacheAdmission : std::uint8_t {
@@ -349,28 +351,16 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
                             Tensor* route_counts           = nullptr,
                             const MoeCacheMirrors* mirrors = nullptr);
 
-/** Whether moe_expert_cache_refill_select may place mirror records (MoeRefillMirrors). */
-enum class MoeRefillMirrorPlacement : std::uint8_t {
-    // Mirror records with the minimum count are candidates.
-    Candidates,
-    // No mirror record is a candidate: mirror-held slots only rank as slots a primary candidate
-    // may take.
-    DisplaceOnly,
-};
-
 /**
- * The mirrors of moe_expert_cache_refill_select: the cache's MoeMirrorState (its domain disjoint
- * from the refill's eligible bitset; select maintains activity[kMoeMirrorSlots] and ignores
- * activity[kMoeMirrorPlacementOpen], since placement says whether it may place mirrors),
- * primary_weight as in MoeCacheMirrors, whether mirror records are candidates, and min_count >= 1,
- * the live frequency count a nonresident mirror record needs to be one (2 admits a record on its
- * second counted lookup since the counts were last halved).
+ * Refill's mirror state, with domain disjoint from eligible. Select reads the placement gate
+ * and maintains the mirror-slot count. primary_weight is as in MoeCacheMirrors; min_count >= 1
+ * is the live frequency a nonresident mirror needs to be a candidate (2 is the second counted
+ * lookup since the counts were last halved).
  */
 struct MoeRefillMirrors {
     MoeMirrorState state;
-    MoeRefillMirrorPlacement placement = MoeRefillMirrorPlacement::Candidates;
-    std::int32_t min_count             = 1;
-    std::int32_t primary_weight        = 1;
+    std::int32_t min_count      = 1;
+    std::int32_t primary_weight = 1;
 };
 
 /**
@@ -381,23 +371,16 @@ struct MoeRefillMirrors {
  * slot_index is -1; counts are the live frequency counts. Candidates come in two classes:
  *
  *   primary: the F3 records in eligible (all records without eligible), any count;
- *   mirror:  with mirrors placed as Candidates, the F3 records of the mirror domain whose count is
- *            >= min_count.
+ *   mirror:  with placement open, the F3 records of the mirror domain with count >= min_count.
  *
- * Let p be the primary candidate with the greatest count and m the mirror candidate with the
- * greatest count (ties to the lower layer-major code), when they exist. A mirror never takes a
- * primary record's slot: mirrors use only the flex capacity the primary domain leaves. The
- * selected record c and its slot:
- *
- *   1. an empty flex slot (owner -1) exists: c = p into the highest one, otherwise c = m into the
- *      lowest one, so mirrors gather in the low slots, which KvExpertExtents takes back first, and
- *      primary records in the high slots;
- *   2. otherwise, with mirrors, the flex slot holding the coldest mirror record (owner o >= 0 in
- *      the domain with the smallest count, ties to the lower slot): c = p when W * counts[p] >=
- *      counts[o] (W = primary_weight; a tie goes to the primary record), otherwise c = m when
- *      counts[m] > counts[o]. That owner is evicted: expert_ptr[o] = host_ptr[o],
- *      slot_index[o] = -1 and activity[kMoeMirrorSlots] -= 1;
- *   3. otherwise no record and no slot.
+ * Primary value is primary_weight * count; mirror value is count (compared in I64). Pick the
+ * greatest-value candidate (ties to primary, then lower layer-major code). Place it into the
+ * highest empty flex slot if one exists. Otherwise, with mirrors, pick the occupied flex slot
+ * of least value (ties to lower slot); only mirror owners are considered when placement is
+ * closed. Replace its owner only if the candidate exceeds its value by more than
+ * kMoeCacheReplacementMargin. Eviction restores expert_ptr[o] = host_ptr[o] and
+ * slot_index[o] = -1, and decrements activity[kMoeMirrorSlots] if o was a mirror. With no
+ * suitable candidate or slot, do not reserve anything.
  *
  * Without a candidate or slot, state = {-1,-1}; otherwise state = {code,slot}, owner[slot] = -2
  * and referenced[slot] = 0, and a selected mirror record adds 1 to activity[kMoeMirrorSlots]
@@ -420,7 +403,7 @@ struct MoeRefillMirrors {
  * caller that must settle the reservation before that copy can run. When state names a record
  * of mirrors.domain, owner[slot] = kMoeCacheEmptySlot, referenced[slot] = 0,
  * activity[kMoeMirrorSlots] -= 1 and state becomes {-1,-1}; otherwise nothing changes, so a
- * primary reservation (whose fill follows select on the device) is left for publish. A mirror
+ * primary reservation (whose fill follows select on the device) is left for publish. An owner
  * that select evicted to make room stays evicted. Release follows select in stream order, and no
  * copy into the slot may be pending or follow it.
  *
@@ -428,7 +411,7 @@ struct MoeRefillMirrors {
  * contiguous I32 [2]; source, destination contiguous I64 [512]; optional eligible contiguous I32
  * [16,L] holding U32 bits; mirrors requires eligible. All operands and pool metadata are pairwise
  * disjoint. Select requires settled demand fills, no outstanding refill reservation, no pending
- * reader of any flex slot's record (an evicted mirror's slot is rewritten by the copy), and
+ * reader of any flex slot's record (an evicted owner's slot is rewritten by the copy), and
  * consistent cache state; publish requires the reservation still protected (owner -2) and its
  * copy complete. No borrow/return touches that slot between select and publish. Other demand
  * admissions may run between them. All views and slot addresses stay stable. Exact; no

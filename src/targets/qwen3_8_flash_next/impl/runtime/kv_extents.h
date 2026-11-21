@@ -97,7 +97,9 @@ public:
     // Takes CacheHeld extents back, lowest first (the one nearest the KV frontier), until the pool
     // has at least `pages` free pages or every extent is lent. Free plus withheld pages cover
     // every materialization the pool's entitlement admits, so a shortfall remains only for growth
-    // the pool refuses anyway, which then fails with the pool's own error.
+    // the pool refuses anyway, which then fails with the pool's own error. Warm start places
+    // lower-value records in the low extents independent of class; live replacements do not
+    // relocate records or change this reclaim order.
     void make_room(std::uint32_t pages, ExpertResidency& cache);
 
     // Lends fully free KvLent extents back to the cache, highest first, while at least one extent
@@ -109,9 +111,8 @@ public:
     // only extent again.
     void give_back(ExpertResidency& cache);
 
-    // Tells the cache the flex slots it holds and one extent's slots, the mirrors' margin
-    // (ExpertResidency::set_flex_held). make_room and give_back report after every change; the
-    // owner reports once when both objects exist.
+    // Tells the cache how many flex slots it holds, for the mirror placement gate. make_room and
+    // give_back report after every change; the owner reports once when both objects exist.
     void report_held(ExpertResidency& cache) const;
 
     // Joins the event's previous record, including detached host-image copies, into the copy

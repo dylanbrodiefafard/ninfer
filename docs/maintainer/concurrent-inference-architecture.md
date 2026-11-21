@@ -1185,8 +1185,9 @@ Expiry is demand-based, in whole KV extents. `Program::flex_demand()` is static:
 the residency may admit (`ExpertResidency::admittable_f3_records`), minus the fixed F3 slots,
 rounded up to extents (NVFP4: 84 slots per 244-page, 15,616-token extent) and bounded by the flex
 region; NVFP4 records cannot use flex slots, and a helper placement changes only the admittable
-set. Helper mirrors (expert-helper plan §11.4) are not counted: they only use flex capacity the
-tail leaves, so no idle KV is evicted to make room for them. At every boundary `KvExpertExtents::lendable_extents()` counts the extents the cache can
+set. Helper mirrors (expert-helper plan §11.4) compete for cache-held slots but do not increase
+this demand: the helper can still serve their routes, so mirrors alone do not justify evicting
+retained KV. At every boundary `KvExpertExtents::lendable_extents()` counts the extents the cache can
 hold now: cache-held ones and lent-back ones whose pages are all free. Free pages below the
 region or in partly mapped extents (`kv_free_tokens` counts them) are not lendable. A lane that
 is not yet capturing starts an expiry only while no lane is capturing and

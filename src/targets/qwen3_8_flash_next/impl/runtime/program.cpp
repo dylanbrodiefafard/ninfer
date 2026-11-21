@@ -219,12 +219,16 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
     ExpertRecords records{ExpertHostStore(source.codecs(), kExpertHostChunkBytes, tail),
                           nullptr,
                           {},
-                          plan_warm_mirrors(placement.admission_mask, placement.mirror_mask,
-                                            kExpertHelperCalibCounts, flex_addresses.size())};
+                          plan_warm_flex(placement.admission_mask, placement.mirror_mask,
+                                         kExpertHelperCalibCounts, flex_addresses.size(),
+                                         options.lanes)};
     std::vector<std::uint64_t> mirror_destination(source.codecs().size(), 0);
-    for (const WarmExpertMirror& mirror : records.warm_mirrors) {
-        mirror_destination[static_cast<std::size_t>(mirror.code)] =
-            flex_addresses[mirror.flex_slot];
+    std::size_t warm_mirrors = 0;
+    for (const WarmFlexRecord& record : records.warm_flex) {
+        if (!record.mirror) { continue; }
+        mirror_destination[static_cast<std::size_t>(record.code)] =
+            flex_addresses[record.flex_slot];
+        ++warm_mirrors;
     }
     // Every record a 5090 path can read from the host (tail records through mapped memory, the
     // admission-eligible ones also by copy) is kept, and no pinned or helper record is.
@@ -313,7 +317,7 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
            placement.primary_counts[1]);
     expect("helper", helper_written.load(), placement.helper_counts[0], placement.helper_counts[1]);
     expect("tail", tail_written.load(), placement.tail_counts[0], placement.tail_counts[1]);
-    if (mirror_written.load() != records.warm_mirrors.size()) {
+    if (mirror_written.load() != warm_mirrors) {
         throw std::runtime_error("the record pass did not write every warm mirror");
     }
     helper.finish_upload();
@@ -408,8 +412,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                 .admit_eligibility = helper_->placement().admission_mask,
                                 .pinned_pools      = &records_.pinned_pools,
                                 .mirror_domain     = helper_->placement().mirror_mask,
-                                .warm_mirrors      = records_.warm_mirrors,
-                                .helper            = helper_.get()}
+                                .warm_flex         = records_.warm_flex,
+                                .helper            = helper_.get(),
+                                .warm_rows         = options.lanes}
                   : ExpertTiers{}),
 #else
       records_(load_expert_records(model, options, device)),
@@ -522,7 +527,7 @@ bool Program::service_expert_refill(bool allow) {
     // ran no decode round (idle, prefill-only) never inherits an older round's misses. A settled
     // round's counted mirror lookups may rank a new mirror candidate.
     const Forward::RoundDemand demand = forward_.take_round_demand();
-    if (demand.settled) { residency_.note_decode_round(); }
+    if (demand.rows != 0) { residency_.note_decode_round(demand.rows); }
     // The refill select would otherwise queue behind the whole grid of a pending GDN replay fold,
     // and the next round's graph A, ordered after it, would lose its overlap with the fold.
     cudaStream_t priority = forward_.fork_priority_stream();

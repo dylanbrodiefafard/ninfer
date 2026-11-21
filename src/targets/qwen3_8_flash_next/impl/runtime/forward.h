@@ -420,17 +420,17 @@ public:
         return last_round_demand_misses_;
     }
 
-    // The decode/verification rounds settled since the previous take: whether any settled, and
-    // whether the latest had local demand misses.
+    // Request rows (zero if no round settled) and local demand misses of the latest settled
+    // decode/verification round since the previous take.
     struct RoundDemand {
-        bool settled = false;
-        bool misses  = false;
+        std::int32_t rows = 0;
+        bool misses       = false;
     };
 
     // Returns and clears that state, so a boundary that ran no round afterwards reads neither.
     [[nodiscard]] RoundDemand take_round_demand() noexcept {
-        return {.settled = std::exchange(round_settled_, false),
-                .misses  = std::exchange(last_round_demand_misses_, false)};
+        return {.rows   = std::exchange(settled_round_rows_, 0),
+                .misses = std::exchange(last_round_demand_misses_, false)};
     }
 
     // Lifetime decode-only totals; never reset by the diagnostic counter clear. Exclusive
@@ -668,7 +668,7 @@ private:
     void capture_spec_graphs();
     void require_resolved() const;
     void enqueue_round_cache_counts();
-    void settle_round_cache_counts();
+    void settle_round_cache_counts(std::int32_t rows);
 
     // Run against a WorkspaceLayoutBuilder (planning) and the DeviceArena (binding) so both share
     // every size, alignment and order.
@@ -818,10 +818,10 @@ private:
     std::array<std::uint64_t, 4> diagnostic_decode_baseline_{};
     std::array<std::uint64_t, 4> previous_round_cache_counts_{};
     PinnedHostBuffer round_cache_counts_{sizeof(previous_round_cache_counts_)};
-    bool last_round_demand_misses_ = false;
-    bool round_settled_            = false;
-    std::int32_t feature_offset_   = 0;
-    std::int32_t feature_columns_  = 0;
+    bool last_round_demand_misses_   = false;
+    std::int32_t settled_round_rows_ = 0;
+    std::int32_t feature_offset_     = 0;
+    std::int32_t feature_columns_    = 0;
     // Pinned mirror of ChunkInputs at the same offsets from the activation arena base.
     PinnedHostBuffer input_staging_;
     // Recorded after each chunk's input upload; the host waits on it before rewriting the staging.

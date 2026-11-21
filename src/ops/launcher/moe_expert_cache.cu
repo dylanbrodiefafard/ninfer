@@ -20,8 +20,8 @@ static_assert(kMoeCacheCodecTags == 2);
 
 constexpr std::uint64_t kCodecTagMask = 1;
 
-constexpr int kRefillThreads          = 1024;
-constexpr std::uint64_t kNoColdMirror = ~std::uint64_t{0};
+constexpr int kRefillThreads      = 1024;
+constexpr std::uint64_t kNoVictim = ~std::uint64_t{0};
 
 __device__ __forceinline__ bool bit_set(const std::uint32_t* bits, int code) {
     return ((bits[code / 32] >> (code % 32)) & 1U) != 0;
@@ -39,47 +39,53 @@ __device__ __forceinline__ int candidate_code(std::uint64_t key) {
     return static_cast<int>(0xffffffffU - static_cast<std::uint32_t>(key));
 }
 
-// One 1024-thread CTA strides over the flex slots and the layer-major records, then five shared
-// tree reductions (one barrier per step) combine: the best primary and mirror candidates (count
-// descending, code ascending, as candidate_key), the highest and lowest empty flex slot and the
-// coldest mirror-held slot (count, then slot, ascending). Thread 0 then applies the contract's
-// slot rule and writes the state, the fill entry, for a replaced mirror its eviction, and the
-// mirror slot count (the only writer in this launch; Ops sharing the state run in stream order).
-// Counts are nonnegative I32 and slot indices and codes fit I32, so the packed 64-bit keys order
-// exactly. No warp-synchronous assumptions.
+// One 1024-thread CTA strides over the flex slots and layer-major records. Shared tree
+// reductions (a barrier per step) combine the best candidate and coldest occupied slot of each
+// class, and the highest empty slot. Keeping both classes separate leaves 32 bits for unweighted
+// counts and 32 for the tie-breaker. Thread 0 applies the 64-bit weight to the winners and writes
+// the reservation, eviction and mirror count. Ops sharing this metadata run in stream order.
 __global__ void __launch_bounds__(kRefillThreads)
     moe_expert_cache_refill_select_kernel(std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
                                           std::int32_t* slot_index, const std::int32_t* counts,
                                           std::int32_t records, MoeExpertSlotPoolArgs pool,
                                           std::int32_t* state, std::uint64_t* source,
                                           std::uint64_t* destination, const std::uint32_t* eligible,
-                                          MoeMirrorStateArgs mirrors, bool mirror_candidates,
-                                          int mirror_min_count, int primary_weight) {
+                                          MoeMirrorStateArgs mirrors, int mirror_min_count,
+                                          int primary_weight) {
     const std::uint32_t* mirror_domain = mirrors.domain;
+    const bool mirror_candidates =
+        mirror_domain != nullptr && mirrors.activity[kMoeMirrorPlacementOpen] != 0;
     __shared__ std::uint64_t primary_key[kRefillThreads];
     __shared__ std::uint64_t mirror_key[kRefillThreads];
-    __shared__ std::uint64_t cold_key[kRefillThreads];
+    __shared__ std::uint64_t cold_primary[kRefillThreads];
+    __shared__ std::uint64_t cold_mirror[kRefillThreads];
     __shared__ int empty_high[kRefillThreads];
-    __shared__ int empty_low[kRefillThreads];
     const int t      = static_cast<int>(threadIdx.x);
     std::uint64_t pk = 0;
     std::uint64_t mk = 0;
-    std::uint64_t ck = kNoColdMirror;
+    std::uint64_t cp = kNoVictim;
+    std::uint64_t cm = kNoVictim;
     int high         = -1;
-    int low          = 0x7fffffff;
-    for (int s = pool.fixed_count + t; s < pool.count; s += kRefillThreads) {
+    for (auto i = static_cast<unsigned>(t);
+         i < static_cast<unsigned>(pool.count - pool.fixed_count); i += kRefillThreads) {
+        const int s     = pool.fixed_count + static_cast<int>(i);
         const int owner = pool.owner[s];
         if (owner == kMoeCacheEmptySlot) {
             high = max(high, s);
-            low  = min(low, s);
-        } else if (owner >= 0 && mirror_domain != nullptr && bit_set(mirror_domain, owner)) {
+        } else if (owner >= 0 && mirror_domain != nullptr) {
             const std::uint64_t key =
                 (static_cast<std::uint64_t>(static_cast<std::uint32_t>(counts[owner])) << 32) |
                 static_cast<std::uint32_t>(s);
-            ck = key < ck ? key : ck;
+            if (bit_set(mirror_domain, owner)) {
+                cm = min(cm, key);
+            } else if (mirror_candidates) {
+                cp = min(cp, key);
+            }
         }
     }
-    for (int code = t; code < records; code += kRefillThreads) {
+    for (auto i = static_cast<unsigned>(t); i < static_cast<unsigned>(records);
+         i += kRefillThreads) {
+        const int code = static_cast<int>(i);
         if ((host_ptr[code] & 1U) == 0 || slot_index[code] != kMoeCacheNoSlot) { continue; }
         const int count = counts[code];
         if (eligible == nullptr || bit_set(eligible, code)) {
@@ -91,11 +97,11 @@ __global__ void __launch_bounds__(kRefillThreads)
             mk                      = key > mk ? key : mk;
         }
     }
-    primary_key[t] = pk;
-    mirror_key[t]  = mk;
-    cold_key[t]    = ck;
-    empty_high[t]  = high;
-    empty_low[t]   = low;
+    primary_key[t]  = pk;
+    mirror_key[t]   = mk;
+    cold_primary[t] = cp;
+    cold_mirror[t]  = cm;
+    empty_high[t]   = high;
     for (int e = t; e < kMoeExperts; e += kRefillThreads) {
         source[e]      = 0;
         destination[e] = 0;
@@ -103,46 +109,47 @@ __global__ void __launch_bounds__(kRefillThreads)
     __syncthreads();
     for (int stride = kRefillThreads / 2; stride > 0; stride /= 2) {
         if (t < stride) {
-            const int o    = t + stride;
-            primary_key[t] = max(primary_key[t], primary_key[o]);
-            mirror_key[t]  = max(mirror_key[t], mirror_key[o]);
-            cold_key[t]    = min(cold_key[t], cold_key[o]);
-            empty_high[t]  = max(empty_high[t], empty_high[o]);
-            empty_low[t]   = min(empty_low[t], empty_low[o]);
+            const int o     = t + stride;
+            primary_key[t]  = max(primary_key[t], primary_key[o]);
+            mirror_key[t]   = max(mirror_key[t], mirror_key[o]);
+            cold_primary[t] = min(cold_primary[t], cold_primary[o]);
+            cold_mirror[t]  = min(cold_mirror[t], cold_mirror[o]);
+            empty_high[t]   = max(empty_high[t], empty_high[o]);
         }
         __syncthreads();
     }
     if (t == 0) {
         const int primary_code = primary_key[0] != 0 ? candidate_code(primary_key[0]) : -1;
         const int mirror_code  = mirror_key[0] != 0 ? candidate_code(mirror_key[0]) : -1;
-        int code               = -1;
-        int slot               = -1;
-        if (empty_high[0] >= 0) {
-            // An empty slot: the primary candidate first, into the highest; a mirror the lowest.
-            code = primary_code >= 0 ? primary_code : mirror_code;
-            if (code >= 0) { slot = primary_code >= 0 ? empty_high[0] : empty_low[0]; }
-        } else if (cold_key[0] != kNoColdMirror) {
-            // The coldest mirror's slot: the primary candidate under the weight, otherwise a
-            // strictly hotter mirror candidate.
-            const int cold        = static_cast<int>(static_cast<std::uint32_t>(cold_key[0]));
-            const auto cold_count = static_cast<std::int64_t>(cold_key[0] >> 32);
-            if (primary_code >= 0 &&
-                primary_weight * static_cast<std::int64_t>(counts[primary_code]) >= cold_count) {
-                code = primary_code;
-            } else if (mirror_code >= 0 &&
-                       static_cast<std::int64_t>(counts[mirror_code]) > cold_count) {
-                code = mirror_code;
-            }
-            if (code >= 0) {
-                slot                = cold;
+        const auto primary_value =
+            primary_code < 0
+                ? -1
+                : std::int64_t{primary_weight} * static_cast<std::int64_t>(primary_key[0] >> 32);
+        const auto mirror_value =
+            mirror_code < 0 ? -1 : static_cast<std::int64_t>(mirror_key[0] >> 32);
+        const bool take_mirror = mirror_value > primary_value;
+        const int code         = take_mirror ? mirror_code : primary_code;
+        int slot               = code >= 0 ? empty_high[0] : -1;
+        if (code >= 0 && slot < 0 &&
+            (cold_primary[0] != kNoVictim || cold_mirror[0] != kNoVictim)) {
+            const auto p  = cold_primary[0];
+            const auto m  = cold_mirror[0];
+            const auto pv = std::int64_t{primary_weight} * static_cast<std::int64_t>(p >> 32);
+            const auto mv = static_cast<std::int64_t>(m >> 32);
+            const bool evict_mirror =
+                p == kNoVictim ||
+                (m != kNoVictim && (mv < pv || (mv == pv && std::uint32_t(m) < std::uint32_t(p))));
+            const auto victim_value = evict_mirror ? mv : pv;
+            if (max(primary_value, mirror_value) > victim_value + kMoeCacheReplacementMargin) {
+                slot = static_cast<int>(static_cast<std::uint32_t>(evict_mirror ? m : p));
                 const int evicted   = pool.owner[slot];
                 expert_ptr[evicted] = host_ptr[evicted];
                 slot_index[evicted] = kMoeCacheNoSlot;
-                --mirrors.activity[kMoeMirrorSlots];
+                if (evict_mirror) { --mirrors.activity[kMoeMirrorSlots]; }
             }
         }
         // A reserved mirror counts as a mirror slot until it publishes, and from then on.
-        if (slot >= 0 && code == mirror_code) { ++mirrors.activity[kMoeMirrorSlots]; }
+        if (slot >= 0 && take_mirror) { ++mirrors.activity[kMoeMirrorSlots]; }
         state[0] = slot >= 0 ? code : -1;
         state[1] = slot;
         if (slot >= 0) {
@@ -345,8 +352,8 @@ __device__ void admit_pool(AdmitShared& shared, int tag, const MoeExpertSlotPool
                                        bit_set(mirrors.state.domain, owner);
             const bool admit =
                 mirror_victim
-                    ? static_cast<std::int64_t>(mirrors.primary_weight) * policy.counts[code] >=
-                          policy.counts[owner]
+                    ? static_cast<std::int64_t>(mirrors.primary_weight) * policy.counts[code] >
+                          std::int64_t{policy.counts[owner]} + kMoeCacheReplacementMargin
                     : !policy.filter || policy.counts == nullptr || owner < 0 ||
                           policy.counts[code] > policy.counts[owner];
             if (admit) {
@@ -876,11 +883,11 @@ void moe_expert_cache_refill_select_launch(
     std::uint64_t* expert_ptr, const std::uint64_t* host_ptr, std::int32_t* slot_index,
     const std::int32_t* counts, std::int32_t records, MoeExpertSlotPoolArgs pool,
     std::int32_t* state, std::uint64_t* source, std::uint64_t* destination,
-    const std::uint32_t* eligible, MoeMirrorStateArgs mirrors, bool mirror_candidates,
-    std::int32_t mirror_min_count, std::int32_t primary_weight, cudaStream_t stream) {
+    const std::uint32_t* eligible, MoeMirrorStateArgs mirrors, std::int32_t mirror_min_count,
+    std::int32_t primary_weight, cudaStream_t stream) {
     moe_expert_cache_refill_select_kernel<<<1, kRefillThreads, 0, stream>>>(
         expert_ptr, host_ptr, slot_index, counts, records, pool, state, source, destination,
-        eligible, mirrors, mirror_candidates, mirror_min_count, primary_weight);
+        eligible, mirrors, mirror_min_count, primary_weight);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -668,10 +668,10 @@ void Forward::enqueue_round_cache_counts() {
                                round_cache_counts_.size(), cudaMemcpyDeviceToHost, stream_));
 }
 
-void Forward::settle_round_cache_counts() {
+void Forward::settle_round_cache_counts(std::int32_t rows) {
     const auto* counts        = static_cast<const std::uint64_t*>(round_cache_counts_.data());
     last_round_demand_misses_ = false;
-    round_settled_            = true;
+    settled_round_rows_       = rows;
     for (std::size_t codec = 0; codec < ops::kMoeCacheCodecTags; ++codec) {
         const auto miss = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Misses);
         last_round_demand_misses_ |= counts[miss] != previous_round_cache_counts_[miss];
@@ -1315,7 +1315,7 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
         CUDA_CHECK(cudaStreamSynchronize(fill_stream_.get()));
         throw;
     }
-    settle_round_cache_counts();
+    settle_round_cache_counts(batch);
     ++decode_profile_rounds_;
     for (const std::int32_t lane : lanes) { state_.advance(lane, 1); }
     return sampled_rows(batch);
@@ -1670,7 +1670,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         .state          = mirror_state_,
         .lookups        = helper_round ? decode_mirror_lookups_ : ops::MoeMirrorLookups::Ignored,
         .counters       = helper_round ? chunk_.decode_mirror_counters : Tensor{},
-        .primary_weight = kMirrorPrimaryWeight};
+        .primary_weight = flex_tail_weight(helper_round ? chunk.rows : 1)};
     // The round's local set, P union T union the resident mirrors, which the partition derives
     // from the tables and the local partial then uses; prefill runs the static split.
     Tensor routed_local(helper_view_.routed_local, DType::I32, {ops::kMoeExpertMaskWords});

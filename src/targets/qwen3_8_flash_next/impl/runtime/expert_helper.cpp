@@ -285,7 +285,7 @@ struct ExpertHelper::Impl {
             prefill_tokens);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
         // slots; the F3 records of T are admitted into the flex slots, and the F3 records of H
-        // (the mirror domain) may be mirrored into flex slots the tail leaves.
+        // (the mirror domain) can compete with the tail for cache-held flex slots.
         std::fprintf(
             stderr,
             "expert-helper tiers P=%d/%d (%zu/%zu B, %llu routes) H=%d/%d (%zu/%zu B, %llu) "

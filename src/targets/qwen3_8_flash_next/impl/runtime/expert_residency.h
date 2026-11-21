@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/flex_value.h"
+
 // Qwen3.8-Flash-Next routed-expert residency (docs/maintainer/qwen3.8-flash-next-plan.md, "Expert
 // residency design"): the routed-expert records the 5090 reads from device-mapped pinned host
 // memory (every record, or only the tail with an expert helper), a VRAM slot cache of two record
@@ -133,18 +135,6 @@ inline constexpr std::int64_t kFrequencyHalvingSlots = 8;
 
 class ExpertHelper;
 
-struct WarmExpertMirror {
-    std::int32_t code;
-    std::size_t flex_slot;
-};
-
-// Reserves the highest flex slots for the admitted tail, regardless of its counts. Fills the
-// remaining slots from highest to lowest with the most-used mirrors, ties by ascending code.
-// The disjoint masks have one bit per count; empty counts disable warm start.
-[[nodiscard]] std::vector<WarmExpertMirror>
-plan_warm_mirrors(std::span<const std::uint32_t> admission, std::span<const std::uint32_t> domain,
-                  std::span<const std::uint64_t> counts, std::size_t flex_slots);
-
 // The static tiers of the expert-helper placement as the 5090 cache sees them
 // (docs/maintainer/qwen3.8-flash-next-expert-helper.md, "Three-tier placement"). The spans are all
 // empty (CUDA-only), or primary_slots and admit_eligibility are complete and mirror_domain is
@@ -161,8 +151,9 @@ plan_warm_mirrors(std::span<const std::uint32_t> admission, std::span<const std:
 //                     adopts it; it is null exactly when the tiers are empty.
 //   mirror_domain     U32 [L,16] bitsets: helper F3 records that flex slots may hold as mirrors.
 //                     The store keeps none of them (address 0 with the codec tag).
-//   warm_mirrors      flex slots the caller already filled with these records, from
-//                     plan_warm_mirrors; residency publishes them.
+//   warm_flex         assignments from plan_warm_flex. The caller has filled the mirror slots;
+//                     residency fills the tail slots from the store and publishes both.
+//   warm_rows         startup request width used to seed the refill weight until a round settles.
 //   helper            the immutable source bank and readback staging of live mirror refills,
 //                     null without a helper (then refill never places a mirror); it outlives
 //                     residency.
@@ -171,8 +162,9 @@ struct ExpertTiers {
     std::span<const std::uint32_t> admit_eligibility;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags>* pinned_pools = nullptr;
     std::span<const std::uint32_t> mirror_domain{};
-    std::span<const WarmExpertMirror> warm_mirrors{};
-    ExpertHelper* helper = nullptr;
+    std::span<const WarmFlexRecord> warm_flex{};
+    ExpertHelper* helper   = nullptr;
+    std::int32_t warm_rows = 1;
 };
 
 // Live frequency count a nonresident mirror record needs before refill copies it: its second
@@ -180,15 +172,6 @@ struct ExpertTiers {
 // PCIe copy to save a few microseconds of helper time per later use, so a single route does not
 // earn one.
 inline constexpr std::int32_t kMirrorAdmitCount = 2;
-
-// Benefit of one use of a resident tail record relative to one use of a mirror
-// (ops::MoeCacheMirrors::primary_weight): a nonresident tail record costs a 1,996,800-byte mapped
-// read inside the 5090's expert kernel, about 42 us at the measured 47-49 GB/s Gen5 mapped-read
-// rate, while a mirror saves the R9700 about 4.3-5.4 us per route (C8 helper-round attribution).
-// The tail read hides under the join wait while the R9700 is the critical side (C8) but not when
-// the 5090 is (C1); the weight uses the 5090-critical ratio, so a mirror keeps its slot against a
-// tail record only when it is used more than ten times as often.
-inline constexpr std::int32_t kMirrorPrimaryWeight = 10;
 
 /**
  * The device expert cache over an ExpertHostStore of L layers: the slot pools of plan, their CLOCK
@@ -233,30 +216,24 @@ inline constexpr std::int32_t kMirrorPrimaryWeight = 10;
  * exclusion, not the slot state, keeps the Op domain's "table names the slot iff slot_index >= 0"
  * invariant true for every record those Ops touch. Callers must pass tiers.admit_eligibility to
  * every admit and stage, and must never borrow or return a fixed slot (the streaming windows);
- * only flex slots are lent. Nonempty calib_counts warms as many eligible F3 records as fit, the
- * hottest first and zero counts included, into the highest flex slots. The caller writes the
- * warm mirrors into slots below them before constructing residency. KvExpertExtents takes
- * those slots back first. Refill is off when no record is admit-eligible and, with a helper,
- * the mirror domain is empty (without a helper, when no record is admit-eligible).
+ * only flex slots are lent. With tiers, warm_flex supplies the common weighted order of tail
+ * records and mirrors. The caller copies selected mirrors before constructing residency;
+ * residency copies selected tail records from the store and publishes both.
  *
  * Mirrors (tiers.mirror_domain nonempty): mirror records are copies of the helper's records, the
  * master. Only warm start and refill place them; refill replacement, KV reclaims and demand
- * admission remove them, and a mirror never takes a tail record's slot. Admits never take the slot
- * of a mirror their call routes, hits do not raise a mirror's reference counter, and a tail miss
- * takes a mirror's slot only when kMirrorPrimaryWeight times its count is at least the mirror's,
- * so a tail miss evicts cold, unreferenced mirrors before referenced tail records while a hot
- * mirror survives a cold tail record. A layer's partition reads its local set, P union T union its
+ * admission remove them. Refill replaces either class by weighted value. Admits never take the
+ * slot of a mirror their call routes; hits do not raise a mirror's reference counter. Demand uses
+ * the same weighted comparison against a mirror victim, with the round's request rows.
+ * A layer's partition reads its local set, P union T union its
  * resident mirrors; until the layer's local partial only its own admit changes that set, adding
  * tail records and removing unrouted mirrors, so the routed part stays exact.
  * Callers pass mirror_state() to every admit (ops::MoeCacheMirrors, counted in
  * decode/verification rounds), to every borrow of flex slots and to moe_expert_partition, and call
- * note_decode_round after each settled round, which requests a refill while placement is open so
- * that live counts can replace cold mirrors (MoeRefillMirrors with kMirrorAdmitCount). Refill
- * places mirrors only while the flex slots the cache holds exceed the tail's flex demand
- * (admittable F3 records beyond the admit-fixed F3 slots) by at least the margin set_flex_held
- * gives (one KV extent): as the KV pool takes extents back, mirror placement stops while the tail
- * still fits after the next reclaim, and refill then serves only the tail (DisplaceOnly), whose
- * candidates take leftover mirrors' slots under kMoeCacheMaxPrimaryWeight.
+ * note_decode_round after each settled round, which sets the refill weight and requests a scan
+ * while placement is open (MoeRefillMirrors with kMirrorAdmitCount). Placement can use any
+ * cache-held flex slot while a helper bank supplies mirrors. KV demand has priority over both
+ * classes, and mirrors do not contribute to the idle-KV eviction target (FlexDemand).
  *
  * The mirror activity (ops::MoeMirrorState) makes a closed placement free once the last mirror
  * leaves: this object writes the placement entry, in stream order, whenever set_flex_held changes
@@ -313,14 +290,11 @@ public:
     void request_refill();
     [[nodiscard]] bool service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow);
     void join_refill(cudaStream_t stream);
-    // After a settled decode/verification round: while mirror placement is open its counted
-    // lookups changed the ranking of mirror candidates, so a refill is requested again.
-    void note_decode_round();
-    // The flex slots the cache holds now (not lent to the KV pool) and the room mirrors require
-    // beyond the tail's flex demand; KvExpertExtents reports both after every lend or return, on
-    // the compute stream, which orders the placement entry of the mirror activity it may write
-    // before the next round.
-    void set_flex_held(std::int32_t held_slots, std::int32_t margin_slots, cudaStream_t stream);
+    // At a settled decode/verification boundary, use the latest round's width for refill.
+    void note_decode_round(std::int32_t rows);
+    // KvExpertExtents reports the cache-held slots after each reclaim or return on the compute
+    // stream, which orders any write of the placement gate before the next round.
+    void set_flex_held(std::int32_t held_slots, cudaStream_t stream);
 
     // The mirror state on the device: the domain, U32 [L,16], and the activity, I32 [2] (both null
     // without a mirror domain).
@@ -367,9 +341,6 @@ private:
 
     static_assert(sizeof(RefillResult) == 2 * sizeof(std::int32_t));
 
-    // Whether refill may place mirrors: a nonempty domain, and held flex beyond the tail's flex
-    // demand by the margin.
-    [[nodiscard]] bool mirror_room() const noexcept;
     // The selection feedback the refill copy stream last delivered.
     [[nodiscard]] RefillResult refill_result() const noexcept;
     // Polls the reservation's handoff forward (selection feedback, bank readback, CUDA copy).
@@ -383,11 +354,10 @@ private:
     std::int64_t admittable_f3_records_ = 0;
     bool pinned_                        = false; // fixed slots hold the pinned tier
     std::int32_t warm_mirrors_          = 0;
-    std::vector<std::uint32_t> mirror_bits_;   // host copy of the mirror domain, empty without
-    bool mirrors_enabled_             = false; // the mirror domain has a record
-    std::int32_t held_flex_slots_     = 0;     // flex slots not lent to the KV pool (all at start)
-    std::int32_t mirror_margin_slots_ = 0;     // set_flex_held's margin
-    bool placement_open_              = false; // mirror_room() as last written to the device
+    std::vector<std::uint32_t> mirror_bits_;     // host copy of the mirror domain, empty without
+    bool mirrors_enabled_               = false; // the mirror domain has a record
+    std::int32_t refill_primary_weight_ = flex_tail_weight(1);
+    bool placement_open_ = false; // a mirror source and held flex, as last written to the device
     ops::MoeMirrorLookups decode_mirror_lookups_ = ops::MoeMirrorLookups::Counted;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> slots_;
     // Tables (each layer column 4096-byte aligned), the slot index, hands, the flex address table,

@@ -288,7 +288,6 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
     }
     detail::MoeMirrorStateArgs mirror_state;
     std::int32_t mirror_min_count = 1;
-    bool mirror_candidates        = false;
     if (mirrors != nullptr) {
         if (eligible == nullptr || mirrors->min_count < 1 || mirrors->primary_weight < 1 ||
             mirrors->primary_weight > kMoeCacheMaxPrimaryWeight) {
@@ -298,8 +297,7 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
         }
         mirror_state =
             validate_mirror_state(mirrors->state, layers, "moe_expert_cache_refill", ranges);
-        mirror_min_count  = mirrors->min_count;
-        mirror_candidates = mirrors->placement == MoeRefillMirrorPlacement::Candidates;
+        mirror_min_count = mirrors->min_count;
     }
     require_disjoint(ranges, "moe_expert_cache_refill: operands overlap");
     detail::moe_expert_cache_refill_select_launch(
@@ -307,8 +305,8 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
         static_cast<const std::uint64_t*>(host_ptr.data),
         static_cast<std::int32_t*>(cache.slot_index.data), policy.counts, kMoeExperts * layers,
         pool, static_cast<std::int32_t*>(state.data), static_cast<std::uint64_t*>(source.data),
-        static_cast<std::uint64_t*>(destination.data), mask, mirror_state, mirror_candidates,
-        mirror_min_count, mirrors != nullptr ? mirrors->primary_weight : 1, stream);
+        static_cast<std::uint64_t*>(destination.data), mask, mirror_state, mirror_min_count,
+        mirrors != nullptr ? mirrors->primary_weight : 1, stream);
 }
 
 void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,

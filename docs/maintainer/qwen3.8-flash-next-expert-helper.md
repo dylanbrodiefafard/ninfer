@@ -669,7 +669,7 @@ served route-profile JSON.
   31 GiB budget is full.
 - **T, the tail:** everything else. It lives in a pinned, device-mapped **host residue** that
   holds only T. On the 5090, T uses flex slots, filled at startup, on demand and by the background
-  refill of `flash-next-flex-reclaim`; the flex slots T leaves hold mirrors of H (§11.4). When a T
+  refill, sharing the pool with mirrors of H by weighted value (§11.4). When a T
   record is not resident, `moe_experts` reads it
   through its mapped host address, as it does today. NVFP4 records of T are always read through
   mapped memory, because flex slots are F3-only.
@@ -702,11 +702,10 @@ and mirrors of H. Mechanism:
   takes every extent back a miss would spin K + 1 = 9 laps of the whole pool per layer call.
   Admit gives up its remaining misses after one lap of its range in which every slot is protected,
   so tail misses with all flex slots lent cost one pass over the flex slots and stay mapped reads.
-- **Flex only.** Warm start (compiled profile counts) places every admission-eligible record, zero
-  counts included subject to capacity, then mirrors (§11.4); refill places admission-eligible
-  records before mirrors. T can occupy only flex slots. The frequency halving period
-  counts flex slots only (the longest period the Op accepts when there are none). Refill is off
-  when T has no F3 record and H has none either.
+- **Flex only.** T and mirrors share one F3 flex pool ranked by value at startup (compiled
+  profile counts) and refill (live counts). The frequency halving period counts flex slots only
+  (the longest period the Op accepts when there are none). Refill is off when neither T nor H has
+  F3 records.
 - **Windows.** In helper mode `expert_window_bytes` is 0: the windows are borrowed *fixed* F3
   slots (a window must be one contiguous run, which flex slots are not), and fixed slots are P.
   Prefill therefore borrows nothing and evicts nothing; records outside P and the resident tail
@@ -904,29 +903,30 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   would age the tail's TinyLFU counts that much faster and degrade its admission filter. With full
   coverage (T empty) nothing else advances the period, so there the mirror lookups pace it
   (`MoeMirrorLookups::CountedPacing`).
-  Refill places mirrors only while the flex slots the cache holds exceed T's flex demand (admittable
-  F3 records beyond the admit-fixed F3 slots) by at least one extent
-  (`ExpertResidency::set_flex_held`, reported by `KvExpertExtents` after every lend or return).
-  As the KV pool fills, mirror placement stops while T still fits after the next reclaim; refill
-  then serves only T (`MoeRefillMirrorPlacement::DisplaceOnly`), whose candidates take a leftover
-  mirror's slot under `kMoeCacheMaxPrimaryWeight`. `moe_expert_cache_refill_select` ranks two classes: tail
-  records first (any count), then mirror records with at least `kMirrorAdmitCount` = 2 counted
-  lookups since the last halving, the second-hit gate: a mirror costs a 2 MB PCIe copy to save a few
-  microseconds of helper time per later use. A tail record takes the highest empty flex slot, a
-  mirror the lowest; with no empty slot either takes the coldest mirror's slot, a tail record when
-  `kMirrorPrimaryWeight` = 10 times its count is at least the mirror's, otherwise the hottest
-  mirror candidate when its count is strictly greater. A mirror never takes a tail record's slot.
+  Placement is open whenever a helper bank can supply mirrors and the cache holds any flex
+  slots. `moe_expert_cache_refill_select` ranks candidates by value: `W × count` for T and `count`
+  for a mirror. A nonresident mirror still needs at least two counted lookups since the last
+  halving: its refill transfers 2 MB to save a few microseconds per use. The highest-value
+  candidate takes the highest empty slot, or replaces the least valuable occupant of either class
+  only if its value exceeds that occupant's by more than one unit. Candidate ties favor T and
+  then lower record code; victim ties favor the lower slot. Demand still uses GCLOCK 8 and its
+  existing frequency filter; a T miss can take a mirror victim only if its weighted value clears
+  the same deadband, using the counts after that layer's lookup. Demand cannot place mirrors.
 - **Benefit weight.** One use of a resident tail record avoids a 2.0 MB mapped read inside the
-  5090's expert kernel (about 42 µs at 47-49 GB/s); one use of a mirror saves the R9700 about
-  4.3 µs (C8 attribution). The tail read hides under the join wait while the R9700 is critical (C8)
-  but not when the 5090 is (C1), so the weight takes the 5090-critical ratio, 10: a hot tail record
-  never yields to a colder mirror, and a mirror outlives a tail record only when it is used more
-  than ten times as often. The same weight decides demand admission when a tail miss's CLOCK victim is a
-  mirror (W × count of the miss ≥ count of the mirror, counts after the call's own lookup); other
-  victims keep the frequency filter. One unpublished refill at a time may be reserved at a
-  settled boundary with zero local demand misses in the latest round and no active prefill.
-  While placement is open, `ExpertResidency::note_decode_round` requests refill after every
-  settled round. With placement closed only lends and returns request it.
+  5090's expert kernel (about 42 µs at 47–49 GB/s); one use of a mirror saves the R9700 about
+  4.3 µs (C8 attribution). At C1 the 5090 is critical, so the cost ratio rounds to 10. At C8 the
+  R9700 is critical and the tail read hides under the join wait, so the ratio falls to the
+  conservative integer floor of 1. There is no steady per-layer join sample on the host:
+  `wait_response` measures its deadline on device and exports no elapsed time; the Program's
+  replay timing and helper completion cover whole rounds. Rather than instrument the mailbox
+  or add synchronization, `flex_tail_weight` uses a rounded linear interpolation in active
+  request rows, clamped to C1–C8 (C4: 6). Verification columns do not increase C. Warm start uses
+  the Program's configured lane count, demand uses the shape of its round (C1 weight at prefill),
+  and refill uses the latest settled round's width, seeded from startup. The demand weight is
+  fixed by the graph shape, not updated in a captured node.
+  One unpublished refill at a time may be reserved at a settled boundary with zero local demand
+  misses in the latest round and no active prefill. While placement is open, each settled round
+  requests a refill; otherwise only extent transitions request it.
 - **Refill transfers.** Tail refills keep the mapped-host CUDA copy path. A mirror selection
   reserves its slot but emits no mapped copy. When CUDA selection feedback is ready, the runtime
   launches HIP D2H from the immutable bank on a separate HIP copy stream, into one
@@ -945,25 +945,23 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   Mirror lookups are counted only while the mirrors are active (placement open or a mirror slot
   held), so a full pool spends nothing on ranking candidates it cannot place; after placement
   reopens, a mirror again needs two counted lookups.
-- **Warm start.** The compiled profile reserves the highest flex slots for as many tail F3 records
-  as fit (zero counts included), then warms the hottest mirrors from the startup record stream
-  into the slots below (`warm=` in the `expert-helper mirrors` startup line). No HIP bank readback
-  or retained host copy is needed to warm them.
-- **Eviction order: mirrors first.** The tail is read through mapped memory when absent, a 40 µs
-  read on the 5090 per layer call; a missing mirror only returns its route to the helper. So mirrors
-  use only the capacity the tail leaves: they gather in the low slots, which `make_room` takes back
-  first (lowest extent first); refill places the tail before any mirror and lets it displace one
-  unless the mirror is more than ten times hotter; hits never raise a mirror's CLOCK counter, so a tail miss
-  (fill-on-miss, as before) reaches unreferenced mirrors before referenced tail records and takes
-  them under the weight; and `FlexDemand` (idle-lane RAM eviction)
-  counts only T, so no retained KV is evicted for mirrors. Evicting a mirror loses nothing: its
-  routes return to the helper.
+- **Warm start.** The same weighted order over compiled counts puts the most valuable records
+  in the highest flex slots. A zero-count tail can use a slot only after all positive-value
+  candidates fit. Zero-count mirrors are not copied. Selected mirrors are copied from the
+  startup record stream (`warm=` in the startup line), without HIP readback or a retained host
+  copy.
+- **KV reclaim.** Neither class has priority. KV takes whole extents lowest first, keeping the
+  next extent adjacent to the low-page allocation frontier. This reclaims the coldest records of
+  either class at warm start; live swaps can change that order, but reclaim needs neither a device
+  readback nor record migration and never delays a reservation to preserve an expert. Refill uses
+  the highest available hole to keep lower extents free of copies for as long as possible.
+  `FlexDemand` still counts only T. A miss on a mirror still has a device-resident master; the
+  second-hit gate is enough to compete for idle VRAM, not a reason to evict retained KV.
 - **Capacity at realistic fill.** Flex slots exist only over unreserved KV extents: (pool − reserved
   tokens) / 15,616 tokens per extent × 84 slots. With 1M tokens and 8 chats of 100K tokens (800K
-  reserved) about 12 extents (about 1,000 slots) remain, fewer than T's 1,913 records, so no mirror
-  survives; at 125K or more per chat the flex region is gone. Mirrors therefore help when the KV pool
-  is mostly idle (short chats, or a pool sized beyond the workload) and degrade to the former
-  T-only flex use as the pool fills. Fixed device memory is not used for mirrors: the fixed slots
+  reserved) about 12 extents (about 1,000 slots) remain, fewer than T's 1,913 records. Eligible
+  mirrors can still occupy those slots if their value wins; with no flex extents neither class
+  can occupy them. Fixed device memory is not used for mirrors: the fixed slots
   already go to P, which is the better use of guaranteed memory (pinned, no copies), the 1 GiB
   device reserve covers driver and fragmentation headroom, and the workspaces are live every round.
   A smaller `--kv-capacity` is the user's lever: it moves memory into fixed slots, so into P.
@@ -980,7 +978,8 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   with refill timing. There is no exact cross-placement contract to keep: helper-on decode is
   judged against the CUDA-only reference with the tolerance criterion of §8, and repeated
   helper-mode requests are equal only when the mirror set is.
-- **Measured** (e39de321 base against this design on e39de321, helper on, 1M KV, helper default
+- **Historical measurements** (e39de321 base against the earlier tail-first mirror policy,
+  helper on, 1M KV, helper default
   `--draft-tokens 5 --adaptive-draft`, one interleaved pass; round time is decode seconds per batch
   round, yield is tokens per lane-round):
 
