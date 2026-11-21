@@ -557,10 +557,12 @@ void test_pinned_extents() {
     device.synchronize_all();
 }
 
-// Three extents (252 slots), with no live bank: tail record 0 has weighted value 200, its nine
-// peers have zero, and mirrors score 400 down to 101. Startup retains only record 0 of the tail,
-// tied with mirror 400 below the first 200 mirrors. The low extent contains both classes. KV can
-// reclaim either, and after returning extents the mapped fill still copies tail records exactly.
+// Three extents (252 slots), with no live bank: at W = 10 tail record 0 has weighted value 200,
+// its nine peers have zero, and mirrors 200 to 499 score 400 down to 101. Startup keeps only
+// record 0 of the tail: it ties with mirror 400 (count 200) and ranks ahead of it, below mirrors
+// 200 to 399. A live tail lookup then displaces the coldest mirror with placement closed. The low
+// extent holds both classes, KV reclaims either, and after returning extents the mapped fill still
+// copies tail records exactly.
 void test_mirror_extents() {
     ninfer::DeviceContext device(0);
     constexpr std::uint32_t kExtent = 244;
@@ -652,6 +654,31 @@ void test_mirror_extents() {
         expect(bytes == record, "publication preserves preloaded mirror bytes");
     }
     expect(activity_is(false, flex - 1), "preloaded mirrors stay active without a live bank");
+
+    // Every warm record has live count zero, so one live lookup of tail record 1 (weighted 10)
+    // takes the lowest flex slot, mirror 450's, even with placement closed. The mirror's entry
+    // returns to its codec-only sentinel and the slot holds the tail record's exact bytes.
+    constexpr std::int32_t kTailLookups = 1;
+    CUDA_CHECK(cudaMemcpy(static_cast<std::int32_t*>(cache.cache().frequency.counts.data) + 1,
+                          &kTailLookups, sizeof(kTailLookups), cudaMemcpyHostToDevice));
+    cache.request_refill();
+    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+        device.synchronize_all();
+    }
+    const auto swapped = download<std::uint64_t>(cache.expert_table().data, fn::kRoutedExperts);
+    const auto swapped_address = swapped[1] & ~std::uint64_t{1};
+    expect(owners()[0] == 1 && swapped_address == flex_addresses[0] &&
+               swapped[450] == store.device_addresses()[450] && tail_resident() == 2 &&
+               activity_is(false, flex - 2),
+           "a tail record takes the coldest mirror's slot and the mirror reverts to its sentinel");
+    if (swapped_address == flex_addresses[0]) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
+        const auto bytes =
+            download<std::byte>(reinterpret_cast<const void*>(swapped_address), kF3Bytes);
+        const auto source = store.record(0, 1);
+        expect(std::equal(bytes.begin(), bytes.end(), source.begin()),
+               "the displacing tail record is copied exactly");
+    }
 
     extents.make_room(state.pool().free_pages() + 1, cache);
     expect(extents.lent_extents() == 1 && extents.lent(0), "the low extent goes back first");

@@ -1367,7 +1367,8 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         flex_pool.referenced[s] = 0;
         return {static_cast<std::int32_t>(best), slot};
     };
-    const auto refill = [&](std::int32_t step, std::optional<std::int32_t> expected_code = {}) {
+    const auto refill = [&](std::int32_t step, std::optional<std::int32_t> expected_code = {},
+                            bool force_release = false) {
         const std::string label = "mirrors step " + std::to_string(step) + " refill" +
                                   (placement_open ? "" : " placement closed");
         const ops::MoeRefillMirrors refill_mirrors{.state          = mirror_state,
@@ -1405,7 +1406,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         // On every third step before the gate first closes, a forced join releases the
         // reservation before publish: a mirror reservation returns its slot empty and leaves the
         // mirror count, while a primary one is unchanged and publish completes it.
-        const bool releases        = step % 3 == 1 && step < kGateClosedFirst;
+        const bool releases        = force_release || (step % 3 == 1 && step < kGateClosedFirst);
         const bool released_mirror = releases && pending_mirror;
         if (released_mirror) { ++released_mirrors; }
         if (releases) {
@@ -1444,45 +1445,83 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         failures += check_consistency(model, label);
     };
 
-    // One cache-held slot and two hand-scored F3 records make both swap directions and the
-    // deadband unavoidable. The random replay below covers all metadata around these transitions.
+    // One cache-held slot and hand-scored F3 records make every swap direction, the deadband and
+    // the gate deterministic; the random replay below then mixes these transitions with demand
+    // admits, lends, releases and publishes. Steps are negative and avoid the replay's admit and
+    // release schedules (step % 4 == 0, step % 3 == 1).
     const CacheModel initial = model;
-    const auto first_f3      = [&](const std::vector<bool>& domain) {
-        const auto codes = std::views::iota(std::size_t{0}, entries);
+    const auto f3_after      = [&](const std::vector<bool>& domain, std::int32_t after) {
+        const auto codes = std::views::iota(static_cast<std::size_t>(after + 1), entries);
         const auto it    = std::ranges::find_if(
             codes, [&](std::size_t code) { return domain[code] && (model.host[code] & 1U) != 0; });
         if (it == codes.end()) { throw std::logic_error("missing F3 test candidate"); }
         return static_cast<std::int32_t>(*it);
     };
-    const auto tail     = first_f3(primary);
-    const auto mirror   = first_f3(mirrors.domain);
-    const auto directed = [&](int step, int incumbent, int tail_count, int mirror_count, bool open,
-                              int expected) {
+    const auto tail    = f3_after(primary, -1);
+    const auto tail2   = f3_after(primary, tail);
+    const auto mirror  = f3_after(mirrors.domain, -1);
+    const auto mirror2 = f3_after(mirrors.domain, mirror);
+
+    // Live counts of the four records; every other count is zero.
+    struct Directed {
+        std::int32_t incumbent = ops::kMoeCacheEmptySlot;
+        std::int32_t tail      = 0;
+        std::int32_t tail2     = 0;
+        std::int32_t mirror    = 0;
+        std::int32_t mirror2   = 0;
+        bool open              = true;
+        std::int32_t expected  = -1;
+        bool release           = false;
+    };
+
+    const auto directed = [&](std::int32_t step, const Directed& c) {
         model.expert = model.host;
         std::ranges::fill(flex_pool.owner, ops::kMoeCacheBorrowedSlot);
         std::ranges::fill(flex_pool.referenced, 0);
         std::ranges::fill(model.counts, 0);
         const auto slot       = static_cast<std::size_t>(flex_pool.fixed);
-        flex_pool.owner[slot] = incumbent;
-        if (incumbent >= 0) {
-            model.expert[static_cast<std::size_t>(incumbent)] = flex_pool.address(slot) | 1U;
+        flex_pool.owner[slot] = c.incumbent;
+        if (c.incumbent >= 0) {
+            model.expert[static_cast<std::size_t>(c.incumbent)] = flex_pool.address(slot) | 1U;
         }
-        model.counts[static_cast<std::size_t>(tail)]   = tail_count;
-        model.counts[static_cast<std::size_t>(mirror)] = mirror_count;
+        model.counts[static_cast<std::size_t>(tail)]    = c.tail;
+        model.counts[static_cast<std::size_t>(tail2)]   = c.tail2;
+        model.counts[static_cast<std::size_t>(mirror)]  = c.mirror;
+        model.counts[static_cast<std::size_t>(mirror2)] = c.mirror2;
         device.upload(model);
-        set_placement(open);
+        set_placement(c.open);
         const std::int32_t num_mirrors = mirror_slots();
-        activity_buffer.copy_from_host(&num_mirrors, sizeof(num_mirrors), sizeof(std::int32_t));
-        refill(step, expected);
+        activity_buffer.copy_from_host(&num_mirrors, sizeof(num_mirrors),
+                                       ops::kMoeMirrorSlots * sizeof(std::int32_t));
+        refill(step, c.expected, c.release);
     };
-    directed(-1, tail, 1, 5, true, mirror); // 5 > 3 + 1
-    directed(-2, tail, 1, 4, true, -1);     // gain of one: keep the incumbent
-    directed(-3, mirror, 2, 4, true, tail);
-    directed(-5, tail, 0, 1, true, -1);   // mirror needs two counted lookups
-    directed(-6, tail, 0, 99, false, -1); // gate closed despite a high live count
-    directed(-7, ops::kMoeCacheEmptySlot, 1, 3, true, tail);   // equal value: tail wins
-    directed(-9, ops::kMoeCacheEmptySlot, 1, 4, true, mirror); // no hysteresis for empty slots
-    directed(-10, mirror, std::numeric_limits<int>::max(), 4, true, tail); // wide product
+    // W = 3. A mirror takes a tail record's slot only past the deadband: 5 > 3 + 1, not 4.
+    directed(-1, {.incumbent = tail, .tail = 1, .mirror = 5, .expected = mirror});
+    directed(-2, {.incumbent = tail, .tail = 1, .mirror = 4, .expected = -1});
+    // A tail record takes a mirror's slot past the same deadband, with the gate open or closed.
+    directed(-3, {.incumbent = mirror, .tail = 2, .mirror = 4, .expected = tail});
+    directed(-5, {.incumbent = mirror, .tail = 2, .mirror = 5, .expected = -1});
+    directed(-6, {.incumbent = mirror, .tail = 2, .mirror = 4, .open = false, .expected = tail});
+    // Same-class replacements: a tail record over a colder tail record (open gate only) and a
+    // mirror over a colder mirror.
+    directed(-7, {.incumbent = tail2, .tail = 1, .expected = tail});
+    directed(-9, {.incumbent = tail2, .tail = 1, .open = false, .expected = -1});
+    directed(-10, {.incumbent = mirror2, .mirror = 3, .mirror2 = 1, .expected = mirror});
+    // A nonresident mirror needs two counted lookups, and a closed gate places none.
+    directed(-11, {.incumbent = tail, .mirror = 1, .expected = -1});
+    directed(-13, {.incumbent = tail, .mirror = 99, .open = false, .expected = -1});
+    // Empty slots: ties go to the tail record, and no deadband applies.
+    directed(-14, {.incumbent = ops::kMoeCacheEmptySlot, .tail = 1, .mirror = 3, .expected = tail});
+    directed(-15,
+             {.incumbent = ops::kMoeCacheEmptySlot, .tail = 1, .mirror = 4, .expected = mirror});
+    // The weighted value of an I32 count exceeds 32 bits.
+    directed(-17, {.incumbent = mirror,
+                   .tail      = std::numeric_limits<std::int32_t>::max(),
+                   .mirror    = 4,
+                   .expected  = tail});
+    // A forced join releases a mirror reservation that evicted a tail record: the slot returns
+    // empty, the mirror count returns to zero and the tail record stays on its host address.
+    directed(-18, {.incumbent = tail, .tail = 1, .mirror = 5, .expected = mirror, .release = true});
     model = initial;
     device.upload(model);
     set_placement(true);
