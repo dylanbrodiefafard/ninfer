@@ -421,13 +421,16 @@ including their exception drains. After CUDA replay completion, check helper sta
 HIP before returning sampled rows or licensing speculative output. `Forward::~Forward` drains
 before its non-owning helper reference becomes invalid. `Program` member order constructs the
 helper after capacity/extents planning but before filtered `ExpertResidency` and `Forward`;
-destruction reverses that order. If construction is split to break planning dependencies, use
-one explicit startup layout value and one owning helper, not hidden allocations in Ops.
+destruction reverses that order. Construction is split in two: the helper constructor allocates
+the CUDA link (mailbox, panels and eligibility words) before Forward captures, and `place` plans
+the placement and allocates the HIP bank after capture. There is one owning helper and no hidden
+allocation in Ops.
 
 Mailbox aliases, ownership masks, helper banks, Op scratch, CUDA local/remote partial panels
-and ingress storage live at fixed addresses for the Program lifetime. Include their sizes in
-`Forward::device_bytes`, allocate routines and `Program::memory`; do not stash asynchronous
-buffers in temporary `WorkspaceArena` scopes. Capture one HIP executable per actually supported
+and ingress storage live at fixed addresses for the Program lifetime. The CUDA panels are
+allocated before capture, so the post-upload free VRAM that sizes the fixed pools already
+excludes them; `Forward::device_bytes` carries no helper term. Report their sizes in
+`Program::memory`, and do not stash asynchronous buffers in temporary `WorkspaceArena` scopes. Capture one HIP executable per actually supported
 T/shape/transport, shared where T and bank views coincide, outside CUDA capture. Contents and
 counts change; pointers and maximum extents do not. Ordinary cache mutation, flex borrow/return,
 KV frontiers, request-lane membership and K/B selection need **no recapture**. Device, ownership,
