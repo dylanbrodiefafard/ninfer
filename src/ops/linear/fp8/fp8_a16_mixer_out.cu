@@ -66,19 +66,9 @@ template <int TileTokens>
 void launch_small_mma(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     using Schedule =
         typename Fp8FlashNextA16SmallTMmaProductionSchedule<Geometry, TileTokens>::Type;
-    constexpr auto kKernel =
-        fp8_a16_small_t_mma_kernel<Geometry, TileTokens, Schedule, Fp8ContiguousOutput, true, true>;
-    constexpr std::size_t kDynamicBytes = fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, true>;
-    if constexpr (kDynamicBytes > 0) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kDynamicBytes));
-        CUDA_CHECK(attribute);
-    }
-    kKernel<<<Geometry::kOutputRows / Schedule::kRowsPerCta, Schedule::kThreads, kDynamicBytes,
-              stream>>>(
+    launch_fp8_a16_small_t_mma<Geometry, TileTokens, Schedule, Fp8ContiguousOutput, true, true>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const __nv_bfloat16*>(weight.scales), contiguous_output(out), x.ne[1]);
-    CUDA_CHECK(cudaGetLastError());
+        static_cast<const __nv_bfloat16*>(weight.scales), contiguous_output(out), x.ne[1], stream);
 }
 
 template <class Schedule, bool FullTokens>
@@ -115,8 +105,9 @@ void launch_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_
 
 } // namespace
 
-// At N=2560 the 160-CTA small-T grid has barely one wave of CTAs on the 5090. One token tile
-// retains a single weight pass; two K stages overlap the rising activation traffic with MMA.
+// At N=2560 the 160-CTA small-T grid occupies fewer than the 5090's 170 SMs. One token tile
+// retains a single weight pass; two K stages keep two groups of copies in flight and overlap
+// them with MMA.
 // The 32x64 GEMM tile serves T=49..384 and the 64x64 tile serves larger widths.
 void launch_fp8_flash_next_mixer_out(const Tensor& x, const Weight& weight, Tensor& out,
                                      cudaStream_t stream) {

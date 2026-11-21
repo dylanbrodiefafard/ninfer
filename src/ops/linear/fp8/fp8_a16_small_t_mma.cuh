@@ -2,16 +2,36 @@
 
 // Small-T row-scaled E4M3 weight x BF16 activation Tensor Core mainloop.
 //
-// Grid N/16, one CTA per 16 output rows and all T columns of the tile. Each warp handles 64 K
-// values per group; K must be a multiple of the group width. Code and BF16 activation rows are
-// contiguous along K with 16-byte aligned bases and strides for cp.async. Codes widen exactly to
-// BF16, and the BF16 row multiplier is applied once after the FP32 K reduction.
+// Mapping: grid N/16, one CTA per 16 output rows covering every column of a kTileTokens tile;
+// block kKWarps x 32 threads. A K group is kKWarps x 64 values and warp w owns K offsets
+// [64w, 64w+64) of every group, so the CTA walks K/kGroupK groups in ascending order. Within a
+// warp, lane (gid = lane/4, lid = lane%4) holds the m16n8k16 A fragment of rows gid and gid+8
+// and accumulates kTileTokens/8 FP32 n8 fragments. For staging, warp w copies codes of rows
+// [w*16/kKWarps, (w+1)*16/kKWarps) and the activation slice it consumes.
 //
-// Each shared stage holds swizzled codes and per-warp activation slices. Double buffering
-// overlaps the next K group with MMA. The CTA barriers after wait and before reuse publish the
-// current stage and retire its readers; the final wait drains all outstanding copies before
-// staging aliases the FP32 reduction partials. Barriers also separate the reduction phases.
+// Shared memory per stage: codes[16][kGroupK] bytes, whose 16-byte chunks are XOR-swizzled by
+// row & 7, then activations[kKWarps][kTileTokens * 64] BF16, whose eight-value chunks are
+// swizzled by token & 7 for conflict-free ldmatrix. The single- or double-buffered stages are
+// unioned with the FP32 reduction partials (kKWarps x kTileTokens/8 x 32 lanes x 4 floats).
+// Storage above 48 KiB is opt-in dynamic shared memory, so launch only through
+// launch_fp8_a16_small_t_mma.
+//
+// Synchronization: each stage is one cp.async commit group. Before consumption, cp.async.wait
+// plus a CTA barrier publishes the stage; a barrier after its last MMA retires every reader
+// before it is refilled. Double buffering issues group g+2 into that slot after MMA on group g,
+// then waits only for g+1, so two groups are in flight during each wait and the next copy
+// overlaps MMA. The last waits drain every copy, and a barrier separates staging from the
+// partials that alias it. Odd warps store partials, even warps fold their odd partner, and warp
+// 0 sums the even partials, applies the represented BF16 row scale once to the FP32 dot product,
+// and stores columns below T. The public activation is never quantized; codes widen exactly.
+//
+// Preconditions (static or checked by the launcher): N % 16 == 0, K % kGroupK == 0,
+// 1 <= T <= ActiveTokens <= kTileTokens, and with unmasked columns T == ActiveTokens. Codes and
+// BF16 activations are contiguous along K, with 16-byte aligned bases and row strides for
+// cp.async. Element offsets use 64-bit products; the remaining 32-bit indices are bounded by
+// the registered N and T.
 
+#include "core/device.h"
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
@@ -22,6 +42,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 
@@ -38,8 +59,8 @@ union Fp8A16SmallTMmaSharedStorage {
     float partial[Schedule::kKWarps * (Schedule::kTileTokens / 8) * 32 * 4];
 };
 
-// Keep small instantiations static. Launchers of larger tiles must opt in and provide this
-// many dynamic bytes; the union reuses staging storage for the reduction.
+// Storage within the 48 KiB static limit stays static; larger storage is this many bytes of
+// opt-in dynamic shared memory, which launch_fp8_a16_small_t_mma provides.
 template <class Schedule, bool DoubleBuffered>
 inline constexpr std::size_t fp8_a16_small_t_mma_dynamic_shared_bytes = [] {
     constexpr std::size_t kBytes = sizeof(Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>);
@@ -65,7 +86,7 @@ template <class Geometry, int ActiveTokens, class Schedule, class Output = Fp8Co
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_small_t_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
-    const __nv_bfloat16* __restrict__ row_scales, Output output, int columns = ActiveTokens) {
+    const __nv_bfloat16* __restrict__ row_scales, Output output, int columns) {
     constexpr int kHidden     = Geometry::kInputRows;
     constexpr int kTileK      = Schedule::kTileKPerWarp;
     constexpr int kWarps      = Schedule::kKWarps;
@@ -273,6 +294,36 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
             }
         }
     }
+}
+
+// Launches fp8_a16_small_t_mma_kernel on `stream` over Geometry::kOutputRows / 16 CTAs. Opt-in
+// dynamic storage sets the kernel's dynamic shared-memory limit once per instantiation; the call
+// makes no stream operation, so the first launch may occur during CUDA Graph capture. The
+// pointers and Output must satisfy the kernel's layout preconditions and remain valid until the
+// launch completes. Throws std::invalid_argument for a column count outside the tile, and the
+// CUDA error of a failed attribute or launch.
+template <class Geometry, int ActiveTokens, class Schedule, class Output, bool MaskedColumns,
+          bool DoubleBuffered = false>
+void launch_fp8_a16_small_t_mma(const __nv_bfloat16* x, const std::uint8_t* weight_codes,
+                                const __nv_bfloat16* row_scales, const Output& output, int columns,
+                                cudaStream_t stream) {
+    const bool valid_columns =
+        MaskedColumns ? columns >= 1 && columns <= ActiveTokens : columns == ActiveTokens;
+    if (!valid_columns) {
+        throw std::invalid_argument("fp8 A16 small-T MMA: column count outside the tile");
+    }
+    constexpr auto kKernel = fp8_a16_small_t_mma_kernel<Geometry, ActiveTokens, Schedule, Output,
+                                                        MaskedColumns, DoubleBuffered>;
+    constexpr std::size_t kDynamicBytes =
+        fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered>;
+    if constexpr (kDynamicBytes > 0) {
+        static const cudaError_t attribute = cudaFuncSetAttribute(
+            kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kDynamicBytes));
+        CUDA_CHECK(attribute);
+    }
+    kKernel<<<Geometry::kOutputRows / Schedule::kRowsPerCta, Schedule::kThreads, kDynamicBytes,
+              stream>>>(x, weight_codes, row_scales, output, columns);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail

@@ -38,12 +38,9 @@ void launch_small_mma(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor
     static_assert(Schedule::kTileTokens == Capacity);
     const Fp8GdnInputOutput output{static_cast<__nv_bfloat16*>(qkv.data),
                                    static_cast<__nv_bfloat16*>(z.data)};
-    fp8_a16_small_t_mma_kernel<Geometry, Capacity, Schedule, Fp8GdnInputOutput, true>
-        <<<Geometry::kOutputRows / Schedule::kRowsPerCta, Schedule::kThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1]);
-    CUDA_CHECK(cudaGetLastError());
+    launch_fp8_a16_small_t_mma<Geometry, Capacity, Schedule, Fp8GdnInputOutput, true>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1], stream);
 }
 
 // [16384,5120]: sixteen K warps (1024-column groups) through 8 columns, eight through 24, four
