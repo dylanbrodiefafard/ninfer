@@ -143,13 +143,11 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    Otherwise use the existing two-pool split capped by remaining codec counts, GCLOCK and
    frequency filter. Flex slots retain fixed addresses/counts and ordinary borrow/return rules.
 
-Helper experts are excluded from warm start and from admit lookups, frequency and counters;
-§11.1 narrows the same eligibility further to the tail's F3 records. Helper mode runs with
-predictive staging disabled (its tail candidates are about 0.1% of routes and their misses are
-hidden under the helper wait), so `moe_expert_cache_stage` has no eligibility. Extend
-`moe_expert_cache_admit` with an optional per-layer eligibility bitset; its routed set U is
-intersected with that bitset **before all hit, protection, frequency and miss processing**.
-Existing callers omit the bitset and retain their exact semantics. `_fill`, `_commit` and `_defer` consume already-filtered
+Helper experts are excluded from warm start, admit lookups/frequency/counters and decode
+lookahead staging; §11.1 narrows the same eligibility further to the tail's F3 records. Extend `moe_expert_cache_admit` with an optional per-layer eligibility bitset;
+its routed set U is intersected with that bitset **before all hit, protection, frequency and
+miss processing**. Extend `_stage` candidate eligibility likewise. Existing callers omit the
+bitset and retain their exact semantics. `_fill`, `_commit` and `_defer` consume already-filtered
 placements and need no new policy. `_window` remains unfiltered; helper mode streams no windows
 (§11.1). Helper-mode prefill also excludes helper experts from *persistent admission*; it sends
 their routes to the R9700 (§11.2). No foreign pointer
@@ -228,7 +226,7 @@ mathematics in the target:
    PCIe transfer: the same 5200 N bytes are sent to mapped host memory. Maximum compact storage
    is 499,712 aligned bytes at T96; it is reused only after the layer's response/join.
    No host route readback or CUDA callback.
-2. **Local branch.** Admit sees only eligible local experts. Existing admitted/fill-stream
+2. **Local branch.** Admit/stage see only eligible local experts. Existing admitted/fill-stream
    fork, resident work, mapped misses, deferred slot work and commit remain ordered as in
    `moe_expert_cache.h`. Add `moe_experts_local_partial`: reuse grouping/gate-up/down kernels,
    exclude helper assignments when building jobs, and emit an **FP32** `[2560,T]` sum of
@@ -636,7 +634,7 @@ Ordered ownership packages, allowing parallel implementation without shared-file
 | 1. HIP expert + build owner (already active) | HIP Op contract, `src/ops` HIP implementation, its tests, and **all CMake files**. Own gfx1201 compilation/link recipe and opt-in test registration. Agree bank/active-assignment/N interfaces with integrator; no core/target scheduling in the Op. | Independent exact codec and FP64 Op oracle at real shapes; measured expert costs T1/4/20/48; Werror and applicable quality gates. |
 | 2. Integrator, parallel with 1 | New `src/core/hip_device.*`, `expert_mailbox.*`; no CMake or `src/ops` edits. Provide a source-list request to owner 1. | CPU compile checks where applicable; dual-runtime nonce/sequence/SKIP/cancel/deadline/idle teardown and CUDA memcheck/racecheck after build wiring. |
 | 3. Integrator, after interface agreement | New target `expert_helper.*`, compiled profile/tool, `expert_residency.*`, `program.*`: actual capacity plan, immutable upload, filtered warm start, helper lifetime and memory report. No edits to Op tests owned by 1. | Exact placement/byte budget from independent CPU model, upload transport check, full/no-flex and undersized-capacity cases, unchanged flag-off allocations. |
-| 4. Op owner, while 3 proceeds | CUDA partition/local-partial/join and cache eligibility in contracts, wrappers and launchers; corresponding existing/new Op tests. All `src/ops`, `include/ninfer/ops` and Op-test changes stay with this owner. | Full/partial FP64 oracle and exact masks; filtered admit/frequency model, unaffected default/window/fill/commit behavior; captured overlap memcheck/racecheck. |
+| 4. Op owner, while 3 proceeds | CUDA partition/local-partial/join and cache eligibility in contracts, wrappers and launchers; corresponding existing/new Op tests. All `src/ops`, `include/ninfer/ops` and Op-test changes stay with this owner. | Full/partial FP64 oracle and exact masks; filtered admit/frequency/stage model, unaffected default/window/fill/commit behavior; captured overlap memcheck/racecheck. |
 | 5. Integrator, after 2–4 | `forward.{h,cpp}`, `verify_impl.h`, `speculative_impl.h`: stable storage, graph seams, prefill exception, begin/finish/cancel and publication error fence. Integrator owns target runtime files exclusively. | Same-column Program parity, C1/C5/C12 and K0–3, graph/eager, prefill interleave, flex transitions and exact state/tiers. |
 | 6. Integrator, after 5 | Engine/CLI/serve option plumbing and diagnostics; parity benchmark option; active docs. Own product/target tests only **after** their file list is agreed with Op owner; CMake registration still goes through owner 1. | OFF and ON builds, ON-without-flag no HIP initialization and unchanged inference, parser/startup errors, Engine real lifecycle and OpenAI/Anthropic smoke. |
 | 7. Integrator with Op-owner fixes only at measured bottlenecks | Priority Engine/HTTP A/Bs and active numerical/performance evidence; no speculative scheduler retuning. | Numerical panel, needle/tracking, paired speed results and limitations; affected fast units/clang-tidy/format/lint gates. Full merge gates only for an actual merge. |
@@ -680,7 +678,7 @@ meaning, P union T.
 holding T. Mechanism:
 
 - **Admission domain.** `ExpertHelperPlacement::admission_mask` marks the F3 records of T. It is the
-  `eligible` bitset of `moe_expert_cache_admit` and of the refill select, uploaded
+  `eligible` bitset of `moe_expert_cache_admit` and `_stage` and of the refill select, uploaded
   once next to `local_eligibility` (P union T, which still selects the 5090's routes and the
   partition). P is outside the domain like H, and NVFP4 records of T are too: the NVFP4 pool has no
   flex slots, so they stay mapped reads. Frequency counts, lookups and the hit counters therefore

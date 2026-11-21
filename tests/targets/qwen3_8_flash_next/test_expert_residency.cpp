@@ -89,8 +89,8 @@ void test_plan() {
 // admission domain is the F3 records 2 and 7, and every other record (NVFP4 5, helper or tail)
 // keeps its mapped host address. Pinned slots are protected for good: owner -2, table entry at the
 // slot, slot index -1, outside the CLOCK ranges. Calibrated warm start fills only flex slots with
-// eligible records, never a fixed slot and never the hotter ineligible record 300. An admit
-// takes only the eligible miss; with
+// eligible records, never a fixed slot and never the hotter ineligible record 300. A stage under
+// the admission mask places only eligible records; an admit takes only the eligible miss; with
 // every flex slot lent, eligible misses stay mapped with exact counters and unmoved hands; once
 // the slots return, admission resumes at the hand. Pinned owners and table entries never change.
 void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t> flex_addresses,
@@ -154,6 +154,27 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
     mask_storage.copy_from_host(admit.data(), mask_storage.bytes);
     const Tensor admit_view(mask_storage.p, DType::I32, {16});
 
+    // Staging under the admission mask: the predictions name pinned (0, 1, 301), ineligible (3, 5,
+    // 300) and eligible records, resident (7) or not (2); only record 2 is placed.
+    ninfer::DeviceBuffer predicted_storage(10 * sizeof(std::int32_t));
+    const std::vector<std::int32_t> predicted{0, 1, 301, 3, 5, 300, 7, 2, 0, 1};
+    predicted_storage.copy_from_host(predicted.data(), predicted_storage.bytes);
+    ninfer::DeviceBuffer staging(2 * kF3Bytes);
+    ninfer::DeviceBuffer stage_columns(2 * 512 * sizeof(std::uint64_t));
+    Tensor stage_ptr(stage_columns.p, DType::I64, {512});
+    Tensor stage_source(static_cast<std::uint64_t*>(stage_columns.p) + 512, DType::I64, {512});
+    ops::moe_expert_cache_stage(Tensor(predicted_storage.p, DType::I32, {10, 1}), 10,
+                                tiered.expert_table(), tiered.host_table(), 0,
+                                {staging.p, staging.bytes}, staging.bytes, stage_ptr, stage_source,
+                                stream, &admit_view);
+    check(cudaStreamSynchronize(stream), "tiered stage");
+    std::vector<std::uint64_t> expected_stage(512, 0);
+    std::vector<std::uint64_t> expected_source(addresses.begin(), addresses.end());
+    expected_stage[2]  = reinterpret_cast<std::uint64_t>(staging.p);
+    expected_source[2] = expected_stage[2] | 1U;
+    expect(download<std::uint64_t>(stage_ptr.data, 512) == expected_stage &&
+               download<std::uint64_t>(stage_source.data, 512) == expected_source,
+           "staging places only the eligible non-resident record");
     Tensor tier_expert = tiered.expert_table();
     Tensor tier_fill   = tiered.fill_table();
     ops::moe_expert_cache_admit(Tensor(tier_ids.p, DType::I32, {10, 1}), tier_expert,

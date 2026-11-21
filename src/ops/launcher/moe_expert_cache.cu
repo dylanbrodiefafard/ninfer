@@ -558,8 +558,8 @@ constexpr std::uint64_t kNotPlaced = ~std::uint64_t{0};
 //   1. score[e] = 0;
 //   2. the block strides over the k T (token, rank) pairs, adding W_j to score[id] with shared
 //      U32 atomics (integer, so the sums are exact in any order);
-//   3. thread e reads its table entries; a candidate (non-resident) keeps its score as its key, any
-//   other expert
+//   3. thread e reads its table entries; a candidate (non-resident and, with an eligibility bitset,
+//      eligible) keeps its score as its key, any other expert
 //      writes key 0 (a candidate's score is positive). It sets offset[e] = kNotPlaced and, as a
 //      candidate, counts the keys ahead of it (larger, or equal at a lower expert): its rank r,
 //      where it writes order[r] = e and bytes[r] = n_e. Every thread reads all 512 keys in the same
@@ -569,13 +569,11 @@ constexpr std::uint64_t kNotPlaced = ~std::uint64_t{0};
 //   5. thread e writes stage_ptr[e] and source[e].
 // key aliases score: thread e reads score[e] and writes key[e] = score[e] or 0 at the same index,
 // and the other threads read keys only after the next barrier.
-__global__ void __launch_bounds__(kStageThreads)
-    moe_expert_cache_stage_kernel(const std::int32_t* __restrict__ predicted, int tokens,
-                                  int candidates, const std::uint64_t* __restrict__ expert_ptr,
-                                  const std::uint64_t* __restrict__ host_ptr,
-                                  std::uint64_t staging_base, std::uint64_t budget_bytes,
-                                  std::uint64_t* __restrict__ stage_ptr,
-                                  std::uint64_t* __restrict__ source) {
+__global__ void __launch_bounds__(kStageThreads) moe_expert_cache_stage_kernel(
+    const std::int32_t* __restrict__ predicted, int tokens, int candidates,
+    const std::uint64_t* __restrict__ expert_ptr, const std::uint64_t* __restrict__ host_ptr,
+    std::uint64_t staging_base, std::uint64_t budget_bytes, std::uint64_t* __restrict__ stage_ptr,
+    std::uint64_t* __restrict__ source, const std::uint32_t* __restrict__ eligible) {
     __shared__ unsigned key[kMoeExperts];
     __shared__ int order[kMoeExperts];
     __shared__ unsigned bytes[kMoeExperts];
@@ -598,10 +596,12 @@ __global__ void __launch_bounds__(kStageThreads)
     const std::uint64_t host     = host_ptr[expert];
     const std::uint64_t resident = expert_ptr[expert];
     const bool streamed          = resident == host;
-    const unsigned score         = streamed ? key[expert] : 0U;
-    key[expert]                  = score;
-    offset[expert]               = kNotPlaced;
-    const int count              = __syncthreads_count(score != 0U ? 1 : 0);
+    const bool admissible =
+        eligible == nullptr || ((eligible[expert / 32] >> (expert % 32)) & 1U) != 0;
+    const unsigned score = streamed && admissible ? key[expert] : 0U;
+    key[expert]          = score;
+    offset[expert]       = kNotPlaced;
+    const int count      = __syncthreads_count(score != 0U ? 1 : 0);
     if (score != 0U) {
         int rank = 0;
         for (int other = 0; other < kMoeExperts; ++other) {
@@ -683,10 +683,11 @@ void moe_expert_cache_stage_launch(const std::int32_t* predicted, std::int32_t t
                                    std::int32_t candidates, const std::uint64_t* expert_ptr,
                                    const std::uint64_t* host_ptr, std::uint64_t staging_base,
                                    std::uint64_t budget_bytes, std::uint64_t* stage_ptr,
-                                   std::uint64_t* source, cudaStream_t stream) {
+                                   std::uint64_t* source, const std::uint32_t* eligible,
+                                   cudaStream_t stream) {
     moe_expert_cache_stage_kernel<<<1, kStageThreads, 0, stream>>>(
         predicted, tokens, candidates, expert_ptr, host_ptr, staging_base, budget_bytes, stage_ptr,
-        source);
+        source, eligible);
     CUDA_CHECK(cudaGetLastError());
 }
 

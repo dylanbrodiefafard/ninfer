@@ -415,7 +415,9 @@ inline constexpr std::int32_t kMoeStageMaxTokens = 8192;
  *   score[e]   = sum of W_j over every (j, t) with j < k, t < T and predicted[j,t] = e (ids outside
  *                [0,512) contribute nothing);
  *   resident e : expert_ptr[e,l] != host_ptr[e,l];
- *   candidates : every non-resident e with score[e] > 0, in descending score, ties to the lower e;
+ *   eligible e : the bit of e in eligible (bit e % 32 of word e / 32), or every e without it;
+ *   candidates : every non-resident eligible e with score[e] > 0, in descending score, ties to the
+ *                lower e;
  *   placement  : with used = 0, each candidate e in that order, of n_e = moe_expert_record_bytes(
  *                tag(host_ptr[e,l])) bytes, is placed at offset used when used + n_e <=
  *                budget_bytes (then used += n_e) and is skipped otherwise;
@@ -446,8 +448,9 @@ inline constexpr std::int32_t kMoeStageMaxTokens = 8192;
  * 1 <= candidates <= kMoeStageMaxCandidates; expert_ptr and host_ptr I64 [512,L] as for
  * moe_expert_cache_admit, 0 <= layer < L; stage_ptr and source contiguous I64 [512], 8-byte
  * aligned; staging.data 256-byte aligned with budget_bytes <= staging.bytes, or null with
- * staging.bytes == budget_bytes == 0 (nothing is placed). Every tensor and the staging span are
- * pairwise disjoint; the tables and predicted are read only.
+ * staging.bytes == budget_bytes == 0 (nothing is placed); eligible, when not null, contiguous I32
+ * [16] holding layer l's U32 bitset as for moe_expert_cache_admit. Every tensor and the staging
+ * span are pairwise disjoint; the tables, predicted and eligible are read only.
  *
  * Grid: one CTA of 512 threads. Integer shared-memory atomics accumulate the scores (exact and
  * independent of order); thread e then ranks its candidate by counting the candidates ahead of it,
@@ -458,7 +461,7 @@ inline constexpr std::int32_t kMoeStageMaxTokens = 8192;
 void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
                             const Tensor& expert_ptr, const Tensor& host_ptr, std::int32_t layer,
                             DeviceSpan staging, std::size_t budget_bytes, Tensor& stage_ptr,
-                            Tensor& source, cudaStream_t stream);
+                            Tensor& source, cudaStream_t stream, const Tensor* eligible = nullptr);
 
 /**
  * Op: moe_expert_cache_defer

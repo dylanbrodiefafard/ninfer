@@ -79,12 +79,14 @@ void moe_expert_cache_window_launch(const std::uint64_t* expert_ptr, const std::
                                     std::uint64_t* window_ptr, cudaStream_t stream);
 
 // expert_ptr and host_ptr are the layer's columns; predicted is I32 [10,tokens]; staging_base is 0
-// when budget_bytes is 0 and nothing can be placed.
+// when budget_bytes is 0 and nothing can be placed; eligible is null or the layer's U32 [16]
+// eligibility bitset.
 void moe_expert_cache_stage_launch(const std::int32_t* predicted, std::int32_t tokens,
                                    std::int32_t candidates, const std::uint64_t* expert_ptr,
                                    const std::uint64_t* host_ptr, std::uint64_t staging_base,
                                    std::uint64_t budget_bytes, std::uint64_t* stage_ptr,
-                                   std::uint64_t* source, cudaStream_t stream);
+                                   std::uint64_t* source, const std::uint32_t* eligible,
+                                   cudaStream_t stream);
 
 // fill_ptr is the layer's column.
 void moe_expert_cache_defer_launch(const std::uint64_t* fill_ptr, const std::uint64_t* stage_ptr,

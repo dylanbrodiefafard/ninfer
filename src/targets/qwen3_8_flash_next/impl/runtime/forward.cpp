@@ -1703,10 +1703,22 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     if (next) {
         const DeviceSpan span = staging_.span;
         Tensor stage = staging_.stage.slice(1, parity(following), 1).view({ops::kMoeExperts});
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        const Tensor next_eligible =
+            helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.admission_eligibility) +
+                                 static_cast<std::size_t>(following) * ops::kMoeExpertMaskWords,
+                             DType::I32, {ops::kMoeExpertMaskWords})
+                    : Tensor{};
+#endif
         ops::moe_expert_cache_stage(columns(staging_.ids, ops::kMoeTopK, tokens),
                                     kStagingCandidates, expert_table_, host_table_, following, span,
                                     staging_budget_bytes(following, tokens), stage, staging_.source,
-                                    fs);
+                                    fs
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                                    ,
+                                    helper_ ? &next_eligible : nullptr
+#endif
+        );
         CUDA_CHECK(cudaEventRecord(stage_planned_.get(), fs));
     }
     ops::MoeExpertBank bank = weights.experts;
