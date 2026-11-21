@@ -69,6 +69,8 @@ constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
 // (mismatches scaled to length) also holds the B1 histories of repeated requests: 32-token
 // answers to 21000-token prompts, 16 and 8 tokens around a 40000-token interrupted prefill, and a
 // 48-token answer after cancellations, replayed against a Program whose mirror set differs.
+// Observed with the R9700 helper: selected gap at most .122790 per history and at most 4/32
+// top-1 mismatches, against bounds of .43 and 8/32, 4/16, 2/8.
 struct ReplayCriterion {
     double mean_gap;
     std::size_t mismatches;
