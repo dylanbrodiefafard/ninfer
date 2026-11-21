@@ -194,6 +194,8 @@ public:
     const std::vector<ObjectDescriptor>& objects() const noexcept;
     const ObjectDescriptor* find(std::string_view name) const noexcept;
 
+    // The path this reader was opened with, for a consumer that streams the artifact again later.
+    [[nodiscard]] std::filesystem::path path() const;
     std::uint64_t file_bytes() const noexcept;
     std::uint64_t payload_offset() const noexcept;
     PayloadSpan payload(const ObjectDescriptor& object) const;

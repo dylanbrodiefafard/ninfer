@@ -21,8 +21,10 @@ enum class HelperRoundSplit : std::uint8_t { Whole, Halves };
 // Which split an eager verification uses: the Program's policy, or the unsplit round.
 enum class RoundSchedule : std::uint8_t { Policy, Whole };
 
-// The policy's bounds, from the per-layer timeline model (rows >= 3 and 18 <= T <= 48 gain under
-// every modeled scenario at the helper table's shapes): the 5090's per-call layer chain is mostly
+// The policy's bounds, from the per-layer timeline model (expert-helper doc section 12): every
+// default shape of the helper table gains under every modeled scenario, with and without helper
+// mirrors, while the admitted width-2 step-down shapes (T18-24) lose up to 5% in the worst base
+// scenario and up to 10% in the worst mirror scenario. The 5090's per-call layer chain is mostly
 // fixed cost, so narrower rounds cannot hide two chains behind the R9700's experts. Above
 // ops::kMoeHelperPersistentMaxTokens columns the whole round takes the helper's grouped route.
 inline constexpr std::int32_t kHelperPipelineMinRows    = 3;

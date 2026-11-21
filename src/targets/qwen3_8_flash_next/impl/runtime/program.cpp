@@ -11,7 +11,10 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -128,13 +131,14 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
         throw std::invalid_argument("qwen3_8_flash_next Program: expert_window_layers must lie "
                                     "in [0, 1]");
     }
-    const ExpertHostStore& store = model.experts();
-    std::size_t largest          = 0;
-    for (std::int32_t layer = 0; layer < store.layers(); ++layer) {
+    const std::span<const ops::MoeExpertCodec> codecs = model.expert_records().codecs();
+    std::size_t largest                               = 0;
+    for (std::int32_t layer = 0; layer < model.expert_records().layers(); ++layer) {
         std::size_t bytes = 0;
         for (std::int32_t expert = 0; expert < kRoutedExperts; ++expert) {
-            bytes +=
-                static_cast<std::size_t>(ops::moe_expert_record_bytes(store.codec(layer, expert)));
+            bytes += static_cast<std::size_t>(ops::moe_expert_record_bytes(
+                codecs[static_cast<std::size_t>(layer) * kRoutedExperts +
+                       static_cast<std::size_t>(expert)]));
         }
         largest = std::max(largest, bytes);
     }
@@ -194,7 +198,157 @@ ExpertSlotPlan slot_plan(const LoadedModel& model, const ProgramOptions& options
         }
         budget = free_bytes - needed;
     }
-    return plan_expert_slots(budget, model.experts().codec_counts());
+    return plan_expert_slots(budget, model.expert_records().codec_counts());
+}
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// The helper variant of load_expert_records: stream the artifact once to P, H and T.
+ExpertRecords load_helper_expert_records(const LoadedModel& model, const ProgramOptions& options,
+                                         const DeviceContext& device, ExpertHelper& helper,
+                                         std::span<const std::uint64_t> flex_addresses) {
+    const artifact::LoadProgress progress{.callback = options.load_progress};
+    const artifact::LoadProgress* const report = options.load_progress ? &progress : nullptr;
+    const ExpertRecordSource& source           = model.expert_records();
+    const ExpertHelperPlacement& placement     = helper.placement();
+    const ExpertSlotPlan& fixed                = helper.primary_plan();
+    placement.validate(source.codecs());
+
+    // T: the records the 5090 computes (P union T) that are not pinned.
+    std::vector<std::uint32_t> tail(placement.local_eligibility.size());
+    for (std::size_t word = 0; word < tail.size(); ++word) {
+        tail[word] = placement.local_eligibility[word] & ~placement.primary_mask[word];
+    }
+    ExpertRecords records{ExpertHostStore(source.codecs(), kExpertHostChunkBytes, tail),
+                          nullptr,
+                          {},
+                          plan_warm_mirrors(placement.admission_mask, placement.mirror_mask,
+                                            kExpertHelperCalibCounts, flex_addresses.size())};
+    std::vector<std::uint64_t> mirror_destination(source.codecs().size(), 0);
+    for (const WarmExpertMirror& mirror : records.warm_mirrors) {
+        mirror_destination[static_cast<std::size_t>(mirror.code)] =
+            flex_addresses[mirror.flex_slot];
+    }
+    // Every record a 5090 path can read from the host (tail records through mapped memory, the
+    // admission-eligible ones also by copy) is kept, and no pinned or helper record is.
+    for (std::size_t index = 0; index < source.codecs().size(); ++index) {
+        const bool kept = records.store().kept(static_cast<std::int32_t>(index / kRoutedExperts),
+                                               static_cast<std::int32_t>(index % kRoutedExperts));
+        if (kept != (placement.tier(index) == ExpertPlacementTier::Tail)) {
+            throw std::logic_error("expert helper host store keeps the wrong records at record " +
+                                   std::to_string(index));
+        }
+    }
+    for (std::size_t tag = 0; tag < records.pinned_pools.size(); ++tag) {
+        if (fixed.slots[tag] > 0) {
+            records.pinned_pools[tag] =
+                DeviceBuffer(static_cast<std::size_t>(fixed.slots[tag]) *
+                             static_cast<std::size_t>(ops::moe_expert_record_bytes(
+                                 static_cast<ops::MoeExpertCodec>(tag))));
+        }
+    }
+    std::atomic<std::size_t> pinned_written{0}, helper_written{0}, tail_written{0},
+        mirror_written{0};
+    // Chunks run on worker threads. Both primary and mirror copies borrow the read buffer;
+    // synchronize before it is reused, including on failure. The HIP uploader stages its own bytes.
+    const auto deliver = [&](std::span<const ExpertRecordView> chunk) {
+        device.bind_to_current_thread();
+        bool copied = false;
+        try {
+            for (const ExpertRecordView& record : chunk) {
+                const auto index = static_cast<std::size_t>(record.index);
+                switch (placement.tier(index)) {
+                case ExpertPlacementTier::Primary: {
+                    const auto tag          = static_cast<std::size_t>(source.codecs()[index]);
+                    const std::int32_t slot = placement.primary_slot[index];
+                    if (slot < 0 || slot >= fixed.slots[tag]) {
+                        throw std::logic_error("pinned record " + std::to_string(index) +
+                                               " has fixed slot " + std::to_string(slot) +
+                                               " outside its pool of " +
+                                               std::to_string(fixed.slots[tag]));
+                    }
+                    auto* destination = static_cast<std::byte*>(records.pinned_pools[tag].p) +
+                                        static_cast<std::size_t>(slot) * record.bytes.size();
+                    CUDA_CHECK(cudaMemcpyAsync(destination, record.bytes.data(),
+                                               record.bytes.size(), cudaMemcpyHostToDevice,
+                                               device.stream));
+                    copied = true;
+                    pinned_written.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                case ExpertPlacementTier::Helper:
+                    helper.upload_record(record.index, record.bytes);
+                    helper_written.fetch_add(1, std::memory_order_relaxed);
+                    if (mirror_destination[index] != 0) {
+                        // NOLINTNEXTLINE(performance-no-int-to-ptr): a slot device address.
+                        auto* destination = reinterpret_cast<void*>(mirror_destination[index]);
+                        CUDA_CHECK(cudaMemcpyAsync(destination, record.bytes.data(),
+                                                   record.bytes.size(), cudaMemcpyHostToDevice,
+                                                   device.stream));
+                        copied = true;
+                        mirror_written.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    break;
+                case ExpertPlacementTier::Tail:
+                    records.store().write_record(record.index / kRoutedExperts,
+                                                 record.index % kRoutedExperts, record.bytes);
+                    tail_written.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        } catch (...) {
+            // The failing call's error wins; the copies still read the bounce buffer.
+            if (copied) { static_cast<void>(cudaStreamSynchronize(device.stream)); }
+            throw;
+        }
+        if (copied) { CUDA_CHECK(cudaStreamSynchronize(device.stream)); }
+    };
+    source.stream(deliver, report);
+    const auto expect = [](const char* tier, std::size_t written, std::int32_t first,
+                           std::int32_t second) {
+        if (written != static_cast<std::size_t>(first) + static_cast<std::size_t>(second)) {
+            throw std::runtime_error(std::string("the record pass delivered ") +
+                                     std::to_string(written) + " " + tier + " records, not " +
+                                     std::to_string(first + second));
+        }
+    };
+    expect("pinned", pinned_written.load(), placement.primary_counts[0],
+           placement.primary_counts[1]);
+    expect("helper", helper_written.load(), placement.helper_counts[0], placement.helper_counts[1]);
+    expect("tail", tail_written.load(), placement.tail_counts[0], placement.tail_counts[1]);
+    if (mirror_written.load() != records.warm_mirrors.size()) {
+        throw std::runtime_error("the record pass did not write every warm mirror");
+    }
+    helper.finish_upload();
+    return records;
+}
+#endif
+
+// Gives the Program its routed-expert records. Without a helper every record stays on the host:
+// the Program shares the model's one full store, which the first such Program fills. With a
+// helper the placement is final and the Program reads the artifact once: P goes to the 5090's
+// fixed pools, H to the helper's bank (and selected H records also to 5090 flex slots), and only
+// T enters the host store. The placement differs between Programs (it
+// follows each Program's fixed slots and helper bank), so a helper Program always streams. The
+// pinned pools are allocated here, before the stream, and handed to the ExpertResidency, which
+// adopts them as its fixed slots.
+ExpertRecords load_expert_records(const LoadedModel& model, const ProgramOptions& options,
+                                  [[maybe_unused]] const DeviceContext& device
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                                  ,
+                                  ExpertHelper* helper,
+                                  std::span<const std::uint64_t> flex_addresses
+#endif
+) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper != nullptr) {
+        return load_helper_expert_records(model, options, device, *helper, flex_addresses);
+    }
+#endif
+    const artifact::LoadProgress progress{.callback = options.load_progress};
+    return ExpertRecords{std::nullopt,
+                         &model.full_expert_store(options.load_progress ? &progress : nullptr),
+                         {},
+                         {}};
 }
 
 void validate_sampling(const LaneSampling& sampling) {
@@ -245,16 +399,23 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                         options.lanes, round_width(options), helper_prefill_tokens(options),
                         options.helper_pipeline, device.stream, extents_.flex_addresses().size())
                   : nullptr),
+      records_(
+          load_expert_records(model, options, device, helper_.get(), extents_.flex_addresses())),
       residency_(
-          model.experts(), helper_ ? helper_->primary_plan() : slot_plan(model, options, state_),
+          records_.host(), helper_ ? helper_->primary_plan() : slot_plan(model, options, state_),
           extents_.flex_addresses(),
           helper_ ? std::span<const std::uint64_t>(kExpertHelperCalibCounts) : options.calib_counts,
           device.stream,
           helper_ ? ExpertTiers{.primary_slots     = helper_->placement().primary_slot,
-                                .admit_eligibility = helper_->placement().admission_mask}
+                                .admit_eligibility = helper_->placement().admission_mask,
+                                .pinned_pools      = &records_.pinned_pools,
+                                .mirror_domain     = helper_->placement().mirror_mask,
+                                .warm_mirrors      = records_.warm_mirrors,
+                                .helper            = helper_.get()}
                   : ExpertTiers{}),
 #else
-      residency_(model.experts(), slot_plan(model, options, state_), extents_.flex_addresses(),
+      records_(load_expert_records(model, options, device)),
+      residency_(records_.host(), slot_plan(model, options, state_), extents_.flex_addresses(),
                  options.calib_counts, device.stream),
 #endif
       flex_demand_(plan_flex_demand(residency_.admittable_f3_records(),
@@ -273,15 +434,85 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                     sizeof(std::uint32_t)),
       speculative_options_(options.speculative), forced_adaptive_k_(options.forced_adaptive_k),
       expert_route_profile_path_(options.expert_route_profile_path) {
+    extents_.report_held(residency_);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        std::cerr << "expert-helper mirrors domain-F3=" << helper_->placement().mirror_count
+                  << " warm=" << residency_.warm_mirrors() << " flex-F3=" << residency_.flex_slots()
+                  << " tail-F3=" << residency_.admittable_f3_records() << '\n';
+    }
+#endif
     write_route_profile(true);
 }
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+std::int32_t Program::verify_helper_mirrors() {
+    if (!helper_ || pending_batch_ || pending_speculative_) {
+        throw std::logic_error("mirror comparison requires an idle helper Program");
+    }
+    // The stream synchronization below also completes any mirror copy the join published, so
+    // no readback overwrites staging a CUDA copy still reads.
+    residency_.join_refill(stream_);
+    const auto& domain = helper_->placement().mirror_mask;
+    std::vector<std::uint64_t> addresses(domain.size() * 32);
+    CUDA_CHECK(cudaMemcpyAsync(addresses.data(), residency_.expert_table().data,
+                               addresses.size() * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
+                               stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    std::vector<std::byte> copy(ops::kMoeF3RecordBytes);
+    std::int32_t compared = 0;
+    for (std::size_t code = 0; code < addresses.size(); ++code) {
+        const std::uint64_t address = addresses[code] & ~std::uint64_t{1};
+        if (address == 0 || (domain[code / 32] >> (code % 32) & 1U) == 0) { continue; }
+        helper_->begin_mirror_readback(static_cast<std::int32_t>(code));
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
+        CUDA_CHECK(cudaMemcpy(copy.data(), reinterpret_cast<const void*>(address), copy.size(),
+                              cudaMemcpyDeviceToHost));
+        if (std::memcmp(copy.data(), helper_->mirror_readback(MirrorReadback::Wait), copy.size()) !=
+            0) {
+            throw std::logic_error("mirror bytes differ from helper bank at record " +
+                                   std::to_string(code));
+        }
+        ++compared;
+    }
+    return compared;
+}
+
+void Program::report_helper_routes() {
+    // Decode/verification lookups (unique per layer call) by placement tier, whether resident or
+    // not; mirror hits are H lookups computed on the 5090 from a mirror; local misses are the
+    // admit counters' demand misses (P is pinned, so they are T records read from mapped host
+    // memory) since the last diagnostic clear.
+    const ExpertRouteProfile profile       = forward_.expert_route_profile();
+    const Forward::MirrorCounts mirrors    = forward_.expert_mirror_counts();
+    const ExpertCacheCounts cache          = forward_.expert_cache_counts();
+    const ExpertHelperPlacement& placement = helper_->placement();
+    std::array<std::uint64_t, 3> tiers{};
+    for (std::size_t entry = 0; entry < profile.decode_lookups.size(); ++entry) {
+        tiers[static_cast<std::size_t>(placement.tier(entry))] += profile.decode_lookups[entry];
+    }
+    const std::uint64_t total = tiers[0] + tiers[1] + tiers[2];
+    const auto share          = [](std::uint64_t part, std::uint64_t whole) {
+        return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
+    };
+    std::cerr << "expert-helper decode lookups P=" << tiers[0] << " H=" << tiers[1]
+              << " T=" << tiers[2] << " H-F3=" << mirrors.lookups << " mirror-hits=" << mirrors.hits
+              << " (" << share(mirrors.hits, tiers[1]) << "% of H, " << share(mirrors.hits, total)
+              << "% of all moved H to P)"
+              << " resident-mirrors=" << residency_.resident_mirrors(stream_)
+              << " local-misses=" << cache.misses[0] + cache.misses[1] << '\n';
+}
+#endif
 
 Program::~Program() {
     try {
         write_route_profile(true);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_) { report_helper_routes(); }
+#endif
     } catch (const std::exception& error) {
-        // Destruction cannot propagate; a failed final diagnostic write is visible to the user.
-        std::cerr << "expert route profile final write failed: " << error.what() << '\n';
+        // Destruction cannot propagate; a failed final diagnostic is visible to the user.
+        std::cerr << "expert route profile or helper report failed: " << error.what() << '\n';
     }
 }
 
@@ -290,14 +521,16 @@ bool Program::service_expert_refill(bool allow) {
         throw std::logic_error("expert refill requires a settled round");
     }
     // Each boundary consumes the demand state of the round that just ended, so a boundary that
-    // ran no decode round (idle, prefill-only) never inherits an older round's misses.
-    const bool demand_misses = forward_.take_round_demand_misses();
+    // ran no decode round (idle, prefill-only) never inherits an older round's misses. A settled
+    // round's counted mirror lookups may rank a new mirror candidate.
+    const Forward::RoundDemand demand = forward_.take_round_demand();
+    if (demand.settled) { residency_.note_decode_round(); }
     // The refill select would otherwise queue behind the whole grid of a pending GDN replay fold,
     // and the next round's graph A, ordered after it, would lose its overlap with the fold.
     cudaStream_t priority = forward_.fork_priority_stream();
     bool active           = false;
     try {
-        active = residency_.service_refill(priority, copy_stream_, allow && !demand_misses);
+        active = residency_.service_refill(priority, copy_stream_, allow && !demand.misses);
     } catch (...) {
         forward_.join_priority_stream();
         throw;
@@ -500,8 +733,9 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::array lanes{lane};
         dflash_->flush(lanes);
     }
-    // Refill yields before a prefill window owns PCIe traffic. This joins at most one copy;
-    // the compute stream waits on its event rather than synchronizing the host.
+    // Refill yields before a prefill window owns PCIe traffic: the compute stream waits on the
+    // one reservation's queued copy, and a mirror whose bank readback has not delivered yet is
+    // released, so the host never waits (ExpertResidency::join_refill).
     residency_.join_refill(stream_);
     PrefillStep step;
     step.consumed =

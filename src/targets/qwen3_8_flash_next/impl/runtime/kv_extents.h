@@ -49,8 +49,9 @@ namespace ninfer::targets::qwen3_8_flash_next {
  * it allocates no device memory. Invariants: a CacheHeld extent has no mapped page, so no lane's
  * block table names it, and a KvLent extent's slots are never admitted or read through the tables.
  *
- * Ordering. Extent transitions run on the compute stream in call order. make_room joins the
- * one outstanding background refill copy through its event and publishes its protected slot,
+ * Ordering. Extent transitions run on the compute stream in call order. make_room settles the
+ * one outstanding background refill through stream waits (ExpertResidency::join_refill: a queued
+ * copy publishes its protected slot, a mirror reservation without a queued copy is released),
  * then enqueues an extent's borrow before the caller maps its pages. The borrow follows every
  * reader of the evicted records and precedes every write of the pages as KV, on this stream and on
  * the copy stream after DeviceContext::order_copy_after_compute. No demand fill may be pending: the
@@ -107,6 +108,11 @@ public:
     // extent stays with the KV pool as the spare; a pool of fewer than 2 E pages never lends its
     // only extent again.
     void give_back(ExpertResidency& cache);
+
+    // Tells the cache the flex slots it holds and one extent's slots, the mirrors' margin
+    // (ExpertResidency::set_flex_held). make_room and give_back report after every change; the
+    // owner reports once when both objects exist.
+    void report_held(ExpertResidency& cache) const;
 
     // Joins the event's previous record, including detached host-image copies, into the copy
     // stream, then records its final use of a lane's pages and images. The caller owns the

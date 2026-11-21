@@ -101,7 +101,9 @@ Options:
   --kv-format F        QSA state format: nvfp4 (default) or bf16
   --lanes L,..         lanes-check and pipeline-check: batch sizes (default 2,4,12);
                        lanes-bench: concurrencies
-  --kv-capacity N      bench/lanes-bench: shared QSA pool tokens (default: every lane's context)
+  --kv-capacity N      bench/lanes-bench/dflash-acceptance: shared QSA pool tokens (default:
+                       every lane's context); a larger pool leaves idle extents for the flex
+                       expert slots (with the helper, the mirrors)
   --spec none|dflash   lanes-bench/lanes-trace/pipeline-check: disabled (default) or native
                        DFlash2 (pipeline-check requires it)
   --draft-tokens K     fixed K in [0,7]; lanes-bench also uses it as the adaptive ceiling
@@ -148,8 +150,9 @@ Pipeline-check mode (a HIP-enabled build with --expert-helper-pci, --spec dflash
 run_pipeline_check): at every --lanes batch size and chain width 2..K+1 whose round the policy
 pipelines, the pipelined round's features, routes and committed continuation images must equal
 each half's alone exactly, and at every shape a captured speculative round must equal the eager
-verification of its chain. It writes pipeline_check.json and exits 1 on any difference or when no shape was
-pipelined.
+verification of its chain. A shape counts only when its resident mirror set stayed fixed across
+its runs (the route split follows it). It writes pipeline_check.json and exits 1 on any difference
+or when no pipelined shape kept its mirror set.
 Dflash-acceptance mode uses every [S,2048] input sequence at frontiers 64,128,...,1984, with
 K=3, temperature 1, top-k 20, top-p .95 and verifier-selected anchors. It writes realized native
 conditional accept-walk counts to dflash_acceptance.json, not integrated acceptance probabilities.
@@ -1163,8 +1166,13 @@ struct ExactComparison {
 //   it verified, both committed with its licensed counts: features, routes and every lane's GDN
 //   and PLE state. Its DFlash2 context and pending features follow the drafter, which only the
 //   speculative round runs. The unpipelined shapes are the graph-versus-eager control.
-// Writes pipeline_check.json; returns 1 when any exact comparison differs or no shape was
-// pipelined, and 0 otherwise.
+// Mirrors make a route local while its record is resident, so two runs are comparable only under
+// the same mirror set. Nothing here refills (after startup only Program::service_expert_refill
+// places a mirror), so the set can only shrink, through demand admission or a KV reclaim; an
+// unchanged resident count across a shape's runs therefore means an unchanged set. A shape whose
+// count changed is reported but its comparisons are inconclusive and excluded from the verdict.
+// Writes pipeline_check.json; returns 1 when any exact comparison of a shape with a fixed mirror
+// set differs or no pipelined shape kept its mirror set, and 0 otherwise.
 int run_pipeline_check(const Options& options, std::span<const std::int32_t> stream_tokens) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (!options.expert_helper_pci) {
@@ -1234,9 +1242,10 @@ int run_pipeline_check(const Options& options, std::span<const std::int32_t> str
     std::ofstream report(options.out / "pipeline_check.json");
     report << std::setprecision(6) << "{\"prompt_tokens\": " << prompt_tokens
            << ", \"shapes\": [\n";
-    bool first_shape              = true;
-    std::int64_t pipelined_shapes = 0;
-    std::int64_t mismatches       = 0;
+    bool first_shape                  = true;
+    std::int64_t conclusive_pipelined = 0;
+    std::int64_t inconclusive_shapes  = 0;
+    std::int64_t mismatches           = 0;
     for (const std::int32_t rows : options.lane_counts) {
         for (std::int32_t width = 2; width <= widest; ++width) {
             const bool pipelined = forward.round_split(rows, width) == fn::HelperRoundSplit::Halves;
@@ -1258,6 +1267,10 @@ int run_pipeline_check(const Options& options, std::span<const std::int32_t> str
                                         device.stream);
             }
             CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            // After the prefills, whose KV reclaims may evict mirrors.
+            const std::int32_t mirrors_before = program.experts().resident_mirrors(device.stream);
+            std::int64_t shape_mismatches     = 0;
+
             const auto restore = [&] {
                 for (std::size_t i = 0; i < row_count; ++i) {
                     program.reuse_lane(lanes[i], reserve, prefixes[i], fn::LaneSampling{},
@@ -1289,7 +1302,6 @@ int run_pipeline_check(const Options& options, std::span<const std::int32_t> str
                    << ", \"pipelined\": " << (pipelined ? "true" : "false");
             first_shape = false;
             if (pipelined) {
-                ++pipelined_shapes;
                 const PipelineObservation split =
                     verify_eager(lanes, chain, fn::RoundSchedule::Policy, full);
                 restore();
@@ -1312,7 +1324,7 @@ int run_pipeline_check(const Options& options, std::span<const std::int32_t> str
                                                                      count * columns),
                         fn::RoundSchedule::Whole, std::span<const std::int32_t>(full).first(count));
                     const ExactComparison exact(split, alone, begin, count, columns, true);
-                    mismatches += exact.mismatches();
+                    shape_mismatches += exact.mismatches();
                     const std::int64_t logits_differing = differing_columns(
                         std::span<const std::uint16_t>(split.logits), begin * columns,
                         std::span<const std::uint16_t>(alone.logits), count * columns, kVocab);
@@ -1331,6 +1343,7 @@ int run_pipeline_check(const Options& options, std::span<const std::int32_t> str
             // of the chain it verified, both committed with its licensed counts.
             restore();
             std::vector<std::int32_t> anchors;
+            anchors.reserve(row_count);
             for (std::size_t row = 0; row < row_count; ++row) {
                 anchors.push_back(chain[row * columns]);
             }
@@ -1349,23 +1362,35 @@ int run_pipeline_check(const Options& options, std::span<const std::int32_t> str
             const PipelineObservation eager =
                 verify_eager(lanes, spec_chain, fn::RoundSchedule::Policy, counts);
             const ExactComparison exact(eager, speculative, 0, row_count, columns, false);
-            mismatches += exact.mismatches();
+            shape_mismatches += exact.mismatches();
             std::int64_t committed = 0;
             for (const std::int32_t count : counts) { committed += count; }
             std::cerr << "speculative graphs vs eager (" << committed << " committed tokens): ";
             exact.report(std::cerr, report << ", \"speculative_vs_eager\": ");
-            std::cerr << '\n';
-            report << "}";
+            const std::int32_t mirrors_after = program.experts().resident_mirrors(device.stream);
+            const bool mirrors_fixed         = mirrors_after == mirrors_before;
+            if (mirrors_fixed) {
+                mismatches += shape_mismatches;
+                conclusive_pipelined += pipelined ? 1 : 0;
+            } else {
+                ++inconclusive_shapes;
+            }
+            std::cerr << "\n  resident mirrors " << mirrors_before << " -> " << mirrors_after
+                      << (mirrors_fixed ? "" : " (mirror set changed: inconclusive)") << '\n';
+            report << ", \"resident_mirrors\": [" << mirrors_before << ", " << mirrors_after
+                   << "], \"conclusive\": " << (mirrors_fixed ? "true" : "false") << "}";
             for (const fn::Lane lane : lanes) { program.close_lane(lane); }
         }
     }
-    const bool pass = mismatches == 0 && pipelined_shapes > 0;
-    report << "\n], \"pipelined_shapes\": " << pipelined_shapes
+    const bool pass = mismatches == 0 && conclusive_pipelined > 0;
+    report << "\n], \"conclusive_pipelined_shapes\": " << conclusive_pipelined
+           << ", \"inconclusive_shapes\": " << inconclusive_shapes
            << ", \"exact_mismatches\": " << mismatches
            << ", \"pass\": " << (pass ? "true" : "false") << "}\n";
     if (!report) { throw std::runtime_error("cannot write pipeline_check.json"); }
-    std::cerr << "pipeline-check: " << (pass ? "PASS" : "FAIL") << " (" << pipelined_shapes
-              << " pipelined shapes, " << mismatches << " exact mismatches)\n";
+    std::cerr << "pipeline-check: " << (pass ? "PASS" : "FAIL") << " (" << conclusive_pipelined
+              << " conclusive pipelined shapes, " << inconclusive_shapes << " inconclusive shapes, "
+              << mismatches << " exact mismatches)\n";
     return pass ? 0 : 1;
 #else
     static_cast<void>(options);

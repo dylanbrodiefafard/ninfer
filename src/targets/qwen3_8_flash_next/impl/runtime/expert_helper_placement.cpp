@@ -1,6 +1,7 @@
 #include "runtime/expert_helper_placement.h"
 
 #include <algorithm>
+#include <string>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -30,6 +31,58 @@ bool ExpertHelperPlacement::helper_owns(std::size_t index) const {
     return tier(index) == ExpertPlacementTier::Helper;
 }
 
+void ExpertHelperPlacement::validate(std::span<const ops::MoeExpertCodec> codecs) const {
+    const auto fail = [](const std::string& what) {
+        throw std::logic_error("expert placement: " + what);
+    };
+    if (codecs.size() != kEntries || primary_mask.size() != kEntries / 32 ||
+        local_eligibility.size() != kEntries / 32 || admission_mask.size() != kEntries / 32 ||
+        primary_slot.size() != kEntries) {
+        fail("shapes are not [48,512]");
+    }
+    const auto bit = [](const std::vector<std::uint32_t>& mask, std::size_t index) {
+        return (mask[index / 32] >> (index % 32) & 1U) != 0;
+    };
+    std::array<std::vector<bool>, 2> slot_taken;
+    for (std::size_t tag = 0; tag < 2; ++tag) {
+        slot_taken[tag].assign(static_cast<std::size_t>(primary_counts[tag]), false);
+    }
+    std::array<std::int32_t, 3> tiers{}; // P, H, T
+    std::int32_t admitted = 0;
+    for (std::size_t i = 0; i < kEntries; ++i) {
+        const auto tag     = static_cast<std::size_t>(codecs[i]);
+        const bool primary = bit(primary_mask, i);
+        const bool local   = bit(local_eligibility, i);
+        if (tag >= 2) { fail("unsupported codec at record " + std::to_string(i)); }
+        if (primary && !local) { fail("pinned record " + std::to_string(i) + " is not local"); }
+        const bool tail = local && !primary;
+        ++tiers[primary ? 0 : (tail ? 2 : 1)];
+        if ((primary_slot[i] >= 0) != primary) {
+            fail("record " + std::to_string(i) + " has a fixed slot exactly when it is not pinned");
+        }
+        if (primary) {
+            const auto slot = static_cast<std::size_t>(primary_slot[i]);
+            if (slot >= slot_taken[tag].size() || slot_taken[tag][slot]) {
+                fail("pinned record " + std::to_string(i) + " has a repeated or out-of-range slot");
+            }
+            slot_taken[tag][slot] = true;
+        }
+        const bool admit = bit(admission_mask, i);
+        if (admit != (tail && codecs[i] == ops::MoeExpertCodec::F3G32)) {
+            fail("admission is not exactly the F3 records of the tail at record " +
+                 std::to_string(i));
+        }
+        admitted += admit ? 1 : 0;
+    }
+    const auto sum = [](const std::array<std::int32_t, 2>& counts) {
+        return counts[0] + counts[1];
+    };
+    if (tiers[0] != sum(primary_counts) || tiers[1] != sum(helper_counts) ||
+        tiers[2] != sum(tail_counts) || admitted != admission_count) {
+        fail("tier counts do not match the masks");
+    }
+}
+
 ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
                                          std::span<const std::uint64_t> counts,
                                          std::array<std::int32_t, 2> fixed,
@@ -44,6 +97,7 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
     result.local_eligibility.assign(kEntries / 32, ~std::uint32_t{0});
     result.primary_mask.assign(kEntries / 32, 0);
     result.admission_mask.assign(kEntries / 32, 0);
+    result.mirror_mask.assign(kEntries / 32, 0);
     result.primary_slot.assign(kEntries, -1);
     std::array<std::vector<std::size_t>, 2> by_codec;
     for (std::size_t i = 0; i < kEntries; ++i) {
@@ -101,6 +155,10 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
         }
         left -= bytes;
         result.local_eligibility[i / 32] &= ~(std::uint32_t{1} << (i % 32));
+        if (codecs[i] == ops::MoeExpertCodec::F3G32) {
+            result.mirror_mask[i / 32] |= std::uint32_t{1} << (i % 32);
+            ++result.mirror_count;
+        }
         ++result.helper_counts[tag];
         --result.remaining_counts[tag];
         result.helper_bytes[tag] += bytes;

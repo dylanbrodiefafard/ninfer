@@ -432,14 +432,33 @@ public:
         return last_round_demand_misses_;
     }
 
-    // Returns and clears that state, so a boundary that ran no round afterwards reads false.
-    [[nodiscard]] bool take_round_demand_misses() noexcept {
-        return std::exchange(last_round_demand_misses_, false);
+    // The decode/verification rounds settled since the previous take: whether any settled, and
+    // whether the latest had local demand misses.
+    struct RoundDemand {
+        bool settled = false;
+        bool misses  = false;
+    };
+
+    // Returns and clears that state, so a boundary that ran no round afterwards reads neither.
+    [[nodiscard]] RoundDemand take_round_demand() noexcept {
+        return {.settled = std::exchange(round_settled_, false),
+                .misses  = std::exchange(last_round_demand_misses_, false)};
     }
 
     // Lifetime decode-only totals; never reset by the diagnostic counter clear. Exclusive
     // Forward ownership is required; synchronizes the compute stream before returning.
     [[nodiscard]] ExpertRouteProfile expert_route_profile();
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Lifetime decode/verification mirror totals (unique per layer call): routed mirror-domain
+    // records and those computed locally from a mirror. Synchronizes the compute stream.
+    struct MirrorCounts {
+        std::uint64_t lookups = 0;
+        std::uint64_t hits    = 0;
+    };
+
+    [[nodiscard]] MirrorCounts expert_mirror_counts();
+#endif
 
     // The counters once the stream's enqueued work completes; synchronizes the stream.
     [[nodiscard]] ExpertCacheCounts expert_cache_counts();
@@ -565,6 +584,11 @@ private:
         // Lifetime-stable addresses shared by eager verification and every decode graph.
         Tensor decode_cache_counters; // I64 [2,2]
         Tensor decode_route_counts;   // I64 [512,48]
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        // I64 [2]: decode/verification routed mirror-domain records and those resident (mirror
+        // hits), the ops::MoeCacheMirrors counters; zero without a helper.
+        Tensor decode_mirror_counters;
+#endif
         // I64 [512,2]: column b holds the placements of the layer streamed through window b.
         Tensor window_columns;
         Tensor dflash_features;
@@ -780,6 +804,10 @@ private:
     Tensor host_table_;
     Tensor fill_table_;
     ops::MoeExpertCache cache_;
+    // The cache's mirror domain and activity (ExpertResidency), null without mirrors.
+    ops::MoeMirrorState mirror_state_;
+    // How decode/verification admits count mirror lookups (ExpertResidency).
+    ops::MoeMirrorLookups decode_mirror_lookups_;
     ForwardOptions options_;
     cudaStream_t stream_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -825,6 +853,7 @@ private:
     std::array<std::uint64_t, 4> previous_round_cache_counts_{};
     PinnedHostBuffer round_cache_counts_{sizeof(previous_round_cache_counts_)};
     bool last_round_demand_misses_ = false;
+    bool round_settled_            = false;
     std::int32_t feature_offset_   = 0;
     std::int32_t feature_columns_  = 0;
     // Pinned mirror of ChunkInputs at the same offsets from the activation arena base.

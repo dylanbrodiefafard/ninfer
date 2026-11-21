@@ -160,8 +160,9 @@ inline constexpr std::uint32_t kSpeculativeMaxProbeRounds = 4096;
 
 // Request-owned continuation metadata. Only complete, published accept walks are observations;
 // rejected and truncated packets must not train the policy. No other request's timing or
-// acceptance participates. A batch-size cap lowers the ceiling for the request's lifetime; an
-// acceptance step-down lowers it until a probe (advance) restores the earlier ceiling.
+// acceptance participates. The ceiling follows acceptance evidence alone: a step-down lowers it
+// until a probe (advance) restores the earlier ceiling. The batch table's cap is applied to the
+// executed width each round and never changes the ceiling.
 struct SpeculativeRequestPolicy {
     std::array<std::uint32_t, kDflashMaxK> reached{}, accepted{}, low_windows{};
     std::int32_t width   = 0;
@@ -178,8 +179,7 @@ struct SpeculativeRequestPolicy {
 
     // Once per published adaptive round of this request, after observe. A ceiling lowered by
     // acceptance returns to `restore` after probe_rounds rounds, with fresh windows; a probe that
-    // survives as many rounds as it waited ends and restores the base hold. The Program's
-    // batch-size cap applies to the restored ceiling as to any other.
+    // survives as many rounds as it waited ends and restores the base hold.
     void advance() {
         ++held;
         if (probing == 0 && restore > ceiling && held >= probe_rounds) {

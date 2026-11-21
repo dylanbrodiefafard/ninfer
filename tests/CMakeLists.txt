@@ -106,6 +106,10 @@ ninfer_add_test(ninfer_flash_next_kv_tiers_test
 target_include_directories(ninfer_flash_next_kv_tiers_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 # Pins about 1 GB of host memory and reads it from the GPU.
+# Streams synthetic records from a temporary artifact through caller-owned buffers; needs no GPU.
+ninfer_add_test(ninfer_flash_next_expert_record_source_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_record_source.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
 ninfer_add_test(ninfer_flash_next_expert_residency_test
   SOURCES targets/qwen3_8_flash_next/test_expert_residency.cpp
   LIBRARIES ninfer_qwen3_8_flash_next ninfer_ops)
@@ -537,6 +541,9 @@ set_tests_properties(ninfer_moe_expert_cache_refill_test PROPERTIES LABELS "kern
 add_test(NAME ninfer_moe_expert_cache_pinned_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_moe_expert_cache_test> --pinned)
 set_tests_properties(ninfer_moe_expert_cache_pinned_test PROPERTIES LABELS "kernel;sanitizer;racecheck")
+add_test(NAME ninfer_moe_expert_cache_mirrors_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_moe_expert_cache_test> --mirrors)
+set_tests_properties(ninfer_moe_expert_cache_mirrors_test PROPERTIES LABELS "kernel;sanitizer;racecheck")
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_fill_test)
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_stage_test)
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_window_test)
