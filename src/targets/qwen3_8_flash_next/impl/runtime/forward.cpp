@@ -1704,10 +1704,9 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     // mirror steps of admit and partition off while no slot holds one and placement is closed.
     const bool mirrored = helper_ && mirror_state_.domain.data != nullptr;
     const ops::MoeCacheMirrors mirrors{
-        .state          = mirror_state_,
-        .lookups        = helper_round ? ops::MoeMirrorLookups::CountedActivityPacing
-                                       : ops::MoeMirrorLookups::Ignored,
-        .counters       = helper_round ? chunk_.decode_mirror_counters : Tensor{},
+        .state    = mirror_state_,
+        .lookups  = helper_round ? ops::MoeMirrorLookups::Counted : ops::MoeMirrorLookups::Ignored,
+        .counters = helper_round ? chunk_.decode_mirror_counters : Tensor{},
         .primary_weight = kMirrorPrimaryWeight};
     // The round's local set, P union T union the resident mirrors, which the partition derives
     // from the tables and the local partial then uses; prefill runs the static split.

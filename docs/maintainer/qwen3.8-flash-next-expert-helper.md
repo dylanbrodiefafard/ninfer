@@ -908,7 +908,8 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   outnumber tail lookups many times over (30 to 1 at high-fill C8), and pacing the halving by them
   would age the tail's TinyLFU counts that much faster and degrade its admission filter. With full
   coverage (T empty) nothing else advances the period, so there the mirror lookups pace it
-  (`MoeMirrorLookups::CountedActivityPacing` with `kMoeMirrorPaces` set by placement).
+  (the activity's `kMoeMirrorPaces` entry, which placement sets, so a graph captured before
+  placement follows it).
   Refill places mirrors only while the flex slots the cache holds exceed T's flex demand (admittable
   F3 records beyond the admit-fixed F3 slots) by at least one extent
   (`ExpertResidency::set_flex_held`, reported by `KvExpertExtents` after every lend or return).

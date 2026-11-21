@@ -1284,10 +1284,9 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         activity_pacing = paces ? 1 : 0;
         activity_buffer.copy_from_host(&activity_pacing, sizeof(activity_pacing),
                                        ops::kMoeMirrorPaces * sizeof(std::int32_t));
-        const ops::MoeCacheMirrors view{.state = mirror_state,
-                                        .lookups =
-                                            counted ? ops::MoeMirrorLookups::CountedActivityPacing
-                                                    : ops::MoeMirrorLookups::Ignored,
+        const ops::MoeCacheMirrors view{.state          = mirror_state,
+                                        .lookups        = counted ? ops::MoeMirrorLookups::Counted
+                                                                  : ops::MoeMirrorLookups::Ignored,
                                         .counters       = counted ? sums_view : Tensor{},
                                         .primary_weight = mirrors.primary_weight};
         const auto mirrors_before = static_cast<std::int64_t>(mirror_owners().size());

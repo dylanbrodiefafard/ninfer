@@ -403,9 +403,8 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
     }
     detail::MoeAdmitMirrorArgs mirror_args;
     if (mirrors != nullptr) {
-        constexpr const char* kOp  = "moe_expert_cache_admit";
-        const bool activity_pacing = mirrors->lookups == MoeMirrorLookups::CountedActivityPacing;
-        const bool counted = activity_pacing || mirrors->lookups == MoeMirrorLookups::Counted;
+        constexpr const char* kOp = "moe_expert_cache_admit";
+        const bool counted        = mirrors->lookups == MoeMirrorLookups::Counted;
         if (eligible == nullptr || (mirrors->counters.data != nullptr && !counted)) {
             throw std::invalid_argument(std::string(kOp) +
                                         ": mirrors need eligible, and mirror counters need "
@@ -417,10 +416,9 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
                                         ": mirrors need the frequency state and a "
                                         "primary_weight in [1, 1024]");
         }
-        mirror_args.state           = validate_mirror_state(mirrors->state, layers, kOp, ranges);
-        mirror_args.counted         = counted;
-        mirror_args.activity_pacing = activity_pacing;
-        mirror_args.primary_weight  = mirrors->primary_weight;
+        mirror_args.state          = validate_mirror_state(mirrors->state, layers, kOp, ranges);
+        mirror_args.counted        = counted;
+        mirror_args.primary_weight = mirrors->primary_weight;
         if (mirrors->counters.data != nullptr) {
             const Tensor& sums = mirrors->counters;
             if (!contiguous_2d(sums, DType::I64, sizeof(std::int64_t)) || sums.ne[0] != 2 ||

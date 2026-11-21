@@ -42,14 +42,14 @@ struct MoeMirrorStateArgs {
 };
 
 // The mirrors of an admit (MoeCacheMirrors): the state, whose domain row `layer` protects the
-// routed mirrors' slots; counted adds the routed mirror records to the frequency state and, when
-// counters is not null, to its two U64 sums (routed mirror records, resident ones).
+// routed mirrors' slots; counted adds the routed mirror records to the frequency state (and to its
+// halving lookups while the activity's kMoeMirrorPaces entry is nonzero) and, when counters is not
+// null, to its two U64 sums (routed mirror records, resident ones).
 // primary_weight weighs an eligible miss against a mirror victim (MoeCacheMirrors). A non-null
 // domain requires the frequency state (MoeAdmitPolicyArgs::counts).
 struct MoeAdmitMirrorArgs {
     MoeMirrorStateArgs state;
     bool counted                = false;
-    bool activity_pacing        = false; // read whether mirror lookups pace halving from activity
     std::uint64_t* counters     = nullptr;
     std::int32_t primary_weight = 1;
 };

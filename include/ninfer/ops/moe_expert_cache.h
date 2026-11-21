@@ -130,10 +130,9 @@ struct MoeExpertCache {
 /** Whether an admit adds its routed mirror records to the frequency state (MoeCacheMirrors). */
 enum class MoeMirrorLookups : std::uint8_t {
     // Count them: the call's routes are decode/verification routes that rank mirror candidates.
+    // Whether they also advance the halving period is device state (kMoeMirrorPaces), so a
+    // captured admit follows a placement that is settled only after capture.
     Counted,
-    // Count them and read the pacing choice from the device mirror activity. A captured admit
-    // can use this when the eligibility domain is settled after capture, before replay.
-    CountedActivityPacing,
     // Do not count them (prefill): the domain still protects routed mirrors and weighs mirror
     // victims.
     Ignored,
@@ -168,8 +167,9 @@ inline constexpr std::int32_t kMoeMirrorActivityEntries = 3;
  *            the mirrors it places itself and passes the state to every borrow of a range that
  *            can hold a mirror.
  *
- *            activity[kMoeMirrorPaces] is read only in CountedActivityPacing mode. The caller
- *            sets it nonzero if the admission domain is empty.
+ *            activity[kMoeMirrorPaces] is nonzero when an admit's counted mirror lookups also
+ *            advance the frequency halving period (MoeCacheMirrors). Only the caller writes it,
+ *            between Op calls in stream order; only admit with Counted lookups reads it.
  *
  * The mirrors are inactive while the first two entries are zero: no slot holds a mirror and refill
  * places none, so admit takes no mirror step (MoeCacheMirrors) and moe_expert_partition uses its
@@ -186,9 +186,9 @@ struct MoeMirrorState {
  *
  *   state    the domain and activity (MoeMirrorState).
  *   lookups  whether admit counts the call's routed mirror records (below).
- *   counters I64 [2] or null; with counted lookups, counters[0] +=
- *            the routed mirror records of the call and counters[1] += those of them resident in a
- *            slot (the mirror hits), modulo 2^64. Requires counted lookups.
+ *   counters I64 [2] or null; with Counted lookups, counters[0] += the routed mirror records of
+ *            the call and counters[1] += those of them resident in a slot (the mirror hits),
+ *            modulo 2^64. Requires Counted lookups.
  *   primary_weight W in [1, kMoeCacheMaxPrimaryWeight]: the benefit of one use of a resident
  *            primary (eligible) record relative to one use of a mirror. A primary record takes a
  *            mirror's slot only when W times its count is at least the mirror's count (admit and
@@ -203,12 +203,12 @@ struct MoeMirrorState {
  * the CLOCK victim of miss u holds a mirror o, u is admitted only when W * counts[u] >= counts[o]
  * (counts after step 2; this replaces the FrequencyFilter comparison for that pair, under either
  * admission, and requires the frequency state); otherwise slot s is left unchanged and the hand
- * stays advanced, as for a filtered miss. With counted lookups, frequency step 2 also counts every
- * v in V; with Counted lookups grows only by |U|, so the halving period stays paced by the cache's
- * own lookups and mirror traffic (which can outnumber them many times over) does not age the
- * eligible records' counts faster; with CountedActivityPacing and a nonzero kMoeMirrorPaces it
- * grows by |U| + |V|. V takes no part in
- * hits, misses, admission or the Lookups/Misses counters, whether its records are resident or not.
+ * stays advanced, as for a filtered miss. With Counted lookups, frequency step 2 also counts every
+ * v in V. Its lookups total grows by |U| while activity[kMoeMirrorPaces] is zero, so the halving
+ * period stays paced by the cache's own lookups and mirror traffic (which can outnumber them many
+ * times over) does not age the eligible records' counts faster, and by |U| + |V| while it is
+ * nonzero (a cache whose own lookups never advance the period). V takes no part in hits, misses,
+ * admission or the Lookups/Misses counters, whether its records are resident or not.
  * Every mirror the call evicts decrements activity[kMoeMirrorSlots].
  *
  * The call reads the activity when it starts. While the mirrors are inactive,
