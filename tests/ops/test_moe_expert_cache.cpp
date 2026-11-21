@@ -1134,8 +1134,10 @@ int run_pinned(std::uint32_t seed, cudaStream_t stream) {
 // the mirror lookups pace the halving, and ignoring them on the third (a prefill admit), filtered
 // by frequency on every other; flex extent borrows and
 // returns (a KV reclaim evicts mirrors with the rest); and refill select/publish against an
-// independent oracle of the contract's slot rule, sometimes with a demand admit between them and
-// on every third refill a release before the publish (a forced join of a mirror reservation). An
+// independent oracle of the contract's slot rule, sometimes with a demand admit between them and,
+// on every third step before the gate first closes, a release before the publish (a forced join of
+// a mirror reservation). Releases keep emptying the flex region, so the later open stretches run
+// without them and fill it, which the swap of a hotter mirror for the coldest one needs. An
 // admit may evict a mirror but never one its call routes. The mirror activity follows a placement
 // gate the test opens and closes (closed: refill displaces only), and its slot count must equal
 // the model's mirror-held slots plus a pending mirror reservation after every step. One stretch
@@ -1146,6 +1148,9 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     constexpr std::int32_t kExtent   = 36;
     constexpr std::int32_t kMinCount = 2;
     constexpr auto kFlex             = ops::MoeCacheSlotRegion::Flex;
+    // Steps [kGateClosedFirst, kGateClosedEnd) close the placement gate with mirrors resident.
+    constexpr std::int32_t kGateClosedFirst = 240;
+    constexpr std::int32_t kGateClosedEnd   = 320;
     const std::array<PoolConfig, kPools> pools{
         {{40, 512, 0, 1, 40}, {100, 256, 3 * kExtent, kExtent, 100}}};
     std::mt19937 rng(seed);
@@ -1323,7 +1328,9 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     // reservation and any eviction to the model.
     // Empty slots, primary replacements, mirror swaps, and primary candidates the weight kept out.
     std::array<std::int32_t, 4> placements{};
-    const auto oracle_select = [&](bool candidates) -> std::array<std::int32_t, 2> {
+    // Mirror reservations a forced join released.
+    std::int32_t released_mirrors = 0;
+    const auto oracle_select      = [&](bool candidates) -> std::array<std::int32_t, 2> {
         const std::vector<std::int32_t> index = model_slot_index(model);
         std::int32_t best_primary = -1, best_mirror = -1;
         const auto better = [&](std::int32_t code, std::int32_t best) {
@@ -1440,11 +1447,13 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
             // A demand admit between select and publish (it may install a primary candidate).
             admit(step, want[0] / kExperts);
         }
-        // Every third step a forced join releases the reservation before publish: a mirror
-        // reservation returns its slot empty and leaves the mirror count, while a primary one is
-        // unchanged and publish completes it.
-        const bool released_mirror = step % 3 == 1 && pending_mirror;
-        if (step % 3 == 1) {
+        // On every third step before the gate first closes, a forced join releases the
+        // reservation before publish: a mirror reservation returns its slot empty and leaves the
+        // mirror count, while a primary one is unchanged and publish completes it.
+        const bool releases        = step % 3 == 1 && step < kGateClosedFirst;
+        const bool released_mirror = releases && pending_mirror;
+        if (released_mirror) { ++released_mirrors; }
+        if (releases) {
             device.refill_release_mirror(state, mirror_state, stream);
             cuda_synchronize(stream);
             if (released_mirror) {
@@ -1492,14 +1501,13 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         failures += check_activity(label);
     };
     // Refills dominate and extents toggle rarely, so the flex region runs full for long stretches
-    // and every slot-rule branch occurs. Steps 240 to 319 close the gate with mirrors resident;
-    // steps 403 to 482 lend every extent with the gate closed.
+    // and every slot-rule branch occurs. Steps 403 to 482 lend every extent with the gate closed.
     constexpr std::int32_t kAllLentFirst = 403;
     constexpr std::int32_t kAllLentEnd   = 483;
     for (std::int32_t step = 0; step < 640 && failures == 0; ++step) {
         const std::int32_t phase = step % 8;
         const bool all_lent      = step >= kAllLentFirst && step < kAllLentEnd;
-        const bool open          = !all_lent && (step < 240 || step >= 320);
+        const bool open          = !all_lent && (step < kGateClosedFirst || step >= kGateClosedEnd);
         if (open != placement_open) { set_placement(open); }
         if (step == kAllLentFirst || step == kAllLentEnd) {
             for (std::size_t extent = 0; extent < lent.size(); ++extent) {
@@ -1517,16 +1525,18 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     }
     // The rule's branches all ran: empty slots, a primary record displacing a mirror, a mirror
     // the weight keeps against a primary record, and a hotter mirror replacing the coldest one;
-    // demand evicted unrouted mirrors, and the weight kept some mirror victims.
+    // demand evicted unrouted mirrors, the weight kept some mirror victims, and forced joins
+    // released mirror reservations.
     if (failures == 0 &&
         (placements[0] == 0 || placements[1] == 0 || placements[2] == 0 || placements[3] == 0 ||
          demand_evictions == 0 || mirrors.weighted_refusals == 0 || closed_active_admits == 0 ||
-         inactive_admits == 0)) {
+         inactive_admits == 0 || released_mirrors == 0)) {
         std::cerr << "mirrors: branches not exercised: refill " << placements[0] << ' '
                   << placements[1] << ' ' << placements[2] << ' ' << placements[3]
-                  << ", demand evictions " << demand_evictions << ", weighted refusals "
-                  << mirrors.weighted_refusals << ", closed-gate admits " << closed_active_admits
-                  << ", inactive admits " << inactive_admits << '\n';
+                  << ", released mirrors " << released_mirrors << ", demand evictions "
+                  << demand_evictions << ", weighted refusals " << mirrors.weighted_refusals
+                  << ", closed-gate admits " << closed_active_admits << ", inactive admits "
+                  << inactive_admits << '\n';
         ++failures;
     }
     failures += state_buffer.verify_guards("mirrors refill state");

@@ -22,6 +22,7 @@
 #include "runtime/program.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/qsa.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
 
@@ -174,17 +175,21 @@ void flex_refill_parity(const Inputs& inputs) {
     const ninfer::artifact::Reader reader(inputs.artifact);
     const fn::LoadedModel model(reader, device);
     const Tokens prompt = prompt_tokens(128, 791);
-    const auto execute  = [&](bool refill) {
-        fn::ProgramOptions options;
-        options.ngram_table        = inputs.ngram_table;
-        options.context_tokens     = 32768;
-        options.kv_capacity_tokens = (40 + 2 * 244) * 64;
-        options.lanes              = 2;
-        options.expert_helper_pci  = inputs.expert_helper_pci;
-        // With a helper, leave a real admitted tail even at this small KV capacity. After
-        // reclaim only one extent returns: its slots are needed by the tail, not mirrors.
-        if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
-        fn::Program program(model, options, device);
+    fn::ProgramOptions options;
+    options.ngram_table        = inputs.ngram_table;
+    options.context_tokens     = 32768;
+    options.kv_capacity_tokens = (40 + 2 * 244) * 64;
+    options.lanes              = 2;
+    options.expert_helper_pci  = inputs.expert_helper_pci;
+    // With a helper, leave a real admitted tail even at this small KV capacity. After reclaim only
+    // one extent returns: its slots are needed by the tail, not mirrors.
+    if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
+    // Both runs share one Program and so one placement: a helper sizes its bank from the R9700's
+    // free memory, which falls from one helper Program to the next in a process. Each run
+    // reclaims every extent before its prefill, so its flex slots start empty. The refill run goes
+    // first, so that no earlier decode round's demand misses gate its initial fill.
+    fn::Program program(model, options, device);
+    const auto execute = [&](bool refill) {
         const auto lane   = program.open_lane(33 * 64, fn::LaneSampling{}).value();
         const auto filler = program.open_lane((40 + 2 * 244 - 33) * 64, fn::LaneSampling{}).value();
         require(program.kv_free_tokens() == 0, "refill parity did not fill the QSA pool");
@@ -251,8 +256,8 @@ void flex_refill_parity(const Inputs& inputs) {
         program.close_lane(lane);
         return std::pair{generated, distributions};
     };
-    const auto control  = execute(false);
     const auto refilled = execute(true);
+    const auto control  = execute(false);
     require_equal(refilled.first, control.first, "background flex refill greedy output");
     require(refilled.second == control.second,
             "background flex refill changed represented BF16 decode logits");
@@ -1729,12 +1734,16 @@ void engine_suite(const Inputs& inputs) {
 // scheduler started their HIP leg.
 void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     constexpr std::int32_t kCapacity = 800000;
+    // A lane reserves at most the QSA maximum context, so reserving the whole pool takes lanes.
+    constexpr std::int32_t kContext      = ninfer::ops::kQsaMaximumCapacity;
+    constexpr std::int32_t kReclaimLanes = (kCapacity + kContext - 1) / kContext;
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(inputs.artifact);
     const fn::LoadedModel model(reader, device);
     fn::ProgramOptions options;
     options.ngram_table        = inputs.ngram_table;
-    options.context_tokens     = kCapacity;
+    options.context_tokens     = kContext;
+    options.lanes              = kReclaimLanes;
     options.kv_capacity_tokens = kCapacity;
     options.expert_helper_pci  = ninfer::normalize_helper_pci(pci);
     fn::Program program(model, options, device);
@@ -1750,12 +1759,21 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         return words;
     };
+    // Reserves every pool page across the lanes, which reclaims every lent extent.
     const auto occupy_all = [&] {
-        const auto lane = program.open_lane(kCapacity, fn::LaneSampling{});
-        require(lane.has_value(), "qualification lane must reclaim all extents");
+        std::vector<fn::Lane> lanes;
+        while (program.kv_free_tokens() > 0) {
+            const auto lane = program.open_lane(
+                std::min<std::int64_t>(program.kv_free_tokens(), kContext), fn::LaneSampling{});
+            require(lane.has_value(), "qualification lanes must reclaim all extents");
+            lanes.push_back(*lane);
+        }
         require(activity() == decltype(activity()){} && cache.resident_mirrors(device.stream) == 0,
                 "reclaim must clear both the gate and the mirror count");
-        return *lane;
+        return lanes;
+    };
+    const auto close_all = [&](const std::vector<fn::Lane>& lanes) {
+        for (const fn::Lane lane : lanes) { program.close_lane(lane); }
     };
     const auto drain = [&] {
         const auto deadline = Clock::now() + std::chrono::seconds(30);
@@ -1765,7 +1783,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
         }
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
     };
-    program.close_lane(occupy_all());
+    close_all(occupy_all());
     drain(); // Return the tail first; the live counts are still zero.
     require(activity() == decltype(activity()){1, 0}, "return must reopen mirror placement");
     const auto domain = cache.mirror_state().domain;
@@ -1824,17 +1842,17 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
                program.verify_helper_mirrors() == slots;
     };
 
-    program.close_lane(occupy_all());
+    close_all(occupy_all());
     reserve(false);
     const auto reclaimed = occupy_all();
     require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
             "KV reclaim must release a reservation before its HIP leg");
-    program.close_lane(reclaimed);
+    close_all(reclaimed);
     reserve(true);
     const auto reclaimed_late = occupy_all();
     require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
             "KV reclaim must settle a reservation whose HIP leg started");
-    program.close_lane(reclaimed_late);
+    close_all(reclaimed_late);
 
     const Tokens prompt = prompt_tokens(128, 4409);
     const auto prefill  = [&](bool start_helper_leg) {
