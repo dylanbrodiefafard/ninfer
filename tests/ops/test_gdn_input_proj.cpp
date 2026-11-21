@@ -302,7 +302,7 @@ int run_fp8_2560(bool sanitizer = false) {
     DevicePackedWeight parent(with_distinct_fp8_rows(quantized_weight::make_patterned_weight(
         QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, 619U)));
     int failures = 0;
-    // The sanitizer cases cover the 40- and 48-column small-T MMA tiles, masked and full.
+    // Cover the masked and full 40-column MMA tile and the partial 64-column GEMM tile.
     if (sanitizer) {
         for (const std::int32_t tokens : {36, 40, 41, 48}) {
             failures += run_fp8_case(parent, tokens, ops::LinearPolicy::A16Only);
