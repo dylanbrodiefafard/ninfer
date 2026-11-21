@@ -236,6 +236,8 @@ public:
 
     std::size_t size() const noexcept { return size_; }
 
+    const std::string& path() const noexcept { return path_; }
+
     std::size_t read_direct(std::uint64_t absolute_offset, std::span<std::byte> destination) const {
         constexpr std::size_t alignment = Reader::direct_io_alignment;
         if (absolute_offset % alignment != 0 || destination.size() % alignment != 0 ||
@@ -544,6 +546,8 @@ const ObjectDescriptor* Reader::find(std::string_view name) const noexcept {
     const auto it = impl_->index.find(name);
     return it == impl_->index.end() ? nullptr : &impl_->entries[it->second];
 }
+
+std::filesystem::path Reader::path() const { return impl_->file.path(); }
 
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file.size(); }
 

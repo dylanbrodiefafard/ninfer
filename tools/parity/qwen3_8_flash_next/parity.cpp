@@ -99,7 +99,9 @@ Options:
                       helper mode uses its compiled profile; trace modes are CUDA-only
   --kv-format F        QSA state format: nvfp4 (default) or bf16
   --lanes L,..         lanes-check: batch sizes (default 2,4,12); lanes-bench: concurrencies
-  --kv-capacity N      bench/lanes-bench: shared QSA pool tokens (default: every lane's context)
+  --kv-capacity N      bench/lanes-bench/dflash-acceptance: shared QSA pool tokens (default:
+                       every lane's context); a larger pool leaves idle extents for the flex
+                       expert slots (with the helper, the mirrors)
   --spec none|dflash   lanes-bench/lanes-trace: disabled (default) or native DFlash2
   --draft-tokens K     fixed K in [0,7]; lanes-bench also uses it as the adaptive ceiling
   --adaptive-draft     lanes-bench: batch-size K table with request-local step-down

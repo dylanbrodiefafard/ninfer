@@ -563,8 +563,10 @@ stream has waited for the transfer fence of each lane that last owned those page
 block-table unmap of its last owner. A lane's fence covers every host-tier transfer submitted for it
 (including detached rollback-image copies); returning a run never waits on other lanes' transfers. A background expert refill reserves an
 unpublished flex slot until its copy completes. Before reclaiming cache-held extents, the compute
-stream joins that one refill copy event and publishes or discards its reservation, then borrows
-the slots; there is no host synchronization or whole-copy-stream drain on the reclaim path.
+stream joins that one refill copy event and publishes or discards its reservation (with the
+expert helper, a mirror reservation whose copy from the helper was never queued is released),
+then borrows the slots; there is no host synchronization or whole-copy-stream drain on the
+reclaim path.
 
 With Flash-Next RAM enabled, `--kv-idle-timeout` (default 30 seconds, 0 disables) releases expired
 idle retention at a scheduler boundary, saving complete ordinary originals to RAM, or directly
@@ -581,7 +583,11 @@ pages in the top extent region; failed RAM funding can keep older idle owners re
 Whole free extents return highest first, retaining one spare extent of free KV pages as hysteresis.
 The bound is on owners, not one contiguous run or one fragmented extent per lane. Active lanes
 can keep high pages until they retire; there is no live defragmentation. Returned flex slots
-refill from live frequency counts, hottest into the highest empty slot, one copy at a time,
+refill from live frequency counts, hottest into the highest empty slot (with the expert helper,
+tail records first, then, while the held flex exceeds the tail's demand by at least an extent,
+mirrors of helper records into the lowest empty slots; with no empty slot either takes the
+coldest mirror's slot, a tail record unless the mirror is more than ten times hotter, a mirror
+only when hotter), one copy at a time,
 with zero local demand misses in the latest decode/verification round and no prefill window.
 Completed copies publish even when issuance is gated, without changing captured table addresses.
 
