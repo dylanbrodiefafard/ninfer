@@ -34,7 +34,7 @@ struct MoeAdmitPolicyArgs {
 };
 
 // The cache's mirror state (MoeMirrorState): domain is null (no mirrors) or the U32 [L,16]
-// bitsets of every layer, and then activity is its I32 [2] activity, whose
+// bitsets of every layer, and then activity is its I32 [3] activity, whose
 // kMoeMirrorPlacementOpen entry the kernels read and whose kMoeMirrorSlots entry they keep.
 struct MoeMirrorStateArgs {
     const std::uint32_t* domain = nullptr;
@@ -49,7 +49,7 @@ struct MoeMirrorStateArgs {
 struct MoeAdmitMirrorArgs {
     MoeMirrorStateArgs state;
     bool counted                = false;
-    bool paces                  = false; // counted lookups also advance the halving period
+    bool activity_pacing        = false; // read whether mirror lookups pace halving from activity
     std::uint64_t* counters     = nullptr;
     std::int32_t primary_weight = 1;
 };

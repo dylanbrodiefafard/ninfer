@@ -470,11 +470,7 @@ std::size_t Forward::device_bytes(const ModelView& model, const ForwardOptions& 
                                   const State& state) {
     const ForwardOptions checked = validated(options);
     return plan_activation_bytes(checked) + plan_verify_bytes(checked, state.lanes()) +
-           plan_staging_bytes(checked, state.lanes()) + plan_work_bytes(model, checked, state)
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-           + checked.expert_helper_device_bytes
-#endif
-        ;
+           plan_staging_bytes(checked, state.lanes()) + plan_work_bytes(model, checked, state);
 }
 
 Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
@@ -488,9 +484,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     : model_(model), drafter_(drafter), state_(state), feeder_(feeder),
       expert_table_(experts.expert_table()), host_table_(experts.host_table()),
       fill_table_(experts.fill_table()), cache_(experts.cache()),
-      mirror_state_(experts.mirror_state()),
-      decode_mirror_lookups_(experts.decode_mirror_lookups()), options_(validated(options)),
-      stream_(stream),
+      mirror_state_(experts.mirror_state()), options_(validated(options)), stream_(stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       helper_(helper), helper_view_(helper ? helper->cuda_view() : ExpertHelperCudaView{}),
 #endif
@@ -574,6 +568,13 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     // Capture reads no staging contents and needs no idle feeder (thread-local capture mode), so
     // it can run before any request.
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&graph_memory_.free_before_bytes, &total_bytes));
+        graph_memory_.free_after_bytes = graph_memory_.free_before_bytes;
+    }
+#endif
     if (options_.logits == LogitColumns::Last) { capture_decode_graphs(); }
     if (drafter_ != nullptr) { capture_spec_graphs(); }
     feature_columns_ = 0;
@@ -1190,6 +1191,44 @@ void Forward::enqueue_decode_b(std::int32_t rows, const ForwardObserver* observe
     enqueue_sampling(rows, ops::kSamplePurposeDecode);
 }
 
+void Forward::capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
+                            const std::function<void()>& enqueue,
+                            [[maybe_unused]] cudaStream_t replay_stream) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        const auto context = [this] {
+            return "Flash-Next helper: CUDA Graph startup at " + std::to_string(state_.lanes()) +
+                   " lanes, verify width " + std::to_string(options_.max_verify_width) + ", " +
+                   std::to_string(graph_memory_.count) + " graphs uploaded, " +
+                   std::to_string(graph_memory_.free_after_bytes) + " free primary bytes";
+        };
+        try {
+            if (graph_memory_.free_after_bytes <= kHelperCudaHeadroomBytes) {
+                throw StartupMemoryError(context() + ": insufficient CUDA runtime headroom");
+            }
+            definition.capture(stream_, enqueue);
+            executable.instantiate(definition);
+            executable.upload(replay_stream);
+            // Upload may allocate asynchronously. Settle it before measuring or admitting the
+            // next graph, so a memory failure is attributed to startup, not the first request.
+            const auto status = cudaStreamSynchronize(replay_stream);
+            if (status != cudaSuccess) { throw CudaGraphError("CUDA Graph upload sync", status); }
+            ++graph_memory_.count;
+            std::size_t total_bytes = 0;
+            const auto info         = cudaMemGetInfo(&graph_memory_.free_after_bytes, &total_bytes);
+            if (info != cudaSuccess) { throw CudaGraphError("cudaMemGetInfo", info); }
+        } catch (const CudaGraphError& error) {
+            if (error.status() != cudaErrorMemoryAllocation) { throw; }
+            throw StartupMemoryError(context() + ": " + error.what());
+        }
+        return;
+    }
+#endif
+    definition.capture(stream_, enqueue);
+    executable.instantiate(definition);
+    executable.upload(stream_);
+}
+
 void Forward::capture_decode_graphs() {
     // Every address (staging, frames, arenas, tables) is fixed for the Forward's lifetime, and the
     // workspace scopes allocate the same offsets on every replay; one graph pair per batch size.
@@ -1200,14 +1239,12 @@ void Forward::capture_decode_graphs() {
     decode_b_graphs_.resize(batches);
     for (std::size_t b = 0; b < batches; ++b) {
         const auto rows = static_cast<std::int32_t>(b + 1);
-        decode_a_definitions_[b].capture(stream_,
-                                         [this, rows] { enqueue_decode_a(rows, nullptr); });
-        decode_b_definitions_[b].capture(stream_,
-                                         [this, rows] { enqueue_decode_b(rows, nullptr); });
-        decode_a_graphs_[b].instantiate(decode_a_definitions_[b]);
-        decode_b_graphs_[b].instantiate(decode_b_definitions_[b]);
-        decode_a_graphs_[b].upload(stream_);
-        decode_b_graphs_[b].upload(stream_);
+        capture_graph(
+            decode_a_definitions_[b], decode_a_graphs_[b],
+            [this, rows] { enqueue_decode_a(rows, nullptr); }, stream_);
+        capture_graph(
+            decode_b_definitions_[b], decode_b_graphs_[b],
+            [this, rows] { enqueue_decode_b(rows, nullptr); }, stream_);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
@@ -1668,7 +1705,8 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     const bool mirrored = helper_ && mirror_state_.domain.data != nullptr;
     const ops::MoeCacheMirrors mirrors{
         .state          = mirror_state_,
-        .lookups        = helper_round ? decode_mirror_lookups_ : ops::MoeMirrorLookups::Ignored,
+        .lookups        = helper_round ? ops::MoeMirrorLookups::CountedActivityPacing
+                                       : ops::MoeMirrorLookups::Ignored,
         .counters       = helper_round ? chunk_.decode_mirror_counters : Tensor{},
         .primary_weight = kMirrorPrimaryWeight};
     // The round's local set, P union T union the resident mirrors, which the partition derives

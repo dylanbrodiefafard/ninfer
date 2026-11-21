@@ -2137,9 +2137,23 @@ design serves. The Op takes any geometry, so the target chooses.
   by value and never need re-capture: lending changes only owner state.
 - Lending and reclaiming are ordinary borrows and returns. Lent slots are protected (owner -2), so
   CLOCK skips them, and `moe_experts` never reads them through the tables.
-- `MoeExpertSlotPool::clock_first` limits admit's CLOCK to the slots [clock_first, N): 0 without
-  the helper, F with the pinned tier, so the hand never visits pinned fixed slots. A range whose
-  every slot is protected ends the call's admission after one lap of the range.
+- A CLOCK range whose every slot is protected ends the call's admission after one lap. In helper
+  mode the captured pool contains only the flex slots: P is pinned through the expert address
+  table, not represented by CLOCK slots. Without the helper, CLOCK sees both fixed and flex slots.
+
+**Primary graph memory with an expert helper.** Startup allocates the KV pool, DFlash and Forward
+arenas, link panels and flex-cache metadata, then captures and uploads the actual startup graph
+set before planning the fixed expert pools. This avoids estimating CUDA's private allocation
+per executable: ordinary decode, draft, masked and unmasked target graphs differ, and the set
+scales with configured widths and batches. The graphs capture stable table and flex-cache views,
+not the placement or pinned-pool addresses. Startup fills those tables and uploads the final
+masks after sizing P and H; no graph replays until the single expert record pass and warm start
+are complete. Flex slots still come only from idle whole KV extents and are counted once, in KV.
+Auto sizing leaves 128 MiB free after graph upload and allocation of the fixed pools, subject to
+whole-record rounding and unused capacity. Upload failures from exhausted VRAM and impossible
+budgets fail startup, with no reduced graph set or fallback. The primary-only Program retains
+its 1 GiB reserve with Forward planned before the cache, and the R9700 retains its own 1 GiB
+non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
 
 **Invariants for the target.**
 - Every page id is in exactly one state: KV-free, KV-mapped, or cache extent.

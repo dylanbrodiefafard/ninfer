@@ -1840,7 +1840,10 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
             require(lane.has_value(), "qualification lanes must reclaim all extents");
             lanes.push_back(*lane);
         }
-        require(activity() == decltype(activity()){} && cache.resident_mirrors(device.stream) == 0,
+        const auto words = activity();
+        require(words[ninfer::ops::kMoeMirrorPlacementOpen] == 0 &&
+                    words[ninfer::ops::kMoeMirrorSlots] == 0 &&
+                    cache.resident_mirrors(device.stream) == 0,
                 "reclaim must clear both the gate and the mirror count");
         return lanes;
     };

@@ -358,9 +358,11 @@ state instead of 70 GB. Mirrors in spare GPU slots add no records to the host st
 of all requests: `--kv-dtype nvfp4` (default, about 11.4 KiB per token) or `bf16` (about
 28.6 KiB); `--kv-capacity N` shares N tokens among the lanes and `auto` reserves
 `--max-concurrency` × `--max-context` tokens. The expert cache takes every byte left after the
-weights, that pool, the Program's activations and workspace and a 1 GiB reserve (prefill
-streaming windows borrow cache slots for each windowed super-chunk), so `--kv-capacity-headroom`
-does not apply. On top of that, the pool lends the cache its unreserved pages in extents of 244
+weights, that pool and the Program's activations and workspace. Primary-only startup budgets a
+1 GiB reserve for graphs and runtime (prefill streaming windows borrow cache slots). With the
+helper, the RTX 5090 uploads the configured graphs first and leaves 128 MiB of runtime slack
+before sizing its pinned expert pool; the R9700 has a separate 1 GiB reserve.
+`--kv-capacity-headroom` does not apply. On top of that, the pool lends the cache its unreserved pages in extents of 244
 NVFP4 pages (15,616 tokens, 84 expert records) or 122 BF16 pages, and takes an extent back before a
 request maps its pages, so an `auto` pool sized for every lane's whole context costs the cache only
 what requests actually reserve. Allocation, growth and tier restores take the lowest free page IDs;
