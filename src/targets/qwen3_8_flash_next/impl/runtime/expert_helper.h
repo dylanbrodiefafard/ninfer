@@ -120,9 +120,9 @@ public:
     // partials and compact sources; with a split ring also the halves' round inputs and write
     // scales) for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens] columns
     // and second halves of pipelined rounds of up to split_tokens in [0, kExpertMailboxMaxTokens]
-    // columns (0: no pipelined round, no split ring), the round-wide routed-id panel of max_tokens
-    // columns the second half admits from, the two layer-major eligibility masks, and the prefill
-    // panels for requests of prefill_tokens.
+    // columns (0: no pipelined round, no split ring). Only the split ring needs the round-wide
+    // routed-id panel of max_tokens columns the second half admits from. The total also includes
+    // the two layer-major eligibility masks and the prefill panels for requests of prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
                                                        std::uint32_t split_tokens,
                                                        std::uint32_t prefill_tokens);
