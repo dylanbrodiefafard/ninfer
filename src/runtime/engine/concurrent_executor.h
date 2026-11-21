@@ -2165,10 +2165,14 @@ private:
                     changed = true;
                     return;
                 }
-                if (!request->completion_member) {
-                    (void)instance_.program->reserve_suspension_credit(request->id,
-                                                                       request->suspension_bytes);
-                }
+            }
+            // No window was granted: return the credit to the held window. Besides this
+            // attempt's own reservations, that releases the tentative growth credit of a
+            // KV-pressure transaction that ends here without growth, such as one whose later
+            // victim could not start its suspension.
+            if (!request->completion_member) {
+                (void)instance_.program->reserve_suspension_credit(request->id,
+                                                                   request->suspension_bytes);
             }
         };
         if (growth_priority_ != 0) {
