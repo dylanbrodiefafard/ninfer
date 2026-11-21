@@ -399,12 +399,12 @@ void test_borrow_restarts_refill() {
     while (cache.service_refill(device.stream, device.copy_stream, true)) {
         device.synchronize_all();
     }
-    const auto slots       = extents.slots_per_extent();
+    const auto slots = extents.slots_per_extent();
+    // The helper F3 view holds only the flex slots: index `slots` starts the high extent.
     const auto high_owners = [&] {
-        const auto owners =
-            download<std::int32_t>(cache.cache().pools[1].owner.data,
-                                   std::size_t{4} + static_cast<std::size_t>(cache.flex_slots()));
-        return std::count_if(owners.begin() + 4 + slots, owners.end(),
+        const auto owners = download<std::int32_t>(cache.cache().pools[1].owner.data,
+                                                   static_cast<std::size_t>(cache.flex_slots()));
+        return std::count_if(owners.begin() + slots, owners.end(),
                              [](std::int32_t owner) { return owner >= 0; });
     };
     expect(high_owners() == 0, "all eligible records start resident below the empty high extent");
