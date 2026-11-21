@@ -943,8 +943,11 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   bounds staging and outstanding traffic on the helper link without a host copy of the mirror
   domain.
   Mirror lookups are counted only while the mirrors are active (placement open or a mirror slot
-  held), so a full pool spends nothing on ranking candidates it cannot place; after placement
-  reopens, a mirror again needs two counted lookups.
+  held), so with every flex extent lent nothing is spent on ranking candidates no slot can take;
+  after placement reopens, a mirror again needs two counted lookups. Because placement stays open
+  while any flex extent is held, the admit and partition mirror steps also run at high KV fill,
+  where the earlier occupancy gate turned them off; the high-fill A/B below measured that fixed
+  work as the cause of a 2.1% round-time loss, so the value-ranked pool must be requalified there.
 - **Warm start.** The same weighted order over compiled counts puts the most valuable records
   in the highest flex slots. A zero-count tail can use a slot only after all positive-value
   candidates fit. Zero-count mirrors are not copied. Selected mirrors are copied from the

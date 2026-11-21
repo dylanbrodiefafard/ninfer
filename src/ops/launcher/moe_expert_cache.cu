@@ -39,11 +39,14 @@ __device__ __forceinline__ int candidate_code(std::uint64_t key) {
     return static_cast<int>(0xffffffffU - static_cast<std::uint32_t>(key));
 }
 
-// One 1024-thread CTA strides over the flex slots and layer-major records. Shared tree
-// reductions (a barrier per step) combine the best candidate and coldest occupied slot of each
-// class, and the highest empty slot. Keeping both classes separate leaves 32 bits for unweighted
-// counts and 32 for the tie-breaker. Thread 0 applies the 64-bit weight to the winners and writes
-// the reservation, eviction and mirror count. Ops sharing this metadata run in stream order.
+// One 1024-thread CTA strides over the flex slots and layer-major records. Five shared tree
+// reductions (one barrier per step) combine the best candidate and the coldest occupied slot of
+// each class, and the highest empty slot. Keeping the classes separate lets each key pack an
+// unweighted count (nonnegative I32) above a 32-bit tie-breaker (complemented code, or slot), so
+// the 64-bit keys order exactly; thread 0 then applies the weight to the two winners of each
+// pair in I64 (at most 1024 * (2^32 - 1)) and writes the reservation, the eviction and the
+// mirror slot count, the only writer in this launch. Ops sharing this metadata run in stream
+// order. No warp-synchronous assumptions.
 __global__ void __launch_bounds__(kRefillThreads)
     moe_expert_cache_refill_select_kernel(std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
                                           std::int32_t* slot_index, const std::int32_t* counts,

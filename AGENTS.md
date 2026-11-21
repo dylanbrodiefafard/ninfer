@@ -114,9 +114,10 @@ sparse or Sage attention. Its experimental `--expert-helper-pci` option selects 
 R9700 in an opt-in HIP-enabled build for static expert ownership in decode, verification and
 prefill. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state.
 In helper mode the primary's fixed expert slots hold a pinned hot set. F3 tail records and
-mirrors of helper-owned F3 records share its flex slots by value: tail counts are weighted by
-active request count, mirrors enter refill on their second counted lookup, and either class can
-replace a colder incumbent outside a one-unit deadband. Demand keeps GCLOCK and never evicts a
+mirrors of helper-owned F3 records share its flex slots by value: a tail record's live count is
+weighted 10 at one active request, falling linearly to 1 at eight or more, a mirror's is not,
+mirrors enter refill on their second counted lookup, and either class can replace a less valuable
+incumbent past a one-unit deadband. Demand keeps GCLOCK and never evicts a
 mirror the current layer routes. KV reclaims whole low extents first, regardless of class; mirrors
 use cache-held slots but do not count toward idle-KV eviction demand. A decode/verification route
 whose record is resident on the primary, mirrors included, runs there; the helper keeps every
