@@ -165,16 +165,14 @@ void Forward::capture_spec_graphs() {
             const auto index =
                 static_cast<std::size_t>(k) * static_cast<std::size_t>(state_.lanes()) +
                 static_cast<std::size_t>(rows - 1);
-            spec_a_definitions_[index].capture(stream_,
-                                               [this, k, rows] { enqueue_spec_a(k + 1, rows); });
-            spec_a_graphs_[index].instantiate(spec_a_definitions_[index]);
-            spec_a_graphs_[index].upload(stream_);
+            capture_graph(
+                spec_a_definitions_[index], spec_a_graphs_[index],
+                [this, k, rows] { enqueue_spec_a(k + 1, rows); }, priority_stream_.value().get());
             for (const bool exchange : {false, true}) {
                 const auto target_index = 2 * index + static_cast<std::size_t>(exchange);
-                spec_b_definitions_[target_index].capture(
-                    stream_, [this, k, rows, exchange] { enqueue_spec_b(k + 1, rows, exchange); });
-                spec_b_graphs_[target_index].instantiate(spec_b_definitions_[target_index]);
-                spec_b_graphs_[target_index].upload(stream_);
+                capture_graph(
+                    spec_b_definitions_[target_index], spec_b_graphs_[target_index],
+                    [this, k, rows, exchange] { enqueue_spec_b(k + 1, rows, exchange); }, stream_);
             }
         }
     }

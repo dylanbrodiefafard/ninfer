@@ -1,5 +1,7 @@
 #include "runtime/program.h"
 
+#include "runtime/graph_memory.h"
+
 #include "core/device.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper_profile.h"
@@ -18,6 +20,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 
@@ -144,16 +148,6 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
     }
     constexpr auto kAlignment = static_cast<std::size_t>(ops::kMoeRecordAlignment);
     ForwardOptions forward    = options.forward;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    forward.expert_helper_device_bytes = 0;
-    if (options.expert_helper_pci) {
-        forward.expert_helper_device_bytes = ExpertHelper::cuda_device_bytes(
-            ExpertHelper::round_capacity(options.lanes, round_width(options)),
-            ExpertHelper::split_capacity(options.helper_pipeline, options.lanes,
-                                         round_width(options)),
-            helper_prefill_tokens(options));
-    }
-#endif
     if (speculative_enabled(options)) {
         forward.max_verify_width = round_width(options);
         forward.dflash_features  = DflashExecution::Enabled;
@@ -178,10 +172,20 @@ std::int32_t feeder_tokens(const LoadedModel& model, const ProgramOptions& optio
     return options.forward.super_chunk_tokens;
 }
 
-// The slot plan: the requested bytes, or every free byte after the Forward still to be
-// allocated and the reserve.
-ExpertSlotPlan slot_plan(const LoadedModel& model, const ProgramOptions& options,
-                         const State& state) {
+// The device memory the mappings of the caller's later host regions take
+// (ProgramOptions::checkpoint_images_per_lane and kv_ram_tier_bytes), one registration each.
+std::size_t caller_host_mapping_bytes(const ProgramOptions& options, const State& state) {
+    const std::size_t slab_bytes = std::size_t{options.checkpoint_images_per_lane} *
+                                   static_cast<std::size_t>(options.lanes) *
+                                   state.continuation_bytes();
+    return host_registration_device_bytes(slab_bytes) +
+           host_registration_device_bytes(options.kv_ram_tier_bytes);
+}
+
+// The primary-only path still budgets for a Forward that has yet to be allocated. Its host store
+// is registered before this measurement, so only the caller's later regions are planned.
+ExpertSlotPlan primary_only_slot_plan(const LoadedModel& model, const ProgramOptions& options,
+                                      const State& state) {
     std::size_t budget = 0;
     if (options.expert_cache_bytes.has_value()) {
         budget = *options.expert_cache_bytes;
@@ -191,7 +195,7 @@ ExpertSlotPlan slot_plan(const LoadedModel& model, const ProgramOptions& options
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t needed =
             Forward::device_bytes(model.view(), forward_options(model, options), state) +
-            Program::kDeviceReserveBytes;
+            Program::kDeviceReserveBytes + caller_host_mapping_bytes(options, state);
         if (free_bytes <= needed) {
             throw std::runtime_error("qwen3_8_flash_next Program: " + std::to_string(free_bytes) +
                                      " free device bytes leave no expert cache");
@@ -202,10 +206,61 @@ ExpertSlotPlan slot_plan(const LoadedModel& model, const ProgramOptions& options
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-// The helper variant of load_expert_records: stream the artifact once to P, H and T.
+// T as U32 [48,16] bitsets: the records the 5090 computes (P union T) that are not pinned, which
+// the tail store keeps.
+std::vector<std::uint32_t> tail_records(const ExpertHelperPlacement& placement) {
+    std::vector<std::uint32_t> tail(placement.local_eligibility.size());
+    for (std::size_t word = 0; word < tail.size(); ++word) {
+        tail[word] = placement.local_eligibility[word] & ~placement.primary_mask[word];
+    }
+    return tail;
+}
+
+// The planned device mapping of the tail store `placement` gives: host_registration_device_bytes
+// of each of its pinned chunks.
+std::size_t tail_store_mapping_bytes(const LoadedModel& model,
+                                     const ExpertHelperPlacement& placement) {
+    std::size_t bytes = 0;
+    for (const std::size_t chunk : ExpertHostStore::chunk_sizes(
+             model.expert_records().codecs(), kExpertHostChunkBytes, tail_records(placement))) {
+        bytes += host_registration_device_bytes(chunk);
+    }
+    return bytes;
+}
+
+// The helper's fixed pools from the free bytes after graph upload. Besides the runtime headroom
+// they leave the mappings of every host region registered after this measurement: the caller's
+// (caller_mapping_bytes) and the tail store's, whose chunks depend on the plan, since a smaller P
+// leaves more records outside P and H. Each pass plans with the tail mapping of the previous plan
+// until that reserve covers its own plan's tail. The reserve strictly grows, in whole 2 MiB units,
+// so the passes end: with a covered plan, or with StartupMemoryError once the reserve no longer
+// fits free_bytes. An explicit budget keeps its plan and is checked against the covered reserve.
+// Returns the plan and the tail mapping its reserve holds.
+std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel& model,
+                                                               const ProgramOptions& options,
+                                                               const ExpertHelper& helper,
+                                                               std::size_t free_bytes,
+                                                               std::size_t caller_mapping_bytes) {
+    const auto codec_counts  = model.expert_records().codec_counts();
+    std::size_t tail_mapping = 0;
+    for (;;) {
+        const auto fixed =
+            plan_expert_slots(helper_fixed_cache_budget(free_bytes, options.expert_cache_bytes,
+                                                        caller_mapping_bytes + tail_mapping),
+                              codec_counts);
+        const std::size_t needed = tail_store_mapping_bytes(model, helper.plan(model, fixed));
+        if (needed <= tail_mapping) { return {fixed, tail_mapping}; }
+        tail_mapping = needed;
+    }
+}
+
+// The helper variant of load_expert_records: stream the artifact once to P, H and T. The tail
+// store's registration may take at most planned_tail_mapping_bytes of device memory
+// (StartupMemoryError otherwise), the part of the reserve plan_helper_fixed_slots left for it.
 ExpertRecords load_helper_expert_records(const LoadedModel& model, const ProgramOptions& options,
                                          const DeviceContext& device, ExpertHelper& helper,
-                                         std::span<const std::uint64_t> flex_addresses) {
+                                         std::span<const std::uint64_t> flex_addresses,
+                                         std::size_t planned_tail_mapping_bytes) {
     const artifact::LoadProgress progress{.callback = options.load_progress};
     const artifact::LoadProgress* const report = options.load_progress ? &progress : nullptr;
     const ExpertRecordSource& source           = model.expert_records();
@@ -213,12 +268,15 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
     const ExpertSlotPlan& fixed                = helper.primary_plan();
     placement.validate(source.codecs());
 
-    // T: the records the 5090 computes (P union T) that are not pinned.
-    std::vector<std::uint32_t> tail(placement.local_eligibility.size());
-    for (std::size_t word = 0; word < tail.size(); ++word) {
-        tail[word] = placement.local_eligibility[word] & ~placement.primary_mask[word];
-    }
-    ExpertRecords records{ExpertHostStore(source.codecs(), kExpertHostChunkBytes, tail),
+    std::size_t free_before_bytes = 0;
+    std::size_t free_after_bytes  = 0;
+    std::size_t total_bytes       = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before_bytes, &total_bytes));
+    ExpertHostStore tail(source.codecs(), kExpertHostChunkBytes, tail_records(placement));
+    CUDA_CHECK(cudaMemGetInfo(&free_after_bytes, &total_bytes));
+    check_host_registration("the expert tail store", tail.kept_bytes(), free_before_bytes,
+                            free_after_bytes, planned_tail_mapping_bytes);
+    ExpertRecords records{std::move(tail),
                           nullptr,
                           {},
                           plan_warm_mirrors(placement.admission_mask, placement.mirror_mask,
@@ -323,27 +381,8 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
 }
 #endif
 
-// Gives the Program its routed-expert records. Without a helper every record stays on the host:
-// the Program shares the model's one full store, which the first such Program fills. With a
-// helper the placement is final and the Program reads the artifact once: P goes to the 5090's
-// fixed pools, H to the helper's bank (and selected H records also to 5090 flex slots), and only
-// T enters the host store. The placement differs between Programs (it
-// follows each Program's fixed slots and helper bank), so a helper Program always streams. The
-// pinned pools are allocated here, before the stream, and handed to the ExpertResidency, which
-// adopts them as its fixed slots.
-ExpertRecords load_expert_records(const LoadedModel& model, const ProgramOptions& options,
-                                  [[maybe_unused]] const DeviceContext& device
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-                                  ,
-                                  ExpertHelper* helper,
-                                  std::span<const std::uint64_t> flex_addresses
-#endif
-) {
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper != nullptr) {
-        return load_helper_expert_records(model, options, device, *helper, flex_addresses);
-    }
-#endif
+// A primary-only Program shares the model's complete host store.
+ExpertRecords load_primary_expert_records(const LoadedModel& model, const ProgramOptions& options) {
     const artifact::LoadProgress progress{.callback = options.load_progress};
     return ExpertRecords{std::nullopt,
                          &model.full_expert_store(options.load_progress ? &progress : nullptr),
@@ -395,33 +434,19 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       helper_(options.expert_helper_pci
                   ? std::make_unique<ExpertHelper>(
-                        model, slot_plan(model, options, state_), *options.expert_helper_pci,
-                        options.lanes, round_width(options), helper_prefill_tokens(options),
-                        options.helper_pipeline, device.stream, extents_.flex_addresses().size())
+                        *options.expert_helper_pci, options.lanes, round_width(options),
+                        helper_prefill_tokens(options), options.helper_pipeline, device.stream)
                   : nullptr),
-      records_(
-          load_expert_records(model, options, device, helper_.get(), extents_.flex_addresses())),
-      residency_(
-          records_.host(), helper_ ? helper_->primary_plan() : slot_plan(model, options, state_),
-          extents_.flex_addresses(),
-          helper_ ? std::span<const std::uint64_t>(kExpertHelperCalibCounts) : options.calib_counts,
-          device.stream,
-          helper_ ? ExpertTiers{.primary_slots     = helper_->placement().primary_slot,
-                                .admit_eligibility = helper_->placement().admission_mask,
-                                .pinned_pools      = &records_.pinned_pools,
-                                .mirror_domain     = helper_->placement().mirror_mask,
-                                .warm_mirrors      = records_.warm_mirrors,
-                                .helper            = helper_.get()}
-                  : ExpertTiers{}),
+      records_(helper_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
+      residency_(helper_ ? ExpertResidency(*helper_, extents_.flex_addresses())
+                         : ExpertResidency(
+                               records_.host(), primary_only_slot_plan(model, options, state_),
+                               extents_.flex_addresses(), options.calib_counts, device.stream)),
 #else
-      records_(load_expert_records(model, options, device)),
-      residency_(records_.host(), slot_plan(model, options, state_), extents_.flex_addresses(),
-                 options.calib_counts, device.stream),
+      records_(load_primary_expert_records(model, options)),
+      residency_(records_.host(), primary_only_slot_plan(model, options, state_),
+                 extents_.flex_addresses(), options.calib_counts, device.stream),
 #endif
-      flex_demand_(plan_flex_demand(residency_.admittable_f3_records(),
-                                    residency_.admit_fixed_f3_slots(), extents_.slots_per_extent(),
-                                    extents_.extents(),
-                                    std::int64_t{extents_.extent_pages()} * ops::kQsaPageTokens)),
       forward_(model.view(), state_, feeder_, residency_, forward_options(model, options),
                device.stream, dflash_.get()
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -434,14 +459,52 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                     sizeof(std::uint32_t)),
       speculative_options_(options.speculative), forced_adaptive_k_(options.forced_adaptive_k),
       expert_route_profile_path_(options.expert_route_profile_path) {
-    extents_.report_held(residency_);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
+        // Forward owns the uploaded graphs. Planning now cannot displace any captured storage;
+        // the pinned record pools enter the graphs only as contents of the expert address table.
+        std::size_t free_bytes  = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t caller_mapping_bytes = caller_host_mapping_bytes(options, state_);
+        const auto [fixed, tail_mapping_bytes] =
+            plan_helper_fixed_slots(model, options, *helper_, free_bytes, caller_mapping_bytes);
+        if (!options.expert_cache_bytes && fixed.bytes() == 0) {
+            throw StartupMemoryError(
+                "Flash-Next helper: no fixed expert slot fits after CUDA Graph capture");
+        }
+        helper_->place(model, fixed, extents_.flex_addresses().size());
+        records_ = load_helper_expert_records(model, options, device, *helper_,
+                                              extents_.flex_addresses(), tail_mapping_bytes);
+        const auto& placement = helper_->placement();
+        residency_.populate_tiers(records_.host(), fixed, kExpertHelperCalibCounts, device.stream,
+                                  ExpertTiers{.primary_slots     = placement.primary_slot,
+                                              .admit_eligibility = placement.admission_mask,
+                                              .pinned_pools      = &records_.pinned_pools,
+                                              .mirror_domain     = placement.mirror_mask,
+                                              .warm_mirrors      = records_.warm_mirrors,
+                                              .helper            = helper_.get()});
+        const auto& graphs             = forward_.graph_memory();
+        std::size_t settled_free_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&settled_free_bytes, &total_bytes));
+        std::cerr << "expert-helper primary-memory graphs=" << graphs.count
+                  << " graph-bytes=" << graphs.bytes()
+                  << " free-before-capture-bytes=" << graphs.free_before_bytes
+                  << " free-after-capture-bytes=" << graphs.free_after_bytes
+                  << " fixed-expert-bytes=" << fixed.bytes()
+                  << " tail-mapping-bytes=" << tail_mapping_bytes
+                  << " caller-mapping-bytes=" << caller_mapping_bytes
+                  << " free-after-cache-bytes=" << settled_free_bytes << '\n';
         std::cerr << "expert-helper mirrors domain-F3=" << helper_->placement().mirror_count
                   << " warm=" << residency_.warm_mirrors() << " flex-F3=" << residency_.flex_slots()
                   << " tail-F3=" << residency_.admittable_f3_records() << '\n';
     }
 #endif
+    flex_demand_ =
+        plan_flex_demand(residency_.admittable_f3_records(), residency_.admit_fixed_f3_slots(),
+                         extents_.slots_per_extent(), extents_.extents(),
+                         std::int64_t{extents_.extent_pages()} * ops::kQsaPageTokens);
+    extents_.report_held(residency_);
     write_route_profile(true);
 }
 

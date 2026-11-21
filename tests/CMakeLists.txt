@@ -82,6 +82,13 @@ endfunction()
 
 # Artifact framing and model-independent runtime contracts.
 # Experimental Qwen3.8-Flash-Next runtime pieces (CPU and direct I/O; no GPU).
+# Helper startup's fixed-cache budget: header-only arithmetic, no GPU runtime linked.
+add_executable(ninfer_flash_next_graph_memory_test targets/qwen3_8_flash_next/test_graph_memory.cpp)
+target_include_directories(ninfer_flash_next_graph_memory_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
+add_test(NAME ninfer_flash_next_graph_memory_test COMMAND ${NINFER_TEST_LAUNCHER}
+  $<TARGET_FILE:ninfer_flash_next_graph_memory_test>)
+set_tests_properties(ninfer_flash_next_graph_memory_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_expert_route_profile_test
   SOURCES targets/qwen3_8_flash_next/test_expert_route_profile.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)

@@ -114,11 +114,20 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
 
 ### Deterministic algorithm
 
-1. In `Program::Program`, construct `State`, DFlash resources and `KvExpertExtents` as today.
-   Account for enabled-only CUDA helper buffers in `Forward::device_bytes` **before**
-   `program.cpp::slot_plan` subtracts future workspace and `kDeviceReserveBytes` from free VRAM.
-   Let F be the resulting two **fixed** pool capacities. Flex F3 addresses remain the existing
-   `extents_.flex_addresses()`; they are not guaranteed capacity when KV is fully reserved.
+1. Allocate `State`, DFlash, `KvExpertExtents`, the helper's CUDA link and the primary cache
+   tables and flex metadata. Construct `Forward`, then capture and upload its actual decode and
+   speculative graphs before allocating the fixed expert pools. Pinned records are not part of
+   the captured cache descriptor: kernels read their addresses through the expert table, which
+   is populated before any replay. From the 5090's free VRAM after upload, subtract 32 MiB of
+   runtime and allocation slack and the planned device mappings of the pinned host memory
+   registered later (2 MiB per GiB of each region, in 2 MiB units, plus 4 MiB): the Engine's
+   checkpoint slab and RAM tier, and the tail store of the resulting plan, iterated until the
+   reserve covers that plan's tail. Round to whole records as before. Let F be the resulting
+   two **fixed** pool capacities. An explicit fixed budget must also fit beside that reserve. A
+   graph allocation failure, an impossible fixed-cache budget or a registration that takes more
+   VRAM than its planned mapping raises `StartupMemoryError`.
+   The flex F3 addresses are still `extents_.flex_addresses()`; they are not guaranteed capacity
+   when KV is fully reserved. No part of the 5090 budget changes the helper's 1 GiB reserve.
 2. Use the existing 11% NVFP4 split to define a primary hot core P: for each codec take its F
    highest-count `(layer,expert)` pairs, ties by lower layer-major index, including zero-count
    pairs if necessary. Counts are global across layers, not equal per-layer quotas. Defining P
@@ -424,13 +433,16 @@ including their exception drains. After CUDA replay completion, check helper sta
 HIP before returning sampled rows or licensing speculative output. `Forward::~Forward` drains
 before its non-owning helper reference becomes invalid. `Program` member order constructs the
 helper after capacity/extents planning but before filtered `ExpertResidency` and `Forward`;
-destruction reverses that order. If construction is split to break planning dependencies, use
-one explicit startup layout value and one owning helper, not hidden allocations in Ops.
+destruction reverses that order. Construction is split in two: the helper constructor allocates
+the CUDA link (mailbox, panels and eligibility words) before Forward captures, and `place` plans
+the placement and allocates the HIP bank after capture. There is one owning helper and no hidden
+allocation in Ops.
 
 Mailbox aliases, ownership masks, helper banks, Op scratch, CUDA local/remote partial panels
-and ingress storage live at fixed addresses for the Program lifetime. Include their sizes in
-`Forward::device_bytes`, allocate routines and `Program::memory`; do not stash asynchronous
-buffers in temporary `WorkspaceArena` scopes. Capture one HIP executable per actually supported
+and ingress storage live at fixed addresses for the Program lifetime. The CUDA panels are
+allocated before capture, so the post-upload free VRAM that sizes the fixed pools already
+excludes them; `Forward::device_bytes` carries no helper term. Report their sizes in
+`Program::memory`, and do not stash asynchronous buffers in temporary `WorkspaceArena` scopes. Capture one HIP executable per actually supported
 T/shape/transport, shared where T and bank views coincide, outside CUDA capture. Contents and
 counts change; pointers and maximum extents do not. Ordinary cache mutation, flex borrow/return,
 KV frontiers, request-lane membership and K/B selection need **no recapture**. Device, ownership,
@@ -700,16 +712,16 @@ and mirrors of H. Mechanism:
   flex slots, so they stay mapped reads. Frequency counts, lookups and the hit counters therefore
   cover the F3 tail only; the global route profile is unchanged.
 - **Pinning.** Each P record takes the next fixed slot of its codec in ascending layer-major order
-  (`ExpertHelperPlacement::primary_slot`). Its slot has owner `kMoeCacheBorrowedSlot`, the state
-  admit treats as protected, for the Program's lifetime. Its `expert_table` entry names the slot
-  permanently, its `slot_index` is -1, and it is never in an Op's eligible domain, so the cache
-  invariant (table names the slot iff `slot_index >= 0`) holds for every record an Op examines.
-- **CLOCK range.** Each pool's `MoeExpertSlotPool::clock_first` is its fixed slot count, so admit's
-  CLOCK visits only the F3 flex slots and the NVFP4 pool admits nothing; the hands start there.
-  Without the range the hand would also sweep the roughly 9,000 pinned fixed slots, and when KV
-  takes every extent back a miss would spin K + 1 = 9 laps of the whole pool per layer call.
-  Admit gives up its remaining misses after one lap of its range in which every slot is protected,
+  (`ExpertHelperPlacement::primary_slot`). Only its `expert_table` entry names that address. It has
+  no CLOCK owner or reference state, its `slot_index` is -1, and it is outside every eligibility
+  domain. Thus the cache invariant (table names an admittable slot iff `slot_index >= 0`) holds
+  for every record an Op examines.
+- **CLOCK range.** The F3 pool view contains just the zero-based flex slots; the NVFP4 pool view
+  is empty. Admit gives up its remaining misses after one lap in which every slot is protected,
   so tail misses with all flex slots lent cost one pass over the flex slots and stay mapped reads.
+  Before replay, placement writes the final eligibility and mirror bitsets and the mirror pacing
+  flag into their stable device buffers. The flag preserves the rule that mirror lookups advance
+  the frequency halving period only when the admission domain is empty.
 - **Flex only.** Warm start (compiled profile counts) places every admission-eligible record, zero
   counts included subject to capacity, then mirrors (§11.4); refill places admission-eligible
   records before mirrors. T can occupy only flex slots. The frequency halving period
@@ -792,8 +804,9 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   two rings of FP32 local partials and hyper-connection write scales on the 5090.
 - **Memory.** The helper allocates at startup, inside the 1 GiB non-record reserve, the prefill
   workspace (about 281 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
-  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels
-  reserved before cache planning, and the pinned mailbox grows by the ring (about 81 MiB). The
+  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels,
+  which it allocates before graph capture and so before cache planning, and the pinned mailbox
+  grows by the ring (about 81 MiB). The
   startup line `expert-helper ... nonrecord=` reports the measured non-record total, with the
   prefill share in parentheses, so the reserve can be set from evidence.
 - **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
@@ -911,7 +924,8 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   outnumber tail lookups many times over (30 to 1 at high-fill C8), and pacing the halving by them
   would age the tail's TinyLFU counts that much faster and degrade its admission filter. With full
   coverage (T empty) nothing else advances the period, so there the mirror lookups pace it
-  (`MoeMirrorLookups::CountedPacing`).
+  (the activity's `kMoeMirrorPaces` entry, which placement sets, so a graph captured before
+  placement follows it).
   Refill places mirrors only while the flex slots the cache holds exceed T's flex demand (admittable
   F3 records beyond the admit-fixed F3 slots) by at least one extent
   (`ExpertResidency::set_flex_held`, reported by `KvExpertExtents` after every lend or return).
@@ -972,8 +986,9 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   survives; at 125K or more per chat the flex region is gone. Mirrors therefore help when the KV pool
   is mostly idle (short chats, or a pool sized beyond the workload) and degrade to the former
   T-only flex use as the pool fills. Fixed device memory is not used for mirrors: the fixed slots
-  already go to P, which is the better use of guaranteed memory (pinned, no copies), the 1 GiB
-  device reserve covers driver and fragmentation headroom, and the workspaces are live every round.
+  already go to P, which is the better use of guaranteed memory (pinned, no copies). The primary's
+  graph allocations, 32 MiB runtime headroom and planned host-memory mappings are not part of
+  that capacity.
   A smaller `--kv-capacity` is the user's lever: it moves memory into fixed slots, so into P.
 - **Prefill** keeps the static split: `moe_expert_prefill_routes` and the prefill local partial use
   `local_eligibility`, so mirrored records still run on the helper during prefill (it holds the

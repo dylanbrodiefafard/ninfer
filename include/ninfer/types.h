@@ -943,6 +943,11 @@ struct RuntimeStats {
     // Decode batch executions and the sum of their batch sizes.
     std::uint64_t decode_rounds     = 0;
     std::uint64_t decode_row_rounds = 0;
+    // Widest decode batch execution: its resolved rows times its per-row token stride
+    // (BatchedGeneratedRound::row_stride). Flash-Next reports the round's verification width (1
+    // for plain decode), so this is the most packed columns one round evaluated; the 27B target
+    // reports its storage verify width instead. A mixed round's prefill owner is not counted.
+    std::uint32_t widest_decode_round_tokens = 0;
     // Decode rounds that also evaluate a prefill owner in the target forward.
     std::uint64_t mixed_decode_rounds            = 0;
     std::uint32_t running_requests               = 0;

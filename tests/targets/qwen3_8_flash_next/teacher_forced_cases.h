@@ -63,14 +63,28 @@ constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
 }};
 
 // Bounds of the Engine-history replay (the four 48-token answers one C=4 Engine batch gives the
-// seed-100 synthetic prompts, replayed B1 on the Program): twice the qualification extrema of
-// single-set regression-prompt teacher forcing, selected-token gap mean .100668 and 10 top-1
-// mismatches overall, per lane gap .210797 and 6 mismatches. Under the helper the per-lane bound
-// (mismatches scaled to length) also holds the B1 histories of repeated requests: 32-token
+// seed-100 synthetic prompts, replayed B1 on the Program; 192 positions, 48 per lane), each twice
+// the extremum measured for its mode, rounded upward.
+//   Primary only: the qualification extrema of single-set regression-prompt teacher forcing,
+//     selected-token gap mean .100668 and 10 top-1 mismatches overall, per lane gap .210797 and 6
+//     mismatches.
+//   R9700 helper: the Engine's decode routes run on the helper or, through mirrors that follow
+//     prior traffic, on the primary, at a fixed-pool placement that the Engine's KV capacity and
+//     graph set move, so its histories differ from the Program's arithmetic more than B4 from B1.
+//     Measured over four Engine placements (11308, 11516, 11619 and 11724 fixed records, from
+//     KV capacities 121000, 81000, 61000 and 41000 tokens with 128 MiB of helper runtime headroom;
+//     the 32 MiB headroom gives the test's 41000 tokens about 48 more) times the six
+//     kRegressionSeeds sets, 24 batches: at most 29/192 top-1 mismatches (seed 100: 19 to 26)
+//     and selected gap mean .270783 per batch, at most 14/48 mismatches and gap .568346 per lane.
+// A replay that consumes another lane's history, or a state corrupted after prefill, disagrees at
+// most positions by several nats: above every bound without the helper, and above the helper's
+// gap bounds, which carry the check where 28/48 mismatches would admit a damaged lane. Smaller
+// arithmetic differences are the teacher-forced panels' to bound. With the helper the per-lane
+// bound (mismatches scaled to length) also holds the B1 histories of repeated requests: 32-token
 // answers to 21000-token prompts, 16 and 8 tokens around a 40000-token interrupted prefill, and a
 // 48-token answer after cancellations, replayed against a Program whose mirror set differs.
-// Observed with the R9700 helper: selected gap at most .122790 per history and at most 4/32
-// top-1 mismatches, against bounds of .43 and 8/32, 4/16, 2/8.
+// Observed at the 11727-record placement: selected gap at most .122790 per history and at most
+// 4/32 top-1 mismatches, against bounds of 1.14 and 19/32, 10/16, 5/8, 28/48.
 struct ReplayCriterion {
     double mean_gap;
     std::size_t mismatches;
@@ -78,8 +92,10 @@ struct ReplayCriterion {
     std::size_t lane_mismatches;
 };
 
-constexpr ReplayCriterion kReplayCriterion{
+constexpr ReplayCriterion kPrimaryReplayCriterion{
     .mean_gap = .21, .mismatches = 20, .lane_mean_gap = .43, .lane_mismatches = 12};
+constexpr ReplayCriterion kHelperReplayCriterion{
+    .mean_gap = .55, .mismatches = 58, .lane_mean_gap = 1.14, .lane_mismatches = 28};
 
 struct TeacherErrors {
     std::vector<double> kl;
@@ -217,8 +233,8 @@ ReplayErrors replay_engine_history(fn::Program& program, const EngineObservation
     return errors;
 }
 
-void require_engine_batch_replay(fn::Program& program, const EngineBatch& observations) {
-    const auto& criterion = kReplayCriterion;
+void require_engine_batch_replay(fn::Program& program, const EngineBatch& observations,
+                                 const ReplayCriterion& criterion) {
     ReplayErrors total;
     for (std::size_t row = 0; row < observations.size(); ++row) {
         require(observations[row].tokens.size() == kShortOutputs,
@@ -241,9 +257,8 @@ void require_engine_batch_replay(fn::Program& program, const EngineBatch& observ
 // Repeated requests under the helper (RepeatCriterion::HistoryReplay). Each history is held to the
 // per-lane bound: the same mean selected-token gap, and the lane's top-1 mismatch rate over its
 // kShortOutputs positions applied to the history's own length (rounded up).
-void require_engine_history_replays(fn::Program& program,
-                                    std::span<const EngineHistory> histories) {
-    const auto& criterion = kReplayCriterion;
+void require_engine_history_replays(fn::Program& program, std::span<const EngineHistory> histories,
+                                    const ReplayCriterion& criterion) {
     for (const auto& history : histories) {
         const auto errors = replay_engine_history(program, history.observation);
         const std::size_t allowed =
@@ -392,6 +407,8 @@ void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observ
         require_teacher_errors(pooled, trajectories, kTeacherCriteria[1],
                                "teacher-forced B1/B4 panel 1");
     }
-    require_engine_batch_replay(program, observations);
-    require_engine_history_replays(program, histories);
+    const auto& replay =
+        inputs.expert_helper_pci.has_value() ? kHelperReplayCriterion : kPrimaryReplayCriterion;
+    require_engine_batch_replay(program, observations, replay);
+    require_engine_history_replays(program, histories, replay);
 }

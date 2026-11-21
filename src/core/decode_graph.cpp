@@ -74,6 +74,11 @@ std::string describe_graph_node(cudaGraphNode_t node) {
 
 } // namespace
 
+CudaGraphError::CudaGraphError(const char* operation, cudaError_t status)
+    : std::runtime_error(std::string(operation) + ": " + cudaGetErrorName(status) + ": " +
+                         cudaGetErrorString(status)),
+      status_(status) {}
+
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }
 
 DecodeGraphDefinition::DecodeGraphDefinition(DecodeGraphDefinition&& other) noexcept
@@ -94,7 +99,8 @@ DecodeGraphDefinition& DecodeGraphDefinition::operator=(DecodeGraphDefinition&& 
 void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<void()>& body) {
     reset();
 
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    const auto begin = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    if (begin != cudaSuccess) { throw CudaGraphError("cudaStreamBeginCapture", begin); }
 
     try {
         body();
@@ -108,7 +114,7 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     cudaError_t err = cudaStreamEndCapture(stream, &graph);
     if (err != cudaSuccess) {
         destroy_graph(graph);
-        CUDA_CHECK(err);
+        throw CudaGraphError("cudaStreamEndCapture", err);
     }
 
     graph_ = graph;
@@ -144,7 +150,7 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
-        CUDA_CHECK(err);
+        throw CudaGraphError("cudaGraphInstantiate", err);
     }
     exec_ = exec;
 }
@@ -167,7 +173,8 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
 
 void DecodeGraphExecutable::upload(cudaStream_t stream) {
     if (!ready()) { throw std::logic_error("cannot upload an empty CUDA Graph executable"); }
-    CUDA_CHECK(cudaGraphUpload(exec_, stream));
+    const auto status = cudaGraphUpload(exec_, stream);
+    if (status != cudaSuccess) { throw CudaGraphError("cudaGraphUpload", status); }
 }
 
 void DecodeGraphExecutable::launch(cudaStream_t stream) {
