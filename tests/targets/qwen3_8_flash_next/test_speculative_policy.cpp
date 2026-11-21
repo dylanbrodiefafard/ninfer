@@ -73,7 +73,7 @@ void cases() {
     // long as it waited restores the base hold.
     constexpr auto kBase = fn::kSpeculativeProbeRounds;
     fn::SpeculativeRequestPolicy probe;
-    probe.ceiling       = 3; // The Program's C8 table cap.
+    probe.ceiling       = 3;
     const auto collapse = [&probe] {
         for (std::int32_t round = 0; round < 64; ++round) {
             probe.observe(kPrimary, 8, 3, 3, 0);

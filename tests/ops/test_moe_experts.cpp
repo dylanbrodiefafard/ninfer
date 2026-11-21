@@ -9,6 +9,7 @@
 // its own criterion; the A8 profile is additionally checked against the same FP64 formula
 // evaluated on its represented activations (the host A8 codec of x and of the BF16 gated rows), a
 // supplementary control with the tight A16-like criterion.
+#include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/moe_expert_partition.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ops/moe_a8_activation_reference.h"
@@ -541,7 +542,8 @@ public:
           partial_(static_cast<std::size_t>(inputs.tokens) * kHidden * sizeof(float)),
           workspace_(ops::moe_experts_workspace_capacity_bytes(inputs.tokens, profile)) {}
 
-    void upload(const BankState& state) {
+    // The table of `state`: every expert's record address with its codec in bit 0.
+    [[nodiscard]] std::vector<std::int64_t> entries(const BankState& state) const {
         std::vector<std::int64_t> entries(kExperts);
         for (std::size_t id = 0; id < entries.size(); ++id) {
             const auto record  = static_cast<std::size_t>(state.record[id]);
@@ -552,7 +554,12 @@ public:
             entries[id]        = static_cast<std::int64_t>(
                 address | static_cast<std::uintptr_t>(fixture_.experts[record].codec));
         }
-        table_.copy_from_host(entries.data(), table_.bytes);
+        return entries;
+    }
+
+    void upload(const BankState& state) {
+        const std::vector<std::int64_t> table = entries(state);
+        table_.copy_from_host(table.data(), table_.bytes);
         scales_.copy_from_host(state.matrix_scales.data(), scales_.bytes);
         shared_scales_.copy_from_host(state.shared_matrix_scales.data(), shared_scales_.bytes);
     }
@@ -981,18 +988,175 @@ std::string describe(const SplitCase& c) {
            (c.deferred < 0 ? "" : " deferred=" + std::to_string(c.deferred));
 }
 
+// moe_expert_partition over the layer's table columns (resident and host; equal columns mean no
+// mirror) and the static bitset, then moe_expert_partial_join of `partial` with the helper's share
+// given as the FP32 rounding of its oracle (for A8, of the represented-activation oracle) over the
+// complement of `routed`, the local set the partition must report: the routed_local bitset
+// exactly, and the joined y against the full oracle.
+int partition_and_join(const std::string& label, const Fixture& fixture, const BankState& state,
+                       const Inputs& inputs, const SplitCase& c, const Run& run,
+                       const DeviceBuffer& mask, const std::vector<std::int64_t>& resident_column,
+                       const std::vector<std::int64_t>& host_column,
+                       const std::vector<bool>& routed, const std::vector<float>& partial) {
+    const auto tokens = static_cast<std::size_t>(c.tokens);
+    DeviceBuffer compact_map(tokens * sizeof(std::int32_t));
+    DeviceBuffer compact_count(16);
+    DeviceBuffer compact_x(tokens * kHidden * sizeof(std::uint16_t));
+    DeviceBuffer compact_ids(tokens * kTopK * sizeof(std::int32_t));
+    DeviceBuffer compact_weights(tokens * kTopK * sizeof(float));
+    DeviceBuffer routed_local(ops::kMoeExpertMaskWords * sizeof(std::int32_t));
+    const DeviceBuffer resident = to_device(resident_column);
+    const DeviceBuffer host     = to_device(host_column);
+    // The cache's mirror activity: placement closed, and a slot count that is nonzero exactly when
+    // some expert is resident. It may over-count the mirrors (resident static-local experts), which
+    // the partition's contract allows: only a zero count promises that nothing outside the static
+    // set is resident.
+    std::array<std::int32_t, ops::kMoeMirrorActivityEntries> activity_words{};
+    for (std::size_t e = 0; e < resident_column.size(); ++e) {
+        if (resident_column[e] != host_column[e]) { ++activity_words[ops::kMoeMirrorSlots]; }
+    }
+    const DeviceBuffer activity =
+        to_device(std::vector<std::int32_t>(activity_words.begin(), activity_words.end()));
+    {
+        Tensor x(run.x_data(), DType::BF16, {kHidden, c.tokens});
+        Tensor ids(run.ids_data(), DType::I32, {kTopK, c.tokens});
+        Tensor weights(run.weights_data(), DType::FP32, {kTopK, c.tokens});
+        Tensor bits(mask.p, DType::I32, {ops::kMoeExpertMaskWords});
+        const ops::MoePartitionMirrors mirrors{
+            .expert_ptr = Tensor(resident.p, DType::I64, {kExperts}),
+            .host_ptr   = Tensor(host.p, DType::I64, {kExperts}),
+            .activity   = Tensor(activity.p, DType::I32, {ops::kMoeMirrorActivityEntries})};
+        Tensor routed_view(routed_local.p, DType::I32, {ops::kMoeExpertMaskWords});
+        Tensor map(compact_map.p, DType::I32, {c.tokens});
+        Tensor count(compact_count.p, DType::I32, {1});
+        Tensor cx(compact_x.p, DType::BF16, {kHidden, c.tokens});
+        Tensor cids(compact_ids.p, DType::I32, {kTopK, c.tokens});
+        Tensor cweights(compact_weights.p, DType::FP32, {kTopK, c.tokens});
+        ops::moe_expert_partition(x, ids, weights, bits, &mirrors, routed_view, map, count, cx,
+                                  cids, cweights, nullptr);
+    }
+    cuda_synchronize();
+    int failures = verify_exact((label + " routed_local").c_str(),
+                                from_device<std::int32_t>(routed_local.p, ops::kMoeExpertMaskWords),
+                                locality_words(routed));
+    const std::vector<std::int32_t> map = from_device<std::int32_t>(compact_map.p, tokens);
+    // Compact columns the join must not read hold NaN.
+    std::vector<float> helper(tokens * kHidden, std::numeric_limits<float>::quiet_NaN());
+    std::vector<int> participants;
+    for (int t = 0; t < c.tokens; ++t) {
+        if (map[static_cast<std::size_t>(t)] >= 0) { participants.push_back(t); }
+    }
+    // The helper's share follows the same activation profile (the R9700 helper's A8 prefill
+    // applies the same codec), so for A8 it is the represented-activation oracle.
+    const std::vector<std::vector<double>> remote = oracle_tokens(
+        fixture, state, inputs, participants, Part::Helper, &routed,
+        c.profile == MoeActivationProfile::A8 ? OracleInput::RepresentedA8 : OracleInput::Bf16);
+    for (std::size_t i = 0; i < participants.size(); ++i) {
+        const auto column =
+            static_cast<std::size_t>(map[static_cast<std::size_t>(participants[i])]) * kHidden;
+        for (std::size_t n = 0; n < kHidden; ++n) {
+            helper[column + n] = static_cast<float>(remote[i][n]);
+        }
+    }
+    const DeviceBuffer helper_device = to_device(helper);
+    GuardedDeviceBuffer y(tokens * kHidden * sizeof(std::uint16_t));
+    y.fill(0xff);
+    {
+        const DeviceBuffer partial_device = to_device(partial);
+        Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
+        Tensor map_view(compact_map.p, DType::I32, {c.tokens});
+        Tensor helper_view(helper_device.p, DType::FP32, {kHidden, c.tokens});
+        Tensor y_view(y.data(), DType::BF16, {kHidden, c.tokens});
+        ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, nullptr);
+        cuda_synchronize();
+    }
+    std::vector<int> all(tokens);
+    std::iota(all.begin(), all.end(), 0);
+    failures +=
+        verify_output(label + " joined", fixture, state, inputs,
+                      from_device<std::uint16_t>(y.data(), tokens * kHidden), all, c.profile);
+    failures += y.verify_guards(label + " joined y");
+    return failures;
+}
+
+// Mirrors: half of the helper-owned experts get exact VRAM copies of their records, which the
+// resident table column names. The partition must make exactly those experts local, the local
+// partial reading the copies must equal bit for bit the partial of the same local set over the
+// original records (a mirrored route is computed as that record would be), and the join with the
+// helper's share of the remaining experts must match the full oracle. Leaves the run's table
+// changed.
+int run_mirror_split(const std::string& split_label, const Fixture& fixture, const BankState& state,
+                     const Inputs& inputs, const SplitCase& c, Run& run,
+                     const std::vector<bool>& local) {
+    const std::string label = split_label + " mirrors";
+    std::mt19937 rng(c.seed + 9);
+    std::vector<bool> routed = local;
+    std::vector<int> mirrors;
+    for (int id = 0; id < kExperts; ++id) {
+        if (!local[static_cast<std::size_t>(id)] && (rng() & 1U) != 0) {
+            routed[static_cast<std::size_t>(id)] = true;
+            mirrors.push_back(id);
+        }
+    }
+    const std::vector<std::int64_t> host_column = run.entries(state);
+    std::vector<std::int64_t> resident_column   = host_column;
+    std::size_t bytes                           = 0;
+    for (const int id : mirrors) {
+        bytes += static_cast<std::size_t>(ops::moe_expert_record_bytes(
+            static_cast<MoeExpertCodec>(host_column[static_cast<std::size_t>(id)] & 1)));
+    }
+    DeviceBuffer copies(std::max<std::size_t>(bytes, 256));
+    std::size_t offset = 0;
+    for (const int id : mirrors) {
+        const auto entry  = static_cast<std::uint64_t>(host_column[static_cast<std::size_t>(id)]);
+        const auto codec  = static_cast<MoeExpertCodec>(entry & 1U);
+        const auto record = static_cast<std::size_t>(ops::moe_expert_record_bytes(codec));
+        auto* destination = static_cast<std::uint8_t*>(copies.p) + offset;
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): a record address as the table holds it.
+        const auto* source = reinterpret_cast<const void*>(entry & ~std::uint64_t{1});
+        cuda_check(cudaMemcpy(destination, source, record, cudaMemcpyDefault), "mirror copy");
+        resident_column[static_cast<std::size_t>(id)] = static_cast<std::int64_t>(
+            reinterpret_cast<std::uintptr_t>(destination) | static_cast<std::uintptr_t>(codec));
+        offset += record;
+    }
+
+    // The reference: the same local set over the original records.
+    run.upload(state);
+    unmap_remote(run, fixture, state, routed);
+    DeviceBuffer routed_mask = to_device(locality_words(routed));
+    run.poison_output();
+    run.invoke_local(nullptr, routed_mask);
+    cuda_synchronize();
+    const std::vector<float> reference = run.partial_output();
+
+    // The mirrored run: the partition's bitset over the copies.
+    DeviceBuffer static_mask = to_device(locality_words(local));
+    int failures = partition_and_join(label, fixture, state, inputs, c, run, static_mask,
+                                      resident_column, host_column, routed, reference);
+    for (const int id : mirrors) {
+        run.set_entry(id,
+                      static_cast<std::uint64_t>(resident_column[static_cast<std::size_t>(id)]));
+    }
+    run.poison_output();
+    run.invoke_local(nullptr, routed_mask);
+    cuda_synchronize();
+    failures +=
+        verify_exact((label + " partial from mirrors").c_str(), run.partial_output(), reference);
+    failures +=
+        verify_partial(label + " partial", fixture, state, inputs, routed, reference, c.profile);
+    return failures;
+}
+
 // moe_experts_local_partial against the Local oracle (with every non-local record unmapped), then,
-// up to kMoeHelperMaxTokens, moe_expert_partition and moe_expert_partial_join with the helper's
-// share given as the FP32 rounding of its oracle (for A8, of the represented-activation oracle):
-// the joined y against the full oracle. All-local partials round to moe_experts' output bit for
-// bit (the same contributions and slot-order sum). With graph, a captured local partial is
-// replayed after the bitset and the table change.
+// up to kMoeHelperMaxTokens, partition_and_join without mirrors and, for random A16 locality,
+// run_mirror_split; above the helper round extents the partial is checked alone. All-local
+// partials round to moe_experts' output bit for bit (the same contributions and slot-order sum).
+// With graph, a captured local partial is replayed after the bitset and the table change.
 int run_split_case(const Fixture& fixture, const SplitCase& c) {
     const std::string label       = describe(c);
     const BankState state         = make_bank_state(RecordSet::Standard, 0, true, c.seed + 5);
     const Inputs inputs           = make_inputs(fixture, state, c.tokens, c.routing, true, c.seed);
     const std::vector<bool> local = make_locality(c.locality, c.seed + 7);
-    const auto tokens             = static_cast<std::size_t>(c.tokens);
     Run run(fixture, inputs, c.profile);
     run.upload(state);
     run.poison_output();
@@ -1015,64 +1179,15 @@ int run_split_case(const Fixture& fixture, const SplitCase& c) {
         failures += verify_exact((label + " all-local rounding").c_str(), rounded, ordinary);
     }
 
-    // The join covers the helper round extents; above them the partial is checked alone.
     if (c.tokens <= ops::kMoeHelperMaxTokens) {
-        DeviceBuffer compact_map(tokens * sizeof(std::int32_t));
-        DeviceBuffer compact_count(16);
-        DeviceBuffer compact_x(tokens * kHidden * sizeof(std::uint16_t));
-        DeviceBuffer compact_ids(tokens * kTopK * sizeof(std::int32_t));
-        DeviceBuffer compact_weights(tokens * kTopK * sizeof(float));
-        {
-            Tensor x(run.x_data(), DType::BF16, {kHidden, c.tokens});
-            Tensor ids(run.ids_data(), DType::I32, {kTopK, c.tokens});
-            Tensor weights(run.weights_data(), DType::FP32, {kTopK, c.tokens});
-            Tensor bits(mask.p, DType::I32, {ops::kMoeExpertMaskWords});
-            Tensor map(compact_map.p, DType::I32, {c.tokens});
-            Tensor count(compact_count.p, DType::I32, {1});
-            Tensor cx(compact_x.p, DType::BF16, {kHidden, c.tokens});
-            Tensor cids(compact_ids.p, DType::I32, {kTopK, c.tokens});
-            Tensor cweights(compact_weights.p, DType::FP32, {kTopK, c.tokens});
-            ops::moe_expert_partition(x, ids, weights, bits, map, count, cx, cids, cweights,
-                                      nullptr);
+        const std::vector<std::int64_t> host_column = run.entries(state);
+        failures += partition_and_join(label, fixture, state, inputs, c, run, mask, host_column,
+                                       host_column, local, partial);
+        if (c.locality == Locality::Random && c.profile == MoeActivationProfile::A16) {
+            failures += run_mirror_split(label, fixture, state, inputs, c, run, local);
+            run.upload(state);
+            unmap_remote(run, fixture, state, local);
         }
-        cuda_synchronize();
-        const std::vector<std::int32_t> map = from_device<std::int32_t>(compact_map.p, tokens);
-        // Compact columns the join must not read hold NaN.
-        std::vector<float> helper(tokens * kHidden, std::numeric_limits<float>::quiet_NaN());
-        std::vector<int> participants;
-        for (int t = 0; t < c.tokens; ++t) {
-            if (map[static_cast<std::size_t>(t)] >= 0) { participants.push_back(t); }
-        }
-        // The helper's share follows the same activation profile (the R9700 helper's A8 prefill
-        // applies the same codec), so for A8 it is the represented-activation oracle.
-        const std::vector<std::vector<double>> remote = oracle_tokens(
-            fixture, state, inputs, participants, Part::Helper, &local,
-            c.profile == MoeActivationProfile::A8 ? OracleInput::RepresentedA8 : OracleInput::Bf16);
-        for (std::size_t i = 0; i < participants.size(); ++i) {
-            const auto column =
-                static_cast<std::size_t>(map[static_cast<std::size_t>(participants[i])]) * kHidden;
-            for (std::size_t n = 0; n < kHidden; ++n) {
-                helper[column + n] = static_cast<float>(remote[i][n]);
-            }
-        }
-        const DeviceBuffer helper_device = to_device(helper);
-        GuardedDeviceBuffer y(tokens * kHidden * sizeof(std::uint16_t));
-        y.fill(0xff);
-        {
-            const DeviceBuffer partial_device = to_device(partial);
-            Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
-            Tensor map_view(compact_map.p, DType::I32, {c.tokens});
-            Tensor helper_view(helper_device.p, DType::FP32, {kHidden, c.tokens});
-            Tensor y_view(y.data(), DType::BF16, {kHidden, c.tokens});
-            ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, nullptr);
-            cuda_synchronize();
-        }
-        std::vector<int> all(tokens);
-        std::iota(all.begin(), all.end(), 0);
-        failures +=
-            verify_output(label + " joined", fixture, state, inputs,
-                          from_device<std::uint16_t>(y.data(), tokens * kHidden), all, c.profile);
-        failures += y.verify_guards(label + " joined y");
     }
 
     if (c.deferred >= 0) {

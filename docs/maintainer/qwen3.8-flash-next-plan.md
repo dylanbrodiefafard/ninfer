@@ -32,9 +32,12 @@ mailboxes and failure drains. Prefill runs on both cards (below); shared experts
 and continuation formats do not change. Helper memory is reported separately from CUDA KV/cache.
 
 In helper mode the primary's fixed expert slots hold the pinned hot set P (written once, never
-evicted), its flex slots hold only the F3 tail records that admission and refill place, and prefill
-streams no windows
-([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement)).
+evicted), its flex slots hold the F3 tail records that admission and refill place and, in the flex
+capacity the tail leaves, mirrors of helper-owned F3 records that refill places from live
+decode/verification counts and KV reclaims evict first; decode/verification routes of a resident
+mirror run on the 5090. Prefill keeps the static split and streams no windows
+([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement),
+[mirrors](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots)).
 
 Helper prefill ([11.2](qwen3.8-flash-next-expert-helper.md#112-prefill-on-both-cards)) sends the
 helper-owned routes of every prefill sub-chunk (at most 4,096 tokens; wider `--prefill-chunk`
@@ -696,6 +699,21 @@ Every level lies inside its calibration interval and at or above the 27B control
 kernel changes caused no measurable retrieval regression. 128K is the weakest length at 1x6
 and 2x6 on this fixture set. Reports are in `out/sol/final-sweep/needle-results/`.
 
+### Lanes-bench measurement method
+
+`lanes-bench` times public Engine committed-token throughput after all initial prefills, including
+natural request drain. Representative speed and K calibration pass `--sampler p-less` (the product
+sampler; temperature 1.5 by default, `--temperature T` otherwise). The default sampler is greedy
+(temperature 0): exact regression comparisons use it at matched settings, and it matches parity
+builds without `--sampler`, so a base-versus-candidate A/B never silently pairs argmax with sampled
+tokens. `--seed S` gives zero-based request row `i` the seed `S + i` (base seed 0), independent of
+prompt offset; greedy rows ignore it. The DFlash2 p-less draft temperature follows its per-request
+calibration. Each JSON row and stderr summary reports `sampler`, `temperature` and `base_seed`. A
+fixed seed fixes each row's sampling draws, not the batch schedule: at C>1 the rounds a row joins
+can depend on prefill and drain timing. Keep fixed-arm sweeps separate from adaptive policy
+measurements. The placement tables below were measured with greedy decoding, so their acceptance and
+best arms are not measurements of p-less performance.
+
 ### Per-batch speculation table (2026-11-16)
 
 The default policy uses a measured K table, capped by `--draft-tokens`, rather than timed
@@ -728,12 +746,14 @@ The compact batch width is the maximum request policy window among rows eligible
 so a poor request does not lower another request's ceiling, and every eligible row drafts that
 full width: its padded columns would save only their routed-expert work (about 0.3 ms per column
 in a 35 ms high-fill C8 round), so a request's lower ceiling only votes for the width, and the
-round narrows to K0 only when every request's own root-cost check has stepped it down. Output clipping alone preserves proposal width. A published table
-choice caps the request for its remaining lifetime, so batch drain cannot raise its K. An
+round narrows to K0 only when every request's own root-cost check has stepped it down. Output
+clipping alone preserves proposal width. The request ceiling follows acceptance evidence alone:
+the batch table's arm caps only the width a round executes (the shared width is the widest vote
+within that cap), so a request drafts at the wider arm again when the batch drains. An
 acceptance step-down is not permanent: the lowered ceiling holds 256 published rounds, then the
-request probes its earlier ceiling (within the table cap) with fresh windows; a probe that steps
-down again doubles the next hold up to 4096 rounds, and one that survives as long as it waited
-restores the 256-round hold
+request probes its earlier ceiling with fresh windows; a probe that steps down again doubles
+the next hold up to 4096 rounds, and one that survives as long as it waited restores the
+256-round hold
 ([high-fill C8](#helper-placement-table-2026-11-20)). Fresh requests reset this policy; complete continuation transport
 preserves it for live suspension inside the 256-byte metadata block. Fixed K and forced-adaptive K bypass request-local step-down and retain exact
 same-width output equality; different K values already produce different greedy streams in the
@@ -869,8 +889,8 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
 - Request policy arrays cover K1..K7; `SpeculativeBatchPolicy` stores K1..K7 acceptance and root
   cost with a measured-arm mask per batch row. The table never selects, and step-down never
   references, an unmeasured arm (a compile-time check); an unmeasured arm runs only as a fixed or
-  forced arm. The request ceiling starts at seven; batch-size caps lower it for the request's
-  lifetime, and acceptance step-downs until a probe.
+  forced arm. The request ceiling starts at seven and is lowered only by acceptance
+  step-downs until a probe; the batch row's arm caps the executed width each round.
 
 **Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
 (`kExpertMailboxMaxTokens`), with round-width request DMA (all T rows) for every round of at least

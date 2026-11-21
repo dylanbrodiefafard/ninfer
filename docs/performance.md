@@ -5404,14 +5404,23 @@ intervals or a universal speculation-speed claim.
 
 ### Public Engine lane workload
 
-The parity tool's `lanes-bench` uses only public Engine inference. Each startup concurrency C
-receives C distinct 4096-token prefixes from `out/flashnext/long_tokens.i32` and generates 512
-raw greedy tokens per request. KV capacity is automatic, with a 4610-token logical context per
-lane (4672 page-rounded tokens). The timed interval begins after all initial prefills and uses
-monotonic committed-decode counters through natural request drain. It measures 511×C tokens;
-it is not a fixed-width synthetic round loop. Startup/model load and initial prefill are excluded.
+The parity tool's `lanes-bench` uses only public Engine inference. Its default sampler is greedy
+(`--sampler greedy`, temperature 0), the exact argmax workload for regression comparisons, which
+also matches parity builds without `--sampler`. The representative speed workload is the
+product's p-less sampler, which every speed or K-calibration run selects explicitly with
+`--sampler p-less` (temperature 1.5 by default, `--temperature T` in (0,2]). `--seed S` gives
+zero-based request row `i` the seed `S + i` (base seed 0 by default); greedy rows ignore it. The
+DFlash2 p-less draft temperature follows the Engine's per-request calibration. Each JSON row
+records `sampler`, `temperature` and `base_seed`, and each stderr summary the same values.
 
-| C | Product default, aggregate tok/s |
+The historical sweep below used C distinct 4096-token prefixes from `out/flashnext/long_tokens.i32`
+and 512 raw **greedy** tokens per request. KV capacity was automatic, with a 4610-token logical
+context per lane (4672 page-rounded tokens). The timed interval begins after all initial prefills
+and uses monotonic committed-decode counters through natural request drain. This sweep measured
+511×C tokens; it is not a fixed-width synthetic round loop. Startup/model load and initial prefill
+are excluded. These rates do not measure p-less acceptance or throughput.
+
+| C | Adaptive DFlash2, greedy aggregate tok/s |
 |---:|---:|
 | 1 | 195.25 |
 | 2 | 273.42 |
@@ -5424,10 +5433,14 @@ it is not a fixed-width synthetic round loop. Startup/model load and initial pre
 
 The default uses the [per-batch K table](maintainer/qwen3.8-flash-next-plan.md#per-batch-speculation-table-2026-11-16)
 with request-local acceptance step-down, not timed arm exploration. Initial K is 3 at C1–2,
-2 at C3–5 and 1 at C6–8; draining a batch cannot raise a request's ceiling. This pass does
+2 at C3–5 and 1 at C6–8; this pass ran the policy that capped a request's ceiling at the
+batch table's arm for its lifetime (a request's ceiling now follows acceptance evidence alone, and
+the table caps only the executed width). This pass does
 not measure fixed-arm alternatives or establish an optimal-K guarantee.
 
-Example, in the builder container under the GPU queue lock:
+Example, in the builder container under the GPU queue lock. It reproduces the greedy sweep; with
+a parity build that accepts `--sampler`, add `--sampler p-less --seed S` for the representative
+p-less workload.
 
 ```bash
 /build/sol-final/src/targets/qwen3_8_flash_next/ninfer_qwen3_8_flash_next_parity \

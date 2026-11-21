@@ -7,10 +7,14 @@
 namespace ninfer::ops::detail {
 
 // The launchers trust the wrapper's validation (ninfer/ops/moe_expert_partition.h): shapes,
-// alignment, disjointness, 1 <= tokens <= 96. local_experts is the U32 [16] bitset; the compact
-// outputs have room for `tokens` columns.
+// alignment, disjointness, 1 <= tokens <= 96. local_experts and routed_local are U32 [16]
+// bitsets; expert_ptr and host_ptr are the layer's U64 [512] table columns and mirror_slots the
+// cache's mirror slot count (MoeMirrorState::activity + kMoeMirrorSlots), all three null without
+// mirrors; the compact outputs have room for `tokens` columns.
 void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* expert_ids,
                                  const float* route_weights, const std::uint32_t* local_experts,
+                                 const std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
+                                 const std::int32_t* mirror_slots, std::uint32_t* routed_local,
                                  std::int32_t* compact_map, std::uint32_t* compact_count,
                                  std::uint16_t* compact_x, std::int32_t* compact_ids,
                                  float* compact_weights, std::int32_t tokens, cudaStream_t stream);

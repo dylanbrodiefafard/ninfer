@@ -127,9 +127,105 @@ struct MoeExpertCache {
     MoeExpertFrequency frequency;
 };
 
+/** Whether an admit adds its routed mirror records to the frequency state (MoeCacheMirrors). */
+enum class MoeMirrorLookups : std::uint8_t {
+    // Count them: the call's routes are decode/verification routes that rank mirror candidates.
+    Counted,
+    // Count them and let them advance the halving period too: for a cache without eligible
+    // records (an empty admission domain), whose own lookups never advance it.
+    CountedPacing,
+    // Do not count them (prefill): the domain still protects routed mirrors and weighs mirror
+    // victims.
+    Ignored,
+};
+
+// Entries of MoeMirrorState::activity.
+inline constexpr std::int32_t kMoeMirrorPlacementOpen   = 0;
+inline constexpr std::int32_t kMoeMirrorSlots           = 1;
+inline constexpr std::int32_t kMoeMirrorActivityEntries = 2;
+
+/**
+ * The mirror state of the cache: records that its pools may hold only as mirrors, copies of a
+ * record that another device keeps as its master (the expert helper's bank,
+ * docs/maintainer/qwen3.8-flash-next-expert-helper.md), and how many slots hold one. Only
+ * moe_expert_cache_refill_select places a mirror (and the caller, before any Op runs); admit
+ * eviction, KV reclaims (moe_expert_cache_borrow) and refill replacement remove it.
+ *
+ *   domain   I32 [16,L] holding U32 bitsets: bit e % 32 of word e / 32 of row l set when record
+ *            (l, e) is a mirror record. Contiguous, read only. No admit's eligible bitset of any
+ *            layer intersects it (precondition), so every routed record is in at most one domain.
+ *   activity I32 [2], contiguous:
+ *            activity[kMoeMirrorPlacementOpen] is nonzero while the caller lets refill place
+ *            mirrors (MoeRefillMirrorPlacement::Candidates). Only the caller writes it, between
+ *            Op calls in stream order; the Ops only read it.
+ *            activity[kMoeMirrorSlots] = S, the slots whose owner is a mirror record plus the slot
+ *            of a pending refill reservation of one. The Ops keep S exact whenever they receive
+ *            this state: admit subtracts every mirror it evicts, refill select adds the mirror it
+ *            reserves and subtracts the mirror it evicts, borrow subtracts every mirror it evicts,
+ *            and publish turns a mirror reservation into that mirror's slot (no admit admits a
+ *            domain record, so a mirror reservation always publishes). The caller sets S for
+ *            the mirrors it places itself and passes the state to every borrow of a range that
+ *            can hold a mirror.
+ *
+ * The mirrors are inactive while activity is {0, 0}: no slot holds or awaits a mirror and refill
+ * places none, so admit takes no mirror step (MoeCacheMirrors) and moe_expert_partition uses its
+ * static split. A caller that closes placement once no mirror is worth a copy therefore pays
+ * nothing for the mirror machinery after the last mirror leaves.
+ */
+struct MoeMirrorState {
+    Tensor domain;
+    Tensor activity;
+};
+
+/**
+ * The mirrors of moe_expert_cache_admit, over the cache's MoeMirrorState:
+ *
+ *   state    the domain and activity (MoeMirrorState).
+ *   lookups  whether admit counts the call's routed mirror records (below).
+ *   counters I64 [2] or null; with counted lookups (Counted or CountedPacing), counters[0] +=
+ *            the routed mirror records of the call and counters[1] += those of them resident in a
+ *            slot (the mirror hits), modulo 2^64. Requires counted lookups.
+ *   primary_weight W in [1, kMoeCacheMaxPrimaryWeight]: the benefit of one use of a resident
+ *            primary (eligible) record relative to one use of a mirror. A primary record takes a
+ *            mirror's slot only when W times its count is at least the mirror's count (admit and
+ *            refill alike); a mirror never takes a primary record's slot, and a mirror used more
+ *            than W times as often as a primary record outlives it.
+ *
+ * Effects on moe_expert_cache_admit, with V = R intersected with row `layer` of domain (the
+ * call's routed mirror records, taken before eligibility filtering): the slot of every v in V is
+ * protected like the slot of a routed eligible expert; every other mirror-held slot is a CLOCK
+ * candidate, with the weighted filter below. Hits never raise a mirror's reference counter
+ * (V is outside U), so CLOCK reaches unreferenced mirrors before referenced eligible records. When
+ * the CLOCK victim of miss u holds a mirror o, u is admitted only when W * counts[u] >= counts[o]
+ * (counts after step 2; this replaces the FrequencyFilter comparison for that pair, under either
+ * admission, and requires the frequency state); otherwise slot s is left unchanged and the hand
+ * stays advanced, as for a filtered miss. With counted lookups, frequency step 2 also counts every
+ * v in V; with Counted lookups grows only by |U|, so the halving period stays paced by the cache's
+ * own lookups and mirror traffic (which can outnumber them many times over) does not age the
+ * eligible records' counts faster; with CountedPacing it grows by |U| + |V|. V takes no part in
+ * hits, misses, admission or the Lookups/Misses counters, whether its records are resident or not.
+ * Every mirror the call evicts decrements activity[kMoeMirrorSlots].
+ *
+ * The call reads the activity when it starts. While the mirrors are inactive (activity {0, 0}),
+ * the call is exactly the call without mirrors: no slot holds a mirror, so no protection or
+ * weighted comparison applies, and V is not counted (neither the frequency state nor the
+ * counters change for it), since no refill can rank a mirror candidate before placement opens.
+ */
+struct MoeCacheMirrors {
+    MoeMirrorState state;
+    MoeMirrorLookups lookups = MoeMirrorLookups::Ignored;
+    Tensor counters;
+    std::int32_t primary_weight = 1;
+};
+
+// Largest MoeCacheMirrors / MoeRefillMirrors primary_weight; weighted counts are compared in 64
+// bits.
+inline constexpr std::int32_t kMoeCacheMaxPrimaryWeight = 1024;
+
 /** Which misses moe_expert_cache_admit admits into the pools. */
 enum class MoeCacheAdmission : std::uint8_t {
-    // Every miss for which an unprotected slot exists.
+    // Every miss for which an unprotected slot exists (a mirror victim still applies the
+    // MoeCacheMirrors weight).
     EveryMiss,
     // A miss only when its frequency count exceeds that of the CLOCK victim's owner (a TinyLFU
     // filter); an empty victim slot always admits. Requires cache.frequency.
@@ -186,6 +282,11 @@ enum class MoeCacheAdmission : std::uint8_t {
  *   local expert). An ineligible routed expert is outside U for steps 1-4: no hit, lookup,
  *   frequency count, miss or protection. Route counts in step 5 still include it. Without
  *   eligible every expert is eligible, which is the unrestricted Op.
+ *   Mirrors (MoeCacheMirrors, requires eligible and the frequency state): while they are active,
+ *   the slots of routed mirror records are protected in step 3, a miss whose victim holds a
+ *   mirror is admitted only under the primary_weight comparison (and decrements the mirror slot
+ *   count), and with counted lookups the routed mirror records enter step 2 and the mirror
+ *   counters; while they are inactive, none of this applies.
  *
  * Logical shapes:
  *   ids I32 [10,T], T >= 1 with 10 T < 2^31, every id in [0,512); expert_ptr, host_ptr and
@@ -209,9 +310,10 @@ enum class MoeCacheAdmission : std::uint8_t {
  * Effects:
  *   Writes expert_ptr only for evicted owners (any layer), slot_index only for evicted owners and
  *   admitted misses, fill_ptr only in column layer, owner, referenced and clock_hands of the
- *   pools, the frequency state when present, and counters and route_counts when given; nothing
- *   else. Between admit and commit an admitted miss already has its slot_index entry while its
- *   expert_ptr entry still names the host record.
+ *   pools, the frequency state when present, counters and route_counts when given, and with
+ *   mirrors their counters and activity[kMoeMirrorSlots]; nothing else. Between admit and
+ *   commit an admitted miss already has its slot_index entry while its expert_ptr entry still
+ *   names the host record.
  *   ids and host_ptr are read only. The state is consistent again after the commit. Invariants
  *   the schedule relies on:
  *   - a slot evicted by this call is never read by this layer's moe_experts: its owner is not
@@ -244,20 +346,69 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
                             Tensor& fill_ptr, const MoeExpertCache& cache, std::int32_t layer,
                             MoeCacheAdmission admission, cudaStream_t stream,
                             Tensor* counters = nullptr, const Tensor* eligible = nullptr,
-                            Tensor* route_counts = nullptr);
+                            Tensor* route_counts           = nullptr,
+                            const MoeCacheMirrors* mirrors = nullptr);
+
+/** Whether moe_expert_cache_refill_select may place mirror records (MoeRefillMirrors). */
+enum class MoeRefillMirrorPlacement : std::uint8_t {
+    // Mirror records with the minimum count are candidates.
+    Candidates,
+    // No mirror record is a candidate: mirror-held slots only rank as slots a primary candidate
+    // may take.
+    DisplaceOnly,
+};
 
 /**
- * Op: moe_expert_cache_refill_select / moe_expert_cache_refill_publish
+ * The mirrors of moe_expert_cache_refill_select: the cache's MoeMirrorState (its domain disjoint
+ * from the refill's eligible bitset; select maintains activity[kMoeMirrorSlots] and ignores
+ * activity[kMoeMirrorPlacementOpen], since placement says whether it may place mirrors),
+ * primary_weight as in MoeCacheMirrors, whether mirror records are candidates, and min_count >= 1,
+ * the live frequency count a nonresident mirror record needs to be one (2 admits a record on its
+ * second counted lookup since the counts were last halved).
+ */
+struct MoeRefillMirrors {
+    MoeMirrorState state;
+    MoeRefillMirrorPlacement placement = MoeRefillMirrorPlacement::Candidates;
+    std::int32_t min_count             = 1;
+    std::int32_t primary_weight        = 1;
+};
+
+/**
+ * Op: moe_expert_cache_refill_select / moe_expert_cache_refill_publish /
+ *     moe_expert_cache_refill_release_mirror
  *
- * Select reserves one empty F3 flex slot, the highest absolute slot index, for the eligible
- * nonresident F3 record with greatest live frequency count (ties to the lower layer-major code).
- * A record is nonresident when slot_index is -1. Eligibility is all records without eligible,
- * otherwise bit code % 32 of eligible[code / 32]. Zero-count records are candidates too.
- * If either set is empty, state = {-1,-1}; otherwise state = {code,slot}, owner[slot] = -2 and
- * referenced[slot] = 0. No expert table or slot_index entry changes: demand may independently
- * admit this record while the copy is pending. source and destination are zeroed I64 [512]
- * columns except entry 0, which holds host_ptr[code] and the selected slot's untagged address.
- * moe_expert_cache_fill(source, destination, 0) copies that one immutable record exactly.
+ * Select reserves one F3 flex slot for one nonresident F3 record. A record is nonresident when
+ * slot_index is -1; counts are the live frequency counts. Candidates come in two classes:
+ *
+ *   primary: the F3 records in eligible (all records without eligible), any count;
+ *   mirror:  with mirrors placed as Candidates, the F3 records of the mirror domain whose count is
+ *            >= min_count.
+ *
+ * Let p be the primary candidate with the greatest count and m the mirror candidate with the
+ * greatest count (ties to the lower layer-major code), when they exist. A mirror never takes a
+ * primary record's slot: mirrors use only the flex capacity the primary domain leaves. The
+ * selected record c and its slot:
+ *
+ *   1. an empty flex slot (owner -1) exists: c = p into the highest one, otherwise c = m into the
+ *      lowest one, so mirrors gather in the low slots, which KvExpertExtents takes back first, and
+ *      primary records in the high slots;
+ *   2. otherwise, with mirrors, the flex slot holding the coldest mirror record (owner o >= 0 in
+ *      the domain with the smallest count, ties to the lower slot): c = p when W * counts[p] >=
+ *      counts[o] (W = primary_weight; a tie goes to the primary record), otherwise c = m when
+ *      counts[m] > counts[o]. That owner is evicted: expert_ptr[o] = host_ptr[o],
+ *      slot_index[o] = -1 and activity[kMoeMirrorSlots] -= 1;
+ *   3. otherwise no record and no slot.
+ *
+ * Without a candidate or slot, state = {-1,-1}; otherwise state = {code,slot}, owner[slot] = -2
+ * and referenced[slot] = 0, and a selected mirror record adds 1 to activity[kMoeMirrorSlots]
+ * (its reservation counts as a mirror slot from here on). The selected record's own table and
+ * slot_index entries do not change: demand may independently admit a primary record while the
+ * copy is pending (never a mirror record, which is outside admit's domain). source and destination
+ * are zeroed I64 [512] columns except entry 0, which holds host_ptr[code] and, for a mapped host
+ * record, the selected slot's untagged address. moe_expert_cache_fill(source, destination, 0)
+ * copies that record exactly. For a mirror whose host entry is only a codec tag, destination
+ * stays zero (no mapped fill); the caller must copy bank record code into flex slot slot before
+ * publishing.
  *
  * Publish follows that copy and all prior cache operations. For a nonempty state, if the record
  * is still nonresident, owner[slot] = code, referenced[slot] = 1, slot_index[code] = slot and
@@ -265,21 +416,35 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
  * returned empty instead. In both cases state becomes {-1,-1}. Empty state is a no-op.
  * Counts and hands do not change. This is independent of demand's fill_ptr and commit columns.
  *
+ * Release withdraws a mirror reservation whose record was never copied into its slot, for a
+ * caller that must settle the reservation before that copy can run. When state names a record
+ * of mirrors.domain, owner[slot] = kMoeCacheEmptySlot, referenced[slot] = 0,
+ * activity[kMoeMirrorSlots] -= 1 and state becomes {-1,-1}; otherwise nothing changes, so a
+ * primary reservation (whose fill follows select on the device) is left for publish. A mirror
+ * that select evicted to make room stays evicted. Release follows select in stream order, and no
+ * copy into the slot may be pending or follow it.
+ *
  * Shapes/domain: expert_ptr, host_ptr, cache and its frequency state as for admit; state
  * contiguous I32 [2]; source, destination contiguous I64 [512]; optional eligible contiguous I32
- * [16,L] holding U32 bits. All operands and pool metadata are pairwise disjoint. Select requires
- * settled demand fills, no outstanding refill reservation, and consistent cache state; publish
- * requires the reservation still protected (owner -2) and its copy complete. No borrow/return
- * touches that slot between select and publish. Other demand admissions may run between them.
- * All views and slot addresses stay stable. Exact; no workspace; asynchronous, deterministic,
- * graph-capturable. Invalid host-visible arguments throw std::invalid_argument.
+ * [16,L] holding U32 bits; mirrors requires eligible. All operands and pool metadata are pairwise
+ * disjoint. Select requires settled demand fills, no outstanding refill reservation, no pending
+ * reader of any flex slot's record (an evicted mirror's slot is rewritten by the copy), and
+ * consistent cache state; publish requires the reservation still protected (owner -2) and its
+ * copy complete. No borrow/return touches that slot between select and publish. Other demand
+ * admissions may run between them. All views and slot addresses stay stable. Exact; no
+ * workspace; one CTA of 1024 threads; asynchronous, deterministic, graph-capturable. Invalid
+ * host-visible arguments throw std::invalid_argument.
  */
-void moe_expert_cache_refill_select(const Tensor& host_ptr, const MoeExpertCache& cache,
-                                    Tensor& state, Tensor& source, Tensor& destination,
-                                    cudaStream_t stream, const Tensor* eligible = nullptr);
+void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
+                                    const MoeExpertCache& cache, Tensor& state, Tensor& source,
+                                    Tensor& destination, cudaStream_t stream,
+                                    const Tensor* eligible          = nullptr,
+                                    const MoeRefillMirrors* mirrors = nullptr);
 void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
                                      const MoeExpertCache& cache, Tensor& state,
                                      cudaStream_t stream);
+void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor& state,
+                                            const MoeMirrorState& mirrors, cudaStream_t stream);
 
 /**
  * Op: moe_expert_cache_borrow / moe_expert_cache_return
@@ -291,23 +456,25 @@ void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
  * (expert_ptr[o mod 512, o / 512] = host_ptr[o mod 512, o / 512] and slot_index[o mod 512, o /
  * 512] = -1) and sets owner = kMoeCacheBorrowedSlot and referenced = 0. While borrowed a slot is
  * protected: no admit takes it, and nothing reads it through the tables. return gives the slots
- * back empty (owner = kMoeCacheEmptySlot, referenced = 0). Nothing else changes; the hand stays
- * where it is. A record is a copy of its immutable host record, so an eviction loses nothing.
+ * back empty (owner = kMoeCacheEmptySlot, referenced = 0). With mirrors (the cache's
+ * MoeMirrorState, required whenever the range can hold a mirror), every evicted owner in the
+ * domain subtracts 1 from activity[kMoeMirrorSlots] (an atomic subtraction, since the range's
+ * threads evict concurrently). Nothing else changes; the hand stays where it is. Eviction loses
+ * no record: the immutable source is the host store or, for mirrors, the helper bank.
  *
- * Preconditions: 1 <= count and first + count <= F (Fixed) or X (Flex) of the pool, which the
- * host checks; for borrow no slot of the range is borrowed, for return every slot of it is; the
- * cache state is consistent (admit's domain) and no fill is pending. expert_ptr and host_ptr are
- * I64 [512,L] and cache.slot_index I32 [512,L] as for admit, pairwise disjoint and disjoint from
- * the pool's owner and referenced arrays. The caller orders every reader of an
- * evicted record before borrow and every other user of the lent bytes between borrow and return
- * (stream order or events). Grid-stride over the range; no workspace; asynchronous and
- * graph-capturable; invalid arguments (as far as the host can see them) throw
- * std::invalid_argument.
+ * Preconditions: 1 <= count and first + count <= F (Fixed) or X (Flex) of the pool, which the host
+ * checks; for borrow no slot of the range is borrowed, for return every slot of it is; the cache
+ * state is consistent (admit's domain) and no fill is pending. expert_ptr and host_ptr are I64
+ * [512,L] and cache.slot_index I32 [512,L] as for admit, pairwise disjoint and disjoint from the
+ * pool's owner and referenced arrays and from the mirror state. The caller orders every reader of
+ * an evicted record before borrow and every other user of the lent bytes between borrow and return
+ * (stream order or events). Grid-stride over the range; no workspace; asynchronous and graph-
+ * capturable; invalid arguments (as far as the host can see them) throw std::invalid_argument.
  */
 void moe_expert_cache_borrow(Tensor& expert_ptr, const Tensor& host_ptr,
                              const MoeExpertCache& cache, MoeExpertCodec codec,
                              MoeCacheSlotRegion region, std::int32_t first, std::int32_t count,
-                             cudaStream_t stream);
+                             cudaStream_t stream, const MoeMirrorState* mirrors = nullptr);
 
 void moe_expert_cache_return(const MoeExpertCache& cache, MoeExpertCodec codec,
                              MoeCacheSlotRegion region, std::int32_t first, std::int32_t count,

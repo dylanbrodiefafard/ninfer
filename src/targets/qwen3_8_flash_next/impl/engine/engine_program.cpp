@@ -141,6 +141,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     out.ngram_table               = options.ngram_table_path;
     out.expert_route_profile_path = options.expert_route_profile_path;
     out.expert_helper_pci         = options.expert_helper_pci;
+    out.load_progress             = options.load_progress.callback;
     out.context_tokens            = static_cast<std::int32_t>(options.max_context);
     out.lanes                     = static_cast<std::int32_t>(options.max_concurrency);
     if (options.kv_capacity.mode == KvCapacityMode::Explicit) {

@@ -1073,8 +1073,10 @@ not another host copy of the expert arena. Startup logs and Engine memory summar
 helper VRAM from primary fixed/KV-lendable cache and CUDA panels (included in workspace).
 
 The FP32 partial join changes reduction association, not represented weights; cross-mode output
-need not be bitwise identical. Helper-enabled inference, Engine lifecycle, protocol smoke and
-performance qualification remain pending. CUDA-only performance results do not qualify this
+need not be bitwise identical. Which experts run on the primary in decode and verification also
+follows the mirrors that earlier traffic placed, so with the helper a repeated greedy request can
+differ from its earlier run. Helper-enabled inference, Engine lifecycle, protocol smoke and performance qualification
+remain pending. CUDA-only performance results do not qualify this
 experimental option. `--expert-route-profile` remains output-only; no runtime placement JSON
 input is supported.
 
