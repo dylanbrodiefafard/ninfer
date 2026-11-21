@@ -1192,8 +1192,7 @@ void Forward::enqueue_decode_b(std::int32_t rows, const ForwardObserver* observe
 }
 
 void Forward::capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
-                            const std::function<void()>& enqueue,
-                            [[maybe_unused]] cudaStream_t replay_stream) {
+                            const std::function<void()>& enqueue, cudaStream_t replay_stream) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
         const auto context = [this] {
@@ -1215,8 +1214,7 @@ void Forward::capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecut
             if (status != cudaSuccess) { throw CudaGraphError("CUDA Graph upload sync", status); }
             ++graph_memory_.count;
             std::size_t total_bytes = 0;
-            const auto info         = cudaMemGetInfo(&graph_memory_.free_after_bytes, &total_bytes);
-            if (info != cudaSuccess) { throw CudaGraphError("cudaMemGetInfo", info); }
+            CUDA_CHECK(cudaMemGetInfo(&graph_memory_.free_after_bytes, &total_bytes));
         } catch (const CudaGraphError& error) {
             if (error.status() != cudaErrorMemoryAllocation) { throw; }
             throw StartupMemoryError(context() + ": " + error.what());
@@ -1226,7 +1224,7 @@ void Forward::capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecut
 #endif
     definition.capture(stream_, enqueue);
     executable.instantiate(definition);
-    executable.upload(stream_);
+    executable.upload(replay_stream);
 }
 
 void Forward::capture_decode_graphs() {

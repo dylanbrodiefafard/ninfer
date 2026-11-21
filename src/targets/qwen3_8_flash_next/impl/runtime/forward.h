@@ -14,7 +14,6 @@
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
-#include "runtime/graph_memory.h"
 #include "core/gdn_replay_records.h"
 #include "core/tensor.h"
 #include "ninfer/ops/moe_expert_cache.h"
@@ -22,6 +21,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/expert_route_profile.h"
+#include "runtime/graph_memory.h"
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper.h"
@@ -273,6 +273,8 @@ public:
     // Throws std::invalid_argument unless the options are valid (the constructor's check).
     static void validate(const ForwardOptions& options);
 
+    // With the helper, the graphs the constructor uploaded and the device free bytes before the
+    // first capture and after the last upload; all zero without the helper.
     [[nodiscard]] const GraphMemory& graph_memory() const noexcept { return graph_memory_; }
 
     // Device bytes reserved before cache planning over `state` (its lane count and capacity):
@@ -749,7 +751,11 @@ private:
     void enqueue_decode_a(std::int32_t rows, const ForwardObserver* observer);
     void enqueue_decode_b(std::int32_t rows, const ForwardObserver* observer);
     void capture_decode_graphs();
-    // Captures on stream_; the helper path uploads and budgets on the actual replay stream.
+    // Captures `enqueue` on stream_ into `definition`, instantiates `executable` and uploads it on
+    // replay_stream, the stream its rounds launch it on. With the helper, each graph must leave
+    // more than kHelperCudaHeadroomBytes free, is synchronized after upload and is counted in
+    // graph_memory_; an allocation failure throws StartupMemoryError with the lane and width
+    // context, any other failure propagates.
     void capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
                        const std::function<void()>& enqueue, cudaStream_t replay_stream);
     [[nodiscard]] SampledRows sampled_rows(std::int32_t rows) const;
@@ -772,7 +778,6 @@ private:
     // The cache's mirror domain and activity (ExpertResidency), null without mirrors.
     ops::MoeMirrorState mirror_state_;
     GraphMemory graph_memory_;
-    // How decode/verification admits count mirror lookups (ExpertResidency).
     ForwardOptions options_;
     cudaStream_t stream_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
