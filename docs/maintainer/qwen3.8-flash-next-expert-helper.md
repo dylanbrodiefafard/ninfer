@@ -894,7 +894,10 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   mirrors its call routes, like routed tail records, so the partition's local set stays valid
   until the layer's local partial; any other mirror is an ordinary CLOCK candidate. Graph and eager
   execution from the same cache state remain bit-identical; two runs agree only while their mirror
-  histories do (lanes-check reports its graph/eager comparison with the helper).
+  histories do (lanes-check reports its graph/eager comparison with the helper), so greedy output
+  can depend on prior traffic. The default Engine suite with `--with-helper` therefore holds a
+  request repeated after a capacity wait, prefill interruption or cancellation to its solo run's
+  first token (prefill keeps the static split) and to a B1 Program replay of its published history.
 - **Admission.** Decode/verification admits count routed mirror-domain records in the live
   frequency state (prefill admits do not), without advancing its halving period: helper-F3 lookups
   outnumber tail lookups many times over (30 to 1 at high-fill C8), and pacing the halving by them

@@ -65,7 +65,10 @@ constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
 // Bounds of the Engine-history replay (the four 48-token answers one C=4 Engine batch gives the
 // seed-100 synthetic prompts, replayed B1 on the Program): twice the qualification extrema of
 // single-set regression-prompt teacher forcing, selected-token gap mean .100668 and 10 top-1
-// mismatches overall, per lane gap .210797 and 6 mismatches.
+// mismatches overall, per lane gap .210797 and 6 mismatches. Under the helper the per-lane bound
+// (mismatches scaled to length) also holds the B1 histories of repeated requests: 32-token
+// answers to 21000-token prompts, 16 and 8 tokens around a 40000-token interrupted prefill, and a
+// 48-token answer after cancellations, replayed against a Program whose mirror set differs.
 struct ReplayCriterion {
     double mean_gap;
     std::size_t mismatches;
@@ -169,54 +172,86 @@ fn::Lane teacher_prefill(fn::Program& program, const Tokens& prompt, ninfer::Tok
     return lane;
 }
 
+// Selected-token errors of one published Engine history replayed B1 on the Program.
+struct ReplayErrors {
+    double gap_sum         = 0.0;
+    std::size_t mismatches = 0;
+    std::size_t positions  = 0;
+
+    [[nodiscard]] double mean_gap() const { return gap_sum / static_cast<double>(positions); }
+};
+
 // Replaying the Engine's published history, rather than another free-running answer, checks
 // request-to-lane publication and state routing after prefill without amplifying a near-tie.
-void require_engine_batch_replay(fn::Program& program, const EngineBatch& observations) {
-    const auto& criterion        = kReplayCriterion;
-    double total_gap             = 0.0;
-    std::size_t total_mismatches = 0;
-    std::size_t total_positions  = 0;
-    for (std::size_t row = 0; row < observations.size(); ++row) {
-        const auto& observation = observations[row];
-        require(observation.tokens.size() == kShortOutputs &&
-                    observation.selected_logprobs.size() == observation.tokens.size(),
-                "Engine replay lost its token-aligned observations");
-        ninfer::TokenId ignored_first = -1;
-        const auto lane               = teacher_prefill(program, observation.prompt, ignored_first);
-        double gap_sum                = 0.0;
-        std::size_t mismatches        = 0;
-        for (std::size_t position = 0; position < observation.tokens.size(); ++position) {
-            if (position != 0) {
-                const std::array lanes{lane};
-                const std::array anchors{observation.tokens[position - 1]};
-                std::array<ninfer::TokenId, 1> ignored{};
-                program.decode(lanes, anchors, ignored);
-            }
-            const auto reference = logits(program, lane);
-            const auto summary   = summarize_logits(reference);
-            const auto token     = observation.tokens[position];
-            require(token >= 0 && token < fn::kTokenDomain, "Engine replay token domain");
-            const auto selected           = static_cast<std::size_t>(token);
-            const double expected_logprob = bf16(reference[selected]) - summary.log_normalizer;
-            const double gap = std::abs(expected_logprob - observation.selected_logprobs[position]);
-            require(std::isfinite(gap), "nonfinite Engine replay logprob");
-            gap_sum += gap;
-            mismatches += summary.top1 == selected ? 0U : 1U;
+// Position 0 is the prefill distribution; each later position first decodes the published token
+// before it.
+ReplayErrors replay_engine_history(fn::Program& program, const EngineObservation& observation) {
+    require(!observation.tokens.empty() && observation.tokens.size() <= kTeacherPositions &&
+                observation.selected_logprobs.size() == observation.tokens.size(),
+            "Engine replay lost its token-aligned observations");
+    ninfer::TokenId ignored_first = -1;
+    const auto lane               = teacher_prefill(program, observation.prompt, ignored_first);
+    ReplayErrors errors;
+    for (std::size_t position = 0; position < observation.tokens.size(); ++position) {
+        if (position != 0) {
+            const std::array lanes{lane};
+            const std::array anchors{observation.tokens[position - 1]};
+            std::array<ninfer::TokenId, 1> ignored{};
+            program.decode(lanes, anchors, ignored);
         }
-        program.close_lane(lane);
-        const double mean_gap = gap_sum / static_cast<double>(observation.tokens.size());
-        std::cout << "Engine teacher replay lane " << row << ": mean selected gap " << mean_gap
-                  << "; top1 " << observation.tokens.size() - mismatches << '/'
-                  << observation.tokens.size() << '\n';
-        require(mean_gap <= criterion.lane_mean_gap && mismatches <= criterion.lane_mismatches,
-                "Engine lane " + std::to_string(row) + " failed independent-history replay");
-        total_gap += gap_sum;
-        total_mismatches += mismatches;
-        total_positions += observation.tokens.size();
+        const auto reference = logits(program, lane);
+        const auto summary   = summarize_logits(reference);
+        const auto token     = observation.tokens[position];
+        require(token >= 0 && token < fn::kTokenDomain, "Engine replay token domain");
+        const auto selected           = static_cast<std::size_t>(token);
+        const double expected_logprob = bf16(reference[selected]) - summary.log_normalizer;
+        const double gap = std::abs(expected_logprob - observation.selected_logprobs[position]);
+        require(std::isfinite(gap), "nonfinite Engine replay logprob");
+        errors.gap_sum += gap;
+        errors.mismatches += summary.top1 == selected ? 0U : 1U;
+        ++errors.positions;
     }
-    require(total_gap / static_cast<double>(total_positions) <= criterion.mean_gap &&
-                total_mismatches <= criterion.mismatches,
+    program.close_lane(lane);
+    return errors;
+}
+
+void require_engine_batch_replay(fn::Program& program, const EngineBatch& observations) {
+    const auto& criterion = kReplayCriterion;
+    ReplayErrors total;
+    for (std::size_t row = 0; row < observations.size(); ++row) {
+        require(observations[row].tokens.size() == kShortOutputs,
+                "Engine batch replay needs every lane's full answer");
+        const auto errors = replay_engine_history(program, observations[row]);
+        std::cout << "Engine teacher replay lane " << row << ": mean selected gap "
+                  << errors.mean_gap() << "; top1 " << errors.positions - errors.mismatches << '/'
+                  << errors.positions << '\n';
+        require(errors.mean_gap() <= criterion.lane_mean_gap &&
+                    errors.mismatches <= criterion.lane_mismatches,
+                "Engine lane " + std::to_string(row) + " failed independent-history replay");
+        total.gap_sum += errors.gap_sum;
+        total.mismatches += errors.mismatches;
+        total.positions += errors.positions;
+    }
+    require(total.mean_gap() <= criterion.mean_gap && total.mismatches <= criterion.mismatches,
             "Engine batch failed independent-history replay");
+}
+
+// Repeated requests under the helper (RepeatCriterion::HistoryReplay). Each history is held to the
+// per-lane bound: the same mean selected-token gap, and the lane's top-1 mismatch rate over its
+// kShortOutputs positions applied to the history's own length (rounded up).
+void require_engine_history_replays(fn::Program& program,
+                                    std::span<const EngineHistory> histories) {
+    const auto& criterion = kReplayCriterion;
+    for (const auto& history : histories) {
+        const auto errors = replay_engine_history(program, history.observation);
+        const std::size_t allowed =
+            (criterion.lane_mismatches * errors.positions + kShortOutputs - 1) / kShortOutputs;
+        std::cout << "Engine history replay, " << history.label << ": mean selected gap "
+                  << errors.mean_gap() << "; top1 " << errors.positions - errors.mismatches << '/'
+                  << errors.positions << '\n';
+        require(errors.mean_gap() <= criterion.lane_mean_gap && errors.mismatches <= allowed,
+                history.label + " failed independent-history replay");
+    }
 }
 
 // Teacher-forces one set of four prompts at `positions` positions: each prompt's B1 greedy
@@ -291,7 +326,8 @@ void teacher_panel(fn::Program& program, const std::array<Tokens, kLanes>& promp
     }
 }
 
-void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observations) {
+void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observations,
+                                 std::span<const EngineHistory> histories) {
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(inputs.artifact);
     const fn::LoadedModel model(reader, device);
@@ -355,4 +391,5 @@ void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observ
                                "teacher-forced B1/B4 panel 1");
     }
     require_engine_batch_replay(program, observations);
+    require_engine_history_replays(program, histories);
 }

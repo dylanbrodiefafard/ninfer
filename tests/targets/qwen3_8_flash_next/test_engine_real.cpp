@@ -11,7 +11,9 @@
 // can differ in routing and reduction order. Their numerical comparison therefore uses identical
 // per-position histories, not free-running answers: full next-token distributions on B1 teacher
 // trajectories, and selected-token logprobs/top-1 on each public Engine request's published
-// history. The latter also checks post-prefill request/state routing.
+// history. The latter also checks post-prefill request/state routing. With --with-helper, decode
+// routes follow the mirror set that prior traffic left, so a repeated request is held to its
+// solo run's exact first token and to that history replay instead (RepeatedRequests).
 
 #include "ninfer/engine.h"
 
@@ -1544,41 +1546,107 @@ constexpr std::uint32_t kLongPrompt     = 40000; // super-chunks 16384, 16384, 7
 // The interrupting request finishes within the mixed_forward_rounds (12) decode rounds that run
 // before the resumed owner's next super-chunk: one token from prefill, seven from decode.
 constexpr std::uint32_t kInterruptingOutputs = 8;
+constexpr std::uint32_t kInterruptedOutputs  = 16;
 
-struct EngineBatchObservation {
+// One public greedy request: its prompt and published tokens with each token's selected logprob.
+struct EngineObservation {
     Tokens prompt;
     Tokens tokens;
     std::vector<float> selected_logprobs;
 };
 
-using EngineBatch = std::array<EngineBatchObservation, kLanes>;
+using EngineBatch = std::array<EngineObservation, kLanes>;
+
+// A repeated request's published history, replayed on the Program after the Engine closes.
+struct EngineHistory {
+    std::string label;
+    EngineObservation observation;
+};
+
+// Greedy raw output with one top logprob, so every published token carries its selected logprob.
+ninfer::RequestOptions observed(std::uint32_t outputs) {
+    auto request                = greedy(outputs);
+    request.output.raw          = true;
+    request.output.top_logprobs = 1;
+    return request;
+}
+
+// Requires a request made with observed(outputs) to reach its output limit, and pairs each
+// published token with its selected logprob.
+EngineObservation observation_of(Tokens prompt, ninfer::GenerationResult result,
+                                 std::uint32_t outputs, const std::string& label) {
+    require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                result.generated_token_ids.size() == outputs,
+            label + ": output limit");
+    require(result.content_logprobs.size() == result.generated_token_ids.size(),
+            label + ": raw request lost a selected-token logprob");
+    EngineObservation observation{.prompt = std::move(prompt),
+                                  .tokens = std::move(result.generated_token_ids)};
+    observation.selected_logprobs.reserve(result.content_logprobs.size());
+    for (std::size_t position = 0; position < result.content_logprobs.size(); ++position) {
+        const auto& record = result.content_logprobs[position];
+        require(record.token == observation.tokens[position], label + ": token/logprob alignment");
+        observation.selected_logprobs.push_back(record.logprob);
+    }
+    return observation;
+}
+
+EngineObservation generate_observed(ninfer::Engine& engine, const Tokens& prompt,
+                                    std::uint32_t outputs, const std::string& label) {
+    return observation_of(prompt,
+                          engine.generate(engine.prepare_tokens(prompt, false), observed(outputs)),
+                          outputs, label);
+}
+
+// How a request repeated after a scheduling event (a capacity wait, a prefill interruption, the
+// cancellation of other requests) must reproduce its solo run in the same Engine.
+enum class RepeatCriterion : std::uint8_t {
+    // Without the helper both runs execute identical B1 geometry, so their tokens are equal.
+    ExactTokens,
+    // With the helper, a decode route whose record has a mirror runs on the primary, and the
+    // mirror set follows prior traffic, so the two runs may part after the first token through
+    // different expert arithmetic alone. Prefill keeps the static split: the first token is still
+    // exact. The replay then holds every selected-token logprob and top-1 of the repeated history
+    // to an independent B1 Program evaluation of the same history, which a lane or state that the
+    // event corrupted moves away from.
+    HistoryReplay,
+};
+
+class RepeatedRequests {
+public:
+    explicit RepeatedRequests(RepeatCriterion criterion) : criterion_(criterion) {}
+
+    void require_reproduces(EngineObservation repeated, const Tokens& solo, std::string label) {
+        if (criterion_ == RepeatCriterion::ExactTokens) {
+            require_equal(repeated.tokens, solo, label);
+            return;
+        }
+        require(!repeated.tokens.empty() && !solo.empty() &&
+                    repeated.tokens.front() == solo.front(),
+                label + ": the prefill token differs from the solo run");
+        const auto parted = std::ranges::mismatch(repeated.tokens, solo).in1;
+        std::cout << label << ": "
+                  << (parted == repeated.tokens.end()
+                          ? std::string("equal to its solo run")
+                          : "parts from its solo run at " +
+                                std::to_string(parted - repeated.tokens.begin()))
+                  << "; replayed after the Engine closes\n";
+        histories_.push_back({.label = std::move(label), .observation = std::move(repeated)});
+    }
+
+    [[nodiscard]] std::span<const EngineHistory> histories() const { return histories_; }
+
+private:
+    RepeatCriterion criterion_;
+    std::vector<EngineHistory> histories_;
+};
 
 #include "teacher_forced_cases.h"
-
-std::vector<Tokens> concurrent(ninfer::Engine& engine, const std::vector<Tokens>& prompts,
-                               std::uint32_t outputs, std::vector<double>* queued = nullptr) {
-    std::vector<ninfer::GenerationHandle> handles;
-    handles.reserve(prompts.size());
-    for (const Tokens& prompt : prompts) {
-        handles.push_back(engine.submit(engine.prepare_tokens(prompt, false), greedy(outputs)));
-    }
-    std::vector<Tokens> results;
-    for (auto& handle : handles) {
-        ninfer::GenerationResult result = handle.wait();
-        require(result.finish_reason == ninfer::FinishReason::OutputLimit,
-                "concurrent request did not reach its output limit");
-        if (queued != nullptr) { queued->push_back(result.timings.queued_seconds); }
-        results.push_back(std::move(result.generated_token_ids));
-    }
-    return results;
-}
 
 EngineBatch concurrent_observations(ninfer::Engine& engine) {
     std::vector<Tokens> prompts;
     std::vector<ninfer::TokenId> first;
-    auto request                = greedy(kShortOutputs);
-    request.output.raw          = true;
-    request.output.top_logprobs = 1;
+    const auto request = observed(kShortOutputs);
     for (std::uint32_t i = 0; i < kLanes; ++i) {
         prompts.push_back(prompt_tokens(kShortPrompt + 17 * i, 100 + i));
         const auto result = engine.generate(engine.prepare_tokens(prompts.back(), false), request);
@@ -1595,23 +1663,9 @@ EngineBatch concurrent_observations(ninfer::Engine& engine) {
     }
     EngineBatch observations;
     for (std::size_t row = 0; row < handles.size(); ++row) {
-        auto result = handles[row].wait();
-        require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
-                    result.generated_token_ids.size() == kShortOutputs,
-                "concurrent output limit");
-        require(result.generated_token_ids.front() == first[row],
-                "C=4 request " + std::to_string(row) + ": first tokens differ");
-        auto& observation  = observations[row];
-        observation.prompt = prompts[row];
-        observation.tokens = std::move(result.generated_token_ids);
-        require(result.content_logprobs.size() == observation.tokens.size(),
-                "raw request lost a selected-token logprob");
-        observation.selected_logprobs.reserve(result.content_logprobs.size());
-        for (std::size_t position = 0; position < result.content_logprobs.size(); ++position) {
-            const auto& record = result.content_logprobs[position];
-            require(record.token == observation.tokens[position], "raw token/logprob alignment");
-            observation.selected_logprobs.push_back(record.logprob);
-        }
+        const std::string label = "C=4 request " + std::to_string(row);
+        observations[row] = observation_of(prompts[row], handles[row].wait(), kShortOutputs, label);
+        require(observations[row].tokens.front() == first[row], label + ": first tokens differ");
     }
     const ninfer::RuntimeStats after = engine.runtime_stats();
     const std::uint64_t rounds       = after.decode_rounds - before.decode_rounds;
@@ -1621,20 +1675,31 @@ EngineBatch concurrent_observations(ninfer::Engine& engine) {
     return observations;
 }
 
-void capacity_waits(ninfer::Engine& engine) {
+void capacity_waits(ninfer::Engine& engine, RepeatedRequests& repeated) {
     std::vector<Tokens> prompts;
     std::vector<Tokens> solo;
     for (std::uint32_t i = 0; i < 3; ++i) {
         prompts.push_back(prompt_tokens(kWaitPrompt, 200 + i));
-        solo.push_back(run(engine, prompts.back(), kWaitOutputs).generated_token_ids);
+        solo.push_back(
+            generate_observed(engine, prompts.back(), kWaitOutputs, "solo capacity request")
+                .tokens);
+    }
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    std::vector<ninfer::GenerationHandle> handles;
+    handles.reserve(prompts.size());
+    for (const Tokens& prompt : prompts) {
+        handles.push_back(
+            engine.submit(engine.prepare_tokens(prompt, false), observed(kWaitOutputs)));
     }
     std::vector<double> queued;
-    const ninfer::RuntimeStats before = engine.runtime_stats();
-    const std::vector<Tokens> waited  = concurrent(engine, prompts, kWaitOutputs, &queued);
-    const ninfer::RuntimeStats after  = engine.runtime_stats();
     for (std::uint32_t i = 0; i < 3; ++i) {
-        require_equal(waited[i], solo[i], "capacity-waiting request " + std::to_string(i));
+        const std::string label         = "capacity-waiting request " + std::to_string(i);
+        ninfer::GenerationResult result = handles[i].wait();
+        queued.push_back(result.timings.queued_seconds);
+        repeated.require_reproduces(
+            observation_of(prompts[i], std::move(result), kWaitOutputs, label), solo[i], label);
     }
+    const ninfer::RuntimeStats after = engine.runtime_stats();
     // Only one reservation fits the pool: the later two wait for at least one whole request.
     const auto waited_count =
         std::count_if(queued.begin(), queued.end(), [](double seconds) { return seconds > 0.5; });
@@ -1644,37 +1709,41 @@ void capacity_waits(ninfer::Engine& engine) {
     require(after.decode_row_rounds - before.decode_row_rounds ==
                 after.decode_rounds - before.decode_rounds,
             "two requests whose reservations exceed the pool decoded together");
-    std::cout << "KV-capacity waits: equal; queued " << queued[0] << " / " << queued[1] << " / "
+    std::cout << "KV-capacity waits: queued " << queued[0] << " / " << queued[1] << " / "
               << queued[2] << " s\n";
 }
 
-void prefill_interruption(ninfer::Engine& engine) {
+void prefill_interruption(ninfer::Engine& engine, RepeatedRequests& repeated) {
     const Tokens long_prompt  = prompt_tokens(kLongPrompt, 300);
     const Tokens short_prompt = prompt_tokens(kShortPrompt, 301);
-    const Tokens long_solo    = run(engine, long_prompt, 16).generated_token_ids;
-    const Tokens short_solo   = run(engine, short_prompt, kInterruptingOutputs).generated_token_ids;
+    const Tokens long_solo =
+        generate_observed(engine, long_prompt, kInterruptedOutputs, "solo long request").tokens;
+    const Tokens short_solo =
+        generate_observed(engine, short_prompt, kInterruptingOutputs, "solo short request").tokens;
 
     const std::uint64_t base = engine.runtime_stats().computed_prefill_tokens;
     ninfer::GenerationHandle owner =
-        engine.submit(engine.prepare_tokens(long_prompt, false), greedy(16));
+        engine.submit(engine.prepare_tokens(long_prompt, false), observed(kInterruptedOutputs));
     while (engine.runtime_stats().computed_prefill_tokens < base + 16384) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    const ninfer::GenerationResult interrupting =
-        engine.generate(engine.prepare_tokens(short_prompt, false), greedy(kInterruptingOutputs));
-    const std::uint64_t computed         = engine.runtime_stats().computed_prefill_tokens - base;
-    const ninfer::GenerationResult owned = owner.wait();
-    require_equal(interrupting.generated_token_ids, short_solo, "interrupting request");
-    require_equal(owned.generated_token_ids, long_solo, "interrupted owner");
+    EngineObservation interrupting =
+        generate_observed(engine, short_prompt, kInterruptingOutputs, "interrupting request");
+    const std::uint64_t computed = engine.runtime_stats().computed_prefill_tokens - base;
+    EngineObservation owned =
+        observation_of(long_prompt, owner.wait(), kInterruptedOutputs, "interrupted owner");
+    repeated.require_reproduces(std::move(interrupting), short_solo, "interrupting request");
+    repeated.require_reproduces(std::move(owned), long_solo, "interrupted owner");
     require(computed < kLongPrompt + kShortPrompt,
             "the short request did not finish before the long prefill completed");
     std::cout << "prefill interruption: short request finished after " << computed
               << " prefill tokens\n";
 }
 
-void cancellation(ninfer::Engine& engine) {
+void cancellation(ninfer::Engine& engine, RepeatedRequests& repeated) {
     const Tokens reference_prompt = prompt_tokens(kShortPrompt, 400);
-    const Tokens reference = run(engine, reference_prompt, kShortOutputs).generated_token_ids;
+    const Tokens reference =
+        generate_observed(engine, reference_prompt, kShortOutputs, "reference request").tokens;
 
     const std::uint64_t decoded = engine.runtime_stats().committed_decode_tokens;
     const ninfer::CancellationView decode_cancel(
@@ -1699,14 +1768,15 @@ void cancellation(ninfer::Engine& engine) {
             "prefill cancellation produced output");
     require(computed < kLongPrompt, "prefill cancellation did not stop the prompt early");
 
-    require_equal(run(engine, reference_prompt, kShortOutputs).generated_token_ids, reference,
-                  "request after cancellations");
+    repeated.require_reproduces(
+        generate_observed(engine, reference_prompt, kShortOutputs, "request after cancellations"),
+        reference, "request after cancellations");
     const ninfer::RuntimeStats stats = engine.runtime_stats();
     require(stats.running_requests == 0 && stats.waiting_requests == 0,
             "cancelled requests still hold lanes");
     std::cout << "cancellation: decode after " << cancelled_decode.generated_token_ids.size()
               << " tokens, prefill after " << computed << " of " << kLongPrompt
-              << " prompt tokens; later request unchanged\n";
+              << " prompt tokens; later request checked\n";
 }
 
 #include "dflash_engine_cases.h"
@@ -1714,16 +1784,18 @@ void cancellation(ninfer::Engine& engine) {
 
 void engine_suite(const Inputs& inputs) {
     EngineBatch observations;
+    RepeatedRequests repeated(inputs.expert_helper_pci ? RepeatCriterion::HistoryReplay
+                                                       : RepeatCriterion::ExactTokens);
     {
         ninfer::Engine engine(engine_options(inputs, kLanes, kEngineContext, kEngineKvTokens));
         const ninfer::MemorySummary memory = engine.memory_summary();
         require(memory.kv_capacity >= kEngineKvTokens, "Engine resolved a smaller KV capacity");
         observations = concurrent_observations(engine);
-        capacity_waits(engine);
-        prefill_interruption(engine);
-        cancellation(engine);
+        capacity_waits(engine, repeated);
+        prefill_interruption(engine, repeated);
+        cancellation(engine, repeated);
     }
-    cross_batch_teacher_forcing(inputs, observations);
+    cross_batch_teacher_forcing(inputs, observations, repeated.histories());
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

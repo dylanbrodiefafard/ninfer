@@ -318,9 +318,11 @@ Host overhead includes 32 MiB upload staging (released after upload) and up to a
 mailboxes. Helper memory is reported separately; its CUDA panels are already included in
 workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
 5090. The local/remote FP32 join changes reduction association before the BF16 MoE boundary, and
-which experts run locally depends on the current mirrors; bitwise equivalence across modes, or
-between helper runs with different mirrors, is not promised. Helper inference and speed qualification are
-pending; this flag is experimental, not a recommendation or a qualified performance result.
+which experts run locally in decode and verification depends on the current mirrors, which
+earlier traffic places. Bitwise equivalence across modes is not promised, and with the helper a
+repeated greedy request can produce different output after earlier requests have changed the
+mirrors. Helper inference and speed qualification are pending; this flag is experimental, not a
+recommendation or a qualified performance result.
 
 ## Context and memory
 

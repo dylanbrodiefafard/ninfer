@@ -118,7 +118,8 @@ tail first and, in the flex capacity the tail leaves, mirrors of helper-owned F3
 background refill places from live decode/verification counts (second-hit gate, under the refill
 rules above, only while the held flex exceeds the tail's demand by at least an extent) and KV
 reclaims evict first. A decode/verification route whose record is resident
-on the primary, mirrors included, runs there; the helper keeps every master copy. A mirror never
+on the primary, mirrors included, runs there; the helper keeps every master copy. Mirrors follow
+earlier traffic, so helper greedy output can depend on prior requests. A mirror never
 takes a tail record's slot; a tail record takes a mirror's when ten times its count is at least
 the mirror's (benefit per use; past the occupancy gate, unless the mirror is over 1024 times
 hotter), and demand never evicts a mirror the current layer routes. Prefill keeps the static split and streams no windows:
