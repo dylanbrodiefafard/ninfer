@@ -21,20 +21,17 @@ enum class HelperRoundSplit : std::uint8_t { Whole, Halves };
 // Which split an eager verification uses: the Program's policy, or the unsplit round.
 enum class RoundSchedule : std::uint8_t { Policy, Whole };
 
-// The policy's bounds, from the per-layer timeline model (expert-helper doc section 12): every
-// default shape of the helper table gains under every modeled scenario, with and without helper
-// mirrors, while the admitted width-2 step-down shapes (T18-24) lose up to 5% in the worst base
-// scenario and up to 10% in the worst mirror scenario. The 5090's per-call layer chain is mostly
-// fixed cost, so narrower rounds cannot hide two chains behind the R9700's experts. Above
-// ops::kMoeHelperPersistentMaxTokens columns the whole round takes the helper's grouped route.
-inline constexpr std::int32_t kHelperPipelineMinRows    = 3;
-inline constexpr std::int32_t kHelperPipelineMinColumns = 18;
+// Greedy A/B at the helper table's default widths shows 9–14% faster rounds at C7–C12, but
+// mixed results at C3–C6 and at width 2 (K1). Above the persistent Op's column limit, the
+// whole round takes the grouped route (expert-helper doc section 12).
+inline constexpr std::int32_t kHelperPipelineMinRows  = 7;
+inline constexpr std::int32_t kHelperPipelineMinWidth = 3;
 
 [[nodiscard]] constexpr bool helper_round_pipelined(HelperPipeline pipeline, std::int32_t rows,
                                                     std::int32_t width) noexcept {
     const std::int32_t columns = rows * width;
     return pipeline == HelperPipeline::Enabled && rows >= kHelperPipelineMinRows &&
-           columns >= kHelperPipelineMinColumns && columns <= ops::kMoeHelperPersistentMaxTokens;
+           width >= kHelperPipelineMinWidth && columns <= ops::kMoeHelperPersistentMaxTokens;
 }
 
 // Rows of a pipelined round's first half (the smaller one, so the R9700 starts sooner); the second

@@ -893,10 +893,11 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
   step-downs until a probe; the batch row's arm caps the executed width each round.
 
 **Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
-(`kExpertMailboxMaxTokens`), with round-width request DMA (all T rows) for every round of at least
-48 columns (`kExpertMailboxDmaTokens`). On the R9700, rounds above 48 columns take the helper Op's
-grouped route with the FP32 return (`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent
-route); the grouped route has no completion signal, so a one-thread publish kernel follows its
+(`kExpertMailboxMaxTokens`). Request DMA transfers all columns of each packet of at least 48
+columns (`kExpertMailboxDmaTokens`); smaller packets use mapped transfers. On the R9700, rounds
+above 48 columns take the helper Op's grouped route with the FP32 return
+(`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent route); the grouped route has no
+completion signal, so a one-thread publish kernel follows its
 call and release-stores the staged round sequence, where the persistent route's Op publishes its
 own response. `moe_expert_partition`/`moe_expert_partial_join` admit T ≤ 96 (three warp ballots).
 Routing wide verify rounds through the both-card prefill ring was rejected: the ring returns BF16
@@ -906,9 +907,10 @@ sum),
 serializes requests through a two-entry ring with host-enqueued copies, and would give one round
 two transports. One per-layer slot per round packet (a pipelined round's two lane halves use
 one ring each), the prequeued HIP graph per round shape (48 layer programs, or 96 for a pipelined
-round: expert-helper §12) and the FP32 join remain the single verify design; prefill keeps its
-ring. With the K3 ceiling the
-capacity and every shape are unchanged (C12 is T48).
+round: [expert-helper §12](qwen3.8-flash-next-expert-helper.md#12-lane-split-pipelining-of-decode-and-verification-rounds))
+and the FP32 join remain the single verify design; prefill keeps its ring. The helper pipelines
+only rounds with at least seven active rows, verify width `W >= 3` (`K >= 2`), and
+`T = rows × W <= 48`. With the K3 ceiling the maximum round width remains T48 (C12).
 
 **Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch
 `flash-next-dflash-k7` after merging `qwen3.8-flash-next` at `db3b7610`, so with the Op-published

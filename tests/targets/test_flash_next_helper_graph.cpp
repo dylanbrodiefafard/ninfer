@@ -21,6 +21,13 @@ using namespace ninfer;
 using namespace ninfer::targets::qwen3_8_flash_next;
 
 namespace {
+static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 6, 4));
+static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 7, 2));
+static_assert(helper_round_pipelined(HelperPipeline::Enabled, 7, 3));
+static_assert(helper_round_pipelined(HelperPipeline::Enabled, 12, 4));
+static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 7, 7));
+static_assert(!helper_round_pipelined(HelperPipeline::Disabled, 7, 3));
+
 void check(cudaError_t status) {
     if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
 }
@@ -177,8 +184,8 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
     const auto at            = [](const CudaBuffer& buffer, std::size_t bytes) {
         return static_cast<std::byte*>(buffer.data) + bytes;
     };
-    // (rows, width): T18 split 6+12, T32 16+16, T36 18+18 (the C3 K5, C8 K3 and C12 K2 shapes).
-    for (const auto& [rows, width] : {std::pair{3, 6}, std::pair{8, 4}, std::pair{12, 3}}) {
+    // (rows, width): C7 K3 splits 12+16, C8 K3 splits 16+16, and C12 K2 splits 18+18.
+    for (const auto& [rows, width] : {std::pair{7, 4}, std::pair{8, 4}, std::pair{12, 3}}) {
         if (!helper_round_pipelined(HelperPipeline::Enabled, rows, width)) {
             throw std::logic_error("split exchange shape is not pipelined by the policy");
         }

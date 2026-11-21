@@ -18,10 +18,10 @@ host holds only the tail T (§11.1, §11.3).
 Use CUDA-owned mapped pinned mailboxes registered with HIP, separate request/response cache
 lines, and system-scope release/acquire. **Prequeue a HIP graph containing all 48 layer programs
 before launching CUDA graph A**, rather than implementing another persistent expert engine.
-There is no CPU per-layer dispatch. Decode/verification rounds below T48 move their requests by
-vectorized mapped transfers and rounds of T≥48 by prequeued DMA; the helper Op writes every decode
-response in place in mapped memory. Prefill uses a separate host-enqueued DMA ring (§11.2). The
-helper is idle between rounds, not a permanently spinning controller.
+There is no CPU per-layer dispatch. Decode/verification packets below 48 columns use vectorized
+mapped transfers and packets of 48 columns or more use prequeued DMA. The helper Op writes every
+decode response in place in mapped memory. Prefill uses a separate host-enqueued DMA ring
+(§11.2). The helper is idle between rounds, not a permanently spinning controller.
 
 Evidence, all on this host, is the Strata study and phase reports under
 `out/sol/dual-gpu/{report,phase0-report,phase0b-report}.md`. Phase 0b supersedes phase 0's ~250 µs
@@ -324,31 +324,31 @@ completion signal: its last workgroup to finish release-stores the round sequenc
 response sequence at system scope, so no kernel follows the Op on the response's critical path.
 Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the FP32 return, which
 takes no completion signal; a one-thread publish kernel queued after it writes back the device L2
-and release-stores the same sequence. For T<48 the import kernel copies populated request
-prefixes through the mapped aliases over ceil(T/4) CTAs, each copying four compact tokens'
-activation rows; at T≥48 (`kExpertMailboxDmaTokens`) one import CTA acquires the request and
-round-width H2D DMA of all T rows into VRAM staging follows it, matching the measured winning
-large-T route. Initialize VRAM DMA staging as well as host backing once. The response needs no
-copy at any T: on the persistent route the Op's epilogue stores spread over its workgroups and
-overlap its own compute (an export kernel copying the payload with one CTA cost 48 µs per layer at
-8-lane K1, T16); on the grouped route its combine kernel writes the mapped rows after the GEMMs.
+and release-stores the same sequence. For a packet of fewer than 48 columns, the import kernel
+copies populated request prefixes through the mapped aliases with one CTA per four columns,
+each copying up to four compact tokens' activation rows. At a packet width of 48 or greater
+(`kExpertMailboxDmaTokens`), one import CTA acquires the request, followed by H2D DMA of all the
+packet's rows into VRAM staging. Initialize VRAM DMA staging as well as host backing once.
+The response needs no copy: on the persistent route the Op's epilogue stores spread over its
+workgroups and overlap its own compute (a one-CTA export kernel cost 48 µs per layer at C8 K1,
+T16); on the grouped route its combine kernel writes the mapped rows after the GEMMs.
 The grouped route also rounds each per-route contribution to BF16 before the FP32 sum (its
 implementation profile in `moe_helper_experts.h`), so a request's verify partial in a round above
 48 columns is not bit-identical to the same columns in a narrower round; the return stays FP32.
-T21–47 remain on the mapped request path because no measured crossover is established there.
+Packets of 21–47 columns use mapped transfers because no measured crossover is established there.
 The Op consumes device N/job counts, so graph shape does not depend on host routing results.
 No device-side kernel launches, cross-runtime events, native uncancellable wait-value calls,
 per-layer CPU thread dispatch or GPU-wide resident-worker barriers.
 
 If N=0, CUDA publishes a sequence-stamped SKIP header only and casts its local FP32 partial
 directly to the BF16 MoE output: **no CUDA wait, remote output read or helper-vector add**. HIP consumes/acknowledges SKIP, zeroes job
-counts, and its Op kernels do no jobs. The mapped path transfers no token payload. Prequeued
-T≥48 request DMA nodes still move all T rows of the round width even for SKIP; do not claim device-conditional
-DMA or zero helper-side cost. Measure that queue overhead and the round-end drain explicitly.
+counts, and its Op kernels do no jobs. The mapped path transfers no token payload. For packets
+of 48 columns or more, prequeued DMA nodes still move all rows even for SKIP; the request DMA
+is not device-conditional. Measure that queue overhead and the round-end drain explicitly.
 Per-layer slots prevent consecutive skipped layers from overwriting unconsumed headers.
 Join the HIP completion event before reusing any slot for the next round, including an all-SKIP
-round; CUDA's skip alone does not grant host reuse. For sparse T≥48 traffic this fixed DMA route
-is a qualification risk, not permission to add a CPU dispatcher silently.
+round; CUDA's skip alone does not grant host reuse. For sparse DMA packets this fixed transfer
+cost is a qualification risk.
 
 Sequence equality, layer and shape checks reject stale/late responses; flags are not reset per
 layer or graph replay. Requests: write payload → writer system fences → group barrier → release
@@ -1051,10 +1051,9 @@ Idle-timeout eviction and background refill apply to both configurations.
 
 ## 12. Lane-split pipelining of decode and verification rounds
 
-As built (branch `flash-next-helper-microbatch`; GPU qualification pending). In the unsplit
-schedule, the R9700 waits while the 5090 runs each layer's mixer, router and publish. The 5090
-then waits for the R9700's experts. The R9700 idles about a quarter of every layer (C8 K1 trace:
-145 of 438 us), even though it is the critical side at every concurrency.
+In the unsplit schedule, the R9700 waits while the 5090 runs each layer's mixer, router and
+publish. The 5090 then waits for the R9700's experts. The R9700 idles about a quarter of every
+layer (C8 K1 trace: 145 of 438 us), even though it is the critical side at every concurrency.
 
 **Schedule.** A pipelined round runs its lanes as two halves. The first half is the first `rows / 2`
 rows; the second half is the rest. The two halves are skewed across layers. Half A's layer l needs
@@ -1071,30 +1070,22 @@ Per-layer split-and-join, with both halves joined before the next layer, gains n
 per-call layer chain is almost all fixed cost (103/121/127 us at T 4/12/16), so it does not shrink
 with the half's width, and the R9700 gains only that difference minus its own per-call floor.
 
-**Policy.** `helper_round_split.h`: `rows >= 3` and `18 <= T <= 48`. This comes from the
-per-layer timeline model (`out/sol/microbatch-pipeline-design.md`): -20% to -25% of the layer
-phase at the helper table's default shapes. The worst admitted shapes lose slightly: C10 K1 (T20)
-up to +1% in the model's sensitivity grid, and C9 K1 (T18), between its C8 and C10 rows, about
-+5%. Mirrors (§11.4) shrink the R9700's share: the measured unsplit mirror A/B at 4K prompts
-(15.7% of all C8 routes and 18.6% of C4's moved to the 5090; rounds 8.9% and 14.0% faster) fits
-an R9700 column cost 15% (C8) to 24% (C4) lower. With the C8 cut and the 5090's local experts
-15% dearer per lane, the model keeps -17% to -28% at every default shape; with the C4 cut, local
-experts up to 47% dearer and the design's pessimistic variants, at least -7% (C5 K3) and -8%
-(C3 K5), and the 5090 and R9700 busy times become nearly equal (C8 K3 424-448 against 466 us
-per layer, C4 K5 365-377 against 338). The width-2 step-down shapes become the edge: C9 to C12
-K1 (T18-24) range from -12% to -1% with the C8 cost and up to +10% in the worst mirror
-scenario, and C6 K2 (T18) from -9% to +1%. The rule is unchanged; the fixed-K1 A/B of the GPU
-plan decides whether width-2 rounds stay pipelined. With few resident mirrors (a filled KV pool)
-the base model applies. Above 48 columns,
-the whole round takes the grouped route. `ExpertHelper` owns the rule (`round_split`), and Forward
-asks it, so the CUDA graphs and the HIP graph agree. `ProgramOptions::helper_pipeline` disables it.
+**Policy.** `helper_round_split.h` admits a split only at `rows >= 7`, verify width per row
+`W >= 3` (`K >= 2`), and `T = rows × W <= 48`. In greedy 4K-prompt A/B with the helper and
+1M NVFP4 KV, splitting at the helper table's default K reduces round time by 9–14% at C7–C12.
+Below C7 the results are mixed: +2.3% at C3, −0.4% at C4, −3.9% at C5 and +0.4% at C6.
+Width-2 (K1) results range from −6.0% to +1.3% at C9–C12, so width-2 rounds stay unsplit.
+Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns the rule
+(`round_split`), and Forward asks it, so the CUDA graphs and the HIP graph agree.
+`ProgramOptions::helper_pipeline` disables it.
 
 **Wire.**
 - The split ring is a second ring of 48 decode slots, sized for the widest second half
   (`ExpertHelper::split_capacity`).
 - The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
 - Both runtimes derive each ring's packet width (`expert_packet_tokens`), and headers carry it
-  (wire version 2).
+  (wire version 2). Both packets use mapped request transfers, even when the full round is 48
+  columns.
 - A split round completes when both rings' 48 responses are published.
 - The startup nonce exchange covers a split round.
 - The HIP graph of a pipelined shape (T, F) has 96 layer programs: import and Op of F columns on
