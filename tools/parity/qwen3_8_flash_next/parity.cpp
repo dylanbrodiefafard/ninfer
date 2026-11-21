@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -37,6 +38,7 @@
 #include <thread>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -77,7 +79,8 @@ Options:
   --budget BLOCKS      QSA selection budget: 512 (default), 1024 or 2048 blocks
   --prompt-lengths L,..  bench mode: prompt lengths (default 1024,4096,16384), taken from the
                        token file's sequences concatenated in order
-  --decode N           bench and trace modes: greedy decode steps after each prompt (default 2048)
+  --decode N           bench and trace modes: greedy decode steps after each prompt; lanes-bench:
+                       outputs per request; lanes-trace: rounds (default 2048)
   --bucket N           trace mode: decode steps per expert-cache counter bucket (default 128)
   --teacher            trace mode: step through the token file's continuation of the prompt
                        instead of greedy tokens (teacher-forced routes)
@@ -110,7 +113,15 @@ Options:
   --adaptive-draft     lanes-bench: batch-size K table with request-local step-down
   --interleave N       lanes-check: interleave an N-token prefill with the B=2 decode rounds
   --interleave-tokens PATH  raw I32 tokens of the interleaved prompt (N + 1024 tokens)
-  --prompt-offset K    lanes-bench: lane i takes prompt i + K (default 0)
+  --prompt-offset K    lanes-bench: row i takes prompt i + K (default 0)
+  --sampler greedy|p-less
+                       lanes-bench: greedy (default) is exact argmax for regression comparisons;
+                       p-less is the product sampler and the representative speed workload, so
+                       speed and K-calibration runs pass --sampler p-less explicitly
+  --temperature T      lanes-bench: (0,2] for p-less (default 1.5, the product default); 0 for
+                       greedy (default 0)
+  --seed S             lanes-bench: unsigned 64-bit base seed (default 0); row i uses S + i. Greedy
+                       rows ignore it.
 
 Prefill mode prefills every sequence independently from an empty state and writes:
   logits_s<s>.bf16           --logits last: BF16 [1,248320], the last position's logits
@@ -140,7 +151,9 @@ Lanes-check mode compares lane-batched decode with solo lanes (see run_lanes_che
 lanes_check.json; lanes-bench uses the public Engine and measures the monotonic committed-token
 counter over the wall interval after all initial prefills, including natural request drain.
 It writes lanes_bench.json and row-major generated tokens; its startup concurrency equals C.
-Private cache/window and profiler controls are not supported there. Lanes-trace records expert routes
+The report and summary record the sampler, target temperature and base seed. The DFlash2 p-less
+draft temperature follows the Engine's per-request calibration. Private cache/window and profiler
+controls are not supported there. Lanes-trace records expert routes
 and exact post-prefill cache/frequency state for policy replay (see run_lanes_trace), including every
 verification column with --spec dflash --draft-tokens K; it requires fixed K. Both modes take the
 prompt length from the first --prompt-lengths value. --decode counts outputs per request for
@@ -168,6 +181,8 @@ transitions) on greedy tokens, or with --teacher on the tokens that follow the p
   trace.json                 the slot counts and, per bucket of --bucket steps, the device
                              counters' lookups and misses per codec
 )";
+
+enum class BenchSampler { Greedy, PLess };
 
 struct Options {
     std::filesystem::path artifact;
@@ -218,6 +233,9 @@ struct Options {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     fn::HelperPipeline helper_pipeline = fn::HelperPipeline::Enabled;
 #endif
+    std::optional<BenchSampler> bench_sampler;
+    std::optional<float> bench_temperature;
+    std::optional<std::uint64_t> bench_seed;
 };
 
 std::int32_t parse_int(std::string_view text, std::string_view flag) {
@@ -379,6 +397,33 @@ Options parse(std::span<char*> args) {
             options.interleave_file = value();
         } else if (flag == "--prompt-offset") {
             options.prompt_offset = parse_int(value(), flag);
+        } else if (flag == "--sampler") {
+            const auto sampler = value();
+            if (sampler != "greedy" && sampler != "p-less") {
+                throw std::invalid_argument("--sampler: greedy or p-less");
+            }
+            options.bench_sampler =
+                sampler == "greedy" ? BenchSampler::Greedy : BenchSampler::PLess;
+        } else if (flag == "--temperature") {
+            const auto text      = value();
+            const auto* begin    = text.data();
+            const auto* end      = begin + text.size();
+            float temperature    = 0.0F;
+            const auto [ptr, ec] = std::from_chars(begin, end, temperature);
+            if (ec != std::errc{} || ptr != end || !(temperature >= 0.0F && temperature <= 2.0F)) {
+                throw std::invalid_argument("--temperature: a finite number in [0,2]");
+            }
+            options.bench_temperature = temperature;
+        } else if (flag == "--seed") {
+            const auto text      = value();
+            const auto* begin    = text.data();
+            const auto* end      = begin + text.size();
+            std::uint64_t seed   = 0;
+            const auto [ptr, ec] = std::from_chars(begin, end, seed);
+            if (ec != std::errc{} || ptr != end) {
+                throw std::invalid_argument("--seed: an unsigned 64-bit integer");
+            }
+            options.bench_seed = seed;
         } else {
             throw std::invalid_argument("unknown argument " + std::string(flag));
         }
@@ -402,6 +447,11 @@ Options parse(std::span<char*> args) {
         options.speculative.backend != ninfer::SpeculativeBackend::None) {
         throw std::invalid_argument("--spec applies only to lanes-bench, lanes-trace and "
                                     "pipeline-check; dflash-acceptance fixes K=3");
+    }
+    if (!options.lanes_bench_mode &&
+        (options.bench_sampler || options.bench_temperature || options.bench_seed)) {
+        throw std::invalid_argument(
+            "--sampler, --temperature and --seed apply only to lanes-bench");
     }
     return options;
 }
