@@ -4111,11 +4111,16 @@ struct ChunkedProbe {
     ProbeMemory request_memory;
 };
 
-class RetainedSaveProgram final : public ChunkedProgram {
+// Scripts the executor's deferred window-growth transactions on four lanes and 13 pages. In
+// WindowGrowth and KvPressure, the save of retained lane 0 stays in flight until a decode round
+// has run beside it; retained lanes precede by index, so lane 0 is always the first candidate.
+// SuspensionRefused has no retained lane and refuses the first live suspension it is asked for.
+// Credits are counted in bytes equal to the funded window's page count.
+class GrowthDeferralProgram final : public ChunkedProgram {
 public:
     enum class Case { WindowGrowth, KvPressure, SuspensionRefused };
 
-    explicit RetainedSaveProgram(Case test_case) : test_case_(test_case) {
+    explicit GrowthDeferralProgram(Case test_case) : test_case_(test_case) {
         physical_concurrency = 4;
         initial_window       = 5;
         physical_pages       = 13;
@@ -4131,7 +4136,7 @@ public:
                                                        const OutputSession* output) override {
         // Admit the scripted batch before spending its initial decode windows.
         if (starts == 0 && ready_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            throw std::runtime_error("retained save probe did not finish submission");
+            throw std::runtime_error("growth deferral probe did not finish submission");
         }
         return ChunkedProgram::start_prefill_lane(lane, std::move(prompt), plan, region, pace,
                                                   output);
@@ -4140,6 +4145,8 @@ public:
     [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id,
                                              bool may_block, bool* deferred,
                                              std::span<const std::uint64_t>) override {
+        // A real Program asked to block waits for the save instead of deferring it, which
+        // would stall runnable decode; record that request rather than modelling the wait.
         if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
         const bool pending =
             test_case_ != Case::SuspensionRefused && lane == 0 && !decode_while_pending;
@@ -4201,9 +4208,9 @@ private:
     std::uint32_t deferred_captures = 0;
 };
 
-int run_retained_save_deferral(Frontend& frontend, RetainedSaveProgram::Case test_case) {
-    using Case = RetainedSaveProgram::Case;
-    RetainedSaveProgram program(test_case);
+int run_growth_deferral(Frontend& frontend, GrowthDeferralProgram::Case test_case) {
+    using Case = GrowthDeferralProgram::Case;
+    GrowthDeferralProgram program(test_case);
     ProbeLoaded loaded{frontend};
     ChunkedProbe instance{.program = &program, .loaded = &loaded};
     auto engine                = engine_options();
@@ -4249,7 +4256,7 @@ int run_retained_save_deferral(Frontend& frontend, RetainedSaveProgram::Case tes
             const auto result = request.wait(nullptr, cancellation);
             failures += check(result.generated_token_ids == ChunkedProgram::expected() &&
                                   result.finish_reason == FinishReason::OutputLimit,
-                              "retained save: continuation did not finish with its exact output");
+                              "growth deferral: continuation did not finish with its exact output");
         }
     }
     if (test_case == Case::SuspensionRefused) {
@@ -4259,19 +4266,19 @@ int run_retained_save_deferral(Frontend& frontend, RetainedSaveProgram::Case tes
     }
     failures += check(program.decode_while_pending && program.pending_lane_kept &&
                           !program.blocking_capture,
-                      "retained save: pending lane was released or blocked runnable decode");
+                      "growth deferral: pending lane was released or blocked runnable decode");
     if (test_case == Case::WindowGrowth) {
         failures +=
             check(program.other_lane_reclaimed && program.runnable_while_pending == 2,
-                  "retained save: growth did not skip the pending lane and reclaim the other");
+                  "growth deferral: growth did not skip the pending lane and reclaim the other");
     } else {
         failures +=
             check(program.runnable_while_pending == 1 && program.suspensions_while_pending == 0,
-                  "retained save: pressure suspended a peer instead of waiting for the save");
+                  "growth deferral: pressure suspended a peer instead of waiting for the save");
         // Full growth tentatively raises one peer's credit from three to seven bytes.
         failures +=
             check(program.peak_credit_while_pending == 10 && program.credit_after_deferral == 6,
-                  "retained save: pressure did not return credit to the held windows");
+                  "growth deferral: pressure did not return credit to the held windows");
     }
     return failures;
 }
@@ -5217,10 +5224,9 @@ int main(int argc, char** argv) {
         failures += run_chunked_continuation(frontend, false);
         failures += run_chunked_continuation(frontend, true);
         failures += run_chunked_continuation(frontend, true, true);
-        failures += run_retained_save_deferral(frontend, RetainedSaveProgram::Case::WindowGrowth);
-        failures += run_retained_save_deferral(frontend, RetainedSaveProgram::Case::KvPressure);
-        failures +=
-            run_retained_save_deferral(frontend, RetainedSaveProgram::Case::SuspensionRefused);
+        failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::WindowGrowth);
+        failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::KvPressure);
+        failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::SuspensionRefused);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
         failures += run_limited_recovery_policy(frontend);
