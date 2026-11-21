@@ -1284,8 +1284,10 @@ C=5 K3 is unchanged, and the approximately 0.07 ms C=1 width-one round saving im
 
 The question was whether the K=2560 dense verify projections should admit `AllowA8` as the 27B
 parents do, or whether their A16 small-T tiling should be fixed for T=17..48. **Neither is
-taken.** At C=8 the [per-batch table](#per-batch-speculation-table-2026-11-16) selects K1 at
-C=6..12, so every full-width C=8 round verifies T=16 columns. Both C=8 1M lanes-bench runs
+taken in this experiment.** The [primary-only per-batch table](#per-batch-speculation-table-2026-11-16)
+selects K1 at C=6..12, so a full-width C=8 round verifies T=16 columns. The later
+[helper table](#helper-placement-table-2026-11-20) selects K3 at C=5..10, which motivates the
+[Wide A16 verify schedule](#wide-a16-verify-schedule). Both historical C=8 1M lanes-bench runs
 (`out/sol/gpu-train/c8/{off,on}/lanes_bench.json`, 8 lanes, 4096-token prompts, context 125000,
 KV capacity 1,000,000, adaptive DFlash) record `rounds_per_draft = [0, 1118, 0, 0]` and
 `[0, 1144, 0, 0]`. At T=16, A8 is no faster.
@@ -1375,12 +1377,13 @@ attention input. The A16 head needs a K=2560 GEMM crossover at 48 or above. The 
 the small-T MMA through T=48 instead of the GEMM. Any A8 route then needs the accuracy panel
 against the route floor.
 
-### Wide A16 verify schedule (qualification pending)
+### Wide A16 verify schedule
 
-The FP8 `[16384,2560]` GDN parent uses one small-T MMA tile through T=48: T=33..40 and
-T=41..48 use 40- and 48-column capacities with four K64 warp partitions. The 64x64 GEMM
-still serves T=49..64. The FP8 `[2560,6144]` mixer output uses two staging slots at every
-small-T MMA width (T=9..48). Its 16/24/32/48-column tiles use 48/64/40/56 KiB per CTA;
+The FP8 `[16384,2560]` GDN parent uses one small-T MMA tile through T=40: T=33..40 uses
+40-column capacity with four K64 warp partitions. The 64x64 GEMM serves T=41..64. In a
+helper-on C8 K5 CUDA Graph node trace at T=48, the GEMM took 45.6 us per layer versus 60.6 us
+for the tested 48-column small-T tile, despite the tile's cold Op bench win. The FP8
+`[2560,6144]` mixer output uses two staging slots at every small-T MMA width (T=9..48). Its 16/24/32/48-column tiles use 48/64/40/56 KiB per CTA;
 the 24- and 48-column tiles opt into dynamic shared memory. It keeps the same K partitions,
 reduction and GEMM crossover. Both still apply the represented BF16 row scale once after
 FP32 reduction, with no activation quantization. The head and attention-input routes are
