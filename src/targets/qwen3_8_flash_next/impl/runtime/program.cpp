@@ -491,9 +491,17 @@ void Program::report_helper_routes() {
     const ExpertCacheCounts cache          = forward_.expert_cache_counts();
     const ExpertHelperPlacement& placement = helper_->placement();
     std::array<std::uint64_t, 3> tiers{};
+    std::uint64_t tail_f3_lookups = 0;
     for (std::size_t entry = 0; entry < profile.decode_lookups.size(); ++entry) {
-        tiers[static_cast<std::size_t>(placement.tier(entry))] += profile.decode_lookups[entry];
+        const auto lookups = profile.decode_lookups[entry];
+        tiers[static_cast<std::size_t>(placement.tier(entry))] += lookups;
+        if (((placement.admission_mask[entry / 32] >> (entry % 32)) & 1U) != 0) {
+            tail_f3_lookups += lookups;
+        }
     }
+    // Only the F3 tail is in the local admission domain. Profile misses exclude prefill;
+    // its per-codec lookup totals include P and H, so use the masked routed-set sum above.
+    const auto tail_hits      = tail_f3_lookups - profile.misses[1];
     const std::uint64_t total = tiers[0] + tiers[1] + tiers[2];
     const auto share          = [](std::uint64_t part, std::uint64_t whole) {
         return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
@@ -503,6 +511,7 @@ void Program::report_helper_routes() {
               << " (" << share(mirrors.hits, tiers[1]) << "% of H, " << share(mirrors.hits, total)
               << "% of all moved H to P)"
               << " resident-mirrors=" << residency_.resident_mirrors(stream_)
+              << " T-F3=" << tail_f3_lookups << " tail-hits=" << tail_hits
               << " local-misses=" << cache.misses[0] + cache.misses[1] << '\n';
 }
 #endif
