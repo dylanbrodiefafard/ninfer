@@ -1,6 +1,7 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "ops/input_projection_test_common.h"
+#include "ops/sanitizer_scope.h"
 
 #include <cuda_runtime.h>
 
@@ -292,19 +293,23 @@ int run_fp8() {
     return failures;
 }
 
-// The [16384,2560] parent admits only A16Only: the T=1 GEMV, every SIMT width T=2..8, the 16-,
-// 24-, and 32-column small-T MMA tiles, and the 64- and 128-column GEMM tiers, each on both sides
-// of its boundary. Every parent row is compared, and distinct parent rows make any misrouted row
-// range visible to the oracle.
-int run_fp8_2560() {
+// The A16Only [16384,2560] parent: check all small-T MMA tiers and both GEMM tile widths at
+// their boundaries. Distinct parent rows expose a misrouted q|k|v or z range in the oracle.
+int run_fp8_2560(bool sanitizer = false) {
     constexpr std::int32_t kHidden   = 2560;
     constexpr std::int32_t kRows     = 16384;
     constexpr std::int32_t kEveryRow = 6144;
     DevicePackedWeight parent(with_distinct_fp8_rows(quantized_weight::make_patterned_weight(
         QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, 619U)));
     int failures = 0;
-    for (const std::int32_t tokens :
-         {1, 2, 3, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33, 64, 65, 127, 128, 129, 300, 1000}) {
+    if (sanitizer) {
+        for (const std::int32_t tokens : {36, 40, 41, 48}) {
+            failures += run_fp8_case(parent, tokens, ops::LinearPolicy::A16Only);
+        }
+        return failures;
+    }
+    for (const std::int32_t tokens : {1,  2,  3,  5,  6,  7,  8,  9,  16,  17,  24,  25,  32,  33,
+                                      36, 40, 41, 48, 49, 56, 64, 65, 127, 128, 129, 300, 1000}) {
         failures += run_fp8_case(parent, tokens, ops::LinearPolicy::A16Only, false, kEveryRow);
     }
     failures += run_fp8_case(parent, 4, ops::LinearPolicy::A16Only, true, kEveryRow);
@@ -345,17 +350,21 @@ int run_fp8_2560() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cuda_unavailable()) {
         std::cerr << "FAIL: no usable CUDA device\n";
         return 1;
     }
 
     int failures = 0;
-    failures += run_fp8();
-    failures += run_fp8_2560();
-    failures += run_nvfp4();
-    failures += run_nvfp4_2560();
+    if (sanitizer_scope(argc, argv)) {
+        failures = run_fp8_2560(true);
+    } else {
+        failures += run_fp8();
+        failures += run_fp8_2560();
+        failures += run_nvfp4();
+        failures += run_nvfp4_2560();
+    }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj\n";
     return failures == 0 ? 0 : 1;
 }

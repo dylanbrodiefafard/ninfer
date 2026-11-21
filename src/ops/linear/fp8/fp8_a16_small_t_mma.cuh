@@ -2,12 +2,15 @@
 
 // Small-T row-scaled E4M3 weight x BF16 activation Tensor Core mainloop.
 //
-// A CTA owns sixteen output rows and splits K across compile-time-selected warps. Persistent E4M3
-// codes are widened exactly to BF16 MMA operands; the represented BF16 row multiplier is applied
-// once to the complete FP32 dot product. The public activation is never quantized. Optional
-// double buffering overlaps the next K group with MMA using two disjoint code/activation tiles;
-// commit/wait plus CTA barriers protect consumption and reuse, and the final wait drains both
-// stages before their union storage becomes reduction partials.
+// Grid N/16, one CTA per 16 output rows and all T columns of the tile. Each warp handles 64 K
+// values per group; K must be a multiple of the group width. Code and BF16 activation rows are
+// contiguous along K with 16-byte aligned bases and strides for cp.async. Codes widen exactly to
+// BF16, and the BF16 row multiplier is applied once after the FP32 K reduction.
+//
+// Each shared stage holds swizzled codes and per-warp activation slices. Double buffering
+// overlaps the next K group with MMA. The CTA barriers after wait and before reuse publish the
+// current stage and retire its readers; the final wait drains all outstanding copies before
+// staging aliases the FP32 reduction partials. Barriers also separate the reduction phases.
 
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
@@ -17,9 +20,45 @@
 
 #include <cuda_bf16.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
+
+template <class Schedule, bool DoubleBuffered>
+union Fp8A16SmallTMmaSharedStorage {
+    static constexpr int kStages = DoubleBuffered ? 2 : 1;
+
+    struct {
+        std::uint8_t codes[kStages][Schedule::kRowsPerCta][Schedule::kGroupK];
+        __nv_bfloat16 activations[kStages][Schedule::kKWarps]
+                                 [Schedule::kTileTokens * Schedule::kTileKPerWarp];
+    } staging;
+
+    float partial[Schedule::kKWarps * (Schedule::kTileTokens / 8) * 32 * 4];
+};
+
+// Keep small instantiations static. Launchers of larger tiles must opt in and provide this
+// many dynamic bytes; the union reuses staging storage for the reduction.
+template <class Schedule, bool DoubleBuffered>
+inline constexpr std::size_t fp8_a16_small_t_mma_dynamic_shared_bytes = [] {
+    constexpr std::size_t kBytes = sizeof(Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>);
+    static_assert(kBytes <= 99 * 1024);
+    return kBytes > 48 * 1024 ? kBytes : 0;
+}();
+
+template <class Schedule, bool DoubleBuffered>
+__device__ __forceinline__ Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>&
+fp8_a16_small_t_mma_shared_storage() {
+    using Storage = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>;
+    if constexpr (fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered> == 0) {
+        __shared__ __align__(16) Storage storage;
+        return storage;
+    } else {
+        extern __shared__ __align__(16) unsigned char fp8_a16_small_t_mma_dynamic_shared[];
+        return *reinterpret_cast<Storage*>(fp8_a16_small_t_mma_dynamic_shared);
+    }
+}
 
 template <class Geometry, int ActiveTokens, class Schedule, class Output = Fp8ContiguousOutput,
           bool MaskedColumns = false, bool DoubleBuffered = false>
@@ -35,23 +74,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
     constexpr int kGroups     = kHidden / kGroupK;
     constexpr int kTileTokens = Schedule::kTileTokens;
     constexpr int kTokenMmas  = kTileTokens / 8;
-    constexpr int kStages     = DoubleBuffered ? 2 : 1;
+    constexpr int kStages     = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>::kStages;
     static_assert((kHidden % kGroupK) == 0);
     static_assert((Geometry::kOutputRows % kRowsPerCta) == 0);
     static_assert(ActiveTokens >= 1 && ActiveTokens <= kTileTokens);
     static_assert((kWarps & 1) == 0);
     constexpr unsigned kMask = 0xffffffffU;
 
-    union SharedStorage {
-        struct {
-            std::uint8_t codes[kStages][kRowsPerCta][kGroupK];
-            __nv_bfloat16 activations[kStages][kWarps][kTileTokens * kTileK];
-        } staging;
-
-        float partial[kWarps * kTokenMmas * 32 * 4];
-    };
-
-    __shared__ __align__(16) SharedStorage shared;
+    auto& shared      = fp8_a16_small_t_mma_shared_storage<Schedule, DoubleBuffered>();
     auto& code_shared = shared.staging.codes;
     auto& x_shared    = shared.staging.activations;
 

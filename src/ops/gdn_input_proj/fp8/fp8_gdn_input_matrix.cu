@@ -115,9 +115,10 @@ void launch_matrix_5120(const Tensor& x, const Weight& weight, Tensor& qkv, Tens
                                                                                 stream);
 }
 
-// [16384,2560], measured on the RTX 5090 with cold weights: SIMT through 8 columns, the small-T
-// MMA through 32, then the GEMM. The 64x64 tile is the GEMM core; for 65..128 columns one
-// 128-column token tile beats two 64-column tiles by 9%, while from 129 the 64x64 tile's finer
+// [16384,2560]: SIMT through 8 columns, then a single small-T MMA tile per 16 parent rows
+// through 48. The 40- and 48-column tiles keep four K64 warps (ten K groups) and use 24 and
+// 28 KiB of static shared memory, respectively. For 65..128 columns one 128-column GEMM
+// token tile beats two 64-column tiles by 9%, while from 129 the 64x64 tile's finer
 // token quantization wins again (within 4% of the 128-column tile at T=2048 and 4096).
 void launch_matrix_2560(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                         cudaStream_t stream) {
@@ -136,6 +137,8 @@ void launch_matrix_2560(const Tensor& x, const Weight& weight, Tensor& qkv, Tens
     if (columns <= 16) return launch_small_mma_2560<16>(x, weight, qkv, z, stream);
     if (columns <= 24) return launch_small_mma_2560<24>(x, weight, qkv, z, stream);
     if (columns <= 32) return launch_small_mma_2560<32>(x, weight, qkv, z, stream);
+    if (columns <= 40) return launch_small_mma_2560<40>(x, weight, qkv, z, stream);
+    if (columns <= 48) return launch_small_mma_2560<48>(x, weight, qkv, z, stream);
     if (columns <= 64) return launch_gemm<Geometry, Gemm64>(x, weight, qkv, z, stream);
     if (columns <= 128) return launch_gemm<Geometry, Gemm128>(x, weight, qkv, z, stream);
     return launch_gemm<Geometry, Gemm64>(x, weight, qkv, z, stream);
