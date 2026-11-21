@@ -23,7 +23,7 @@ public:
 
 // The CUDA Graphs a helper Forward uploads at construction: their count and the device-wide free
 // bytes before the first capture and after the last upload. bytes() is the difference, which also
-// holds any other process's allocations in between (zero if free memory grew).
+// includes any other process's allocations in between (zero if free memory grew).
 struct GraphMemory {
     std::size_t count             = 0;
     std::size_t free_before_bytes = 0;

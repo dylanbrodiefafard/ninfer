@@ -1831,6 +1831,12 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         return words;
     };
+    // The placement gate and the mirror slot count; the pacing entry stays as placement set it.
+    const auto gate_and_slots = [&](std::int32_t open, std::int32_t slots) {
+        const auto words = activity();
+        return words[ninfer::ops::kMoeMirrorPlacementOpen] == open &&
+               words[ninfer::ops::kMoeMirrorSlots] == slots;
+    };
     // Reserves every pool page across the lanes, which reclaims every lent extent.
     const auto occupy_all = [&] {
         std::vector<fn::Lane> lanes;
@@ -1840,10 +1846,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
             require(lane.has_value(), "qualification lanes must reclaim all extents");
             lanes.push_back(*lane);
         }
-        const auto words = activity();
-        require(words[ninfer::ops::kMoeMirrorPlacementOpen] == 0 &&
-                    words[ninfer::ops::kMoeMirrorSlots] == 0 &&
-                    cache.resident_mirrors(device.stream) == 0,
+        require(gate_and_slots(0, 0) && cache.resident_mirrors(device.stream) == 0,
                 "reclaim must clear both the gate and the mirror count");
         return lanes;
     };
@@ -1860,7 +1863,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     };
     close_all(occupy_all());
     drain(); // Return the tail first; the live counts are still zero.
-    require(activity() == decltype(activity()){1, 0}, "return must reopen mirror placement");
+    require(gate_and_slots(1, 0), "return must reopen mirror placement");
     const auto domain = cache.mirror_state().domain;
     std::vector<std::uint32_t> mask(static_cast<std::size_t>(fn::kExpertLayers) *
                                     ninfer::ops::kMoeExpertMaskWords);
@@ -1884,11 +1887,10 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
     cache.note_decode_round();
     require(program.service_expert_refill(true), "live count must start a refill");
-    require(activity() == decltype(activity()){1, 1} && read_entry(expert) == 1,
+    require(gate_and_slots(1, 1) && read_entry(expert) == 1,
             "reservation must count exactly but remain unpublished");
     drain();
-    require(activity() == decltype(activity()){1, 1} && read_entry(expert) != 1 &&
-                program.verify_helper_mirrors() == 1,
+    require(gate_and_slots(1, 1) && read_entry(expert) != 1 && program.verify_helper_mirrors() == 1,
             "refilled bytes and resident slot must match the bank");
 
     // Forced joins. Each case starts from no resident mirror and reserves the same record again.

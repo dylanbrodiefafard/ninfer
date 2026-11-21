@@ -752,10 +752,10 @@ private:
     void enqueue_decode_b(std::int32_t rows, const ForwardObserver* observer);
     void capture_decode_graphs();
     // Captures `enqueue` on stream_ into `definition`, instantiates `executable` and uploads it on
-    // replay_stream, the stream its rounds launch it on. With the helper, each graph must leave
-    // more than kHelperCudaHeadroomBytes free, is synchronized after upload and is counted in
-    // graph_memory_; an allocation failure throws StartupMemoryError with the lane and width
-    // context, any other failure propagates.
+    // replay_stream, the stream its rounds launch it on. With the helper, a capture starts only
+    // while more than kHelperCudaHeadroomBytes are free, and each upload is synchronized and
+    // counted in graph_memory_; an allocation failure throws StartupMemoryError with the lane and
+    // width context, any other failure propagates.
     void capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
                        const std::function<void()>& enqueue, cudaStream_t replay_stream);
     [[nodiscard]] SampledRows sampled_rows(std::int32_t rows) const;
