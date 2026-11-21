@@ -59,6 +59,13 @@ public:
     ExpertHostStore& operator=(ExpertHostStore&&)      = default;
     ~ExpertHostStore()                                 = default;
 
+    // The bytes of each pinned chunk, in order, that a store constructed from these arguments
+    // registers (one HostPinnedArena each), without allocating. Throws as the constructor does
+    // for invalid arguments.
+    [[nodiscard]] static std::vector<std::size_t>
+    chunk_sizes(std::span<const ops::MoeExpertCodec> codecs, std::size_t chunk_bytes,
+                std::span<const std::uint32_t> kept = {});
+
     // Copies record, whose size must equal the expert's record bytes, into the store. Throws
     // std::out_of_range (out of range or not kept) or std::invalid_argument.
     void write_record(std::int32_t layer, std::int32_t expert, std::span<const std::byte> record);

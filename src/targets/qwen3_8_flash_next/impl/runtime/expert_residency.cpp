@@ -53,6 +53,53 @@ std::int32_t checked_layers(std::size_t entries) {
     return static_cast<std::int32_t>(entries / kRoutedExperts);
 }
 
+// ExpertHostStore's record layout: which records it keeps, each kept record's chunk and offset in
+// it, and each chunk's bytes. The kept records are packed in layer-major order, consecutive while
+// a chunk stays within chunk_bytes. Record sizes are multiples of 256 and chunks start page
+// aligned, so every record is 256-byte aligned.
+struct StoreLayout {
+    std::vector<bool> kept;
+    std::vector<std::size_t> offsets, chunk_of, chunk_sizes;
+    std::size_t kept_bytes = 0;
+    std::array<std::int32_t, kCodecs> codec_counts{};
+};
+
+StoreLayout store_layout(std::span<const MoeExpertCodec> codecs, std::size_t chunk_bytes,
+                         std::span<const std::uint32_t> kept) {
+    if (!kept.empty() && kept.size() != codecs.size() / 32) {
+        throw std::invalid_argument("ExpertHostStore: kept must be empty or U32 [layers, 16]");
+    }
+    StoreLayout layout{.kept        = std::vector<bool>(codecs.size(), true),
+                       .offsets     = std::vector<std::size_t>(codecs.size()),
+                       .chunk_of    = std::vector<std::size_t>(codecs.size()),
+                       .chunk_sizes = {}};
+    for (std::size_t index = 0; index < codecs.size(); ++index) {
+        const MoeExpertCodec codec = codecs[index];
+        if (codec != MoeExpertCodec::Nvfp4G16 && codec != MoeExpertCodec::F3G32) {
+            throw std::invalid_argument("ExpertHostStore: unknown expert codec");
+        }
+        ++layout.codec_counts[tag_of(codec)];
+        if (!kept.empty()) { layout.kept[index] = (kept[index / 32] >> (index % 32) & 1U) != 0; }
+    }
+    std::vector<std::size_t>& chunks = layout.chunk_sizes;
+    std::size_t used                 = 0;
+    for (std::size_t index = 0; index < codecs.size(); ++index) {
+        if (!layout.kept[index]) { continue; }
+        const std::size_t bytes = record_bytes(codecs[index]);
+        if (chunks.empty() || used + bytes > chunk_bytes) {
+            if (!chunks.empty()) { chunks.back() = used; }
+            chunks.push_back(0);
+            used = 0;
+        }
+        layout.offsets[index]  = used;
+        layout.chunk_of[index] = chunks.size() - 1;
+        used += bytes;
+        layout.kept_bytes += bytes;
+    }
+    if (!chunks.empty()) { chunks.back() = used; }
+    return layout;
+}
+
 constexpr std::size_t kMetadataAlignment = 256;
 
 // One layer column of a table: 512 U64 entries.
@@ -98,45 +145,13 @@ Tensor table_view(const DeviceSpan& table, std::int32_t layers) {
 ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::size_t chunk_bytes,
                                  std::span<const std::uint32_t> kept)
     : layers_(checked_layers(codecs.size())), codecs_(codecs.begin(), codecs.end()) {
-    if (!kept.empty() && kept.size() != codecs_.size() / 32) {
-        throw std::invalid_argument("ExpertHostStore: kept must be empty or U32 [layers, 16]");
-    }
-    std::vector<bool> is_kept(codecs_.size(), true);
-    for (std::size_t index = 0; index < codecs_.size(); ++index) {
-        const MoeExpertCodec codec = codecs_[index];
-        if (codec != MoeExpertCodec::Nvfp4G16 && codec != MoeExpertCodec::F3G32) {
-            throw std::invalid_argument("ExpertHostStore: unknown expert codec");
-        }
-        ++codec_counts_[tag_of(codec)];
-        if (!kept.empty()) { is_kept[index] = (kept[index / 32] >> (index % 32) & 1U) != 0; }
-    }
-
-    // Chunk layout: the kept records in order, consecutive while the chunk stays within
-    // chunk_bytes. Record sizes are multiples of 256 and chunks start page aligned, so every
-    // record is 256-byte aligned.
-    std::vector<std::size_t> offsets(codecs_.size());
-    std::vector<std::size_t> chunk_of(codecs_.size());
-    std::vector<std::size_t> chunk_sizes;
-    std::size_t used = 0;
-    for (std::size_t index = 0; index < codecs_.size(); ++index) {
-        if (!is_kept[index]) { continue; }
-        const std::size_t bytes = record_bytes(codecs_[index]);
-        if (chunk_sizes.empty() || used + bytes > chunk_bytes) {
-            if (!chunk_sizes.empty()) { chunk_sizes.back() = used; }
-            chunk_sizes.push_back(0);
-            used = 0;
-        }
-        offsets[index]  = used;
-        chunk_of[index] = chunk_sizes.size() - 1;
-        used += bytes;
-        kept_bytes_ += bytes;
-    }
-    if (!chunk_sizes.empty()) { chunk_sizes.back() = used; }
-
-    chunks_.reserve(chunk_sizes.size());
+    const StoreLayout layout = store_layout(codecs_, chunk_bytes, kept);
+    kept_bytes_              = layout.kept_bytes;
+    codec_counts_            = layout.codec_counts;
+    chunks_.reserve(layout.chunk_sizes.size());
     std::vector<std::byte*> host_bases;
     std::vector<std::uint64_t> device_bases;
-    for (const std::size_t size : chunk_sizes) {
+    for (const std::size_t size : layout.chunk_sizes) {
         HostPinnedArena& chunk = chunks_.emplace_back(size);
         void* block = chunk.try_alloc(size, static_cast<std::size_t>(ops::kMoeRecordAlignment));
         if (block == nullptr) {
@@ -154,14 +169,21 @@ ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::si
     device_addresses_.resize(codecs_.size());
     for (std::size_t index = 0; index < codecs_.size(); ++index) {
         // A record that is not kept has no address, only its codec tag.
-        if (!is_kept[index]) {
+        if (!layout.kept[index]) {
             device_addresses_[index] = tag_of(codecs_[index]);
             continue;
         }
-        records_[index] = host_bases[chunk_of[index]] + offsets[index];
+        records_[index] = host_bases[layout.chunk_of[index]] + layout.offsets[index];
         device_addresses_[index] =
-            (device_bases[chunk_of[index]] + offsets[index]) | tag_of(codecs_[index]);
+            (device_bases[layout.chunk_of[index]] + layout.offsets[index]) | tag_of(codecs_[index]);
     }
+}
+
+std::vector<std::size_t> ExpertHostStore::chunk_sizes(std::span<const MoeExpertCodec> codecs,
+                                                      std::size_t chunk_bytes,
+                                                      std::span<const std::uint32_t> kept) {
+    static_cast<void>(checked_layers(codecs.size()));
+    return store_layout(codecs, chunk_bytes, kept).chunk_sizes;
 }
 
 std::size_t ExpertHostStore::index(std::int32_t layer, std::int32_t expert) const {

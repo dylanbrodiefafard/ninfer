@@ -2149,22 +2149,32 @@ scales with configured widths and batches. The graphs capture stable table and f
 not the placement or pinned-pool addresses. Startup fills those tables and uploads the final
 masks after sizing P and H; no graph replays until the single expert record pass and warm start
 are complete. Flex slots still come only from idle whole KV extents and are counted once, in KV.
-Auto sizing gives the fixed pools every free byte after graph upload except 128 MiB
-(`kHelperCudaHeadroomBytes`), rounded down to whole records. That headroom holds every later
-primary allocation: the device mappings of the pinned tail store and of the Engine's checkpoint
-and RAM-tier arenas, the KV disk tier's page staging (two pages by default), kernels outside the
-graphs that load on first launch (the whole sm_120a binary holds about 68 MB of code, of which the
-graphs have already loaded their own) and allocation granularity. Measurements under the former
-fixed 1 GiB reserve bound part of it: about 1068 MB was free before capture, so the tail store's
-mapping, the residency metadata and record rounding took about 6 MB, and the fixed-K7 eight-lane
-helper smoke (192 graphs) ran with about 181 MiB free after capture. Whether 128 MiB also holds
-the mapping of a large RAM tier is not yet measured; the helper graph-memory qualification records
-the free VRAM after Engine startup with one. P depends on the configured graph set, so helper runs
-that compare fixed draft arms or lane counts also compare slightly different P; the startup line
-`expert-helper primary-memory` reports both. Upload failures from exhausted VRAM and impossible
+Auto sizing gives the fixed pools every free byte after graph upload except 128 MiB of runtime
+headroom (`kHelperCudaHeadroomBytes`) and the planned device mappings of the pinned host memory
+registered after the pools are sized, rounded down to whole records. CUDA maps registered host
+memory into the GPU's address space with one 8-byte page-table entry per 4 KiB page
+(`HostPinnedArena` registers base pages), so each region costs 2 MiB of VRAM per GiB. The helper
+qualification measured 18 MiB for an 8 GiB KV RAM tier and 66 MiB for a 32 GiB one at C8, so a
+64 GiB tier needs about 130 MiB, more than the runtime headroom itself. The planned bound per region
+(`host_registration_device_bytes`) is those entries in whole 2 MiB units plus 4 MiB. The
+regions are the Engine's checkpoint slab (two continuation images per lane, three with a RAM
+tier), its RAM tier (`--kv-ram-capacity`), which `EngineProgram` passes as `ProgramOptions`, and
+the tail store's pinned chunks. The tail depends on P, since a smaller P leaves more records
+outside P and H, so the plan iterates: it plans with the previous pass's tail mapping until the
+reserve covers its own plan's tail. Each registration is measured: free VRAM before and after
+must differ by at most its planned bound, or startup fails with `StartupMemoryError` before any
+later CUDA allocation can abort. The headroom holds what remains: the KV disk tier's page staging
+(two pages by default), the tiers' streams and events, kernels outside the graphs that load on
+first launch (the whole sm_120a binary holds about 68 MB of code, of which the graphs have already
+loaded their own) and allocation granularity. The helper graph-memory qualification measured
+1.8 to 7.8 MiB of post-startup growth over the lane matrix. P depends on the configured graph set
+and the registered host memory, so helper runs that compare fixed draft arms, lane counts or RAM
+tiers also compare slightly different P; the startup line `expert-helper primary-memory` reports
+the graph bytes, the planned mappings and P. Upload failures from exhausted VRAM and impossible
 budgets fail startup with `StartupMemoryError`, with no reduced graph set or fallback. The
-primary-only Program retains its 1 GiB reserve with Forward planned before the cache, and the
-R9700 retains its own 1 GiB non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
+primary-only Program retains its 1 GiB reserve with Forward planned before the cache and also
+plans the caller's region mappings (its whole host store is registered before it measures), and
+the R9700 retains its own 1 GiB non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
 
 **Invariants for the target.**
 - Every page id is in exactly one state: KV-free, KV-mapped, or cache extent.

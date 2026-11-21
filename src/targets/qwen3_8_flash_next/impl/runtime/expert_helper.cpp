@@ -188,6 +188,12 @@ struct ExpertHelper::Impl {
         qualify_expert_mailbox(mailbox, cuda_queue, stream);
     }
 
+    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
+                                             const ExpertSlotPlan& fixed) const {
+        return plan_expert_helper(codec_map(model.expert_records()), kExpertHelperCalibCounts,
+                                  fixed.slots, initial.free_bytes);
+    }
+
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
                std::size_t primary_flex_slots) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
@@ -195,9 +201,8 @@ struct ExpertHelper::Impl {
         const auto prefill_tokens = cuda.prefill_tokens;
         const auto cuda_stream    = static_cast<cudaStream_t>(cuda_queue);
         const auto codecs         = codec_map(model.expert_records());
-        placement =
-            plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed.slots, initial.free_bytes);
-        primary = fixed;
+        placement                 = plan(model, fixed);
+        primary                   = fixed;
         records.emplace(placement.helper_bytes[0] + placement.helper_bytes[1]);
         table.emplace(codecs.size() * sizeof(std::uint64_t));
         scales.emplace(codecs.size() * 3 * sizeof(float));
@@ -329,6 +334,11 @@ struct ExpertHelper::Impl {
 ExpertHelper::ExpertHelper(std::string_view pci, std::int32_t lanes, std::int32_t round_width,
                            std::uint32_t prefill_tokens, void* cuda_stream)
     : impl_(std::make_unique<Impl>(pci, lanes, round_width, prefill_tokens, cuda_stream)) {}
+
+ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
+                                         const ExpertSlotPlan& fixed_primary) const {
+    return impl_->plan(model, fixed_primary);
+}
 
 void ExpertHelper::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
                          std::size_t primary_flex_slots) {

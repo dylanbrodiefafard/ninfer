@@ -74,6 +74,11 @@ public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
     ExpertHelper(std::string_view pci, std::int32_t lanes, std::int32_t round_width,
                  std::uint32_t prefill_tokens, void* cuda_stream);
+    // The placement place() makes for fixed_primary, without allocating: a deterministic function
+    // of the model's codecs, the compiled routing counts, fixed_primary and the helper's free VRAM
+    // at construction. The Program sizes the fixed pools with it before placing.
+    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
+                                             const ExpertSlotPlan& fixed_primary) const;
     // Called once, after capture and before uploading any records.
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
                std::size_t primary_flex_slots);
