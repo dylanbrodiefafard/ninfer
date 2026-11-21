@@ -60,22 +60,28 @@ inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 // Wait sleeps until it finishes. Both throw once its deadline has passed.
 enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
-// One immutable helper and one serialized round owner for this Program. Construct after State,
-// DFlash and extents planning but before ExpertResidency/Forward. The constructor plans the
-// placement and allocates every helper resource, including the record bank; the bank's records
-// then arrive through upload_record (the Program streams each record of the artifact to its
-// placement's destination) and finish_upload verifies them. No round may begin before
-// finish_upload. round_width is the startup-fixed packed columns per request of the widest
-// round, in [1, kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft ceiling, or 1
-// without speculation. CUDA/HIP stream owners and the LoadedModel outlive it. Destruction
-// cancels/joins before destroying graphs or any GPU storage. Internal activation is startup-only;
-// flag-off construction never calls this class.
+// One immutable placement and one serialized round owner for this Program. Construct the link
+// before Forward captures its graphs; the addresses are final, but the graphs cannot run yet.
+// place allocates the HIP bank and publishes eligibility once the primary fixed budget is known.
+// The Program streams records to their destinations, then finish_upload licenses execution.
+// round_width is the startup-fixed packed columns per request of the widest round, in [1,
+// kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft ceiling, or 1 without
+// speculation. CUDA/HIP stream owners and the LoadedModel outlive it. Destruction cancels/joins
+// before destroying graphs or any GPU storage. Internal activation is startup-only; flag-off
+// construction never calls this class.
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
-    ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                 std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                 std::uint32_t prefill_tokens, void* cuda_stream, std::size_t primary_flex_slots);
+    ExpertHelper(std::string_view pci, std::int32_t lanes, std::int32_t round_width,
+                 std::uint32_t prefill_tokens, void* cuda_stream);
+    // The placement place() makes for fixed_primary, without allocating: a deterministic function
+    // of the model's codecs, the compiled routing counts, fixed_primary and the helper's free VRAM
+    // at construction. The Program sizes the fixed pools with it before placing.
+    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
+                                             const ExpertSlotPlan& fixed_primary) const;
+    // Called once, after capture and before uploading any records.
+    void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
+               std::size_t primary_flex_slots);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;

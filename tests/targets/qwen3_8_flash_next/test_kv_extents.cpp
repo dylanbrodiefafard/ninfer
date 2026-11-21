@@ -399,12 +399,12 @@ void test_borrow_restarts_refill() {
     while (cache.service_refill(device.stream, device.copy_stream, true)) {
         device.synchronize_all();
     }
-    const auto slots       = extents.slots_per_extent();
+    const auto slots = extents.slots_per_extent();
+    // The helper F3 view holds only the flex slots: index `slots` starts the high extent.
     const auto high_owners = [&] {
-        const auto owners =
-            download<std::int32_t>(cache.cache().pools[1].owner.data,
-                                   std::size_t{4} + static_cast<std::size_t>(cache.flex_slots()));
-        return std::count_if(owners.begin() + 4 + slots, owners.end(),
+        const auto owners = download<std::int32_t>(cache.cache().pools[1].owner.data,
+                                                   static_cast<std::size_t>(cache.flex_slots()));
+        return std::count_if(owners.begin() + slots, owners.end(),
                              [](std::int32_t owner) { return owner >= 0; });
     };
     expect(high_owners() == 0, "all eligible records start resident below the empty high extent");
@@ -423,7 +423,7 @@ void test_borrow_restarts_refill() {
 
 // The expert-helper tiers over the extents: records 100 to 103 pinned in the four fixed F3 slots,
 // the tail (records 0 to 9, warm in the highest flex slots) the only admittable records. After
-// every step the pinned owners stay -2, their table entries keep naming the fixed slots, and their
+// every step the pinned table entries keep naming the fixed slots, outside CLOCK's view, and their
 // slot index stays -1. With every extent taken back, tail misses stay mapped (no fill, the hands
 // stay at the first flex slot) and are counted; give_back then returns the top extent, and refill
 // reserves and publishes the tail into its highest slots by live frequency (equal counts, so
@@ -456,33 +456,29 @@ void test_pinned_extents() {
     const std::vector<std::byte> pinned_record(record.size());
     auto pools = fn::filled_pinned_pools(plan, codecs, primary_slots,
                                          [&](std::size_t) { return std::span(pinned_record); });
+    const auto fixed_base = reinterpret_cast<std::uint64_t>(pools[1].p);
     fn::ExpertResidency cache(store, plan, extents.flex_addresses(), calibration, device.stream,
                               {primary_slots, eligibility, &pools});
     const std::span<const std::uint64_t> host = store.device_addresses();
-    const std::size_t total =
-        static_cast<std::size_t>(kFixed) + static_cast<std::size_t>(cache.flex_slots());
-    const auto fixed_base = reinterpret_cast<std::uint64_t>(cache.cache().pools[1].slots.data);
-    const auto owners     = [&] {
+    const auto total                          = static_cast<std::size_t>(cache.flex_slots());
+    const auto owners                         = [&] {
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         return download<std::int32_t>(cache.cache().pools[1].owner.data, total);
     };
     const auto pinned_intact = [&](const std::string& step) {
-        const auto slot_owners = owners();
         const auto table = download<std::uint64_t>(cache.expert_table().data, fn::kRoutedExperts);
         const auto index =
             download<std::int32_t>(cache.cache().slot_index.data, fn::kRoutedExperts);
         for (std::int32_t s = 0; s < kFixed; ++s) {
             const std::size_t code = 100 + static_cast<std::size_t>(s);
-            expect(slot_owners[static_cast<std::size_t>(s)] == ops::kMoeCacheBorrowedSlot &&
-                       table[code] ==
-                           ((fixed_base + static_cast<std::uint64_t>(s) * kF3Bytes) | 1U) &&
+            expect(table[code] == ((fixed_base + static_cast<std::uint64_t>(s) * kF3Bytes) | 1U) &&
                        index[code] == ops::kMoeCacheNoSlot,
                    step + ": pinned slot " + std::to_string(s) + " unchanged");
         }
     };
     pinned_intact("warm start");
-    expect(cache.cache().pools[1].clock_first == kFixed,
-           "the CLOCK range starts at the flex slots");
+    expect(cache.cache().pools[1].slots.data == nullptr && cache.cache().pools[1].clock_first == 0,
+           "CLOCK sees only the flex slots");
 
     // Every extent taken back: the warm tail is evicted, and its misses find no admittable slot.
     extents.make_room(kPages, cache);
@@ -511,7 +507,7 @@ void test_pinned_extents() {
     expect(download<std::int64_t>(counters.p, 4) == std::vector<std::int64_t>{0, 0, kTail, kTail},
            "tail misses with every extent lent are counted");
     expect(download<std::int32_t>(cache.cache().clock_hands.data, 2) ==
-               std::vector<std::int32_t>{0, kFixed},
+               std::vector<std::int32_t>{0, 0},
            "an exhausted range leaves the hand at the first flex slot");
     const auto lent_table = download<std::uint64_t>(table.data, kTail);
     expect(std::equal(lent_table.begin(), lent_table.end(), host.begin()),
@@ -530,8 +526,7 @@ void test_pinned_extents() {
     const auto refilled = owners();
     const auto slots    = extents.slots_per_extent();
     for (std::int32_t j = 0; j < slots; ++j) {
-        const std::size_t slot = static_cast<std::size_t>(kFixed) +
-                                 static_cast<std::size_t>(slots) + static_cast<std::size_t>(j);
+        const auto slot = static_cast<std::size_t>(slots) + static_cast<std::size_t>(j);
         const std::int32_t expected =
             slots - 1 - j < kTail ? slots - 1 - j : ops::kMoeCacheEmptySlot;
         expect(refilled[slot] == expected,
@@ -549,7 +544,7 @@ void test_pinned_extents() {
     extents.make_room(kPages, cache);
     pinned_intact("second make_room");
     const auto relent = owners();
-    expect(std::all_of(relent.begin() + kFixed, relent.end(),
+    expect(std::all_of(relent.begin(), relent.end(),
                        [](std::int32_t o) { return o == ops::kMoeCacheBorrowedSlot; }),
            "every flex slot is lent again");
     device.synchronize_all();
@@ -614,10 +609,8 @@ void test_mirror_extents() {
     const std::int32_t flex  = cache.flex_slots();
     const auto owners        = [&] {
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
-        const auto all = download<std::int32_t>(cache.cache().pools[1].owner.data,
-                                                static_cast<std::size_t>(kFixed) +
-                                                    static_cast<std::size_t>(flex));
-        return std::vector<std::int32_t>(all.begin() + kFixed, all.end());
+        return download<std::int32_t>(cache.cache().pools[1].owner.data,
+                                      static_cast<std::size_t>(flex));
     };
     const auto tail_resident = [&] {
         const auto flex_owners = owners();

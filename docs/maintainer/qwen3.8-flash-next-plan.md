@@ -2152,9 +2152,46 @@ design serves. The Op takes any geometry, so the target chooses.
   by value and never need re-capture: lending changes only owner state.
 - Lending and reclaiming are ordinary borrows and returns. Lent slots are protected (owner -2), so
   CLOCK skips them, and `moe_experts` never reads them through the tables.
-- `MoeExpertSlotPool::clock_first` limits admit's CLOCK to the slots [clock_first, N): 0 without
-  the helper, F with the pinned tier, so the hand never visits pinned fixed slots. A range whose
-  every slot is protected ends the call's admission after one lap of the range.
+- A CLOCK range whose every slot is protected ends the call's admission after one lap. In helper
+  mode the captured pool contains only the flex slots: P is pinned through the expert address
+  table, not represented by CLOCK slots. Without the helper, CLOCK sees both fixed and flex slots.
+
+**Primary graph memory with an expert helper.** Startup allocates the KV pool, DFlash and Forward
+arenas, link panels and flex-cache metadata, then captures and uploads the actual startup graph
+set before planning the fixed expert pools. This avoids estimating CUDA's private allocation
+per executable: ordinary decode, draft, masked and unmasked target graphs differ, and the set
+scales with configured widths and batches. The graphs capture stable table and flex-cache views,
+not the placement or pinned-pool addresses. Startup fills those tables and uploads the final
+masks after sizing P and H; no graph replays until the single expert record pass and warm start
+are complete. Flex slots still come only from idle whole KV extents and are counted once, in KV.
+Auto sizing gives the fixed pools every free byte after graph upload except 32 MiB of runtime
+headroom (`kHelperCudaHeadroomBytes`) and the planned device mappings of the pinned host memory
+registered after the pools are sized, rounded down to whole records. CUDA maps registered host
+memory into the GPU's address space with one 8-byte page-table entry per 4 KiB page
+(`HostPinnedArena` registers base pages), so each region costs 2 MiB of VRAM per GiB. The helper
+qualification measured 18 MiB for an 8 GiB KV RAM tier and 66 MiB for a 32 GiB one at C8, so a
+64 GiB tier needs about 130 MiB, more than the runtime headroom itself. The planned bound per region
+(`host_registration_device_bytes`) is those entries in whole 2 MiB units plus 4 MiB. The
+regions are the Engine's checkpoint slab (two continuation images per lane, three with a RAM
+tier), its RAM tier (`--kv-ram-capacity`), which `EngineProgram` passes as `ProgramOptions`, and
+the tail store's pinned chunks. The tail depends on P, since a smaller P leaves more records
+outside P and H, so the plan iterates: it plans with the previous pass's tail mapping until the
+reserve covers its own plan's tail. Each registration is measured: free VRAM before and after
+must differ by at most its planned bound, or startup fails with `StartupMemoryError` before any
+later CUDA allocation can abort. The headroom holds what remains: the KV disk tier's page staging
+(two pages by default), the tiers' streams and events, kernels outside the graphs that load on
+first launch (CUDA loads modules lazily, so only the kernels a run reaches outside its graphs) and
+allocation granularity. The helper graph-memory qualification measured 1.8 to 7.8 MiB of
+post-startup growth over the lane matrix (C1 to C12, no disk tier); the disk tier adds at most about
+10 MiB (BF16 pages: two device staging pages and the mappings of its pinned restore window and spill
+bounce), and the 32 MiB headroom holds both with a margin of about 14 MiB. P depends on the configured graph set
+and the registered host memory, so helper runs that compare fixed draft arms, lane counts or RAM
+tiers also compare slightly different P; the startup line `expert-helper primary-memory` reports
+the graph bytes, the planned mappings and P. Upload failures from exhausted VRAM and impossible
+budgets fail startup with `StartupMemoryError`, with no reduced graph set or fallback. The
+primary-only Program retains its 1 GiB reserve with Forward planned before the cache and also
+plans the caller's region mappings (its whole host store is registered before it measures), and
+the R9700 retains its own 1 GiB non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
 
 **Invariants for the target.**
 - Every page id is in exactly one state: KV-free, KV-mapped, or cache extent.
@@ -2162,8 +2199,8 @@ design serves. The Op takes any geometry, so the target chooses.
   pages (`qsa_state_append`, prefix copies).
 - The Flex return comes after the lane's block-table unmap and after every reader of those pages,
   on every stream.
-- Flex slot index F + S x x + j, with S slots per extent, names extent x counted from the lowest
-  page of the flex region. Pages are then reclaimed from the low end of the slot index first,
+- Flex slot index F + S x x + j, with S slots per extent and F the fixed slots of the F3 pool
+  view (0 with the helper), names extent x counted from the lowest page of the flex region. Pages are then reclaimed from the low end of the slot index first,
   while the warm start places the hottest records at the high end.
 - The transient window uses only fixed slots. `Forward::borrow_windows` already sizes its run from
   `slots.bytes`.

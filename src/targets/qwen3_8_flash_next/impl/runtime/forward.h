@@ -21,6 +21,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/expert_route_profile.h"
+#include "runtime/graph_memory.h"
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper.h"
@@ -95,11 +96,6 @@ struct ForwardOptions {
     // (half the bytes). Why A8 is opt-in is in docs/maintainer/qwen3.8-flash-next-plan.md
     // ("A8 routed-expert prefill (2026-11-19, opt-in)").
     ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A16;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    // Program-owned stable CUDA helper panels; included in device_bytes before fixed-slot
-    // planning, but allocated by ExpertHelper rather than this Forward's arenas.
-    std::size_t expert_helper_device_bytes = 0;
-#endif
 };
 
 /**
@@ -277,11 +273,13 @@ public:
     // Throws std::invalid_argument unless the options are valid (the constructor's check).
     static void validate(const ForwardOptions& options);
 
+    // With the helper, the graphs the constructor uploaded and the device free bytes before the
+    // first capture and after the last upload; all zero without the helper.
+    [[nodiscard]] const GraphMemory& graph_memory() const noexcept { return graph_memory_; }
+
     // Device bytes reserved before cache planning over `state` (its lane count and capacity):
     // Forward's super-chunk/sub-chunk activations, decode frames, staging and transient workspace
-    // (streaming windows borrow cache slots), plus Program-owned expert_helper_device_bytes in
-    // enabled builds. Forward does not allocate those helper panels. CUDA Graph instantiation is
-    // not included.
+    // (streaming windows borrow cache slots). CUDA Graph instantiation is not included.
     [[nodiscard]] static std::size_t
     device_bytes(const ModelView& model, const ForwardOptions& options, const State& state);
 
@@ -753,6 +751,13 @@ private:
     void enqueue_decode_a(std::int32_t rows, const ForwardObserver* observer);
     void enqueue_decode_b(std::int32_t rows, const ForwardObserver* observer);
     void capture_decode_graphs();
+    // Captures `enqueue` on stream_ into `definition`, instantiates `executable` and uploads it on
+    // replay_stream, the stream its rounds launch it on. With the helper, a capture starts only
+    // while more than kHelperCudaHeadroomBytes are free, and each upload is synchronized and
+    // counted in graph_memory_; an allocation failure throws StartupMemoryError with the lane and
+    // width context, any other failure propagates.
+    void capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
+                       const std::function<void()>& enqueue, cudaStream_t replay_stream);
     [[nodiscard]] SampledRows sampled_rows(std::int32_t rows) const;
     [[nodiscard]] DecodeIngress& ingress_host() const noexcept;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -772,8 +777,7 @@ private:
     ops::MoeExpertCache cache_;
     // The cache's mirror domain and activity (ExpertResidency), null without mirrors.
     ops::MoeMirrorState mirror_state_;
-    // How decode/verification admits count mirror lookups (ExpertResidency).
-    ops::MoeMirrorLookups decode_mirror_lookups_;
+    GraphMemory graph_memory_;
     ForwardOptions options_;
     cudaStream_t stream_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

@@ -350,6 +350,8 @@ public:
         out.decode_rounds       = published_decode_rounds_.load(std::memory_order_relaxed);
         out.decode_row_rounds   = published_decode_row_rounds_.load(std::memory_order_relaxed);
         out.mixed_decode_rounds = published_mixed_decode_rounds_.load(std::memory_order_relaxed);
+        out.widest_decode_round_tokens =
+            published_widest_decode_round_tokens_.load(std::memory_order_relaxed);
         // Background spill changes tier counters while the scheduler sleeps idle, so observers
         // read the RAM tier live and the disk tier whenever its index lock is free.
         assign_kv_ram_stats(out, instance_.program->kv_ram_snapshot());
@@ -378,6 +380,8 @@ private:
                                            std::memory_order_relaxed);
         published_mixed_decode_rounds_.store(cumulative_stats_.mixed_decode_rounds,
                                              std::memory_order_relaxed);
+        published_widest_decode_round_tokens_.store(cumulative_stats_.widest_decode_round_tokens,
+                                                    std::memory_order_relaxed);
     }
 
     static void assign_kv_ram_stats(RuntimeStats& out, const auto& ram) noexcept {
@@ -4237,6 +4241,10 @@ private:
             ++cumulative_stats_.decode_rounds;
             if (owner_step) { ++cumulative_stats_.mixed_decode_rounds; }
             cumulative_stats_.decode_row_rounds += resolved.size;
+            // At most kMaximumConcurrency rows times a verification width: far below 2^32.
+            cumulative_stats_.widest_decode_round_tokens =
+                std::max(cumulative_stats_.widest_decode_round_tokens,
+                         static_cast<std::uint32_t>(resolved.size) * round.row_stride);
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (!failed[row] && !cancelled[row] && !rejected[row]) {
@@ -4728,6 +4736,7 @@ private:
     std::atomic<std::uint64_t> published_decode_rounds_{0};
     std::atomic<std::uint64_t> published_decode_row_rounds_{0};
     std::atomic<std::uint64_t> published_mixed_decode_rounds_{0};
+    std::atomic<std::uint32_t> published_widest_decode_round_tokens_{0};
     std::atomic<std::uint32_t> published_waiting_requests_{0};
     std::atomic<bool> control_dirty_{true};
     bool stopping_ = false;

@@ -80,9 +80,19 @@ struct ProgramOptions {
     // Each of the two streaming windows holds this fraction of the largest layer's routed-expert
     // records (rounded down to 256 bytes); 0 disables streaming. In [0, 1].
     double expert_window_layers = 1.0;
-    // Expert-cache fixed slot bytes; by default every byte free after the model, state, Forward and
-    // kDeviceReserveBytes. The flex slots over the QSA pool's idle extents come on top.
+    // Expert-cache fixed slot bytes. Auto subtracts kDeviceReserveBytes after planning the
+    // primary-only Forward, or kHelperCudaHeadroomBytes after uploading the helper Forward's
+    // graphs, and in both cases the planned mappings of the host memory registered after the
+    // pools (the caller's below and, with the helper, the tail store's). An explicit helper budget
+    // must fit beside the same reserve. Flex slots over idle QSA extents come on top.
     std::optional<std::size_t> expert_cache_bytes;
+    // Pinned host memory the caller registers with CUDA after construction and keeps registered
+    // while the Program runs, one HostPinnedArena per region: EngineProgram's checkpoint slab of
+    // checkpoint_images_per_lane continuation images per lane (State::continuation_bytes() each)
+    // and its KV RAM tier of kv_ram_tier_bytes (0: none). The expert cache leaves the device
+    // memory their GPU mappings take (host_registration_device_bytes of each region).
+    std::uint32_t checkpoint_images_per_lane = 0;
+    std::size_t kv_ram_tier_bytes            = 0;
     // Optional calibration routing count per expert, layer-major [48,512], for the cache's warm
     // start (ExpertResidency).
     std::span<const std::uint64_t> calib_counts;
@@ -170,10 +180,9 @@ struct ProgramMemory {
  * Owns the parts of the Program and wires them in dependency order: the NgramTable (whose hash
  * constants must equal the artifact's), the State of every lane, the PleRowFeeder, the
  * KvExpertExtents over the State's QSA pool, the routed-expert records (ExpertRecords), the
- * ExpertResidency with those extents' flex slots, and the Forward with its decode graphs. With
- * helper placement enabled, ExpertHelper is built after fixed-capacity planning and before the
- * records: it owns the immutable HIP banks, mailbox and stable CUDA panels, and its records are
- * excluded from the residency's warm start. The artifact's records are read once, after the
+ * ExpertResidency with those extents' flex slots, and the Forward with its decode graphs. A
+ * helper Program allocates its link and flex-cache metadata before capture; only after upload
+ * does it size P and place the immutable HIP bank. The artifact's records are read once, after the
  * placement is final, and each goes only to its destination: with a helper P into the 5090's
  * fixed slots, H into the helper's bank and T into the pinned host store, so the host holds no
  * copy of a record some device holds; without one, every record goes into the host store.
@@ -181,13 +190,13 @@ struct ProgramMemory {
  * back the extents it needs (KvExpertExtents::make_room), and every one that releases pages lends
  * fully free extents back (give_back), so only pages no lane reserves hold expert records. The
  * model must outlive the Program; construction synchronizes the device stream while warming the
- * cache and capturing the graphs, and throws on any component's failure: std::invalid_argument for
- * invalid options, std::runtime_error on a hash-constant mismatch or when the requested cache does
- * not fit.
+ * cache and capturing the graphs. Invalid options throw std::invalid_argument. Insufficient graph
+ * or fixed-cache capacity in helper startup, and a tail-store registration that takes more device
+ * memory than planned, throw StartupMemoryError.
  */
 class Program {
 public:
-    // Device bytes left free for the CUDA context, CUDA Graph instantiation and allocator slack.
+    // Primary-only reserve for CUDA Graph instantiation and runtime slack.
     static constexpr std::size_t kDeviceReserveBytes = std::size_t{1} << 30;
 
     Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device);
