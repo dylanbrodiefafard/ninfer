@@ -360,7 +360,7 @@ of all requests: `--kv-dtype nvfp4` (default, about 11.4 KiB per token) or `bf16
 `--max-concurrency` × `--max-context` tokens. The expert cache takes every byte left after the
 weights, that pool and the Program's activations and workspace. Primary-only startup budgets a
 1 GiB reserve for graphs and runtime (prefill streaming windows borrow cache slots). With the
-helper, the RTX 5090 uploads the configured graphs first and leaves 128 MiB of runtime slack
+helper, the RTX 5090 uploads the configured graphs first and leaves 32 MiB of runtime slack
 before sizing its pinned expert pool, so more lanes or wider draft arms leave less expert cache;
 the R9700 has a separate 1 GiB reserve. Both modes also leave the VRAM that mapping pinned host
 memory takes, about 2 MiB per GiB of `--kv-ram-capacity` and of the per-lane checkpoint images

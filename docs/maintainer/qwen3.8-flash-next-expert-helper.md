@@ -118,7 +118,7 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    tables and flex metadata. Construct `Forward`, then capture and upload its actual decode and
    speculative graphs before allocating the fixed expert pools. Pinned records are not part of
    the captured cache descriptor: kernels read their addresses through the expert table, which
-   is populated before any replay. From the 5090's free VRAM after upload, subtract 128 MiB of
+   is populated before any replay. From the 5090's free VRAM after upload, subtract 32 MiB of
    runtime and allocation slack and the planned device mappings of the pinned host memory
    registered later (2 MiB per GiB of each region, in 2 MiB units, plus 4 MiB): the Engine's
    checkpoint slab and RAM tier, and the tail store of the resulting plan, iterated until the
@@ -979,7 +979,7 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   is mostly idle (short chats, or a pool sized beyond the workload) and degrade to the former
   T-only flex use as the pool fills. Fixed device memory is not used for mirrors: the fixed slots
   already go to P, which is the better use of guaranteed memory (pinned, no copies). The primary's
-  graph allocations, 128 MiB runtime headroom and planned host-memory mappings are not part of
+  graph allocations, 32 MiB runtime headroom and planned host-memory mappings are not part of
   that capacity.
   A smaller `--kv-capacity` is the user's lever: it moves memory into fixed slots, so into P.
 - **Prefill** keeps the static split: `moe_expert_prefill_routes` and the prefill local partial use

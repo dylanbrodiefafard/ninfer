@@ -2149,7 +2149,7 @@ scales with configured widths and batches. The graphs capture stable table and f
 not the placement or pinned-pool addresses. Startup fills those tables and uploads the final
 masks after sizing P and H; no graph replays until the single expert record pass and warm start
 are complete. Flex slots still come only from idle whole KV extents and are counted once, in KV.
-Auto sizing gives the fixed pools every free byte after graph upload except 128 MiB of runtime
+Auto sizing gives the fixed pools every free byte after graph upload except 32 MiB of runtime
 headroom (`kHelperCudaHeadroomBytes`) and the planned device mappings of the pinned host memory
 registered after the pools are sized, rounded down to whole records. CUDA maps registered host
 memory into the GPU's address space with one 8-byte page-table entry per 4 KiB page
@@ -2165,9 +2165,11 @@ reserve covers its own plan's tail. Each registration is measured: free VRAM bef
 must differ by at most its planned bound, or startup fails with `StartupMemoryError` before any
 later CUDA allocation can abort. The headroom holds what remains: the KV disk tier's page staging
 (two pages by default), the tiers' streams and events, kernels outside the graphs that load on
-first launch (the whole sm_120a binary holds about 68 MB of code, of which the graphs have already
-loaded their own) and allocation granularity. The helper graph-memory qualification measured
-1.8 to 7.8 MiB of post-startup growth over the lane matrix. P depends on the configured graph set
+first launch (CUDA loads modules lazily, so only the kernels a run reaches outside its graphs) and
+allocation granularity. The helper graph-memory qualification measured 1.8 to 7.8 MiB of
+post-startup growth over the lane matrix (C1 to C12, no disk tier); the disk tier adds at most about
+10 MiB (BF16 pages: two device staging pages and the mappings of its pinned restore window and spill
+bounce), and the 32 MiB headroom holds both with a margin of about 14 MiB. P depends on the configured graph set
 and the registered host memory, so helper runs that compare fixed draft arms, lane counts or RAM
 tiers also compare slightly different P; the startup line `expert-helper primary-memory` reports
 the graph bytes, the planned mappings and P. Upload failures from exhausted VRAM and impossible

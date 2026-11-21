@@ -14,8 +14,11 @@ namespace ninfer::targets::qwen3_8_flash_next {
 // (host_registration_device_bytes). Every other later primary allocation comes out of it: the KV
 // disk tier's page staging, the tier streams and events, kernels outside the graphs that load on
 // first launch, and allocation granularity. The expert-helper qualification in
-// docs/maintainer/qwen3.8-flash-next-plan.md measures what they take.
-inline constexpr std::size_t kHelperCudaHeadroomBytes = std::size_t{128} << 20;
+// docs/maintainer/qwen3.8-flash-next-plan.md measured 1.8 to 7.8 MiB of growth after startup from
+// C1 to C12 without a KV disk tier, with the registrations planned and measured separately. The
+// disk tier adds about 10 MiB at most (BF16 pages: two device staging pages and the mappings of
+// its pinned restore window and spill bounce), so 32 MiB holds both with a margin of about 14 MiB.
+inline constexpr std::size_t kHelperCudaHeadroomBytes = std::size_t{32} << 20;
 
 // The device memory a GPU mapping of host memory registered with cudaHostRegister takes, as
 // HostPinnedArena registers it: base pages (MADV_NOHUGEPAGE), each mapped by one 8-byte GPU
