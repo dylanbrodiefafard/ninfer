@@ -138,8 +138,9 @@ void dflash_program_cases(const Inputs& inputs) {
                     root.rounds_per_draft[2] == 1 && root.rounds_per_draft[1] == 1 &&
                     root.rounds_per_draft[0] == 1,
                 "a stepped-down row did not draft the shared width");
-        require(drafting.rounds_per_draft[2] == 2 && drafting.rounds_per_draft[1] == 1 &&
-                    drafting.rounds_per_draft[0] == 1,
+        // Lane 1 drafted K2 in the batch of three, K3 alone in the drain round, then K1 and K0.
+        require(drafting.rounds_per_draft[3] == 1 && drafting.rounds_per_draft[2] == 1 &&
+                    drafting.rounds_per_draft[1] == 1 && drafting.rounds_per_draft[0] == 1,
                 "request-local step-down changed the other row's arm history");
         for (const auto lane : lanes) { program.close_lane(lane); }
     }
