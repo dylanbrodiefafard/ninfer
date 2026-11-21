@@ -78,7 +78,8 @@ Options:
   --budget BLOCKS      QSA selection budget: 512 (default), 1024 or 2048 blocks
   --prompt-lengths L,..  bench mode: prompt lengths (default 1024,4096,16384), taken from the
                        token file's sequences concatenated in order
-  --decode N           decode steps or lanes-bench outputs per request (default 2048)
+  --decode N           bench and trace modes: greedy decode steps after each prompt; lanes-bench:
+                       outputs per request; lanes-trace: rounds (default 2048)
   --bucket N           trace mode: decode steps per expert-cache counter bucket (default 128)
   --teacher            trace mode: step through the token file's continuation of the prompt
                        instead of greedy tokens (teacher-forced routes)
@@ -106,10 +107,13 @@ Options:
   --interleave-tokens PATH  raw I32 tokens of the interleaved prompt (N + 1024 tokens)
   --prompt-offset K    lanes-bench: row i takes prompt i + K (default 0)
   --sampler greedy|p-less
-                       lanes-bench: p-less at 1.5 is the product default and representative
-                       speed workload (benchmark default); greedy is for exact regression checks
-  --temperature T      lanes-bench: (0,2] for p-less (default 1.5); 0 for greedy (default 0)
-  --seed S             lanes-bench: unsigned 64-bit base seed (default 0); row i uses S + i
+                       lanes-bench: greedy (default) is exact argmax for regression comparisons;
+                       p-less is the product sampler and the representative speed workload, so
+                       speed and K-calibration runs pass --sampler p-less explicitly
+  --temperature T      lanes-bench: (0,2] for p-less (default 1.5, the product default); 0 for
+                       greedy (default 0)
+  --seed S             lanes-bench: unsigned 64-bit base seed (default 0); row i uses S + i. Greedy
+                       rows ignore it.
 
 Prefill mode prefills every sequence independently from an empty state and writes:
   logits_s<s>.bf16           --logits last: BF16 [1,248320], the last position's logits
@@ -139,8 +143,8 @@ Lanes-check mode compares lane-batched decode with solo lanes (see run_lanes_che
 lanes_check.json; lanes-bench uses the public Engine and measures the monotonic committed-token
 counter over the wall interval after all initial prefills, including natural request drain.
 It writes lanes_bench.json and row-major generated tokens; its startup concurrency equals C.
-The report and summary record the sampler, target temperature and base seed. DFlash2 p-less
-proposal temperature uses the Engine's default calibration. Private cache/window and profiler
+The report and summary record the sampler, target temperature and base seed. The DFlash2 p-less
+draft temperature follows the Engine's per-request calibration. Private cache/window and profiler
 controls are not supported there. Lanes-trace records expert routes
 and exact post-prefill cache/frequency state for policy replay (see run_lanes_trace), including every
 verification column with --spec dflash --draft-tokens K; it requires fixed K. Both modes take the

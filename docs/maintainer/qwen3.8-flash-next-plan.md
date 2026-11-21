@@ -699,14 +699,17 @@ and 2x6 on this fixture set. Reports are in `out/sol/final-sweep/needle-results/
 ### Lanes-bench measurement method
 
 `lanes-bench` times public Engine committed-token throughput after all initial prefills, including
-natural request drain. Use `--sampler p-less --temperature 1.5` (the benchmark and product
-sampling default) for representative speed and K calibration. Use `--seed S` to assign each
-zero-based request row `i` the fixed seed `S + i` (default base seed 0), independent of prompt
-offset. DFlash2 keeps its calibrated proposal temperature. Each JSON row and stderr summary
-reports sampler, target temperature and base seed. Use `--sampler greedy` (temperature 0) for
-exact regression comparisons at matched settings. Keep fixed-arm sweeps separate from adaptive
-policy measurements. The placement tables below were measured with greedy decoding, so their
-acceptance and best arms are not measurements of p-less performance.
+natural request drain. Representative speed and K calibration pass `--sampler p-less` (the product
+sampler; temperature 1.5 by default, `--temperature T` otherwise). The default sampler is greedy
+(temperature 0): exact regression comparisons use it at matched settings, and it matches parity
+builds without `--sampler`, so a base-versus-candidate A/B never silently pairs argmax with sampled
+tokens. `--seed S` gives zero-based request row `i` the seed `S + i` (base seed 0), independent of
+prompt offset; greedy rows ignore it. The DFlash2 p-less draft temperature follows its per-request
+calibration. Each JSON row and stderr summary reports `sampler`, `temperature` and `base_seed`. A
+fixed seed fixes each row's sampling draws, not the batch schedule: at C>1 the rounds a row joins
+can depend on prefill and drain timing. Keep fixed-arm sweeps separate from adaptive policy
+measurements. The placement tables below were measured with greedy decoding, so their acceptance and
+best arms are not measurements of p-less performance.
 
 ### Per-batch speculation table (2026-11-16)
 

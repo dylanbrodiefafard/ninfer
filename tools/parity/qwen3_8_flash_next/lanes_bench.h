@@ -8,12 +8,15 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
             "lanes-bench uses production Engine planning, not private cache, "
             "streaming-window, staging, super-chunk or profiler controls");
     }
-    const bool greedy = options.bench_sampler.value_or(BenchSampler::PLess) == BenchSampler::Greedy;
+    // Greedy is the default: an A/B against a parity binary without --sampler then compares argmax
+    // tokens with argmax tokens, and every p-less run names its sampler explicitly.
+    const bool greedy =
+        options.bench_sampler.value_or(BenchSampler::Greedy) == BenchSampler::Greedy;
     const auto sampler      = greedy ? "greedy" : "p-less";
     const float temperature = options.bench_temperature.value_or(greedy ? 0.0F : 1.5F);
     if (greedy ? temperature != 0.0F : temperature <= 0.0F) {
         throw std::invalid_argument(
-            "--temperature must be zero for greedy and positive for p-less");
+            "--temperature must be zero for greedy (the default sampler) and positive for p-less");
     }
     const auto base_seed = options.bench_seed.value_or(0);
     const auto last_row =
@@ -82,8 +85,9 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
             ninfer::RequestOptions request;
             request.execution.requested_output_tokens =
                 static_cast<std::uint32_t>(options.decode_tokens);
-            // Keep model preset penalties and truncation disabled even for the exact argmax
-            // workload at zero temperature.
+            // The Engine's p-less sampler, as the CLI resolves it, at the chosen temperature and
+            // row seed. At temperature zero it is exact argmax without the model preset's
+            // penalties. The DFlash2 p-less draft temperature is left to per-request calibration.
             request.execution.sampling.p_less      = true;
             request.execution.sampling.temperature = temperature;
             request.execution.sampling.seed        = base_seed + static_cast<std::uint64_t>(row);
@@ -158,7 +162,7 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
             report << "null";
         }
         report << ",\"sampler\":\"" << sampler << "\",\"temperature\":" << temperature
-               << ",\"seed\":" << base_seed << ",\"lanes\":" << lanes
+               << ",\"base_seed\":" << base_seed << ",\"lanes\":" << lanes
                << ",\"lane_context\":" << context
                << ",\"kv_capacity_tokens\":" << engine.memory_summary().kv_capacity
                << ",\"decode_tokens\":" << measured_tokens
@@ -181,7 +185,7 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
         if (!report) { throw std::runtime_error("cannot write lanes_bench.json"); }
         std::cerr << std::setprecision(std::numeric_limits<float>::max_digits10)
                   << "Engine C=" << lanes << " sampler=" << sampler
-                  << " temperature=" << temperature << " seed=" << base_seed
+                  << " temperature=" << temperature << " base_seed=" << base_seed
                   << " post-prefill decode/drain=" << rate << " tok/s, measured=" << measured_tokens
                   << " tokens\n";
     }
