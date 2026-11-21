@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -4041,6 +4042,12 @@ public:
         return {sequence_.begin(), sequence_.end()};
     }
 
+protected:
+    void seed_retained_lane(std::uint32_t lane, std::uint32_t pages) {
+        pages_.at(lane)    = pages;
+        retained_.at(lane) = true;
+    }
+
 private:
     struct Saved {
         std::uint64_t id;
@@ -4103,6 +4110,152 @@ struct ChunkedProbe {
     ProbeLoaded* loaded     = nullptr;
     ProbeMemory request_memory;
 };
+
+class RetainedSaveProgram final : public ChunkedProgram {
+public:
+    enum class Case { WindowGrowth, KvPressure };
+
+    explicit RetainedSaveProgram(Case test_case) {
+        physical_concurrency = 4;
+        initial_window       = 5;
+        physical_pages       = 13;
+        seed_retained_lane(0, 1);
+        if (test_case == Case::WindowGrowth) { seed_retained_lane(1, 3); }
+    }
+
+    void finish_submission() { submitted_.set_value(); }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
+                                                       ProbePlan plan, TransientRegion region,
+                                                       PrefillPace pace,
+                                                       const OutputSession* output) override {
+        // Admit the scripted batch before spending its initial decode windows.
+        if (starts == 0 && ready_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            throw std::runtime_error("retained save probe did not finish submission");
+        }
+        return ChunkedProgram::start_prefill_lane(lane, std::move(prompt), plan, region, pace,
+                                                  output);
+    }
+
+    [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id,
+                                             bool may_block, bool* deferred,
+                                             std::span<const std::uint64_t>) override {
+        if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
+        const bool pending = lane == 0 && !decode_while_pending;
+        if (deferred != nullptr) { *deferred = pending; }
+        if (pending) {
+            if (++deferred_captures > 32) {
+                throw std::logic_error("pending save retried without allowing a decode round");
+            }
+            blocking_capture |= may_block;
+            peak_credit_while_pending = std::max(peak_credit_while_pending, total_credit());
+        }
+        return false;
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const RoundBudget> budgets) override {
+        if (deferred_captures != 0 && !decode_while_pending) {
+            pending_lane_kept         = has_retained_lane(0);
+            other_lane_reclaimed      = !has_retained_lane(1);
+            runnable_while_pending    = lanes.size();
+            suspensions_while_pending = suspensions;
+            credit_after_deferral     = total_credit();
+            // Keep the save pending across the scheduling decision, then let it settle.
+            decode_while_pending = true;
+        }
+        return ChunkedProgram::decode_batch(lanes, budgets);
+    }
+
+    bool decode_while_pending               = false;
+    bool pending_lane_kept                  = false;
+    bool other_lane_reclaimed               = false;
+    bool blocking_capture                   = false;
+    std::size_t runnable_while_pending      = 0;
+    std::uint32_t suspensions_while_pending = 0;
+    std::size_t peak_credit_while_pending   = 0;
+    std::size_t credit_after_deferral       = 0;
+
+private:
+    [[nodiscard]] std::size_t total_credit() const {
+        return std::accumulate(live_credits.begin(), live_credits.end(), std::size_t{0});
+    }
+
+    std::promise<void> submitted_;
+    std::future<void> ready_        = submitted_.get_future();
+    std::uint32_t deferred_captures = 0;
+};
+
+int run_retained_save_deferral(Frontend& frontend, RetainedSaveProgram::Case test_case) {
+    using Case = RetainedSaveProgram::Case;
+    RetainedSaveProgram program(test_case);
+    ProbeLoaded loaded{frontend};
+    ChunkedProbe instance{.program = &program, .loaded = &loaded};
+    auto engine                = engine_options();
+    engine.max_concurrency     = 4;
+    engine.generation_recovery = false;
+    int failures               = 0;
+    {
+        ninfer::runtime::ConcurrentExecutor<ChunkedProbe> executor(instance, engine);
+        const auto submit = [&](std::uint32_t window) {
+            auto input                    = thinking_input();
+            input.options.enable_thinking = false;
+            auto prompt                   = frontend.prepare(std::move(input));
+            const auto summary            = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions options;
+            options.execution.allow_prefix_reuse        = false;
+            options.execution.cache_write               = false;
+            options.execution.requested_output_tokens   = 6;
+            options.execution.reservation_window_tokens = window;
+            options.output.raw                          = true;
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                   ninfer::OutputDelivery::Streaming);
+        };
+        using Handle = decltype(submit(0));
+        std::vector<Handle> requests;
+        if (test_case == Case::WindowGrowth) {
+            // All 13 pages are held: retained lanes hold 1 and 3, the active pair holds 4
+            // and 5. The first request needs three more pages; the second can still decode.
+            requests.push_back(submit(3));
+            requests.push_back(submit(4));
+        } else {
+            // A cohort member holds 6 pages and can still decode when the two backed peers
+            // exhaust their 3-page windows. Their smallest growth needs the pending lane's
+            // one page; full growth would fit after suspending the other backed peer.
+            requests.push_back(submit(5));
+            requests.push_back(submit(2));
+            requests.push_back(submit(2));
+        }
+        program.finish_submission();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        ninfer::CancellationView cancellation(
+            [deadline] { return std::chrono::steady_clock::now() >= deadline; });
+        for (auto& request : requests) {
+            const auto result = request.wait(nullptr, cancellation);
+            failures += check(result.generated_token_ids == ChunkedProgram::expected() &&
+                                  result.finish_reason == FinishReason::OutputLimit,
+                              "retained save: continuation did not finish with its exact output");
+        }
+    }
+    failures += check(program.decode_while_pending && program.pending_lane_kept &&
+                          !program.blocking_capture,
+                      "retained save: pending lane was released or blocked runnable decode");
+    if (test_case == Case::WindowGrowth) {
+        failures +=
+            check(program.other_lane_reclaimed && program.runnable_while_pending == 2,
+                  "retained save: growth did not skip the pending lane and reclaim the other");
+    } else {
+        failures +=
+            check(program.runnable_while_pending == 1 && program.suspensions_while_pending == 0,
+                  "retained save: pressure suspended a peer instead of waiting for the save");
+        // Full growth tentatively raises one peer's credit from three to seven bytes.
+        failures +=
+            check(program.peak_credit_while_pending == 10 && program.credit_after_deferral == 6,
+                  "retained save: pressure did not return credit to the held windows");
+    }
+    return failures;
+}
 
 // Models the shared RAM arena's FIFO eviction during live-credit allocation. The first
 // request owns the completion cohort; its queued peer must fund credit after choosing reuse.
@@ -5045,6 +5198,8 @@ int main(int argc, char** argv) {
         failures += run_chunked_continuation(frontend, false);
         failures += run_chunked_continuation(frontend, true);
         failures += run_chunked_continuation(frontend, true, true);
+        failures += run_retained_save_deferral(frontend, RetainedSaveProgram::Case::WindowGrowth);
+        failures += run_retained_save_deferral(frontend, RetainedSaveProgram::Case::KvPressure);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
         failures += run_limited_recovery_policy(frontend);
