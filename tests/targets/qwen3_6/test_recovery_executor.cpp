@@ -4113,13 +4113,13 @@ struct ChunkedProbe {
 
 class RetainedSaveProgram final : public ChunkedProgram {
 public:
-    enum class Case { WindowGrowth, KvPressure };
+    enum class Case { WindowGrowth, KvPressure, SuspensionRefused };
 
-    explicit RetainedSaveProgram(Case test_case) {
+    explicit RetainedSaveProgram(Case test_case) : test_case_(test_case) {
         physical_concurrency = 4;
         initial_window       = 5;
         physical_pages       = 13;
-        seed_retained_lane(0, 1);
+        if (test_case != Case::SuspensionRefused) { seed_retained_lane(0, 1); }
         if (test_case == Case::WindowGrowth) { seed_retained_lane(1, 3); }
     }
 
@@ -4141,7 +4141,8 @@ public:
                                              bool may_block, bool* deferred,
                                              std::span<const std::uint64_t>) override {
         if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
-        const bool pending = lane == 0 && !decode_while_pending;
+        const bool pending =
+            test_case_ != Case::SuspensionRefused && lane == 0 && !decode_while_pending;
         if (deferred != nullptr) { *deferred = pending; }
         if (pending) {
             if (++deferred_captures > 32) {
@@ -4153,9 +4154,18 @@ public:
         return false;
     }
 
+    [[nodiscard]] bool start_suspend(std::uint32_t lane, std::uint64_t owner) override {
+        if (test_case_ == Case::SuspensionRefused && !refused_suspend_) {
+            refused_suspend_ = true;
+            return false;
+        }
+        return ChunkedProgram::start_suspend(lane, owner);
+    }
+
     [[nodiscard]] BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const RoundBudget> budgets) override {
+        if (refused_suspend_ && !credit_after_refusal) { credit_after_refusal = total_credit(); }
         if (deferred_captures != 0 && !decode_while_pending) {
             pending_lane_kept         = has_retained_lane(0);
             other_lane_reclaimed      = !has_retained_lane(1);
@@ -4176,8 +4186,12 @@ public:
     std::uint32_t suspensions_while_pending = 0;
     std::size_t peak_credit_while_pending   = 0;
     std::size_t credit_after_deferral       = 0;
+    std::optional<std::size_t> credit_after_refusal;
 
 private:
+    const Case test_case_;
+    bool refused_suspend_ = false;
+
     [[nodiscard]] std::size_t total_credit() const {
         return std::accumulate(live_credits.begin(), live_credits.end(), std::size_t{0});
     }
@@ -4221,8 +4235,8 @@ int run_retained_save_deferral(Frontend& frontend, RetainedSaveProgram::Case tes
             requests.push_back(submit(4));
         } else {
             // A cohort member holds 6 pages and can still decode when the two backed peers
-            // exhaust their 3-page windows. Their smallest growth needs the pending lane's
-            // one page; full growth would fit after suspending the other backed peer.
+            // exhaust their 3-page windows. The pending save holds the only slack page;
+            // without it, one peer can grow by a page. Full growth requires a suspension.
             requests.push_back(submit(5));
             requests.push_back(submit(2));
             requests.push_back(submit(2));
@@ -4237,6 +4251,11 @@ int run_retained_save_deferral(Frontend& frontend, RetainedSaveProgram::Case tes
                                   result.finish_reason == FinishReason::OutputLimit,
                               "retained save: continuation did not finish with its exact output");
         }
+    }
+    if (test_case == Case::SuspensionRefused) {
+        // The backed peers hold four and three pages when starting the suspension fails.
+        return failures + check(program.credit_after_refusal == 7,
+                                "KV pressure: failed suspension did not return growth credit");
     }
     failures += check(program.decode_while_pending && program.pending_lane_kept &&
                           !program.blocking_capture,
@@ -5200,6 +5219,8 @@ int main(int argc, char** argv) {
         failures += run_chunked_continuation(frontend, true, true);
         failures += run_retained_save_deferral(frontend, RetainedSaveProgram::Case::WindowGrowth);
         failures += run_retained_save_deferral(frontend, RetainedSaveProgram::Case::KvPressure);
+        failures +=
+            run_retained_save_deferral(frontend, RetainedSaveProgram::Case::SuspensionRefused);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
         failures += run_limited_recovery_policy(frontend);

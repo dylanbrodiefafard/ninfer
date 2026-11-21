@@ -2719,6 +2719,7 @@ private:
                     replacement_.reset();
                 }
                 growth_priority_ = 0;
+                restore_recipient_credit();
                 return false;
             }
             if (replacement) {
