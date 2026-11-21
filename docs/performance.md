@@ -5424,7 +5424,9 @@ it is not a fixed-width synthetic round loop. Startup/model load and initial pre
 
 The default uses the [per-batch K table](maintainer/qwen3.8-flash-next-plan.md#per-batch-speculation-table-2026-11-16)
 with request-local acceptance step-down, not timed arm exploration. Initial K is 3 at C1–2,
-2 at C3–5 and 1 at C6–8; draining a batch cannot raise a request's ceiling. This pass does
+2 at C3–5 and 1 at C6–8; this pass ran the policy that capped a request's ceiling at the
+batch table's arm for its lifetime (a request's ceiling now follows acceptance evidence alone, and
+the table caps only the executed width). This pass does
 not measure fixed-arm alternatives or establish an optimal-K guarantee.
 
 Example, in the builder container under the GPU queue lock:

@@ -731,12 +731,14 @@ The compact batch width is the maximum request policy window among rows eligible
 so a poor request does not lower another request's ceiling, and every eligible row drafts that
 full width: its padded columns would save only their routed-expert work (about 0.3 ms per column
 in a 35 ms high-fill C8 round), so a request's lower ceiling only votes for the width, and the
-round narrows to K0 only when every request's own root-cost check has stepped it down. Output clipping alone preserves proposal width. A published table
-choice caps the request for its remaining lifetime, so batch drain cannot raise its K. An
+round narrows to K0 only when every request's own root-cost check has stepped it down. Output
+clipping alone preserves proposal width. The request ceiling follows acceptance evidence alone:
+the batch table's arm caps only the width a round executes (the shared width is the widest vote
+within that cap), so a request drafts at the wider arm again when the batch drains. An
 acceptance step-down is not permanent: the lowered ceiling holds 256 published rounds, then the
-request probes its earlier ceiling (within the table cap) with fresh windows; a probe that steps
-down again doubles the next hold up to 4096 rounds, and one that survives as long as it waited
-restores the 256-round hold
+request probes its earlier ceiling with fresh windows; a probe that steps down again doubles
+the next hold up to 4096 rounds, and one that survives as long as it waited restores the
+256-round hold
 ([high-fill C8](#helper-placement-table-2026-11-20)). Fresh requests reset this policy; complete continuation transport
 preserves it for live suspension inside the 256-byte metadata block. Fixed K and forced-adaptive K bypass request-local step-down and retain exact
 same-width output equality; different K values already produce different greedy streams in the
@@ -872,8 +874,8 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
 - Request policy arrays cover K1..K7; `SpeculativeBatchPolicy` stores K1..K7 acceptance and root
   cost with a measured-arm mask per batch row. The table never selects, and step-down never
   references, an unmeasured arm (a compile-time check); an unmeasured arm runs only as a fixed or
-  forced arm. The request ceiling starts at seven; batch-size caps lower it for the request's
-  lifetime, and acceptance step-downs until a probe.
+  forced arm. The request ceiling starts at seven and is lowered only by acceptance
+  step-downs until a probe; the batch row's arm caps the executed width each round.
 
 **Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
 (`kExpertMailboxMaxTokens`), with round-width request DMA (all T rows) for every round of at least

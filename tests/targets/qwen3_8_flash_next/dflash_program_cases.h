@@ -124,7 +124,9 @@ void dflash_program_cases(const Inputs& inputs) {
                 const auto drain = program.decode_round(
                     std::span(lanes).subspan(1, 1), std::span(anchors).subspan(1, 1),
                     std::span(limits).subspan(1, 1), fn::RoundLogprobs::Skip);
-                require(drain.width == 3, "batch drain raised an existing request's ceiling");
+                // The batch-of-three table cap (K2) bounded the shared round only; the request's
+                // acceptance ceiling is untouched, so the lone request drafts the C1 table arm.
+                require(drain.width == 4, "a batch cap lowered the request's ceiling");
                 const std::array committed{drain.counts[0]};
                 anchors[1] = drain.tokens[static_cast<std::size_t>(committed[0] - 1)];
                 program.resolve_round(committed);
@@ -136,8 +138,9 @@ void dflash_program_cases(const Inputs& inputs) {
                     root.rounds_per_draft[2] == 1 && root.rounds_per_draft[1] == 1 &&
                     root.rounds_per_draft[0] == 1,
                 "a stepped-down row did not draft the shared width");
-        require(drafting.rounds_per_draft[2] == 2 && drafting.rounds_per_draft[1] == 1 &&
-                    drafting.rounds_per_draft[0] == 1,
+        // Lane 1 drafted K2 in the batch of three, K3 alone in the drain round, then K1 and K0.
+        require(drafting.rounds_per_draft[3] == 1 && drafting.rounds_per_draft[2] == 1 &&
+                    drafting.rounds_per_draft[1] == 1 && drafting.rounds_per_draft[0] == 1,
                 "request-local step-down changed the other row's arm history");
         for (const auto lane : lanes) { program.close_lane(lane); }
     }
