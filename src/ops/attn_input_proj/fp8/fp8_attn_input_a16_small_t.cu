@@ -1,7 +1,6 @@
 #include "ops/attn_input_proj/fp8/fp8_attn_input_plan.h"
 #include "ops/attn_input_proj/fp8/fp8_attn_input_output.cuh"
 
-#include "core/device.h"
 #include "ops/linear/fp8/fp8_a16_small_t_mma.cuh"
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_output.cuh"
@@ -25,16 +24,12 @@ void launch_tile(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
     constexpr int warps = Capacity <= 8 ? 16 : Capacity <= 24 ? 8 : 4;
     using Schedule      = Fp8A16SmallTMmaSchedule<warps, tile, warps == 16 ? 1 : 2>;
     static_assert((Geometry::kInputRows % Schedule::kGroupK) == 0);
-    constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const Fp8AttentionInputOutput output{
         static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
         static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data)};
-    fp8_a16_small_t_mma_kernel<Geometry, Capacity, Schedule, Fp8AttentionInputOutput, true>
-        <<<kBlocks, Schedule::kThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1]);
-    CUDA_CHECK(cudaGetLastError());
+    launch_fp8_a16_small_t_mma<Geometry, Capacity, Schedule, Fp8AttentionInputOutput, true>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1], stream);
 }
 
 template <std::size_t... Offsets>

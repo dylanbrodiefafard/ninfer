@@ -35,9 +35,18 @@ struct TeacherCriterion {
 //         mismatches 41/600; worst trajectory mean KL/gap .199701/.322806, 4/25 mismatches.
 //       FP32: KL .064409/.322893/2.023610; gap .140500/.721426/2.864170; mismatches 55/600;
 //         worst trajectory .271483/.373880, 7/25 mismatches.
-//   Panel 1, natural prompts (one set of four, 196 positions), across three arithmetic
-//     profiles: KL .001456/.007106/.032054; gap .017395/.081709/.226830; mismatches 3/196, at
-//     most 1/49 per lane; per-lane means .003201/.036605.
+//   Panel 1, natural prompts (one set of four, 196 positions), qualified on the RTX 5090 alone.
+//     The prompts are 35-39 tokens, so their prefill runs the [16384,2560] GDN input projection
+//     at 35-39 columns, whose route (64x64 GEMM or 40-column small-T MMA) sets the FP32
+//     K-reduction association. The B1 and B4 decode routes are the same under both profiles
+//     below, which differ only in the post-prefill states and hence in the B1 greedy
+//     trajectories the panel compares.
+//       64x64 GEMM prefill association (three profiles that differ only above 48 prefill
+//         tokens; identical results):
+//         KL .001456/.007106/.032054; gap .017395/.081709/.226830; mismatches 3/196, at most
+//         1/49 per lane; per-lane means .003201/.036605.
+//       Small-T MMA prefill association: KL .001639/.006436/.068282; gap .015735/.065315/
+//         .310341; mismatches 2/196, at most 1/49 per lane; per-lane means .001848/.021543.
 // The fixture executes only the resident Ops.
 constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
     {.mean_kl               = .13,
@@ -50,12 +59,12 @@ constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
      .trajectory_mean_kl    = .55,
      .trajectory_mean_gap   = .75,
      .trajectory_mismatches = 14},
-    {.mean_kl               = .003,
+    {.mean_kl               = .0033,
      .p95_kl                = .015,
-     .maximum_kl            = .065,
+     .maximum_kl            = .14,
      .mean_gap              = .035,
      .p95_gap               = .17,
-     .maximum_gap           = .46,
+     .maximum_gap           = .63,
      .mismatches            = 6,
      .trajectory_mean_kl    = .0065,
      .trajectory_mean_gap   = .075,

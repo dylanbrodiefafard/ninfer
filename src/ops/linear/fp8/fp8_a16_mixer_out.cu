@@ -59,18 +59,16 @@ constexpr auto make_simt_launchers(std::index_sequence<Offsets...>) {
 constexpr auto kSimtLaunchers = make_simt_launchers(
     std::make_index_sequence<kFp8LinearSmallTMax<Geometry> - kFp8FirstSmallT + 1>{});
 
-// One CTA per 16 output rows; the kernel masks the columns of the tile beyond T.
+// 160 CTAs, one per 16 output rows; columns beyond T are masked. Two K staging slots use
+// 48/64/40/56 KiB at tile widths 16/24/32/48, respectively. The 24- and 48-column tiles
+// opt into dynamic shared memory; K partitions and FP32 reduction are unchanged.
 template <int TileTokens>
 void launch_small_mma(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     using Schedule =
         typename Fp8FlashNextA16SmallTMmaProductionSchedule<Geometry, TileTokens>::Type;
-    fp8_a16_small_t_mma_kernel<Geometry, TileTokens, Schedule, Fp8ContiguousOutput, true,
-                               TileTokens == 16>
-        <<<Geometry::kOutputRows / Schedule::kRowsPerCta, Schedule::kThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), contiguous_output(out), x.ne[1]);
-    CUDA_CHECK(cudaGetLastError());
+    launch_fp8_a16_small_t_mma<Geometry, TileTokens, Schedule, Fp8ContiguousOutput, true, true>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const __nv_bfloat16*>(weight.scales), contiguous_output(out), x.ne[1], stream);
 }
 
 template <class Schedule, bool FullTokens>
@@ -107,11 +105,10 @@ void launch_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_
 
 } // namespace
 
-// Width tiers measured on the RTX 5090 with cold weights. N=2560 gives few output-row CTAs, so the
-// K-serial MMA and GEMM mainloops are latency-bound below a few hundred columns: the T=1 GEMV and
-// the T=2..8 SIMT kernel stream the 15.7 MB matrix in the same time, the small-T MMA tiers hold
-// that time through 16 columns, and its 48-column tile (29 us) remains faster than the first GEMM
-// launch (48 us at T=49). The 32x64 GEMM tile leads through 384 columns and the 64x64 tile beyond.
+// At N=2560 the 160-CTA small-T grid occupies fewer than the 5090's 170 SMs. One token tile
+// retains a single weight pass; two K stages keep two groups of copies in flight and overlap
+// them with MMA.
+// The 32x64 GEMM tile serves T=49..384 and the 64x64 tile serves larger widths.
 void launch_fp8_flash_next_mixer_out(const Tensor& x, const Weight& weight, Tensor& out,
                                      cudaStream_t stream) {
     if (weight.n != Geometry::kOutputRows || weight.k != Geometry::kInputRows || x.ne[1] <= 0) {
