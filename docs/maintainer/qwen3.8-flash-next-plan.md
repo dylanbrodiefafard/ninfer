@@ -696,6 +696,18 @@ Every level lies inside its calibration interval and at or above the 27B control
 kernel changes caused no measurable retrieval regression. 128K is the weakest length at 1x6
 and 2x6 on this fixture set. Reports are in `out/sol/final-sweep/needle-results/`.
 
+### Lanes-bench measurement method
+
+`lanes-bench` times public Engine committed-token throughput after all initial prefills, including
+natural request drain. Use `--sampler p-less --temperature 1.5` (the benchmark and product
+sampling default) for representative speed and K calibration. Use `--seed S` to assign each
+zero-based request row `i` the fixed seed `S + i` (default base seed 0), independent of prompt
+offset. DFlash2 keeps its calibrated proposal temperature. Each JSON row and stderr summary
+reports sampler, target temperature and base seed. Use `--sampler greedy` (temperature 0) for
+exact regression comparisons at matched settings. Keep fixed-arm sweeps separate from adaptive
+policy measurements. The placement tables below were measured with greedy decoding, so their
+acceptance and best arms are not measurements of p-less performance.
+
 ### Per-batch speculation table (2026-11-16)
 
 The default policy uses a measured K table, capped by `--draft-tokens`, rather than timed

@@ -5404,14 +5404,21 @@ intervals or a universal speculation-speed claim.
 
 ### Public Engine lane workload
 
-The parity tool's `lanes-bench` uses only public Engine inference. Each startup concurrency C
-receives C distinct 4096-token prefixes from `out/flashnext/long_tokens.i32` and generates 512
-raw greedy tokens per request. KV capacity is automatic, with a 4610-token logical context per
-lane (4672 page-rounded tokens). The timed interval begins after all initial prefills and uses
-monotonic committed-decode counters through natural request drain. It measures 511×C tokens;
-it is not a fixed-width synthetic round loop. Startup/model load and initial prefill are excluded.
+The parity tool's `lanes-bench` uses only public Engine inference. Its representative speed
+workload is the product's p-less sampler (`--sampler p-less --temperature 1.5`, also the
+benchmark default). `--seed S` fixes the seed at `S + i` for zero-based request row `i` (base seed
+0 by default). DFlash2 uses its default proposal-temperature calibration. Use `--sampler greedy`
+for exact regression comparisons with the same configuration; it sets the target temperature to
+zero. The JSON rows and stderr summaries record the sampler, target temperature and base seed.
 
-| C | Product default, aggregate tok/s |
+The historical sweep below used C distinct 4096-token prefixes from `out/flashnext/long_tokens.i32`
+and 512 raw **greedy** tokens per request. KV capacity was automatic, with a 4610-token logical
+context per lane (4672 page-rounded tokens). The timed interval begins after all initial prefills
+and uses monotonic committed-decode counters through natural request drain. This sweep measured
+511×C tokens; it is not a fixed-width synthetic round loop. Startup/model load and initial prefill
+are excluded. These rates do not measure p-less acceptance or throughput.
+
+| C | Adaptive DFlash2, greedy aggregate tok/s |
 |---:|---:|
 | 1 | 195.25 |
 | 2 | 273.42 |
@@ -5429,19 +5436,22 @@ batch table's arm for its lifetime (a request's ceiling now follows acceptance e
 the table caps only the executed width). This pass does
 not measure fixed-arm alternatives or establish an optimal-K guarantee.
 
-Example, in the builder container under the GPU queue lock:
+Example for the historical greedy workload using a current parity build, in the builder
+container under the GPU queue lock. For representative speed, replace `--sampler greedy`
+with `--sampler p-less --temperature 1.5`.
 
 ```bash
-/build/sol-final/src/targets/qwen3_8_flash_next/ninfer_qwen3_8_flash_next_parity \
+PARITY_BUILD=/build/bench-pless  # set to the current build with the parity target
+"$PARITY_BUILD/src/targets/qwen3_8_flash_next/ninfer_qwen3_8_flash_next_parity" \
   --artifact models/qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer \
   --ngram-table /ai/qwen3.8-flash-next-ngram/ngram_table.int8.bin \
   --tokens out/flashnext/long_tokens.i32 --mode lanes-bench \
   --prompt-lengths 4096 --decode 512 --chunk 4096 --super-chunk 16384 \
   --lanes 1,2,3,4,5,6,7,8 --spec dflash --draft-tokens 3 --adaptive-draft \
-  --kv-format nvfp4 --out out/sol/final-sweep/lanes
+  --sampler greedy --seed 0 --kv-format nvfp4 --out out/flashnext/lanes-greedy
 ```
 
-The report is `out/sol/final-sweep/lanes/lanes_bench.json`; token dumps are request-major I32.
+The report is `out/flashnext/lanes-greedy/lanes_bench.json`; token dumps are request-major I32.
 Private cache, window and profiler knobs are not accepted by this production benchmark.
 
 ### HTTP workload and Strata reference
