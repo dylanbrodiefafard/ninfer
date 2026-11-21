@@ -2149,11 +2149,22 @@ scales with configured widths and batches. The graphs capture stable table and f
 not the placement or pinned-pool addresses. Startup fills those tables and uploads the final
 masks after sizing P and H; no graph replays until the single expert record pass and warm start
 are complete. Flex slots still come only from idle whole KV extents and are counted once, in KV.
-Auto sizing leaves 128 MiB free after graph upload and allocation of the fixed pools, subject to
-whole-record rounding and unused capacity. Upload failures from exhausted VRAM and impossible
-budgets fail startup, with no reduced graph set or fallback. The primary-only Program retains
-its 1 GiB reserve with Forward planned before the cache, and the R9700 retains its own 1 GiB
-non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
+Auto sizing gives the fixed pools every free byte after graph upload except 128 MiB
+(`kHelperCudaHeadroomBytes`), rounded down to whole records. That headroom holds every later
+primary allocation: the device mappings of the pinned tail store and of the Engine's checkpoint
+and RAM-tier arenas, the KV disk tier's page staging (two pages by default), kernels outside the
+graphs that load on first launch (the whole sm_120a binary holds about 68 MB of code, of which the
+graphs have already loaded their own) and allocation granularity. Measurements under the former
+fixed 1 GiB reserve bound part of it: about 1068 MB was free before capture, so the tail store's
+mapping, the residency metadata and record rounding took about 6 MB, and the fixed-K7 eight-lane
+helper smoke (192 graphs) ran with about 181 MiB free after capture. Whether 128 MiB also holds
+the mapping of a large RAM tier is not yet measured; the helper graph-memory qualification records
+the free VRAM after Engine startup with one. P depends on the configured graph set, so helper runs
+that compare fixed draft arms or lane counts also compare slightly different P; the startup line
+`expert-helper primary-memory` reports both. Upload failures from exhausted VRAM and impossible
+budgets fail startup with `StartupMemoryError`, with no reduced graph set or fallback. The
+primary-only Program retains its 1 GiB reserve with Forward planned before the cache, and the
+R9700 retains its own 1 GiB non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
 
 **Invariants for the target.**
 - Every page id is in exactly one state: KV-free, KV-mapped, or cache extent.
@@ -2161,8 +2172,8 @@ non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-help
   pages (`qsa_state_append`, prefix copies).
 - The Flex return comes after the lane's block-table unmap and after every reader of those pages,
   on every stream.
-- Flex slot index F + S x x + j, with S slots per extent, names extent x counted from the lowest
-  page of the flex region. Pages are then reclaimed from the low end of the slot index first,
+- Flex slot index F + S x x + j, with S slots per extent and F the fixed slots of the F3 pool
+  view (0 with the helper), names extent x counted from the lowest page of the flex region. Pages are then reclaimed from the low end of the slot index first,
   while the warm start places the hottest records at the high end.
 - The transient window uses only fixed slots. `Forward::borrow_windows` already sizes its run from
   `slots.bytes`.

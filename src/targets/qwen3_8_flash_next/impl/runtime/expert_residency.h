@@ -206,22 +206,22 @@ inline constexpr std::int32_t kMirrorPrimaryWeight = 10;
  * reference_limit kExpertReferenceLimit, each pool's CLOCK range and the frequency state (counts
  * I32 [512,L], zeroed, halved every kFrequencyHalvingSlots x (admittable slots) lookups, below).
  *
- * The F3 pool has plan.slots[F3] fixed slots in its own allocation and, after them, one flex slot
- * per entry of flex_addresses (ops::MoeExpertSlotPool): device addresses of F3-record-sized,
- * 256-byte aligned, pairwise disjoint memory that another owner lends (KvExpertExtents, pages of
- * the shared QSA pool). The memory must be idle during construction and stay valid for this
- * object's lifetime; its owner borrows and returns the flex slots through the Ops. The NVFP4 pool
- * has fixed slots only.
+ * Without tiers the F3 pool has plan.slots[F3] fixed slots in its own allocation and, after them,
+ * one flex slot per entry of flex_addresses (ops::MoeExpertSlotPool): device addresses of
+ * F3-record-sized, 256-byte aligned, pairwise disjoint memory that another owner lends
+ * (KvExpertExtents, pages of the shared QSA pool). The memory must be idle during construction and
+ * stay valid for this object's lifetime; its owner borrows and returns the flex slots through the
+ * Ops. The NVFP4 pool has fixed slots only. With tiers the cache views hold no fixed slot (below).
  *
  * calib_counts is empty or holds one calibration routing count per expert, layer-major. Warm
  * start: each pool receives its codec's experts with nonzero count in descending count order
  * (ties to the lower layer-major index), as many as it has slots, fixed and flex. The hottest
  * takes the last slot (the highest flex slot, which KvExpertExtents takes back last) and the
  * coldest admitted one follows the empty slots. Every reference counter is 0 and each hand starts
- * at the first slot of its pool's CLOCK range (slot 0 without tiers), so CLOCK first reclaims empty
- * slots, then the coldest records. Without counts every slot starts empty and every
- * entry names the host record. The constructor copies the warm records on stream and synchronizes
- * it; it throws std::invalid_argument for invalid arguments and propagates CUDA failures.
+ * at slot 0, so CLOCK first reclaims empty slots, then the coldest records. Without counts every
+ * slot starts empty and every entry names the host record. The constructor (populate_tiers for
+ * a helper Program) copies the warm records on stream and synchronizes it; it throws
+ * std::invalid_argument for invalid arguments and propagates CUDA failures.
  *
  * With tiers, the pinned records P arrive in their fixed slots (tiers.pinned_pools). Only the
  * expert_table points at these slots; they have no owner or slot index in the cache view. CLOCK
@@ -256,9 +256,12 @@ inline constexpr std::int32_t kMirrorPrimaryWeight = 10;
  *
  * The mirror activity (ops::MoeMirrorState) makes a closed placement free once the last mirror
  * leaves: this object writes the placement entry, in stream order, whenever set_flex_held changes
- * it, and starts the slot count at the warm mirrors; the Ops keep the count. While both are zero
- * (a filled KV pool), the partition is the static split, admits run without their mirror steps
- * and no settled round requests a refill, so decode costs what it costs without mirrors.
+ * it, and starts the slot count at the warm mirrors; the Ops keep the count. It sets the pacing
+ * entry (ops::kMoeMirrorPaces) only when no record is admit-eligible: the cache's own lookups then
+ * never advance the halving period, so the counted decode mirror lookups do. While placement and
+ * count are zero (a filled KV pool), the partition is the static split, admits run without their
+ * mirror steps and no settled round requests a refill, so decode costs what it costs without
+ * mirrors.
  *
  * The frequency halving period counts the slots of the CLOCK ranges, which are the slots that can
  * hold admitted records (fixed and flex without tiers, flex with them). Without any, the period
@@ -277,8 +280,14 @@ public:
                     std::span<const std::uint64_t> calib_counts, cudaStream_t stream,
                     const ExpertTiers& tiers = {});
 
-    // Allocate the stable tiered cache views for capture, before P/H/T placement. Only flex
-    // slots participate in admission. No work may replay until populate_tiers returns.
+    // A helper Program's cache in two steps, so its graphs can be captured before P is sized. The
+    // constructor allocates every device view the graphs and Ops read (tables, flex owner and
+    // reference arrays, the 48-layer eligibility and mirror bitsets, the mirror activity), whose
+    // geometry depends only on the flex slots; no Op may use the cache until populate_tiers has
+    // returned. populate_tiers then adopts the filled pinned pools and writes the placement into
+    // those views, as the tiered constructor above does; tiers.helper must be `helper`, and the
+    // tiers must hold the full 48-layer eligibility and mirror domain. It throws std::logic_error
+    // when called twice or with a mismatched placement.
     ExpertResidency(ExpertHelper& helper, std::span<const std::uint64_t> flex_addresses);
     void populate_tiers(const ExpertHostStore& store, const ExpertSlotPlan& plan,
                         std::span<const std::uint64_t> calib_counts, cudaStream_t stream,

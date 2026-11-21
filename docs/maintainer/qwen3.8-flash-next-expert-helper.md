@@ -789,8 +789,9 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   two rings of FP32 local partials and hyper-connection write scales on the 5090.
 - **Memory.** The helper allocates at startup, inside the 1 GiB non-record reserve, the prefill
   workspace (about 281 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
-  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels
-  reserved before cache planning, and the pinned mailbox grows by the ring (about 81 MiB). The
+  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels,
+  which it allocates before graph capture and so before cache planning, and the pinned mailbox
+  grows by the ring (about 81 MiB). The
   startup line `expert-helper ... nonrecord=` reports the measured non-record total, with the
   prefill share in parentheses, so the reserve can be set from evidence.
 - **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
