@@ -259,11 +259,10 @@ mathematics in the target:
    compact columns: each CTA's leader acquires the sequence, only the first CTA's leader records
    failures, and every lane of a CTA issues all of its (up to five) 16-byte mapped loads before
    storing them, so the loads overlap their PCIe latency instead of serializing in 4 KiB steps.
-   `moe_expert_partial_join` scatters compact rows and computes
-   `BF16(local_fp32[t,c] + float(helper_bf16[compact(t),c]))`, widening the helper operand
-   exactly before the FP32 add and rounding once at this observable MoE boundary. There is no
-   intermediate local BF16 output/add or repeated system acquire by every
-   output lane. Then the existing `hyper_connection_inject` and DFlash feature capture run.
+   `hyper_connection_inject_joined` selects compact rows and computes
+   `BF16(local_fp32[t,c] + float(helper_bf16[compact(t),c]))`, widening the landed helper operand
+   exactly before the FP32 add and rounding once at the MoE boundary. It keeps the rounded sum
+   in registers while injecting into the four residual streams. DFlash feature capture follows.
    Waiting after local work overlaps all of its resident, deferred and mapped-miss execution
    with the helper; no per-expert join and no global device synchronization.
 
@@ -503,8 +502,8 @@ holds only T: 50.289 GB minus the P pool and the helper bank, which is 6.1 GB at
 `--kv-capacity 800000` placement (P 13.7 GB, H 30.5 GB) and larger as KV capacity grows
 (P shrinks), plus the embedding, checkpoint slabs, RAM tier, OS and table page cache. Mirror
 refills add one reusable 2 MB pinned buffer, not a copy of the domain. Startup temporarily adds
-32 MiB of HIP staging and four 64 MiB read buffers; maximum exchange memory is about 34 MiB,
-plus small metadata. Preserve `EngineProgram::Impl`'s available-RAM check and
+32 MiB of HIP staging and four 64 MiB read buffers. The pinned exchange contains the decode
+rings (sized to their packet capacities) and the two-entry prefill ring (§11.2). Preserve `EngineProgram::Impl`'s available-RAM check and
 4 GiB floor, accounting for enabled-only allocations and configured RAM capacity. At C12 with
 DFlash, three continuation slots alone are ~5.69 GB. Do not infer safety from physical RAM
 minus experts or from phase 0's unloaded ~98 GiB availability. No whole-arena registration test
@@ -810,7 +809,8 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   is enqueued after the mixer and routing of s + 1, so the helper's work and both transfers overlap
   the 5090's work on the next sub-chunk; request k + 2 reuses entry k % 2 only after request k was
   collected. Only each layer's last sub-chunk waits for its round trip. The deferred join keeps
-  two rings of FP32 local partials and hyper-connection write scales on the 5090.
+  two prefill staging entries for FP32 local partials and hyper-connection write scales on the
+  5090, separate from the single whole-round decode local partial panel.
 - **Memory.** The helper allocates its prefill workspace and the activation, scale, route and
   BF16 result planes before measuring the reserve (together about 321 MiB at 4,096 tokens). These
   are reused at every context length. The 5090 adds about 111 MiB of prefill panels before its
@@ -1070,9 +1070,9 @@ rows; the second half is the rest. The two halves are skewed across layers. Half
 only half A's join of layer l - 1. The 5090 therefore runs in this order:
 
 1. A's join of layer l - 1.
-2. A's layer l through its local experts.
+2. A's layer l through its helper publish.
 3. B's join of layer l - 1.
-4. B's layer l.
+4. B's layer l through its helper publish, then layer l's local experts for both halves.
 
 The R9700 runs A(l), B(l), A(l+1) and so on back to back, while the 5090 runs the other half's
 layer.
@@ -1094,7 +1094,7 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
   (`ExpertHelper::split_capacity`).
 - The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
 - Both runtimes derive each ring's packet width (`expert_packet_tokens`), and headers carry it
-  (wire version 2). Both packets use mapped request transfers, even when the full round is 48
+  (wire version 3). Both packets use mapped request transfers, even when the full round is 48
   columns.
 - A split round completes when both rings' 48 responses are published.
 - The startup nonce exchange covers a split round.
@@ -1106,24 +1106,23 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
 - `Forward::enqueue_round_chunks` copies each half's lanes, slots, QSA positions, valid columns,
   PLE snapshot slots and axis-major rope positions into aligned per-half panels
   (`ExpertRoundPanels`). The QSA and route Ops require 16-byte-aligned bases.
-- Each half has its own compact, partial and remote panels, and its own MoE write scale, which
-  must survive the other half's mixer.
-- `moe` stops after the cache commit. `moe_join_round` acquires, joins and injects.
+- Each half has its own compact and remote panels and its own MoE write scale. The two halves
+  occupy disjoint slices of the layer's MoE activation, route and FP32 local partial panels.
+- A returns after publishing. B publishes, admits the whole round's IDs under the whole round's
+  row count, and runs a single local expert Op for both halves before the next acquire. Shared
+  records can be grouped together, but token sums stay separate. `moe_join_round` acquires,
+  joins and injects using its own slice of the local partial panel.
 - GDN records use the half's row offset.
-- The expert cache sees one call per layer, as in the unsplit round. The first half admits
-  nothing: its hits read their slots and its misses their mapped host records (the bytes an
-  admitted fill would copy), and it copies its routes into the round's ids panel
-  (`ExpertHelperCudaView::round_ids`). The second half admits the round's whole routed set from
-  that panel under the whole round's row count, then fills and commits. Route counts (and so the
-  route profiles behind `generate_expert_helper_profile.py`), lookup and miss counters, TinyLFU
-  frequencies and CLOCK transitions therefore equal the unsplit round's; no cache-state Op runs
-  between the two halves of a layer. The cost is a second PCIe read of each admitted miss the
-  first half routes (mapped by the first half, then copied by the fill).
+- The expert cache sees one admission and commit per layer, as in the unsplit round. Route
+  counts (and so the route profiles behind `generate_expert_helper_profile.py`), lookup and
+  miss counters, TinyLFU frequencies and CLOCK transitions therefore equal the unsplit round's.
+  Both halves use the fill deferral for newly admitted records.
 - Expert staging is off for halves; it is a residency overlay and changes no result.
 
 **Mirrors.** Each half's partition reads the layer's expert and host tables and writes its own
-routed local set (`ExpertRoundPanels::routed_local`), which its local partial reads. The first
-half admits nothing and no refill or reclaim runs inside a round, so both halves see the tables
+routed local set (`ExpertRoundPanels::routed_local`). The first half admits nothing and no refill
+or reclaim runs inside a round, so both masks agree; the combined local expert Op uses B's mask.
+Both halves see the tables
 the unsplit round's partition sees: a route a mirror makes local is computed on the 5090 and is
 absent from its half's packet, exactly as in the unsplit round, and a half whose routes are all
 local publishes a zero-job packet. The second half's admission receives the round's whole routed
@@ -1134,8 +1133,8 @@ only: it never waits on the mailbox stream, nor the mailbox on it), and the H2D 
 residency's refill stream writes a reserved slot that no round reads before a later boundary
 publishes it.
 
-**Numerics.** Each half computes exactly what a round of only its lanes computes. That differs
-from the unsplit round wherever an Op's route depends on T:
+**Numerics.** The grouped local expert call retains separate FP32 sums in lane order. The split
+round can differ from the unsplit round wherever the other Ops' routes depend on T:
 - QSA selected attention's split-KV partition (every width);
 - the FP8 GDN-input and mixer-output tiers and the hyper-connection read's tiers;
 - the R9700 Op's per-expert WMMA/SIMT choice, which depends on route entry counts.

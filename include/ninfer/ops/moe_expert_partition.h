@@ -10,8 +10,8 @@ namespace ninfer::ops {
 // The RTX 5090 ends of the Qwen3.8-Flash-Next expert-helper split
 // (docs/maintainer/qwen3.8-flash-next-expert-helper.md, "Layer dataflow"): moe_expert_partition
 // packs the tokens with helper-owned routes for the R9700, moe_experts_local_partial
-// (ninfer/ops/moe_experts.h) computes the local share, and moe_expert_partial_join adds the
-// helper's FP32 partials and rounds the MoE output once. Prefill has its own pair,
+// (ninfer/ops/moe_experts.h) computes the local share, and hyper_connection_inject_joined adds
+// the helper's FP32 partials before injecting the BF16 MoE output. Prefill has its own pair,
 // moe_expert_prefill_routes and moe_expert_prefill_join, without compaction.
 //
 // Both Ops use a per-layer local-expert bitset local_experts: I32 [16] holding U32 bit patterns,
@@ -86,29 +86,6 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
                           cudaStream_t stream);
 
 /**
- * Op: moe_expert_partial_join
- *
- *   y[:,t] = BF16(partial[:,t] + float(helper[:,compact_map[t]]))  when compact_map[t] >= 0
- *   y[:,t] = BF16(partial[:,t])                               otherwise
- *
- * where helper values are widened exactly to FP32, the sum is one FP32 addition, and the join
- * rounds its output once to BF16 (nearest even). A token that does not participate reads no
- * helper row, so a round with N = 0 never reads helper.
- *
- * Shapes: partial FP32 [2560,T]; compact_map I32 [T] from moe_expert_partition of the same T
- * (values in [-1, N)); helper BF16 [2560,C] with C >= T, whose columns [0,N) hold the helper's
- * outputs (other columns are not read); y BF16 [2560,T]; 1 <= T <= kMoeHelperMaxTokens. All are
- * contiguous and 16-byte aligned; y is disjoint from every input. A compact_map value outside
- * [-1, C) is a precondition violation (it is clamped into [-1, C), so the Op still reads only
- * documented buffers).
- *
- * Execution: asynchronous on `stream`, no workspace, graph-capturable. Invalid shapes, dtypes,
- * alignment or aliasing throw std::invalid_argument before any work is queued.
- */
-void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, const Tensor& helper,
-                             Tensor& y, cudaStream_t stream);
-
-/**
  * Op: moe_expert_prefill_routes
  *
  * The helper's route entries of a prefill sub-chunk, for every token (a sub-chunk sends all of
@@ -144,9 +121,8 @@ void moe_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_wei
  * BF16 partial, rounded once to BF16. A token without helper-owned routes has an all-zero helper
  * row (moe_helper_experts writes exact zeros for it), so it equals BF16(partial). The BF16 helper
  * partial is the prefill return's declared implementation profile (one extra BF16 rounding of the
- * helper's FP32 sum before this addition). As in moe_expert_partial_join, the sum is one FP32
- * addition and BF16 rounds to nearest even, so the result is exact for given operands and its
- * oracle is exact.
+ * helper's FP32 sum before this addition). The sum is one FP32 addition and BF16 rounds to
+ * nearest even, so the result is exact for given operands and its oracle is exact.
  *
  * Shapes: partial FP32 [2560,T]; helper BF16 [2560,T]; y BF16 [2560,T]; 1 <= T <= kMoeMaxTokens.
  * All are contiguous and 16-byte aligned; y is disjoint from both inputs. Asynchronous on

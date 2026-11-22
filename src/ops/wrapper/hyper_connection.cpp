@@ -3,6 +3,8 @@
 // Host-compiled; never includes the kernel header.
 #include "ninfer/ops/hyper_connection.h"
 
+#include "ninfer/ops/moe_helper_contract.h"
+
 #include "ops/launcher/hyper_connection.h"
 #include "ops/linear/fp8/fp8_format.h"
 
@@ -224,6 +226,39 @@ void hyper_connection_inject(const Tensor& residual, const Tensor& block_output,
     detail::hyper_connection_inject_launch(
         bf16_data(residual), bf16_data(block_output), static_cast<const float*>(write_scale.data),
         static_cast<std::uint16_t*>(residual_out.data), tokens, stream);
+}
+
+void hyper_connection_inject_joined(const Tensor& residual, const Tensor& local,
+                                    const Tensor& compact_map, const Tensor& remote,
+                                    const Tensor& write_scale, Tensor& residual_out,
+                                    cudaStream_t stream) {
+    constexpr const char* kOp         = "hyper_connection_inject_joined";
+    const std::int32_t tokens         = residual.ne[2];
+    const std::int32_t remote_columns = remote.ne[1];
+    require(tokens >= 1 && tokens <= kMoeHelperMaxTokens, kOp, "invalid token count");
+    require(remote_columns >= tokens, kOp, "remote capacity must cover T");
+    require_tensor(residual, DType::BF16, kHyperConnectionHidden, kHyperConnectionStreams, tokens,
+                   kOp, "residual must be aligned contiguous BF16 [2560,4,T]");
+    require_tensor(residual_out, DType::BF16, kHyperConnectionHidden, kHyperConnectionStreams,
+                   tokens, kOp, "residual_out must be aligned contiguous BF16 [2560,4,T]");
+    require_tensor(local, DType::FP32, kHyperConnectionHidden, tokens, 1, kOp,
+                   "local must be aligned contiguous FP32 [2560,T]");
+    require_tensor(compact_map, DType::I32, tokens, 1, 1, kOp,
+                   "compact_map must be aligned contiguous I32 [T]");
+    require_tensor(remote, DType::BF16, kHyperConnectionHidden, remote_columns, 1, kOp,
+                   "remote must be aligned contiguous BF16 [2560,C]");
+    require_tensor(write_scale, DType::FP32, kHyperConnectionStreams, tokens, 1, kOp,
+                   "write_scale must be aligned contiguous FP32 [4,T]");
+    require(residual.data == residual_out.data || !overlaps(residual, residual_out), kOp,
+            "residual and residual_out must alias exactly or be disjoint");
+    for (const Tensor* input : {&local, &compact_map, &remote, &write_scale}) {
+        require(!overlaps(*input, residual_out), kOp, "output must be disjoint from operands");
+    }
+    detail::hyper_connection_inject_joined_launch(
+        bf16_data(residual), static_cast<const float*>(local.data),
+        static_cast<const std::int32_t*>(compact_map.data), bf16_data(remote),
+        static_cast<const float*>(write_scale.data), static_cast<std::uint16_t*>(residual_out.data),
+        tokens, remote_columns, stream);
 }
 
 } // namespace ninfer::ops

@@ -33,6 +33,8 @@ struct ExpertRoundPanels {
     // mirrors, that moe_expert_partition writes and moe_experts_local_partial reads (stream ordered
     // per layer and half).
     std::uint32_t* routed_local;
+    // Whole-round FP32 sums in token order. The split ring reads its slice from the primary
+    // ring's panel instead, so its own local_partial is null.
     float* local_partial;
     ExpertDecodeResult* remote_partial;
     std::uint16_t* compact_x;
@@ -59,10 +61,13 @@ struct ExpertHelperCudaView {
     // Indexed by ExpertDecodeRing; the split ring's panels exist only with HelperPipeline::Enabled
     // and at least one pipelined round shape.
     std::array<ExpertRoundPanels, 2> rounds;
-    // A pipelined round's routed ids I32 [10,C] over the round's C columns (null without a split
-    // ring): each half copies its layer's routes to its column offset, and the second half admits
-    // the whole round's routed set from them (Forward::moe), so the cache sees one call per layer.
+    // Pipelined round routes: I32 ids [10,C], FP32 weights [10,C], and FP32 shared scale [C]
+    // (null without a split ring). Each half writes its aligned slices in place; misaligned
+    // slices use aligned scratch and copy back. B admits the whole round's routed set once per
+    // layer and runs the combined local experts over both halves (Forward::moe).
     std::int32_t* round_ids;
+    float* round_weights;
+    float* round_shared_scale;
     // Layer-major U32[48,16] device bitsets. local_eligibility is P union T, the routes the 5090
     // always computes; admission_eligibility is the F3 records of T, the only records its cache
     // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped). The

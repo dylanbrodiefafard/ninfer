@@ -315,11 +315,13 @@ cross-device nonce before readiness; missing/unsupported devices, allocation, re
 exchange errors fail startup without CUDA-only fallback. Helper errors after launch poison the
 round/Engine rather than licensing results or retrying on CUDA.
 
-Host overhead includes 32 MiB upload staging (released after upload) and up to about 34 MiB of
-mailboxes. Helper memory is reported separately; its CUDA panels are already included in
+Host overhead includes 32 MiB upload staging (released after upload), the prefill mailbox ring
+(about 81 MiB for 4,096 columns), and decode mailboxes sized to the configured round and split
+capacities. Helper memory is reported separately; its CUDA panels are already included in
 workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
-5090. The local/remote FP32 join changes reduction association before the BF16 MoE boundary, and
-which experts run locally in decode and verification depends on the current mirrors, which
+5090. The helper rounds its FP32 sum to BF16 on export; the primary widens that value for the
+FP32 join and rounds the joined sum to BF16 before injection. The split changes reduction
+association. Which experts run locally in decode and verification depends on the mirrors, which
 earlier traffic places. Bitwise equivalence across modes is not promised, and with the helper a
 repeated greedy request can produce different output after earlier requests have changed the
 mirrors. Helper inference and speed qualification are pending; this flag is experimental, not a

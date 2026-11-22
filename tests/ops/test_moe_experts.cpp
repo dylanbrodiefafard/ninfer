@@ -9,6 +9,7 @@
 // its own criterion; the A8 profile is additionally checked against the same FP64 formula
 // evaluated on its represented activations (the host A8 codec of x and of the BF16 gated rows), a
 // supplementary control with the tight A16-like criterion.
+#include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/moe_expert_partition.h"
 #include "ninfer/ops/moe_experts.h"
@@ -995,7 +996,7 @@ std::string describe(const SplitCase& c) {
 }
 
 // moe_expert_partition over the layer's table columns (resident and host; equal columns mean no
-// mirror) and the static bitset, then moe_expert_partial_join of `partial` with the helper's share
+// mirror) and the static bitset, then join `partial` with the helper's share
 // given as the BF16 export of its oracle (for A8, of the represented-activation oracle) over the
 // complement of `routed`, the local set the partition must report: the routed_local bitset
 // exactly, and the joined y against the full oracle.
@@ -1047,8 +1048,7 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
                                 locality_words(routed));
     const std::vector<std::int32_t> map = from_device<std::int32_t>(compact_map.p, tokens);
     // Compact columns the join must not read hold NaN.
-    const auto poison = f32_to_bf16(std::numeric_limits<float>::quiet_NaN());
-    std::vector<std::uint16_t> helper(tokens * kHidden, poison);
+    std::vector<std::uint16_t> helper(tokens * kHidden, 0x7fc0U);
     std::vector<int> participants;
     for (int t = 0; t < c.tokens; ++t) {
         if (map[static_cast<std::size_t>(t)] >= 0) { participants.push_back(t); }
@@ -1069,22 +1069,62 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
         }
     }
     const DeviceBuffer helper_device = to_device(helper);
-    GuardedDeviceBuffer y(tokens * kHidden * sizeof(std::uint16_t));
+    constexpr auto streams           = ops::kHyperConnectionStreams;
+    constexpr auto flat              = kHidden * streams;
+    GuardedDeviceBuffer y(tokens * flat * sizeof(std::uint16_t));
+    std::mt19937 rng(c.seed + 17);
+    std::normal_distribution<float> normal(0.F, 0.25F);
+    std::uniform_real_distribution<float> offset(0.F, 0.125F);
+    std::vector<std::uint16_t> residual(tokens * flat);
+    for (auto& bits : residual) { bits = f32_to_bf16(normal(rng)); }
+    std::vector<float> scales(tokens * streams);
+    for (std::size_t t = 0; t < tokens; ++t) {
+        for (int s = 0; s < streams; ++s) {
+            scales[t * streams + static_cast<std::size_t>(s)] =
+                0.25F * static_cast<float>(s + 1) + offset(rng);
+        }
+    }
+    const auto r     = to_device(residual);
+    const auto scale = to_device(scales);
     y.fill(0xff);
     {
         const DeviceBuffer partial_device = to_device(partial);
         Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
         Tensor map_view(compact_map.p, DType::I32, {c.tokens});
         Tensor helper_view(helper_device.p, DType::BF16, {kHidden, c.tokens});
-        Tensor y_view(y.data(), DType::BF16, {kHidden, c.tokens});
-        ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, nullptr);
+        Tensor y_view(y.data(), DType::BF16, {kHidden, streams, c.tokens});
+        ops::hyper_connection_inject_joined(
+            Tensor(r.p, DType::BF16, {kHidden, streams, c.tokens}), partial_view, map_view,
+            helper_view, Tensor(scale.p, DType::FP32, {streams, c.tokens}), y_view, nullptr);
         cuda_synchronize();
     }
     std::vector<int> all(tokens);
     std::iota(all.begin(), all.end(), 0);
-    failures += verify_output(label + " joined", fixture, state, inputs,
-                              from_device<std::uint16_t>(y.data(), tokens * kHidden), all,
-                              c.profile, export_error);
+    // Check the accumulated result against the full expert oracle and separately check every
+    // injected word exactly, using the actual local partial and the independent remote partial.
+    std::vector<std::uint16_t> joined(tokens * kHidden);
+    std::vector<std::uint16_t> expected(tokens * flat);
+    for (std::size_t t = 0; t < tokens; ++t) {
+        const auto column = map[t];
+        for (std::size_t n = 0; n < kHidden; ++n) {
+            const auto j = t * kHidden + n;
+            float sum    = partial[j];
+            if (column >= 0) {
+                sum += bf16_to_f32(helper[static_cast<std::size_t>(column) * kHidden + n]);
+            }
+            joined[j] = f32_to_bf16(sum);
+            for (int i = 0; i < streams; ++i) {
+                const auto s = t * streams + static_cast<std::size_t>(i);
+                const auto k = s * kHidden + n;
+                expected[k]  = f32_to_bf16(
+                    std::fma(scales[s], bf16_to_f32(joined[j]), bf16_to_f32(residual[k])));
+            }
+        }
+    }
+    failures += verify_exact((label + " injected").c_str(),
+                             from_device<std::uint16_t>(y.data(), expected.size()), expected);
+    failures += verify_output(label + " joined", fixture, state, inputs, joined, all, c.profile,
+                              export_error);
     failures += y.verify_guards(label + " joined y");
     return failures;
 }
@@ -1361,6 +1401,8 @@ int run_full(const Fixture& fixture) {
         {4, Routing::Skewed, Locality::Random, true, -1, 203U},
         {12, Routing::Concentrated, Locality::Random, false, 6, 205U},
         {20, Routing::Distinct, Locality::None, false, -1, 207U},
+        {32, Routing::Skewed, Locality::Random, true, 6, 231U},
+        {36, Routing::Skewed, Locality::Random, true, 6, 233U},
         {48, Routing::Skewed, Locality::Random, true, 40, 209U},
         {48, Routing::Distinct, Locality::All, false, -1, 211U},
         {48, Routing::Skewed, Locality::Random, true, 40, 213U, MoeActivationProfile::A8},

@@ -118,42 +118,6 @@ __global__ void __launch_bounds__(kPartitionThreads) moe_expert_partition_kernel
     }
 }
 
-constexpr int kJoinThreads      = 128;
-constexpr int kJoinRowsPerBlock = kJoinThreads * 4;
-static_assert(kMoeHidden % kJoinRowsPerBlock == 0);
-
-// Grid (2560 / 512, T), block 128: thread i of block (b, t) adds rows 512 b + 4 i .. +3 of token
-// t's helper column (when it participates) to its local partial in FP32 and rounds each sum once
-// to BF16 (16-byte local loads, 8-byte remote loads, and 8-byte stores).
-__global__ void __launch_bounds__(kJoinThreads)
-    moe_expert_partial_join_kernel(const float* __restrict__ partial,
-                                   const std::int32_t* __restrict__ compact_map,
-                                   const std::uint16_t* __restrict__ helper, int helper_columns,
-                                   std::uint16_t* __restrict__ y) {
-    const int token = static_cast<int>(blockIdx.y);
-    const int row =
-        static_cast<int>(blockIdx.x) * kJoinRowsPerBlock + static_cast<int>(threadIdx.x) * 4;
-    float4 sum = load_vec<float4>(partial + static_cast<std::int64_t>(token) * kMoeHidden + row);
-    // A violation outside [-1, helper_columns) is clamped into it.
-    const int column = min(max(compact_map[token], -1), helper_columns - 1);
-    if (column >= 0) {
-        const auto offset = static_cast<std::int64_t>(column) * kMoeHidden + row;
-        const auto h      = load_vec<uint2>(helper + offset);
-        const auto remote =
-            make_float4(__uint_as_float(h.x << 16U), __uint_as_float(h.x & 0xffff0000U),
-                        __uint_as_float(h.y << 16U), __uint_as_float(h.y & 0xffff0000U));
-        sum.x += remote.x;
-        sum.y += remote.y;
-        sum.z += remote.z;
-        sum.w += remote.w;
-    }
-    const __nv_bfloat162 low  = __floats2bfloat162_rn(sum.x, sum.y);
-    const __nv_bfloat162 high = __floats2bfloat162_rn(sum.z, sum.w);
-    store_vec(y + static_cast<std::int64_t>(token) * kMoeHidden + row,
-              make_uint2(*reinterpret_cast<const unsigned*>(&low),
-                         *reinterpret_cast<const unsigned*>(&high)));
-}
-
 constexpr int kRoutesThreads = 256;
 
 // Grid ceil(10 T / 256), block 256: thread i owns entry i of the [10,T] route planes.
@@ -239,15 +203,6 @@ void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* exp
     moe_expert_partition_kernel<<<1, kPartitionThreads, 0, stream>>>(
         x, expert_ids, route_weights, local_experts, expert_ptr, host_ptr, mirror_slots,
         routed_local, compact_map, compact_count, compact_x, compact_ids, compact_weights, tokens);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void moe_expert_partial_join_launch(const float* partial, const std::int32_t* compact_map,
-                                    const std::uint16_t* helper, std::int32_t helper_columns,
-                                    std::uint16_t* y, std::int32_t tokens, cudaStream_t stream) {
-    const dim3 grid(kMoeHidden / kJoinRowsPerBlock, static_cast<unsigned>(tokens));
-    moe_expert_partial_join_kernel<<<grid, kJoinThreads, 0, stream>>>(partial, compact_map, helper,
-                                                                      helper_columns, y);
     CUDA_CHECK(cudaGetLastError());
 }
 

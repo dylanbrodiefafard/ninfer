@@ -729,9 +729,9 @@ private:
                         std::span<const std::int32_t> next_tokens, const ForwardObserver* observer);
     // enqueue_layers' 48 layers over `chunks`, between the window borrow and return. The two
     // halves of a pipelined round run skewed across layers (helper_round_split.h): each half's
-    // layer l follows its own layer-l-1 join, and the order is A's join of l-1, A's layer l through
-    // its local experts, B's join of l-1, B's layer l, so the 5090 runs one half's layer while the
-    // R9700 runs the other half's experts; both halves are joined after past_layer - 1.
+    // layer l follows its own layer-l-1 join. A publishes before B's previous-layer join;
+    // B then publishes, and the 5090 computes both halves' local experts before the next A join.
+    // Both halves are joined after past_layer - 1.
     void enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                             std::span<const std::int32_t> next_tokens,
                             const ForwardObserver* observer, std::int32_t first_layer = 0,
@@ -744,6 +744,7 @@ private:
                                                              HelperRoundSplit split);
     // The super-chunk residual's columns of `chunk`: BF16 [2560,4,T].
     [[nodiscard]] Tensor residual_columns(const SubChunk& chunk) const;
+    [[nodiscard]] Tensor block_input_columns(const SubChunk& chunk) const;
     void gdn_mixer(std::int32_t layer, const SubChunk& chunk);
     void qsa_mixer(std::int32_t layer, const SubChunk& chunk);
     void ple(const SubChunk& chunk);
