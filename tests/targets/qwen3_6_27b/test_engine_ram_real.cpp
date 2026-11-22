@@ -99,6 +99,7 @@ ninfer::EngineOptions ordinary_options(const char* artifact, std::uint32_t max_c
     options.kv_cache              = ninfer::KvCacheStorage::Int8Group64;
     options.enable_vision         = false;
     options.use_cuda_graph        = true;
+    options.speculative.backend   = ninfer::SpeculativeBackend::None;
     return options;
 }
 
@@ -1846,48 +1847,32 @@ int main(int argc, char** argv) {
         argc == 3 && std::string(argv[1]) == "--case" && std::string(argv[2]) == "planning";
     const bool capture_only = argc == 3 && std::string(argv[1]) == "--case" &&
                               std::string(argv[2]) == "capture-allocation";
-    if (capture_only) {
-        const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
-        if (artifact == nullptr || *artifact == '\0') { return 77; }
-        return exercise_capture_allocation_fallback(artifact);
-    }
-    if (argc != 1 && !fallback_only && !planning_only) {
+    if (argc != 1 && !fallback_only && !planning_only && !capture_only) {
         std::cerr << "usage: " << argv[0] << " [--case fallback|planning|capture-allocation]\n";
         return 2;
     }
-    const auto run = [fallback_only, planning_only](const char* artifact) {
-        return planning_only   ? exercise_restore_allocation_fallback(artifact, false, true)
-               : fallback_only ? exercise_restore_allocation_fallback(artifact)
-                               : exercise_artifact(artifact);
-    };
-    const char* nvfp4  = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    const char* dflash = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
-    if ((nvfp4 == nullptr || *nvfp4 == '\0') && (dflash == nullptr || *dflash == '\0')) {
-        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_WEIGHTS or "
-                     "NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS to a qwen3.8-27b .ninfer\n";
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
-    if (nvfp4 != nullptr && *nvfp4 != '\0') {
-        if (const int result = run(nvfp4); result != 0) { return result; }
-    }
-    if (dflash != nullptr && *dflash != '\0') {
-        if (!planning_only && !fallback_only) {
-            if (const int result = exercise_capture_allocation_fallback(dflash); result != 0) {
-                return result;
-            }
-            if (const int result = exercise_closed_turn_cut(dflash, true); result != 0) {
-                return result;
-            }
-        }
-        if (const int result = exercise_restore_allocation_fallback(dflash, true, planning_only);
+    if (capture_only) { return exercise_capture_allocation_fallback(artifact); }
+    if (planning_only || fallback_only) {
+        if (const int result = exercise_restore_allocation_fallback(artifact, false, planning_only);
             result != 0) {
             return result;
         }
-        if (!planning_only && !fallback_only) {
-            if (const int result = exercise_restore_allocation_fallback(dflash, true, true);
-                result != 0) {
-                return result;
-            }
+        return exercise_restore_allocation_fallback(artifact, true, planning_only);
+    }
+    if (const int result = exercise_artifact(artifact); result != 0) { return result; }
+    if (const int result = exercise_capture_allocation_fallback(artifact); result != 0) {
+        return result;
+    }
+    if (const int result = exercise_closed_turn_cut(artifact, true); result != 0) { return result; }
+    for (bool planning : {false, true}) {
+        if (const int result = exercise_restore_allocation_fallback(artifact, true, planning);
+            result != 0) {
+            return result;
         }
     }
     std::cout << "ok\n";

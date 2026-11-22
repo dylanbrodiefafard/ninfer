@@ -121,6 +121,7 @@ ninfer::EngineOptions disk_options(const char* artifact, const std::filesystem::
     options.enable_vision          = false;
     options.use_cuda_graph         = true;
     options.pending_timeout_ms     = 120000;
+    options.speculative.backend    = ninfer::SpeculativeBackend::None;
     return options;
 }
 
@@ -1995,52 +1996,35 @@ int main(int argc, char** argv) {
         return fail(
             "usage: disk_real [--case corrupt|metadata|event|dflash|suffix|checkpoint-heads]");
     }
-    const char* nvfp4  = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    const char* dflash = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
-    if (heads_only) {
-        if (dflash == nullptr || *dflash == '\0') { return 77; }
-        return exercise_disk_checkpoint_heads(dflash);
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
+        return 77;
     }
+    if (heads_only) { return exercise_disk_checkpoint_heads(artifact); }
     if (dflash_only) {
-        if (dflash == nullptr || *dflash == '\0') { return 77; }
-        const int result = exercise_dflash_three_tier(dflash);
+        const int result = exercise_dflash_three_tier(artifact);
         if (result == 0) { std::cout << "ok DFlash disk restore and continuation\n"; }
         return result;
     }
-    if ((nvfp4 == nullptr || *nvfp4 == '\0') && (dflash == nullptr || *dflash == '\0')) {
-        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_WEIGHTS or "
-                     "NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
-        return 77;
-    }
-    if (nvfp4 != nullptr && *nvfp4 != '\0') {
-        if (const int result = (suffix_only     ? exercise_suffix_prefill(nvfp4)
-                                : event_only    ? exercise_corrupt_restore_falls_back(
-                                                      nvfp4, false, RestoreFault::CopyEvent)
-                                : metadata_only ? exercise_disk_metadata_fallback(nvfp4)
-                                : corrupt_only  ? exercise_corrupt_restore_falls_back(nvfp4)
-                                                : exercise_artifact(nvfp4));
-            result != 0) {
+    if (suffix_only) { return exercise_suffix_prefill(artifact); }
+    if (corrupt_only || metadata_only || event_only) {
+        for (bool dflash : {false, true}) {
+            const int result =
+                metadata_only
+                    ? exercise_disk_metadata_fallback(artifact, dflash)
+                    : exercise_corrupt_restore_falls_back(artifact, dflash,
+                                                          event_only ? RestoreFault::CopyEvent
+                                                                     : RestoreFault::CorruptPage);
+            if (result != 0) { return result; }
+        }
+    } else {
+        // The main suite already exercises ordinary disk behavior on this artifact.
+        if (const int result = exercise_artifact(artifact); result != 0) { return result; }
+        if (const int result = exercise_corrupt_restore_falls_back(artifact, true); result != 0) {
             return result;
         }
-    }
-    if (dflash != nullptr && *dflash != '\0' &&
-        (nvfp4 == nullptr || *nvfp4 == '\0' || std::string(dflash) != nvfp4)) {
-        if (const int result = (suffix_only     ? exercise_suffix_prefill(dflash)
-                                : event_only    ? exercise_corrupt_restore_falls_back(
-                                                      dflash, true, RestoreFault::CopyEvent)
-                                : metadata_only ? exercise_disk_metadata_fallback(dflash, true)
-                                : corrupt_only  ? exercise_corrupt_restore_falls_back(dflash, true)
-                                                : exercise_artifact(dflash));
-            result != 0) {
-            return result;
-        }
-    }
-    if (!corrupt_only && !metadata_only && !event_only && !suffix_only && dflash != nullptr &&
-        *dflash != '\0') {
-        if (const int result = exercise_corrupt_restore_falls_back(dflash, true); result != 0) {
-            return result;
-        }
-        if (const int result = exercise_disk_checkpoint_heads(dflash); result != 0) {
+        if (const int result = exercise_disk_checkpoint_heads(artifact); result != 0) {
             return result;
         }
     }

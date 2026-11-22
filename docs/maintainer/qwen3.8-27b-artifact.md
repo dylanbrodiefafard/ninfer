@@ -700,8 +700,8 @@ kernels read it through its unified device address. The load summary reports it 
 `mapped_host_bytes`; the freed VRAM goes to the automatic KV pool. `text/output_head` stays in VRAM.
 
 The opt-in live Engine tests (for example `ninfer_qwen3_6_27b_prefix_real_test` and
-`ninfer_qwen3_6_27b_ram_real_test`) load this identity from `NINFER_QWEN3_8_27B_NVFP4_WEIGHTS`,
-the path to `qwen3_8_27b_nvfp4.ninfer`.
+`ninfer_qwen3_6_27b_ram_real_test`) load this identity from the NVFP4+DFlash2 artifact named
+by `NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS`. Ordinary cases explicitly disable speculation.
 
 `ninfer_qwen3_8_27b_dflash_real_test` loads a reconverted NVFP4+DFlash2 file from
 `NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS`. Sequential C=1 DFlash tokens are saved and used

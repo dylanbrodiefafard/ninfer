@@ -366,7 +366,7 @@ set_tests_properties(ninfer_qwen3_6_27b_disk_real_test PROPERTIES SKIP_RETURN_CO
 add_test(NAME ninfer_qwen3_6_27b_disk_metadata_real_test
   COMMAND ninfer_qwen3_6_27b_disk_real_test --case metadata)
 set_tests_properties(ninfer_qwen3_6_27b_disk_metadata_real_test PROPERTIES
-  SKIP_RETURN_CODE 77 TIMEOUT 900)
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_qwen3_8_27b_cache_write_real_test
   SOURCES targets/qwen3_6_27b/test_engine_cache_write_real.cpp
   LIBRARIES ninfer_engine)
@@ -411,7 +411,6 @@ target_include_directories(ninfer_qwen3_8_27b_verify_score_real_test PRIVATE
 set_tests_properties(ninfer_qwen3_8_27b_verify_score_real_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_6_27b_load_plan_test
   SOURCES targets/qwen3_6_27b/test_load_plan.cpp
-  NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine)
 target_include_directories(ninfer_qwen3_6_27b_load_plan_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export

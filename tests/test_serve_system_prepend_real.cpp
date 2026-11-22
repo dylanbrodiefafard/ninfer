@@ -271,14 +271,14 @@ int exercise_ram_artifact(const char* artifact) {
 } // namespace
 
 int main() {
-    const char* nvfp4 = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    if (nvfp4 == nullptr || *nvfp4 == '\0') {
-        std::cout << "skip: NINFER_QWEN3_8_27B_NVFP4_WEIGHTS is not set\n";
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
     int failures = 0;
-    failures += exercise_artifact(nvfp4);
-    failures += exercise_ram_artifact(nvfp4);
+    failures += exercise_artifact(artifact);
+    failures += exercise_ram_artifact(artifact);
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

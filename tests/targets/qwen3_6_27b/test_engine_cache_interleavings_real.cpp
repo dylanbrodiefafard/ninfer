@@ -275,16 +275,11 @@ int main(int argc, char** argv) {
         std::cerr << "usage: cache_interleavings_real [--backend ordinary|dflash]\n";
         return 1;
     }
-    const auto backend = selected == "dflash" ? ninfer::SpeculativeBackend::DFlash
-                                              : ninfer::SpeculativeBackend::None;
-    const char* artifact =
-        std::getenv(selected == "dflash" ? "NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS"
-                                         : "NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
+    const auto backend   = selected == "dflash" ? ninfer::SpeculativeBackend::DFlash
+                                                : ninfer::SpeculativeBackend::None;
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
     if (artifact == nullptr || *artifact == '\0') {
-        std::cout << "skip: set "
-                  << (selected == "dflash" ? "NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS"
-                                           : "NINFER_QWEN3_8_27B_NVFP4_WEIGHTS")
-                  << " to the Qwen3.8 NVFP4 artifact with the selected backend\n";
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
     try {

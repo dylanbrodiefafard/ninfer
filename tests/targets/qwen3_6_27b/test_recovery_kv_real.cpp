@@ -791,22 +791,14 @@ int main(int argc, char** argv) {
     const bool live_only =
         allocation_case || (argc == 2 && std::string(argv[1]) == "--live-continuation");
     if (argc != 1 && !forks_only && !live_only) { return 1; }
-    const char* nvfp4                  = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    const char* dflash                 = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
-    const char* artifact               = nullptr;
-    ninfer::SpeculativeBackend backend = ninfer::SpeculativeBackend::None;
-    if (dflash != nullptr && *dflash != '\0') {
-        artifact = dflash;
-        backend  = ninfer::SpeculativeBackend::DFlash;
-    } else if (nvfp4 != nullptr && *nvfp4 != '\0') {
-        artifact = nvfp4;
-    } else {
-        std::cout << "skip: set a supported base or DFlash artifact environment variable\n";
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
     try {
-        if (live_only) { exercise(artifact, ninfer::SpeculativeBackend::None, false, true, fault); }
-        exercise(artifact, backend, forks_only, live_only, fault);
+        exercise(artifact, ninfer::SpeculativeBackend::None, forks_only, live_only, fault);
+        exercise(artifact, ninfer::SpeculativeBackend::DFlash, forks_only, live_only, fault);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
