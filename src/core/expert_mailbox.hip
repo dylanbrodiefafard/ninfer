@@ -29,8 +29,8 @@ __device__ ExpertWireError failure_code(const ExpertWireFailure* failure) {
 }
 
 __device__ bool failed(const ExpertWireLines& view) {
-    return (failure_code(view.failure) != ExpertWireError::None) |
-           (failure_code(view.peer_failure) != ExpertWireError::None);
+    const auto own = failure_code(view.failure), peer = failure_code(view.peer_failure);
+    return own != ExpertWireError::None || peer != ExpertWireError::None;
 }
 
 __device__ void fail(const ExpertWireLines& view, ExpertDecodeRing ring, std::uint32_t layer,
