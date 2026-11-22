@@ -50,8 +50,7 @@ namespace ninfer::targets::qwen3_8_flash_next {
  * block table names it, and a KvLent extent's slots are never admitted or read through the tables.
  *
  * Ordering. Extent transitions run on the compute stream in call order. make_room settles the
- * one outstanding background refill through stream waits (ExpertResidency::join_refill: a queued
- * copy publishes its protected slot, a mirror reservation without a queued copy is released),
+ * one outstanding refill reservation without a host wait (ExpertResidency::join_refill),
  * then enqueues an extent's borrow before the caller maps its pages. The borrow follows every
  * reader of the evicted records and precedes every write of the pages as KV, on this stream and on
  * the copy stream after DeviceContext::order_copy_after_compute. No demand fill may be pending: the

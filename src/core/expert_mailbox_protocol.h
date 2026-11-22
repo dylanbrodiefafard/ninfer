@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace ninfer {
-inline constexpr std::uint32_t kExpertWireVersion   = 1;
+inline constexpr std::uint32_t kExpertWireVersion   = 2;
 inline constexpr std::uint32_t kExpertMailboxLayers = 48;
 // Packed columns of the widest round: twelve requests of eight DFlash2 chain columns.
 inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
@@ -48,6 +48,11 @@ expert_prefill_ticket(std::uint64_t round, std::uint32_t request) noexcept {
 }
 
 enum class ExpertWireStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3 };
+// The two decode rings. A decode round of T packed columns either sends each layer's request on
+// the primary ring alone (one packet of T columns), or splits its columns into a first packet of
+// F columns on the primary ring and a second of T - F columns on the split ring, the same layer's
+// slot in each.
+enum class ExpertDecodeRing : std::uint32_t { Primary = 0, Split = 1 };
 enum class ExpertWireError : std::uint32_t { None, Cancelled, Deadline, Protocol, Helper, Runtime };
 enum class ExpertWireSide : std::uint32_t { Cuda = 1, Hip = 2, Host = 3 };
 
@@ -58,6 +63,8 @@ enum class ExpertWireSide : std::uint32_t { Cuda = 1, Hip = 2, Host = 3 };
 // cancellation, and are retained across rounds.
 struct alignas(128) ExpertWireHeader {
     std::uint64_t sequence;
+    // A decode header's `tokens` is its packet's columns (expert_packet_tokens), a prefill
+    // header's the request's tokens; `compact_tokens` is the compact count N <= tokens.
     std::uint32_t version, layer, tokens, compact_tokens;
     ExpertWireStatus status;
     // Raw DMA exclusion, not a packet flag. Request: CUDA's writer-active sequence (0 idle).
@@ -66,21 +73,38 @@ struct alignas(128) ExpertWireHeader {
     std::uint64_t copy_guard;
 };
 
+// The round's ingress line. `tokens` is a decode round's packed columns T (a prefill round's
+// ring-entry capacity); `first_tokens` is F, the columns of the primary ring's packet of a round
+// split over both rings, or 0 for a round on the primary ring alone.
 struct alignas(128) ExpertWireControl {
     std::uint64_t sequence;
     std::uint32_t tokens;
-    std::uint32_t reserved;
+    std::uint32_t first_tokens;
 };
+
+// Columns of the packet `ring` carries in a decode round of `tokens` columns whose primary packet
+// has `first_tokens` (0: unsplit). Zero means the ring carries no packet in that round, so a
+// request or response on it can never match.
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_packet_tokens(ExpertDecodeRing ring, std::uint32_t tokens,
+                     std::uint32_t first_tokens) noexcept {
+    if (first_tokens == 0) { return ring == ExpertDecodeRing::Primary ? tokens : 0; }
+    if (first_tokens >= tokens) { return 0; }
+    return ring == ExpertDecodeRing::Primary ? first_tokens : tokens - first_tokens;
+}
 
 struct alignas(128) ExpertWireCancellation {
     std::uint64_t sequence;
 };
 
+// The first fatal record of a side. `ring` names the decode ring of the failing slot; prefill-ring
+// failures record Primary, which the round's kind tells apart.
 struct alignas(128) ExpertWireFailure {
     ExpertWireError code;
     ExpertWireSide side;
     std::uint64_t sequence;
     std::uint32_t layer;
+    ExpertDecodeRing ring;
 };
 
 static_assert(sizeof(ExpertWireHeader) == 128);
@@ -132,11 +156,13 @@ struct ExpertWireLines {
     ExpertWireFailure* peer_failure;
 };
 
-// Decode ring: one slot per layer. Passed by value to kernels, so it must stay below the kernel
-// argument limit; the prefill ring has its own view.
+// One decode ring: one slot per layer, each sized for `capacity` packet columns. Both rings share
+// the lines. Passed by value to kernels, so it must stay below the kernel argument limit; the
+// prefill ring has its own view.
 struct ExpertMailboxView : ExpertWireLines {
     ExpertMailboxSlot slots[kExpertMailboxLayers];
     std::uint32_t capacity;
+    ExpertDecodeRing ring;
 };
 
 // Prefill ring and its shared lines; capacity is the tokens per ring entry (0: no ring).

@@ -18,10 +18,10 @@ host holds only the tail T (§11.1, §11.3).
 Use CUDA-owned mapped pinned mailboxes registered with HIP, separate request/response cache
 lines, and system-scope release/acquire. **Prequeue a HIP graph containing all 48 layer programs
 before launching CUDA graph A**, rather than implementing another persistent expert engine.
-There is no CPU per-layer dispatch. Decode/verification rounds below T48 move their requests by
-vectorized mapped transfers and rounds of T≥48 by prequeued DMA; the helper Op writes every decode
-response in place in mapped memory. Prefill uses a separate host-enqueued DMA ring (§11.2). The
-helper is idle between rounds, not a permanently spinning controller.
+There is no CPU per-layer dispatch. Decode/verification packets below 48 columns use vectorized
+mapped transfers and packets of 48 columns or more use prequeued DMA. The helper Op writes every
+decode response in place in mapped memory. Prefill uses a separate host-enqueued DMA ring
+(§11.2). The helper is idle between rounds, not a permanently spinning controller.
 
 Evidence, all on this host, is the Strata study and phase reports under
 `out/sol/dual-gpu/{report,phase0-report,phase0b-report}.md`. Phase 0b supersedes phase 0's ~250 µs
@@ -54,7 +54,7 @@ expert-read kernel is not a useful compute cost model.
 |---|---|
 | Core | New `src/core/hip_device.{h,cpp}`, `expert_mailbox.{h,cpp,cu,hip}`: checked PCI selection, HIP device/stream/event/graph/device-buffer RAII; CUDA allocation/HIP registration and both aliases; bounded raw publish/acquire/copy/ack operations. No expert IDs, placement policy or model scheduling in core. |
 | Ops | The concurrent Op owner's HIP expert contract/implementation under `include/ninfer/ops/` and `src/ops/`; CUDA expert partition/pack, local partial and final join contracts in that same ownership boundary. Cache eligibility belongs to `moe_expert_cache`. No mathematical kernels in the target or core. |
-| Flash-Next Program | New `impl/runtime/expert_helper.{h,cpp}` and `expert_helper_profile.h`: placement, immutable helper banks, metadata upload, per-round 48-layer HIP graph construction/submission and lifecycle. `Program` owns it; `Forward` receives a non-owning view. `ExpertResidency` owns only the remaining CUDA cache. |
+| Flash-Next Program | New `impl/runtime/expert_helper.{h,cpp}` and `expert_helper_profile.h`: placement, immutable helper banks, metadata upload, per-round HIP graph construction/submission (one per round shape) and lifecycle. `Program` owns it; `Forward` receives a non-owning view. `ExpertResidency` owns only the remaining CUDA cache. |
 | EngineProgram | `impl/engine/engine_program.cpp::make_program_options`, startup diagnostics and request-error propagation. No HIP scheduling in `ConcurrentExecutor`, no helper lane state. |
 | Product | `include/ninfer/types.h::EngineOptions`, `apps/cli/{options.h,options.cpp,main.cpp}`, `src/serve/{serve_options.h,serve_options.cpp,generation_service.cpp}`: one startup option, forwarded to Engine. |
 
@@ -114,11 +114,20 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
 
 ### Deterministic algorithm
 
-1. In `Program::Program`, construct `State`, DFlash resources and `KvExpertExtents` as today.
-   Account for enabled-only CUDA helper buffers in `Forward::device_bytes` **before**
-   `program.cpp::slot_plan` subtracts future workspace and `kDeviceReserveBytes` from free VRAM.
-   Let F be the resulting two **fixed** pool capacities. Flex F3 addresses remain the existing
-   `extents_.flex_addresses()`; they are not guaranteed capacity when KV is fully reserved.
+1. Allocate `State`, DFlash, `KvExpertExtents`, the helper's CUDA link and the primary cache
+   tables and flex metadata. Construct `Forward`, then capture and upload its actual decode and
+   speculative graphs before allocating the fixed expert pools. Pinned records are not part of
+   the captured cache descriptor: kernels read their addresses through the expert table, which
+   is populated before any replay. From the 5090's free VRAM after upload, subtract 32 MiB of
+   runtime and allocation slack and the planned device mappings of the pinned host memory
+   registered later (2 MiB per GiB of each region, in 2 MiB units, plus 4 MiB): the Engine's
+   checkpoint slab and RAM tier, and the tail store of the resulting plan, iterated until the
+   reserve covers that plan's tail. Round to whole records as before. Let F be the resulting
+   two **fixed** pool capacities. An explicit fixed budget must also fit beside that reserve. A
+   graph allocation failure, an impossible fixed-cache budget or a registration that takes more
+   VRAM than its planned mapping raises `StartupMemoryError`.
+   The flex F3 addresses are still `extents_.flex_addresses()`; they are not guaranteed capacity
+   when KV is fully reserved. No part of the 5090 budget changes the helper's 1 GiB reserve.
 2. Use the existing 11% NVFP4 split to define a primary hot core P: for each codec take its F
    highest-count `(layer,expert)` pairs, ties by lower layer-major index, including zero-count
    pairs if necessary. Counts are global across layers, not equal per-layer quotas. Defining P
@@ -277,7 +286,8 @@ record is read through its mapped host address.
 ## 5. Mailbox, helper scheduling and failures
 
 Allocate one fixed-capacity slot per layer, sized for `Tmax = lanes × (DFlash ? K_c + 1 : 1)`
-(at most 96), not per physical request lane. Each slot has disjoint input/output payloads and 128-byte-separated
+(at most 96), not per physical request lane; pipelined rounds add a second ring of 48 slots
+(§12). Each slot has disjoint input/output payloads and 128-byte-separated
 producer/consumer header lines. CUDA is the only request writer; HIP is the only response writer.
 A separate host-written cancellation line is not a second writer to either sequence flag.
 Obtain CPU, CUDA and HIP aliases explicitly; a CUDA device pointer is not a HIP pointer.
@@ -288,17 +298,24 @@ export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
 the output is **10,240 FP32 bytes**. The original-token map stays in CUDA, so it is not transmitted.
-Headers contain protocol version, layer, T, N, execution status and a 64-bit round sequence.
+Headers contain protocol version, layer, the packet width (T for an unsplit round, the half's
+columns for a pipelined one: §12), N, execution status and a 64-bit round sequence.
 Qualify 64-bit system atomics on both devices in the startup protocol test; phase 0b's measured
 flag round trip alone does not establish this extended packet protocol. Aligned payloads use
-`uint4` transactions. At T96 all 48 payload slots total 71.2 MB plus headers, at T48 35.6 MB,
-at C1 K3 about 3.0 MB. These are small exchange allocations next to the pinned host store of
-the tail, not a second expert arena. Compact CUDA source panels add at most 499,712 device bytes
-(T96); they are not another host exchange allocation. Initialize backing storage once so
+`uint4` transactions. At T96 the primary ring's 48 payload slots total 71.2 MB plus headers, at
+T48 35.6 MB, at C1 K3 about 3.0 MB; the split ring adds 48 slots for the widest second half
+(`ExpertHelper::split_capacity`, at most 25 columns, about 18.6 MB; §12). These are small exchange
+allocations next to the pinned host store of the tail, not a second expert arena. The primary
+ring's compact CUDA source panels add at most 499,712 device bytes (T96). With a split ring the
+CUDA side adds the split ring's panel set, each ring's copy of the halves' round inputs and write
+scales, and the round's routed-id panel (`ExpertHelper::cuda_device_bytes`). None of them is a
+host exchange allocation. Initialize backing storage once so
 fixed-capacity DMA never reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HIP.
 
-For every round, target `ExpertHelper::begin_round(T)` launches a pre-instantiated HIP graph,
-serialized on one helper stream with reusable VRAM scratch: per layer L, one import kernel
+For every round, target `ExpertHelper::begin_round(rows, width, split)` launches the
+pre-instantiated HIP graph of the round's shape (T, and for a pipelined round the first half's
+columns), serialized on one helper stream with reusable VRAM scratch: per layer L and packet (one
+packet per layer, or two for a pipelined round, §12), one import kernel
 (the bounded wait/import of request L, which also stages response L's header and publication
 value) and the helper Op, which takes the imported ID and weight planes as they arrive and writes
 its FP32 rows directly into response L's mapped payload through the HIP alias. On the persistent
@@ -307,31 +324,31 @@ completion signal: its last workgroup to finish release-stores the round sequenc
 response sequence at system scope, so no kernel follows the Op on the response's critical path.
 Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the FP32 return, which
 takes no completion signal; a one-thread publish kernel queued after it writes back the device L2
-and release-stores the same sequence. For T<48 the import kernel copies populated request
-prefixes through the mapped aliases over ceil(T/4) CTAs, each copying four compact tokens'
-activation rows; at T≥48 (`kExpertMailboxDmaTokens`) one import CTA acquires the request and
-round-width H2D DMA of all T rows into VRAM staging follows it, matching the measured winning
-large-T route. Initialize VRAM DMA staging as well as host backing once. The response needs no
-copy at any T: on the persistent route the Op's epilogue stores spread over its workgroups and
-overlap its own compute (an export kernel copying the payload with one CTA cost 48 µs per layer at
-8-lane K1, T16); on the grouped route its combine kernel writes the mapped rows after the GEMMs.
+and release-stores the same sequence. For a packet of fewer than 48 columns, the import kernel
+copies populated request prefixes through the mapped aliases with one CTA per four columns,
+each copying up to four compact tokens' activation rows. At a packet width of 48 or greater
+(`kExpertMailboxDmaTokens`), one import CTA acquires the request, followed by H2D DMA of all the
+packet's rows into VRAM staging. Initialize VRAM DMA staging as well as host backing once.
+The response needs no copy: on the persistent route the Op's epilogue stores spread over its
+workgroups and overlap its own compute (a one-CTA export kernel cost 48 µs per layer at C8 K1,
+T16); on the grouped route its combine kernel writes the mapped rows after the GEMMs.
 The grouped route also rounds each per-route contribution to BF16 before the FP32 sum (its
 implementation profile in `moe_helper_experts.h`), so a request's verify partial in a round above
 48 columns is not bit-identical to the same columns in a narrower round; the return stays FP32.
-T21–47 remain on the mapped request path because no measured crossover is established there.
+Packets of 21–47 columns use mapped transfers because no measured crossover is established there.
 The Op consumes device N/job counts, so graph shape does not depend on host routing results.
 No device-side kernel launches, cross-runtime events, native uncancellable wait-value calls,
 per-layer CPU thread dispatch or GPU-wide resident-worker barriers.
 
 If N=0, CUDA publishes a sequence-stamped SKIP header only and casts its local FP32 partial
 directly to the BF16 MoE output: **no CUDA wait, remote output read or helper-vector add**. HIP consumes/acknowledges SKIP, zeroes job
-counts, and its Op kernels do no jobs. The mapped path transfers no token payload. Prequeued
-T≥48 request DMA nodes still move all T rows of the round width even for SKIP; do not claim device-conditional
-DMA or zero helper-side cost. Measure that queue overhead and the round-end drain explicitly.
+counts, and its Op kernels do no jobs. The mapped path transfers no token payload. For packets
+of 48 columns or more, prequeued DMA nodes still move all rows even for SKIP; the request DMA
+is not device-conditional. Measure that queue overhead and the round-end drain explicitly.
 Per-layer slots prevent consecutive skipped layers from overwriting unconsumed headers.
 Join the HIP completion event before reusing any slot for the next round, including an all-SKIP
-round; CUDA's skip alone does not grant host reuse. For sparse T≥48 traffic this fixed DMA route
-is a qualification risk, not permission to add a CPU dispatcher silently.
+round; CUDA's skip alone does not grant host reuse. For sparse DMA packets this fixed transfer
+cost is a qualification risk.
 
 Sequence equality, layer and shape checks reject stale/late responses; flags are not reset per
 layer or graph replay. Requests: write payload → writer system fences → group barrier → release
@@ -416,13 +433,16 @@ including their exception drains. After CUDA replay completion, check helper sta
 HIP before returning sampled rows or licensing speculative output. `Forward::~Forward` drains
 before its non-owning helper reference becomes invalid. `Program` member order constructs the
 helper after capacity/extents planning but before filtered `ExpertResidency` and `Forward`;
-destruction reverses that order. If construction is split to break planning dependencies, use
-one explicit startup layout value and one owning helper, not hidden allocations in Ops.
+destruction reverses that order. Construction is split in two: the helper constructor allocates
+the CUDA link (mailbox, panels and eligibility words) before Forward captures, and `place` plans
+the placement and allocates the HIP bank after capture. There is one owning helper and no hidden
+allocation in Ops.
 
 Mailbox aliases, ownership masks, helper banks, Op scratch, CUDA local/remote partial panels
-and ingress storage live at fixed addresses for the Program lifetime. Include their sizes in
-`Forward::device_bytes`, allocate routines and `Program::memory`; do not stash asynchronous
-buffers in temporary `WorkspaceArena` scopes. Capture one HIP executable per actually supported
+and ingress storage live at fixed addresses for the Program lifetime. The CUDA panels are
+allocated before capture, so the post-upload free VRAM that sizes the fixed pools already
+excludes them; `Forward::device_bytes` carries no helper term. Report their sizes in
+`Program::memory`, and do not stash asynchronous buffers in temporary `WorkspaceArena` scopes. Capture one HIP executable per actually supported
 T/shape/transport, shared where T and bank views coincide, outside CUDA capture. Contents and
 counts change; pointers and maximum extents do not. Ordinary cache mutation, flex borrow/return,
 KV frontiers, request-lane membership and K/B selection need **no recapture**. Device, ownership,
@@ -692,16 +712,16 @@ and mirrors of H. Mechanism:
   flex slots, so they stay mapped reads. Frequency counts, lookups and the hit counters therefore
   cover the F3 tail only; the global route profile is unchanged.
 - **Pinning.** Each P record takes the next fixed slot of its codec in ascending layer-major order
-  (`ExpertHelperPlacement::primary_slot`). Its slot has owner `kMoeCacheBorrowedSlot`, the state
-  admit treats as protected, for the Program's lifetime. Its `expert_table` entry names the slot
-  permanently, its `slot_index` is -1, and it is never in an Op's eligible domain, so the cache
-  invariant (table names the slot iff `slot_index >= 0`) holds for every record an Op examines.
-- **CLOCK range.** Each pool's `MoeExpertSlotPool::clock_first` is its fixed slot count, so admit's
-  CLOCK visits only the F3 flex slots and the NVFP4 pool admits nothing; the hands start there.
-  Without the range the hand would also sweep the roughly 9,000 pinned fixed slots, and when KV
-  takes every extent back a miss would spin K + 1 = 9 laps of the whole pool per layer call.
-  Admit gives up its remaining misses after one lap of its range in which every slot is protected,
+  (`ExpertHelperPlacement::primary_slot`). Only its `expert_table` entry names that address. It has
+  no CLOCK owner or reference state, its `slot_index` is -1, and it is outside every eligibility
+  domain. Thus the cache invariant (table names an admittable slot iff `slot_index >= 0`) holds
+  for every record an Op examines.
+- **CLOCK range.** The F3 pool view contains just the zero-based flex slots; the NVFP4 pool view
+  is empty. Admit gives up its remaining misses after one lap in which every slot is protected,
   so tail misses with all flex slots lent cost one pass over the flex slots and stay mapped reads.
+  Before replay, placement writes the final eligibility and mirror bitsets and the mirror pacing
+  flag into their stable device buffers. The flag preserves the rule that mirror lookups advance
+  the frequency halving period only when the admission domain is empty.
 - **Flex only.** T and mirrors share one F3 flex pool ranked by value at startup (compiled
   profile counts) and refill (live counts). The frequency halving period counts flex slots only
   (the longest period the Op accepts when there are none). Refill is off when neither T nor H has
@@ -783,8 +803,9 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   two rings of FP32 local partials and hyper-connection write scales on the 5090.
 - **Memory.** The helper allocates at startup, inside the 1 GiB non-record reserve, the prefill
   workspace (about 281 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
-  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels
-  reserved before cache planning, and the pinned mailbox grows by the ring (about 81 MiB). The
+  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels,
+  which it allocates before graph capture and so before cache planning, and the pinned mailbox
+  grows by the ring (about 81 MiB). The
   startup line `expert-helper ... nonrecord=` reports the measured non-record total, with the
   prefill share in parentheses, so the reserve can be set from evidence.
 - **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
@@ -873,7 +894,7 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
 
 - **Execution.** `moe_expert_partition` takes the layer's `expert_table` and `host_table` columns and
   makes every resident expert local: the round's local set is P union T union the resident mirrors.
-  It writes that set (`ExpertHelperCudaView::routed_local`), which `moe_experts_local_partial` reads,
+  It writes that set (`ExpertRoundPanels::routed_local`), which `moe_experts_local_partial` reads,
   so a mirrored route runs on the 5090 from the slot copy and is absent from the mailbox request.
   The tables are read on the device, so captured graphs need no recapture.
 - **Activity.** The cache's `ops::MoeMirrorState` carries, beside the domain, a device word pair
@@ -902,7 +923,8 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   outnumber tail lookups many times over (30 to 1 at high-fill C8), and pacing the halving by them
   would age the tail's TinyLFU counts that much faster and degrade its admission filter. With full
   coverage (T empty) nothing else advances the period, so there the mirror lookups pace it
-  (`MoeMirrorLookups::CountedPacing`).
+  (the activity's `kMoeMirrorPaces` entry, which placement sets, so a graph captured before
+  placement follows it).
   Placement is open whenever a helper bank can supply mirrors and the cache holds any flex
   slots. `moe_expert_cache_refill_select` ranks candidates by value: `W × count` for T and `count`
   for a mirror. A nonresident mirror still needs at least two counted lookups since the last
@@ -933,15 +955,14 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   1,996,800-byte host buffer registered with both runtimes. At a settled boundary it polls the
   HIP event and then queues the CUDA H2D to the reserved slot on a refill stream of the
   residency's own, so KV-tier transfers on the shared copy stream never delay it. Publication
-  follows the CUDA event, and no readback starts before the previous H2D out of the staging has
-  completed. New reservations cannot race either transfer, and no refill path waits on the host.
-  KV reclaim, prefill and scoring settle the one reservation with stream waits: a queued copy
-  (tail fill or mirror H2D) publishes after it, and a mirror whose H2D was never queued is
-  released (`moe_expert_cache_refill_release_mirror`: slot empty, mirror count less one), to be
-  reselected at a later boundary. Each readback has the 30 s decode-round deadline of the
-  mailbox watchdog; past it the helper is poisoned and execution fails rather than stalls. This
-  bounds staging and outstanding traffic on the helper link without a host copy of the mirror
-  domain.
+  follows the CUDA event. Before KV reclaim, prefill or scoring, a queued CUDA copy (tail fill
+  or mirror H2D) publishes after a stream wait. If a mirror's H2D was never queued, the
+  reservation is released without a host wait (`moe_expert_cache_refill_release_mirror`: slot
+  empty, mirror count less one). Any queued HIP D2H drains independently into the same staging
+  under its original 30 s deadline. Refill service polls that D2H even when it cannot start a
+  refill. A HIP error or a D2H still unfinished when polled at expiry poisons execution; a copy
+  found complete after a long prefill does not. A new D2H starts with a fresh deadline only
+  after the previous D2H and any H2D from the staging have completed.
   Mirror lookups are counted only while the mirrors are active (placement open or a mirror slot
   held), so with every flex extent lent nothing is spent on ranking candidates no slot can take;
   after placement reopens, a mirror again needs two counted lookups. Because placement stays open
@@ -964,9 +985,8 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   tokens) / 15,616 tokens per extent × 84 slots. With 1M tokens and 8 chats of 100K tokens (800K
   reserved) about 12 extents (about 1,000 slots) remain, fewer than T's 1,913 records. Eligible
   mirrors can still occupy those slots if their value wins; with no flex extents neither class
-  can occupy them. Fixed device memory is not used for mirrors: the fixed slots
-  already go to P, which is the better use of guaranteed memory (pinned, no copies), the 1 GiB
-  device reserve covers driver and fragmentation headroom, and the workspaces are live every round.
+  can occupy them. Fixed device memory goes to P, not to mirrors. The primary's graph allocations,
+  32 MiB runtime headroom and planned host-memory mappings are not part of that capacity.
   A smaller `--kv-capacity` is the user's lever: it moves memory into fixed slots, so into P.
 - **Prefill** keeps the static split: `moe_expert_prefill_routes` and the prefill local partial use
   `local_eligibility`, so mirrored records still run on the helper during prefill (it holds the
@@ -1027,3 +1047,102 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
 
 Package 8 precedes 9 (the loader needs the masks). Package 10 can proceed in parallel with 9.
 Idle-timeout eviction and background refill apply to both configurations.
+
+## 12. Lane-split pipelining of decode and verification rounds
+
+In the unsplit schedule, the R9700 waits while the 5090 runs each layer's mixer, router and
+publish. The 5090 then waits for the R9700's experts. The R9700 idles about a quarter of every
+layer (C8 K1 trace: 145 of 438 us), even though it is the critical side at every concurrency.
+
+**Schedule.** A pipelined round runs its lanes as two halves. The first half is the first `rows / 2`
+rows; the second half is the rest. The two halves are skewed across layers. Half A's layer l needs
+only half A's join of layer l - 1. The 5090 therefore runs in this order:
+
+1. A's join of layer l - 1.
+2. A's layer l through its local experts.
+3. B's join of layer l - 1.
+4. B's layer l.
+
+The R9700 runs A(l), B(l), A(l+1) and so on back to back, while the 5090 runs the other half's
+layer.
+Per-layer split-and-join, with both halves joined before the next layer, gains nothing. The 5090's
+per-call layer chain is almost all fixed cost (103/121/127 us at T 4/12/16), so it does not shrink
+with the half's width, and the R9700 gains only that difference minus its own per-call floor.
+
+**Policy.** `helper_round_split.h` admits a split only at `rows >= 7`, verify width per row
+`W >= 3` (`K >= 2`), and `T = rows × W <= 48`. In greedy 4K-prompt A/B with the helper and
+1M NVFP4 KV, splitting at the helper table's default K reduces round time by 9–14% at C7–C12.
+Below C7 the results are mixed: +2.3% at C3, −0.4% at C4, −3.9% at C5 and +0.4% at C6.
+Width-2 (K1) results range from −6.0% to +1.3% at C9–C12, so width-2 rounds stay unsplit.
+Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns the rule
+(`round_split`), and Forward asks it, so the CUDA graphs and the HIP graph agree.
+`ProgramOptions::helper_pipeline` disables it.
+
+**Wire.**
+- The split ring is a second ring of 48 decode slots, sized for the widest second half
+  (`ExpertHelper::split_capacity`).
+- The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
+- Both runtimes derive each ring's packet width (`expert_packet_tokens`), and headers carry it
+  (wire version 2). Both packets use mapped request transfers, even when the full round is 48
+  columns.
+- A split round completes when both rings' 48 responses are published.
+- The startup nonce exchange covers a split round.
+- The HIP graph of a pipelined shape (T, F) has 96 layer programs: import and Op of F columns on
+  the primary ring, then of T - F on the split ring. Both use the persistent route, and each
+  publishes its own response.
+
+**5090.**
+- `Forward::enqueue_round_chunks` copies each half's lanes, slots, QSA positions, valid columns,
+  PLE snapshot slots and axis-major rope positions into aligned per-half panels
+  (`ExpertRoundPanels`). The QSA and route Ops require 16-byte-aligned bases.
+- Each half has its own compact, partial and remote panels, and its own MoE write scale, which
+  must survive the other half's mixer.
+- `moe` stops after the cache commit. `moe_join_round` acquires, joins and injects.
+- GDN records use the half's row offset.
+- The expert cache sees one call per layer, as in the unsplit round. The first half admits
+  nothing: its hits read their slots and its misses their mapped host records (the bytes an
+  admitted fill would copy), and it copies its routes into the round's ids panel
+  (`ExpertHelperCudaView::round_ids`). The second half admits the round's whole routed set from
+  that panel under the whole round's row count, then fills and commits. Route counts (and so the
+  route profiles behind `generate_expert_helper_profile.py`), lookup and miss counters, TinyLFU
+  frequencies and CLOCK transitions therefore equal the unsplit round's; no cache-state Op runs
+  between the two halves of a layer. The cost is a second PCIe read of each admitted miss the
+  first half routes (mapped by the first half, then copied by the fill).
+- Expert staging is off for halves; it is a residency overlay and changes no result.
+
+**Mirrors.** Each half's partition reads the layer's expert and host tables and writes its own
+routed local set (`ExpertRoundPanels::routed_local`), which its local partial reads. The first
+half admits nothing and no refill or reclaim runs inside a round, so both halves see the tables
+the unsplit round's partition sees: a route a mirror makes local is computed on the 5090 and is
+absent from its half's packet, exactly as in the unsplit round, and a half whose routes are all
+local publishes a zero-job packet. The second half's admission receives the round's whole routed
+set, so it protects every mirror either half routes, and counts mirror lookups and hits once per
+layer. Mirror readbacks and refill copies are issued only at settled boundaries and may overlap
+later rounds. The readback's HIP copy stream shares the x4 link with both decode rings (bandwidth
+only: it never waits on the mailbox stream, nor the mailbox on it), and the H2D on the
+residency's refill stream writes a reserved slot that no round reads before a later boundary
+publishes it.
+
+**Numerics.** Each half computes exactly what a round of only its lanes computes. That differs
+from the unsplit round wherever an Op's route depends on T:
+- QSA selected attention's split-KV partition (every width);
+- the FP8 GDN-input and mixer-output tiers and the hyper-connection read's tiers;
+- the R9700 Op's per-expert WMMA/SIMT choice, which depends on route entry counts.
+
+This is the same class of difference that batch composition already causes. The final
+hyper-connection read and the head run once over all T columns after both joins, so the logits
+and tail logits may differ from the half alone's where their tiers depend on T.
+
+`parity --mode pipeline-check` is the exactness gate. At every pipelined shape it compares the
+eager pipelined verification, committed, with each half verified and committed alone: the
+DFlash2 target features of every column, every layer's routed experts, and each lane's committed
+continuation image except its tail logits. The QSA K/V the round appends is not compared
+directly; later columns' features depend on earlier columns' K/V, so only the last valid
+column's K/V is uncovered. At every shape it compares a speculative round through
+the captured graph pair with the eager verification of the chain that round verified. It exits
+nonzero on any difference, or when no pipelined shape kept its mirror set. Logits and tail
+logits are reported for information only, with KL and top-1 against the unsplit round. Because
+mirrors decide which device computes a route, runs are compared only under one mirror set:
+nothing in the check refills, so the set can only shrink (demand admission, KV reclaim), and a
+shape whose resident mirror count changed across its runs is reported as inconclusive and
+excluded from the verdict.

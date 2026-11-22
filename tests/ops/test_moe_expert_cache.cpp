@@ -982,8 +982,8 @@ int run_refill(cudaStream_t stream) {
     return failures;
 }
 
-// The expert-helper residency shape: each pool's CLOCK range starts past its fixed slots, which
-// hold pinned slots (owner -2) and a few cold, unreferenced records that a whole-pool CLOCK would
+// A CLOCK range starting past fixed slots that hold both pinned slots (owner -2) and a few cold,
+// unreferenced records that a whole-pool CLOCK would
 // evict first. Pool 0 has no flex slots (an empty range: nothing is admitted); pool 1 has two flex
 // extents behind more than one scan window of fixed slots. Phases, each admit compared exactly
 // against the model after admit and commit: (1) the hand starts three slots before the end and
@@ -1235,9 +1235,10 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
     };
     // The placement gate the test sets (activity[kMoeMirrorPlacementOpen]) and whether a mirror
     // reservation awaits its publish; with the mirror-held slots they give the expected count.
-    bool placement_open     = true;
-    bool pending_mirror     = false;
-    const auto mirror_slots = [&] {
+    bool placement_open          = true;
+    bool pending_mirror          = false;
+    std::int32_t activity_pacing = 0;
+    const auto mirror_slots      = [&] {
         return static_cast<std::int32_t>(mirror_owners().size()) + (pending_mirror ? 1 : 0);
     };
     const std::array<std::int32_t, ops::kMoeMirrorActivityEntries> initial_activity{1,
@@ -1253,7 +1254,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         return verify_exact(
             (label + " mirror activity").c_str(),
             from_device<std::int32_t>(activity_buffer.data(), ops::kMoeMirrorActivityEntries),
-            std::vector<std::int32_t>{placement_open ? 1 : 0, mirror_slots()});
+            std::vector<std::int32_t>{placement_open ? 1 : 0, mirror_slots(), activity_pacing});
     };
     int failures = check_consistency(model, "mirrors initial");
     // Mirrors that demand admits evicted (each step's mirror-held slots before minus after).
@@ -1278,11 +1279,15 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         const Tensor row(static_cast<std::uint32_t*>(primary_buffer.data()) + row_words, DType::I32,
                          {ops::kMoeExpertMaskWords});
         std::vector<bool> eligible(primary.begin() + first, primary.begin() + first + kExperts);
-        const ops::MoeCacheMirrors view{.state    = mirror_state,
-                                        .lookups  = paces     ? ops::MoeMirrorLookups::CountedPacing
-                                                    : counted ? ops::MoeMirrorLookups::Counted
-                                                              : ops::MoeMirrorLookups::Ignored,
-                                        .counters = counted ? sums_view : Tensor{},
+        // The captured-equivalent Op parameters are the same for paced and unpaced admits;
+        // change only the device activity, and compare the frequency state to the host oracle.
+        activity_pacing = paces ? 1 : 0;
+        activity_buffer.copy_from_host(&activity_pacing, sizeof(activity_pacing),
+                                       ops::kMoeMirrorPaces * sizeof(std::int32_t));
+        const ops::MoeCacheMirrors view{.state          = mirror_state,
+                                        .lookups        = counted ? ops::MoeMirrorLookups::Counted
+                                                                  : ops::MoeMirrorLookups::Ignored,
+                                        .counters       = counted ? sums_view : Tensor{},
                                         .primary_weight = mirrors.primary_weight};
         const auto mirrors_before = static_cast<std::int64_t>(mirror_owners().size());
         std::vector<bool> before_resident(entries);

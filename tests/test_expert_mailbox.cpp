@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -126,36 +127,49 @@ struct Panels {
         }
     }
 
-    // Layer `layer` of a helper round: the import acquires the request and stages the response,
-    // and the nonce kernel stands in for the helper Op, writing the response payload in place
-    // through the HIP alias. As production does, rounds of at most
+    // Layer `layer` of a helper round's packet of `t` columns on `ring`: the import acquires the
+    // request and stages the response, and the nonce kernel stands in for the helper Op, writing
+    // the response payload in place through the HIP alias. As production does, packets of at most
     // ops::kMoeHelperPersistentMaxTokens columns publish it with the Op's completion signal and
     // wider ones with the mailbox's publish kernel queued after the Op.
-    void helper(ExpertMailbox& box, std::uint32_t layer, std::uint32_t t, const HipStream& stream) {
-        const auto* staged   = static_cast<const std::uint64_t*>(publication.data());
+    void helper(ExpertMailbox& box, std::uint32_t layer, std::uint32_t t, const HipStream& stream,
+                ExpertDecodeRing ring = ExpertDecodeRing::Primary) {
+        const ExpertMailboxView view = box.hip_view(ring);
+        const auto* staged           = static_cast<const std::uint64_t*>(publication.data());
         const bool signalled = t <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
-        expert_mailbox_hip_import(box.hip_view(), layer, hx.data(), hi.data(), hw.data(),
+        expert_mailbox_hip_import(view, layer, hx.data(), hi.data(), hw.data(),
                                   static_cast<std::uint32_t*>(hn.data()),
                                   static_cast<std::uint64_t*>(publication.data()), t, stream);
-        mailbox_test_nonce(hx.data(), hi.data(), hw.data(), box.hip_view().slots[layer].partial,
+        mailbox_test_nonce(hx.data(), hi.data(), hw.data(), view.slots[layer].partial,
                            static_cast<std::uint32_t*>(hn.data()),
-                           signalled ? &box.hip_view().slots[layer].response->sequence : nullptr,
-                           staged, static_cast<std::uint32_t*>(bad.data()), stream);
-        if (!signalled) { expert_mailbox_hip_publish(box.hip_view(), layer, staged, t, stream); }
+                           signalled ? &view.slots[layer].response->sequence : nullptr, staged,
+                           static_cast<std::uint32_t*>(bad.data()), stream);
+        if (!signalled) { expert_mailbox_hip_publish(view, layer, staged, t, stream); }
     }
 
-    void primary(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream) {
+    void publish(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream,
+                 ExpertDecodeRing ring = ExpertDecodeRing::Primary) {
         const auto layer_index = static_cast<std::size_t>(layer);
         expert_mailbox_cuda_publish(
-            box.cuda_view(), layer,
+            box.cuda_view(ring), layer,
             static_cast<std::byte*>(x.data) + layer_index * kTokens * kExpertActivationBytes,
             static_cast<std::byte*>(ids.data) + layer_index * kTokens * 40,
             static_cast<std::byte*>(weights.data) + layer_index * kTokens * 40,
             static_cast<std::uint32_t*>(count.data), stream);
-        expert_mailbox_cuda_acquire(box.cuda_view(), layer, static_cast<std::uint32_t*>(count.data),
-                                    static_cast<std::byte*>(out.data) +
-                                        layer_index * kTokens * kExpertPartialBytes,
-                                    stream);
+    }
+
+    void acquire(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream,
+                 ExpertDecodeRing ring = ExpertDecodeRing::Primary) {
+        expert_mailbox_cuda_acquire(
+            box.cuda_view(ring), layer, static_cast<std::uint32_t*>(count.data),
+            static_cast<std::byte*>(out.data) +
+                static_cast<std::size_t>(layer) * kTokens * kExpertPartialBytes,
+            stream);
+    }
+
+    void primary(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream) {
+        publish(box, layer, stream);
+        acquire(box, layer, stream);
     }
 };
 
@@ -164,7 +178,7 @@ void replay() {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(kTokens, 0);
+    ExpertMailbox box(kTokens, 0, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     // Changing packed T reuses the same slots/ingress; graph shape is fixed within each replay.
     // 47 is the widest mapped-copy round, 48 the narrowest DMA round and 96 the widest one.
@@ -182,7 +196,7 @@ void replay() {
             const auto n    = r % 3 == 1 ? (t >= kExpertMailboxDmaTokens ? t - 1 : t) : 0U;
             const auto seed = 0xcab00000U + r;
             panels.input(n, seed);
-            const auto sequence = box.begin(t, cuda.value, hip);
+            const auto sequence = box.begin(t, 0, cuda.value, hip);
             require(sequence > (std::uint64_t{1} << 32), "64-bit sequence high word lost");
             helper.launch(hip);
             cuda_check(cudaGraphLaunch(primary.exec, cuda.value));
@@ -199,30 +213,30 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(t, 0);
+    ExpertMailbox box(t, 0, 0);
     // Above T1, nine compact tokens make three active CTAs (the last partial) of the T20 import's
     // five and of the response acquire's ceil(T / 4), so every failure mode also covers the
     // observing CTAs' exit, those with tokens and those without, without a payload read.
     const std::uint32_t n = t == 1 ? 1 : 9;
     panels.input(mode == "invalid" ? t + 1 : n, 0xabcdef01U);
     const auto start = std::chrono::steady_clock::now();
-    static_cast<void>(box.begin(t, cuda.value, hip));
-    if (mode == "failed") { mailbox_test_fail(box.hip_view(), hip); }
+    static_cast<void>(box.begin(t, 0, cuda.value, hip));
+    if (mode == "failed") { mailbox_test_fail(box.hip_view(ExpertDecodeRing::Primary), hip); }
     if (mode == "delayed") { mailbox_test_delay(hip); }
     if (mode == "seal-timeout") {
-        cuda_check(mailbox_test_claim_writer(box.cuda_view(), cuda.value));
+        cuda_check(mailbox_test_claim_writer(box.cuda_view(ExpertDecodeRing::Primary), cuda.value));
         cuda_check(cudaStreamSynchronize(cuda.value));
         box.cancel();
     }
     if (mode != "cuda-deadline") { panels.helper(box, 0, t, hip); }
     if (mode == "late-cancel") {
-        expert_mailbox_cuda_publish(box.cuda_view(), 0, panels.x.data, panels.ids.data,
-                                    panels.weights.data,
+        expert_mailbox_cuda_publish(box.cuda_view(ExpertDecodeRing::Primary), 0, panels.x.data,
+                                    panels.ids.data, panels.weights.data,
                                     static_cast<std::uint32_t*>(panels.count.data), cuda.value);
         cuda_check(cudaStreamSynchronize(cuda.value));
         hip.synchronize(); // response exists, but CUDA has not acquired it
         box.cancel();
-        expert_mailbox_cuda_acquire(box.cuda_view(), 0,
+        expert_mailbox_cuda_acquire(box.cuda_view(ExpertDecodeRing::Primary), 0,
                                     static_cast<std::uint32_t*>(panels.count.data), panels.out.data,
                                     cuda.value);
     } else if (mode != "cancel" && mode != "hip-deadline" && mode != "seal-timeout") {
@@ -258,7 +272,7 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
         panels.output(0, 0, hip); // failed acquire must not overwrite any output byte
         bool poisoned = false;
         try {
-            static_cast<void>(box.begin(1, cuda.value, hip));
+            static_cast<void>(box.begin(1, 0, cuda.value, hip));
         } catch (const HipError&) { poisoned = true; }
         require(poisoned, "failed mailbox reused");
     }
@@ -275,11 +289,11 @@ void teardown() {
     panels.initialize(hip);
     panels.input(1, 0x12345678U);
     {
-        ExpertMailbox box(kTokens, 0);
+        ExpertMailbox box(kTokens, 0, 0);
         HipGraph helper(hip);
         for (std::uint32_t l = 0; l < kLayers; ++l) { panels.helper(box, l, kTokens, hip); }
         helper.instantiate();
-        static_cast<void>(box.begin(kTokens, cuda.value, hip));
+        static_cast<void>(box.begin(kTokens, 0, cuda.value, hip));
         helper.launch(hip);
         panels.primary(box, 0, cuda.value);
         cuda_check(cudaStreamSynchronize(cuda.value));
@@ -287,8 +301,8 @@ void teardown() {
     }
     panels.output(1, 0x12345678U, hip);
     {
-        ExpertMailbox box(1, 0);
-        static_cast<void>(box.begin(1, cuda.value, hip));
+        ExpertMailbox box(1, 0, 0);
+        static_cast<void>(box.begin(1, 0, cuda.value, hip));
         panels.helper(box, 0, 1, hip);
         // Active destructor must cancel and join before alias unregistration.
     }
@@ -302,7 +316,7 @@ void host_exception_reuse() {
     Panels panels;
     panels.initialize(hip);
     for (const auto tokens : {1U, 48U, kTokens}) {
-        ExpertMailbox box(tokens, 0);
+        ExpertMailbox box(tokens, 0, 0);
         HipGraph helper(hip);
         for (std::uint32_t layer = 0; layer < 48; ++layer) {
             panels.helper(box, layer, tokens, hip);
@@ -312,7 +326,7 @@ void host_exception_reuse() {
         bool original = false;
         try {
             try {
-                static_cast<void>(box.begin(tokens, cuda.value, hip));
+                static_cast<void>(box.begin(tokens, 0, cuda.value, hip));
                 helper.launch(hip);
                 panels.primary(box, 0, cuda.value); // Graph A exists; graph B will not submit.
                 throw std::runtime_error("injected host n-gram read failure");
@@ -326,7 +340,7 @@ void host_exception_reuse() {
         require(original && box.drained() && box.failure().code == ExpertWireError::None,
                 "host abort lost its cause or poisoned joined mailbox state");
         panels.input(1, 0x55667788U);
-        static_cast<void>(box.begin(tokens, cuda.value, hip));
+        static_cast<void>(box.begin(tokens, 0, cuda.value, hip));
         helper.launch(hip);
         for (std::uint32_t layer = 0; layer < 48; ++layer) {
             panels.primary(box, layer, cuda.value);
@@ -337,15 +351,199 @@ void host_exception_reuse() {
     }
 }
 
+// Pipelined rounds over both decode rings: the first half's packet on the primary ring and the
+// second half's on the split ring, each half with its own panels and seed, so a request or
+// response that crosses rings fails the nonce checks.
+constexpr std::uint32_t kSplitCapacity = 48;
+constexpr std::array<ExpertDecodeRing, 2> kRings{ExpertDecodeRing::Primary,
+                                                 ExpertDecodeRing::Split};
+
+std::uint32_t split_seed(std::size_t half, std::uint32_t round) {
+    return 0x51700000U ^ (static_cast<std::uint32_t>(half) << 8U) ^ round;
+}
+
+// Enqueues every layer's HIP programs, the first half's before the second's, and the CUDA
+// publishes and acquires in the 5090's skewed order: per layer l, the first half's acquire of
+// layer l - 1 and publish of layer l, then the second half's; the last layer's acquires follow.
+void enqueue_split(ExpertMailbox& box, std::array<Panels, 2>& panels,
+                   const std::array<std::uint32_t, 2>& packet, cudaStream_t cuda,
+                   const HipStream& hip) {
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        for (std::size_t h = 0; h < 2; ++h) { panels[h].helper(box, l, packet[h], hip, kRings[h]); }
+    }
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        for (std::size_t h = 0; h < 2; ++h) {
+            if (l != 0) { panels[h].acquire(box, l - 1, cuda, kRings[h]); }
+            panels[h].publish(box, l, cuda, kRings[h]);
+        }
+    }
+    for (std::size_t h = 0; h < 2; ++h) { panels[h].acquire(box, kLayers - 1, cuda, kRings[h]); }
+}
+
+// The startup nonce exchange with its split round, then split rounds of mapped packets (equal and
+// unequal halves) and of DMA packets on both rings, with SKIP and partial halves.
+void split_rounds() {
+    CudaStream cuda;
+    HipStream hip;
+    std::array<Panels, 2> panels;
+    for (auto& half : panels) { half.initialize(hip); }
+    ExpertMailbox box(kTokens, kSplitCapacity, 0);
+    qualify_expert_mailbox(box, cuda.value, hip);
+    for (const auto& [t, first] :
+         {std::pair{18U, 6U}, std::pair{32U, 16U}, std::pair{40U, 16U}, std::pair{96U, 48U}}) {
+        const std::array<std::uint32_t, 2> packet{first, t - first};
+        for (std::uint32_t round = 0; round < 3; ++round) {
+            // Round 1 skips the first half; round 2 sends one row fewer than the second half's
+            // packet, which a DMA packet still moves whole without licensing its tail.
+            const std::array<std::uint32_t, 2> n{round == 1 ? 0U : packet[0],
+                                                 round == 2 ? packet[1] - 1 : packet[1]};
+            for (std::size_t h = 0; h < 2; ++h) { panels[h].input(n[h], split_seed(h, round)); }
+            static_cast<void>(box.begin(t, first, cuda.value, hip));
+            enqueue_split(box, panels, packet, cuda.value, hip);
+            box.finish();
+            for (std::size_t h = 0; h < 2; ++h) {
+                panels[h].output(n[h], split_seed(h, round), hip, kLayers);
+            }
+        }
+        std::printf("mailbox split T=%u first=%u rounds=3 layers=48 skewed order=ok\n", t, first);
+    }
+}
+
+// A failing split round of T32 (16 + 16 columns). split-cancel cancels once the first half's
+// layer 0 completed, while the helper waits for the second half's; split-failed latches a helper
+// failure on the split ring before any packet; split-unpublished completes the first half's layer
+// 0 and never publishes the second half's, so the helper's import on the split ring reaches its
+// deadline while no bounded CUDA wait is pending (whose own deadline, on another clock, could
+// otherwise fire first and name the primary ring). Each must finish within the
+// bounded time with a sticky failure that names the split ring, leave every unacquired output
+// untouched, and refuse another round.
+void split_failure(const std::string& mode) {
+    CudaStream cuda;
+    HipStream hip;
+    std::array<Panels, 2> panels;
+    for (auto& half : panels) { half.initialize(hip); }
+    ExpertMailbox box(kTokens, kSplitCapacity, 0);
+    constexpr std::uint32_t t = 32, first = 16;
+    const std::array<std::uint32_t, 2> packet{first, t - first};
+    for (std::size_t h = 0; h < 2; ++h) { panels[h].input(packet[h], split_seed(h, 0)); }
+    const auto start = std::chrono::steady_clock::now();
+    static_cast<void>(box.begin(t, first, cuda.value, hip));
+    // Layers of the first half whose response CUDA acquires before the failure.
+    std::uint32_t completed = 0;
+    if (mode == "split-cancel") {
+        for (std::size_t h = 0; h < 2; ++h) { panels[h].helper(box, 0, packet[h], hip, kRings[h]); }
+        panels[0].primary(box, 0, cuda.value);
+        cuda_check(cudaStreamSynchronize(cuda.value));
+        box.cancel();
+        completed = 1;
+    } else if (mode == "split-failed") {
+        mailbox_test_fail(box.hip_view(ExpertDecodeRing::Split), hip);
+        enqueue_split(box, panels, packet, cuda.value, hip);
+    } else if (mode == "split-unpublished") {
+        for (std::size_t h = 0; h < 2; ++h) { panels[h].helper(box, 0, packet[h], hip, kRings[h]); }
+        panels[0].primary(box, 0, cuda.value);
+        hip.synchronize();
+        completed = 1;
+    } else {
+        throw std::invalid_argument("unknown split failure mode " + mode);
+    }
+    bool threw = false;
+    try {
+        box.finish();
+    } catch (const HipError&) { threw = true; }
+    const ExpertWireFailure failure = box.failure();
+    require(threw && failure.code != ExpertWireError::None, "split failure was not latched");
+    require(failure.ring == ExpertDecodeRing::Split && failure.layer == 0,
+            "split failure record does not name the split ring's first layer");
+    require(mode != "split-unpublished" || failure.code == ExpertWireError::Deadline,
+            "unpublished split half did not reach the helper's import deadline");
+    bool sticky = false;
+    try {
+        box.finish();
+    } catch (const HipError&) { sticky = true; }
+    require(sticky, "joined split failure was licensed by a later finish");
+    panels[0].output(completed == 0 ? 0 : packet[0], split_seed(0, 0), hip, completed);
+    panels[1].output(0, 0, hip);
+    bool poisoned = false;
+    try {
+        static_cast<void>(box.begin(t, first, cuda.value, hip));
+    } catch (const HipError&) { poisoned = true; }
+    require(poisoned, "failed split mailbox reused");
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    require(elapsed < 8.0, "bounded split failure took over eight seconds");
+    std::printf("mailbox %s T=%u first=%u seconds=%.3f status=ok\n", mode.c_str(), t, first,
+                elapsed);
+}
+
+// A host exception after both halves' layer 0 of a split round drains through cancel_and_drain
+// without poisoning, and recovery resets both rings, so a split and an unsplit round complete.
+void split_host_abort() {
+    CudaStream cuda;
+    HipStream hip;
+    std::array<Panels, 2> panels;
+    for (auto& half : panels) { half.initialize(hip); }
+    ExpertMailbox box(kTokens, kSplitCapacity, 0);
+    constexpr std::uint32_t t = 32, first = 16;
+    const std::array<std::uint32_t, 2> packet{first, t - first};
+    for (std::size_t h = 0; h < 2; ++h) { panels[h].input(packet[h], split_seed(h, 0)); }
+    bool original = false;
+    try {
+        try {
+            static_cast<void>(box.begin(t, first, cuda.value, hip));
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                for (std::size_t h = 0; h < 2; ++h) {
+                    panels[h].helper(box, l, packet[h], hip, kRings[h]);
+                }
+            }
+            for (std::size_t h = 0; h < 2; ++h) {
+                panels[h].publish(box, 0, cuda.value, kRings[h]);
+                panels[h].acquire(box, 0, cuda.value, kRings[h]);
+            }
+            cuda_check(cudaStreamSynchronize(cuda.value));
+            throw std::runtime_error("injected host gather failure");
+        } catch (...) {
+            box.cancel_and_drain();
+            throw;
+        }
+    } catch (const std::runtime_error& error) {
+        original = std::string(error.what()) == "injected host gather failure";
+    }
+    require(original && box.drained() && box.failure().code == ExpertWireError::None,
+            "split host abort lost its cause or poisoned joined mailbox state");
+    for (std::size_t h = 0; h < 2; ++h) { panels[h].input(packet[h], split_seed(h, 1)); }
+    static_cast<void>(box.begin(t, first, cuda.value, hip));
+    enqueue_split(box, panels, packet, cuda.value, hip);
+    box.finish();
+    for (std::size_t h = 0; h < 2; ++h) {
+        panels[h].output(packet[h], split_seed(h, 1), hip, kLayers);
+    }
+    panels[0].input(t, split_seed(0, 2));
+    static_cast<void>(box.begin(t, 0, cuda.value, hip));
+    for (std::uint32_t l = 0; l < kLayers; ++l) { panels[0].helper(box, l, t, hip); }
+    for (std::uint32_t l = 0; l < kLayers; ++l) { panels[0].primary(box, l, cuda.value); }
+    box.finish();
+    panels[0].output(t, split_seed(0, 2), hip, kLayers);
+    std::puts("mailbox split host exception/drain/split and unsplit reuse=ok");
+}
+
+void split_suite() {
+    split_rounds();
+    for (const auto* mode : {"split-cancel", "split-failed", "split-unpublished"}) {
+        split_failure(mode);
+    }
+    split_host_abort();
+}
+
 void late_finish() {
     CudaStream cuda;
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(1, 0);
+    ExpertMailbox box(1, 0, 0);
     panels.input(1, 0x31415926U);
     for (int round = 0; round < 2; ++round) {
-        static_cast<void>(box.begin(1, cuda.value, hip));
+        static_cast<void>(box.begin(1, 0, cuda.value, hip));
         for (std::uint32_t layer = 0; layer < 48; ++layer) {
             panels.helper(box, layer, 1, hip);
             panels.primary(box, layer, cuda.value);
@@ -369,8 +567,8 @@ void asynchronous_error() {
     cuda_check(cudaStreamCreateWithFlags(&cuda, cudaStreamNonBlocking));
     HipStream hip;
     {
-        ExpertMailbox box(1, 0);
-        static_cast<void>(box.begin(1, cuda, hip));
+        ExpertMailbox box(1, 0, 0);
+        static_cast<void>(box.begin(1, 0, cuda, hip));
         mailbox_test_delay(hip); // The CUDA fault must still join independently queued HIP work.
         const auto launch = mailbox_test_cuda_error(cuda);
         require(launch == cudaSuccess || launch == cudaErrorIllegalAddress,
@@ -396,8 +594,8 @@ void asynchronous_error() {
 void round_deadline() {
     CudaStream cuda;
     HipStream hip;
-    ExpertMailbox box(1, 0);
-    static_cast<void>(box.begin(1, cuda.value, hip));
+    ExpertMailbox box(1, 0, 0);
+    static_cast<void>(box.begin(1, 0, cuda.value, hip));
     std::this_thread::sleep_for(std::chrono::seconds(31));
     bool deadline = false;
     try {
@@ -418,7 +616,7 @@ void prefill_round(bool inject_failure) {
     constexpr std::uint32_t kRequests = 6, kCapacity = 64;
     CudaStream cuda;
     HipStream hip;
-    ExpertMailbox box(1, kCapacity);
+    ExpertMailbox box(1, 0, kCapacity);
     HipBuffer ax(kCapacity * kExpertActivationBytes), sc(kCapacity * kExpertPrefillScaleBytes),
         hi(kCapacity * kExpertPrefillPlaneBytes), hw(kCapacity * kExpertPrefillPlaneBytes),
         out(kCapacity * kExpertPrefillResultBytes), count(4);
@@ -459,7 +657,7 @@ void prefill_round(bool inject_failure) {
                                   .row_scales           = false};
     };
     static_cast<void>(box.begin_prefill(kRequests, cuda.value, hip));
-    if (inject_failure) { mailbox_test_fail(box.hip_view(), hip); }
+    if (inject_failure) { mailbox_test_fail(box.hip_view(ExpertDecodeRing::Primary), hip); }
     for (std::uint32_t k = 0; k < kRequests; ++k) {
         expert_mailbox_cuda_prefill_publish(box.cuda_prefill_view(), shape(k), input[k], nullptr,
                                             ids[k], weights[k], cuda.value);
@@ -526,6 +724,8 @@ int main(int argc, char** argv) {
         const auto info = device.info();
         std::printf("HIP %s %s %s runtime=%d\n", info.pci.c_str(), info.name.c_str(),
                     info.architecture.c_str(), info.runtime_version);
+        const bool skip_hip_deadline =
+            argc == 2 && std::string_view(argv[1]) == "skip-hip-deadline";
         if (argc == 2 && std::string(argv[1]) == "round-deadline") {
             round_deadline();
         } else if (argc == 2 && std::string(argv[1]) == "prefill") {
@@ -537,7 +737,9 @@ int main(int argc, char** argv) {
             host_exception_reuse();
         } else if (argc == 2 && std::string(argv[1]) == "async-error") {
             asynchronous_error();
-        } else if (argc == 2) {
+        } else if (argc == 2 && std::string(argv[1]) == "split") {
+            split_suite();
+        } else if (argc == 2 && !skip_hip_deadline) {
             failure_case(argv[1]);
         } else if (argc == 3) {
             // One mode at one capacity, e.g. `delayed 48` for a targeted sanitizer run of the
@@ -549,6 +751,7 @@ int main(int argc, char** argv) {
             prefill_round(true);
             for (const auto* mode : {"delayed", "failed", "cancel", "late-cancel", "invalid",
                                      "cuda-deadline", "hip-deadline", "seal-timeout"}) {
+                if (skip_hip_deadline && std::string_view(mode) == "hip-deadline") { continue; }
                 failure_case(mode);
                 failure_case(mode, 20);
                 failure_case(mode, kExpertMailboxDmaTokens);
@@ -556,8 +759,9 @@ int main(int argc, char** argv) {
             }
             teardown();
             host_exception_reuse();
+            split_suite();
             round_deadline();
-            { ExpertMailbox idle(1, 0); }
+            { ExpertMailbox idle(1, 0, 0); }
             std::puts("mailbox idle teardown=ok");
         }
         return EXIT_SUCCESS;

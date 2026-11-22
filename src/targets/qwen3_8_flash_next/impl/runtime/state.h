@@ -130,6 +130,17 @@ public:
     // Host buffers must be pinned, at least continuation_bytes(), and live through stream
     // completion.
     [[nodiscard]] std::size_t continuation_bytes() const noexcept;
+
+    // The byte range [offset, offset + bytes) of the tail logits within a continuation image. They
+    // are the head's output for the lane's last committed column; every other byte of the image is
+    // state of the lane's own token history, which tooling compares across round compositions
+    // whose head arithmetic may differ.
+    struct ImageRange {
+        std::size_t offset;
+        std::size_t bytes;
+    };
+
+    [[nodiscard]] ImageRange continuation_tail_logits() const noexcept;
     void pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream) const;
     void unpack_continuation(std::int32_t lane, const void* source, cudaStream_t stream);
     // Copies independent page payloads and the source's current continuation; both lanes must be

@@ -21,6 +21,8 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/expert_route_profile.h"
+#include "runtime/graph_memory.h"
+#include "runtime/helper_round_split.h"
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper.h"
@@ -95,11 +97,6 @@ struct ForwardOptions {
     // (half the bytes). Why A8 is opt-in is in docs/maintainer/qwen3.8-flash-next-plan.md
     // ("A8 routed-expert prefill (2026-11-19, opt-in)").
     ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A16;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    // Program-owned stable CUDA helper panels; included in device_bytes before fixed-slot
-    // planning, but allocated by ExpertHelper rather than this Forward's arenas.
-    std::size_t expert_helper_device_bytes = 0;
-#endif
 };
 
 /**
@@ -277,11 +274,13 @@ public:
     // Throws std::invalid_argument unless the options are valid (the constructor's check).
     static void validate(const ForwardOptions& options);
 
+    // With the helper, the graphs the constructor uploaded and the device free bytes before the
+    // first capture and after the last upload; all zero without the helper.
+    [[nodiscard]] const GraphMemory& graph_memory() const noexcept { return graph_memory_; }
+
     // Device bytes reserved before cache planning over `state` (its lane count and capacity):
     // Forward's super-chunk/sub-chunk activations, decode frames, staging and transient workspace
-    // (streaming windows borrow cache slots), plus Program-owned expert_helper_device_bytes in
-    // enabled builds. Forward does not allocate those helper panels. CUDA Graph instantiation is
-    // not included.
+    // (streaming windows borrow cache slots). CUDA Graph instantiation is not included.
     [[nodiscard]] static std::size_t
     device_bytes(const ModelView& model, const ForwardOptions& options, const State& state);
 
@@ -347,6 +346,10 @@ public:
                                      DecodeExecution execution       = DecodeExecution::Graph,
                                      const ForwardObserver* observer = nullptr);
 
+    // The split the helper's policy selects for a round of `rows` rows of `width` columns (Whole
+    // without a helper).
+    [[nodiscard]] HelperRoundSplit round_split(std::int32_t rows,
+                                               std::int32_t width) const noexcept;
     /**
      * Evaluates packed chain inputs [width, lanes.size()] without committing their GDN, PLE,
      * n-gram histories or logical frontiers. Requires distinct open lanes, width in
@@ -354,11 +357,14 @@ public:
      * QSA capacity. Invalid-tail tokens must still be valid vocabulary IDs. Provisional QSA slots
      * beyond the frontier are overwritten by subsequent execution. The returned vocabulary logits
      * cover every physical column and are valid until the next forward call; invalid tails are
-     * unspecified. Synchronizes the stream. Recording buffers belong to this Forward.
+     * unspecified. Synchronizes the stream. Recording buffers belong to this Forward. `schedule`
+     * Whole runs the round unsplit even where the helper's policy would pipeline it, for the
+     * pipelined-versus-unsplit qualification.
      */
     [[nodiscard]] Tensor verify(std::span<const std::int32_t> lanes,
                                 std::span<const std::int32_t> tokens, std::int32_t width,
-                                std::span<const std::int32_t> valid_columns);
+                                std::span<const std::int32_t> valid_columns,
+                                RoundSchedule schedule);
 
     // Commits each row's prefix of the most recent verify() call, before any other forward.
     // Counts in [0,valid_columns[b]] are authoritative Engine publication counts. Zero is a
@@ -389,6 +395,10 @@ public:
     // Storage remains owned by Forward until the next forward. Throws std::logic_error unless
     // trace_verify_routes is enabled, the frame exists and layer is in [0,kLayers).
     [[nodiscard]] Tensor verify_routes(std::int32_t layer) const;
+    // The packed chain [width,rows] of the latest unresolved verify frame, request-major: the
+    // tokens verify() received, or the anchors and proposals speculate() verified. Valid until the
+    // next forward call; throws std::logic_error without such a frame.
+    [[nodiscard]] std::span<const std::int32_t> verify_tokens() const;
 
     // Host seconds of the last decode round's n-gram gather (including the wait for a pending
     // prefetch's reads) and elapsed stream milliseconds across its split graph/eager work.
@@ -526,6 +536,13 @@ private:
         StateMode state_mode = StateMode::Commit;
         Tensor valid_columns;      // I32 [B], recording only.
         Tensor ple_snapshot_slots; // I32 [B], recording only.
+        // A half of a pipelined helper round (enqueue_round_chunks): its index (0 first, 1
+        // second; -1 for any other chunk), first row within the round, and the round's rows.
+        // `offset` is then its first column in the round, and its input tensors are aligned
+        // copies in the half's ExpertRoundPanels; it has no token_ids (the round embeds once).
+        std::int32_t half       = -1;
+        std::int32_t row_offset = 0;
+        std::int32_t round_rows = 0;
 
         [[nodiscard]] std::int32_t tokens() const noexcept { return width * rows; }
     };
@@ -711,11 +728,21 @@ private:
     // part is uploaded; `streamed` routes the MoE blocks through the windows.
     void enqueue_layers(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                         std::span<const std::int32_t> next_tokens, const ForwardObserver* observer);
-    // enqueue_layers' 48 layers over `chunks`, between the window borrow and return.
+    // enqueue_layers' 48 layers over `chunks`, between the window borrow and return. The two
+    // halves of a pipelined round run skewed across layers (helper_round_split.h): each half's
+    // layer l follows its own layer-l-1 join, and the order is A's join of l-1, A's layer l through
+    // its local experts, B's join of l-1, B's layer l, so the 5090 runs one half's layer while the
+    // R9700 runs the other half's experts; both halves are joined after past_layer - 1.
     void enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                             std::span<const std::int32_t> next_tokens,
                             const ForwardObserver* observer, std::int32_t first_layer = 0,
                             std::int32_t past_layer = kLayers);
+    // The chunks a round's layer loop runs: `whole` itself, or with HelperRoundSplit::Halves its
+    // two halves, whose inputs this enqueues on the stream as copies from `whole`'s into the
+    // halves' aligned panels. Call before each enqueue_layer_loop over them (a copy, not a view:
+    // the QSA and route Ops need 16-byte-aligned bases and rope axis-major [T_h,3] positions).
+    [[nodiscard]] std::vector<SubChunk> enqueue_round_chunks(const SubChunk& whole,
+                                                             HelperRoundSplit split);
     // The super-chunk residual's columns of `chunk`: BF16 [2560,4,T].
     [[nodiscard]] Tensor residual_columns(const SubChunk& chunk) const;
     void gdn_mixer(std::int32_t layer, const SubChunk& chunk);
@@ -732,6 +759,11 @@ private:
     // Collects request `request`'s helper partial, joins it with the local partial moe left in the
     // request's ring entry and injects the MoE output into the residual.
     void moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request);
+    // Acquires the helper response of a helper round's `chunk` at `layer` from the chunk's ring,
+    // joins it with the local partial and injects the MoE output into the residual; moe calls it
+    // directly for an unsplit round and enqueue_layer_loop after the other half for a pipelined
+    // one.
+    void moe_join_round(std::int32_t layer, const SubChunk& chunk);
 #endif
     [[nodiscard]] bool windowed(std::int32_t tokens) const noexcept;
     // borrow_windows lends 2 window_slots_ consecutive F3 slots out of the cache, starting at the
@@ -753,6 +785,13 @@ private:
     void enqueue_decode_a(std::int32_t rows, const ForwardObserver* observer);
     void enqueue_decode_b(std::int32_t rows, const ForwardObserver* observer);
     void capture_decode_graphs();
+    // Captures `enqueue` on stream_ into `definition`, instantiates `executable` and uploads it on
+    // replay_stream, the stream its rounds launch it on. With the helper, a capture starts only
+    // while more than kHelperCudaHeadroomBytes are free, and each upload is synchronized and
+    // counted in graph_memory_; an allocation failure throws StartupMemoryError with the lane and
+    // width context, any other failure propagates.
+    void capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
+                       const std::function<void()>& enqueue, cudaStream_t replay_stream);
     [[nodiscard]] SampledRows sampled_rows(std::int32_t rows) const;
     [[nodiscard]] DecodeIngress& ingress_host() const noexcept;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -772,8 +811,7 @@ private:
     ops::MoeExpertCache cache_;
     // The cache's mirror domain and activity (ExpertResidency), null without mirrors.
     ops::MoeMirrorState mirror_state_;
-    // How decode/verification admits count mirror lookups (ExpertResidency).
-    ops::MoeMirrorLookups decode_mirror_lookups_;
+    GraphMemory graph_memory_;
     ForwardOptions options_;
     cudaStream_t stream_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

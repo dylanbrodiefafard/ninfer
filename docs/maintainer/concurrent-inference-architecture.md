@@ -137,7 +137,9 @@ answers:
   unpublished copy at a time, only at settled boundaries with zero local demand misses in the
   latest decode/verification round and no active prefill. Counter readback shares the existing
   round completion fence; it introduces no extra host synchronization.
-  Completed copies publish through stable cache tables; reclaim joins only that copy's event.
+  Completed copies publish through stable cache tables. Before prefill or reclaim, a queued CUDA
+  copy is ordered by its event. If no mirror H2D was queued, the reservation is released without a
+  host wait; any orphaned HIP readback keeps its own staging and deadline until a later poll.
 
 ---
 

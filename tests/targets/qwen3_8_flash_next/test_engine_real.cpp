@@ -24,6 +24,7 @@
 #include "runtime/program.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/moe_helper_contract.h"
 #include "ninfer/ops/qsa.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
@@ -200,7 +201,7 @@ void flex_refill_parity(const Inputs& inputs) {
         program.close_lane(filler);
         require(program.extents().lent_extents() == 1,
                 "refill parity did not lend the highest extent with one spare");
-        const auto populated_flex = [&] {
+        const auto count_flex = [&](auto predicate) {
             const auto pool  = program.experts().cache().pools[1];
             const auto total = static_cast<std::size_t>(pool.owner.ne[0]);
             const auto fixed = total - static_cast<std::size_t>(program.experts().flex_slots());
@@ -208,7 +209,14 @@ void flex_refill_parity(const Inputs& inputs) {
             CUDA_CHECK(cudaMemcpy(owners.data(), pool.owner.data,
                                   owners.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
             return std::count_if(owners.begin() + static_cast<std::ptrdiff_t>(fixed), owners.end(),
-                                 [](std::int32_t owner) { return owner >= 0; });
+                                 predicate);
+        };
+        const auto populated_flex = [&] {
+            return count_flex([](std::int32_t owner) { return owner >= 0; });
+        };
+        const auto empty_flex = [&] {
+            return count_flex(
+                [](std::int32_t owner) { return owner == ninfer::ops::kMoeCacheEmptySlot; });
         };
         require(populated_flex() == 0, "returned flex extent did not start empty");
         if (refill) {
@@ -233,14 +241,26 @@ void flex_refill_parity(const Inputs& inputs) {
                 const auto churn =
                     program.open_lane(program.kv_free_tokens(), fn::LaneSampling{}).value();
                 program.close_lane(churn);
-                require(populated_flex() == 0, "miss-gate fixture did not return empty flex slots");
-                require(!program.service_expert_refill(true),
-                        "a demand-miss round issued a background refill");
-                // The next boundary ran no decode round, so the miss state is consumed and an
-                // idle boundary must issue the refill.
-                require(program.service_expert_refill(true),
-                        "an idle boundary after a demand-miss round did not issue refill");
+                // Reclaim can leave an abandoned helper readback draining. Settle it without
+                // consuming Forward's latest round or allowing residency to start a selection.
+                const auto deadline = Clock::now() + std::chrono::seconds(30);
+                while (program.experts().service_refill(device.stream, device.copy_stream, false)) {
+                    require(Clock::now() < deadline, "pending refill readback did not drain");
+                    device.synchronize_all();
+                }
                 device.synchronize_all();
+                const auto empty = empty_flex();
+                require(empty == program.extents().slots_per_extent() && populated_flex() == 0,
+                        "miss-gate fixture did not return an empty extent");
+                static_cast<void>(program.service_expert_refill(true));
+                device.synchronize_all();
+                require(empty_flex() == empty, "a demand-miss round reserved a background slot");
+                // No decode ran since that gate consumed the misses. A fresh selection at this
+                // idle boundary must reserve one slot, without publishing it yet.
+                static_cast<void>(program.service_expert_refill(true));
+                device.synchronize_all();
+                require(empty_flex() == empty - 1 && populated_flex() == 0,
+                        "an idle boundary after a demand-miss round did not reserve a slot");
                 miss_gate_exercised = true;
             }
             generated.push_back(next[0]);
@@ -421,7 +441,8 @@ void verify_parity(const Inputs& inputs) {
                 const std::array lanes{lane};
                 const std::array<std::int32_t, 1> valid{1};
                 const auto input = std::span<const std::int32_t>(chain).first(1);
-                static_cast<void>(program.forward().verify(lanes, input, 1, valid));
+                static_cast<void>(
+                    program.forward().verify(lanes, input, 1, valid, fn::RoundSchedule::Policy));
                 program.forward().commit_verify(valid);
                 program.state().pack_continuation(lane, after.data(), device.stream);
                 CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -443,7 +464,8 @@ void verify_parity(const Inputs& inputs) {
                 const std::array valid{width};
                 const auto input = std::span<const std::int32_t>(chain).subspan(
                     static_cast<std::size_t>(offset), static_cast<std::size_t>(width));
-                const auto actual = program.forward().verify(lanes, input, width, valid);
+                const auto actual =
+                    program.forward().verify(lanes, input, width, valid, fn::RoundSchedule::Policy);
                 std::vector<std::uint16_t> values(static_cast<std::size_t>(fn::kVocabRows) *
                                                   static_cast<std::size_t>(width));
                 CUDA_CHECK(cudaMemcpy(values.data(), actual.data, values.size() * sizeof(values[0]),
@@ -521,13 +543,16 @@ void verify_parity(const Inputs& inputs) {
                         } catch (const std::logic_error&) { rejected = true; }
                         require(rejected, "a shared-logit writer left a stale verify frame live");
                     };
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     static_cast<void>(program.finish_prompt(prefill_lane));
                     require_stale_rejected();
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     static_cast<void>(program.forward().score(prefill_lane, input.first(2)));
                     require_stale_rejected();
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     program.forward().commit_verify(valid);
                     require(program.state().committed(lane) == frontier + width,
                             "accepted verification has an incorrect frontier");
@@ -547,7 +572,8 @@ void verify_parity(const Inputs& inputs) {
                     };
                     for (std::int32_t count = 1; count < width; ++count) {
                         const std::array prefix_count{count};
-                        static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                        static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                                   fn::RoundSchedule::Policy));
                         program.forward().commit_verify(prefix_count);
                         program.state().pack_continuation(lane, after.data(), device.stream);
                         CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -555,8 +581,8 @@ void verify_parity(const Inputs& inputs) {
                         // A non-speculative teacher-forced same-width route has only this
                         // prefix available and commits all of it. Invalid future columns must
                         // not affect the accepted canonical image.
-                        static_cast<void>(
-                            program.forward().verify(lanes, input, width, prefix_count));
+                        static_cast<void>(program.forward().verify(
+                            lanes, input, width, prefix_count, fn::RoundSchedule::Policy));
                         program.forward().commit_verify(prefix_count);
                         program.state().pack_continuation(lane, committed.data(), device.stream);
                         CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -1839,6 +1865,12 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         return words;
     };
+    // The placement gate and the mirror slot count; the pacing entry stays as placement set it.
+    const auto gate_and_slots = [&](std::int32_t open, std::int32_t slots) {
+        const auto words = activity();
+        return words[ninfer::ops::kMoeMirrorPlacementOpen] == open &&
+               words[ninfer::ops::kMoeMirrorSlots] == slots;
+    };
     // Reserves every pool page across the lanes, which reclaims every lent extent.
     const auto occupy_all = [&] {
         std::vector<fn::Lane> lanes;
@@ -1848,7 +1880,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
             require(lane.has_value(), "qualification lanes must reclaim all extents");
             lanes.push_back(*lane);
         }
-        require(activity() == decltype(activity()){} && cache.resident_mirrors(device.stream) == 0,
+        require(gate_and_slots(0, 0) && cache.resident_mirrors(device.stream) == 0,
                 "reclaim must clear both the gate and the mirror count");
         return lanes;
     };
@@ -1865,7 +1897,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     };
     close_all(occupy_all());
     drain(); // Return the tail first; the live counts are still zero.
-    require(activity() == decltype(activity()){1, 0}, "return must reopen mirror placement");
+    require(gate_and_slots(1, 0), "return must reopen mirror placement");
     const auto domain = cache.mirror_state().domain;
     std::vector<std::uint32_t> mask(static_cast<std::size_t>(fn::kExpertLayers) *
                                     ninfer::ops::kMoeExpertMaskWords);
@@ -1889,11 +1921,10 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
     cache.note_decode_round(kReclaimLanes);
     require(program.service_expert_refill(true), "live count must start a refill");
-    require(activity() == decltype(activity()){1, 1} && read_entry(expert) == 1,
+    require(gate_and_slots(1, 1) && read_entry(expert) == 1,
             "reservation must count exactly but remain unpublished");
     drain();
-    require(activity() == decltype(activity()){1, 1} && read_entry(expert) != 1 &&
-                program.verify_helper_mirrors() == 1,
+    require(gate_and_slots(1, 1) && read_entry(expert) != 1 && program.verify_helper_mirrors() == 1,
             "refilled bytes and resident slot must match the bank");
 
     // Forced joins. Each case starts from no resident mirror and reserves the same record again.
@@ -1987,28 +2018,39 @@ void helper_smoke(const Inputs& inputs, std::string_view pci) {
     } else {
         // Eight concurrent fixed-K7 rows verify up to 64 packed columns per round, above the
         // persistent route's 48: fixed-capacity request DMA and the helper Op's grouped route.
+        // The rows start one prefill apart and finish at acceptance-dependent rounds, so how many
+        // share a round follows the trajectories (about four on average at 192-token answers);
+        // the answers are long enough for the rows to overlap fully for some rounds.
         Inputs speculative                   = enabled;
         speculative.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
         speculative.speculative.draft_tokens = fn::kDflashMaxK;
         constexpr std::uint32_t rows         = 8;
+        constexpr std::uint32_t outputs      = 192;
         ninfer::Engine engine(engine_options(speculative, rows, 2048, rows * 2048));
         std::vector<ninfer::GenerationHandle> handles;
         handles.reserve(rows);
         for (std::uint32_t row = 0; row < rows; ++row) {
             handles.push_back(engine.submit(
-                engine.prepare_tokens(prompt_tokens(256, 6200 + row), false), greedy(96)));
+                engine.prepare_tokens(prompt_tokens(256, 6200 + row), false), greedy(outputs)));
         }
-        std::uint64_t widest_rounds = 0;
+        std::uint64_t k7_row_rounds = 0;
         for (auto& handle : handles) {
             const auto result = handle.wait();
             require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
                         result.speculative.drafted_tokens > 0,
                     "helper K7 request did not draft through its output limit");
-            widest_rounds += result.speculative.rounds_per_draft.at(fn::kDflashMaxK);
+            k7_row_rounds += result.speculative.rounds_per_draft.at(fn::kDflashMaxK);
         }
-        // A mean decode batch above six proves rounds of at least seven K7 rows (T >= 56).
+        // Every Flash-Next decode round passes its packed columns, rows times the verification
+        // width, to the helper; a round above 48 runs the wide route.
         const auto stats = engine.runtime_stats();
-        require(widest_rounds > 0 && stats.decode_row_rounds > 6 * stats.decode_rounds,
+        std::cout << "helper K7 smoke: " << stats.decode_row_rounds << " rows in "
+                  << stats.decode_rounds << " decode rounds, " << k7_row_rounds
+                  << " K7 row rounds, widest round " << stats.widest_decode_round_tokens
+                  << " columns\n";
+        require(k7_row_rounds > 0 &&
+                    stats.widest_decode_round_tokens >
+                        static_cast<std::uint32_t>(ninfer::ops::kMoeHelperPersistentMaxTokens),
                 "helper K7 smoke ran no verify round above the persistent route's 48 columns");
     }
     std::cout << "helper Engine startup, consecutive rounds, repeated request, concurrent K7 "

@@ -2,7 +2,9 @@
 
 #include "core/expert_mailbox.h"
 #include "runtime/expert_helper_placement.h"
+#include "runtime/helper_round_split.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -21,19 +23,52 @@ struct ExpertHelperMemory {
     std::array<std::int32_t, 2> record_counts{};
 };
 
-struct ExpertHelperCudaView {
+// The 5090 panels of one decode ring's packets, all for the ring's packet capacity C: an unsplit
+// round uses the primary ring's, the halves of a pipelined round one ring each (first half on the
+// primary ring). Compact VRAM sources: partition writes compact_*, then core owns the guarded
+// mapped copy; the local and the landed remote FP32 partials feed the join.
+struct ExpertRoundPanels {
     ExpertMailboxView mailbox;
+    // U32[16]: the layer's routed local set of this ring's packet, P union T union the resident
+    // mirrors, that moe_expert_partition writes and moe_experts_local_partial reads (stream ordered
+    // per layer and half).
+    std::uint32_t* routed_local;
+    float* local_partial;
+    float* remote_partial;
+    std::uint16_t* compact_x;
+    std::int32_t* compact_ids;
+    float* compact_weights;
+    std::int32_t* compact_map;
+    std::uint32_t* compact_count;
+    // Pipelined halves only (null without a split ring). The MoE hyper-connection write scales
+    // FP32 [4,C], which the half's deferred join reads after the other half's mixer has rewritten
+    // the shared ones, and the half's round inputs copied out of the round's ingress into
+    // 16-byte-aligned storage (the QSA and route Ops require aligned bases; rope requires
+    // axis-major [C_h,3] positions): lanes, valid columns and PLE snapshot slots I32 [12], slots
+    // I32 [C], QSA positions I32 [3C] and rope positions I32 [3C].
+    float* write_scale;
+    std::int32_t* lanes;
+    std::int32_t* valid_columns;
+    std::int32_t* ple_snapshot_slots;
+    std::int32_t* slots;
+    std::int32_t* qsa_positions;
+    std::int32_t* rope_positions;
+};
+
+struct ExpertHelperCudaView {
+    // Indexed by ExpertDecodeRing; the split ring's panels exist only with HelperPipeline::Enabled
+    // and at least one pipelined round shape.
+    std::array<ExpertRoundPanels, 2> rounds;
+    // A pipelined round's routed ids I32 [10,C] over the round's C columns (null without a split
+    // ring): each half copies its layer's routes to its column offset, and the second half admits
+    // the whole round's routed set from them (Forward::moe), so the cache sees one call per layer.
+    std::int32_t* round_ids;
     // Layer-major U32[48,16] device bitsets. local_eligibility is P union T, the routes the 5090
     // always computes; admission_eligibility is the F3 records of T, the only records its cache
     // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped). The
     // mirror domain, the F3 records of H, belongs to the cache (ExpertResidency::mirror_state).
     const std::uint32_t* local_eligibility;
     const std::uint32_t* admission_eligibility;
-    // U32[16]: the current layer's routed local set, P union T union the resident mirrors, that
-    // moe_expert_partition writes and moe_experts_local_partial reads (stream ordered per layer).
-    std::uint32_t* routed_local;
-    float* local_partial;
-    float* remote_partial;
     // Prefill link panels, all for `prefill_tokens` columns. The sub-chunk's activation codes and
     // scales (A8 only), its helper route planes, the landing buffer of the helper's BF16
     // partial and two rings (indexed by request parity) of the FP32 local partial and the
@@ -46,43 +81,58 @@ struct ExpertHelperCudaView {
     std::uint16_t* prefill_remote;
     std::array<float*, kExpertPrefillRing> prefill_partial;
     std::array<float*, kExpertPrefillRing> prefill_write_scale;
-    // Compact VRAM sources: partition writes these, then core owns the guarded mapped copy.
-    std::uint16_t* compact_x;
-    std::int32_t* compact_ids;
-    float* compact_weights;
-    std::int32_t* compact_map;
-    std::uint32_t* compact_count;
 };
 
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
-// How ExpertHelper::mirror_readback treats an unfinished readback: Poll returns null at once,
-// Wait sleeps until it finishes. Both throw once its deadline has passed.
+// Poll checks the HIP event without waiting. Wait sleeps between checks and is used by
+// diagnostics and helper teardown. If an abandoned readback is still in flight at teardown,
+// Wait uses the readback's original deadline rather than starting a new timeout.
+// Both throw on a HIP error or if the copy is still unfinished when checked at or after its
+// deadline.
 enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
-// One immutable helper and one serialized round owner for this Program. Construct after State,
-// DFlash and extents planning but before ExpertResidency/Forward. The constructor plans the
-// placement and allocates every helper resource, including the record bank; the bank's records
-// then arrive through upload_record (the Program streams each record of the artifact to its
-// placement's destination) and finish_upload verifies them. No round may begin before
-// finish_upload. round_width is the startup-fixed packed columns per request of the widest
-// round, in [1, kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft ceiling, or 1
-// without speculation. CUDA/HIP stream owners and the LoadedModel outlive it. Destruction
-// cancels/joins before destroying graphs or any GPU storage. Internal activation is startup-only;
-// flag-off construction never calls this class.
+// One immutable placement and one serialized round owner for this Program. Construct the link
+// before Forward captures its graphs; the addresses are final, but the graphs cannot run yet.
+// place allocates the HIP bank and the per-shape HIP graphs and publishes eligibility once the
+// primary fixed budget is known. The Program streams records to their destinations, then
+// finish_upload licenses execution. round_width is the startup-fixed packed columns per request
+// of the widest round, in [1, kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft
+// ceiling, or 1 without speculation. CUDA/HIP stream owners and the LoadedModel outlive it.
+// Destruction cancels/joins before destroying graphs or any GPU storage. Internal activation is
+// startup-only; flag-off construction never calls this class. The helper owns the round-split
+// policy (round_split), fixed at construction, so the CUDA graphs Forward captures before
+// placement and the HIP graph a round launches always agree on it.
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
-    ExpertHelper(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                 std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                 std::uint32_t prefill_tokens, void* cuda_stream, std::size_t primary_flex_slots);
+    ExpertHelper(std::string_view pci, std::int32_t lanes, std::int32_t round_width,
+                 std::uint32_t prefill_tokens, HelperPipeline pipeline, void* cuda_stream);
+    // The placement place() makes for fixed_primary, without allocating: a deterministic function
+    // of the model's codecs, the compiled routing counts, fixed_primary and the helper's free VRAM
+    // at construction. The Program sizes the fixed pools with it before placing.
+    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
+                                             const ExpertSlotPlan& fixed_primary) const;
+    // Called once, after capture and before uploading any records.
+    void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
+               std::size_t primary_flex_slots);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
-    // CUDA panel bytes for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens]
-    // columns and prefill requests of prefill_tokens.
+    // CUDA device bytes of the helper's panels: each ring's ExpertRoundPanels (routed local set,
+    // partials and compact sources; with a split ring also the halves' round inputs and write
+    // scales) for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens] columns
+    // and second halves of pipelined rounds of up to split_tokens in [0, kExpertMailboxMaxTokens]
+    // columns (0: no pipelined round, no split ring). Only the split ring needs the round-wide
+    // routed-id panel of max_tokens columns the second half admits from. The total also includes
+    // the two layer-major eligibility masks and the prefill panels for requests of prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
+                                                       std::uint32_t split_tokens,
                                                        std::uint32_t prefill_tokens);
+    // Columns of the widest second half among the round shapes (batch in [1, lanes], width in
+    // [1, round_width]) the policy pipelines: the split ring's capacity, 0 when none qualifies.
+    [[nodiscard]] static std::uint32_t split_capacity(HelperPipeline pipeline, std::int32_t lanes,
+                                                      std::int32_t round_width);
     // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
     // lanes outside [1, kMaxLanes] or round_width outside [1, kDflashWidth].
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
@@ -90,6 +140,9 @@ public:
     [[nodiscard]] const ExpertHelperPlacement& placement() const noexcept;
     [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;
     [[nodiscard]] ExpertHelperMemory memory() const noexcept;
+    // The split this Program's policy selects for a round of `rows` rows of `width` columns.
+    [[nodiscard]] HelperRoundSplit round_split(std::int32_t rows,
+                                               std::int32_t width) const noexcept;
     // Startup record upload. upload_record queues the record with layer-major index
     // `layer * 512 + expert` of the helper's bank (std::logic_error unless the placement gives it
     // to the helper); the span is copied before the call returns, and calls are thread-safe.
@@ -100,17 +153,25 @@ public:
     // Mirror readback: begin queues the D2H of one immutable F3 bank record (index in the mirror
     // domain, std::logic_error otherwise) on a HIP copy stream of its own into one
     // 1,996,800-byte host buffer pinned by both runtimes. It never waits for the mailbox stream
-    // and the mailbox never waits for it. Readbacks run in call order; a caller must not begin
-    // one while a CUDA copy may still read the bytes of the previous one. mirror_readback
-    // returns the buffer once the latest readback finished, or null while it runs in Poll mode.
-    // The oldest readback not yet seen finished has the decode round's 30 s mailbox deadline:
-    // past it, either call throws HipError and poisons the helper (check_failure throws from
-    // then on), so a hung R9700 fails the Engine instead of stalling it.
-    void begin_mirror_readback(std::int32_t index);
+    // and the mailbox never waits for it. With no active readback or CUDA consumer of the
+    // staging, begin polls any abandoned readback first. It returns false if that readback is
+    // still draining, otherwise it queues a D2H with a fresh 30 s deadline and returns true.
+    // mirror_readback retires the active copy and returns its staging on completion, or null
+    // if a poll finds it unfinished. HIP errors and unfinished copies at expiry raise HipError
+    // and poison the helper (check_failure throws from then on).
+    [[nodiscard]] bool begin_mirror_readback(std::int32_t index);
     [[nodiscard]] const void* mirror_readback(MirrorReadback mode);
-    // No CPU per-layer work. begin launches the pre-instantiated 48-layer HIP graph before CUDA A.
-    // finish joins both streams and reports any first error before callers may license output.
-    [[nodiscard]] std::uint64_t begin_round(std::uint32_t tokens);
+    // Drop the active readback's consumer (after begin, before any CUDA H2D). The copy retains
+    // the staging and its deadline until settle_mirror_drain observes completion. Returns from
+    // abandon without a HIP call; settle returns false only if the abandoned copy is still busy.
+    void abandon_mirror_readback() noexcept;
+    [[nodiscard]] bool settle_mirror_drain(MirrorReadback mode);
+    // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
+    // layer programs, or 96 for a pipelined round: each layer's first half, then its second)
+    // before CUDA A; a Halves split must be one round_split selects. finish joins both streams and
+    // reports any first error before callers may license output.
+    [[nodiscard]] std::uint64_t begin_round(std::int32_t rows, std::int32_t width,
+                                            HelperRoundSplit split);
     void finish_round();
     // Prefill round of `requests` requests, one per layer and sub-chunk in publication order.
     // submit_prefill enqueues, on the CUDA stream, the DMA of the sub-chunk's planes and the

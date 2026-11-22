@@ -534,10 +534,11 @@ __global__ void __launch_bounds__(kAdmitThreads) moe_expert_cache_admit_kernel(
             if (count < 0x7fffffff) { ++count; }
         }
         if (thread == 0) {
-            const int seen  = *policy.lookups + shared.lookup_total[0] + shared.lookup_total[1] +
-                              (mirrors.paces ? mirror_lookups : 0);
-            shared.halve    = seen >= policy.halving_lookups ? 1 : 0;
-            *policy.lookups = shared.halve != 0 ? 0 : seen;
+            const bool paces = mirrors.counted && mirrors.state.activity[kMoeMirrorPaces] != 0;
+            const int seen   = *policy.lookups + shared.lookup_total[0] + shared.lookup_total[1] +
+                               (paces ? mirror_lookups : 0);
+            shared.halve     = seen >= policy.halving_lookups ? 1 : 0;
+            *policy.lookups  = shared.halve != 0 ? 0 : seen;
         }
         __syncthreads();
         if (shared.halve != 0) {

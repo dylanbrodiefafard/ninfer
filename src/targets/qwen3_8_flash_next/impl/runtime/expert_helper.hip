@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 std::string_view expert_helper_toolchain() noexcept { return __clang_version__; }
@@ -26,11 +27,47 @@ struct ExpertHelperExecution::Impl {
     ops::MoeHelperExpertsWorkspace prefill_workspace;
     HipEvent completion;
     bool pending = false;
-    std::map<std::uint32_t, std::unique_ptr<HipGraph>> graphs;
+    // Keyed by (T, F): the round's columns and its first half's (0: unsplit).
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<HipGraph>> graphs;
 
-    Impl(ExpertMailboxView mailbox, ExpertPrefillView prefill_view,
-         const std::array<ExpertHelperBank, 48>& bank_table, std::int32_t lanes,
-         std::int32_t round_width, const HipStream& queue)
+    // One layer's program for the `tokens`-column packet on `ring`: the import kernel (acquiring
+    // the request and staging the response) and the helper Op, which writes the response payload
+    // in place through the ring's HIP alias. On the persistent route (T <= 48) the Op publishes
+    // the response sequence as its completion signal; a wider call takes no signal, so a
+    // one-thread publish kernel follows it in stream order. Staging, count, publication and
+    // workspace are reused by the next program in stream order.
+    void enqueue_layer(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens) {
+        const bool signalled =
+            tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
+        const auto* staged   = static_cast<const std::uint64_t*>(publication.data());
+        auto* const sequence = &ring.slots[layer].response->sequence;
+        const ops::MoeHelperCompletionSignal signal =
+            signalled ? ops::MoeHelperCompletionSignal{.flag = sequence, .value = staged}
+                      : ops::MoeHelperCompletionSignal{};
+        expert_mailbox_hip_import(ring, layer, x.data(), ids.data(), weights.data(),
+                                  static_cast<std::uint32_t*>(count.data()),
+                                  static_cast<std::uint64_t*>(publication.data()), tokens, stream);
+        const auto& bank = banks[layer];
+        ops::moe_helper_experts(
+            ops::MoeHelperExpertsArgs{
+                .tokens     = static_cast<const std::int32_t*>(count.data()),
+                .max_tokens = static_cast<std::int32_t>(tokens),
+                .x          = static_cast<const std::uint16_t*>(x.data()),
+                .routes     = {.experts = static_cast<const std::int32_t*>(ids.data()),
+                               .weights = static_cast<const float*>(weights.data())},
+                .bank       = {.expert_table  = bank.records,
+                               .matrix_scales = bank.matrix_scales,
+                               .f3_books      = bank.f3_books},
+                .y          = ring.slots[layer].partial,
+                .completion = signal},
+            workspace, static_cast<hipStream_t>(stream.get()));
+        if (!signalled) { expert_mailbox_hip_publish(ring, layer, staged, tokens, stream); }
+    }
+
+    Impl(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
+         ExpertPrefillView prefill_view, const std::array<ExpertHelperBank, 48>& bank_table,
+         std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,
+         const HipStream& queue)
         : stream(queue), capacity(mailbox.capacity),
           x(capacity * kExpertActivationBytes), ids(static_cast<std::size_t>(capacity) * 40),
           weights(static_cast<std::size_t>(capacity) * 40), count(sizeof(std::int32_t)),
@@ -47,57 +84,44 @@ struct ExpertHelperExecution::Impl {
             hip_zero(p->data(), p->size(), stream);
         }
         stream.synchronize();
-        std::set<std::uint32_t> shapes;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> shapes;
         for (std::int32_t width = 1; width <= round_width; ++width) {
             for (std::int32_t batch = 1; batch <= lanes; ++batch) {
-                shapes.insert(static_cast<std::uint32_t>(batch * width));
+                const auto t = static_cast<std::uint32_t>(batch * width);
+                shapes.insert({t, 0});
+                if (helper_round_pipelined(pipeline, batch, width)) {
+                    const auto first =
+                        static_cast<std::uint32_t>(helper_first_half_rows(batch) * width);
+                    if (!split || t - first > split->capacity) {
+                        throw std::invalid_argument("expert helper split ring missing or narrower "
+                                                    "than a pipelined round's second half");
+                    }
+                    shapes.insert({t, first});
+                }
             }
         }
-        for (const auto t : shapes) {
+        for (const auto& [t, first] : shapes) {
             auto graph = std::make_unique<HipGraph>(stream);
-            // Per layer: one import kernel (acquiring the request and staging the response) and
-            // the helper Op, which writes the response payload in place through the mailbox's HIP
-            // alias. On the persistent route (T <= 48) the Op publishes the response sequence as
-            // its completion signal; a wider round's grouped-route call takes no signal, so a
-            // one-thread publish kernel follows it in stream order.
-            const bool signalled =
-                t <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
-            const auto* staged = static_cast<const std::uint64_t*>(publication.data());
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
-                auto* const sequence = &mailbox.slots[layer].response->sequence;
-                const ops::MoeHelperCompletionSignal signal =
-                    signalled ? ops::MoeHelperCompletionSignal{.flag = sequence, .value = staged}
-                              : ops::MoeHelperCompletionSignal{};
-                expert_mailbox_hip_import(mailbox, layer, x.data(), ids.data(), weights.data(),
-                                          static_cast<std::uint32_t*>(count.data()),
-                                          static_cast<std::uint64_t*>(publication.data()), t,
-                                          stream);
-                const auto& bank = banks[layer];
-                ops::moe_helper_experts(
-                    ops::MoeHelperExpertsArgs{
-                        .tokens     = static_cast<const std::int32_t*>(count.data()),
-                        .max_tokens = static_cast<std::int32_t>(t),
-                        .x          = static_cast<const std::uint16_t*>(x.data()),
-                        .routes     = {.experts = static_cast<const std::int32_t*>(ids.data()),
-                                       .weights = static_cast<const float*>(weights.data())},
-                        .bank       = {.expert_table  = bank.records,
-                                       .matrix_scales = bank.matrix_scales,
-                                       .f3_books      = bank.f3_books},
-                        .y          = mailbox.slots[layer].partial,
-                        .completion = signal},
-                    workspace, static_cast<hipStream_t>(stream.get()));
-                if (!signalled) { expert_mailbox_hip_publish(mailbox, layer, staged, t, stream); }
+                if (first == 0) {
+                    enqueue_layer(mailbox, layer, t);
+                } else {
+                    enqueue_layer(mailbox, layer, first);
+                    enqueue_layer(*split, layer, t - first);
+                }
             }
             graph->instantiate();
-            graphs.emplace(t, std::move(graph));
+            graphs.emplace(std::pair{t, first}, std::move(graph));
         }
     }
 };
 
-ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox, ExpertPrefillView prefill,
+ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox,
+                                             std::optional<ExpertMailboxView> split,
+                                             ExpertPrefillView prefill,
                                              const std::array<ExpertHelperBank, 48>& banks,
                                              std::int32_t lanes, std::int32_t round_width,
-                                             const HipStream& stream) {
+                                             HelperPipeline pipeline, const HipStream& stream) {
     if (lanes < 1 || round_width < 1 ||
         mailbox.capacity != static_cast<std::uint32_t>(lanes * round_width) ||
         mailbox.capacity > kExpertMailboxMaxTokens) {
@@ -107,7 +131,8 @@ ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox, ExpertPr
         prefill.capacity > static_cast<std::uint32_t>(ops::kMoeHelperExpertsMaxTokens)) {
         throw std::invalid_argument("expert helper prefill capacity must exceed 48");
     }
-    impl_ = std::make_unique<Impl>(mailbox, prefill, banks, lanes, round_width, stream);
+    impl_ = std::make_unique<Impl>(mailbox, split, prefill, banks, lanes, round_width, pipeline,
+                                   stream);
 }
 
 ExpertHelperExecution::~ExpertHelperExecution() {
@@ -116,9 +141,9 @@ ExpertHelperExecution::~ExpertHelperExecution() {
     } catch (...) { std::terminate(); }
 }
 
-void ExpertHelperExecution::launch(std::uint32_t tokens) {
+void ExpertHelperExecution::launch(std::uint32_t tokens, std::uint32_t first_tokens) {
     if (impl_->pending) { throw std::logic_error("expert helper graph completion was not joined"); }
-    const auto found = impl_->graphs.find(tokens);
+    const auto found = impl_->graphs.find({tokens, first_tokens});
     if (found == impl_->graphs.end()) {
         throw std::invalid_argument("expert helper round shape was not instantiated");
     }

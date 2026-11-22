@@ -68,7 +68,7 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
                     activity.ne[1] == 1 && activity.ne[2] == 1 && activity.ne[3] == 1 &&
                     activity.is_contiguous() && activity.data != nullptr &&
                     reinterpret_cast<std::uintptr_t>(activity.data) % sizeof(std::int32_t) == 0,
-                kOp, "the mirror activity must be 4-byte aligned contiguous I32 [2]");
+                kOp, "the mirror activity must be 4-byte aligned contiguous I32 [3]");
     }
     require(is_tensor(routed_local, DType::I32, kMoeExpertMaskWords, 1), kOp,
             "routed_local must be aligned contiguous I32 [16]");

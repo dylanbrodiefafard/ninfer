@@ -307,11 +307,16 @@ PagedKVAllocation& State::pages(std::int32_t lane) {
     return lane_states_.at(static_cast<std::size_t>(lane)).pages;
 }
 
+State::ImageRange State::continuation_tail_logits() const noexcept {
+    return {.offset = gdn_.conv_host_image_bytes() + gdn_.recurrent_host_image_bytes() +
+                      static_cast<std::size_t>(ops::kPleConvHistory) * ops::kPleChannels *
+                          sizeof(std::uint16_t),
+            .bytes  = static_cast<std::size_t>(kVocabRows) * sizeof(std::uint16_t)};
+}
+
 std::size_t State::continuation_bytes() const noexcept {
-    return gdn_.conv_host_image_bytes() + gdn_.recurrent_host_image_bytes() +
-           static_cast<std::size_t>(ops::kPleConvHistory) * ops::kPleChannels *
-               sizeof(std::uint16_t) +
-           static_cast<std::size_t>(kVocabRows) * sizeof(std::uint16_t) +
+    const ImageRange logits = continuation_tail_logits();
+    return logits.offset + logits.bytes +
            (dflash_cache_ == nullptr ? 0
                                      : dflash_cache_->lane_host_bytes() +
                                            static_cast<std::size_t>(kDflashFeatures) *

@@ -65,7 +65,7 @@ const std::uint32_t* validate_eligible(const Tensor* eligible, const char* op,
 }
 
 // Validates a mirror state (MoeMirrorState): the domain contiguous I32 [16,L] and the activity
-// contiguous I32 [2], both 4-byte aligned. Appends both ranges for the disjointness check.
+// contiguous I32 [3], both 4-byte aligned. Appends both ranges for the disjointness check.
 detail::MoeMirrorStateArgs validate_mirror_state(const MoeMirrorState& state, std::int32_t layers,
                                                  const std::string& op,
                                                  std::vector<ByteRange>& ranges) {
@@ -77,7 +77,7 @@ detail::MoeMirrorStateArgs validate_mirror_state(const MoeMirrorState& state, st
     }
     if (!contiguous_2d(activity, DType::I32, sizeof(std::int32_t)) ||
         activity.ne[0] != kMoeMirrorActivityEntries || activity.ne[1] != 1) {
-        throw std::invalid_argument(op + ": the mirror activity must be contiguous I32 [2]");
+        throw std::invalid_argument(op + ": the mirror activity must be contiguous I32 [3]");
     }
     ranges.push_back(range_of(domain));
     ranges.push_back(range_of(activity));
@@ -402,8 +402,7 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
     detail::MoeAdmitMirrorArgs mirror_args;
     if (mirrors != nullptr) {
         constexpr const char* kOp = "moe_expert_cache_admit";
-        const bool paces          = mirrors->lookups == MoeMirrorLookups::CountedPacing;
-        const bool counted        = paces || mirrors->lookups == MoeMirrorLookups::Counted;
+        const bool counted        = mirrors->lookups == MoeMirrorLookups::Counted;
         if (eligible == nullptr || (mirrors->counters.data != nullptr && !counted)) {
             throw std::invalid_argument(std::string(kOp) +
                                         ": mirrors need eligible, and mirror counters need "
@@ -417,7 +416,6 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
         }
         mirror_args.state          = validate_mirror_state(mirrors->state, layers, kOp, ranges);
         mirror_args.counted        = counted;
-        mirror_args.paces          = paces;
         mirror_args.primary_weight = mirrors->primary_weight;
         if (mirrors->counters.data != nullptr) {
             const Tensor& sums = mirrors->counters;

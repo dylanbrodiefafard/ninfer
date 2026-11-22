@@ -33,7 +33,7 @@ namespace {
 constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
 constexpr double kRtx5090DramGBs  = 1792.0;
 
-enum class Format : std::uint8_t { Bf16, Nvfp4, All };
+enum class Format : std::uint8_t { Bf16, Nvfp4, Nvfp4FlashNext, All };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
 
@@ -65,7 +65,7 @@ struct Result {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: ninfer_attn_input_proj_bench "
-                 "[--format bf16|nvfp4|all] "
+                 "[--format bf16|nvfp4|nvfp4-flash-next|all] "
                  "[--nvfp4-policy a16|a4] [--tokens T,...] [--cache cold|warm|both] "
                  "[--panel-width N] [--warmup N] [--repeat N] [--profile] [--csv-out PATH]\n",
                  message);
@@ -114,10 +114,12 @@ Options parse_options(int argc, char** argv) {
                 options.format = Format::Bf16;
             else if (value == "nvfp4")
                 options.format = Format::Nvfp4;
+            else if (value == "nvfp4-flash-next")
+                options.format = Format::Nvfp4FlashNext;
             else if (value == "all")
                 options.format = Format::All;
             else
-                usage("--format expects bf16, nvfp4, or all");
+                usage("--format expects bf16, nvfp4, nvfp4-flash-next, or all");
         } else if (argument == "--nvfp4-policy") {
             const std::string_view value(next("--nvfp4-policy requires a value"));
             if (value == "a16")
@@ -157,10 +159,14 @@ Options parse_options(int argc, char** argv) {
             usage("unknown argument");
         }
     }
-    // NVFP4 A16 is registered only below the W4A4 cutover: the default sweep keeps those widths
-    // and an explicit wider T is a usage error. The BF16_CTRL run of --format all shares the
-    // clamped list; --format bf16 alone keeps the full sweep.
-    if (options.nvfp4_policy == ops::LinearPolicy::A16Only && options.format != Format::Bf16) {
+    if (options.format == Format::Nvfp4FlashNext &&
+        options.nvfp4_policy != ops::LinearPolicy::A16Only) {
+        usage("--format nvfp4-flash-next requires --nvfp4-policy a16");
+    }
+    // The 27B NVFP4 A16 sweep stops at the W4A4 cutover; --format all shares its token list with
+    // the BF16 control. Flash-Next keeps the A16 policy at every width.
+    if (options.nvfp4_policy == ops::LinearPolicy::A16Only &&
+        (options.format == Format::Nvfp4 || options.format == Format::All)) {
         const auto too_wide = [](std::int32_t tokens) {
             return tokens >= ops::kA4AttnInputMinTokens;
         };
@@ -178,9 +184,7 @@ Options parse_options(int argc, char** argv) {
         usage("--profile requires one format, one T, and one cache state");
     }
     if (options.panel_width > 0) {
-        if (options.format != Format::Bf16 && options.format != Format::Nvfp4) {
-            usage("--panel-width requires --format bf16 or nvfp4");
-        }
+        if (options.format == Format::All) { usage("--panel-width requires one format"); }
         for (const std::int32_t tokens : options.tokens) {
             if (tokens % options.panel_width != 0) {
                 usage("every T must be divisible by --panel-width");
@@ -356,6 +360,11 @@ int main(int argc, char** argv) {
             auto weight = bench::make_nvfp4_weight(14336, 5120);
             run_four_output(options, "nvfp4", QType::NVFP4, options.nvfp4_policy, 5120, 6144, 1024,
                             14336, weight, flush, stream, results);
+        }
+        if (options.format == Format::Nvfp4FlashNext) {
+            auto weight = bench::make_nvfp4_weight(13312, 2560);
+            run_four_output(options, "nvfp4-flash-next", QType::NVFP4, options.nvfp4_policy, 2560,
+                            6144, 512, 13312, weight, flush, stream, results);
         }
         write_csv(options, results);
         CUDA_CHECK(cudaStreamDestroy(stream));

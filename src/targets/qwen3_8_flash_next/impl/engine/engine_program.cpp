@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "load/binder.h"
+#include "runtime/graph_memory.h"
 #include "runtime/program.h"
 #include "runtime/engine/idle_lane_policy.h"
 #include "targets/startup_options.h"
@@ -136,6 +137,27 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     throw std::invalid_argument("invalid expert prefill activation");
 }
 
+// Continuation images per lane in the checkpoint slab: the rewrite and rollback images, plus the
+// tier image a RAM tier stages through.
+[[nodiscard]] std::uint32_t checkpoint_images_per_lane(const EngineOptions& options) noexcept {
+    return options.kv_ram_capacity_bytes == 0 ? 2U : 3U;
+}
+
+// Registers `bytes` of pinned host memory for `region`, whose GPU mapping the Program's expert
+// cache plan left host_registration_device_bytes(bytes) of device memory for. Throws
+// StartupMemoryError when the registration took more, before any later CUDA allocation can fail.
+[[nodiscard]] HostPinnedArena register_planned_host(std::size_t bytes, std::string_view region) {
+    std::size_t free_before_bytes = 0;
+    std::size_t free_after_bytes  = 0;
+    std::size_t total_bytes       = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before_bytes, &total_bytes));
+    HostPinnedArena arena(bytes);
+    CUDA_CHECK(cudaMemGetInfo(&free_after_bytes, &total_bytes));
+    check_host_registration(region, bytes, free_before_bytes, free_after_bytes,
+                            host_registration_device_bytes(bytes));
+    return arena;
+}
+
 [[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
     out.ngram_table               = options.ngram_table_path;
@@ -147,10 +169,12 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
         out.kv_capacity_tokens = options.kv_capacity.explicit_tokens;
     }
-    out.speculative              = options.speculative;
-    out.kv_format                = qsa_kv_format(options.kv_cache);
-    out.forward.max_chunk_tokens = static_cast<std::int32_t>(options.prefill_chunk);
-    out.forward.select_budget    = qsa_select_budget(options.qsa_select_budget);
+    out.checkpoint_images_per_lane = checkpoint_images_per_lane(options);
+    out.kv_ram_tier_bytes          = options.kv_ram_capacity_bytes;
+    out.speculative                = options.speculative;
+    out.kv_format                  = qsa_kv_format(options.kv_cache);
+    out.forward.max_chunk_tokens   = static_cast<std::int32_t>(options.prefill_chunk);
+    out.forward.select_budget      = qsa_select_budget(options.qsa_select_budget);
     // Unset keeps the Program's default profile (A16).
     if (options.expert_prefill_activation) {
         out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
@@ -174,7 +198,7 @@ public:
         : device(context), capacity(options.max_context), kv_cache(options.kv_cache),
           weights_bytes(model.materialization_stats().device_capacity_bytes),
           program_options(make_program_options(options)),
-          image_slots(options.kv_ram_capacity_bytes == 0 ? 2U : 3U),
+          image_slots(program_options.checkpoint_images_per_lane),
           program(model, program_options, context),
           idle_lanes(std::chrono::seconds(resolve_kv_idle_timeout(
               options.kv_idle_timeout, options.kv_ram_capacity_bytes, Package::model_id))),
@@ -221,15 +245,19 @@ public:
         if (!available_found) {
             throw std::runtime_error("available host RAM is missing from /proc/meminfo");
         }
-        checkpoint_slab = std::make_unique<HostPinnedArena>(slab_bytes);
+        // The Program's expert cache plan left the mappings of both regions; the disk tier's page
+        // staging and the tiers' streams come out of its runtime headroom.
+        checkpoint_slab = std::make_unique<HostPinnedArena>(
+            register_planned_host(slab_bytes, "the checkpoint slab"));
         for (std::uint32_t lane = 0; lane < options.max_concurrency; ++lane) {
             bind_images(records.at(lane), lane);
         }
         suspended.reserve(kMaximumConcurrency);
         system_prompt_limit = options.kv_ram_system_prompts;
         if (options.kv_ram_capacity_bytes != 0) {
-            ram = std::make_unique<tier::KVRamCache>(options.kv_ram_capacity_bytes,
-                                                     system_prompt_limit);
+            ram = std::make_unique<tier::KVRamCache>(
+                register_planned_host(options.kv_ram_capacity_bytes, "the KV RAM tier"),
+                system_prompt_limit);
         }
         if (options.kv_disk_capacity_bytes != 0) {
             const artifact::Reader reader(options.artifact_path);

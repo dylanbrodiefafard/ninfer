@@ -1,6 +1,5 @@
 #include "ops/linear/fp8/fp8_launch.h"
 
-#include "core/device.h"
 #include "ops/linear/fp8/fp8_a16_small_t_mma.cuh"
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_output.cuh"
@@ -20,14 +19,10 @@ void launch_tile(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_
     using Schedule =
         typename Fp8VocabularyA16SmallTMmaProductionSchedule<Geometry, ActiveTokens>::Type;
     static_assert((Geometry::kInputRows % Schedule::kGroupK) == 0);
-    constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const Fp8ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), Geometry::kOutputRows};
-    fp8_a16_small_t_mma_kernel<Geometry, ActiveTokens, Schedule, Fp8ContiguousOutput, true>
-        <<<kBlocks, Schedule::kThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1]);
-    CUDA_CHECK(cudaGetLastError());
+    launch_fp8_a16_small_t_mma<Geometry, ActiveTokens, Schedule, Fp8ContiguousOutput, true>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1], stream);
 }
 
 // One launcher per eight-column tile tier; each masks the columns beyond T.
