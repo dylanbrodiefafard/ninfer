@@ -9,7 +9,6 @@
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
-inline constexpr std::size_t kHelperReserveBytes       = std::size_t{1} << 30;
 inline constexpr std::size_t kHelperUploadStagingBytes = std::size_t{16} << 20;
 
 enum class ExpertPlacementTier : std::uint8_t { Primary, Helper, Tail };
@@ -53,12 +52,13 @@ struct ExpertHelperPlacement {
 // decreasing count/record_bytes (ties lower index), skipping records that do not fit. T: every
 // other record; the F3 records of T form the admission mask and those of H the mirror mask. Ratios
 // use widened integer products.
-// free_bytes is the helper's free VRAM and includes the 1 GiB reserve. Invalid shapes, codecs or
-// capacities throw.
+// free_bytes is the helper's free VRAM before non-record allocations; reserve_bytes covers those
+// allocations and headroom. Invalid shapes, codecs or capacities throw.
 [[nodiscard]] ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
                                                        std::span<const std::uint64_t> counts,
                                                        std::array<std::int32_t, 2> fixed,
-                                                       std::size_t free_bytes);
+                                                       std::size_t free_bytes,
+                                                       std::size_t reserve_bytes);
 
 // Position-sensitive modular U64 checksum of an exact immutable record span, matching the raw
 // HIP checksum kernel. Host loads use memcpy, not potentially unaligned typed dereferences.
