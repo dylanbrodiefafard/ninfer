@@ -90,13 +90,12 @@ struct ForwardOptions {
     // changes no result, only when records cross PCIe. Disabled allocates no staging storage.
     ExpertStaging expert_staging = ExpertStaging::Enabled;
     // Activation profile of the routed experts of prefill sub-chunks (decode and verification
-    // rounds are always A16). A16, the default, feeds the expert products BF16 activations; A8
-    // quantizes each gate/up and down input row to E4M3 with an FP32 row scale
+    // rounds are always A16). A16 feeds the expert products BF16 activations; A8 quantizes
+    // each gate/up and down input row to E4M3 with an FP32 row scale
     // (moe_activation_quantize's codec, shared by both cards). With an expert helper the profile
     // also fixes the link form: A16 sends the BF16 activations, A8 the E4M3 codes and row scales
-    // (half the bytes). Why A8 is opt-in is in docs/maintainer/qwen3.8-flash-next-plan.md
-    // ("A8 routed-expert prefill (2026-11-19, opt-in)").
-    ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A16;
+    // (half the bytes). See "A8 routed-expert prefill" in the Flash-Next plan for the tradeoff.
+    ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A8;
 };
 
 /**
