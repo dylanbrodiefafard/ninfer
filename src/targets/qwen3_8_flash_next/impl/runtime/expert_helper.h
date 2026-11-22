@@ -63,6 +63,8 @@ struct ExpertHelperCudaView {
     // ring): each half copies its layer's routes to its column offset, and the second half admits
     // the whole round's routed set from them (Forward::moe), so the cache sees one call per layer.
     std::int32_t* round_ids;
+    float* round_weights;
+    float* round_shared_scale;
     // Layer-major U32[48,16] device bitsets. local_eligibility is P union T, the routes the 5090
     // always computes; admission_eligibility is the F3 records of T, the only records its cache
     // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped). The

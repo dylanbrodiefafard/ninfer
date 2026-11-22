@@ -1064,6 +1064,11 @@ Tensor Forward::residual_columns(const SubChunk& chunk) const {
                   DType::BF16, {kHidden, ops::kHyperConnectionStreams, chunk.tokens()});
 }
 
+Tensor Forward::block_input_columns(const SubChunk& chunk) const {
+    // B's mixer must not overwrite A's MoE input before the joint local expert call.
+    return chunk_.block_input.slice(1, chunk.half >= 0 ? chunk.offset : 0, chunk.tokens());
+}
+
 void Forward::enqueue_layers(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                              std::span<const std::int32_t> next_tokens,
                              const ForwardObserver* observer) {
@@ -1152,7 +1157,7 @@ void Forward::enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed
             ple(chunk);
         }
         Tensor residual    = residual_columns(chunk);
-        Tensor block_input = columns(chunk_.block_input, kHidden, t);
+        Tensor block_input = block_input_columns(chunk);
         Tensor write_scale = columns(chunk_.write_scale, ops::kHyperConnectionStreams, t);
         ops::hyper_connection_read(residual, weights.mixer_connection, block_input, write_scale,
                                    work_, stream_);
@@ -1503,7 +1508,7 @@ void Forward::gdn_mixer(std::int32_t layer, const SubChunk& chunk) {
         s.value = columns(chunk_.decode_gdn_value, kGdnValueDim, tokens);
         s.z = Tensor(chunk_.decode_gdn_z.data, DType::BF16, {kGdnHeadDim, kGdnValueHeads, tokens});
     }
-    const Tensor x = columns(chunk_.block_input, kHidden, tokens);
+    const Tensor x = block_input_columns(chunk);
     Tensor z       = s.z.view({kGdnValueDim, tokens});
 
     if (chunk.lane >= 0) {
@@ -1600,7 +1605,7 @@ void Forward::qsa_mixer(std::int32_t layer, const SubChunk& chunk) {
     ops::QsaPagedState& state      = state_.qsa(index);
     auto scope                     = work_.scope();
     QsaScratch s   = allocate_qsa(work_, tokens, selected_slots(options_.select_budget));
-    const Tensor x = columns(chunk_.block_input, kHidden, tokens);
+    const Tensor x = block_input_columns(chunk);
 
     ops::attn_input_proj(x, weights.query_key_gate_value, s.query, s.gate, s.key, s.value, stream_);
     const Tensor query = s.query.view({ops::kQsaHeadDim, ops::kQsaQueryHeads, tokens});
@@ -1697,7 +1702,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     const std::int32_t tokens   = chunk.tokens();
     const LayerWeights& weights = model_.layers.at(static_cast<std::size_t>(layer));
     Tensor residual             = residual_columns(chunk);
-    Tensor x                    = columns(chunk_.block_input, kHidden, tokens);
+    Tensor x                    = block_input_columns(chunk);
     // Prefill sub-chunks run the routed experts under the configured profile; rounds are A16.
     const ops::MoeActivationProfile profile =
         chunk.lane >= 0 ? options_.prefill_activation : ops::MoeActivationProfile::A16;
@@ -1743,6 +1748,22 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
 
     auto scope   = work_.scope();
     MoeScratch s = allocate_moe(work_, tokens);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Write aligned route slices in place. Keep aligned scratch for any unaligned slice.
+    const auto offset = static_cast<std::size_t>(chunk.offset);
+    if (chunk.half >= 0) {
+        if ((offset * ops::kMoeTopK * sizeof(float)) % 16 == 0) {
+            s.expert_ids    = Tensor(helper_view_.round_ids + offset * ops::kMoeTopK, DType::I32,
+                                     {ops::kMoeTopK, tokens});
+            s.route_weights = Tensor(helper_view_.round_weights + offset * ops::kMoeTopK,
+                                     DType::FP32, {ops::kMoeTopK, tokens});
+        }
+        if ((offset * sizeof(float)) % 16 == 0) {
+            s.shared_scale =
+                Tensor(helper_view_.round_shared_scale + offset, DType::FP32, {tokens});
+        }
+    }
+#endif
     ops::bf16_projection(x, weights.moe_control, s.control, stream_);
     ops::moe_route(s.control, s.expert_ids, s.route_weights, s.shared_scale, valid_columns,
                    route_width, stream_);
@@ -1870,25 +1891,28 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                     panels.compact_count, stream_);
     }
 #endif
-    // A pipelined round admits once per layer, as the unsplit round does: its first half admits
-    // nothing (its hits read their slots and its misses their mapped host records, the bytes an
-    // admitted fill would copy) and records its routes in the round's ids panel; the second half,
-    // whose routes follow them there, admits the round's routes. Route counts, lookup counters and
-    // frequency state therefore see each round's routed set once, and the cache's state transition
-    // is the unsplit round's: no Op between the two admissions changes cache state.
-    const bool admits = chunk.half != 0;
-    Tensor admit_ids  = s.expert_ids;
+    // Both halves snapshot placement before the single union admission. Once B has published,
+    // admission protects routed resident records (including mirrors); either half may use the
+    // identical bytes of a newly filled tail slot through the usual fill deferral.
+    Tensor admit_ids = s.expert_ids;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (chunk.half >= 0) {
-        CUDA_CHECK(cudaMemcpyAsync(
-            helper_view_.round_ids + static_cast<std::size_t>(chunk.offset) * ops::kMoeTopK,
-            s.expert_ids.data, s.expert_ids.bytes(), cudaMemcpyDeviceToDevice, stream_));
+    if (chunk.half == 0) { return; }
+    if (chunk.half == 1) {
+        const auto copy_if_needed = [this](void* destination, const Tensor& source) {
+            if (destination != source.data) {
+                CUDA_CHECK(cudaMemcpyAsync(destination, source.data, source.bytes(),
+                                           cudaMemcpyDeviceToDevice, stream_));
+            }
+        };
+        copy_if_needed(helper_view_.round_ids + offset * ops::kMoeTopK, s.expert_ids);
+        copy_if_needed(helper_view_.round_weights + offset * ops::kMoeTopK, s.route_weights);
+        copy_if_needed(helper_view_.round_shared_scale + offset, s.shared_scale);
         admit_ids =
             Tensor(helper_view_.round_ids, DType::I32, {ops::kMoeTopK, chunk.offset + tokens});
     }
 #endif
     if (staged) { CUDA_CHECK(cudaStreamWaitEvent(stream_, stage_planned_.get(), 0)); }
-    if (admits) {
+    {
         const ops::MoeCacheAdmission admission = std::max(chunk.rows, chunk.round_rows) >= 2
                                                      ? ops::MoeCacheAdmission::FrequencyFilter
                                                      : ops::MoeCacheAdmission::EveryMiss;
@@ -1948,24 +1972,32 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         slots = staging_.deferred;
     }
     // filled_ follows the layer's staging copy on the fill stream, so it covers the staged records.
-    // A call that admitted nothing has no fill to wait for and reads no slot it did not find.
     const ops::MoeExpertsDeferral deferral{.slots = slots, .ready = filled_.get()};
-    const ops::MoeExpertsDeferral* const deferred = admits ? &deferral : nullptr;
-    Tensor y                                      = columns(chunk_.block_output, kHidden, tokens);
+    Tensor y = columns(chunk_.block_output, kHidden, tokens);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_round || helper_prefill) {
+    if (chunk.half == 1) {
+        // The combined FP32 panel holds distinct sums in A/B token order. Both joins are
+        // stream-ordered after this call and before the next layer writes the panel again.
+        const std::int32_t total = chunk.offset + tokens;
+        Tensor partial(helper_view_.rounds[0].local_partial, DType::FP32, {kHidden, total});
+        const Tensor round_x = columns(chunk_.block_input, kHidden, total);
+        const Tensor round_weights(helper_view_.round_weights, DType::FP32, {ops::kMoeTopK, total});
+        const Tensor round_scale(helper_view_.round_shared_scale, DType::FP32, {total});
+        ops::moe_experts_local_partial(round_x, admit_ids, round_weights, round_scale, bank,
+                                       profile, routed_local, partial, work_, stream_, &deferral);
+    } else if (helper_round || helper_prefill) {
         Tensor partial = helper_round
                              ? Tensor(panels.local_partial, DType::FP32, {kHidden, tokens})
                              : Tensor(helper_view_.prefill_partial[request % kExpertPrefillRing],
                                       DType::FP32, {kHidden, tokens});
         ops::moe_experts_local_partial(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
                                        profile, helper_round ? routed_local : eligible, partial,
-                                       work_, stream_, deferred);
+                                       work_, stream_, &deferral);
     } else
 #endif
     {
         ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, profile, y, work_,
-                         stream_, deferred);
+                         stream_, &deferral);
     }
     if (next) {
         // The span's last readers (this moe_experts and, earlier on the fill stream, the admitted
@@ -1976,7 +2008,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                    staging_.stage.slice(1, parity(following), 1), 0, fs,
                                    ops::kMoeStagingFillBlocks);
     }
-    if (admits) { ops::moe_expert_cache_commit(expert_table_, fill_table_, layer, stream_); }
+    ops::moe_expert_cache_commit(expert_table_, fill_table_, layer, stream_);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // The helper's partial is collected and joined by moe_join_prefill, or for a pipelined half by
     // enqueue_layer_loop's moe_join_round after the other half's layer.
@@ -1995,7 +2027,9 @@ void Forward::moe_join_round(std::int32_t layer, const SubChunk& chunk) {
     const auto& panels = helper_view_.rounds[static_cast<std::size_t>(std::max(chunk.half, 0))];
     expert_mailbox_cuda_acquire(panels.mailbox, static_cast<std::uint32_t>(layer),
                                 panels.compact_count, panels.remote_partial, stream_);
-    const Tensor partial(panels.local_partial, DType::FP32, {kHidden, tokens});
+    const auto offset = static_cast<std::size_t>(chunk.half >= 0 ? chunk.offset : 0) * kHidden;
+    const Tensor partial(helper_view_.rounds[0].local_partial + offset, DType::FP32,
+                         {kHidden, tokens});
     const Tensor remote(panels.remote_partial, DType::FP32, {kHidden, tokens});
     const Tensor map(panels.compact_map, DType::I32, {tokens});
     Tensor y = columns(chunk_.block_output, kHidden, tokens);

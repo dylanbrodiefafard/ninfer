@@ -1351,6 +1351,8 @@ int run_full(const Fixture& fixture) {
         {4, Routing::Skewed, Locality::Random, true, -1, 203U},
         {12, Routing::Concentrated, Locality::Random, false, 6, 205U},
         {20, Routing::Distinct, Locality::None, false, -1, 207U},
+        {32, Routing::Skewed, Locality::Random, true, 6, 231U},
+        {36, Routing::Skewed, Locality::Random, true, 6, 233U},
         {48, Routing::Skewed, Locality::Random, true, 40, 209U},
         {48, Routing::Distinct, Locality::All, false, -1, 211U},
         {48, Routing::Skewed, Locality::Random, true, 40, 213U, MoeActivationProfile::A8},
