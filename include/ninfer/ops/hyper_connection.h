@@ -89,4 +89,25 @@ void hyper_connection_read(const Tensor& residual, const HyperConnectionWeights&
 void hyper_connection_inject(const Tensor& residual, const Tensor& block_output,
                              const Tensor& write_scale, Tensor& residual_out, cudaStream_t stream);
 
+/**
+ * Op: hyper_connection_inject_joined
+ *
+ * For each hidden value d and token t, form BF16 block_output[d,t] by adding FP32
+ * local[d,t] and remote[d,clamp(compact_map[t], -1, C-1)] in FP32, with no addition or
+ * remote read for column -1, then rounding to BF16. Inject that value using the same
+ * FP32 multiply-add and BF16 round as hyper_connection_inject.
+ *
+ * local is FP32 [2560,T], compact_map is I32 [T], and remote is FP32 [2560,C],
+ * with 1 <= T <= 96 and C >= T. Residual, output and write_scale follow inject's
+ * contract. Output must be disjoint from local, compact_map and remote. Every input
+ * is contiguous, 16-byte aligned and in device memory. Every selected remote column must
+ * be populated before this Op runs; it does not acquire or access mapped mailbox buffers.
+ * No workspace; asynchronous on stream and graph-capturable. Invalid descriptors throw
+ * std::invalid_argument before enqueueing work.
+ */
+void hyper_connection_inject_joined(const Tensor& residual, const Tensor& local,
+                                    const Tensor& compact_map, const Tensor& remote,
+                                    const Tensor& write_scale, Tensor& residual_out,
+                                    cudaStream_t stream);
+
 } // namespace ninfer::ops

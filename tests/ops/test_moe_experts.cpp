@@ -9,6 +9,7 @@
 // its own criterion; the A8 profile is additionally checked against the same FP64 formula
 // evaluated on its represented activations (the host A8 codec of x and of the BF16 gated rows), a
 // supplementary control with the tight A16-like criterion.
+#include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/moe_expert_partition.h"
 #include "ninfer/ops/moe_experts.h"
@@ -989,7 +990,7 @@ std::string describe(const SplitCase& c) {
 }
 
 // moe_expert_partition over the layer's table columns (resident and host; equal columns mean no
-// mirror) and the static bitset, then moe_expert_partial_join of `partial` with the helper's share
+// mirror) and the static bitset, then join `partial` with the helper's share
 // given as the FP32 rounding of its oracle (for A8, of the represented-activation oracle) over the
 // complement of `routed`, the local set the partition must report: the routed_local bitset
 // exactly, and the joined y against the full oracle.
@@ -1059,22 +1060,31 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
         }
     }
     const DeviceBuffer helper_device = to_device(helper);
-    GuardedDeviceBuffer y(tokens * kHidden * sizeof(std::uint16_t));
+    constexpr auto streams           = ops::kHyperConnectionStreams;
+    constexpr auto flat              = kHidden * streams;
+    GuardedDeviceBuffer y(tokens * flat * sizeof(std::uint16_t));
+    const auto r     = to_device(std::vector<std::uint16_t>(tokens * flat, 0x8000U));
+    const auto scale = to_device(std::vector<float>(tokens * streams, 1.F));
     y.fill(0xff);
     {
         const DeviceBuffer partial_device = to_device(partial);
         Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
         Tensor map_view(compact_map.p, DType::I32, {c.tokens});
         Tensor helper_view(helper_device.p, DType::FP32, {kHidden, c.tokens});
-        Tensor y_view(y.data(), DType::BF16, {kHidden, c.tokens});
-        ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, nullptr);
+        Tensor y_view(y.data(), DType::BF16, {kHidden, streams, c.tokens});
+        ops::hyper_connection_inject_joined(
+            Tensor(r.p, DType::BF16, {kHidden, streams, c.tokens}), partial_view, map_view,
+            helper_view, Tensor(scale.p, DType::FP32, {streams, c.tokens}), y_view, nullptr);
         cuda_synchronize();
     }
     std::vector<int> all(tokens);
     std::iota(all.begin(), all.end(), 0);
-    failures +=
-        verify_output(label + " joined", fixture, state, inputs,
-                      from_device<std::uint16_t>(y.data(), tokens * kHidden), all, c.profile);
+    const auto injected = from_device<std::uint16_t>(y.data(), tokens * flat);
+    std::vector<std::uint16_t> joined(tokens * kHidden);
+    for (std::size_t t = 0; t < tokens; ++t) {
+        std::copy_n(injected.data() + t * flat, kHidden, joined.data() + t * kHidden);
+    }
+    failures += verify_output(label + " joined", fixture, state, inputs, joined, all, c.profile);
     failures += y.verify_guards(label + " joined y");
     return failures;
 }

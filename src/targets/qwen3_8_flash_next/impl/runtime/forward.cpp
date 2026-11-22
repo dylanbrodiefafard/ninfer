@@ -2032,14 +2032,14 @@ void Forward::moe_join_round(std::int32_t layer, const SubChunk& chunk) {
                          {kHidden, tokens});
     const Tensor remote(panels.remote_partial, DType::FP32, {kHidden, tokens});
     const Tensor map(panels.compact_map, DType::I32, {tokens});
-    Tensor y = columns(chunk_.block_output, kHidden, tokens);
-    ops::moe_expert_partial_join(partial, map, remote, y, stream_);
     const Tensor write_scale =
         chunk.half >= 0
             ? Tensor(panels.write_scale, DType::FP32, {ops::kHyperConnectionStreams, tokens})
             : columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
     Tensor residual = residual_columns(chunk);
-    ops::hyper_connection_inject(residual, y, write_scale, residual, stream_);
+    // Every nonnegative map entry names one of the columns just landed by the acquire.
+    ops::hyper_connection_inject_joined(residual, partial, map, remote, write_scale, residual,
+                                        stream_);
 }
 
 void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request) {

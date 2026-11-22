@@ -899,7 +899,7 @@ above 48 columns take the helper Op's grouped route with the FP32 return
 (`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent route); the grouped route has no
 completion signal, so a one-thread publish kernel follows its
 call and release-stores the staged round sequence, where the persistent route's Op publishes its
-own response. `moe_expert_partition`/`moe_expert_partial_join` admit T ≤ 96 (three warp ballots).
+own response. `moe_expert_partition`/`hyper_connection_inject_joined` admit T ≤ 96.
 Routing wide verify rounds through the both-card prefill ring was rejected: the ring returns BF16
 (a prefill-only implementation profile, whereas decode and verification stay FP32-joined; rounds
 above 48 columns do carry the grouped route's BF16-rounded per-route contributions into that FP32

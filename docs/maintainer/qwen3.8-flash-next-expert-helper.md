@@ -253,10 +253,10 @@ mathematics in the target:
    compact columns: each CTA's leader acquires the sequence, only the first CTA's leader records
    failures, and every lane of a CTA issues all of its (up to ten) 16-byte mapped loads before storing
    them, so the loads overlap their PCIe latency instead of serializing in 4 KiB steps. A
-   `moe_expert_partial_join` Op scatters compact rows and computes
-   `BF16(local_fp32[t,c] + helper_fp32[compact(t),c])`, rounding once at this observable MoE
-   boundary. No intermediate local BF16 output/add, and no repeated system acquire by every
-   output lane. Then the existing `hyper_connection_inject` and DFlash feature capture run.
+   `hyper_connection_inject_joined` selects compact rows and rounds
+   `local_fp32[t,c] + helper_fp32[compact(t),c]` to BF16 before injecting the value into the
+   four residual streams. It keeps the rounded sum in registers and accesses only the landed
+   response in device memory. DFlash feature capture follows the injection.
    Waiting after local work overlaps all of its resident, deferred and mapped-miss execution
    with the helper; no per-expert join and no global device synchronization.
 
