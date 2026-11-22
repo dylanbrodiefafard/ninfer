@@ -13,6 +13,7 @@
 #include "runtime/forward.h"
 #include "runtime/program.h"
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
 #include "targets/startup_options.h"
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -36,6 +38,7 @@
 #include <thread>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -65,7 +68,7 @@ Required:
 Options:
   --sequences S        sequences in a raw token file (default 1)
   --mode MODE          prefill (default), split, decode-forced, bench, trace, lanes-check,
-                       lanes-bench, lanes-trace or dflash-acceptance
+                       lanes-bench, lanes-trace, dflash-acceptance or pipeline-check
   --logits WHICH       last (default) or all (prefill mode)
   --residuals          also dump the residual after every layer (prefill mode)
   --split K            split mode: prefill T-K tokens, then K single-token steps (default 8)
@@ -76,7 +79,8 @@ Options:
   --budget BLOCKS      QSA selection budget: 512 (default), 1024 or 2048 blocks
   --prompt-lengths L,..  bench mode: prompt lengths (default 1024,4096,16384), taken from the
                        token file's sequences concatenated in order
-  --decode N           bench and trace modes: greedy decode steps after each prompt (default 2048)
+  --decode N           bench and trace modes: greedy decode steps after each prompt; lanes-bench:
+                       outputs per request; lanes-trace: rounds (default 2048)
   --bucket N           trace mode: decode steps per expert-cache counter bucket (default 128)
   --teacher            trace mode: step through the token file's continuation of the prompt
                        instead of greedy tokens (teacher-forced routes)
@@ -94,15 +98,30 @@ Options:
                        lanes-bench passes it as the Engine's --expert-prefill-activation
   --calib-counts PATH  CUDA-only cache warm-start '<i8' .npy [48,512] counts
                       helper mode uses its compiled profile; trace modes are CUDA-only
+  --helper-pipeline on|off
+                      with a helper, pipeline the rounds its policy admits as two lane halves
+                      (default on); pipeline-check compares on against unsplit rounds itself
   --kv-format F        QSA state format: nvfp4 (default) or bf16
-  --lanes L,..         lanes-check: batch sizes (default 2,4,12); lanes-bench: concurrencies
-  --kv-capacity N      bench/lanes-bench: shared QSA pool tokens (default: every lane's context)
-  --spec none|dflash   lanes-bench/lanes-trace: disabled (default) or native DFlash2
+  --lanes L,..         lanes-check and pipeline-check: batch sizes (default 2,4,12);
+                       lanes-bench: concurrencies
+  --kv-capacity N      bench/lanes-bench/dflash-acceptance: shared QSA pool tokens (default:
+                       every lane's context); a larger pool leaves idle extents for the flex
+                       expert slots (with the helper, the mirrors)
+  --spec none|dflash   lanes-bench/lanes-trace/pipeline-check: disabled (default) or native
+                       DFlash2 (pipeline-check requires it)
   --draft-tokens K     fixed K in [0,7]; lanes-bench also uses it as the adaptive ceiling
   --adaptive-draft     lanes-bench: batch-size K table with request-local step-down
   --interleave N       lanes-check: interleave an N-token prefill with the B=2 decode rounds
   --interleave-tokens PATH  raw I32 tokens of the interleaved prompt (N + 1024 tokens)
-  --prompt-offset K    lanes-bench: lane i takes prompt i + K (default 0)
+  --prompt-offset K    lanes-bench: row i takes prompt i + K (default 0)
+  --sampler greedy|p-less
+                       lanes-bench: greedy (default) is exact argmax for regression comparisons;
+                       p-less is the product sampler and the representative speed workload, so
+                       speed and K-calibration runs pass --sampler p-less explicitly
+  --temperature T      lanes-bench: (0,2] for p-less (default 1.5, the product default); 0 for
+                       greedy (default 0)
+  --seed S             lanes-bench: unsigned 64-bit base seed (default 0); row i uses S + i. Greedy
+                       rows ignore it.
 
 Prefill mode prefills every sequence independently from an empty state and writes:
   logits_s<s>.bf16           --logits last: BF16 [1,248320], the last position's logits
@@ -132,11 +151,21 @@ Lanes-check mode compares lane-batched decode with solo lanes (see run_lanes_che
 lanes_check.json; lanes-bench uses the public Engine and measures the monotonic committed-token
 counter over the wall interval after all initial prefills, including natural request drain.
 It writes lanes_bench.json and row-major generated tokens; its startup concurrency equals C.
-Private cache/window and profiler controls are not supported there. Lanes-trace records expert routes
+The report and summary record the sampler, target temperature and base seed. The DFlash2 p-less
+draft temperature follows the Engine's per-request calibration. Private cache/window and profiler
+controls are not supported there. Lanes-trace records expert routes
 and exact post-prefill cache/frequency state for policy replay (see run_lanes_trace), including every
 verification column with --spec dflash --draft-tokens K; it requires fixed K. Both modes take the
 prompt length from the first --prompt-lengths value. --decode counts outputs per request for
 lanes-bench and rounds for lanes-trace.
+Pipeline-check mode (a HIP-enabled build with --expert-helper-pci, --spec dflash and
+--draft-tokens K) gates lane-split pipelining of helper verification rounds (see
+run_pipeline_check): at every --lanes batch size and chain width 2..K+1 whose round the policy
+pipelines, the pipelined round's features, routes and committed continuation images must equal
+each half's alone exactly, and at every shape a captured speculative round must equal the eager
+verification of its chain. A shape counts only when its resident mirror set stayed fixed across
+its runs (the route split follows it). It writes pipeline_check.json and exits 1 on any difference
+or when no pipelined shape kept its mirror set.
 Dflash-acceptance mode uses every [S,2048] input sequence at frontiers 64,128,...,1984, with
 K=3, temperature 1, top-k 20, top-p .95 and verifier-selected anchors. It writes realized native
 conditional accept-walk counts to dflash_acceptance.json, not integrated acceptance probabilities.
@@ -153,6 +182,8 @@ transitions) on greedy tokens, or with --teacher on the tokens that follow the p
                              counters' lookups and misses per codec
 )";
 
+enum class BenchSampler { Greedy, PLess };
+
 struct Options {
     std::filesystem::path artifact;
     std::filesystem::path ngram_table;
@@ -168,9 +199,10 @@ struct Options {
     bool lanes_bench_mode       = false;
     bool dflash_acceptance_mode = false;
     ninfer::SpeculativeOptions speculative{};
-    bool lanes_trace_mode = false;
-    std::int32_t bucket   = 128;
-    bool teacher          = false;
+    bool lanes_trace_mode    = false;
+    bool pipeline_check_mode = false;
+    std::int32_t bucket      = 128;
+    bool teacher             = false;
     std::vector<std::int32_t> prompt_lengths{1024, 4096, 16384};
     std::int32_t decode_tokens = 2048;
     bool profile_decode        = false;
@@ -198,6 +230,12 @@ struct Options {
     std::filesystem::path interleave_file;
     // lanes-bench: lane i's prompt is prompt index i + prompt_offset of the token stream.
     std::int32_t prompt_offset = 0;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    fn::HelperPipeline helper_pipeline = fn::HelperPipeline::Enabled;
+#endif
+    std::optional<BenchSampler> bench_sampler;
+    std::optional<float> bench_temperature;
+    std::optional<std::uint64_t> bench_seed;
 };
 
 std::int32_t parse_int(std::string_view text, std::string_view flag) {
@@ -250,9 +288,11 @@ Options parse(std::span<char*> args) {
             const std::string_view mode = value();
             if (mode != "prefill" && mode != "split" && mode != "decode-forced" &&
                 mode != "bench" && mode != "trace" && mode != "lanes-check" &&
-                mode != "lanes-bench" && mode != "lanes-trace" && mode != "dflash-acceptance") {
+                mode != "lanes-bench" && mode != "lanes-trace" && mode != "dflash-acceptance" &&
+                mode != "pipeline-check") {
                 throw std::invalid_argument("--mode: prefill, split, bench, trace, lanes-check, "
-                                            "lanes-bench, lanes-trace or dflash-acceptance");
+                                            "lanes-bench, lanes-trace, dflash-acceptance or "
+                                            "pipeline-check");
             }
             options.split_mode             = mode == "split";
             options.decode_forced_mode     = mode == "decode-forced";
@@ -262,6 +302,7 @@ Options parse(std::span<char*> args) {
             options.lanes_bench_mode       = mode == "lanes-bench";
             options.dflash_acceptance_mode = mode == "dflash-acceptance";
             options.lanes_trace_mode       = mode == "lanes-trace";
+            options.pipeline_check_mode    = mode == "pipeline-check";
         } else if (flag == "--logits") {
             const std::string_view which = value();
             if (which != "last" && which != "all") {
@@ -288,6 +329,18 @@ Options parse(std::span<char*> args) {
             options.speculative.draft_tokens = static_cast<std::uint32_t>(parse_int(value(), flag));
         } else if (flag == "--adaptive-draft") {
             options.speculative.adaptive_draft = true;
+        } else if (flag == "--helper-pipeline") {
+            const std::string_view which = value();
+            if (which != "on" && which != "off") {
+                throw std::invalid_argument("--helper-pipeline: on or off");
+            }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            options.helper_pipeline =
+                which == "on" ? fn::HelperPipeline::Enabled : fn::HelperPipeline::Disabled;
+#else
+            throw std::invalid_argument(
+                "--helper-pipeline requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
         } else if (flag == "--expert-helper-pci") {
             options.expert_helper_pci = ninfer::normalize_helper_pci(value());
         } else if (flag == "--profile-decode") {
@@ -344,6 +397,33 @@ Options parse(std::span<char*> args) {
             options.interleave_file = value();
         } else if (flag == "--prompt-offset") {
             options.prompt_offset = parse_int(value(), flag);
+        } else if (flag == "--sampler") {
+            const auto sampler = value();
+            if (sampler != "greedy" && sampler != "p-less") {
+                throw std::invalid_argument("--sampler: greedy or p-less");
+            }
+            options.bench_sampler =
+                sampler == "greedy" ? BenchSampler::Greedy : BenchSampler::PLess;
+        } else if (flag == "--temperature") {
+            const auto text      = value();
+            const auto* begin    = text.data();
+            const auto* end      = begin + text.size();
+            float temperature    = 0.0F;
+            const auto [ptr, ec] = std::from_chars(begin, end, temperature);
+            if (ec != std::errc{} || ptr != end || !(temperature >= 0.0F && temperature <= 2.0F)) {
+                throw std::invalid_argument("--temperature: a finite number in [0,2]");
+            }
+            options.bench_temperature = temperature;
+        } else if (flag == "--seed") {
+            const auto text      = value();
+            const auto* begin    = text.data();
+            const auto* end      = begin + text.size();
+            std::uint64_t seed   = 0;
+            const auto [ptr, ec] = std::from_chars(begin, end, seed);
+            if (ec != std::errc{} || ptr != end) {
+                throw std::invalid_argument("--seed: an unsigned 64-bit integer");
+            }
+            options.bench_seed = seed;
         } else {
             throw std::invalid_argument("unknown argument " + std::string(flag));
         }
@@ -363,10 +443,15 @@ Options parse(std::span<char*> args) {
     if (options.decode_tokens < 1) { throw std::invalid_argument("--decode must be positive"); }
     if (options.bucket < 1) { throw std::invalid_argument("--bucket must be positive"); }
     fn::validate_speculative_options(options.speculative);
-    if (!options.lanes_bench_mode && !options.lanes_trace_mode &&
+    if (!options.lanes_bench_mode && !options.lanes_trace_mode && !options.pipeline_check_mode &&
         options.speculative.backend != ninfer::SpeculativeBackend::None) {
+        throw std::invalid_argument("--spec applies only to lanes-bench, lanes-trace and "
+                                    "pipeline-check; dflash-acceptance fixes K=3");
+    }
+    if (!options.lanes_bench_mode &&
+        (options.bench_sampler || options.bench_temperature || options.bench_seed)) {
         throw std::invalid_argument(
-            "--spec applies only to lanes-bench and lanes-trace; dflash-acceptance fixes K=3");
+            "--sampler, --temperature and --seed apply only to lanes-bench");
     }
     return options;
 }
@@ -554,7 +639,7 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
                 .select_budget = select_budget(options.budget),
                 .logits        = logits,
                 .trace_verify_routes =
-                    options.lanes_trace_mode &&
+                    (options.lanes_trace_mode || options.pipeline_check_mode) &&
                     options.speculative.backend != ninfer::SpeculativeBackend::None,
                 .window_min_tokens  = options.window_min_tokens,
                 .expert_staging     = options.expert_staging,
@@ -565,6 +650,9 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
         .expert_cache_bytes   = std::nullopt,
         .calib_counts         = calib_counts,
         .expert_helper_pci    = options.expert_helper_pci,
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        .helper_pipeline = options.helper_pipeline,
+#endif
     };
     if (options.expert_cache_mib >= 0) {
         program_options.expert_cache_bytes = static_cast<std::size_t>(options.expert_cache_mib)
@@ -1000,6 +1088,367 @@ struct LaneComparison {
         json << "]}";
     }
 };
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// Word-wise FNV-1a over a byte range (a trailing partial word zero-padded), seeded with its length.
+// Every step is a bijection of the running hash, so ranges that differ in a single word always
+// digest differently; any other collision has probability about 2^-64.
+std::uint64_t image_digest(std::span<const std::byte> bytes) {
+    constexpr std::uint64_t kPrime = 0x100000001b3ULL;
+    std::uint64_t hash             = 0xcbf29ce484222325ULL ^ bytes.size();
+    std::size_t at                 = 0;
+    for (; at + sizeof(std::uint64_t) <= bytes.size(); at += sizeof(std::uint64_t)) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, bytes.data() + at, sizeof(word));
+        hash = (hash ^ word) * kPrime;
+    }
+    std::uint64_t tail = 0;
+    std::memcpy(&tail, bytes.data() + at, bytes.size() - at);
+    return (hash ^ tail) * kPrime;
+}
+
+// Digests of one lane's continuation image (State::continuation_tail_logits): the state before
+// the tail logits (GDN convolution and recurrent slots, PLE history), the tail logits (the head's
+// output), and the state after them (DFlash2 context, pending features and metadata).
+struct ImageDigest {
+    std::uint64_t state   = 0;
+    std::uint64_t logits  = 0;
+    std::uint64_t drafter = 0;
+};
+
+// One verification's results: logits, features and routes read before its commit, and one image
+// digest per row after it.
+struct PipelineObservation {
+    std::vector<std::uint16_t> logits;   // BF16 [248320, T]; empty for a speculative round
+    std::vector<std::uint16_t> features; // BF16 [features, T], DFlash2 target features
+    std::vector<std::int32_t> routes;    // I32 [48][10, T], each layer's routed experts
+    std::vector<ImageDigest> images;
+};
+
+// The columns c in [0, count) whose per_column elements differ between column first + c of `a`
+// and column c of `b`.
+template <class T>
+std::int64_t differing_columns(std::span<const T> a, std::size_t first, std::span<const T> b,
+                               std::size_t count, std::size_t per_column) {
+    std::int64_t differing = 0;
+    for (std::size_t c = 0; c < count; ++c) {
+        differing += std::ranges::equal(a.subspan((first + c) * per_column, per_column),
+                                        b.subspan(c * per_column, per_column))
+                         ? 0
+                         : 1;
+    }
+    return differing;
+}
+
+// The exact per-row comparison of `part` (rows [first_row, first_row + rows) of `whole`, verified
+// alone or through another path) with `whole`, for chains of `width` columns.
+struct ExactComparison {
+    std::int64_t feature_columns = 0;  // columns whose DFlash2 features differ
+    std::int64_t route_columns   = 0;  // (layer, column) pairs whose routed experts differ
+    std::int64_t lane_states     = 0;  // lanes whose GDN and PLE state differs
+    std::int64_t drafter_states  = 0;  // lanes whose DFlash2 context, pending features or metadata
+                                       // differs (compared only when `drafter` is set)
+    std::int64_t tail_logits_same = 0; // lanes with identical tail logits (informational)
+
+    ExactComparison(const PipelineObservation& whole, const PipelineObservation& part,
+                    std::size_t first_row, std::size_t rows, std::size_t width, bool drafter) {
+        const std::size_t columns       = rows * width;
+        const std::size_t first         = first_row * width;
+        const std::size_t whole_columns = whole.routes.size() / fn::kLayers / ninfer::ops::kMoeTopK;
+        const std::size_t per_feature   = whole.features.size() / whole_columns;
+        feature_columns =
+            differing_columns(std::span<const std::uint16_t>(whole.features), first,
+                              std::span<const std::uint16_t>(part.features), columns, per_feature);
+        for (std::int32_t layer = 0; layer < fn::kLayers; ++layer) {
+            const auto l = static_cast<std::size_t>(layer);
+            route_columns += differing_columns(
+                std::span<const std::int32_t>(whole.routes)
+                    .subspan(l * whole_columns * ninfer::ops::kMoeTopK,
+                             whole_columns * ninfer::ops::kMoeTopK),
+                first,
+                std::span<const std::int32_t>(part.routes)
+                    .subspan(l * columns * ninfer::ops::kMoeTopK, columns * ninfer::ops::kMoeTopK),
+                columns, ninfer::ops::kMoeTopK);
+        }
+        for (std::size_t row = 0; row < rows; ++row) {
+            const ImageDigest& w = whole.images[first_row + row];
+            const ImageDigest& p = part.images[row];
+            lane_states += w.state == p.state ? 0 : 1;
+            drafter_states += !drafter || w.drafter == p.drafter ? 0 : 1;
+            tail_logits_same += w.logits == p.logits ? 1 : 0;
+        }
+    }
+
+    [[nodiscard]] std::int64_t mismatches() const {
+        return feature_columns + route_columns + lane_states + drafter_states;
+    }
+
+    void report(std::ostream& log, std::ostream& json) const {
+        log << feature_columns << " feature columns, " << route_columns
+            << " layer-columns of routes, " << lane_states << " lane states and " << drafter_states
+            << " drafter states differ; tail logits identical in " << tail_logits_same << " lanes";
+        json << "{\"feature_columns_differing\": " << feature_columns
+             << ", \"route_layer_columns_differing\": " << route_columns
+             << ", \"lane_states_differing\": " << lane_states
+             << ", \"drafter_states_differing\": " << drafter_states
+             << ", \"tail_logits_identical_lanes\": " << tail_logits_same << "}";
+    }
+};
+#endif
+
+// pipeline-check: the exactness gate of lane-split pipelining of helper verification rounds
+// (helper_round_split.h). Every Op of a pipelined half before the head runs on that half's
+// columns exactly as in a round of the half alone; only the final hyper-connection read and the
+// head run once over all T columns, and their arithmetic may depend on T. For every batch size B
+// of --lanes and chain width W in [2, --draft-tokens + 1], lanes 0 .. B-1 prefill their prompts
+// (lane i: tokens [i P, (i + 1) P - W) of the stream, P the first --prompt-lengths value), and
+// every run below starts from that state, restored from exact continuation images:
+// - Where the policy pipelines (B, W), the eager pipelined verification of the next W stream
+//   tokens, committed in full, is compared exactly with each half verified and committed alone,
+//   unsplit: per column the DFlash2 target features and every layer's routed experts, and per
+//   lane the committed continuation image except its tail logits (GDN records written at the
+//   half's row offset and folded, PLE history, pending features, DFlash2 context and metadata).
+//   Informational only: the logits columns and tail logits bit-identical to the half alone (head
+//   outputs) and the pipelined logits against the unsplit round's (KL(unsplit || pipelined),
+//   top-1).
+// - At every (B, W), pipelined or not, a speculative round with K = W - 1 through the captured
+//   graph pair (the production path) is compared exactly with the eager verification of the chain
+//   it verified, both committed with its licensed counts: features, routes and every lane's GDN
+//   and PLE state. Its DFlash2 context and pending features follow the drafter, which only the
+//   speculative round runs. The unpipelined shapes are the graph-versus-eager control.
+// Mirrors make a route local while its record is resident, so two runs are comparable only under
+// the same mirror set. Nothing here refills (after startup only Program::service_expert_refill
+// places a mirror), so the set can only shrink, through demand admission or a KV reclaim; an
+// unchanged resident count across a shape's runs therefore means an unchanged set. A shape whose
+// count changed is reported but its comparisons are inconclusive and excluded from the verdict.
+// Writes pipeline_check.json; returns 1 when any exact comparison of a shape with a fixed mirror
+// set differs or no pipelined shape kept its mirror set, and 0 otherwise.
+int run_pipeline_check(const Options& options, std::span<const std::int32_t> stream_tokens) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (!options.expert_helper_pci) {
+        throw std::invalid_argument("pipeline-check needs --expert-helper-pci");
+    }
+    if (options.speculative.backend == ninfer::SpeculativeBackend::None ||
+        options.speculative.draft_tokens < 1) {
+        throw std::invalid_argument(
+            "pipeline-check needs --spec dflash and --draft-tokens K >= 1: only verification "
+            "rounds are pipelined");
+    }
+    const std::int32_t prompt_tokens = options.prompt_lengths.front();
+    const std::int32_t lanes_max     = std::ranges::max(options.lane_counts);
+    const auto widest = static_cast<std::int32_t>(options.speculative.draft_tokens) + 1;
+    if (std::ranges::min(options.lane_counts) < 1 || lanes_max > fn::kMaxLanes) {
+        throw std::invalid_argument("--lanes: batch sizes in [1, 12]");
+    }
+    if (prompt_tokens <= widest) {
+        throw std::invalid_argument("pipeline-check: the prompt must be longer than a chain");
+    }
+    if (static_cast<std::size_t>(prompt_tokens) * static_cast<std::size_t>(lanes_max) >
+        stream_tokens.size()) {
+        throw std::invalid_argument("pipeline-check: the token file holds too few prompts");
+    }
+    std::filesystem::create_directories(options.out);
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(options.artifact);
+    const fn::LoadedModel model(reader, device);
+    const std::int64_t reserve = std::int64_t{prompt_tokens} + 1;
+    fn::Program program(model,
+                        program_options_for(options, std::max(prompt_tokens + 1, options.context),
+                                            fn::LogitColumns::Last, {}, lanes_max,
+                                            options.kv_capacity),
+                        device);
+    print_plan(program);
+    fn::Forward& forward = program.forward();
+    fn::State& state     = program.state();
+    // Images are digested from one pinned scratch buffer; the baselines restored before every run
+    // are kept whole, one per lane.
+    const std::size_t image_bytes    = state.continuation_bytes();
+    const fn::State::ImageRange tail = state.continuation_tail_logits();
+    const ninfer::PinnedHostBuffer image(image_bytes);
+    std::vector<ninfer::PinnedHostBuffer> baselines;
+    baselines.reserve(static_cast<std::size_t>(lanes_max));
+    for (std::int32_t i = 0; i < lanes_max; ++i) { baselines.emplace_back(image_bytes); }
+    const auto digest = [&](fn::Lane lane) {
+        state.pack_continuation(lane, image.data(), device.stream);
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        const std::span<const std::byte> bytes(static_cast<const std::byte*>(image.data()),
+                                               image_bytes);
+        return ImageDigest{.state   = image_digest(bytes.first(tail.offset)),
+                           .logits  = image_digest(bytes.subspan(tail.offset, tail.bytes)),
+                           .drafter = image_digest(bytes.subspan(tail.offset + tail.bytes))};
+    };
+    // Features and routes of the latest unresolved verify frame.
+    const auto read_frame = [&] {
+        PipelineObservation observation;
+        observation.features = download_bf16(forward.dflash_features(), device.stream);
+        for (std::int32_t layer = 0; layer < fn::kLayers; ++layer) {
+            const std::vector<std::int32_t> routes =
+                download<std::int32_t>(forward.verify_routes(layer), device.stream);
+            observation.routes.insert(observation.routes.end(), routes.begin(), routes.end());
+        }
+        return observation;
+    };
+    constexpr auto kVocab = static_cast<std::size_t>(fn::kVocabRows);
+    std::ofstream report(options.out / "pipeline_check.json");
+    report << std::setprecision(6) << "{\"prompt_tokens\": " << prompt_tokens
+           << ", \"shapes\": [\n";
+    bool first_shape                  = true;
+    std::int64_t conclusive_pipelined = 0;
+    std::int64_t inconclusive_shapes  = 0;
+    std::int64_t mismatches           = 0;
+    for (const std::int32_t rows : options.lane_counts) {
+        for (std::int32_t width = 2; width <= widest; ++width) {
+            const bool pipelined = forward.round_split(rows, width) == fn::HelperRoundSplit::Halves;
+            const std::int32_t prefix = prompt_tokens - width;
+            const auto columns        = static_cast<std::size_t>(width);
+            const auto row_count      = static_cast<std::size_t>(rows);
+            std::vector<fn::Lane> lanes;
+            std::vector<std::vector<std::int32_t>> prefixes;
+            std::vector<std::int32_t> chain;
+            for (std::int32_t i = 0; i < rows; ++i) {
+                const auto prompt = stream_tokens.subspan(
+                    static_cast<std::size_t>(i) * static_cast<std::size_t>(prompt_tokens),
+                    static_cast<std::size_t>(prompt_tokens));
+                lanes.push_back(open_greedy(program, reserve));
+                prefixes.emplace_back(prompt.begin(), prompt.begin() + prefix);
+                static_cast<void>(prefill_prompt(program, lanes.back(), prefixes.back()));
+                chain.insert(chain.end(), prompt.begin() + prefix, prompt.end());
+                state.pack_continuation(lanes.back(), baselines[static_cast<std::size_t>(i)].data(),
+                                        device.stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            // After the prefills, whose KV reclaims may evict mirrors.
+            const std::int32_t mirrors_before = program.experts().resident_mirrors(device.stream);
+            std::int64_t shape_mismatches     = 0;
+
+            const auto restore = [&] {
+                for (std::size_t i = 0; i < row_count; ++i) {
+                    program.reuse_lane(lanes[i], reserve, prefixes[i], fn::LaneSampling{},
+                                       baselines[i].data());
+                }
+            };
+            const std::vector<std::int32_t> full(row_count, width);
+            // Restores the prefixes, verifies `tokens` on `subset` eagerly under `schedule` and
+            // commits `counts`.
+            const auto verify_eager =
+                [&](std::span<const fn::Lane> subset, std::span<const std::int32_t> tokens,
+                    fn::RoundSchedule schedule, std::span<const std::int32_t> counts) {
+                    restore();
+                    const ninfer::Tensor logits = forward.verify(
+                        subset, tokens, width,
+                        std::span<const std::int32_t>(full).first(subset.size()), schedule);
+                    PipelineObservation observation = read_frame();
+                    observation.logits              = download_bf16(logits, device.stream);
+                    forward.commit_verify(counts);
+                    for (const fn::Lane lane : subset) {
+                        observation.images.push_back(digest(lane));
+                    }
+                    return observation;
+                };
+            std::cerr << "B=" << rows << " W=" << width << " (T=" << row_count * columns << ", "
+                      << (pipelined ? "pipelined" : "unsplit") << "): ";
+            report << (first_shape ? "" : ",\n") << "  {\"lanes\": " << rows
+                   << ", \"width\": " << width << ", \"columns\": " << row_count * columns
+                   << ", \"pipelined\": " << (pipelined ? "true" : "false");
+            first_shape = false;
+            if (pipelined) {
+                const PipelineObservation split =
+                    verify_eager(lanes, chain, fn::RoundSchedule::Policy, full);
+                restore();
+                const std::vector<std::uint16_t> unsplit = download_bf16(
+                    forward.verify(lanes, chain, width, full, fn::RoundSchedule::Whole),
+                    device.stream);
+                LaneComparison versus_unsplit{.rows = rows * width};
+                for (std::size_t c = 0; c < row_count * columns; ++c) {
+                    versus_unsplit.add(compare(
+                        std::span<const std::uint16_t>(unsplit).subspan(c * kVocab, kVocab),
+                        std::span<const std::uint16_t>(split.logits).subspan(c * kVocab, kVocab)));
+                }
+                const auto first_rows = static_cast<std::size_t>(fn::helper_first_half_rows(rows));
+                report << ", \"halves\": [";
+                for (const auto& [begin, count] : {std::pair{std::size_t{0}, first_rows},
+                                                   std::pair{first_rows, row_count - first_rows}}) {
+                    const PipelineObservation alone = verify_eager(
+                        std::span<const fn::Lane>(lanes).subspan(begin, count),
+                        std::span<const std::int32_t>(chain).subspan(begin * columns,
+                                                                     count * columns),
+                        fn::RoundSchedule::Whole, std::span<const std::int32_t>(full).first(count));
+                    const ExactComparison exact(split, alone, begin, count, columns, true);
+                    shape_mismatches += exact.mismatches();
+                    const std::int64_t logits_differing = differing_columns(
+                        std::span<const std::uint16_t>(split.logits), begin * columns,
+                        std::span<const std::uint16_t>(alone.logits), count * columns, kVocab);
+                    std::cerr << "rows [" << begin << ", " << begin + count << ") vs alone: ";
+                    exact.report(std::cerr, report << (begin == 0 ? "" : ", "));
+                    std::cerr << "; logits columns identical "
+                              << static_cast<std::int64_t>(count * columns) - logits_differing
+                              << " / " << count * columns << "\n  ";
+                }
+                report << "], \"pipelined_vs_unsplit\": ";
+                std::cerr << "pipelined vs unsplit logits: ";
+                versus_unsplit.report(std::cerr, report);
+                std::cerr << "  ";
+            }
+            // The speculative round through the captured graph pair, then the eager verification
+            // of the chain it verified, both committed with its licensed counts.
+            restore();
+            std::vector<std::int32_t> anchors;
+            anchors.reserve(row_count);
+            for (std::size_t row = 0; row < row_count; ++row) {
+                anchors.push_back(chain[row * columns]);
+            }
+            const std::vector<ninfer::ops::SamplingConfig> configs = greedy_configs(row_count);
+            const std::vector<std::int32_t> extents(row_count, width - 1);
+            const std::vector<const ninfer::targets::qwen3_6::OutputSession*> outputs(row_count,
+                                                                                      nullptr);
+            const fn::SpeculativeRows round = forward.speculate(
+                lanes, anchors, configs, width - 1, extents, fn::RoundLogprobs::Skip, outputs);
+            const std::vector<std::int32_t> counts(round.counts.begin(), round.counts.end());
+            const std::span<const std::int32_t> verified = forward.verify_tokens();
+            const std::vector<std::int32_t> spec_chain(verified.begin(), verified.end());
+            PipelineObservation speculative = read_frame();
+            forward.resolve_speculative(counts);
+            for (const fn::Lane lane : lanes) { speculative.images.push_back(digest(lane)); }
+            const PipelineObservation eager =
+                verify_eager(lanes, spec_chain, fn::RoundSchedule::Policy, counts);
+            const ExactComparison exact(eager, speculative, 0, row_count, columns, false);
+            shape_mismatches += exact.mismatches();
+            std::int64_t committed = 0;
+            for (const std::int32_t count : counts) { committed += count; }
+            std::cerr << "speculative graphs vs eager (" << committed << " committed tokens): ";
+            exact.report(std::cerr, report << ", \"speculative_vs_eager\": ");
+            const std::int32_t mirrors_after = program.experts().resident_mirrors(device.stream);
+            const bool mirrors_fixed         = mirrors_after == mirrors_before;
+            if (mirrors_fixed) {
+                mismatches += shape_mismatches;
+                conclusive_pipelined += pipelined ? 1 : 0;
+            } else {
+                ++inconclusive_shapes;
+            }
+            std::cerr << "\n  resident mirrors " << mirrors_before << " -> " << mirrors_after
+                      << (mirrors_fixed ? "" : " (mirror set changed: inconclusive)") << '\n';
+            report << ", \"resident_mirrors\": [" << mirrors_before << ", " << mirrors_after
+                   << "], \"conclusive\": " << (mirrors_fixed ? "true" : "false") << "}";
+            for (const fn::Lane lane : lanes) { program.close_lane(lane); }
+        }
+    }
+    const bool pass = mismatches == 0 && conclusive_pipelined > 0;
+    report << "\n], \"conclusive_pipelined_shapes\": " << conclusive_pipelined
+           << ", \"inconclusive_shapes\": " << inconclusive_shapes
+           << ", \"exact_mismatches\": " << mismatches
+           << ", \"pass\": " << (pass ? "true" : "false") << "}\n";
+    if (!report) { throw std::runtime_error("cannot write pipeline_check.json"); }
+    std::cerr << "pipeline-check: " << (pass ? "PASS" : "FAIL") << " (" << conclusive_pipelined
+              << " conclusive pipelined shapes, " << inconclusive_shapes << " inconclusive shapes, "
+              << mismatches << " exact mismatches)\n";
+    return pass ? 0 : 1;
+#else
+    static_cast<void>(options);
+    static_cast<void>(stream_tokens);
+    throw std::invalid_argument(
+        "pipeline-check requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
+}
 
 // lanes-check: per-lane correctness of lane-batched decode. Lane i's prompt is tokens [i P,
 // (i + 1) P) of the token stream (P = the first --prompt-lengths value). Each lane is first run
@@ -1466,6 +1915,7 @@ int run(const Options& options) {
     if (options.lanes_bench_mode) { return run_lanes_bench(options, all_tokens); }
     if (options.dflash_acceptance_mode) { return run_dflash_acceptance(options, token_file); }
     if (options.lanes_trace_mode) { return run_lanes_trace(options, all_tokens); }
+    if (options.pipeline_check_mode) { return run_pipeline_check(options, all_tokens); }
     if (options.trace_mode) { return run_trace(options, all_tokens); }
     const auto length =
         static_cast<std::int32_t>(all_tokens.size() / static_cast<std::size_t>(sequences));

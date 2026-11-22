@@ -2,11 +2,13 @@
 // dispatch to the launcher. Host-compiled; never includes the kernel code.
 #include "ninfer/ops/moe_expert_partition.h"
 
+#include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/moe_expert_record.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
 #include "ops/launcher/moe_expert_partition.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -41,7 +43,8 @@ bool overlaps(const Tensor& a, const Tensor& b) {
 } // namespace
 
 void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
-                          const Tensor& local_experts, Tensor& compact_map, Tensor& compact_count,
+                          const Tensor& local_experts, const MoePartitionMirrors* mirrors,
+                          Tensor& routed_local, Tensor& compact_map, Tensor& compact_count,
                           Tensor& compact_x, Tensor& compact_ids, Tensor& compact_weights,
                           cudaStream_t stream) {
     constexpr const char* kOp   = "moe_expert_partition";
@@ -56,6 +59,19 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
             "route_weights must be aligned contiguous FP32 [10,T]");
     require(is_tensor(local_experts, DType::I32, kMoeExpertMaskWords, 1), kOp,
             "local_experts must be aligned contiguous I32 [16]");
+    if (mirrors != nullptr) {
+        require(is_tensor(mirrors->expert_ptr, DType::I64, kMoeHelperExperts, 1) &&
+                    is_tensor(mirrors->host_ptr, DType::I64, kMoeHelperExperts, 1),
+                kOp, "expert_ptr and host_ptr must be aligned contiguous I64 [512]");
+        const Tensor& activity = mirrors->activity;
+        require(activity.dtype == DType::I32 && activity.ne[0] == kMoeMirrorActivityEntries &&
+                    activity.ne[1] == 1 && activity.ne[2] == 1 && activity.ne[3] == 1 &&
+                    activity.is_contiguous() && activity.data != nullptr &&
+                    reinterpret_cast<std::uintptr_t>(activity.data) % sizeof(std::int32_t) == 0,
+                kOp, "the mirror activity must be 4-byte aligned contiguous I32 [3]");
+    }
+    require(is_tensor(routed_local, DType::I32, kMoeExpertMaskWords, 1), kOp,
+            "routed_local must be aligned contiguous I32 [16]");
     require(is_tensor(compact_map, DType::I32, tokens, 1), kOp,
             "compact_map must be aligned contiguous I32 [T]");
     require(is_tensor(compact_count, DType::I32, 1, 1), kOp,
@@ -66,25 +82,44 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
             "compact_ids must be aligned contiguous I32 [10,C]");
     require(is_tensor(compact_weights, DType::FP32, kMoeHelperRoutesPerToken, capacity), kOp,
             "compact_weights must be aligned contiguous FP32 [10,C]");
-    const Tensor* outputs[] = {&compact_map, &compact_count, &compact_x, &compact_ids,
-                               &compact_weights};
+    const Tensor* outputs[] = {&routed_local, &compact_map, &compact_count,
+                               &compact_x,    &compact_ids, &compact_weights};
+    // The mirror tensors are inputs only when given.
+    const std::array<const Tensor*, 7> inputs = {&x,
+                                                 &expert_ids,
+                                                 &route_weights,
+                                                 &local_experts,
+                                                 mirrors != nullptr ? &mirrors->expert_ptr
+                                                                    : nullptr,
+                                                 mirrors != nullptr ? &mirrors->host_ptr : nullptr,
+                                                 mirrors != nullptr ? &mirrors->activity : nullptr};
     for (std::size_t i = 0; i < std::size(outputs); ++i) {
-        for (const Tensor* input : {&x, &expert_ids, &route_weights, &local_experts}) {
+        for (const Tensor* input : inputs) {
+            if (input == nullptr) { continue; }
             require(!overlaps(*outputs[i], *input), kOp, "outputs must be disjoint from inputs");
         }
         for (std::size_t k = i + 1; k < std::size(outputs); ++k) {
             require(!overlaps(*outputs[i], *outputs[k]), kOp, "outputs must be disjoint");
         }
     }
-    detail::moe_expert_partition_launch(static_cast<const std::uint16_t*>(x.data),
-                                        static_cast<const std::int32_t*>(expert_ids.data),
-                                        static_cast<const float*>(route_weights.data),
-                                        static_cast<const std::uint32_t*>(local_experts.data),
-                                        static_cast<std::int32_t*>(compact_map.data),
-                                        static_cast<std::uint32_t*>(compact_count.data),
-                                        static_cast<std::uint16_t*>(compact_x.data),
-                                        static_cast<std::int32_t*>(compact_ids.data),
-                                        static_cast<float*>(compact_weights.data), tokens, stream);
+    const std::uint64_t* expert_ptr  = nullptr;
+    const std::uint64_t* host_ptr    = nullptr;
+    const std::int32_t* mirror_slots = nullptr;
+    if (mirrors != nullptr) {
+        expert_ptr   = static_cast<const std::uint64_t*>(mirrors->expert_ptr.data);
+        host_ptr     = static_cast<const std::uint64_t*>(mirrors->host_ptr.data);
+        mirror_slots = static_cast<const std::int32_t*>(mirrors->activity.data) + kMoeMirrorSlots;
+    }
+    detail::moe_expert_partition_launch(
+        static_cast<const std::uint16_t*>(x.data),
+        static_cast<const std::int32_t*>(expert_ids.data),
+        static_cast<const float*>(route_weights.data),
+        static_cast<const std::uint32_t*>(local_experts.data), expert_ptr, host_ptr, mirror_slots,
+        static_cast<std::uint32_t*>(routed_local.data),
+        static_cast<std::int32_t*>(compact_map.data),
+        static_cast<std::uint32_t*>(compact_count.data),
+        static_cast<std::uint16_t*>(compact_x.data), static_cast<std::int32_t*>(compact_ids.data),
+        static_cast<float*>(compact_weights.data), tokens, stream);
 }
 
 void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, const Tensor& helper,

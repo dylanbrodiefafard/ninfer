@@ -11,7 +11,9 @@
 // can differ in routing and reduction order. Their numerical comparison therefore uses identical
 // per-position histories, not free-running answers: full next-token distributions on B1 teacher
 // trajectories, and selected-token logprobs/top-1 on each public Engine request's published
-// history. The latter also checks post-prefill request/state routing.
+// history. The latter also checks post-prefill request/state routing. With --with-helper, decode
+// routes follow the mirror set that prior traffic left, so a repeated request is held to its
+// solo run's exact first token and to that history replay instead (RepeatedRequests).
 
 #include "ninfer/engine.h"
 
@@ -22,6 +24,8 @@
 #include "runtime/program.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/moe_helper_contract.h"
+#include "ninfer/ops/qsa.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
 
@@ -174,13 +178,21 @@ void flex_refill_parity(const Inputs& inputs) {
     const ninfer::artifact::Reader reader(inputs.artifact);
     const fn::LoadedModel model(reader, device);
     const Tokens prompt = prompt_tokens(128, 791);
-    const auto execute  = [&](bool refill) {
-        fn::ProgramOptions options;
-        options.ngram_table        = inputs.ngram_table;
-        options.context_tokens     = 32768;
-        options.kv_capacity_tokens = (40 + 2 * 244) * 64;
-        options.lanes              = 2;
-        fn::Program program(model, options, device);
+    fn::ProgramOptions options;
+    options.ngram_table        = inputs.ngram_table;
+    options.context_tokens     = 32768;
+    options.kv_capacity_tokens = (40 + 2 * 244) * 64;
+    options.lanes              = 2;
+    options.expert_helper_pci  = inputs.expert_helper_pci;
+    // With a helper, leave a real admitted tail even at this small KV capacity. After reclaim only
+    // one extent returns: its slots are needed by the tail, not mirrors.
+    if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
+    // Both runs share one Program and so one placement: a helper sizes its bank from the R9700's
+    // free memory, which falls from one helper Program to the next in a process. Each run
+    // reclaims every extent before its prefill, so its flex slots start empty. The refill run goes
+    // first, so that no earlier decode round's demand misses gate its initial fill.
+    fn::Program program(model, options, device);
+    const auto execute = [&](bool refill) {
         const auto lane   = program.open_lane(33 * 64, fn::LaneSampling{}).value();
         const auto filler = program.open_lane((40 + 2 * 244 - 33) * 64, fn::LaneSampling{}).value();
         require(program.kv_free_tokens() == 0, "refill parity did not fill the QSA pool");
@@ -247,8 +259,8 @@ void flex_refill_parity(const Inputs& inputs) {
         program.close_lane(lane);
         return std::pair{generated, distributions};
     };
-    const auto control  = execute(false);
     const auto refilled = execute(true);
+    const auto control  = execute(false);
     require_equal(refilled.first, control.first, "background flex refill greedy output");
     require(refilled.second == control.second,
             "background flex refill changed represented BF16 decode logits");
@@ -402,7 +414,8 @@ void verify_parity(const Inputs& inputs) {
                 const std::array lanes{lane};
                 const std::array<std::int32_t, 1> valid{1};
                 const auto input = std::span<const std::int32_t>(chain).first(1);
-                static_cast<void>(program.forward().verify(lanes, input, 1, valid));
+                static_cast<void>(
+                    program.forward().verify(lanes, input, 1, valid, fn::RoundSchedule::Policy));
                 program.forward().commit_verify(valid);
                 program.state().pack_continuation(lane, after.data(), device.stream);
                 CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -424,7 +437,8 @@ void verify_parity(const Inputs& inputs) {
                 const std::array valid{width};
                 const auto input = std::span<const std::int32_t>(chain).subspan(
                     static_cast<std::size_t>(offset), static_cast<std::size_t>(width));
-                const auto actual = program.forward().verify(lanes, input, width, valid);
+                const auto actual =
+                    program.forward().verify(lanes, input, width, valid, fn::RoundSchedule::Policy);
                 std::vector<std::uint16_t> values(static_cast<std::size_t>(fn::kVocabRows) *
                                                   static_cast<std::size_t>(width));
                 CUDA_CHECK(cudaMemcpy(values.data(), actual.data, values.size() * sizeof(values[0]),
@@ -502,13 +516,16 @@ void verify_parity(const Inputs& inputs) {
                         } catch (const std::logic_error&) { rejected = true; }
                         require(rejected, "a shared-logit writer left a stale verify frame live");
                     };
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     static_cast<void>(program.finish_prompt(prefill_lane));
                     require_stale_rejected();
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     static_cast<void>(program.forward().score(prefill_lane, input.first(2)));
                     require_stale_rejected();
-                    static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                    static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                               fn::RoundSchedule::Policy));
                     program.forward().commit_verify(valid);
                     require(program.state().committed(lane) == frontier + width,
                             "accepted verification has an incorrect frontier");
@@ -528,7 +545,8 @@ void verify_parity(const Inputs& inputs) {
                     };
                     for (std::int32_t count = 1; count < width; ++count) {
                         const std::array prefix_count{count};
-                        static_cast<void>(program.forward().verify(lanes, input, width, valid));
+                        static_cast<void>(program.forward().verify(lanes, input, width, valid,
+                                                                   fn::RoundSchedule::Policy));
                         program.forward().commit_verify(prefix_count);
                         program.state().pack_continuation(lane, after.data(), device.stream);
                         CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -536,8 +554,8 @@ void verify_parity(const Inputs& inputs) {
                         // A non-speculative teacher-forced same-width route has only this
                         // prefix available and commits all of it. Invalid future columns must
                         // not affect the accepted canonical image.
-                        static_cast<void>(
-                            program.forward().verify(lanes, input, width, prefix_count));
+                        static_cast<void>(program.forward().verify(
+                            lanes, input, width, prefix_count, fn::RoundSchedule::Policy));
                         program.forward().commit_verify(prefix_count);
                         program.state().pack_continuation(lane, committed.data(), device.stream);
                         CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -898,7 +916,9 @@ void idle_headroom_suite(const Inputs& inputs) {
         auto options                  = engine_options(inputs, 3, 4096, kPoolTokens);
         options.kv_ram_capacity_bytes = std::size_t{512} << 20;
         options.kv_idle_timeout       = 1;
-        options.kv_idle_headroom      = 0;
+        // The smaller helper tail need not demand all five extents. In that mode require the
+        // same lendable region through explicit headroom rather than depending on placement.
+        options.kv_idle_headroom = inputs.expert_helper_pci ? kRegionTokens : 0;
         return std::make_unique<ninfer::Engine>(options);
     };
     const auto settle = [](ninfer::Engine& engine, std::chrono::seconds window) {
@@ -910,8 +930,9 @@ void idle_headroom_suite(const Inputs& inputs) {
         // lendable: every timer expires, yet no lane is captured or released.
         const auto engine = make_engine();
         const auto memory = engine->memory_summary();
-        require(memory.expert_flex_region_extents == 5 && memory.expert_flex_demand_extents == 5,
-                "idle-headroom suite needs the flex demand to cover its five-extent region");
+        require(memory.expert_flex_region_extents == 5 &&
+                    (inputs.expert_helper_pci || memory.expert_flex_demand_extents == 5),
+                "idle-headroom suite needs demand plus headroom to cover its five-extent region");
         for (std::uint32_t seed = 281; seed < 284; ++seed) {
             (void)reusable(*engine, prompt_tokens(512, seed));
         }
@@ -1532,41 +1553,107 @@ constexpr std::uint32_t kLongPrompt     = 40000; // super-chunks 16384, 16384, 7
 // The interrupting request finishes within the mixed_forward_rounds (12) decode rounds that run
 // before the resumed owner's next super-chunk: one token from prefill, seven from decode.
 constexpr std::uint32_t kInterruptingOutputs = 8;
+constexpr std::uint32_t kInterruptedOutputs  = 16;
 
-struct EngineBatchObservation {
+// One public greedy request: its prompt and published tokens with each token's selected logprob.
+struct EngineObservation {
     Tokens prompt;
     Tokens tokens;
     std::vector<float> selected_logprobs;
 };
 
-using EngineBatch = std::array<EngineBatchObservation, kLanes>;
+using EngineBatch = std::array<EngineObservation, kLanes>;
+
+// A repeated request's published history, replayed on the Program after the Engine closes.
+struct EngineHistory {
+    std::string label;
+    EngineObservation observation;
+};
+
+// Greedy raw output with one top logprob, so every published token carries its selected logprob.
+ninfer::RequestOptions observed(std::uint32_t outputs) {
+    auto request                = greedy(outputs);
+    request.output.raw          = true;
+    request.output.top_logprobs = 1;
+    return request;
+}
+
+// Requires a request made with observed(outputs) to reach its output limit, and pairs each
+// published token with its selected logprob.
+EngineObservation observation_of(Tokens prompt, ninfer::GenerationResult result,
+                                 std::uint32_t outputs, const std::string& label) {
+    require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                result.generated_token_ids.size() == outputs,
+            label + ": output limit");
+    require(result.content_logprobs.size() == result.generated_token_ids.size(),
+            label + ": raw request lost a selected-token logprob");
+    EngineObservation observation{.prompt = std::move(prompt),
+                                  .tokens = std::move(result.generated_token_ids)};
+    observation.selected_logprobs.reserve(result.content_logprobs.size());
+    for (std::size_t position = 0; position < result.content_logprobs.size(); ++position) {
+        const auto& record = result.content_logprobs[position];
+        require(record.token == observation.tokens[position], label + ": token/logprob alignment");
+        observation.selected_logprobs.push_back(record.logprob);
+    }
+    return observation;
+}
+
+EngineObservation generate_observed(ninfer::Engine& engine, const Tokens& prompt,
+                                    std::uint32_t outputs, const std::string& label) {
+    return observation_of(prompt,
+                          engine.generate(engine.prepare_tokens(prompt, false), observed(outputs)),
+                          outputs, label);
+}
+
+// How a request repeated after a scheduling event (a capacity wait, a prefill interruption, the
+// cancellation of other requests) must reproduce its solo run in the same Engine.
+enum class RepeatCriterion : std::uint8_t {
+    // Without the helper both runs execute identical B1 geometry, so their tokens are equal.
+    ExactTokens,
+    // With the helper, a decode route whose record has a mirror runs on the primary, and the
+    // mirror set follows prior traffic, so the two runs may part after the first token through
+    // different expert arithmetic alone. Prefill keeps the static split: the first token is still
+    // exact. The replay then holds every selected-token logprob and top-1 of the repeated history
+    // to an independent B1 Program evaluation of the same history, which a lane or state that the
+    // event corrupted moves away from.
+    HistoryReplay,
+};
+
+class RepeatedRequests {
+public:
+    explicit RepeatedRequests(RepeatCriterion criterion) : criterion_(criterion) {}
+
+    void require_reproduces(EngineObservation repeated, const Tokens& solo, std::string label) {
+        if (criterion_ == RepeatCriterion::ExactTokens) {
+            require_equal(repeated.tokens, solo, label);
+            return;
+        }
+        require(!repeated.tokens.empty() && !solo.empty() &&
+                    repeated.tokens.front() == solo.front(),
+                label + ": the prefill token differs from the solo run");
+        const auto parted = std::ranges::mismatch(repeated.tokens, solo).in1;
+        std::cout << label << ": "
+                  << (parted == repeated.tokens.end()
+                          ? std::string("equal to its solo run")
+                          : "parts from its solo run at " +
+                                std::to_string(parted - repeated.tokens.begin()))
+                  << "; replayed after the Engine closes\n";
+        histories_.push_back({.label = std::move(label), .observation = std::move(repeated)});
+    }
+
+    [[nodiscard]] std::span<const EngineHistory> histories() const { return histories_; }
+
+private:
+    RepeatCriterion criterion_;
+    std::vector<EngineHistory> histories_;
+};
 
 #include "teacher_forced_cases.h"
-
-std::vector<Tokens> concurrent(ninfer::Engine& engine, const std::vector<Tokens>& prompts,
-                               std::uint32_t outputs, std::vector<double>* queued = nullptr) {
-    std::vector<ninfer::GenerationHandle> handles;
-    handles.reserve(prompts.size());
-    for (const Tokens& prompt : prompts) {
-        handles.push_back(engine.submit(engine.prepare_tokens(prompt, false), greedy(outputs)));
-    }
-    std::vector<Tokens> results;
-    for (auto& handle : handles) {
-        ninfer::GenerationResult result = handle.wait();
-        require(result.finish_reason == ninfer::FinishReason::OutputLimit,
-                "concurrent request did not reach its output limit");
-        if (queued != nullptr) { queued->push_back(result.timings.queued_seconds); }
-        results.push_back(std::move(result.generated_token_ids));
-    }
-    return results;
-}
 
 EngineBatch concurrent_observations(ninfer::Engine& engine) {
     std::vector<Tokens> prompts;
     std::vector<ninfer::TokenId> first;
-    auto request                = greedy(kShortOutputs);
-    request.output.raw          = true;
-    request.output.top_logprobs = 1;
+    const auto request = observed(kShortOutputs);
     for (std::uint32_t i = 0; i < kLanes; ++i) {
         prompts.push_back(prompt_tokens(kShortPrompt + 17 * i, 100 + i));
         const auto result = engine.generate(engine.prepare_tokens(prompts.back(), false), request);
@@ -1583,23 +1670,9 @@ EngineBatch concurrent_observations(ninfer::Engine& engine) {
     }
     EngineBatch observations;
     for (std::size_t row = 0; row < handles.size(); ++row) {
-        auto result = handles[row].wait();
-        require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
-                    result.generated_token_ids.size() == kShortOutputs,
-                "concurrent output limit");
-        require(result.generated_token_ids.front() == first[row],
-                "C=4 request " + std::to_string(row) + ": first tokens differ");
-        auto& observation  = observations[row];
-        observation.prompt = prompts[row];
-        observation.tokens = std::move(result.generated_token_ids);
-        require(result.content_logprobs.size() == observation.tokens.size(),
-                "raw request lost a selected-token logprob");
-        observation.selected_logprobs.reserve(result.content_logprobs.size());
-        for (std::size_t position = 0; position < result.content_logprobs.size(); ++position) {
-            const auto& record = result.content_logprobs[position];
-            require(record.token == observation.tokens[position], "raw token/logprob alignment");
-            observation.selected_logprobs.push_back(record.logprob);
-        }
+        const std::string label = "C=4 request " + std::to_string(row);
+        observations[row] = observation_of(prompts[row], handles[row].wait(), kShortOutputs, label);
+        require(observations[row].tokens.front() == first[row], label + ": first tokens differ");
     }
     const ninfer::RuntimeStats after = engine.runtime_stats();
     const std::uint64_t rounds       = after.decode_rounds - before.decode_rounds;
@@ -1609,20 +1682,31 @@ EngineBatch concurrent_observations(ninfer::Engine& engine) {
     return observations;
 }
 
-void capacity_waits(ninfer::Engine& engine) {
+void capacity_waits(ninfer::Engine& engine, RepeatedRequests& repeated) {
     std::vector<Tokens> prompts;
     std::vector<Tokens> solo;
     for (std::uint32_t i = 0; i < 3; ++i) {
         prompts.push_back(prompt_tokens(kWaitPrompt, 200 + i));
-        solo.push_back(run(engine, prompts.back(), kWaitOutputs).generated_token_ids);
+        solo.push_back(
+            generate_observed(engine, prompts.back(), kWaitOutputs, "solo capacity request")
+                .tokens);
+    }
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    std::vector<ninfer::GenerationHandle> handles;
+    handles.reserve(prompts.size());
+    for (const Tokens& prompt : prompts) {
+        handles.push_back(
+            engine.submit(engine.prepare_tokens(prompt, false), observed(kWaitOutputs)));
     }
     std::vector<double> queued;
-    const ninfer::RuntimeStats before = engine.runtime_stats();
-    const std::vector<Tokens> waited  = concurrent(engine, prompts, kWaitOutputs, &queued);
-    const ninfer::RuntimeStats after  = engine.runtime_stats();
     for (std::uint32_t i = 0; i < 3; ++i) {
-        require_equal(waited[i], solo[i], "capacity-waiting request " + std::to_string(i));
+        const std::string label         = "capacity-waiting request " + std::to_string(i);
+        ninfer::GenerationResult result = handles[i].wait();
+        queued.push_back(result.timings.queued_seconds);
+        repeated.require_reproduces(
+            observation_of(prompts[i], std::move(result), kWaitOutputs, label), solo[i], label);
     }
+    const ninfer::RuntimeStats after = engine.runtime_stats();
     // Only one reservation fits the pool: the later two wait for at least one whole request.
     const auto waited_count =
         std::count_if(queued.begin(), queued.end(), [](double seconds) { return seconds > 0.5; });
@@ -1632,37 +1716,41 @@ void capacity_waits(ninfer::Engine& engine) {
     require(after.decode_row_rounds - before.decode_row_rounds ==
                 after.decode_rounds - before.decode_rounds,
             "two requests whose reservations exceed the pool decoded together");
-    std::cout << "KV-capacity waits: equal; queued " << queued[0] << " / " << queued[1] << " / "
+    std::cout << "KV-capacity waits: queued " << queued[0] << " / " << queued[1] << " / "
               << queued[2] << " s\n";
 }
 
-void prefill_interruption(ninfer::Engine& engine) {
+void prefill_interruption(ninfer::Engine& engine, RepeatedRequests& repeated) {
     const Tokens long_prompt  = prompt_tokens(kLongPrompt, 300);
     const Tokens short_prompt = prompt_tokens(kShortPrompt, 301);
-    const Tokens long_solo    = run(engine, long_prompt, 16).generated_token_ids;
-    const Tokens short_solo   = run(engine, short_prompt, kInterruptingOutputs).generated_token_ids;
+    const Tokens long_solo =
+        generate_observed(engine, long_prompt, kInterruptedOutputs, "solo long request").tokens;
+    const Tokens short_solo =
+        generate_observed(engine, short_prompt, kInterruptingOutputs, "solo short request").tokens;
 
     const std::uint64_t base = engine.runtime_stats().computed_prefill_tokens;
     ninfer::GenerationHandle owner =
-        engine.submit(engine.prepare_tokens(long_prompt, false), greedy(16));
+        engine.submit(engine.prepare_tokens(long_prompt, false), observed(kInterruptedOutputs));
     while (engine.runtime_stats().computed_prefill_tokens < base + 16384) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    const ninfer::GenerationResult interrupting =
-        engine.generate(engine.prepare_tokens(short_prompt, false), greedy(kInterruptingOutputs));
-    const std::uint64_t computed         = engine.runtime_stats().computed_prefill_tokens - base;
-    const ninfer::GenerationResult owned = owner.wait();
-    require_equal(interrupting.generated_token_ids, short_solo, "interrupting request");
-    require_equal(owned.generated_token_ids, long_solo, "interrupted owner");
+    EngineObservation interrupting =
+        generate_observed(engine, short_prompt, kInterruptingOutputs, "interrupting request");
+    const std::uint64_t computed = engine.runtime_stats().computed_prefill_tokens - base;
+    EngineObservation owned =
+        observation_of(long_prompt, owner.wait(), kInterruptedOutputs, "interrupted owner");
+    repeated.require_reproduces(std::move(interrupting), short_solo, "interrupting request");
+    repeated.require_reproduces(std::move(owned), long_solo, "interrupted owner");
     require(computed < kLongPrompt + kShortPrompt,
             "the short request did not finish before the long prefill completed");
     std::cout << "prefill interruption: short request finished after " << computed
               << " prefill tokens\n";
 }
 
-void cancellation(ninfer::Engine& engine) {
+void cancellation(ninfer::Engine& engine, RepeatedRequests& repeated) {
     const Tokens reference_prompt = prompt_tokens(kShortPrompt, 400);
-    const Tokens reference = run(engine, reference_prompt, kShortOutputs).generated_token_ids;
+    const Tokens reference =
+        generate_observed(engine, reference_prompt, kShortOutputs, "reference request").tokens;
 
     const std::uint64_t decoded = engine.runtime_stats().committed_decode_tokens;
     const ninfer::CancellationView decode_cancel(
@@ -1687,14 +1775,15 @@ void cancellation(ninfer::Engine& engine) {
             "prefill cancellation produced output");
     require(computed < kLongPrompt, "prefill cancellation did not stop the prompt early");
 
-    require_equal(run(engine, reference_prompt, kShortOutputs).generated_token_ids, reference,
-                  "request after cancellations");
+    repeated.require_reproduces(
+        generate_observed(engine, reference_prompt, kShortOutputs, "request after cancellations"),
+        reference, "request after cancellations");
     const ninfer::RuntimeStats stats = engine.runtime_stats();
     require(stats.running_requests == 0 && stats.waiting_requests == 0,
             "cancelled requests still hold lanes");
     std::cout << "cancellation: decode after " << cancelled_decode.generated_token_ids.size()
               << " tokens, prefill after " << computed << " of " << kLongPrompt
-              << " prompt tokens; later request unchanged\n";
+              << " prompt tokens; later request checked\n";
 }
 
 #include "dflash_engine_cases.h"
@@ -1702,17 +1791,173 @@ void cancellation(ninfer::Engine& engine) {
 
 void engine_suite(const Inputs& inputs) {
     EngineBatch observations;
+    RepeatedRequests repeated(inputs.expert_helper_pci ? RepeatCriterion::HistoryReplay
+                                                       : RepeatCriterion::ExactTokens);
     {
         ninfer::Engine engine(engine_options(inputs, kLanes, kEngineContext, kEngineKvTokens));
         const ninfer::MemorySummary memory = engine.memory_summary();
         require(memory.kv_capacity >= kEngineKvTokens, "Engine resolved a smaller KV capacity");
         observations = concurrent_observations(engine);
-        capacity_waits(engine);
-        prefill_interruption(engine);
-        cancellation(engine);
+        capacity_waits(engine, repeated);
+        prefill_interruption(engine, repeated);
+        cancellation(engine, repeated);
     }
-    cross_batch_teacher_forcing(inputs, observations);
+    cross_batch_teacher_forcing(inputs, observations, repeated.histories());
 }
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// A real startup and controlled refill: every warm mirror equals its bank record; then seed one
+// live frequency after KV has evicted every warm mirror, so copy timing cannot change the
+// identity of the selected bank record, and check the refilled bytes against the bank. Finally
+// force reservations of that record through KV reclaim and prefill, before and after the
+// scheduler started their HIP leg.
+void helper_mirrors(const Inputs& inputs, std::string_view pci) {
+    constexpr std::int32_t kCapacity = 800000;
+    // A lane reserves at most the QSA maximum context, so reserving the whole pool takes lanes.
+    constexpr std::int32_t kContext      = ninfer::ops::kQsaMaximumCapacity;
+    constexpr std::int32_t kReclaimLanes = (kCapacity + kContext - 1) / kContext;
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::ProgramOptions options;
+    options.ngram_table        = inputs.ngram_table;
+    options.context_tokens     = kContext;
+    options.lanes              = kReclaimLanes;
+    options.kv_capacity_tokens = kCapacity;
+    options.expert_helper_pci  = ninfer::normalize_helper_pci(pci);
+    fn::Program program(model, options, device);
+    auto& cache     = program.experts();
+    const auto warm = program.verify_helper_mirrors();
+    require(warm > 0 && warm == cache.warm_mirrors(), "every warm stream copy must match its bank");
+
+    const auto activity = [&] {
+        std::array<std::int32_t, ninfer::ops::kMoeMirrorActivityEntries> words{};
+        const auto view = cache.mirror_state().activity;
+        CUDA_CHECK(cudaMemcpyAsync(words.data(), view.data, sizeof(words), cudaMemcpyDeviceToHost,
+                                   device.stream));
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        return words;
+    };
+    // The placement gate and the mirror slot count; the pacing entry stays as placement set it.
+    const auto gate_and_slots = [&](std::int32_t open, std::int32_t slots) {
+        const auto words = activity();
+        return words[ninfer::ops::kMoeMirrorPlacementOpen] == open &&
+               words[ninfer::ops::kMoeMirrorSlots] == slots;
+    };
+    // Reserves every pool page across the lanes, which reclaims every lent extent.
+    const auto occupy_all = [&] {
+        std::vector<fn::Lane> lanes;
+        while (program.kv_free_tokens() > 0) {
+            const auto lane = program.open_lane(
+                std::min<std::int64_t>(program.kv_free_tokens(), kContext), fn::LaneSampling{});
+            require(lane.has_value(), "qualification lanes must reclaim all extents");
+            lanes.push_back(*lane);
+        }
+        require(gate_and_slots(0, 0) && cache.resident_mirrors(device.stream) == 0,
+                "reclaim must clear both the gate and the mirror count");
+        return lanes;
+    };
+    const auto close_all = [&](const std::vector<fn::Lane>& lanes) {
+        for (const fn::Lane lane : lanes) { program.close_lane(lane); }
+    };
+    const auto drain = [&] {
+        const auto deadline = Clock::now() + std::chrono::seconds(30);
+        while (program.service_expert_refill(true)) {
+            require(Clock::now() < deadline, "background refill did not quiesce");
+            device.synchronize_all();
+        }
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    };
+    close_all(occupy_all());
+    drain(); // Return the tail first; the live counts are still zero.
+    require(gate_and_slots(1, 0), "return must reopen mirror placement");
+    const auto domain = cache.mirror_state().domain;
+    std::vector<std::uint32_t> mask(static_cast<std::size_t>(fn::kExpertLayers) *
+                                    ninfer::ops::kMoeExpertMaskWords);
+    CUDA_CHECK(cudaMemcpy(mask.data(), domain.data, mask.size() * sizeof(std::uint32_t),
+                          cudaMemcpyDeviceToHost));
+    const auto word = std::ranges::find_if(mask, [](std::uint32_t bits) { return bits != 0; });
+    require(word != mask.end(), "qualification requires an F3 bank record");
+    std::int32_t bit = 0;
+    while ((*word >> bit & 1U) == 0) { ++bit; }
+    const auto code       = (word - mask.begin()) * 32 + bit;
+    const auto* host      = static_cast<const std::uint64_t*>(cache.host_table().data) + code;
+    const auto* expert    = static_cast<const std::uint64_t*>(cache.expert_table().data) + code;
+    const auto read_entry = [](const std::uint64_t* entry) {
+        std::uint64_t tagged = 0;
+        CUDA_CHECK(cudaMemcpy(&tagged, entry, sizeof(tagged), cudaMemcpyDeviceToHost));
+        return tagged;
+    };
+    require(read_entry(host) == 1 && read_entry(expert) == 1, "no retained host copy for H");
+    auto* count            = static_cast<std::int32_t*>(cache.cache().frequency.counts.data) + code;
+    const std::int32_t hot = fn::kMirrorAdmitCount;
+    CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
+    cache.note_decode_round();
+    require(program.service_expert_refill(true), "live count must start a refill");
+    require(gate_and_slots(1, 1) && read_entry(expert) == 1,
+            "reservation must count exactly but remain unpublished");
+    drain();
+    require(gate_and_slots(1, 1) && read_entry(expert) != 1 && program.verify_helper_mirrors() == 1,
+            "refilled bytes and resident slot must match the bank");
+
+    // Forced joins. Each case starts from no resident mirror and reserves the same record again.
+    // Right after the reservation (phase Selection, its feedback unread) a forced join must
+    // release it on the device; once the scheduler has polled the feedback and started the HIP
+    // leg, the join releases it (readback running) or publishes it (CUDA copy queued). Either
+    // way the count equals the resident mirrors and every resident mirror equals its master.
+    const std::int32_t zero = 0;
+    const auto reserve      = [&](bool start_helper_leg) {
+        CUDA_CHECK(cudaMemcpy(count, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+        drain();
+        require(read_entry(expert) == 1 && activity()[ninfer::ops::kMoeMirrorSlots] == 0,
+                "a forced-join case must start without a resident mirror");
+        CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
+        cache.note_decode_round();
+        require(program.service_expert_refill(true), "the reservation must start");
+        if (start_helper_leg) {
+            device.synchronize_all();
+            static_cast<void>(program.service_expert_refill(true));
+        }
+    };
+    const auto consistent = [&] {
+        const std::int32_t slots = activity()[ninfer::ops::kMoeMirrorSlots];
+        return slots == (read_entry(expert) != 1 ? 1 : 0) &&
+               cache.resident_mirrors(device.stream) == slots &&
+               program.verify_helper_mirrors() == slots;
+    };
+
+    close_all(occupy_all());
+    reserve(false);
+    const auto reclaimed = occupy_all();
+    require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
+            "KV reclaim must release a reservation before its HIP leg");
+    close_all(reclaimed);
+    reserve(true);
+    const auto reclaimed_late = occupy_all();
+    require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
+            "KV reclaim must settle a reservation whose HIP leg started");
+    close_all(reclaimed_late);
+
+    const Tokens prompt = prompt_tokens(128, 4409);
+    const auto prefill  = [&](bool start_helper_leg) {
+        // Opened first, so that only prefill_step joins the reservation.
+        const auto lane =
+            program.open_lane(static_cast<std::int64_t>(prompt.size()) + 1, fn::LaneSampling{});
+        require(lane.has_value(), "the prefill case needs a lane");
+        reserve(start_helper_leg);
+        const auto step = program.prefill_step(*lane, prompt);
+        require(step.complete, "the forced-join prompt must complete in one step");
+        program.close_lane(*lane);
+    };
+    prefill(false);
+    require(read_entry(expert) == 1 && consistent(),
+            "prefill must release a reservation before its HIP leg");
+    prefill(true);
+    require(consistent(), "prefill must settle a reservation whose HIP leg started");
+    std::cout << "helper mirrors: " << warm
+              << " exact warm copies, exact refill, reclaim and prefill joins: ok\n";
+}
+#endif
 
 // The public helper startup/teardown smoke uses one fixed placement and identical geometry
 // across both requests. It does not compare different arithmetic profiles or claim model parity.
@@ -1746,28 +1991,39 @@ void helper_smoke(const Inputs& inputs, std::string_view pci) {
     } else {
         // Eight concurrent fixed-K7 rows verify up to 64 packed columns per round, above the
         // persistent route's 48: fixed-capacity request DMA and the helper Op's grouped route.
+        // The rows start one prefill apart and finish at acceptance-dependent rounds, so how many
+        // share a round follows the trajectories (about four on average at 192-token answers);
+        // the answers are long enough for the rows to overlap fully for some rounds.
         Inputs speculative                   = enabled;
         speculative.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
         speculative.speculative.draft_tokens = fn::kDflashMaxK;
         constexpr std::uint32_t rows         = 8;
+        constexpr std::uint32_t outputs      = 192;
         ninfer::Engine engine(engine_options(speculative, rows, 2048, rows * 2048));
         std::vector<ninfer::GenerationHandle> handles;
         handles.reserve(rows);
         for (std::uint32_t row = 0; row < rows; ++row) {
             handles.push_back(engine.submit(
-                engine.prepare_tokens(prompt_tokens(256, 6200 + row), false), greedy(96)));
+                engine.prepare_tokens(prompt_tokens(256, 6200 + row), false), greedy(outputs)));
         }
-        std::uint64_t widest_rounds = 0;
+        std::uint64_t k7_row_rounds = 0;
         for (auto& handle : handles) {
             const auto result = handle.wait();
             require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
                         result.speculative.drafted_tokens > 0,
                     "helper K7 request did not draft through its output limit");
-            widest_rounds += result.speculative.rounds_per_draft.at(fn::kDflashMaxK);
+            k7_row_rounds += result.speculative.rounds_per_draft.at(fn::kDflashMaxK);
         }
-        // A mean decode batch above six proves rounds of at least seven K7 rows (T >= 56).
+        // Every Flash-Next decode round passes its packed columns, rows times the verification
+        // width, to the helper; a round above 48 runs the wide route.
         const auto stats = engine.runtime_stats();
-        require(widest_rounds > 0 && stats.decode_row_rounds > 6 * stats.decode_rounds,
+        std::cout << "helper K7 smoke: " << stats.decode_row_rounds << " rows in "
+                  << stats.decode_rounds << " decode rounds, " << k7_row_rounds
+                  << " K7 row rounds, widest round " << stats.widest_decode_round_tokens
+                  << " columns\n";
+        require(k7_row_rounds > 0 &&
+                    stats.widest_decode_round_tokens >
+                        static_cast<std::uint32_t>(ninfer::ops::kMoeHelperPersistentMaxTokens),
                 "helper K7 smoke ran no verify round above the persistent route's 48 columns");
     }
     std::cout << "helper Engine startup, consecutive rounds, repeated request, concurrent K7 "
@@ -1776,8 +2032,19 @@ void helper_smoke(const Inputs& inputs, std::string_view pci) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const Inputs inputs{.artifact    = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS"),
-                        .ngram_table = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE")};
+    Inputs inputs{.artifact    = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS"),
+                  .ngram_table = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE")};
+    // Explicit opt-in keeps existing suites helper-off by default, including on dual test hosts.
+    if (argc >= 2 && std::string_view(argv[1]) == "--with-helper") {
+        const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+        if (pci == nullptr || *pci == '\0') {
+            std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+            return 77;
+        }
+        inputs.expert_helper_pci = ninfer::normalize_helper_pci(pci);
+        --argc;
+        ++argv;
+    }
     if (inputs.artifact == nullptr || *inputs.artifact == '\0' || inputs.ngram_table == nullptr ||
         *inputs.ngram_table == '\0') {
         std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS and "
@@ -1786,6 +2053,17 @@ int main(int argc, char** argv) {
     }
     try {
         const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (mode == "--helper-mirrors") {
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_mirrors(inputs, pci);
+            return 0;
+        }
+#endif
         if (mode == "--helper-smoke") {
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {
@@ -1854,7 +2132,8 @@ int main(int argc, char** argv) {
         } else {
             std::cerr
                 << "usage: " << argv[0]
-                << " [--helper-smoke|--program-parity|--reuse-parity|--verify-parity|"
+                << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
+                   "--reuse-parity|--verify-parity|"
                    "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
                    "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"

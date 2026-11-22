@@ -105,18 +105,23 @@ void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t
     }
     // Admission covers exactly the F3 records of T; every P record owns the next fixed slot of its
     // codec in ascending index order, and no other record has a slot.
+    // The mirror mask covers exactly the F3 records of H, disjoint from the admission mask.
     std::array<std::int32_t, 2> next_slot{};
-    std::int32_t admitted = 0;
+    std::int32_t admitted = 0, mirrored = 0;
     require(actual.admission_mask.size() == counts.size() / 32 &&
+            actual.mirror_mask.size() == counts.size() / 32 &&
             actual.primary_slot.size() == counts.size());
     for (std::size_t i = 0; i < counts.size(); ++i) {
         const bool tail_f3 = !protected_core[i] && !helper[i] && codecs[i] == MoeExpertCodec::F3G32;
+        const bool helper_f3 = helper[i] && codecs[i] == MoeExpertCodec::F3G32;
         require(((actual.admission_mask[i / 32] >> (i % 32)) & 1U) == (tail_f3 ? 1U : 0U));
+        require(((actual.mirror_mask[i / 32] >> (i % 32)) & 1U) == (helper_f3 ? 1U : 0U));
         admitted += tail_f3 ? 1 : 0;
+        mirrored += helper_f3 ? 1 : 0;
         require(actual.primary_slot[i] ==
                 (protected_core[i] ? next_slot[static_cast<std::size_t>(codecs[i])]++ : -1));
     }
-    require(actual.admission_count == admitted);
+    require(actual.admission_count == admitted && actual.mirror_count == mirrored);
     require(actual.primary_counts == primary_counts && actual.tail_counts == tail_counts);
     require(actual.primary_bytes == primary_bytes && actual.tail_bytes == tail_bytes);
     require(actual.primary_routes == primary_routes && actual.tail_routes == tail_routes);
@@ -133,6 +138,28 @@ void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t
     require(actual.helper_routes == helper_routes && actual.total_routes == total_routes);
     require(actual.full_coverage == expect_full &&
             (tail_counts == std::array<std::int32_t, 2>{}) == expect_full && used <= budget);
+    // The startup invariant check accepts every planned placement and rejects a corrupted one.
+    actual.validate(codecs);
+    {
+        auto bad = actual;
+        bad.admission_mask[0] ^= 1U; // flips the admission of record 0
+        bool rejected = false;
+        try {
+            bad.validate(codecs);
+        } catch (const std::logic_error&) { rejected = true; }
+        require(rejected);
+        bad               = actual;
+        const auto pinned = std::find_if(bad.primary_slot.begin(), bad.primary_slot.end(),
+                                         [](std::int32_t slot) { return slot >= 0; });
+        rejected          = pinned == bad.primary_slot.end();
+        if (!rejected) {
+            *pinned = bad.primary_counts[0] + bad.primary_counts[1]; // out of any pool
+            try {
+                bad.validate(codecs);
+            } catch (const std::logic_error&) { rejected = true; }
+        }
+        require(rejected);
+    }
     std::printf("placement budget=%zu fixed=%d/%d helper=%d/%d bytes=%zu full=%d exact=ok\n",
                 budget, fixed[0], fixed[1], helper_counts[0], helper_counts[1], used, expect_full);
 }

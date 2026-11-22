@@ -5,6 +5,7 @@ add_library(ninfer_qwen3_8_flash_next STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/ngram_table.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_residency.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/binder.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/expert_record_source.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/dflash.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/kv_extents.cpp

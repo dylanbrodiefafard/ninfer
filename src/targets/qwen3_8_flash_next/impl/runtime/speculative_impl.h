@@ -20,8 +20,7 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
     drafter_->backup_context(backup_slots, verify_.context_key_backup, verify_.context_value_backup,
                              rows);
     drafter_->append_pending(append_positions, append_counts, lanes);
-    const std::array batch{verify_batch(width, rows)};
-    const SubChunk& chunk = batch.front();
+    const SubChunk chunk = verify_batch(width, rows);
     if (width > 1) {
         const Tensor anchors =
             at(verify_.spec_ingress, offsetof(SpecIngress, anchors), DType::I32, {rows});
@@ -60,7 +59,8 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
     // The previous commit's replay fold may still be rewriting the GDN slots this round's layers
     // read and the records they overwrite; nothing above touches either.
     state_.order_after_gdn_writes(stream_);
-    enqueue_layer_loop(batch, false, RowSource::Resident, {}, nullptr, 0, kPleLayer);
+    enqueue_layer_loop(enqueue_round_chunks(chunk, round_split(rows, width)), false,
+                       RowSource::Resident, {}, nullptr, 0, kPleLayer);
 }
 
 void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchange_masks) {
@@ -78,7 +78,8 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
         masks = token_masks_->enqueue(batch.front().token_ids.view({width, rows}), nullptr,
                                       batch.front().valid_columns, stream_, mask_stream_.get());
     }
-    enqueue_layer_loop(batch, false, RowSource::Resident, {}, nullptr, kPleLayer, kLayers);
+    enqueue_layer_loop(enqueue_round_chunks(batch.front(), round_split(rows, width)), false,
+                       RowSource::Resident, {}, nullptr, kPleLayer, kLayers);
     head(0, columns_count);
     const auto* configs = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const std::byte*>(verify_.spec_ingress.data) + offsetof(SpecIngress, configs));
@@ -164,16 +165,14 @@ void Forward::capture_spec_graphs() {
             const auto index =
                 static_cast<std::size_t>(k) * static_cast<std::size_t>(state_.lanes()) +
                 static_cast<std::size_t>(rows - 1);
-            spec_a_definitions_[index].capture(stream_,
-                                               [this, k, rows] { enqueue_spec_a(k + 1, rows); });
-            spec_a_graphs_[index].instantiate(spec_a_definitions_[index]);
-            spec_a_graphs_[index].upload(stream_);
+            capture_graph(
+                spec_a_definitions_[index], spec_a_graphs_[index],
+                [this, k, rows] { enqueue_spec_a(k + 1, rows); }, priority_stream_.value().get());
             for (const bool exchange : {false, true}) {
                 const auto target_index = 2 * index + static_cast<std::size_t>(exchange);
-                spec_b_definitions_[target_index].capture(
-                    stream_, [this, k, rows, exchange] { enqueue_spec_b(k + 1, rows, exchange); });
-                spec_b_graphs_[target_index].instantiate(spec_b_definitions_[target_index]);
-                spec_b_graphs_[target_index].upload(stream_);
+                capture_graph(
+                    spec_b_definitions_[target_index], spec_b_graphs_[target_index],
+                    [this, k, rows, exchange] { enqueue_spec_b(k + 1, rows, exchange); }, stream_);
             }
         }
     }
@@ -251,7 +250,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) {
-            static_cast<void>(helper_->begin_round(static_cast<std::uint32_t>(width * rows)));
+            static_cast<void>(helper_->begin_round(rows, width, round_split(rows, width)));
         }
 #endif
         CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));

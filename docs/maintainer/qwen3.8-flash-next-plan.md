@@ -32,9 +32,12 @@ mailboxes and failure drains. Prefill runs on both cards (below); shared experts
 and continuation formats do not change. Helper memory is reported separately from CUDA KV/cache.
 
 In helper mode the primary's fixed expert slots hold the pinned hot set P (written once, never
-evicted), its flex slots hold only the F3 tail records that admission and refill place, and prefill
-streams no windows
-([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement)).
+evicted), its flex slots hold the F3 tail records that admission and refill place and, in the flex
+capacity the tail leaves, mirrors of helper-owned F3 records that refill places from live
+decode/verification counts and KV reclaims evict first; decode/verification routes of a resident
+mirror run on the 5090. Prefill keeps the static split and streams no windows
+([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement),
+[mirrors](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots)).
 
 Helper prefill ([11.2](qwen3.8-flash-next-expert-helper.md#112-prefill-on-both-cards)) sends the
 helper-owned routes of every prefill sub-chunk (at most 4,096 tokens; wider `--prefill-chunk`
@@ -696,6 +699,21 @@ Every level lies inside its calibration interval and at or above the 27B control
 kernel changes caused no measurable retrieval regression. 128K is the weakest length at 1x6
 and 2x6 on this fixture set. Reports are in `out/sol/final-sweep/needle-results/`.
 
+### Lanes-bench measurement method
+
+`lanes-bench` times public Engine committed-token throughput after all initial prefills, including
+natural request drain. Representative speed and K calibration pass `--sampler p-less` (the product
+sampler; temperature 1.5 by default, `--temperature T` otherwise). The default sampler is greedy
+(temperature 0): exact regression comparisons use it at matched settings, and it matches parity
+builds without `--sampler`, so a base-versus-candidate A/B never silently pairs argmax with sampled
+tokens. `--seed S` gives zero-based request row `i` the seed `S + i` (base seed 0), independent of
+prompt offset; greedy rows ignore it. The DFlash2 p-less draft temperature follows its per-request
+calibration. Each JSON row and stderr summary reports `sampler`, `temperature` and `base_seed`. A
+fixed seed fixes each row's sampling draws, not the batch schedule: at C>1 the rounds a row joins
+can depend on prefill and drain timing. Keep fixed-arm sweeps separate from adaptive policy
+measurements. The placement tables below were measured with greedy decoding, so their acceptance and
+best arms are not measurements of p-less performance.
+
 ### Per-batch speculation table (2026-11-16)
 
 The default policy uses a measured K table, capped by `--draft-tokens`, rather than timed
@@ -728,12 +746,14 @@ The compact batch width is the maximum request policy window among rows eligible
 so a poor request does not lower another request's ceiling, and every eligible row drafts that
 full width: its padded columns would save only their routed-expert work (about 0.3 ms per column
 in a 35 ms high-fill C8 round), so a request's lower ceiling only votes for the width, and the
-round narrows to K0 only when every request's own root-cost check has stepped it down. Output clipping alone preserves proposal width. A published table
-choice caps the request for its remaining lifetime, so batch drain cannot raise its K. An
+round narrows to K0 only when every request's own root-cost check has stepped it down. Output
+clipping alone preserves proposal width. The request ceiling follows acceptance evidence alone:
+the batch table's arm caps only the width a round executes (the shared width is the widest vote
+within that cap), so a request drafts at the wider arm again when the batch drains. An
 acceptance step-down is not permanent: the lowered ceiling holds 256 published rounds, then the
-request probes its earlier ceiling (within the table cap) with fresh windows; a probe that steps
-down again doubles the next hold up to 4096 rounds, and one that survives as long as it waited
-restores the 256-round hold
+request probes its earlier ceiling with fresh windows; a probe that steps down again doubles
+the next hold up to 4096 rounds, and one that survives as long as it waited restores the
+256-round hold
 ([high-fill C8](#helper-placement-table-2026-11-20)). Fresh requests reset this policy; complete continuation transport
 preserves it for live suspension inside the 256-byte metadata block. Fixed K and forced-adaptive K bypass request-local step-down and retain exact
 same-width output equality; different K values already produce different greedy streams in the
@@ -869,14 +889,15 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
 - Request policy arrays cover K1..K7; `SpeculativeBatchPolicy` stores K1..K7 acceptance and root
   cost with a measured-arm mask per batch row. The table never selects, and step-down never
   references, an unmeasured arm (a compile-time check); an unmeasured arm runs only as a fixed or
-  forced arm. The request ceiling starts at seven; batch-size caps lower it for the request's
-  lifetime, and acceptance step-downs until a probe.
+  forced arm. The request ceiling starts at seven and is lowered only by acceptance
+  step-downs until a probe; the batch row's arm caps the executed width each round.
 
 **Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
-(`kExpertMailboxMaxTokens`), with round-width request DMA (all T rows) for every round of at least
-48 columns (`kExpertMailboxDmaTokens`). On the R9700, rounds above 48 columns take the helper Op's
-grouped route with the FP32 return (`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent
-route); the grouped route has no completion signal, so a one-thread publish kernel follows its
+(`kExpertMailboxMaxTokens`). Request DMA transfers all columns of each packet of at least 48
+columns (`kExpertMailboxDmaTokens`); smaller packets use mapped transfers. On the R9700, rounds
+above 48 columns take the helper Op's grouped route with the FP32 return
+(`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent route); the grouped route has no
+completion signal, so a one-thread publish kernel follows its
 call and release-stores the staged round sequence, where the persistent route's Op publishes its
 own response. `moe_expert_partition`/`moe_expert_partial_join` admit T ≤ 96 (three warp ballots).
 Routing wide verify rounds through the both-card prefill ring was rejected: the ring returns BF16
@@ -884,9 +905,12 @@ Routing wide verify rounds through the both-card prefill ring was rejected: the 
 above 48 columns do carry the grouped route's BF16-rounded per-route contributions into that FP32
 sum),
 serializes requests through a two-entry ring with host-enqueued copies, and would give one round
-two transports. One per-layer slot per round, the prequeued 48-layer HIP graph per round shape
-and the FP32 join remain the single verify design; prefill keeps its ring. With the K3 ceiling the
-capacity and every shape are unchanged (C12 is T48).
+two transports. One per-layer slot per round packet (a pipelined round's two lane halves use
+one ring each), the prequeued HIP graph per round shape (48 layer programs, or 96 for a pipelined
+round: [expert-helper §12](qwen3.8-flash-next-expert-helper.md#12-lane-split-pipelining-of-decode-and-verification-rounds))
+and the FP32 join remain the single verify design; prefill keeps its ring. The helper pipelines
+only rounds with at least seven active rows, verify width `W >= 3` (`K >= 2`), and
+`T = rows × W <= 48`. With the K3 ceiling the maximum round width remains T48 (C12).
 
 **Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch
 `flash-next-dflash-k7` after merging `qwen3.8-flash-next` at `db3b7610`, so with the Op-published
@@ -1195,9 +1219,9 @@ or measured because the expected round saving is below the established lanes-ben
 
 The FP8 A16 mixer-output Linear `[2560,6144]` uses two K512 code/activation staging buffers
 at T=9..16. Its eight K64 warp partitions, FP32 accumulation/reduction and row-scale epilogue
-are unchanged. Static shared memory is 48 KiB; other widths and the 27B vocabulary profiles
-retain the single-buffer instantiation. `tools.kdev recipe --idea profiled_overhead` admitted
-this same-family experiment against the single-buffer staging/wait attribution.
+are unchanged. Static shared memory is 48 KiB. In this experiment the wider small-T tiles and
+the vocabulary profiles were still single-buffered. `tools.kdev recipe --idea profiled_overhead`
+admitted this same-family experiment against the single-buffer staging/wait attribution.
 
 Cold public-Op medians on the RTX 5090, CUDA 13.1, sm_120a (150 repetitions, alternating
 baseline/after/after/baseline, mean of two medians): T=9, 22.528 → 16.384 us (-27.3%);
@@ -1264,8 +1288,10 @@ C=5 K3 is unchanged, and the approximately 0.07 ms C=1 width-one round saving im
 
 The question was whether the K=2560 dense verify projections should admit `AllowA8` as the 27B
 parents do, or whether their A16 small-T tiling should be fixed for T=17..48. **Neither is
-taken.** At C=8 the [per-batch table](#per-batch-speculation-table-2026-11-16) selects K1 at
-C=6..12, so every full-width C=8 round verifies T=16 columns. Both C=8 1M lanes-bench runs
+taken in this experiment.** The [primary-only per-batch table](#per-batch-speculation-table-2026-11-16)
+selects K1 at C=6..12, so a full-width C=8 round verifies T=16 columns. The later
+[helper table](#helper-placement-table-2026-11-20) selects K3 at C=5..10, which motivates the
+[Wide A16 verify schedule](#wide-a16-verify-schedule). Both historical C=8 1M lanes-bench runs
 (`out/sol/gpu-train/c8/{off,on}/lanes_bench.json`, 8 lanes, 4096-token prompts, context 125000,
 KV capacity 1,000,000, adaptive DFlash) record `rounds_per_draft = [0, 1118, 0, 0]` and
 `[0, 1144, 0, 0]`. At T=16, A8 is no faster.
@@ -1295,7 +1321,8 @@ The measured crossovers are:
 - **GDN input:** A8 is at most 4% faster through T=24, and much faster only at T=33..48.
 - **Head:** A16 through T=41.
 
-The A16 fall-offs do not come from weight re-reads; every route reads each weight byte once:
+The A16 fall-offs in this baseline did not come from weight re-reads; every route reads each
+weight byte once:
 
 - The small-T MMA covers all columns of its 16 output rows in one tile.
 - The NVFP4 BF16-activation W4A8 path uses one M tile through T=64.
@@ -1303,10 +1330,10 @@ The A16 fall-offs do not come from weight re-reads; every route reads each weigh
 
 The fall-offs have three other causes:
 
-- The GDN input at T=33..48 leaves the small-T MMA for the 64x64 A16 GEMM.
-- The head at T=42..48 takes the A16 GEMM. Its crossover `kFp8VocabularyFirstA16GemmT=42`
+- The GDN input at T=33..48 left the small-T MMA for the 64x64 A16 GEMM.
+- The head at T=42..48 took the A16 GEMM. Its crossover `kFp8VocabularyFirstA16GemmT=42`
   was measured at K=5120.
-- The mixer output's 2560 rows give a 160-CTA grid, and above T=16 each CTA stages
+- The mixer output's 2560 rows give a 160-CTA grid, and above T=16 each CTA staged
   `T*6144*2` activation bytes per 98 KB of weights through single-buffered K groups.
 
 A8 at T=16 wins only if producers emit the A8 activation themselves (the GDN gated RMSNorm,
@@ -1353,6 +1380,18 @@ At those widths, A8 with a separate quantize is worth 20-30% on the mixer output
 attention input. The A16 head needs a K=2560 GEMM crossover at 48 or above. The GDN input needs
 the small-T MMA through T=48 instead of the GEMM. Any A8 route then needs the accuracy panel
 against the route floor.
+
+### Wide A16 verify schedule
+
+The FP8 `[16384,2560]` GDN parent uses one small-T MMA tile through T=40: T=33..40 uses
+40-column capacity with four K64 warp partitions. The 64x64 GEMM serves T=41..64. In a
+helper-on C8 K5 CUDA Graph node trace at T=48, the GEMM took 45.6 us per layer versus 60.6 us
+for the tested 48-column small-T tile, despite the tile's cold Op bench win. The FP8
+`[2560,6144]` mixer output uses two staging slots at every small-T MMA width (T=9..48). Its 16/24/32/48-column tiles use 48/64/40/56 KiB per CTA;
+the 24- and 48-column tiles opt into dynamic shared memory. It keeps the same K partitions,
+reduction and GEMM crossover. Both still apply the represented BF16 row scale once after
+FP32 reduction, with no activation quantization. The head and attention-input routes are
+unchanged and are controls in the width sweep, including T=56 and T=64.
 
 ## N-gram read budget
 
@@ -2117,9 +2156,46 @@ design serves. The Op takes any geometry, so the target chooses.
   by value and never need re-capture: lending changes only owner state.
 - Lending and reclaiming are ordinary borrows and returns. Lent slots are protected (owner -2), so
   CLOCK skips them, and `moe_experts` never reads them through the tables.
-- `MoeExpertSlotPool::clock_first` limits admit's CLOCK to the slots [clock_first, N): 0 without
-  the helper, F with the pinned tier, so the hand never visits pinned fixed slots. A range whose
-  every slot is protected ends the call's admission after one lap of the range.
+- A CLOCK range whose every slot is protected ends the call's admission after one lap. In helper
+  mode the captured pool contains only the flex slots: P is pinned through the expert address
+  table, not represented by CLOCK slots. Without the helper, CLOCK sees both fixed and flex slots.
+
+**Primary graph memory with an expert helper.** Startup allocates the KV pool, DFlash and Forward
+arenas, link panels and flex-cache metadata, then captures and uploads the actual startup graph
+set before planning the fixed expert pools. This avoids estimating CUDA's private allocation
+per executable: ordinary decode, draft, masked and unmasked target graphs differ, and the set
+scales with configured widths and batches. The graphs capture stable table and flex-cache views,
+not the placement or pinned-pool addresses. Startup fills those tables and uploads the final
+masks after sizing P and H; no graph replays until the single expert record pass and warm start
+are complete. Flex slots still come only from idle whole KV extents and are counted once, in KV.
+Auto sizing gives the fixed pools every free byte after graph upload except 32 MiB of runtime
+headroom (`kHelperCudaHeadroomBytes`) and the planned device mappings of the pinned host memory
+registered after the pools are sized, rounded down to whole records. CUDA maps registered host
+memory into the GPU's address space with one 8-byte page-table entry per 4 KiB page
+(`HostPinnedArena` registers base pages), so each region costs 2 MiB of VRAM per GiB. The helper
+qualification measured 18 MiB for an 8 GiB KV RAM tier and 66 MiB for a 32 GiB one at C8, so a
+64 GiB tier needs about 130 MiB, more than the runtime headroom itself. The planned bound per region
+(`host_registration_device_bytes`) is those entries in whole 2 MiB units plus 4 MiB. The
+regions are the Engine's checkpoint slab (two continuation images per lane, three with a RAM
+tier), its RAM tier (`--kv-ram-capacity`), which `EngineProgram` passes as `ProgramOptions`, and
+the tail store's pinned chunks. The tail depends on P, since a smaller P leaves more records
+outside P and H, so the plan iterates: it plans with the previous pass's tail mapping until the
+reserve covers its own plan's tail. Each registration is measured: free VRAM before and after
+must differ by at most its planned bound, or startup fails with `StartupMemoryError` before any
+later CUDA allocation can abort. The headroom holds what remains: the KV disk tier's page staging
+(two pages by default), the tiers' streams and events, kernels outside the graphs that load on
+first launch (CUDA loads modules lazily, so only the kernels a run reaches outside its graphs) and
+allocation granularity. The helper graph-memory qualification measured 1.8 to 7.8 MiB of
+post-startup growth over the lane matrix (C1 to C12, no disk tier); the disk tier adds at most about
+10 MiB (BF16 pages: two device staging pages and the mappings of its pinned restore window and spill
+bounce), and the 32 MiB headroom holds both with a margin of about 14 MiB. P depends on the configured graph set
+and the registered host memory, so helper runs that compare fixed draft arms, lane counts or RAM
+tiers also compare slightly different P; the startup line `expert-helper primary-memory` reports
+the graph bytes, the planned mappings and P. Upload failures from exhausted VRAM and impossible
+budgets fail startup with `StartupMemoryError`, with no reduced graph set or fallback. The
+primary-only Program retains its 1 GiB reserve with Forward planned before the cache and also
+plans the caller's region mappings (its whole host store is registered before it measures), and
+the R9700 retains its own 1 GiB non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
 
 **Invariants for the target.**
 - Every page id is in exactly one state: KV-free, KV-mapped, or cache extent.
@@ -2127,8 +2203,8 @@ design serves. The Op takes any geometry, so the target chooses.
   pages (`qsa_state_append`, prefix copies).
 - The Flex return comes after the lane's block-table unmap and after every reader of those pages,
   on every stream.
-- Flex slot index F + S x x + j, with S slots per extent, names extent x counted from the lowest
-  page of the flex region. Pages are then reclaimed from the low end of the slot index first,
+- Flex slot index F + S x x + j, with S slots per extent and F the fixed slots of the F3 pool
+  view (0 with the helper), names extent x counted from the lowest page of the flex region. Pages are then reclaimed from the low end of the slot index first,
   while the warm start places the hottest records at the high end.
 - The transient window uses only fixed slots. `Forward::borrow_windows` already sizes its run from
   `slots.bytes`.
@@ -2182,10 +2258,13 @@ At most one refill is in flight. At a later boundary, only after its event is re
 table entry. If demand admitted that record meanwhile, publication releases the redundant slot
 instead. Refill uses separate startup-allocated source/destination columns, never demand's
 fill/commit columns; every captured address remains stable. Hotter candidates occupy higher
-extents, reclaimed last. Prefill, scoring and KV reclaim join at most that one copy through a stream-event
-wait before using its memory; neither drains the copy stream on the host. Idle refill progresses
-through deadline-driven control boundaries, with no polling thread. GPU correctness, sanitizer
-and performance qualification of idle reclaim and background refill remain pending.
+extents, reclaimed last. Prefill, scoring and KV reclaim order that one CUDA fill by its event,
+or release a mirror reservation with no CUDA fill queued. Any orphaned HIP readback drains into
+staging without holding the CUDA slot or blocking the host; see
+[helper mirror refill](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots).
+Idle refill progresses through deadline-driven control boundaries, with no polling thread. GPU
+correctness, sanitizer and performance qualification of idle reclaim and background refill remain
+pending.
 
 Verification of the Op change (RTX 5090, CUDA 13.1). `ninfer_moe_expert_cache_test` compares the
 complete state exactly against an independent sequential model after every admit, commit, borrow

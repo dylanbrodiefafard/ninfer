@@ -9,6 +9,7 @@
 // admit/commit step through the residency's own views.
 
 #include "core/device.h"
+#include "pinned_pools.h"
 #include "ninfer/ops/moe_expert_cache.h"
 #include "runtime/expert_residency.h"
 
@@ -86,15 +87,17 @@ void test_plan() {
 }
 
 // Three tiers over plan {1 NVFP4, 2 F3} fixed slots: NVFP4 301 and F3 0 and 1 are pinned, the
-// admission domain is the F3 records 2 and 7, and every other record (NVFP4 5, helper or tail)
-// keeps its mapped host address. Pinned slots are protected for good: owner -2, table entry at the
-// slot, slot index -1, outside the CLOCK ranges. Calibrated warm start fills only flex slots with
-// eligible records, never a fixed slot and never the hotter ineligible record 300. A stage under
+// admission domain is the F3 records 2, 7, 9, 11 and 13, and every other record (NVFP4 5, helper or
+// tail) keeps its mapped host address. Pinned slots have table entries but no CLOCK slots or
+// slot indices. Calibrated warm start fills only flex
+// slots with eligible records, zero counts included, hottest highest: 7, 9, 11 and 13 take the
+// four flex slots and the zero-count 2 does not fit; never a fixed slot and never the hotter
+// ineligible record 300. A stage under
 // the admission mask places only eligible records; an admit takes only the eligible miss; with
 // every flex slot lent, eligible misses stay mapped with exact counters and unmoved hands; once
-// the slots return, admission resumes at the hand. Pinned owners and table entries never change.
-void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t> flex_addresses,
-                cudaStream_t stream) {
+// the slots return, admission resumes at the hand. Pinned table entries never change.
+void test_tiers(const fn::ExpertHostStore& store, std::span<const ops::MoeExpertCodec> codecs,
+                std::span<const std::uint64_t> flex_addresses, cudaStream_t stream) {
     const std::span<const std::uint64_t> addresses = store.device_addresses();
     const std::size_t flex                         = flex_addresses.size();
     const auto flex_slots                          = static_cast<std::int32_t>(flex);
@@ -103,30 +106,37 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
     primary_slots[1]   = 0;
     primary_slots[0]   = 1;
     std::array<std::uint32_t, 16> admit{};
-    admit[0] = (1U << 2) | (1U << 7);
+    admit[0] = (1U << 2) | (1U << 7) | (1U << 9) | (1U << 11) | (1U << 13);
     std::vector<std::uint64_t> tier_counts(512, 0);
     tier_counts[7]   = 9;
+    tier_counts[9]   = 5;
+    tier_counts[11]  = 4;
+    tier_counts[13]  = 3;
     tier_counts[300] = 1000;
-    fn::ExpertResidency tiered(store, fn::ExpertSlotPlan{{1, 2}}, flex_addresses, tier_counts,
-                               stream, {primary_slots, admit});
-    auto tier_cache    = tiered.cache();
-    const auto index   = download<std::int32_t>(tier_cache.slot_index.data, 512);
-    const auto table   = download<std::uint64_t>(tiered.expert_table().data, 512);
-    const auto owner   = download<std::int32_t>(tier_cache.pools[1].owner.data, 2 + flex);
-    const auto nv_own  = download<std::int32_t>(tier_cache.pools[0].owner.data, 1);
-    const auto f3_base = reinterpret_cast<std::uint64_t>(tier_cache.pools[1].slots.data);
-    const auto nv_base = reinterpret_cast<std::uint64_t>(tier_cache.pools[0].slots.data);
+    const fn::ExpertSlotPlan fixed{{1, 2}};
+    auto pools = fn::filled_pinned_pools(fixed, codecs, primary_slots, [&](std::size_t entry) {
+        return store.record(0, static_cast<std::int32_t>(entry));
+    });
+    const auto f3_base = reinterpret_cast<std::uint64_t>(pools[1].p);
+    const auto nv_base = reinterpret_cast<std::uint64_t>(pools[0].p);
+    fn::ExpertResidency tiered(store, fixed, flex_addresses, tier_counts, stream,
+                               {primary_slots, admit, &pools});
+    auto tier_cache  = tiered.cache();
+    const auto index = download<std::int32_t>(tier_cache.slot_index.data, 512);
+    const auto table = download<std::uint64_t>(tiered.expert_table().data, 512);
+    const auto owner = download<std::int32_t>(tier_cache.pools[1].owner.data, flex);
     expect(table[1] == (f3_base | 1U) && table[0] == ((f3_base + kF3Bytes) | 1U) &&
                table[301] == nv_base,
            "pinned table entries name their fixed slots");
     expect(index[0] == -1 && index[1] == -1 && index[301] == -1, "pinned slot index stays -1");
-    expect(owner[0] == ops::kMoeCacheBorrowedSlot && owner[1] == ops::kMoeCacheBorrowedSlot &&
-               nv_own[0] == ops::kMoeCacheBorrowedSlot,
-           "pinned slots are protected");
-    expect(owner[2 + flex - 1] == 7 && index[7] == static_cast<std::int32_t>(1 + flex) &&
+    expect(tier_cache.pools[0].owner.data == nullptr && tier_cache.pools[1].slots.data == nullptr &&
+               tier_cache.pools[1].owner.ne[0] == flex_slots,
+           "pinned pools are not visible to cache Ops");
+    expect(flex == 4 && owner[flex - 1] == 7 && owner[flex - 2] == 9 && owner[flex - 3] == 11 &&
+               owner[flex - 4] == 13 && index[7] == flex_slots - 1 &&
                table[7] == (flex_addresses[flex - 1] | 1U) && table[300] == addresses[300] &&
                table[5] == addresses[5] && table[2] == addresses[2],
-           "only the eligible record is warm, in the highest flex slot");
+           "only eligible records are warm, hottest in the highest flex slot");
     for (const std::size_t e : {std::size_t{0}, std::size_t{1}}) {
         // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address as the tables hold it.
         const auto* const slot = reinterpret_cast<const void*>(table[e] & ~std::uint64_t{1});
@@ -138,15 +148,13 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
                fn::kFrequencyHalvingSlots * static_cast<std::int64_t>(flex),
            "halving period counts flex slots only");
 
-    // Each pool's CLOCK range starts past its fixed slots, and so does its hand.
-    expect(tier_cache.pools[0].clock_first == 1 && tier_cache.pools[1].clock_first == 2,
-           "CLOCK ranges start past the pinned fixed slots");
-    expect(download<std::int32_t>(tier_cache.clock_hands.data, 2) ==
-               std::vector<std::int32_t>{1, 2},
-           "hands start at their ranges");
+    expect(tier_cache.pools[1].clock_first == 0 &&
+               download<std::int32_t>(tier_cache.clock_hands.data, 2) ==
+                   std::vector<std::int32_t>{0, 0},
+           "CLOCK starts at the first flex slot");
 
     // Routing pinned, ineligible and one missing eligible record admits only the eligible one,
-    // into the first flex slot, where the F3 hand starts.
+    // into the first flex slot, where the F3 hand starts (evicting the coldest warm record, 13).
     ninfer::DeviceBuffer tier_ids(10 * sizeof(std::int32_t));
     const std::vector<std::int32_t> routed{2, 0, 1, 5, 301, 3, 2, 0, 1, 5};
     tier_ids.copy_from_host(routed.data(), tier_ids.bytes);
@@ -183,29 +191,24 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
     ops::moe_expert_cache_commit(tier_expert, tier_fill, 0, stream);
     check(cudaStreamSynchronize(stream), "tiered admit");
     const auto after       = download<std::uint64_t>(tier_expert.data, 512);
-    const auto after_owner = download<std::int32_t>(tier_cache.pools[1].owner.data, 2 + flex);
+    const auto after_owner = download<std::int32_t>(tier_cache.pools[1].owner.data, flex);
     expect(after[0] == table[0] && after[1] == table[1] && after[301] == table[301] &&
                after[5] == addresses[5] && after[3] == addresses[3] &&
                after[2] == (flex_addresses[0] | 1U),
            "admission leaves pinned and ineligible entries and admits record 2");
-    expect(after_owner[0] == ops::kMoeCacheBorrowedSlot &&
-               after_owner[1] == ops::kMoeCacheBorrowedSlot && after_owner[2] == 2,
-           "admission never takes a pinned slot");
+    expect(after[13] == addresses[13], "the coldest warm record is the victim");
+    expect(after_owner[0] == 2, "admission starts with flex slot zero");
 
     const auto pinned_intact = [&](const std::string& step) {
         const auto now    = download<std::uint64_t>(tier_expert.data, 512);
-        const auto f3     = download<std::int32_t>(tier_cache.pools[1].owner.data, 2);
-        const auto nvfp4  = download<std::int32_t>(tier_cache.pools[0].owner.data, 1);
         const auto pinned = download<std::int32_t>(tier_cache.slot_index.data, 512);
         expect(now[0] == table[0] && now[1] == table[1] && now[301] == table[301] &&
-                   f3[0] == ops::kMoeCacheBorrowedSlot && f3[1] == ops::kMoeCacheBorrowedSlot &&
-                   nvfp4[0] == ops::kMoeCacheBorrowedSlot && pinned[0] == -1 && pinned[1] == -1 &&
-                   pinned[301] == -1,
-               step + ": pinned owners, table entries and slot index unchanged");
+                   pinned[0] == -1 && pinned[1] == -1 && pinned[301] == -1,
+               step + ": pinned table entries and slot index unchanged");
     };
     pinned_intact("tiered admit");
     expect(download<std::int32_t>(tier_cache.clock_hands.data, 2) ==
-               std::vector<std::int32_t>{1, 3},
+               std::vector<std::int32_t>{0, 1},
            "the F3 hand moves past its victim, the NVFP4 hand never moves");
 
     // Every flex slot lent (KV took every extent back): eligible misses 2 and 7 stay mapped, the
@@ -229,17 +232,17 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
     expect(download<std::int64_t>(counters.p, 4) == std::vector<std::int64_t>{0, 0, 2, 2},
            "lent tail misses are counted (F3 lookups and misses), pinned and helper routes not");
     expect(download<std::int32_t>(tier_cache.clock_hands.data, 2) ==
-               std::vector<std::int32_t>{1, 3},
+               std::vector<std::int32_t>{0, 1},
            "an exhausted range leaves the hands");
     const auto lent_table = download<std::uint64_t>(tier_expert.data, 512);
-    const auto lent_owner = download<std::int32_t>(tier_cache.pools[1].owner.data, 2 + flex);
+    const auto lent_owner = download<std::int32_t>(tier_cache.pools[1].owner.data, flex);
     expect(lent_table[2] == addresses[2] && lent_table[7] == addresses[7] &&
                std::all_of(lent_owner.begin(), lent_owner.end(),
                            [](std::int32_t o) { return o == ops::kMoeCacheBorrowedSlot; }),
            "lent flex slots evict the tail and hold nothing");
     pinned_intact("lent admit");
 
-    // Returned empty, the flex slots take the misses from the hand on: 2 into slot 3, 7 into 4.
+    // Returned empty, the flex slots take the misses from the hand on: 2 into slot 1, 7 into 2.
     ops::moe_expert_cache_return(tier_cache, MoeExpertCodec::F3G32, ops::MoeCacheSlotRegion::Flex,
                                  0, flex_slots, stream);
     ops::moe_expert_cache_admit(tail_ids, tier_expert, host_table, tier_fill, tier_cache, 0,
@@ -250,7 +253,7 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
     const auto returned = download<std::uint64_t>(tier_expert.data, 512);
     expect(returned[2] == (flex_addresses[1] | 1U) && returned[7] == (flex_addresses[2] | 1U) &&
                download<std::int32_t>(tier_cache.clock_hands.data, 2) ==
-                   std::vector<std::int32_t>{1, 5},
+                   std::vector<std::int32_t>{0, 3},
            "returned flex slots admit from the hand");
     pinned_intact("admit after the return");
 }
@@ -259,17 +262,21 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const std::uint64_t>
 // is empty, both CLOCK ranges are empty, refill is off, and the halving period is the longest the
 // Op accepts (no admittable slot). An admit of pinned, helper-owned and tail routes then changes
 // no table, owner, reference counter, hand, counter or frequency state.
-void test_full_coverage(const fn::ExpertHostStore& store, cudaStream_t stream) {
+void test_full_coverage(const fn::ExpertHostStore& store,
+                        std::span<const ops::MoeExpertCodec> codecs, cudaStream_t stream) {
     std::vector<std::int32_t> primary_slots(512, -1);
     primary_slots[301] = 0;
     primary_slots[0]   = 0;
     primary_slots[1]   = 1;
     const std::array<std::uint32_t, 16> admit{};
-    fn::ExpertResidency full(store, fn::ExpertSlotPlan{{1, 2}}, {}, {}, stream,
-                             {primary_slots, admit});
+    const fn::ExpertSlotPlan fixed{{1, 2}};
+    auto pools = fn::filled_pinned_pools(fixed, codecs, primary_slots, [&](std::size_t entry) {
+        return store.record(0, static_cast<std::int32_t>(entry));
+    });
+    fn::ExpertResidency full(store, fixed, {}, {}, stream, {primary_slots, admit, &pools});
     const ops::MoeExpertCache cache = full.cache();
-    expect(full.flex_slots() == 0 && cache.pools[0].clock_first == 1 &&
-               cache.pools[1].clock_first == 2,
+    expect(full.flex_slots() == 0 && cache.pools[0].owner.data == nullptr &&
+               cache.pools[1].owner.data == nullptr,
            "full coverage: every CLOCK range is empty");
     expect(cache.frequency.halving_lookups == ops::kMoeCacheMaxHalvingLookups,
            "full coverage: no admittable slot, so no halving period over zero slots");
@@ -294,20 +301,59 @@ void test_full_coverage(const fn::ExpertHostStore& store, cudaStream_t stream) {
     ops::moe_expert_cache_commit(table, fill, 0, stream);
     check(cudaStreamSynchronize(stream), "full coverage admit");
     const auto counts = download<std::int32_t>(cache.frequency.counts.data, 512);
-    expect(
-        download<std::uint64_t>(table.data, 512) == table_before &&
-            download<std::int32_t>(cache.pools[0].owner.data, 1) ==
-                std::vector<std::int32_t>{ops::kMoeCacheBorrowedSlot} &&
-            download<std::int32_t>(cache.pools[1].owner.data, 2) ==
-                std::vector<std::int32_t>{ops::kMoeCacheBorrowedSlot, ops::kMoeCacheBorrowedSlot} &&
-            download<std::uint8_t>(cache.pools[1].referenced.data, 2) ==
-                std::vector<std::uint8_t>{0, 0} &&
-            download<std::int32_t>(cache.clock_hands.data, 2) == std::vector<std::int32_t>{1, 2},
-        "full coverage: an admit changes no residency state");
+    expect(download<std::uint64_t>(table.data, 512) == table_before &&
+               download<std::int32_t>(cache.clock_hands.data, 2) == std::vector<std::int32_t>{0, 0},
+           "full coverage: an admit changes no residency state");
     expect(download<std::int64_t>(counters.p, 4) == std::vector<std::int64_t>{0, 0, 0, 0} &&
                std::all_of(counts.begin(), counts.end(), [](std::int32_t c) { return c == 0; }) &&
                download<std::int32_t>(cache.frequency.lookups.data, 1).front() == 0,
            "full coverage: no lookup, miss or frequency count");
+}
+
+// A store that keeps only some records: only they take chunk memory and addresses, the others
+// keep their codec tag with address 0 and refuse reads and writes; no kept record means no chunk.
+void test_kept_store(std::span<const MoeExpertCodec> codecs) {
+    std::array<std::uint32_t, 16> kept{};
+    const std::array<std::size_t, 4> keep{3, 7, 300, 305};
+    std::size_t expected_bytes = 0;
+    for (const std::size_t e : keep) {
+        kept[e / 32] |= std::uint32_t{1} << (e % 32);
+        expected_bytes += codecs[e] == MoeExpertCodec::Nvfp4G16 ? kNvfp4Bytes : kF3Bytes;
+    }
+    fn::ExpertHostStore store(codecs, std::size_t{96} << 20, kept);
+    expect(store.kept_bytes() == expected_bytes && store.chunk_count() == 1,
+           "kept store: only the kept records take memory");
+    std::vector<std::byte> record(kNvfp4Bytes);
+    for (const std::size_t e : keep) {
+        const auto bytes = codecs[e] == MoeExpertCodec::Nvfp4G16 ? kNvfp4Bytes : kF3Bytes;
+        for (std::size_t i = 0; i < bytes; ++i) { record[i] = pattern(e, i); }
+        store.write_record(0, static_cast<std::int32_t>(e),
+                           std::span<const std::byte>(record.data(), bytes));
+    }
+    for (std::int32_t e = 0; e < fn::kRoutedExperts; ++e) {
+        const bool keeps =
+            std::find(keep.begin(), keep.end(), static_cast<std::size_t>(e)) != keep.end();
+        const std::uint64_t tag     = codecs[static_cast<std::size_t>(e)] == MoeExpertCodec::F3G32;
+        const std::uint64_t address = store.device_addresses()[static_cast<std::size_t>(e)];
+        expect(store.kept(0, e) == keeps && (address & 1U) == tag &&
+                   ((address & ~std::uint64_t{1}) != 0) == keeps,
+               "kept store: addresses and codec tags");
+        if (keeps) { continue; }
+        bool refused_read = false;
+        try {
+            static_cast<void>(store.record(0, e));
+        } catch (const std::out_of_range&) { refused_read = true; }
+        bool refused_write = false;
+        try {
+            store.write_record(0, e, record);
+        } catch (const std::out_of_range&) { refused_write = true; }
+        expect(refused_read && refused_write,
+               "kept store: an unkept record refuses reads and writes");
+    }
+    expect(store.record(0, 300)[kNvfp4Bytes - 1] == pattern(300, kNvfp4Bytes - 1),
+           "kept store: record contents");
+    const fn::ExpertHostStore none(codecs, std::size_t{96} << 20, std::array<std::uint32_t, 16>{});
+    expect(none.chunk_count() == 0 && none.kept_bytes() == 0, "empty kept set: no chunk");
 }
 
 void test_store_and_residency() {
@@ -488,8 +534,9 @@ void test_store_and_residency() {
                fn::kFrequencyHalvingSlots * static_cast<std::int64_t>(6 + 9 + kFlex),
            "halving period over fixed and flex slots");
 
-    test_tiers(store, flex_addresses, context.stream);
-    test_full_coverage(store, context.stream);
+    test_kept_store(codecs);
+    test_tiers(store, codecs, flex_addresses, context.stream);
+    test_full_coverage(store, codecs, context.stream);
 
     // One admit/commit through the residency views: F3 expert 1 (count 0, not warm) takes F3 slot
     // 0, the coldest warm record (or an empty slot), whose owner returns to host memory; NVFP4

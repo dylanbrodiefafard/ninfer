@@ -38,12 +38,9 @@ void launch_small_mma(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor
     static_assert(Schedule::kTileTokens == Capacity);
     const Fp8GdnInputOutput output{static_cast<__nv_bfloat16*>(qkv.data),
                                    static_cast<__nv_bfloat16*>(z.data)};
-    fp8_a16_small_t_mma_kernel<Geometry, Capacity, Schedule, Fp8GdnInputOutput, true>
-        <<<Geometry::kOutputRows / Schedule::kRowsPerCta, Schedule::kThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1]);
-    CUDA_CHECK(cudaGetLastError());
+    launch_fp8_a16_small_t_mma<Geometry, Capacity, Schedule, Fp8GdnInputOutput, true>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const __nv_bfloat16*>(weight.scales), output, x.ne[1], stream);
 }
 
 // [16384,5120]: sixteen K warps (1024-column groups) through 8 columns, eight through 24, four
@@ -115,9 +112,11 @@ void launch_matrix_5120(const Tensor& x, const Weight& weight, Tensor& qkv, Tens
                                                                                 stream);
 }
 
-// [16384,2560], measured on the RTX 5090 with cold weights: SIMT through 8 columns, the small-T
-// MMA through 32, then the GEMM. The 64x64 tile is the GEMM core; for 65..128 columns one
-// 128-column token tile beats two 64-column tiles by 9%, while from 129 the 64x64 tile's finer
+// [16384,2560]: SIMT through 8 columns, then a single small-T MMA tile per 16 parent rows
+// through 40. The 40-column tile uses four K64 warps (ten K groups) and 24 KiB of static
+// shared memory. At T=48 the 64x64 GEMM is faster in the full-width verify graph. For
+// 65..128 columns one 128-column GEMM
+// token tile beats two 64-column tiles by 9%, while from 129 the 64x64 tile's finer
 // token quantization wins again (within 4% of the 128-column tile at T=2048 and 4096).
 void launch_matrix_2560(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                         cudaStream_t stream) {
@@ -136,6 +135,7 @@ void launch_matrix_2560(const Tensor& x, const Weight& weight, Tensor& qkv, Tens
     if (columns <= 16) return launch_small_mma_2560<16>(x, weight, qkv, z, stream);
     if (columns <= 24) return launch_small_mma_2560<24>(x, weight, qkv, z, stream);
     if (columns <= 32) return launch_small_mma_2560<32>(x, weight, qkv, z, stream);
+    if (columns <= 40) return launch_small_mma_2560<40>(x, weight, qkv, z, stream);
     if (columns <= 64) return launch_gemm<Geometry, Gemm64>(x, weight, qkv, z, stream);
     if (columns <= 128) return launch_gemm<Geometry, Gemm128>(x, weight, qkv, z, stream);
     return launch_gemm<Geometry, Gemm64>(x, weight, qkv, z, stream);

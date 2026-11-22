@@ -466,7 +466,7 @@ int run_nvfp4_2560_target() {
         with_distinct_nvfp4_rows(make_nvfp4_a16_weight(kParentRows, kHidden, 333U)));
     int failures = 0;
     for (const std::int32_t tokens :
-         {1, 2, 3, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65, 300, 1000}) {
+         {1, 2, 3, 8, 9, 16, 17, 24, 25, 32, 33, 36, 40, 41, 48, 49, 56, 57, 64, 65, 300, 1000}) {
         failures += run_nvfp4_target_case(parent, tokens);
     }
     if (ops::attn_input_proj_workspace_capacity_bytes(QType::NVFP4, kParentRows, kHidden,

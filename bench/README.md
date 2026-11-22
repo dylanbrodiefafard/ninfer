@@ -644,8 +644,9 @@ cmake --build build --parallel --target ninfer_bf16_linear_add_bench
 
 `ninfer_attn_input_proj_bench` measures the registered public `attn_input_proj()` weight/shape
 contracts timed through policy entries: the 27B BF16 and NVFP4 single-parent Q/K/gate/V
-projections. Fixture packing and
-public workspace capacity queries happen before timing. Every sample and profiler range contains
+projections (`--format all`), and the Flash-Next `[13312,2560]` NVFP4 projection
+(`--format nvfp4-flash-next --nvfp4-policy a16`). Fixture packing and public workspace capacity
+queries happen before timing. Every sample and profiler range contains
 exactly one public Op call, so production owns format-specific dispatch and launch decomposition.
 
 ```bash
@@ -657,6 +658,9 @@ cmake --build build --parallel --target ninfer_attn_input_proj_bench
 ./build/bench/ninfer_attn_input_proj_bench \
   --format nvfp4 --nvfp4-policy a4 --tokens 1024 \
   --cache cold --warmup 10 --profile
+./build/bench/ninfer_attn_input_proj_bench \
+  --format nvfp4-flash-next --nvfp4-policy a16 --tokens 16,24,32,36,40,48,56,64 \
+  --cache cold --warmup 10 --repeat 150
 ```
 
 The stateful GDN projection/convolution/snapshot contract remains in its own public Op benchmark;

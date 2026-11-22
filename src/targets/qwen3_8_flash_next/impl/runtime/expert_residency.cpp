@@ -1,6 +1,11 @@
 #include "runtime/expert_residency.h"
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_helper.h"
+#endif
+
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -16,9 +21,16 @@ constexpr std::size_t kCodecs = ops::kMoeCacheCodecTags;
 
 constexpr std::size_t tag_of(MoeExpertCodec codec) { return static_cast<std::size_t>(codec); }
 
-// First slot of each pool's CLOCK range: past the fixed slots when they hold the pinned tier.
-std::array<std::int32_t, kCodecs> clock_firsts(const ExpertSlotPlan& plan, bool pinned) {
-    return pinned ? plan.slots : std::array<std::int32_t, kCodecs>{};
+// Whether the work before the event's latest record has finished; CUDA failures throw.
+bool event_complete(cudaEvent_t event) {
+    const cudaError_t status = cudaEventQuery(event);
+    if (status == cudaErrorNotReady) { return false; }
+    CUDA_CHECK(status);
+    return true;
+}
+
+bool bit_set(std::span<const std::uint32_t> bits, std::size_t entry) {
+    return !bits.empty() && (bits[entry / 32] >> (entry % 32) & 1U) != 0;
 }
 
 std::size_t record_bytes(MoeExpertCodec codec) {
@@ -39,6 +51,53 @@ std::int32_t checked_layers(std::size_t entries) {
             "ExpertHostStore: codecs must hold layers * 512 entries, 1 <= layers <= 48");
     }
     return static_cast<std::int32_t>(entries / kRoutedExperts);
+}
+
+// ExpertHostStore's record layout: which records it keeps, each kept record's chunk and offset in
+// it, and each chunk's bytes. The kept records are packed in layer-major order, consecutive while
+// a chunk stays within chunk_bytes. Record sizes are multiples of 256 and chunks start page
+// aligned, so every record is 256-byte aligned.
+struct StoreLayout {
+    std::vector<bool> kept;
+    std::vector<std::size_t> offsets, chunk_of, chunk_sizes;
+    std::size_t kept_bytes = 0;
+    std::array<std::int32_t, kCodecs> codec_counts{};
+};
+
+StoreLayout store_layout(std::span<const MoeExpertCodec> codecs, std::size_t chunk_bytes,
+                         std::span<const std::uint32_t> kept) {
+    if (!kept.empty() && kept.size() != codecs.size() / 32) {
+        throw std::invalid_argument("ExpertHostStore: kept must be empty or U32 [layers, 16]");
+    }
+    StoreLayout layout{.kept        = std::vector<bool>(codecs.size(), true),
+                       .offsets     = std::vector<std::size_t>(codecs.size()),
+                       .chunk_of    = std::vector<std::size_t>(codecs.size()),
+                       .chunk_sizes = {}};
+    for (std::size_t index = 0; index < codecs.size(); ++index) {
+        const MoeExpertCodec codec = codecs[index];
+        if (codec != MoeExpertCodec::Nvfp4G16 && codec != MoeExpertCodec::F3G32) {
+            throw std::invalid_argument("ExpertHostStore: unknown expert codec");
+        }
+        ++layout.codec_counts[tag_of(codec)];
+        if (!kept.empty()) { layout.kept[index] = (kept[index / 32] >> (index % 32) & 1U) != 0; }
+    }
+    std::vector<std::size_t>& chunks = layout.chunk_sizes;
+    std::size_t used                 = 0;
+    for (std::size_t index = 0; index < codecs.size(); ++index) {
+        if (!layout.kept[index]) { continue; }
+        const std::size_t bytes = record_bytes(codecs[index]);
+        if (chunks.empty() || used + bytes > chunk_bytes) {
+            if (!chunks.empty()) { chunks.back() = used; }
+            chunks.push_back(0);
+            used = 0;
+        }
+        layout.offsets[index]  = used;
+        layout.chunk_of[index] = chunks.size() - 1;
+        used += bytes;
+        layout.kept_bytes += bytes;
+    }
+    if (!chunks.empty()) { chunks.back() = used; }
+    return layout;
 }
 
 constexpr std::size_t kMetadataAlignment = 256;
@@ -83,38 +142,16 @@ Tensor table_view(const DeviceSpan& table, std::int32_t layers) {
 
 } // namespace
 
-ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::size_t chunk_bytes)
+ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::size_t chunk_bytes,
+                                 std::span<const std::uint32_t> kept)
     : layers_(checked_layers(codecs.size())), codecs_(codecs.begin(), codecs.end()) {
-    for (const MoeExpertCodec codec : codecs_) {
-        if (codec != MoeExpertCodec::Nvfp4G16 && codec != MoeExpertCodec::F3G32) {
-            throw std::invalid_argument("ExpertHostStore: unknown expert codec");
-        }
-        ++codec_counts_[tag_of(codec)];
-    }
-
-    // Chunk layout: consecutive records while the chunk stays within chunk_bytes. Record sizes are
-    // multiples of 256 and chunks start page aligned, so every record is 256-byte aligned.
-    std::vector<std::size_t> offsets(codecs_.size());
-    std::vector<std::size_t> chunk_of(codecs_.size());
-    std::vector<std::size_t> chunk_sizes;
-    std::size_t used = 0;
-    for (std::size_t index = 0; index < codecs_.size(); ++index) {
-        const std::size_t bytes = record_bytes(codecs_[index]);
-        if (chunk_sizes.empty() || used + bytes > chunk_bytes) {
-            if (!chunk_sizes.empty()) { chunk_sizes.back() = used; }
-            chunk_sizes.push_back(0);
-            used = 0;
-        }
-        offsets[index]  = used;
-        chunk_of[index] = chunk_sizes.size() - 1;
-        used += bytes;
-    }
-    chunk_sizes.back() = used;
-
-    chunks_.reserve(chunk_sizes.size());
+    const StoreLayout layout = store_layout(codecs_, chunk_bytes, kept);
+    kept_bytes_              = layout.kept_bytes;
+    codec_counts_            = layout.codec_counts;
+    chunks_.reserve(layout.chunk_sizes.size());
     std::vector<std::byte*> host_bases;
     std::vector<std::uint64_t> device_bases;
-    for (const std::size_t size : chunk_sizes) {
+    for (const std::size_t size : layout.chunk_sizes) {
         HostPinnedArena& chunk = chunks_.emplace_back(size);
         void* block = chunk.try_alloc(size, static_cast<std::size_t>(ops::kMoeRecordAlignment));
         if (block == nullptr) {
@@ -128,13 +165,25 @@ ExpertHostStore::ExpertHostStore(std::span<const MoeExpertCodec> codecs, std::si
         device_bases.push_back(reinterpret_cast<std::uint64_t>(device));
     }
 
-    records_.resize(codecs_.size());
+    records_.assign(codecs_.size(), nullptr);
     device_addresses_.resize(codecs_.size());
     for (std::size_t index = 0; index < codecs_.size(); ++index) {
-        records_[index] = host_bases[chunk_of[index]] + offsets[index];
+        // A record that is not kept has no address, only its codec tag.
+        if (!layout.kept[index]) {
+            device_addresses_[index] = tag_of(codecs_[index]);
+            continue;
+        }
+        records_[index] = host_bases[layout.chunk_of[index]] + layout.offsets[index];
         device_addresses_[index] =
-            (device_bases[chunk_of[index]] + offsets[index]) | tag_of(codecs_[index]);
+            (device_bases[layout.chunk_of[index]] + layout.offsets[index]) | tag_of(codecs_[index]);
     }
+}
+
+std::vector<std::size_t> ExpertHostStore::chunk_sizes(std::span<const MoeExpertCodec> codecs,
+                                                      std::size_t chunk_bytes,
+                                                      std::span<const std::uint32_t> kept) {
+    static_cast<void>(checked_layers(codecs.size()));
+    return store_layout(codecs, chunk_bytes, kept).chunk_sizes;
 }
 
 std::size_t ExpertHostStore::index(std::int32_t layer, std::int32_t expert) const {
@@ -144,9 +193,21 @@ std::size_t ExpertHostStore::index(std::int32_t layer, std::int32_t expert) cons
     return static_cast<std::size_t>(layer) * kRoutedExperts + static_cast<std::size_t>(expert);
 }
 
+bool ExpertHostStore::kept(std::int32_t layer, std::int32_t expert) const {
+    return records_[index(layer, expert)] != nullptr;
+}
+
+std::size_t ExpertHostStore::kept_record_index(std::int32_t layer, std::int32_t expert) const {
+    const std::size_t at = index(layer, expert);
+    if (records_[at] == nullptr) {
+        throw std::out_of_range("ExpertHostStore: the record is not kept");
+    }
+    return at;
+}
+
 void ExpertHostStore::write_record(std::int32_t layer, std::int32_t expert,
                                    std::span<const std::byte> record) {
-    const std::size_t at = index(layer, expert);
+    const std::size_t at = kept_record_index(layer, expert);
     if (record.size() != record_bytes(codecs_[at])) {
         throw std::invalid_argument("ExpertHostStore: record size does not match its codec");
     }
@@ -154,7 +215,7 @@ void ExpertHostStore::write_record(std::int32_t layer, std::int32_t expert,
 }
 
 std::span<const std::byte> ExpertHostStore::record(std::int32_t layer, std::int32_t expert) const {
-    const std::size_t at = index(layer, expert);
+    const std::size_t at = kept_record_index(layer, expert);
     return {records_[at], record_bytes(codecs_[at])};
 }
 
@@ -188,29 +249,65 @@ ExpertSlotPlan plan_expert_slots(std::size_t budget_bytes,
     return plan;
 }
 
+std::vector<WarmExpertMirror> plan_warm_mirrors(std::span<const std::uint32_t> admission,
+                                                std::span<const std::uint32_t> domain,
+                                                std::span<const std::uint64_t> counts,
+                                                std::size_t flex_slots) {
+    if (counts.empty() || domain.empty()) { return {}; }
+    if (admission.size() != domain.size() || domain.size() * 32 != counts.size() ||
+        counts.size() > kExpertLayers * kRoutedExperts) {
+        throw std::invalid_argument("plan_warm_mirrors: inconsistent expert masks or counts");
+    }
+    std::size_t tail = 0;
+    for (const std::uint32_t word : admission) {
+        tail += static_cast<std::size_t>(std::popcount(word));
+    }
+    if (tail >= flex_slots) { return {}; }
+    const std::size_t spare = flex_slots - tail;
+    std::vector<std::int32_t> ranked;
+    for (std::size_t code = 0; code < counts.size(); ++code) {
+        if (counts[code] != 0 && (domain[code / 32] >> (code % 32) & 1U) != 0) {
+            ranked.push_back(static_cast<std::int32_t>(code));
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [&](std::int32_t a, std::int32_t b) {
+        return counts[static_cast<std::size_t>(a)] > counts[static_cast<std::size_t>(b)];
+    });
+    std::vector<WarmExpertMirror> result;
+    const std::size_t count = std::min(ranked.size(), spare);
+    result.reserve(count);
+    for (std::size_t rank = 0; rank < count; ++rank) {
+        result.push_back({ranked[rank], spare - 1 - rank});
+    }
+    return result;
+}
+
 ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotPlan& plan,
                                  std::span<const std::uint64_t> flex_addresses,
                                  std::span<const std::uint64_t> calib_counts, cudaStream_t stream,
                                  const ExpertTiers& tiers)
-    : layers_(store.layers()), plan_(plan),
-      metadata_(metadata_capacity(layers_, plan_, flex_addresses.size())) {
-    const std::size_t experts = static_cast<std::size_t>(layers_) * kRoutedExperts;
-    if (!calib_counts.empty() && calib_counts.size() != experts) {
-        throw std::invalid_argument("ExpertResidency: calib_counts must be empty or [L * 512]");
-    }
-    const bool tiered = !tiers.primary_slots.empty() || !tiers.admit_eligibility.empty();
-    if (tiered &&
-        (tiers.primary_slots.size() != experts || tiers.admit_eligibility.size() != experts / 32)) {
-        throw std::invalid_argument(
-            "ExpertResidency: tiers must give I32[L*512] primary slots and U32[L,16] eligibility");
-    }
-    const std::span<const std::uint32_t> admit_eligibility = tiers.admit_eligibility;
-    const auto eligible                                    = [&](std::size_t entry) {
-        return !tiered || (admit_eligibility[entry / 32] & (std::uint32_t{1} << (entry % 32))) != 0;
-    };
+    : ExpertResidency(store.layers(), tiers.pinned_pools ? ExpertSlotPlan{} : plan, flex_addresses,
+                      tiers.helper, tiers.admit_eligibility.size_bytes(),
+                      tiers.mirror_domain.size_bytes()) {
+    populate(store, plan, calib_counts, stream, tiers);
+}
+
+ExpertResidency::ExpertResidency(ExpertHelper& helper,
+                                 std::span<const std::uint64_t> flex_addresses)
+    : ExpertResidency(kExpertLayers, {}, flex_addresses, &helper,
+                      kExpertLayers * ops::kMoeExpertMaskWords * sizeof(std::uint32_t),
+                      kExpertLayers * ops::kMoeExpertMaskWords * sizeof(std::uint32_t)) {}
+
+ExpertResidency::ExpertResidency(std::int32_t layers, const ExpertSlotPlan& cache_plan,
+                                 std::span<const std::uint64_t> flex_addresses,
+                                 ExpertHelper* helper, std::size_t eligibility_bytes,
+                                 std::size_t mirror_domain_bytes)
+    : layers_(layers), cache_plan_(cache_plan),
+      metadata_(metadata_capacity(layers_, cache_plan_, flex_addresses.size())), helper_(helper),
+      flex_addresses_(flex_addresses) {
     constexpr auto kFlexTag = tag_of(MoeExpertCodec::F3G32);
     if (flex_addresses.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() -
-                                                         plan_.slots[kFlexTag])) {
+                                                         cache_plan_.slots[kFlexTag])) {
         throw std::invalid_argument("ExpertResidency: the F3 pool exceeds 2^31 - 1 slots");
     }
     if (std::ranges::any_of(flex_addresses, [](std::uint64_t address) {
@@ -219,17 +316,122 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
         throw std::invalid_argument("ExpertResidency: flex addresses must be nonzero and 256-byte "
                                     "aligned");
     }
-    flex_slots_ = static_cast<std::int32_t>(flex_addresses.size());
+    flex_slots_      = static_cast<std::int32_t>(flex_addresses.size());
+    held_flex_slots_ = flex_slots_;
+
+    // Graphs keep these views for the life of the Program. Neither P's capacity nor the final
+    // eligibility, mirror domain or pointed-to record addresses change their geometry.
+    const std::size_t table_bytes =
+        static_cast<std::size_t>(layers_) * kRoutedExperts * sizeof(std::uint64_t);
+    expert_table_      = metadata_.alloc_bytes(table_bytes, kTableAlignment);
+    host_table_        = metadata_.alloc_bytes(table_bytes, kTableAlignment);
+    fill_table_        = metadata_.alloc_bytes(table_bytes, kTableAlignment);
+    slot_index_        = metadata_.alloc_bytes(table_bytes / 2, kMetadataAlignment);
+    clock_hands_       = metadata_.alloc_bytes(kCodecs * sizeof(std::int32_t), kMetadataAlignment);
+    frequency_counts_  = metadata_.alloc_bytes(table_bytes / 2, kMetadataAlignment);
+    frequency_lookups_ = metadata_.alloc_bytes(sizeof(std::int32_t), kMetadataAlignment);
+    if (!flex_addresses.empty()) {
+        flex_address_ = metadata_.alloc_bytes(flex_addresses.size_bytes(), kMetadataAlignment);
+    }
+    for (std::size_t tag = 0; tag < kCodecs; ++tag) {
+        const std::size_t slots = pool_slots(cache_plan_, flex_addresses.size(), tag);
+        if (slots == 0) { continue; }
+        owner_[tag]      = metadata_.alloc_bytes(slots * sizeof(std::int32_t), kMetadataAlignment);
+        referenced_[tag] = metadata_.alloc_bytes(slots, kMetadataAlignment);
+    }
+
+    constexpr std::size_t kColumnBytes   = kRoutedExperts * sizeof(std::uint64_t);
+    const std::size_t state_offset       = 2 * kColumnBytes;
+    constexpr std::size_t kStateBytes    = 2 * sizeof(std::int32_t);
+    constexpr std::size_t kActivityBytes = ops::kMoeMirrorActivityEntries * sizeof(std::int32_t);
+    static_assert(kStateBytes + kActivityBytes <= kMetadataAlignment);
+    const auto mask_offset   = state_offset + kMetadataAlignment;
+    const auto mirror_offset = mask_offset + eligibility_bytes;
+    refill_storage_          = DeviceBuffer(mirror_offset + mirror_domain_bytes);
+    auto* base               = static_cast<std::byte*>(refill_storage_.p);
+    refill_source_           = Tensor(base, DType::I64, {kRoutedExperts});
+    refill_destination_      = Tensor(base + kColumnBytes, DType::I64, {kRoutedExperts});
+    if (eligibility_bytes != 0) {
+        refill_eligible_ =
+            Tensor(base + mask_offset, DType::I32, {ops::kMoeExpertMaskWords, layers_});
+    }
+    refill_state_ = Tensor(base + state_offset, DType::I32, {2});
+    if (mirror_domain_bytes != 0) {
+        refill_mirrors_ =
+            Tensor(base + mirror_offset, DType::I32, {ops::kMoeExpertMaskWords, layers_});
+        mirror_activity_ =
+            Tensor(base + state_offset + kStateBytes, DType::I32, {ops::kMoeMirrorActivityEntries});
+    }
+}
+
+void ExpertResidency::populate_tiers(const ExpertHostStore& store, const ExpertSlotPlan& plan,
+                                     std::span<const std::uint64_t> calib_counts,
+                                     cudaStream_t stream, const ExpertTiers& tiers) {
+    if (helper_ == nullptr || tiers.helper != helper_ || tiers.pinned_pools == nullptr ||
+        tiers.mirror_domain.size_bytes() != refill_mirrors_.bytes() ||
+        tiers.admit_eligibility.size_bytes() != refill_eligible_.bytes()) {
+        throw std::logic_error("ExpertResidency: placement does not match the captured cache");
+    }
+    populate(store, plan, calib_counts, stream, tiers);
+}
+
+void ExpertResidency::populate(const ExpertHostStore& store, const ExpertSlotPlan& plan,
+                               std::span<const std::uint64_t> calib_counts, cudaStream_t stream,
+                               const ExpertTiers& tiers) {
+    if (populated_ || store.layers() != layers_) {
+        throw std::logic_error("ExpertResidency: incompatible or repeated population");
+    }
+    plan_                     = plan;
+    populated_                = true;
+    const auto flex_addresses = flex_addresses_;
+    const std::size_t experts = static_cast<std::size_t>(layers_) * kRoutedExperts;
+    if (!calib_counts.empty() && calib_counts.size() != experts) {
+        throw std::invalid_argument("ExpertResidency: calib_counts must be empty or [L * 512]");
+    }
+    const bool tiered = !tiers.primary_slots.empty() || !tiers.admit_eligibility.empty() ||
+                        !tiers.mirror_domain.empty();
+    if (tiered &&
+        (tiers.primary_slots.size() != experts || tiers.admit_eligibility.size() != experts / 32 ||
+         (!tiers.mirror_domain.empty() && tiers.mirror_domain.size() != experts / 32))) {
+        throw std::invalid_argument("ExpertResidency: tiers must give I32[L*512] primary slots, "
+                                    "U32[L,16] eligibility and an empty or U32[L,16] mirror "
+                                    "domain");
+    }
+    if (tiered != (tiers.pinned_pools != nullptr)) {
+        throw std::invalid_argument(
+            "ExpertResidency: tiers must come with the filled pinned pools, and only tiers do");
+    }
+    const std::span<const std::uint32_t> admit_eligibility = tiers.admit_eligibility;
+    const auto eligible                                    = [&](std::size_t entry) {
+        return !tiered || bit_set(admit_eligibility, entry);
+    };
+    const auto mirrored = [&](std::size_t entry) { return bit_set(tiers.mirror_domain, entry); };
+    constexpr auto kFlexTag = tag_of(MoeExpertCodec::F3G32);
+    if (std::ranges::any_of(plan_.slots, [](auto count) { return count < 0; })) {
+        throw std::invalid_argument("ExpertResidency: negative slot count");
+    }
     for (std::size_t entry = 0; entry < experts; ++entry) {
         // Bit 0 of a host address is the record's codec tag.
-        if (eligible(entry) && (store.device_addresses()[entry] & 1U) == kFlexTag) {
-            ++admittable_f3_records_;
+        const bool f3 = (store.device_addresses()[entry] & 1U) == kFlexTag;
+        if (eligible(entry) && f3) { ++admittable_f3_records_; }
+        if (mirrored(entry) && (!f3 || eligible(entry) || tiers.primary_slots[entry] >= 0 ||
+                                (store.device_addresses()[entry] & ~std::uint64_t{1}) != 0)) {
+            throw std::invalid_argument("ExpertResidency: mirrors must be unkept F3 records "
+                                        "outside P and admission");
         }
     }
     pinned_ = tiered;
+    mirror_bits_.assign(tiers.mirror_domain.begin(), tiers.mirror_domain.end());
+    mirrors_enabled_ =
+        std::ranges::any_of(mirror_bits_, [](std::uint32_t word) { return word != 0; });
+    // Mirror refills copy out of the helper's staging only with a helper, a mirror and a slot.
+    if (helper_ != nullptr && mirrors_enabled_ && flex_slots_ != 0) {
+        mirror_copy_stream_.emplace();
+    }
 
     // Calibration warms fixed+flex slots in rank order; with tiers only flex slots take admitted
-    // records, because the fixed slots hold the pinned records.
+    // records, because the fixed slots hold P. With tiers include zero counts so the admitted
+    // tail is resident whenever it fits. The caller has already copied the warm mirrors.
     const std::span<const std::uint64_t> host = store.device_addresses();
     std::array<std::vector<std::int32_t>, kCodecs> warm;
     if (!calib_counts.empty()) {
@@ -239,17 +441,26 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
             return calib_counts[static_cast<std::size_t>(a)] >
                    calib_counts[static_cast<std::size_t>(b)];
         });
+        const auto take = [&](std::int32_t code) {
+            const std::size_t tag           = host[static_cast<std::size_t>(code)] & 1U;
+            std::vector<std::int32_t>& list = warm[tag];
+            const std::size_t capacity = tiered
+                                             ? (tag == kFlexTag ? flex_addresses.size() : 0)
+                                             : pool_slots(cache_plan_, flex_addresses.size(), tag);
+            if (list.size() >= capacity) { return false; }
+            list.push_back(code);
+            return true;
+        };
         for (const std::int32_t code : order) {
             const auto entry = static_cast<std::size_t>(code);
-            if (calib_counts[entry] == 0) { break; }
-            if (!eligible(entry)) { continue; }
-            const std::size_t tag           = host[entry] & 1U;
-            std::vector<std::int32_t>& list = warm[tag];
-            const std::size_t capacity = tiered ? (tag == kFlexTag ? flex_addresses.size() : 0)
-                                                : pool_slots(plan_, flex_addresses.size(), tag);
-            if (list.size() < capacity) { list.push_back(code); }
+            if (calib_counts[entry] == 0 && !tiered) { break; }
+            if (eligible(entry)) { static_cast<void>(take(code)); }
         }
     }
+    if (tiers.warm_mirrors.size() > std::min(experts, flex_addresses.size())) {
+        throw std::invalid_argument("ExpertResidency: too many warm mirrors");
+    }
+    warm_mirrors_ = static_cast<std::int32_t>(tiers.warm_mirrors.size());
     // Pinned records: the pool slot of each, checked against the fixed capacity before any
     // allocation.
     std::array<std::int32_t, kCodecs> pinned_counts{};
@@ -277,48 +488,42 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
         }
     }
 
-    // Metadata layout: three 4096-byte aligned tables, then the slot index, the hands, the
-    // frequency state, the flex address table and the pool arrays.
-    const std::size_t table_bytes = experts * sizeof(std::uint64_t);
-    expert_table_                 = metadata_.alloc_bytes(table_bytes, kTableAlignment);
-    host_table_                   = metadata_.alloc_bytes(table_bytes, kTableAlignment);
-    fill_table_                   = metadata_.alloc_bytes(table_bytes, kTableAlignment);
-    slot_index_        = metadata_.alloc_bytes(experts * sizeof(std::int32_t), kMetadataAlignment);
-    clock_hands_       = metadata_.alloc_bytes(kCodecs * sizeof(std::int32_t), kMetadataAlignment);
-    frequency_counts_  = metadata_.alloc_bytes(experts * sizeof(std::int32_t), kMetadataAlignment);
-    frequency_lookups_ = metadata_.alloc_bytes(sizeof(std::int32_t), kMetadataAlignment);
-    if (!flex_addresses.empty()) {
-        flex_address_ = metadata_.alloc_bytes(flex_addresses.size_bytes(), kMetadataAlignment);
-    }
-
     for (std::size_t tag = 0; tag < kCodecs; ++tag) {
-        const auto fixed        = static_cast<std::size_t>(plan_.slots[tag]);
-        const std::size_t slots = pool_slots(plan_, flex_addresses.size(), tag);
-        if (slots == 0) { continue; }
-        if (fixed != 0) {
-            slots_[tag] = DeviceBuffer(fixed * record_bytes(static_cast<MoeExpertCodec>(tag)));
+        const auto fixed = static_cast<std::size_t>(plan_.slots[tag]);
+        const auto bytes = fixed * record_bytes(static_cast<MoeExpertCodec>(tag));
+        if (tiered) {
+            slots_[tag] = std::move((*tiers.pinned_pools)[tag]);
+            if (slots_[tag].bytes != bytes) {
+                throw std::invalid_argument(
+                    "ExpertResidency: a pinned pool must hold exactly its fixed slots");
+            }
+        } else if (bytes != 0) {
+            slots_[tag] = DeviceBuffer(bytes);
         }
-        owner_[tag]      = metadata_.alloc_bytes(slots * sizeof(std::int32_t), kMetadataAlignment);
-        referenced_[tag] = metadata_.alloc_bytes(slots, kMetadataAlignment);
     }
 
-    const bool any_admitted =
-        !tiered || std::ranges::any_of(admit_eligibility, [](std::uint32_t w) { return w != 0; });
-    refill_enabled_                    = any_admitted;
-    constexpr std::size_t kColumnBytes = kRoutedExperts * sizeof(std::uint64_t);
-    constexpr std::size_t kStateOffset = 2 * kColumnBytes;
-    constexpr std::size_t kMaskOffset  = kStateOffset + kMetadataAlignment;
-    refill_storage_                    = DeviceBuffer(kMaskOffset + admit_eligibility.size_bytes());
-    auto* refill_base                  = static_cast<std::byte*>(refill_storage_.p);
-    refill_source_                     = Tensor(refill_base, DType::I64, {kRoutedExperts});
-    refill_destination_ = Tensor(refill_base + kColumnBytes, DType::I64, {kRoutedExperts});
-    refill_state_       = Tensor(refill_base + kStateOffset, DType::I32, {2});
+    const bool admits =
+        !tiered || std::ranges::any_of(admit_eligibility, [](auto word) { return word != 0; });
+    refill_enabled_                      = admits || (helper_ != nullptr && mirrors_enabled_);
+    const auto table_bytes               = experts * sizeof(std::uint64_t);
+    constexpr std::size_t kActivityBytes = ops::kMoeMirrorActivityEntries * sizeof(std::int32_t);
     if (tiered) {
-        refill_eligible_ =
-            Tensor(refill_base + kMaskOffset, DType::I32, {ops::kMoeExpertMaskWords, layers_});
         check_cuda(cudaMemcpyAsync(refill_eligible_.data, admit_eligibility.data(),
                                    admit_eligibility.size_bytes(), cudaMemcpyHostToDevice, stream),
                    "refill eligibility upload");
+    }
+    if (!tiers.mirror_domain.empty()) {
+        check_cuda(cudaMemcpyAsync(refill_mirrors_.data, tiers.mirror_domain.data(),
+                                   tiers.mirror_domain.size_bytes(), cudaMemcpyHostToDevice,
+                                   stream),
+                   "mirror domain upload");
+        // Every flex slot is held until KvExpertExtents reports otherwise, with no margin yet.
+        placement_open_ = mirror_room();
+        const std::array<std::int32_t, ops::kMoeMirrorActivityEntries> activity{
+            placement_open_ ? 1 : 0, warm_mirrors_, admits ? 0 : 1};
+        check_cuda(cudaMemcpyAsync(mirror_activity_.data, activity.data(), kActivityBytes,
+                                   cudaMemcpyHostToDevice, stream),
+                   "mirror activity upload");
     }
 
     // Every allocation precedes the first transfer. Pageable sources are staged before
@@ -326,11 +531,19 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
     // call frees no host buffer a queued copy still reads.
     std::vector<std::uint64_t> expert_table(host.begin(), host.end());
     std::vector<std::int32_t> slot_index(experts, ops::kMoeCacheNoSlot);
-    const std::array<std::int32_t, kCodecs> hands = clock_firsts(plan_, pinned_);
+    const std::array<std::int32_t, kCodecs> hands{};
+    for (std::size_t entry = 0; tiered && entry < experts; ++entry) {
+        if (tiers.primary_slots[entry] < 0) { continue; }
+        const auto tag      = host[entry] & 1U;
+        const auto record   = record_bytes(static_cast<MoeExpertCodec>(tag));
+        expert_table[entry] = (reinterpret_cast<std::uint64_t>(slots_[tag].p) +
+                               static_cast<std::size_t>(tiers.primary_slots[entry]) * record) |
+                              tag;
+    }
     std::array<std::vector<std::int32_t>, kCodecs> owners;
     for (std::size_t tag = 0; tag < kCodecs; ++tag) {
-        const auto fixed        = static_cast<std::size_t>(plan_.slots[tag]);
-        const std::size_t slots = pool_slots(plan_, flex_addresses.size(), tag);
+        const auto fixed        = static_cast<std::size_t>(cache_plan_.slots[tag]);
+        const std::size_t slots = pool_slots(cache_plan_, flex_addresses.size(), tag);
         if (slots == 0) { continue; }
         const std::size_t record = record_bytes(static_cast<MoeExpertCodec>(tag));
         // Fixed slots lie in this pool's allocation, flex slots at the addresses their owner lent.
@@ -341,21 +554,6 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
         // Empty slots first, then the warm experts from coldest to hottest.
         std::vector<std::int32_t>& owner = owners[tag];
         owner.assign(slots, ops::kMoeCacheEmptySlot);
-        for (std::size_t entry = 0; tiered && entry < experts; ++entry) {
-            const std::int32_t pinned_slot = tiers.primary_slots[entry];
-            if (pinned_slot < 0 || (host[entry] & 1U) != tag) { continue; }
-            const std::uint64_t address = slot_address(static_cast<std::size_t>(pinned_slot));
-            owner[static_cast<std::size_t>(pinned_slot)] = ops::kMoeCacheBorrowedSlot;
-            // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address as the Op tables hold it.
-            void* const destination = reinterpret_cast<void*>(address);
-            const auto code         = static_cast<std::int32_t>(entry);
-            check_cuda(
-                cudaMemcpyAsync(destination,
-                                store.record(code / kRoutedExperts, code % kRoutedExperts).data(),
-                                record, cudaMemcpyHostToDevice, stream),
-                "pinned record copy");
-            expert_table[entry] = address | tag;
-        }
         for (std::size_t rank = 0; rank < warm[tag].size(); ++rank) {
             const std::int32_t code                    = warm[tag][rank];
             const std::size_t slot                     = slots - 1 - rank;
@@ -370,6 +568,24 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
                                 record, cudaMemcpyHostToDevice, stream),
                 "warm record copy");
             expert_table[static_cast<std::size_t>(code)] = address | tag;
+        }
+        if (tag == kFlexTag) {
+            for (const WarmExpertMirror& mirror : tiers.warm_mirrors) {
+                const auto code = static_cast<std::size_t>(mirror.code);
+                if (code >= experts || !mirrored(code) ||
+                    mirror.flex_slot >= flex_addresses.size()) {
+                    throw std::invalid_argument("ExpertResidency: invalid warm mirror assignment");
+                }
+                const std::size_t slot = fixed + mirror.flex_slot;
+                if (owner[slot] != ops::kMoeCacheEmptySlot ||
+                    slot_index[code] != ops::kMoeCacheNoSlot) {
+                    throw std::invalid_argument(
+                        "ExpertResidency: overlapping warm mirror assignment");
+                }
+                owner[slot]        = mirror.code;
+                slot_index[code]   = static_cast<std::int32_t>(slot);
+                expert_table[code] = flex_addresses[mirror.flex_slot] | tag;
+            }
         }
         check_cuda(cudaMemcpyAsync(owner_[tag].data, owner.data(), owner_[tag].bytes,
                                    cudaMemcpyHostToDevice, stream),
@@ -405,7 +621,8 @@ ExpertResidency::ExpertResidency(const ExpertHostStore& store, const ExpertSlotP
 }
 
 ExpertResidency::~ExpertResidency() {
-    // Also covers an exception between queuing a copy and recording its completion event.
+    // Also covers an exception between queuing a copy and recording its completion event. The
+    // mirror copy stream drains in its own destructor.
     if (refill_copy_stream_) {
         // A sticky device fault is reported by execution; teardown cannot propagate it.
         static_cast<void>(cudaStreamSynchronize(*refill_copy_stream_));
@@ -418,65 +635,181 @@ void ExpertResidency::request_refill() {
     ++refill_generation_;
 }
 
+void ExpertResidency::note_decode_round() {
+    if (placement_open_) { request_refill(); }
+}
+
+void ExpertResidency::set_flex_held(std::int32_t held_slots, std::int32_t margin_slots,
+                                    cudaStream_t stream) {
+    if (held_slots < 0 || held_slots > flex_slots_ || margin_slots < 0) {
+        throw std::invalid_argument("ExpertResidency: held flex slots out of range");
+    }
+    held_flex_slots_     = held_slots;
+    mirror_margin_slots_ = margin_slots;
+    const bool open      = mirror_room();
+    if (open == placement_open_) { return; }
+    placement_open_         = open;
+    const std::int32_t flag = open ? 1 : 0;
+    // A pageable source is staged before cudaMemcpyAsync returns, so the local may go out of scope.
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(mirror_activity_.data) +
+                                   ops::kMoeMirrorPlacementOpen,
+                               &flag, sizeof(flag), cudaMemcpyHostToDevice, stream));
+}
+
+bool ExpertResidency::mirror_room() const noexcept {
+    const std::int64_t tail_flex_demand =
+        std::max<std::int64_t>(0, admittable_f3_records_ - admit_fixed_f3_slots());
+    return mirrors_enabled_ &&
+           held_flex_slots_ - tail_flex_demand >= std::int64_t{mirror_margin_slots_};
+}
+
+ops::MoeMirrorState ExpertResidency::mirror_state() {
+    return {.domain = refill_mirrors_, .activity = mirror_activity_};
+}
+
+std::int32_t ExpertResidency::resident_mirrors(cudaStream_t stream) {
+    constexpr auto kFlexTag = tag_of(MoeExpertCodec::F3G32);
+    if (!mirrors_enabled_ || flex_slots_ == 0) { return 0; }
+    std::vector<std::int32_t> owners(static_cast<std::size_t>(flex_slots_));
+    const auto* flex_owners = static_cast<const std::int32_t*>(owner_[kFlexTag].data);
+    CUDA_CHECK(cudaMemcpyAsync(owners.data(), flex_owners, owners.size() * sizeof(std::int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return static_cast<std::int32_t>(std::ranges::count_if(owners, [&](std::int32_t owner) {
+        return owner >= 0 && (mirror_bits_[static_cast<std::size_t>(owner) / 32] >>
+                                  (static_cast<std::size_t>(owner) % 32) &
+                              1U) != 0;
+    }));
+}
+
+ExpertResidency::RefillResult ExpertResidency::refill_result() const noexcept {
+    RefillResult selected{};
+    std::memcpy(&selected, refill_result_.data(), sizeof(selected));
+    return selected;
+}
+
+bool ExpertResidency::advance_refill() {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (refill_phase_ == RefillPhase::Selection) {
+        if (!event_complete(refill_done_.get())) { return false; }
+        const RefillResult selected = refill_result();
+        if (selected.code < 0 || !bit_set(mirror_bits_, static_cast<std::size_t>(selected.code))) {
+            refill_phase_ = RefillPhase::LocalCopy;
+            return true;
+        }
+        // A forced join may have published the previous mirror after a stream wait only, so its
+        // CUDA copy can still be reading the staging the readback would overwrite.
+        if (!event_complete(mirror_copied_.get())) { return false; }
+        const std::int32_t flex_slot = selected.slot;
+        if (flex_slot < 0 || flex_slot >= flex_slots_) {
+            throw std::logic_error("ExpertResidency: refill reserved slot " +
+                                   std::to_string(selected.slot) + " outside the flex range");
+        }
+        if (!helper_->begin_mirror_readback(selected.code)) { return false; }
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): flex slots are stored as device addresses.
+        mirror_destination_ =
+            reinterpret_cast<void*>(flex_addresses_[static_cast<std::size_t>(flex_slot)]);
+        refill_phase_ = RefillPhase::HelperRead;
+    }
+    if (refill_phase_ == RefillPhase::HelperRead) {
+        const void* source = helper_->mirror_readback(MirrorReadback::Poll);
+        if (source == nullptr) { return false; }
+        const cudaStream_t copy_stream = mirror_copy_stream_.value().get();
+        CUDA_CHECK(cudaMemcpyAsync(mirror_destination_, source, ops::kMoeF3RecordBytes,
+                                   cudaMemcpyHostToDevice, copy_stream));
+        CUDA_CHECK(cudaEventRecord(mirror_copied_.get(), copy_stream));
+        CUDA_CHECK(cudaEventRecord(refill_done_.get(), copy_stream));
+        refill_phase_ = RefillPhase::MirrorCopy;
+    }
+#endif
+    return true;
+}
+
 void ExpertResidency::join_refill(cudaStream_t stream) {
-    if (!refill_pending_) { return; }
+    if (refill_phase_ == RefillPhase::Idle) { return; }
+    // refill_done_ follows the selection feedback and the tail record's fill (LocalCopy,
+    // Selection, HelperRead) or the mirror's CUDA copy (MirrorCopy).
     CUDA_CHECK(cudaStreamWaitEvent(stream, refill_done_.get(), 0));
     Tensor table = expert_table();
+    if (refill_phase_ == RefillPhase::Selection || refill_phase_ == RefillPhase::HelperRead) {
+        // No CUDA copy of a mirror was queued, so a selected mirror's slot never received bytes:
+        // release it on the device; a selected tail record is left for the publish below.
+        ops::moe_expert_cache_refill_release_mirror(cache(), refill_state_, mirror_state(), stream);
+    }
     ops::moe_expert_cache_refill_publish(table, host_table(), cache(), refill_state_, stream);
-    refill_pending_ = false;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (refill_phase_ == RefillPhase::HelperRead) {
+        // HIP writes only to helper-owned staging, so releasing the CUDA slot needs no HIP wait.
+        helper_->abandon_mirror_readback();
+    }
+#endif
+    refill_phase_ = RefillPhase::Idle;
 }
 
 bool ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow) {
-    if (refill_pending_) {
-        const auto status = cudaEventQuery(refill_done_.get());
-        if (status == cudaErrorNotReady) { return true; }
-        CUDA_CHECK(status);
+    if (refill_copy_stream_ && *refill_copy_stream_ != copy_stream) {
+        throw std::invalid_argument("ExpertResidency: refill copy stream changed");
+    }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Keep polling even if no refill can start, so an idle worker still detects a failed drain.
+    if (helper_ != nullptr && !helper_->settle_mirror_drain(MirrorReadback::Poll)) { return true; }
+#endif
+    if (refill_phase_ != RefillPhase::Idle) {
+        // The reservation was gated when issued; finish its transfer even if new work arrived.
+        if (!advance_refill() || !event_complete(refill_done_.get())) { return true; }
         // Feedback belongs to this completed selection. A subsequent give_back must not be
         // lost if this selection found no placement before those slots became available.
-        if (*static_cast<const std::int32_t*>(refill_result_.data()) < 0 &&
-            selected_generation_ == refill_generation_) {
+        if (refill_result().code < 0 && selected_generation_ == refill_generation_) {
             refill_requested_ = false;
         }
         join_refill(stream);
     }
     if (allow && refill_requested_) {
+        Tensor table = expert_table();
+        // Without room (placement closed, as the device activity says), no mirror is a candidate
+        // and a tail candidate takes any mirror's slot it is not vastly colder than.
+        const bool room = helper_ != nullptr && placement_open_;
+        const ops::MoeRefillMirrors mirrors{
+            .state          = mirror_state(),
+            .placement      = room ? ops::MoeRefillMirrorPlacement::Candidates
+                                   : ops::MoeRefillMirrorPlacement::DisplaceOnly,
+            .min_count      = kMirrorAdmitCount,
+            .primary_weight = room ? kMirrorPrimaryWeight : ops::kMoeCacheMaxPrimaryWeight};
         ops::moe_expert_cache_refill_select(
-            host_table(), cache(), refill_state_, refill_source_, refill_destination_, stream,
-            refill_eligible_.data != nullptr ? &refill_eligible_ : nullptr);
+            table, host_table(), cache(), refill_state_, refill_source_, refill_destination_,
+            stream, refill_eligible_.data != nullptr ? &refill_eligible_ : nullptr,
+            refill_mirrors_.data != nullptr ? &mirrors : nullptr);
         CUDA_CHECK(cudaEventRecord(refill_selected_.get(), stream));
         refill_copy_stream_ = copy_stream;
         CUDA_CHECK(cudaStreamWaitEvent(copy_stream, refill_selected_.get(), 0));
         ops::moe_expert_cache_fill(refill_source_, refill_destination_, 0, copy_stream,
                                    ops::kMoeStagingFillBlocks);
-        CUDA_CHECK(cudaMemcpyAsync(refill_result_.data(), refill_state_.data, sizeof(std::int32_t),
+        CUDA_CHECK(cudaMemcpyAsync(refill_result_.data(), refill_state_.data, sizeof(RefillResult),
                                    cudaMemcpyDeviceToHost, copy_stream));
         CUDA_CHECK(cudaEventRecord(refill_done_.get(), copy_stream));
         selected_generation_ = refill_generation_;
-        refill_pending_      = true;
+        refill_phase_        = room ? RefillPhase::Selection : RefillPhase::LocalCopy;
     }
-    return refill_pending_ || (allow && refill_requested_);
+    return refill_phase_ != RefillPhase::Idle || (allow && refill_requested_);
 }
 
 ops::MoeExpertCache ExpertResidency::cache() {
     ops::MoeExpertCache cache;
-    constexpr auto kFlexTag                             = tag_of(MoeExpertCodec::F3G32);
-    const std::array<std::int32_t, kCodecs> clock_first = clock_firsts(plan_, pinned_);
-    // Slots that can hold an admitted record: the CLOCK ranges.
+    constexpr auto kFlexTag       = tag_of(MoeExpertCodec::F3G32);
     std::int64_t admittable_slots = 0;
     for (std::size_t tag = 0; tag < kCodecs; ++tag) {
         const auto slots = static_cast<std::int32_t>(
-            pool_slots(plan_, static_cast<std::size_t>(flex_slots_), tag));
-        admittable_slots += slots - clock_first[tag];
+            pool_slots(cache_plan_, static_cast<std::size_t>(flex_slots_), tag));
+        admittable_slots += slots;
         if (slots == 0) { continue; }
         ops::MoeExpertSlotPool& view = cache.pools[tag];
-        view.slots                   = {slots_[tag].p, slots_[tag].bytes};
-        view.record_bytes            = record_bytes(static_cast<MoeExpertCodec>(tag));
+        if (cache_plan_.slots[tag] != 0) { view.slots = {slots_[tag].p, slots_[tag].bytes}; }
+        view.record_bytes = record_bytes(static_cast<MoeExpertCodec>(tag));
         if (tag == kFlexTag && flex_slots_ != 0) {
             view.flex_address = Tensor(flex_address_.data, DType::I64, {flex_slots_});
         }
-        view.owner       = Tensor(owner_[tag].data, DType::I32, {slots});
-        view.referenced  = Tensor(referenced_[tag].data, DType::U8, {slots});
-        view.clock_first = clock_first[tag];
+        view.owner      = Tensor(owner_[tag].data, DType::I32, {slots});
+        view.referenced = Tensor(referenced_[tag].data, DType::U8, {slots});
     }
     cache.slot_index      = Tensor(slot_index_.data, DType::I32, {kRoutedExperts, layers_});
     cache.clock_hands     = Tensor(clock_hands_.data, DType::I32, {ops::kMoeCacheCodecTags});
