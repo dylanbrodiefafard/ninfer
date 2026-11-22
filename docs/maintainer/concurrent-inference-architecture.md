@@ -138,8 +138,8 @@ answers:
   latest decode/verification round and no active prefill. Counter readback shares the existing
   round completion fence; it introduces no extra host synchronization.
   Completed copies publish through stable cache tables. Before prefill or reclaim, a queued CUDA
-  copy is ordered by its event; a pending helper readback is retired under its original deadline
-  before its unpublished reservation is released.
+  copy is ordered by its event. If no mirror H2D was queued, the reservation is released without a
+  host wait; any orphaned HIP readback keeps its own staging and deadline until a later poll.
 
 ---
 

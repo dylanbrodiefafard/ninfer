@@ -101,7 +101,7 @@ void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
     for (std::size_t x = 0; x < lent_.size() && pool_.free_pages() < pages; ++x) {
         if (lent_[x]) { continue; }
         // Settle the refill reservation before borrow changes its owner or KV overwrites its
-        // bytes (ExpertResidency::join_refill).
+        // bytes, without waiting for a helper readback on the host.
         cache.join_refill(stream_);
         Tensor expert_table               = cache.expert_table();
         const ops::MoeMirrorState mirrors = cache.mirror_state();

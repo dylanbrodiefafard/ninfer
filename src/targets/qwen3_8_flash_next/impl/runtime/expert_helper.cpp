@@ -23,8 +23,8 @@ namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// Each mirror readback has the mailbox's decode-round deadline (ExpertMailbox::begin).
-// Forced refill joins retire the readback before prefill can start.
+// Each mirror readback has its own deadline, as long as the mailbox's decode-round deadline
+// (ExpertMailbox::begin). Discarding a reservation does not change that deadline.
 constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
 // Sleep between completion queries of a waiting readback.
 constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
@@ -114,17 +114,18 @@ struct ExpertHelper::Impl {
         std::size_t offset   = 0;
     };
 
-    // Host staging for one mirror readback at a time. The event and deadline belong to the
-    // transfer not yet seen finished (pending). Members are destroyed
-    // copy stream first, which drains it before the registration and the buffer go; the
-    // ExpertResidency, destroyed before the helper, drains the CUDA consumer of the bytes.
+    // Host staging for one mirror readback at a time. A draining readback has no CUDA
+    // reservation but still owns the staging, the event and its original deadline. The copy
+    // stream is destroyed before the registration and the buffer; ExpertResidency is destroyed
+    // before the helper and drains the CUDA consumer of the bytes.
     struct MirrorStaging {
+        enum class State : std::uint8_t { Idle, Pending, Draining };
         PinnedHostBuffer bytes{ops::kMoeF3RecordBytes};
         HipHostRegistration registration{bytes.data(), bytes.size()};
         HipEvent done;
         HipStream copy_stream;
         std::chrono::steady_clock::time_point deadline{};
-        bool pending = false;
+        State state = State::Idle;
     };
 
     std::vector<BankSlot> bank_slots;
@@ -134,11 +135,11 @@ struct ExpertHelper::Impl {
     // A mirror readback failed or passed its deadline: the helper is poisoned for good.
     bool mirror_failed = false;
 
-    // Whether the pending readback finished; throws HipError, poisoning the helper, on a HIP
-    // failure or once the deadline has passed.
+    // Poll the event before checking time: prefill may have delayed the poll, not the copy.
+    // A failed query or a still-pending copy at expiry poisons the helper.
     [[nodiscard]] bool mirror_readback_finished() {
         MirrorStaging& staging = *mirror_staging;
-        if (!staging.pending) { return true; }
+        if (staging.state == MirrorStaging::State::Idle) { return true; }
         bool finished = false;
         try {
             finished = staging.done.ready();
@@ -147,7 +148,7 @@ struct ExpertHelper::Impl {
             throw;
         }
         if (finished) {
-            staging.pending = false;
+            staging.state = MirrorStaging::State::Idle;
             return true;
         }
         if (std::chrono::steady_clock::now() >= staging.deadline) {
@@ -158,16 +159,21 @@ struct ExpertHelper::Impl {
         return false;
     }
 
+    [[nodiscard]] bool finish_mirror_readback(MirrorReadback mode) {
+        if (mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
+        while (!mirror_readback_finished()) {
+            if (mode == MirrorReadback::Poll) { return false; }
+            std::this_thread::sleep_for(kMirrorReadbackPoll);
+        }
+        return true;
+    }
+
     // Teardown: whether no readback can still write the staging or read the bank, waiting at
     // most until the pending one's deadline. Never throws.
     [[nodiscard]] bool mirror_staging_settled() noexcept {
         if (!mirror_staging) { return true; }
-        if (mirror_failed) { return false; }
         try {
-            while (!mirror_readback_finished()) {
-                std::this_thread::sleep_for(kMirrorReadbackPoll);
-            }
-            return true;
+            return finish_mirror_readback(MirrorReadback::Wait);
         } catch (...) { return false; }
     }
 
@@ -482,7 +488,7 @@ void ExpertHelper::finish_upload() {
         upload.records, upload.bytes, upload.elapsed_seconds);
 }
 
-void ExpertHelper::begin_mirror_readback(std::int32_t index) {
+bool ExpertHelper::begin_mirror_readback(std::int32_t index) {
     impl_->require_records();
     const auto code = static_cast<std::size_t>(index);
     if (index < 0 || code >= impl_->bank_slots.size() || !impl_->mirror_staging ||
@@ -491,9 +497,10 @@ void ExpertHelper::begin_mirror_readback(std::int32_t index) {
     }
     if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
     auto& staging = *impl_->mirror_staging;
-    if (staging.pending) {
+    if (staging.state == Impl::MirrorStaging::State::Pending) {
         throw std::logic_error("expert helper mirror readback has not been retired");
     }
+    if (!settle_mirror_drain(MirrorReadback::Poll)) { return false; }
     const auto* source =
         static_cast<const std::byte*>(impl_->records->data()) + impl_->bank_slots[code].offset;
     staging.deadline = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
@@ -504,19 +511,29 @@ void ExpertHelper::begin_mirror_readback(std::int32_t index) {
         impl_->mirror_failed = true;
         throw;
     }
-    staging.pending = true;
+    staging.state = Impl::MirrorStaging::State::Pending;
+    return true;
 }
 
 const void* ExpertHelper::mirror_readback(MirrorReadback mode) {
-    if (!impl_->mirror_staging) {
-        throw std::logic_error("mirror readback without mirror staging");
+    if (!impl_->mirror_staging ||
+        impl_->mirror_staging->state != Impl::MirrorStaging::State::Pending) {
+        throw std::logic_error("no active expert helper mirror readback");
     }
-    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
-    while (!impl_->mirror_readback_finished()) {
-        if (mode == MirrorReadback::Poll) { return nullptr; }
-        std::this_thread::sleep_for(kMirrorReadbackPoll);
+    return impl_->finish_mirror_readback(mode) ? impl_->mirror_staging->bytes.data() : nullptr;
+}
+
+void ExpertHelper::abandon_mirror_readback() noexcept {
+    auto& staging = *impl_->mirror_staging;
+    if (staging.state == Impl::MirrorStaging::State::Pending) {
+        staging.state = Impl::MirrorStaging::State::Draining;
     }
-    return impl_->mirror_staging->bytes.data();
+}
+
+bool ExpertHelper::settle_mirror_drain(MirrorReadback mode) {
+    return !impl_->mirror_staging ||
+           impl_->mirror_staging->state != Impl::MirrorStaging::State::Draining ||
+           impl_->finish_mirror_readback(mode);
 }
 
 std::uint64_t ExpertHelper::begin_round(std::int32_t rows, std::int32_t width,

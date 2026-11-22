@@ -522,12 +522,16 @@ std::int32_t Program::verify_helper_mirrors() {
                                addresses.size() * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
                                stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    // This diagnostic may wait for a readback whose reservation the join released.
+    static_cast<void>(helper_->settle_mirror_drain(MirrorReadback::Wait));
     std::vector<std::byte> copy(ops::kMoeF3RecordBytes);
     std::int32_t compared = 0;
     for (std::size_t code = 0; code < addresses.size(); ++code) {
         const std::uint64_t address = addresses[code] & ~std::uint64_t{1};
         if (address == 0 || (domain[code / 32] >> (code % 32) & 1U) == 0) { continue; }
-        helper_->begin_mirror_readback(static_cast<std::int32_t>(code));
+        if (!helper_->begin_mirror_readback(static_cast<std::int32_t>(code))) {
+            throw std::logic_error("mirror comparison requires settled readback staging");
+        }
         // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
         CUDA_CHECK(cudaMemcpy(copy.data(), reinterpret_cast<const void*>(address), copy.size(),
                               cudaMemcpyDeviceToHost));
@@ -796,8 +800,8 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::array lanes{lane};
         dflash_->flush(lanes);
     }
-    // Refill yields before prefill uses PCIe: order any queued CUDA copy before prefill and
-    // retire any pending HIP readback before submitting helper work.
+    // Settle the refill reservation without a host wait. An abandoned HIP readback owns only
+    // its staging, so prefill can proceed without it.
     residency_.join_refill(stream_);
     PrefillStep step;
     step.consumed =

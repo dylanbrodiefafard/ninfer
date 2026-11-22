@@ -955,14 +955,14 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   1,996,800-byte host buffer registered with both runtimes. At a settled boundary it polls the
   HIP event and then queues the CUDA H2D to the reserved slot on a refill stream of the
   residency's own, so KV-tier transfers on the shared copy stream never delay it. Publication
-  follows the CUDA event, and no readback starts before the previous D2H and any H2D from the
-  staging have completed. Routine refill service only polls. Before KV reclaim, prefill or
-  scoring, a queued CUDA copy (tail fill or mirror H2D) publishes after a stream wait. If a
-  mirror's H2D was never queued, the host first retires and discards any pending HIP readback,
-  then releases the reservation (`moe_expert_cache_refill_release_mirror`: slot empty, mirror
-  count less one) for later reselection. No mirror readback or its deadline carries into
-  prefill. Each readback retains its 30 s decode-round deadline from enqueue; a HIP error or
-  an unfinished copy at expiry poisons execution rather than stalling it.
+  follows the CUDA event. Before KV reclaim, prefill or scoring, a queued CUDA copy (tail fill
+  or mirror H2D) publishes after a stream wait. If a mirror's H2D was never queued, the
+  reservation is released without a host wait (`moe_expert_cache_refill_release_mirror`: slot
+  empty, mirror count less one). Any queued HIP D2H drains independently into the same staging
+  under its original 30 s deadline. Refill service polls that D2H even when it cannot start a
+  refill. A HIP error or a D2H still unfinished when polled at expiry poisons execution; a copy
+  found complete after a long prefill does not. A new D2H starts with a fresh deadline only
+  after the previous D2H and any H2D from the staging have completed.
   Mirror lookups are counted only while the mirrors are active (placement open or a mirror slot
   held), so a full pool spends nothing on ranking candidates it cannot place; after placement
   reopens, a mirror again needs two counted lookups.

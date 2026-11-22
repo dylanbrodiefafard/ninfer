@@ -705,10 +705,10 @@ bool ExpertResidency::advance_refill() {
             throw std::logic_error("ExpertResidency: refill reserved slot " +
                                    std::to_string(selected.slot) + " outside the flex range");
         }
+        if (!helper_->begin_mirror_readback(selected.code)) { return false; }
         // NOLINTNEXTLINE(performance-no-int-to-ptr): flex slots are stored as device addresses.
         mirror_destination_ =
             reinterpret_cast<void*>(flex_addresses_[static_cast<std::size_t>(flex_slot)]);
-        helper_->begin_mirror_readback(selected.code);
         refill_phase_ = RefillPhase::HelperRead;
     }
     if (refill_phase_ == RefillPhase::HelperRead) {
@@ -727,13 +727,6 @@ bool ExpertResidency::advance_refill() {
 
 void ExpertResidency::join_refill(cudaStream_t stream) {
     if (refill_phase_ == RefillPhase::Idle) { return; }
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (refill_phase_ == RefillPhase::HelperRead) {
-        // Discard the bytes but retire the D2H under its original deadline. Releasing the CUDA
-        // slot alone would leave the HIP event and deadline live through prefill.
-        static_cast<void>(helper_->mirror_readback(MirrorReadback::Wait));
-    }
-#endif
     // refill_done_ follows the selection feedback and the tail record's fill (LocalCopy,
     // Selection, HelperRead) or the mirror's CUDA copy (MirrorCopy).
     CUDA_CHECK(cudaStreamWaitEvent(stream, refill_done_.get(), 0));
@@ -744,6 +737,12 @@ void ExpertResidency::join_refill(cudaStream_t stream) {
         ops::moe_expert_cache_refill_release_mirror(cache(), refill_state_, mirror_state(), stream);
     }
     ops::moe_expert_cache_refill_publish(table, host_table(), cache(), refill_state_, stream);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (refill_phase_ == RefillPhase::HelperRead) {
+        // HIP writes only to helper-owned staging, so releasing the CUDA slot needs no HIP wait.
+        helper_->abandon_mirror_readback();
+    }
+#endif
     refill_phase_ = RefillPhase::Idle;
 }
 
@@ -751,6 +750,10 @@ bool ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stre
     if (refill_copy_stream_ && *refill_copy_stream_ != copy_stream) {
         throw std::invalid_argument("ExpertResidency: refill copy stream changed");
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Keep polling even if no refill can start, so an idle worker still detects a failed drain.
+    if (helper_ != nullptr && !helper_->settle_mirror_drain(MirrorReadback::Poll)) { return true; }
+#endif
     if (refill_phase_ != RefillPhase::Idle) {
         // The reservation was gated when issued; finish its transfer even if new work arrived.
         if (!advance_refill() || !event_complete(refill_done_.get())) { return true; }

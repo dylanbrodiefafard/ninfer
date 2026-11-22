@@ -318,16 +318,16 @@ public:
     // copy_stream. A mirror reservation then needs, over later boundaries, the helper's bank
     // readback and a CUDA copy from its staging on a refill stream of this object's own, so tier
     // traffic on copy_stream never delays it; service only polls their events. Demand can run
-    // meanwhile; the slot remains protected until publication. Returns whether a reservation is
-    // outstanding or more refill is wanted. Every call passes the same copy_stream
-    // (std::invalid_argument otherwise), which with `stream` and the flex address span must
-    // outlive this object.
+    // meanwhile; the slot remains protected until publication or release. Service polls any
+    // abandoned helper readback even when new refills are disallowed. Returns whether another
+    // boundary is needed for a drain, an outstanding reservation or more eligible refill work.
+    // Every call passes the same copy_stream (std::invalid_argument otherwise), which with
+    // `stream` and the flex address span must outlive this object.
     //
-    // join_refill settles the reservation before KV reclaim, prefill or scoring. A queued CUDA
-    // fill or mirror copy publishes after a stream wait. A mirror whose CUDA copy was never
-    // queued is released (ops::moe_expert_cache_refill_release_mirror) for later reselection.
-    // If its HIP readback was already queued, join_refill first waits on the host for that one
-    // readback under its original deadline, propagating failure instead of leaving it pending.
+    // join_refill settles the reservation before KV reclaim, prefill or scoring without a host
+    // wait. A queued CUDA fill or mirror copy publishes after a stream wait. A mirror whose CUDA
+    // copy was never queued is released (ops::moe_expert_cache_refill_release_mirror) for later
+    // reselection; any HIP readback drains separately into its own staging.
     void request_refill();
     [[nodiscard]] bool service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow);
     void join_refill(cudaStream_t stream);

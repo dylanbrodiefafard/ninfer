@@ -85,8 +85,8 @@ struct ExpertHelperCudaView {
 
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
-// How ExpertHelper::mirror_readback treats an unfinished readback: Poll returns null at once,
-// Wait sleeps until it finishes. Both throw once its deadline has passed.
+// Poll checks the HIP event without waiting; Wait sleeps between checks (diagnostics only).
+// Both throw on a HIP error or an unfinished copy polled at or after its deadline.
 enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
 // One immutable placement and one serialized round owner for this Program. Construct the link
@@ -150,13 +150,19 @@ public:
     // Mirror readback: begin queues the D2H of one immutable F3 bank record (index in the mirror
     // domain, std::logic_error otherwise) on a HIP copy stream of its own into one
     // 1,996,800-byte host buffer pinned by both runtimes. It never waits for the mailbox stream
-    // and the mailbox never waits for it. Before beginning another readback, the caller must
-    // observe completion through mirror_readback and finish any CUDA copy from the staging.
-    // mirror_readback returns the staging on completion, or null while it runs in Poll mode.
-    // A HIP error or a readback still unfinished at its 30 s deadline throws HipError and
-    // poisons the helper (check_failure throws from then on).
-    void begin_mirror_readback(std::int32_t index);
+    // and the mailbox never waits for it. With no active readback or CUDA consumer of the
+    // staging, begin polls any abandoned readback first. It returns false if that readback is
+    // still draining, otherwise it queues a D2H with a fresh 30 s deadline and returns true.
+    // mirror_readback retires the active copy and returns its staging on completion, or null
+    // if a poll finds it unfinished. HIP errors and unfinished copies at expiry raise HipError
+    // and poison the helper (check_failure throws from then on).
+    [[nodiscard]] bool begin_mirror_readback(std::int32_t index);
     [[nodiscard]] const void* mirror_readback(MirrorReadback mode);
+    // Drop the active readback's consumer (after begin, before any CUDA H2D). The copy retains
+    // the staging and its deadline until settle_mirror_drain observes completion. Returns from
+    // abandon without a HIP call; settle returns false only if the abandoned copy is still busy.
+    void abandon_mirror_readback() noexcept;
+    [[nodiscard]] bool settle_mirror_drain(MirrorReadback mode);
     // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
     // layer programs, or 96 for a pipelined round: each layer's first half, then its second)
     // before CUDA A; a Halves split must be one round_split selects. finish joins both streams and

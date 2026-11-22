@@ -2258,9 +2258,9 @@ At most one refill is in flight. At a later boundary, only after its event is re
 table entry. If demand admitted that record meanwhile, publication releases the redundant slot
 instead. Refill uses separate startup-allocated source/destination columns, never demand's
 fill/commit columns; every captured address remains stable. Hotter candidates occupy higher
-extents, reclaimed last. Prefill, scoring and KV reclaim order that one CUDA fill before using its
-memory via a stream-event wait, without draining the CUDA copy stream on the host. Helper mirror
-refills also retire any outstanding HIP readback before releasing its reservation; see
+extents, reclaimed last. Prefill, scoring and KV reclaim order that one CUDA fill by its event,
+or release a mirror reservation with no CUDA fill queued. Any orphaned HIP readback drains into
+staging without holding the CUDA slot or blocking the host; see
 [helper mirror refill](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots).
 Idle refill progresses through deadline-driven control boundaries, with no polling thread. GPU
 correctness, sanitizer and performance qualification of idle reclaim and background refill remain
