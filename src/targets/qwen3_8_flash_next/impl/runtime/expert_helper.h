@@ -85,8 +85,11 @@ struct ExpertHelperCudaView {
 
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
-// Poll checks the HIP event without waiting; Wait sleeps between checks (diagnostics only).
-// Both throw on a HIP error or an unfinished copy polled at or after its deadline.
+// Poll checks the HIP event without waiting. Wait sleeps between checks and is used by
+// diagnostics and helper teardown. If an abandoned readback is still in flight at teardown,
+// Wait uses the readback's original deadline rather than starting a new timeout.
+// Both throw on a HIP error or if the copy is still unfinished when checked at or after its
+// deadline.
 enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
 // One immutable placement and one serialized round owner for this Program. Construct the link
