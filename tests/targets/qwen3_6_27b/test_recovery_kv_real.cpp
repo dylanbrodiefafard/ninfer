@@ -226,9 +226,11 @@ std::vector<ninfer::TokenId> decode_rounds(execution::ProgramImplCore& program, 
     std::vector<ninfer::TokenId> tokens;
     for (int i = 0; i < rounds; ++i) {
         const auto round = program.decode_batch(lanes, budgets);
-        require(round.row_counts[0] > 0, "decode did not produce a committed candidate");
-        const std::array<std::uint32_t, 1> accepted{
-            static_cast<std::uint32_t>(round.row_counts[0])};
+        // Speculative rounds report each row's licensed count; a plain decode round leaves
+        // row_counts empty and commits exactly one token per row.
+        const std::int32_t licensed = round.row_counts.empty() ? 1 : round.row_counts[0];
+        require(licensed > 0, "decode did not produce a committed candidate");
+        const std::array<std::uint32_t, 1> accepted{static_cast<std::uint32_t>(licensed)};
         tokens.insert(tokens.end(), round.tokens.begin(), round.tokens.begin() + accepted[0]);
         const std::array<std::uint8_t, 1> final_flags{
             static_cast<std::uint8_t>(terminal && i + 1 == rounds)};
