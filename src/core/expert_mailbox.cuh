@@ -241,14 +241,12 @@ __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uin
         }
         __nanosleep(256);
     }
-    if (cancelled(view, sequence)) {
+    const auto status  = header->status;
+    const bool matches = header->version == kExpertWireVersion && header->layer == layer &&
+                         header->tokens == tokens && header->compact_tokens == tokens;
+    if (cancelled(view, sequence) || (matches && status == ExpertWireStatus::Cancelled)) {
         fail(view, layer, ExpertWireError::Cancelled);
-    } else if (header->version != kExpertWireVersion || header->layer != layer ||
-               header->tokens != tokens || header->compact_tokens != tokens) {
-        fail(view, layer, ExpertWireError::Protocol);
-    } else if (header->status == ExpertWireStatus::Cancelled) {
-        fail(view, layer, ExpertWireError::Cancelled);
-    } else if (header->status != ExpertWireStatus::Work) {
+    } else if (!matches || status != ExpertWireStatus::Work) {
         fail(view, layer, ExpertWireError::Protocol);
     }
 }
