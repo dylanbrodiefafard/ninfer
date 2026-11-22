@@ -33,14 +33,18 @@ constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
 constexpr std::size_t kHalfRowEntries = kMaxLanes;
 
 // One ring's ExpertRoundPanels for `capacity` packet columns, in allocation order; `split` adds
-// the pipelined halves' write scales and round inputs. Each allocation is 256-byte aligned.
+// the pipelined halves' write scales and round inputs. Only the primary ring owns a local
+// partial, large enough for the whole round. Each allocation is 256-byte aligned.
 template <class Allocate>
-ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, bool split, Allocate&& allocate) {
+ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, ExpertDecodeRing ring, bool split,
+                                        Allocate&& allocate) {
     const std::size_t c = capacity;
     ExpertRoundPanels panels{};
     panels.routed_local =
         static_cast<std::uint32_t*>(allocate(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)));
-    panels.local_partial   = static_cast<float*>(allocate(c * kExpertPartialBytes));
+    if (ring == ExpertDecodeRing::Primary) {
+        panels.local_partial = static_cast<float*>(allocate(c * kExpertPartialBytes));
+    }
     panels.remote_partial  = static_cast<float*>(allocate(c * kExpertPartialBytes));
     panels.compact_x       = static_cast<std::uint16_t*>(allocate(c * kExpertActivationBytes));
     panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * (kExpertMetadataBytes / 2)));
@@ -60,12 +64,13 @@ ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, bool split, Allo
     return panels;
 }
 
-std::size_t round_panel_bytes(std::uint32_t capacity, bool split) {
+std::size_t round_panel_bytes(std::uint32_t capacity, ExpertDecodeRing ring, bool split) {
     std::size_t bytes = 0;
-    static_cast<void>(allocate_round_panels(capacity, split, [&bytes](std::size_t n) -> void* {
-        bytes += aligned(n);
-        return nullptr;
-    }));
+    static_cast<void>(
+        allocate_round_panels(capacity, ring, split, [&bytes](std::size_t n) -> void* {
+            bytes += aligned(n);
+            return nullptr;
+        }));
     return bytes;
 }
 
@@ -196,11 +201,12 @@ struct ExpertHelper::Impl {
         const auto allocate = [this](std::size_t bytes) {
             return cuda_storage.alloc_bytes(bytes).data;
         };
-        const bool split       = split_tokens != 0;
-        cuda.rounds[0]         = allocate_round_panels(max_t, split, allocate);
+        const bool split = split_tokens != 0;
+        cuda.rounds[0]   = allocate_round_panels(max_t, ExpertDecodeRing::Primary, split, allocate);
         cuda.rounds[0].mailbox = mailbox.cuda_view(ExpertDecodeRing::Primary);
         if (split) {
-            cuda.rounds[1]         = allocate_round_panels(split_tokens, true, allocate);
+            cuda.rounds[1] =
+                allocate_round_panels(split_tokens, ExpertDecodeRing::Split, true, allocate);
             cuda.rounds[1].mailbox = mailbox.cuda_view(ExpertDecodeRing::Split);
             cuda.round_ids =
                 static_cast<std::int32_t*>(allocate(max_t * (kExpertMetadataBytes / 2)));
@@ -441,8 +447,8 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint3
     }
     const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
     const bool split          = split_tokens != 0;
-    return round_panel_bytes(max_tokens, split) +
-           (split ? round_panel_bytes(split_tokens, true) +
+    return round_panel_bytes(max_tokens, ExpertDecodeRing::Primary, split) +
+           (split ? round_panel_bytes(split_tokens, ExpertDecodeRing::Split, true) +
                         2 * aligned(std::size_t{max_tokens} * (kExpertMetadataBytes / 2)) +
                         aligned(std::size_t{max_tokens} * sizeof(float))
                   : 0) +

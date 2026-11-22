@@ -1976,6 +1976,8 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     Tensor y = columns(chunk_.block_output, kHidden, tokens);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (chunk.half == 1) {
+        // B's routed_local also applies to A: the partition mask depends on the table, not the
+        // packet's tokens, and mirror refill/reclaim can only change it at round boundaries.
         // The combined FP32 panel holds distinct sums in A/B token order. Both joins are
         // stream-ordered after this call and before the next layer writes the panel again.
         const std::int32_t total = chunk.offset + tokens;

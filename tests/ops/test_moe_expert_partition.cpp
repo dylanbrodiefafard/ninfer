@@ -406,6 +406,7 @@ int join_case(int tokens, double participating, std::uint32_t seed, cudaStream_t
                 p = (low(rng) & 1U) != 0 ? -0.0F : 0.0F;
                 h = (low(rng) & 1U) != 0 ? -0.0F : 0.0F;
             }
+            if (c == 0) { p = h = -0.0F; }
             partial[t * kHidden + c] = p;
             if (column >= 0) { helper[static_cast<std::size_t>(column) * kHidden + c] = h; }
         }
@@ -415,31 +416,49 @@ int join_case(int tokens, double participating, std::uint32_t seed, cudaStream_t
     const DeviceBuffer helper_device  = to_device(helper);
     constexpr auto streams            = ops::kHyperConnectionStreams;
     const auto words                  = extent * kHidden * streams;
-    // Scale one and -0 residual preserve the join result, including the sign of zero.
-    const auto residual = to_device(std::vector<std::uint16_t>(words, 0x8000U));
-    const auto scale    = to_device(std::vector<float>(extent * streams, 1.F));
+    std::vector<std::uint16_t> residual(words);
+    for (auto& bits : residual) { bits = f32_to_bf16(normal(rng)); }
+    std::vector<float> scales(extent * streams);
+    const auto joined = oracle_join(partial, map, helper);
+    std::vector<std::uint16_t> expected(words);
+    for (std::size_t t = 0; t < extent; ++t) {
+        for (int i = 0; i < streams; ++i) {
+            const auto s = t * streams + static_cast<std::size_t>(i);
+            scales[s] = 0.25F * static_cast<float>(i + 1) + 0.125F * static_cast<float>(unit(rng));
+            for (std::size_t c = 0; c < kHidden; ++c) {
+                const auto j = s * kHidden + c;
+                // A negative-zero residual makes the join's negative zero observable.
+                if (c == 0) { residual[j] = 0x8000U; }
+                expected[j] = f32_to_bf16(std::fma(scales[s], bf16_to_f32(joined[t * kHidden + c]),
+                                                   bf16_to_f32(residual[j])));
+            }
+        }
+    }
+    const auto r     = to_device(residual);
+    const auto scale = to_device(scales);
     GuardedDeviceBuffer y(words * sizeof(std::uint16_t));
     y.fill(0xff);
     const Tensor partial_view(partial_device.p, DType::FP32, {kHidden, tokens});
     const Tensor map_view(map_device.p, DType::I32, {tokens});
     const Tensor helper_view(helper_device.p, DType::FP32, {kHidden, kCapacity});
+    const Tensor scale_view(scale.p, DType::FP32, {streams, tokens});
     Tensor y_view(y.data(), DType::BF16, {kHidden, streams, tokens});
-    ops::hyper_connection_inject_joined(
-        Tensor(residual.p, DType::BF16, {kHidden, streams, tokens}), partial_view, map_view,
-        helper_view, Tensor(scale.p, DType::FP32, {streams, tokens}), y_view, stream);
+    ops::hyper_connection_inject_joined(Tensor(r.p, DType::BF16, {kHidden, streams, tokens}),
+                                        partial_view, map_view, helper_view, scale_view, y_view,
+                                        stream);
     cuda_synchronize(stream);
-    const auto joined = oracle_join(partial, map, helper);
-    std::vector<std::uint16_t> expected;
-    expected.reserve(words);
-    for (std::size_t t = 0; t < extent; ++t) {
-        const auto begin = joined.cbegin() + static_cast<std::ptrdiff_t>(t * kHidden);
-        for (int i = 0; i < streams; ++i) {
-            expected.insert(expected.end(), begin, begin + kHidden);
-        }
-    }
     int failures =
         verify_exact(label.c_str(), from_device<std::uint16_t>(y.data(), words), expected);
     failures += y.verify_guards(label + " y");
+
+    CUDA_CHECK(cudaMemcpyAsync(y.data(), residual.data(), words * sizeof(std::uint16_t),
+                               cudaMemcpyHostToDevice, stream));
+    ops::hyper_connection_inject_joined(y_view, partial_view, map_view, helper_view, scale_view,
+                                        y_view, stream);
+    cuda_synchronize(stream);
+    failures += verify_exact((label + " in-place").c_str(),
+                             from_device<std::uint16_t>(y.data(), words), expected);
+    failures += y.verify_guards(label + " in-place y");
     return failures;
 }
 

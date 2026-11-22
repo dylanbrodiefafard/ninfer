@@ -1063,8 +1063,20 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     constexpr auto streams           = ops::kHyperConnectionStreams;
     constexpr auto flat              = kHidden * streams;
     GuardedDeviceBuffer y(tokens * flat * sizeof(std::uint16_t));
-    const auto r     = to_device(std::vector<std::uint16_t>(tokens * flat, 0x8000U));
-    const auto scale = to_device(std::vector<float>(tokens * streams, 1.F));
+    std::mt19937 rng(c.seed + 17);
+    std::normal_distribution<float> normal(0.F, 0.25F);
+    std::uniform_real_distribution<float> offset(0.F, 0.125F);
+    std::vector<std::uint16_t> residual(tokens * flat);
+    for (auto& bits : residual) { bits = f32_to_bf16(normal(rng)); }
+    std::vector<float> scales(tokens * streams);
+    for (std::size_t t = 0; t < tokens; ++t) {
+        for (int s = 0; s < streams; ++s) {
+            scales[t * streams + static_cast<std::size_t>(s)] =
+                0.25F * static_cast<float>(s + 1) + offset(rng);
+        }
+    }
+    const auto r     = to_device(residual);
+    const auto scale = to_device(scales);
     y.fill(0xff);
     {
         const DeviceBuffer partial_device = to_device(partial);
@@ -1079,11 +1091,27 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     }
     std::vector<int> all(tokens);
     std::iota(all.begin(), all.end(), 0);
-    const auto injected = from_device<std::uint16_t>(y.data(), tokens * flat);
+    // Check the accumulated result against the full expert oracle and separately check every
+    // injected word exactly, using the actual local partial and the independent remote partial.
     std::vector<std::uint16_t> joined(tokens * kHidden);
+    std::vector<std::uint16_t> expected(tokens * flat);
     for (std::size_t t = 0; t < tokens; ++t) {
-        std::copy_n(injected.data() + t * flat, kHidden, joined.data() + t * kHidden);
+        const auto column = map[t];
+        for (std::size_t n = 0; n < kHidden; ++n) {
+            const auto j = t * kHidden + n;
+            float sum    = partial[j];
+            if (column >= 0) { sum += helper[static_cast<std::size_t>(column) * kHidden + n]; }
+            joined[j] = f32_to_bf16(sum);
+            for (int i = 0; i < streams; ++i) {
+                const auto s = t * streams + static_cast<std::size_t>(i);
+                const auto k = s * kHidden + n;
+                expected[k]  = f32_to_bf16(
+                    std::fma(scales[s], bf16_to_f32(joined[j]), bf16_to_f32(residual[k])));
+            }
+        }
     }
+    failures += verify_exact((label + " injected").c_str(),
+                             from_device<std::uint16_t>(y.data(), expected.size()), expected);
     failures += verify_output(label + " joined", fixture, state, inputs, joined, all, c.profile);
     failures += y.verify_guards(label + " joined y");
     return failures;

@@ -1667,6 +1667,8 @@ static_assert(kHidden % kJoinedInjectTile == 0);
 // Grid (T, 2560 / tile): one thread owns four adjacent hidden values in all four streams.
 // Reuse the rounded join in registers; no intermediate tensor or shared memory is needed.
 // Exact in-place injection is safe because no other thread reads or writes these elements.
+// Triggering dependents at entry lets the next read stage immutable weights; it still waits
+// for this grid before accessing the residual.
 __global__ void __launch_bounds__(kJoinedInjectThreads)
     inject_joined_kernel(const std::uint16_t* residual, const float* __restrict__ local,
                          const std::int32_t* __restrict__ compact_map,
