@@ -7,8 +7,9 @@ placement, load and mirror contracts.
 ## 1. Selected design and evidence
 
 One optional gfx1201 R9700 owns an immutable, exclusive **decode-resident** subset of routed
-experts. It consumes the artifact's original F3G32/E2M1G16 records and returns one FP32 weighted
-partial per participating decode/verification token. The 5090 retains the router, shared expert,
+experts. It consumes the artifact's original F3G32/E2M1G16 records and returns one weighted
+partial per participating decode/verification token, accumulated in FP32 and written as BF16.
+The 5090 retains the router, shared expert,
 all non-MoE work, remaining expert cache/misses, proposal network and sampler. No CPU expert
 execution, peer access, requantization, runtime repacking, ownership swaps or new Engine
 scheduler. Prefill also runs the helper-owned records on the R9700, through its own DMA ring and
@@ -244,24 +245,25 @@ mathematics in the target:
    helper; helper-mode prefill uses `moe_experts_local_partial` and the BF16-return join of §11.2.
 3. **Helper branch.** HIP acquires the header, imports BF16 compact activations and metadata,
    groups its active assignments by expert, runs the separately qualified expert Op, and forms
-   FP32 `[2560,N]` weighted partials in original route-slot order, written in place into the
-   mapped response payload. No float atomics, shared
-   expert, routing, n-gram data or intermediate gate/up traffic. Return FP32 even if internal
-   matmul operands/intermediates follow the HIP Op's qualified private precision profile.
+   FP32 `[2560,N]` weighted partials in original route-slot order. The helper rounds each
+   final partial once to BF16 at the store into the mapped response payload. There are no
+   float atomics, shared expert, routing, n-gram data or intermediate gate/up traffic.
 4. **Join.** After local expert work and cache commit, core's captured CUDA wait acquires the
    matching response and vector-loads the partial into CUDA scratch with one CTA per four
    compact columns: each CTA's leader acquires the sequence, only the first CTA's leader records
-   failures, and every lane of a CTA issues all of its (up to ten) 16-byte mapped loads before storing
-   them, so the loads overlap their PCIe latency instead of serializing in 4 KiB steps. A
-   `moe_expert_partial_join` Op scatters compact rows and computes
-   `BF16(local_fp32[t,c] + helper_fp32[compact(t),c])`, rounding once at this observable MoE
-   boundary. No intermediate local BF16 output/add, and no repeated system acquire by every
+   failures, and every lane of a CTA issues all of its (up to five) 16-byte mapped loads before
+   storing them, so the loads overlap their PCIe latency instead of serializing in 4 KiB steps.
+   `moe_expert_partial_join` scatters compact rows and computes
+   `BF16(local_fp32[t,c] + float(helper_bf16[compact(t),c]))`, widening the helper operand
+   exactly before the FP32 add and rounding once at this observable MoE boundary. There is no
+   intermediate local BF16 output/add or repeated system acquire by every
    output lane. Then the existing `hyper_connection_inject` and DFlash feature capture run.
    Waiting after local work overlaps all of its resident, deferred and mapped-miss execution
    with the helper; no per-expert join and no global device synchronization.
 
 These contracts evaluate the original complete MoE formula. They change reduction association
-(local slots + shared, then helper slots), not route weights or the mathematical operator.
+(local slots + shared, then helper slots) and the implementation's remote export precision,
+not route weights or the mathematical operator.
 Keep the default full MoE implementation's merge profile unchanged. The partial implementation
 shares private grouping/matmul machinery with it, rather than maintaining a second CUDA expert
 engine. New Op workspace planning must include both partial buffers and preserve work-arena
@@ -297,14 +299,14 @@ poisoning and drain, but has its own two entries, tickets, 30 s waits, 300 s rou
 export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
-the output is **10,240 FP32 bytes**. The original-token map stays in CUDA, so it is not transmitted.
+the output is **5120 BF16 bytes**. The original-token map stays in CUDA, so it is not transmitted.
 Headers contain protocol version, layer, the packet width (T for an unsplit round, the half's
 columns for a pipelined one: §12), N, execution status and a 64-bit round sequence.
 Qualify 64-bit system atomics on both devices in the startup protocol test; phase 0b's measured
 flag round trip alone does not establish this extended packet protocol. Aligned payloads use
-`uint4` transactions. At T96 the primary ring's 48 payload slots total 71.2 MB plus headers, at
-T48 35.6 MB, at C1 K3 about 3.0 MB; the split ring adds 48 slots for the widest second half
-(`ExpertHelper::split_capacity`, at most 25 columns, about 18.6 MB; §12). These are small exchange
+`uint4` transactions. At T96 the primary ring's 48 payload slots total 47.6 MB plus headers, at
+T48 23.8 MB, at C1 K3 about 2.0 MB; the split ring adds 48 slots for the widest second half
+(`ExpertHelper::split_capacity`, at most 25 columns, about 12.4 MB; §12). These are small exchange
 allocations next to the pinned host store of the tail, not a second expert arena. The primary
 ring's compact CUDA source panels add at most 499,712 device bytes (T96). With a split ring the
 CUDA side adds the split ring's panel set, each ring's copy of the halves' round inputs and write
@@ -318,11 +320,11 @@ columns), serialized on one helper stream with reusable VRAM scratch: per layer 
 packet per layer, or two for a pipelined round, §12), one import kernel
 (the bounded wait/import of request L, which also stages response L's header and publication
 value) and the helper Op, which takes the imported ID and weight planes as they arrive and writes
-its FP32 rows directly into response L's mapped payload through the HIP alias. On the persistent
+its BF16 rows directly into response L's mapped payload through the HIP alias. On the persistent
 route (T ≤ 48, `kMoeHelperPersistentMaxTokens`) the Op publishes response L itself as its
 completion signal: its last workgroup to finish release-stores the round sequence into the
 response sequence at system scope, so no kernel follows the Op on the response's critical path.
-Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the FP32 return, which
+Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the BF16 return, which
 takes no completion signal; a one-thread publish kernel queued after it writes back the device L2
 and release-stores the same sequence. For a packet of fewer than 48 columns, the import kernel
 copies populated request prefixes through the mapped aliases with one CTA per four columns,
@@ -334,7 +336,8 @@ workgroups and overlap its own compute (a one-CTA export kernel cost 48 µs per 
 T16); on the grouped route its combine kernel writes the mapped rows after the GEMMs.
 The grouped route also rounds each per-route contribution to BF16 before the FP32 sum (its
 implementation profile in `moe_helper_experts.h`), so a request's verify partial in a round above
-48 columns is not bit-identical to the same columns in a narrower round; the return stays FP32.
+48 columns is not necessarily bit-identical to the same columns in a narrower round. Both
+routes round the final FP32 sum to BF16 on export.
 Packets of 21–47 columns use mapped transfers because no measured crossover is established there.
 The Op consumes device N/job counts, so graph shape does not depend on host routing results.
 No device-side kernel launches, cross-runtime events, native uncancellable wait-value calls,
@@ -526,7 +529,8 @@ helper weighted partials, CUDA local partials and the final BF16 join **directly
 respective restrictions of the same oracle. Start from existing `moe_experts` output-error
 criteria; specify and justify any HIP-profile criterion from cancellation-aware absolute and
 relative error, never choose a tolerance just to pass the observed maximum. Stable summation,
-finite results, route-slot association and no intermediate BF16 merge are separately checked.
+finite results, route-slot association and both BF16 rounding boundaries (helper export and
+join output) are separately checked; the local partial enters the join unrounded.
 
 Program qualification extends `tools/parity/qwen3_8_flash_next/{parity.cpp,compare.py}` with the
 helper option and matched teacher forcing. Run the existing 4×512 study-reference panel,
@@ -771,7 +775,7 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   result is 5,120 B.
   The profile is `ForwardOptions::prefill_activation` (a typed `ops::MoeActivationProfile`); it
   selects the local prefill experts with or without a helper and, with one, the link form. Decode
-  and verification stay A16 with the FP32 join. Routed-expert prefill defaults to A8; select A16
+  and verification stay A16 and use the BF16 return with FP32 addition in the join. Routed-expert prefill defaults to A8; select A16
   with `--expert-prefill-activation a16` in the CLI or server, or `--prefill-activation A16` in
   the parity tool. Dense prefill stays A16. See the plan's [A8 routed-expert prefill](qwen3.8-flash-next-plan.md#a8-routed-expert-prefill)
   for the speed and accuracy evidence.
@@ -817,12 +821,13 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   slot-ordered FP32 sum (about 1.5e-3 relative RMS each, within the Ops' FP64-oracle criteria);
   decode and verification rounds of at most 48 columns keep FP32 contributions on both cards, and
   verification rounds of 49 to 96 columns, which also take the grouped route, store BF16 ones on
-  both. The BF16 return adds one BF16 rounding of the helper partial before the join; it and the
-  A8 profile are declared implementation profiles for prefill only, and they amend the §2 "no intermediate BF16 merge" boundary of the criteria
-  for this route. A8 adds the shared A8
-  activation profile (about 4e-2 relative L2 per expert product). Both are gated by the frozen
-  OFF-versus-ON method of §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and top-1
-  against the same reference. Decode remains FP32-joined.
+  both. Prefill, decode and verification all round the helper's FP32 partial to BF16 on export.
+  The join widens it exactly, adds the unrounded local FP32 partial, and rounds the result to
+  BF16. These are separate rounding boundaries, in addition to any per-route rounding above.
+  The shared A8 activation profile (about 4e-2 relative L2 per expert product) is prefill-only.
+  The prefill profiles use the OFF-versus-ON method of §8's tonight gate: a teacher-forced 4x512
+  panel with mean/p99 KL and top-1 against the same reference. Decode return precision is checked
+  separately with helper-on teacher forcing against the FP32 return and an A16 rounding control.
 - **Measured (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, KL against the
   study reference over 2,044 positions; rows predate the BF16 per-route contributions of both cards).** The route floor is OFF prefill versus OFF decode: mean
   0.0113, p99 0.166.
@@ -996,8 +1001,8 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   kernels; it was not done.
 - **Numerics.** A mirror is an exact record copy, so a mirrored route equals the
   same record computed as a P or T record bit for bit (`moe_experts` test, mirror split). Moving a
-  route changes which FP32 partial it joins (local slots plus shared, or helper) and which device's
-  qualified profile computes it, so helper-mode decode now depends on the mirror set, which evolves
+  route changes which partial it joins (local FP32, including shared, or helper BF16) and which
+  device's qualified profile computes it, so helper-mode decode now depends on the mirror set, which evolves
   with refill timing. There is no exact cross-placement contract to keep: helper-on decode is
   judged against the CUDA-only reference with the tolerance criterion of §8, and repeated
   helper-mode requests are equal only when the mirror set is.

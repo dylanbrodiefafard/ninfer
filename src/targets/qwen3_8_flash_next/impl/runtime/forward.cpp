@@ -1996,7 +1996,7 @@ void Forward::moe_join_round(std::int32_t layer, const SubChunk& chunk) {
     expert_mailbox_cuda_acquire(panels.mailbox, static_cast<std::uint32_t>(layer),
                                 panels.compact_count, panels.remote_partial, stream_);
     const Tensor partial(panels.local_partial, DType::FP32, {kHidden, tokens});
-    const Tensor remote(panels.remote_partial, DType::FP32, {kHidden, tokens});
+    const Tensor remote(panels.remote_partial, DType::BF16, {kHidden, tokens});
     const Tensor map(panels.compact_map, DType::I32, {tokens});
     Tensor y = columns(chunk_.block_output, kHidden, tokens);
     ops::moe_expert_partial_join(partial, map, remote, y, stream_);

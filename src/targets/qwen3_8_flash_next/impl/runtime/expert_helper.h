@@ -26,7 +26,7 @@ struct ExpertHelperMemory {
 // The 5090 panels of one decode ring's packets, all for the ring's packet capacity C: an unsplit
 // round uses the primary ring's, the halves of a pipelined round one ring each (first half on the
 // primary ring). Compact VRAM sources: partition writes compact_*, then core owns the guarded
-// mapped copy; the local and the landed remote FP32 partials feed the join.
+// mapped copy; the FP32 local partial and BF16 remote partial feed the join.
 struct ExpertRoundPanels {
     ExpertMailboxView mailbox;
     // U32[16]: the layer's routed local set of this ring's packet, P union T union the resident
@@ -34,7 +34,7 @@ struct ExpertRoundPanels {
     // per layer and half).
     std::uint32_t* routed_local;
     float* local_partial;
-    float* remote_partial;
+    ExpertDecodeResult* remote_partial;
     std::uint16_t* compact_x;
     std::int32_t* compact_ids;
     float* compact_weights;

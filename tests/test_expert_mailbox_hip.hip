@@ -25,7 +25,7 @@ __global__ void nonce(const void* x, const void* ids, const void* weights, void*
             atomicAdd(bad, 1U);
         }
     }
-    for (std::uint32_t i = threadIdx.x; i < n * 2560; i += blockDim.x) {
+    for (std::uint32_t i = threadIdx.x; i < n * 1280; i += blockDim.x) {
         static_cast<std::uint32_t*>(out)[i] = seed ^ i ^ 0xa5a5a5a5U;
     }
     __syncthreads();

@@ -57,9 +57,10 @@ struct MoeHelperExpertBank {
 };
 
 /**
- * Storage type of the helper partial y. Fp32 serves every max_tokens and is the decode and
- * verification return; Bf16 serves only max_tokens > kMoeHelperPersistentMaxTokens (48), the
- * prefill return, and halves the bytes sent back over the link.
+ * Storage type of the helper partial y. Both profiles accumulate the final route sum in FP32.
+ * Bf16 rounds that sum once on export and halves the result bytes sent back over the link.
+ * The runtime uses Bf16. Fp32 is a qualified diagnostic profile: the Op benchmark isolates
+ * export-format cost, and the oracle suite checks the unrounded partial and the BF16 export.
  */
 enum class MoeHelperOutputDtype : std::uint8_t { Fp32, Bf16 };
 
@@ -136,7 +137,8 @@ struct MoeHelperCompletionSignal {
  *               payload): the call writes it with plain stores, so an observer on another agent
  *               needs a system-scope release after them, the completion signal or a later one in
  *               stream order (a fence that writes back the device L2, then the publishing store).
- *   output_dtype y's element type: Fp32 at every max_tokens, Bf16 only at max_tokens > 48.
+ *   output_dtype y's element type: Fp32 or Bf16 at every max_tokens. Bf16 rounds the final
+ *               FP32 partial to nearest even at the output store.
  *   completion  MoeHelperCompletionSignal, only at max_tokens <= 48; flag disjoint from every
  *               other operand, value disjoint from y.
  */
@@ -149,7 +151,7 @@ struct MoeHelperExpertsArgs {
     MoeHelperRoutes routes;
     MoeHelperExpertBank bank;
     void* y                           = nullptr;
-    MoeHelperOutputDtype output_dtype = MoeHelperOutputDtype::Fp32;
+    MoeHelperOutputDtype output_dtype = MoeHelperOutputDtype::Bf16;
     MoeHelperCompletionSignal completion;
 };
 

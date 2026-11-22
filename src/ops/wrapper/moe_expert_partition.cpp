@@ -132,8 +132,8 @@ void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, c
             "partial must be aligned contiguous FP32 [2560,T]");
     require(is_tensor(compact_map, DType::I32, tokens, 1), kOp,
             "compact_map must be aligned contiguous I32 [T]");
-    require(capacity >= tokens && is_tensor(helper, DType::FP32, kMoeHidden, capacity), kOp,
-            "helper must be aligned contiguous FP32 [2560,C] with C >= T");
+    require(capacity >= tokens && is_tensor(helper, DType::BF16, kMoeHidden, capacity), kOp,
+            "helper must be aligned contiguous BF16 [2560,C] with C >= T");
     require(is_tensor(y, DType::BF16, kMoeHidden, tokens), kOp,
             "y must be aligned contiguous BF16 [2560,T]");
     for (const Tensor* input : {&partial, &compact_map, &helper}) {
@@ -141,7 +141,7 @@ void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, c
     }
     detail::moe_expert_partial_join_launch(static_cast<const float*>(partial.data),
                                            static_cast<const std::int32_t*>(compact_map.data),
-                                           static_cast<const float*>(helper.data), capacity,
+                                           static_cast<const std::uint16_t*>(helper.data), capacity,
                                            static_cast<std::uint16_t*>(y.data), tokens, stream);
 }
 

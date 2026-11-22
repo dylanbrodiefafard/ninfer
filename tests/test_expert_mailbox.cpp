@@ -71,8 +71,10 @@ struct CudaGraph {
 };
 
 struct Panels {
-    CudaBuffer x{kLayers * kTokens * kExpertActivationBytes}, ids{kLayers * kTokens * 40},
-        weights{kLayers * kTokens * 40}, out{kLayers * kTokens * kExpertPartialBytes}, count{4};
+    static constexpr std::size_t kRows          = std::size_t{kLayers} * kTokens;
+    static constexpr std::uint32_t kResultWords = kExpertDecodeResultBytes / sizeof(std::uint32_t);
+    CudaBuffer x{kRows * kExpertActivationBytes}, ids{kRows * 40}, weights{kRows * 40},
+        out{kRows * kExpertDecodeResultBytes}, count{4};
     HipBuffer hx{kTokens * kExpertActivationBytes}, hi{kTokens * 40}, hw{kTokens * 40}, hn{4},
         publication{8}, bad{4};
 
@@ -106,7 +108,7 @@ struct Panels {
         cuda_check(
             cudaMemcpy(weights.data, data.data(), kLayers * kTokens * 40, cudaMemcpyHostToDevice));
         cuda_check(cudaMemcpy(count.data, &n, 4, cudaMemcpyHostToDevice));
-        cuda_check(cudaMemset(out.data, 0xcd, kLayers * kTokens * kExpertPartialBytes));
+        cuda_check(cudaMemset(out.data, 0xcd, kRows * kExpertDecodeResultBytes));
     }
 
     void output(std::uint32_t n, std::uint32_t seed, const HipStream& stream,
@@ -115,13 +117,13 @@ struct Panels {
         hip_copy_to_host(&bad_count, bad.data(), 4, stream);
         stream.synchronize();
         require(bad_count == 0, "HIP input nonce mismatch");
-        std::vector<std::uint32_t> data(kLayers * kTokens * 2560);
+        std::vector<std::uint32_t> data(kRows * kResultWords);
         cuda_check(cudaMemcpy(data.data(), out.data, data.size() * 4, cudaMemcpyDeviceToHost));
         for (std::uint32_t l = 0; l < kLayers; ++l) {
-            for (std::uint32_t i = 0; i < kTokens * 2560; ++i) {
-                require(data[l * kTokens * 2560 + i] == (l < layers && i < n * 2560
-                                                             ? seed ^ (l << 16) ^ i ^ 0xa5a5a5a5U
-                                                             : 0xcdcdcdcdU),
+            for (std::uint32_t i = 0; i < kTokens * kResultWords; ++i) {
+                require(data[std::size_t{l} * kTokens * kResultWords + i] ==
+                            (l < layers && i < n * kResultWords ? seed ^ (l << 16) ^ i ^ 0xa5a5a5a5U
+                                                                : 0xcdcdcdcdU),
                         "CUDA output nonce/untouched tail mismatch");
             }
         }
@@ -163,7 +165,7 @@ struct Panels {
         expert_mailbox_cuda_acquire(
             box.cuda_view(ring), layer, static_cast<std::uint32_t*>(count.data),
             static_cast<std::byte*>(out.data) +
-                static_cast<std::size_t>(layer) * kTokens * kExpertPartialBytes,
+                static_cast<std::size_t>(layer) * kTokens * kExpertDecodeResultBytes,
             stream);
     }
 

@@ -409,14 +409,23 @@ int join_case(int tokens, double participating, std::uint32_t seed, cudaStream_t
             if (column >= 0) { helper[static_cast<std::size_t>(column) * kHidden + c] = h; }
         }
     }
+    // Extra remote rounding is an implementation profile of the complete distributed MoE.
+    // The join itself must exactly match the oracle for the real values of its input plane.
+    std::vector<std::uint16_t> represented;
+    represented.reserve(helper.size());
+    for (float& h : helper) {
+        const auto bits = f32_to_bf16(h);
+        represented.push_back(bits);
+        h = bf16_to_f32(bits);
+    }
     const DeviceBuffer partial_device = to_device(partial);
     const DeviceBuffer map_device     = to_device(map);
-    const DeviceBuffer helper_device  = to_device(helper);
+    const DeviceBuffer helper_device  = to_device(represented);
     GuardedDeviceBuffer y(extent * kHidden * 2);
     y.fill(0xff);
     const Tensor partial_view(partial_device.p, DType::FP32, {kHidden, tokens});
     const Tensor map_view(map_device.p, DType::I32, {tokens});
-    const Tensor helper_view(helper_device.p, DType::FP32, {kHidden, kCapacity});
+    const Tensor helper_view(helper_device.p, DType::BF16, {kHidden, kCapacity});
     Tensor y_view(y.data(), DType::BF16, {kHidden, tokens});
     ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, stream);
     cuda_synchronize(stream);
@@ -526,7 +535,7 @@ int invalid_argument_cases() {
             Tensor y(buffer.p, DType::BF16, {kHidden, 4});
             ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, 4}),
                                          Tensor(map.p, DType::I32, {4}),
-                                         Tensor(buffer.p, DType::FP32, {kHidden, 4}), y, nullptr);
+                                         Tensor(buffer.p, DType::BF16, {kHidden, 4}), y, nullptr);
         },
         "moe_expert_partial_join accepted y aliasing helper");
     failures += expect_invalid_argument(
@@ -534,7 +543,15 @@ int invalid_argument_cases() {
             Tensor y(buffer.p, DType::BF16, {kHidden, 4});
             ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, 4}),
                                          Tensor(map.p, DType::I32, {4}),
-                                         Tensor(partial.p, DType::FP32, {kHidden, 3}), y, nullptr);
+                                         Tensor(partial.p, DType::FP32, {kHidden, 4}), y, nullptr);
+        },
+        "moe_expert_partial_join accepted an FP32 helper plane");
+    failures += expect_invalid_argument(
+        [&] {
+            Tensor y(buffer.p, DType::BF16, {kHidden, 4});
+            ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, 4}),
+                                         Tensor(map.p, DType::I32, {4}),
+                                         Tensor(partial.p, DType::BF16, {kHidden, 3}), y, nullptr);
         },
         "moe_expert_partial_join accepted a helper narrower than T");
     failures += expect_invalid_argument(
@@ -542,7 +559,7 @@ int invalid_argument_cases() {
             Tensor y(buffer.p, DType::BF16, {kHidden, kCapacity + 1});
             ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, kCapacity + 1}),
                                          Tensor(map.p, DType::I32, {kCapacity + 1}),
-                                         Tensor(partial.p, DType::FP32, {kHidden, kCapacity + 1}),
+                                         Tensor(partial.p, DType::BF16, {kHidden, kCapacity + 1}),
                                          y, nullptr);
         },
         "moe_expert_partial_join accepted T=97");
@@ -563,6 +580,7 @@ int main(int argc, char** argv) {
             failures += partition_case(5, Locality::All, Locality::None, MirrorArgument::Present,
                                        103U, stream);
             failures += join_case(96, 0.6, 105U, stream);
+            failures += join_case(24, 0.75, 106U, stream);
             failures += prefill_routes_case(517, Locality::Half, 107U, stream);
             failures += prefill_join_case(33, 109U, stream);
         } else {
@@ -590,7 +608,7 @@ int main(int argc, char** argv) {
                 }
                 failures += prefill_join_case(tokens, seed++, stream);
             }
-            for (const int tokens : {1, 4, 20, 48, 96}) {
+            for (const int tokens : {1, 4, 6, 16, 20, 24, 48, 49, 96}) {
                 for (const double participating : {0.0, 0.5, 1.0}) {
                     failures += join_case(tokens, participating, seed++, stream);
                 }

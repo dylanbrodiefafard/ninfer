@@ -21,7 +21,7 @@ void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* exp
 
 // helper has helper_columns columns (>= tokens).
 void moe_expert_partial_join_launch(const float* partial, const std::int32_t* compact_map,
-                                    const float* helper, std::int32_t helper_columns,
+                                    const std::uint16_t* helper, std::int32_t helper_columns,
                                     std::uint16_t* y, std::int32_t tokens, cudaStream_t stream);
 
 // tokens in [1, 16384]; helper_ids and helper_weights are [10,tokens] planes.

@@ -990,7 +990,7 @@ std::string describe(const SplitCase& c) {
 
 // moe_expert_partition over the layer's table columns (resident and host; equal columns mean no
 // mirror) and the static bitset, then moe_expert_partial_join of `partial` with the helper's share
-// given as the FP32 rounding of its oracle (for A8, of the represented-activation oracle) over the
+// given as the BF16 export of its oracle (for A8, of the represented-activation oracle) over the
 // complement of `routed`, the local set the partition must report: the routed_local bitset
 // exactly, and the joined y against the full oracle.
 int partition_and_join(const std::string& label, const Fixture& fixture, const BankState& state,
@@ -1041,7 +1041,8 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
                                 locality_words(routed));
     const std::vector<std::int32_t> map = from_device<std::int32_t>(compact_map.p, tokens);
     // Compact columns the join must not read hold NaN.
-    std::vector<float> helper(tokens * kHidden, std::numeric_limits<float>::quiet_NaN());
+    const auto poison = f32_to_bf16(std::numeric_limits<float>::quiet_NaN());
+    std::vector<std::uint16_t> helper(tokens * kHidden, poison);
     std::vector<int> participants;
     for (int t = 0; t < c.tokens; ++t) {
         if (map[static_cast<std::size_t>(t)] >= 0) { participants.push_back(t); }
@@ -1055,7 +1056,7 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
         const auto column =
             static_cast<std::size_t>(map[static_cast<std::size_t>(participants[i])]) * kHidden;
         for (std::size_t n = 0; n < kHidden; ++n) {
-            helper[column + n] = static_cast<float>(remote[i][n]);
+            helper[column + n] = f32_to_bf16(static_cast<float>(remote[i][n]));
         }
     }
     const DeviceBuffer helper_device = to_device(helper);
@@ -1065,7 +1066,7 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
         const DeviceBuffer partial_device = to_device(partial);
         Tensor partial_view(partial_device.p, DType::FP32, {kHidden, c.tokens});
         Tensor map_view(compact_map.p, DType::I32, {c.tokens});
-        Tensor helper_view(helper_device.p, DType::FP32, {kHidden, c.tokens});
+        Tensor helper_view(helper_device.p, DType::BF16, {kHidden, c.tokens});
         Tensor y_view(y.data(), DType::BF16, {kHidden, c.tokens});
         ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, nullptr);
         cuda_synchronize();

@@ -40,7 +40,7 @@ std::size_t stride(std::uint32_t capacity) {
     // Round each payload independently: IDs and weights for an odd N need not end at uint4.
     const auto aligned = [](std::size_t n) { return (n + 127) / 128 * 128; };
     return 256 + aligned(capacity * kExpertActivationBytes) +
-           2 * aligned(std::size_t{capacity} * 40) + aligned(capacity * kExpertPartialBytes);
+           2 * aligned(std::size_t{capacity} * 40) + aligned(capacity * kExpertDecodeResultBytes);
 }
 
 std::size_t align128(std::size_t n) { return (n + 127) / 128 * 128; }
@@ -562,13 +562,16 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
     };
 
     constexpr std::uint32_t kNonce = 0xe3a97125U;
-    std::vector<std::uint32_t> input(1280), metadata(10), output(2560);
+    std::vector<std::uint32_t> input(1280), metadata(10);
+    std::vector<ExpertDecodeResult> output(kExpertDecodeResultBytes / sizeof(ExpertDecodeResult));
     for (std::uint32_t i = 0; i < input.size(); ++i) { input[i] = kNonce ^ i; }
     for (std::uint32_t i = 0; i < metadata.size(); ++i) { metadata[i] = kNonce ^ (i << 8); }
-    for (std::uint32_t i = 0; i < output.size(); ++i) { output[i] = ~kNonce ^ i; }
-    DeviceAllocation x(kExpertActivationBytes), ids(40), weights(40), partial(kExpertPartialBytes),
-        count(4);
-    HipBuffer hx(kExpertActivationBytes), hi(40), hw(40), hp(kExpertPartialBytes), hn(4),
+    for (std::uint32_t i = 0; i < output.size(); ++i) {
+        output[i] = static_cast<ExpertDecodeResult>(~kNonce ^ (i * 257U));
+    }
+    DeviceAllocation x(kExpertActivationBytes), ids(40), weights(40),
+        partial(kExpertDecodeResultBytes), count(4);
+    HipBuffer hx(kExpertActivationBytes), hi(40), hw(40), hp(kExpertDecodeResultBytes), hn(4),
         publication(sizeof(std::uint64_t));
     const std::uint32_t n = 1;
     check(cudaMemcpy(x.pointer, input.data(), kExpertActivationBytes, cudaMemcpyHostToDevice),
@@ -577,7 +580,7 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
     check(cudaMemcpy(weights.pointer, metadata.data(), 40, cudaMemcpyHostToDevice),
           "nonce weights");
     check(cudaMemcpy(count.pointer, &n, 4, cudaMemcpyHostToDevice), "nonce count");
-    hip_copy_to_device(hp.data(), output.data(), kExpertPartialBytes, hip_stream);
+    hip_copy_to_device(hp.data(), output.data(), kExpertDecodeResultBytes, hip_stream);
     hip_stream.synchronize();
     // One unsplit round on the primary ring, then, with a split ring, one split round of a
     // one-column packet on each ring. Every exchange moves the same nonce payloads.
@@ -596,8 +599,8 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
                                     cuda_stream);
     };
     const auto check_response = [&](const DeviceAllocation& response) {
-        std::vector<std::uint32_t> actual(2560);
-        check(cudaMemcpy(actual.data(), response.pointer, kExpertPartialBytes,
+        std::vector<ExpertDecodeResult> actual(output.size());
+        check(cudaMemcpy(actual.data(), response.pointer, kExpertDecodeResultBytes,
                          cudaMemcpyDeviceToHost),
               "nonce response");
         if (actual != output) { throw HipError("expert helper startup nonce response mismatch"); }
@@ -613,8 +616,8 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
     }
     check_response(partial);
     if (split) {
-        DeviceAllocation second(kExpertPartialBytes);
-        check(cudaMemset(partial.pointer, 0, kExpertPartialBytes), "nonce clear");
+        DeviceAllocation second(kExpertDecodeResultBytes);
+        check(cudaMemset(partial.pointer, 0, kExpertDecodeResultBytes), "nonce clear");
         try {
             static_cast<void>(mailbox.begin(2, 1, cuda_stream, hip_stream));
             exchange(ExpertDecodeRing::Primary, partial.pointer);

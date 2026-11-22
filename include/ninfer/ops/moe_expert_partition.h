@@ -88,15 +88,15 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
 /**
  * Op: moe_expert_partial_join
  *
- *   y[:,t] = BF16(partial[:,t] + helper[:,compact_map[t]])   when compact_map[t] >= 0
+ *   y[:,t] = BF16(partial[:,t] + float(helper[:,compact_map[t]]))  when compact_map[t] >= 0
  *   y[:,t] = BF16(partial[:,t])                               otherwise
  *
- * where the sum is one FP32 addition and BF16 rounds to nearest even: the MoE output's single
- * rounding (moe_experts_local_partial and moe_helper_experts' FP32 partials enter unrounded). A
- * token that does not participate reads no helper row, so a round with N = 0 never reads helper.
+ * where helper values are widened exactly to FP32, the sum is one FP32 addition, and the join
+ * rounds its output once to BF16 (nearest even). A token that does not participate reads no
+ * helper row, so a round with N = 0 never reads helper.
  *
  * Shapes: partial FP32 [2560,T]; compact_map I32 [T] from moe_expert_partition of the same T
- * (values in [-1, N)); helper FP32 [2560,C] with C >= T, whose columns [0,N) hold the helper's
+ * (values in [-1, N)); helper BF16 [2560,C] with C >= T, whose columns [0,N) hold the helper's
  * outputs (other columns are not read); y BF16 [2560,T]; 1 <= T <= kMoeHelperMaxTokens. All are
  * contiguous and 16-byte aligned; y is disjoint from every input. A compact_map value outside
  * [-1, C) is a precondition violation (it is clamped into [-1, C), so the Op still reads only

@@ -40,8 +40,9 @@ ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, bool split, Allo
     ExpertRoundPanels panels{};
     panels.routed_local =
         static_cast<std::uint32_t*>(allocate(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)));
-    panels.local_partial   = static_cast<float*>(allocate(c * kExpertPartialBytes));
-    panels.remote_partial  = static_cast<float*>(allocate(c * kExpertPartialBytes));
+    panels.local_partial = static_cast<float*>(allocate(c * kExpertPartialBytes));
+    panels.remote_partial =
+        static_cast<ExpertDecodeResult*>(allocate(c * kExpertDecodeResultBytes));
     panels.compact_x       = static_cast<std::uint16_t*>(allocate(c * kExpertActivationBytes));
     panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * (kExpertMetadataBytes / 2)));
     panels.compact_weights = static_cast<float*>(allocate(c * (kExpertMetadataBytes / 2)));
@@ -341,7 +342,7 @@ struct ExpertHelper::Impl {
             stderr,
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
             "nonrecord=%zu (prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
-            "decode-max=%u split-max=%u transport=decode:T1-%u:mapped,T%u-:DMA "
+            "decode-max=%u split-max=%u transport=decode:T1-%u:mapped,T%u-:DMA response=BF16 "
             "prefill:%u-token DMA ring nonce=ok\n",
             initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
             initial.runtime_version, initial.free_bytes, kHelperReserveBytes, used, records->size(),

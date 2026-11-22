@@ -47,6 +47,7 @@ struct ExpertHelperExecution::Impl {
         expert_mailbox_hip_import(ring, layer, x.data(), ids.data(), weights.data(),
                                   static_cast<std::uint32_t*>(count.data()),
                                   static_cast<std::uint64_t*>(publication.data()), tokens, stream);
+        static_assert(sizeof(ExpertDecodeResult) == 2);
         const auto& bank = banks[layer];
         ops::moe_helper_experts(
             ops::MoeHelperExpertsArgs{
@@ -59,6 +60,7 @@ struct ExpertHelperExecution::Impl {
                                .matrix_scales = bank.matrix_scales,
                                .f3_books      = bank.f3_books},
                 .y          = ring.slots[layer].partial,
+                .output_dtype = ops::MoeHelperOutputDtype::Bf16,
                 .completion = signal},
             workspace, static_cast<hipStream_t>(stream.get()));
         if (!signalled) { expert_mailbox_hip_publish(ring, layer, staged, tokens, stream); }

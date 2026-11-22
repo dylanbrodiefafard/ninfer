@@ -124,11 +124,11 @@ static_assert(kMoeHidden % kJoinRowsPerBlock == 0);
 
 // Grid (2560 / 512, T), block 128: thread i of block (b, t) adds rows 512 b + 4 i .. +3 of token
 // t's helper column (when it participates) to its local partial in FP32 and rounds each sum once
-// to BF16 (float4 loads, 8-byte stores).
+// to BF16 (16-byte local loads, 8-byte remote loads, and 8-byte stores).
 __global__ void __launch_bounds__(kJoinThreads)
     moe_expert_partial_join_kernel(const float* __restrict__ partial,
                                    const std::int32_t* __restrict__ compact_map,
-                                   const float* __restrict__ helper, int helper_columns,
+                                   const std::uint16_t* __restrict__ helper, int helper_columns,
                                    std::uint16_t* __restrict__ y) {
     const int token = static_cast<int>(blockIdx.y);
     const int row =
@@ -137,8 +137,11 @@ __global__ void __launch_bounds__(kJoinThreads)
     // A violation outside [-1, helper_columns) is clamped into it.
     const int column = min(max(compact_map[token], -1), helper_columns - 1);
     if (column >= 0) {
-        const float4 remote =
-            load_vec<float4>(helper + static_cast<std::int64_t>(column) * kMoeHidden + row);
+        const auto offset = static_cast<std::int64_t>(column) * kMoeHidden + row;
+        const auto h      = load_vec<uint2>(helper + offset);
+        const auto remote =
+            make_float4(__uint_as_float(h.x << 16U), __uint_as_float(h.x & 0xffff0000U),
+                        __uint_as_float(h.y << 16U), __uint_as_float(h.y & 0xffff0000U));
         sum.x += remote.x;
         sum.y += remote.y;
         sum.z += remote.z;
@@ -240,12 +243,11 @@ void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* exp
 }
 
 void moe_expert_partial_join_launch(const float* partial, const std::int32_t* compact_map,
-                                    const float* helper, std::int32_t helper_columns,
+                                    const std::uint16_t* helper, std::int32_t helper_columns,
                                     std::uint16_t* y, std::int32_t tokens, cudaStream_t stream) {
-    moe_expert_partial_join_kernel<<<dim3(kMoeHidden / kJoinRowsPerBlock,
-                                          static_cast<unsigned>(tokens)),
-                                     kJoinThreads, 0, stream>>>(partial, compact_map, helper,
-                                                                helper_columns, y);
+    const dim3 grid(kMoeHidden / kJoinRowsPerBlock, static_cast<unsigned>(tokens));
+    moe_expert_partial_join_kernel<<<grid, kJoinThreads, 0, stream>>>(partial, compact_map, helper,
+                                                                      helper_columns, y);
     CUDA_CHECK(cudaGetLastError());
 }
 
