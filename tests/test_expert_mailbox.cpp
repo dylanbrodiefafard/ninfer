@@ -787,6 +787,8 @@ void prefill_cancel_mid_round() {
             mailbox_test_wait_for_cancel(hip_view, response);
             submit(kLast);
             collect(cuda_view, 1);
+            // Retire the first lap before cancelling, so only the third acquire can latch it.
+            cuda_check(cudaStreamSynchronize(cuda.value));
             collect(stale_cancel_view, kLast);
             hip.synchronize();
             require(!response.ready(), "prefill cancellation missed pending export");

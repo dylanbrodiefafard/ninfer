@@ -807,9 +807,10 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   stream and uses an ordered second stream for result DMA and publication. Per-entry events
   protect the two VRAM result and count slots until publication; input staging and expert
   scratch stay single-buffered. A cancelled prefill response carries `Cancelled` in the header,
-  so the primary can classify it from the acquired ticket without observing the host flag. Only
-  the import stream writes the HIP failure line. Finish and cancellation drain both streams,
-  even for partial submission. The measured reserve includes both result slots and streams;
+  so the primary can classify it from the acquired ticket without observing the host flag.
+  Cancellation does not skip the ticket waits for queued copies; a flag alone cannot release
+  a ring slot. Only the import stream writes the HIP failure line. Finish and cancellation drain
+  both streams, even for partial submission. The measured reserve includes both result slots and streams;
   startup exercises the mapped response DMA and export kernel before measuring that reserve.
 - **Overlap.** In the layer-major schedule each sub-chunk publishes its request before its local
   experts. The join of sub-chunk s (collect, `moe_expert_prefill_join`, injection, feature capture)

@@ -289,9 +289,9 @@ __global__ void publish_packet(ExpertMailboxView view, std::uint32_t layer,
                        __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// One thread. Bounded wait for prefill request `request`, then *count = tokens when the request is
-// the expected well-formed Work packet and 0 after any wait failure or latched error. The wall
-// clock has the constant frequency queried by the host.
+// One thread. Bounded wait for a queued prefill request. Even on cancellation the following
+// DMA must not read the request while CUDA is still writing it, or release a reused response
+// slot before CUDA has collected the previous ticket. Only a valid Work packet enables compute.
 __global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t request,
                                       std::uint32_t layer, std::uint32_t tokens,
                                       std::uint32_t* count, std::uint64_t deadline_ticks) {
@@ -301,11 +301,6 @@ __global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t requ
     const auto start             = static_cast<std::uint64_t>(wall_clock64());
     bool valid                   = true;
     while (acquire(&header->sequence) != ticket) {
-        if (cancelled(view, sequence)) {
-            fail(view, layer, ExpertWireError::Cancelled);
-            valid = false;
-            break;
-        }
         if (static_cast<std::uint64_t>(wall_clock64()) - start >= deadline_ticks) {
             fail(view, layer, ExpertWireError::Deadline);
             valid = false;

@@ -225,7 +225,9 @@ __device__ inline void publish_prefill_request(ExpertPrefillView view, std::uint
     Sequence(header->sequence).store(ticket, cuda::memory_order_release);
 }
 
-// One thread. Bounded wait for the response of the prefill request named by `ticket`.
+// One thread. Each queued acquire has a queued HIP export. A cancel flag cannot release the
+// slot: the following DMA and request reuse must wait for HIP to finish its payload accesses.
+// An absent ticket at the deadline poisons the round.
 __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uint32_t entry,
                                                 std::uint32_t layer, std::uint32_t tokens,
                                                 std::uint64_t ticket) {
@@ -233,10 +235,6 @@ __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uin
     const std::uint64_t sequence = view.control->sequence;
     auto* header                 = view.slots[entry].response;
     while (Sequence(header->sequence).load(cuda::memory_order_acquire) != ticket) {
-        if (cancelled(view, sequence)) {
-            fail(view, layer, ExpertWireError::Cancelled);
-            return;
-        }
         if (now_ns() - start >= kExpertPrefillWaitNs) {
             fail(view, layer, ExpertWireError::Deadline);
             return;
