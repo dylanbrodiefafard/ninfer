@@ -123,8 +123,7 @@ void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
 }
 
 void KvExpertExtents::report_held(ExpertResidency& cache) const {
-    cache.set_flex_held((extents() - lent_extents()) * slots_per_extent_, slots_per_extent_,
-                        stream_);
+    cache.set_flex_held((extents() - lent_extents()) * slots_per_extent_, stream_);
 }
 
 void KvExpertExtents::record_tier_copy(cudaEvent_t done) const {

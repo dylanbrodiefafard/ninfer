@@ -119,8 +119,9 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const ops::MoeExpert
     });
     const auto f3_base = reinterpret_cast<std::uint64_t>(pools[1].p);
     const auto nv_base = reinterpret_cast<std::uint64_t>(pools[0].p);
+    const auto warm    = fn::plan_warm_flex(admit, {}, tier_counts, flex, 8);
     fn::ExpertResidency tiered(store, fixed, flex_addresses, tier_counts, stream,
-                               {primary_slots, admit, &pools});
+                               {primary_slots, admit, &pools, {}, warm});
     auto tier_cache  = tiered.cache();
     const auto index = download<std::int32_t>(tier_cache.slot_index.data, 512);
     const auto table = download<std::uint64_t>(tiered.expert_table().data, 512);

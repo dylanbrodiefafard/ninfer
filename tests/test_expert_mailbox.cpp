@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -723,6 +724,8 @@ int main(int argc, char** argv) {
         const auto info = device.info();
         std::printf("HIP %s %s %s runtime=%d\n", info.pci.c_str(), info.name.c_str(),
                     info.architecture.c_str(), info.runtime_version);
+        const bool skip_hip_deadline =
+            argc == 2 && std::string_view(argv[1]) == "skip-hip-deadline";
         if (argc == 2 && std::string(argv[1]) == "round-deadline") {
             round_deadline();
         } else if (argc == 2 && std::string(argv[1]) == "prefill") {
@@ -736,7 +739,7 @@ int main(int argc, char** argv) {
             asynchronous_error();
         } else if (argc == 2 && std::string(argv[1]) == "split") {
             split_suite();
-        } else if (argc == 2) {
+        } else if (argc == 2 && !skip_hip_deadline) {
             failure_case(argv[1]);
         } else if (argc == 3) {
             // One mode at one capacity, e.g. `delayed 48` for a targeted sanitizer run of the
@@ -748,6 +751,7 @@ int main(int argc, char** argv) {
             prefill_round(true);
             for (const auto* mode : {"delayed", "failed", "cancel", "late-cancel", "invalid",
                                      "cuda-deadline", "hip-deadline", "seal-timeout"}) {
+                if (skip_hip_deadline && std::string_view(mode) == "hip-deadline") { continue; }
                 failure_case(mode);
                 failure_case(mode, 20);
                 failure_case(mode, kExpertMailboxDmaTokens);

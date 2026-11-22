@@ -301,13 +301,14 @@ cause. The dual-card container script sets both.
 
 The helper owns immutable resident experts chosen from the compiled CALIB profile and computes
 them in decode, verification and prefill; prefill sends it the routed-expert activations in the
-`--expert-prefill-activation` form (E4M3 rows with FP32 scales by default). Idle KV extents that the primary's tail
-cache does not need hold mirrors (copies) of helper F3 experts, refilled from live decode counts
-while the cache holds at least an extent beyond the tail's needs, and displaced by tail records
-unless more than ten times hotter; a decode/verification route of a
-mirrored expert runs on the RTX 5090 instead. Mirrors are the first flex records KV takes back, so
-they vanish as the KV pool fills. KV/cache pressure changes primary residency, never helper
-ownership.
+`--expert-prefill-activation` form (E4M3 rows with FP32 scales by default). Idle KV extents lent to the primary's
+expert cache hold host-tail experts and mirrors (copies) of helper F3 experts in one pool ranked
+by value: a tail expert's live count is weighted 10 at one active request, falling to 1 at eight
+or more, and a mirror's count is unweighted. Background refill places mirrors from live decode
+counts and lets either class replace a less valuable one; a decode/verification route of a
+mirrored expert runs on the RTX 5090 instead. KV takes the lowest extents back first, whatever
+they hold, so both classes shrink as the KV pool fills. KV/cache pressure changes primary
+residency, never helper ownership.
 `--expert-route-profile PATH` writes statistics and is **not** a helper placement input flag.
 There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
 cross-device nonce before readiness; missing/unsupported devices, allocation, registration or

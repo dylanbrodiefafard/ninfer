@@ -279,12 +279,16 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
     ExpertRecords records{std::move(tail),
                           nullptr,
                           {},
-                          plan_warm_mirrors(placement.admission_mask, placement.mirror_mask,
-                                            kExpertHelperCalibCounts, flex_addresses.size())};
+                          plan_warm_flex(placement.admission_mask, placement.mirror_mask,
+                                         kExpertHelperCalibCounts, flex_addresses.size(),
+                                         options.lanes)};
     std::vector<std::uint64_t> mirror_destination(source.codecs().size(), 0);
-    for (const WarmExpertMirror& mirror : records.warm_mirrors) {
-        mirror_destination[static_cast<std::size_t>(mirror.code)] =
-            flex_addresses[mirror.flex_slot];
+    std::size_t warm_mirrors = 0;
+    for (const WarmFlexRecord& record : records.warm_flex) {
+        if (!record.mirror) { continue; }
+        mirror_destination[static_cast<std::size_t>(record.code)] =
+            flex_addresses[record.flex_slot];
+        ++warm_mirrors;
     }
     // Every record a 5090 path can read from the host (tail records through mapped memory, the
     // admission-eligible ones also by copy) is kept, and no pinned or helper record is.
@@ -373,7 +377,7 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
            placement.primary_counts[1]);
     expect("helper", helper_written.load(), placement.helper_counts[0], placement.helper_counts[1]);
     expect("tail", tail_written.load(), placement.tail_counts[0], placement.tail_counts[1]);
-    if (mirror_written.load() != records.warm_mirrors.size()) {
+    if (mirror_written.load() != warm_mirrors) {
         throw std::runtime_error("the record pass did not write every warm mirror");
     }
     helper.finish_upload();
@@ -482,8 +486,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                               .admit_eligibility = placement.admission_mask,
                                               .pinned_pools      = &records_.pinned_pools,
                                               .mirror_domain     = placement.mirror_mask,
-                                              .warm_mirrors      = records_.warm_mirrors,
-                                              .helper            = helper_.get()});
+                                              .warm_flex         = records_.warm_flex,
+                                              .helper            = helper_.get(),
+                                              .warm_rows         = options.lanes});
         const auto& graphs             = forward_.graph_memory();
         std::size_t settled_free_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&settled_free_bytes, &total_bytes));
@@ -555,9 +560,17 @@ void Program::report_helper_routes() {
     const ExpertCacheCounts cache          = forward_.expert_cache_counts();
     const ExpertHelperPlacement& placement = helper_->placement();
     std::array<std::uint64_t, 3> tiers{};
+    std::uint64_t tail_f3_lookups = 0;
     for (std::size_t entry = 0; entry < profile.decode_lookups.size(); ++entry) {
-        tiers[static_cast<std::size_t>(placement.tier(entry))] += profile.decode_lookups[entry];
+        const auto lookups = profile.decode_lookups[entry];
+        tiers[static_cast<std::size_t>(placement.tier(entry))] += lookups;
+        if (((placement.admission_mask[entry / 32] >> (entry % 32)) & 1U) != 0) {
+            tail_f3_lookups += lookups;
+        }
     }
+    // Only the F3 tail is in the local admission domain. Profile misses exclude prefill;
+    // its per-codec lookup totals include P and H, so use the masked routed-set sum above.
+    const auto tail_hits      = tail_f3_lookups - profile.misses[1];
     const std::uint64_t total = tiers[0] + tiers[1] + tiers[2];
     const auto share          = [](std::uint64_t part, std::uint64_t whole) {
         return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
@@ -567,6 +580,7 @@ void Program::report_helper_routes() {
               << " (" << share(mirrors.hits, tiers[1]) << "% of H, " << share(mirrors.hits, total)
               << "% of all moved H to P)"
               << " resident-mirrors=" << residency_.resident_mirrors(stream_)
+              << " T-F3=" << tail_f3_lookups << " tail-hits=" << tail_hits
               << " local-misses=" << cache.misses[0] + cache.misses[1] << '\n';
 }
 #endif
@@ -591,7 +605,7 @@ bool Program::service_expert_refill(bool allow) {
     // ran no decode round (idle, prefill-only) never inherits an older round's misses. A settled
     // round's counted mirror lookups may rank a new mirror candidate.
     const Forward::RoundDemand demand = forward_.take_round_demand();
-    if (demand.settled) { residency_.note_decode_round(); }
+    if (demand.rows != 0) { residency_.note_decode_round(demand.rows); }
     // The refill select would otherwise queue behind the whole grid of a pending GDN replay fold,
     // and the next round's graph A, ordered after it, would lose its overlap with the fold.
     cudaStream_t priority = forward_.fork_priority_stream();

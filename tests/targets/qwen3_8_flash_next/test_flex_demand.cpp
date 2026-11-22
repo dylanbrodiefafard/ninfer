@@ -1,7 +1,10 @@
 #include "targets/qwen3_8_flash_next/impl/runtime/flex_demand.h"
+#include "targets/qwen3_8_flash_next/impl/runtime/flex_value.h"
 
+#include <array>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 
 namespace {
 namespace fn = ninfer::targets::qwen3_8_flash_next;
@@ -15,9 +18,34 @@ void expect(bool value, const char* message) {
     }
 }
 
+void test_warm_flex() {
+    constexpr std::array<std::uint32_t, 1> kTail{0b111};
+    constexpr std::array<std::uint32_t, 1> kMirrors{0b1111000};
+    std::array<std::uint64_t, 32> counts{2, 0, 0, 20, 3, 0, 3};
+    expect(fn::flex_tail_weight(1) == 10 && fn::flex_tail_weight(4) == 6 &&
+               fn::flex_tail_weight(8) == 1 && fn::flex_tail_weight(12) == 1,
+           "tail weights at C1, C4, C8 and above the measured range");
+    const auto check = [&](std::int32_t rows, std::size_t slots, auto codes) {
+        const auto warm = fn::plan_warm_flex(kTail, kMirrors, counts, slots, rows);
+        bool exact      = warm.size() == codes.size();
+        for (std::size_t rank = 0; exact && rank < codes.size(); ++rank) {
+            exact = warm[rank].code == codes[rank] && warm[rank].flex_slot == slots - 1 - rank &&
+                    warm[rank].mirror == (codes[rank] >= 3);
+        }
+        expect(exact, "warm records, classes and slots in weighted order");
+    };
+    check(1, 3, std::array{0, 3, 4});          // tail wins the cross-class tie
+    check(8, 3, std::array{3, 4, 6});          // at C8 the whole tail can lose
+    check(8, 9, std::array{3, 4, 6, 0, 1, 2}); // fallback tail, no zero-count mirror
+    counts[0] = std::numeric_limits<std::uint64_t>::max() / 10 + 1;
+    counts[3] = std::numeric_limits<std::uint64_t>::max();
+    check(1, 1, std::array{0}); // weighted tail value exceeds U64 without wrapping
+}
+
 } // namespace
 
 int main() {
+    test_warm_flex();
     // NVFP4 geometry: 244 pages = 15,616 tokens and 84 F3 slots per extent, 12 extents.
     constexpr std::int64_t kTokens = 244 * 64;
     expect(kTokens == 15616, "NVFP4 extent is 15,616 tokens");
