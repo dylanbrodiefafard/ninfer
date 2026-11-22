@@ -2258,10 +2258,13 @@ At most one refill is in flight. At a later boundary, only after its event is re
 table entry. If demand admitted that record meanwhile, publication releases the redundant slot
 instead. Refill uses separate startup-allocated source/destination columns, never demand's
 fill/commit columns; every captured address remains stable. Hotter candidates occupy higher
-extents, reclaimed last. Prefill, scoring and KV reclaim join at most that one copy through a stream-event
-wait before using its memory; neither drains the copy stream on the host. Idle refill progresses
-through deadline-driven control boundaries, with no polling thread. GPU correctness, sanitizer
-and performance qualification of idle reclaim and background refill remain pending.
+extents, reclaimed last. Prefill, scoring and KV reclaim order that one CUDA fill before using its
+memory via a stream-event wait, without draining the CUDA copy stream on the host. Helper mirror
+refills also retire any outstanding HIP readback before releasing its reservation; see
+[helper mirror refill](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots).
+Idle refill progresses through deadline-driven control boundaries, with no polling thread. GPU
+correctness, sanitizer and performance qualification of idle reclaim and background refill remain
+pending.
 
 Verification of the Op change (RTX 5090, CUDA 13.1). `ninfer_moe_expert_cache_test` compares the
 complete state exactly against an independent sequential model after every admit, commit, borrow

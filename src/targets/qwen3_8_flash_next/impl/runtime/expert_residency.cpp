@@ -727,15 +727,20 @@ bool ExpertResidency::advance_refill() {
 
 void ExpertResidency::join_refill(cudaStream_t stream) {
     if (refill_phase_ == RefillPhase::Idle) { return; }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (refill_phase_ == RefillPhase::HelperRead) {
+        // Discard the bytes but retire the D2H under its original deadline. Releasing the CUDA
+        // slot alone would leave the HIP event and deadline live through prefill.
+        static_cast<void>(helper_->mirror_readback(MirrorReadback::Wait));
+    }
+#endif
     // refill_done_ follows the selection feedback and the tail record's fill (LocalCopy,
     // Selection, HelperRead) or the mirror's CUDA copy (MirrorCopy).
     CUDA_CHECK(cudaStreamWaitEvent(stream, refill_done_.get(), 0));
     Tensor table = expert_table();
     if (refill_phase_ == RefillPhase::Selection || refill_phase_ == RefillPhase::HelperRead) {
         // No CUDA copy of a mirror was queued, so a selected mirror's slot never received bytes:
-        // release it on the device; a selected tail record is left for the publish below. A
-        // released readback may still be running; the next one queues behind it on the helper's
-        // stream, and only that one's completion licenses a copy out of the staging.
+        // release it on the device; a selected tail record is left for the publish below.
         ops::moe_expert_cache_refill_release_mirror(cache(), refill_state_, mirror_state(), stream);
     }
     ops::moe_expert_cache_refill_publish(table, host_table(), cache(), refill_state_, stream);

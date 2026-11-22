@@ -23,8 +23,8 @@ namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// The mailbox's decode round deadline (ExpertMailbox::begin), applied to each mirror readback:
-// one 2 MB D2H takes well under a millisecond, so only a failed or hung helper reaches it.
+// Each mirror readback has the mailbox's decode-round deadline (ExpertMailbox::begin).
+// Forced refill joins retire the readback before prefill can start.
 constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
 // Sleep between completion queries of a waiting readback.
 constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
@@ -114,8 +114,8 @@ struct ExpertHelper::Impl {
         std::size_t offset   = 0;
     };
 
-    // Host staging of the mirror readbacks. done follows the latest readback on copy_stream;
-    // deadline belongs to the oldest one not yet seen finished (pending). Members are destroyed
+    // Host staging for one mirror readback at a time. The event and deadline belong to the
+    // transfer not yet seen finished (pending). Members are destroyed
     // copy stream first, which drains it before the registration and the buffer go; the
     // ExpertResidency, destroyed before the helper, drains the CUDA consumer of the bytes.
     struct MirrorStaging {
@@ -491,12 +491,12 @@ void ExpertHelper::begin_mirror_readback(std::int32_t index) {
     }
     if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
     auto& staging = *impl_->mirror_staging;
+    if (staging.pending) {
+        throw std::logic_error("expert helper mirror readback has not been retired");
+    }
     const auto* source =
         static_cast<const std::byte*>(impl_->records->data()) + impl_->bank_slots[code].offset;
-    // An earlier readback still pending runs first on the stream and keeps its deadline.
-    if (!staging.pending) {
-        staging.deadline = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
-    }
+    staging.deadline = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
     try {
         hip_copy_to_host(staging.bytes.data(), source, staging.bytes.size(), staging.copy_stream);
         staging.done.record(staging.copy_stream);

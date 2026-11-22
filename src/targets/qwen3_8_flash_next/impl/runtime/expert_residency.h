@@ -323,12 +323,11 @@ public:
     // (std::invalid_argument otherwise), which with `stream` and the flex address span must
     // outlive this object.
     //
-    // join_refill settles the reservation before a KV reclaim, a prefill window or scoring, with
-    // stream waits only and no host wait: a reservation whose copy is queued (a tail record's
-    // fill, or a mirror's CUDA copy) is published after `stream` waits on that copy; a mirror
-    // reservation whose CUDA copy was never queued (selection still unread, or bank readback
-    // running) is released (ops::moe_expert_cache_refill_release_mirror): its slot returns empty,
-    // the mirror count drops by one and the request stays set for a later boundary.
+    // join_refill settles the reservation before KV reclaim, prefill or scoring. A queued CUDA
+    // fill or mirror copy publishes after a stream wait. A mirror whose CUDA copy was never
+    // queued is released (ops::moe_expert_cache_refill_release_mirror) for later reselection.
+    // If its HIP readback was already queued, join_refill first waits on the host for that one
+    // readback under its original deadline, propagating failure instead of leaving it pending.
     void request_refill();
     [[nodiscard]] bool service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow);
     void join_refill(cudaStream_t stream);

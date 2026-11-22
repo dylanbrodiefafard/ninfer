@@ -796,9 +796,8 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::array lanes{lane};
         dflash_->flush(lanes);
     }
-    // Refill yields before a prefill window owns PCIe traffic: the compute stream waits on the
-    // one reservation's queued copy, and a mirror whose bank readback has not delivered yet is
-    // released, so the host never waits (ExpertResidency::join_refill).
+    // Refill yields before prefill uses PCIe: order any queued CUDA copy before prefill and
+    // retire any pending HIP readback before submitting helper work.
     residency_.join_refill(stream_);
     PrefillStep step;
     step.consumed =

@@ -150,12 +150,11 @@ public:
     // Mirror readback: begin queues the D2H of one immutable F3 bank record (index in the mirror
     // domain, std::logic_error otherwise) on a HIP copy stream of its own into one
     // 1,996,800-byte host buffer pinned by both runtimes. It never waits for the mailbox stream
-    // and the mailbox never waits for it. Readbacks run in call order; a caller must not begin
-    // one while a CUDA copy may still read the bytes of the previous one. mirror_readback
-    // returns the buffer once the latest readback finished, or null while it runs in Poll mode.
-    // The oldest readback not yet seen finished has the decode round's 30 s mailbox deadline:
-    // past it, either call throws HipError and poisons the helper (check_failure throws from
-    // then on), so a hung R9700 fails the Engine instead of stalling it.
+    // and the mailbox never waits for it. Before beginning another readback, the caller must
+    // observe completion through mirror_readback and finish any CUDA copy from the staging.
+    // mirror_readback returns the staging on completion, or null while it runs in Poll mode.
+    // A HIP error or a readback still unfinished at its 30 s deadline throws HipError and
+    // poisons the helper (check_failure throws from then on).
     void begin_mirror_readback(std::int32_t index);
     [[nodiscard]] const void* mirror_readback(MirrorReadback mode);
     // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
