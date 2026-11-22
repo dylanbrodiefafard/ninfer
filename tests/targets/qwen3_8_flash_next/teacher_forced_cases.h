@@ -24,40 +24,45 @@ struct TeacherCriterion {
     std::size_t trajectory_mismatches;
 };
 
-// B1 and B4 consume each B1 greedy trajectory, position 0 being the prefill distribution. Each
-// bound is twice the extremum observed over the qualifying arithmetic profiles, rounded upward.
+// B1 and B4 consume each B1 greedy trajectory, position 0 being the prefill distribution. Both
+// decode in A16; the prefill profile changes the starting states and can change the trajectory.
+// The bounds cover twice the extrema observed over the qualifying arithmetic profiles on the RTX
+// 5090 alone, with upward rounding.
 //   Panel 0, synthetic regression prompts: random-token prompts drive the model into low-margin
 //     states where the B1/B4 arithmetic difference is amplified, and one prompt set's statistics
 //     vary about tenfold between seeds, so the panel pools the six kRegressionSeeds sets (24
-//     trajectories, 600 positions). Qualified on the RTX 5090 alone with BF16 and with FP32
-//     per-route prefill contributions, pooled:
-//       BF16: KL mean/p95/max .050676/.256528/1.613010; gap .111737/.473660/2.819140; top-1
+//     trajectories, 600 positions). The qualifying profiles are A16 expert prefill with BF16
+//     or FP32 per-route contributions, and A8 expert prefill:
+//       A16, BF16: KL mean/p95/max .050676/.256528/1.613010; gap .111737/.473660/2.819140;
 //         mismatches 41/600; worst trajectory mean KL/gap .199701/.322806, 4/25 mismatches.
-//       FP32: KL .064409/.322893/2.023610; gap .140500/.721426/2.864170; mismatches 55/600;
-//         worst trajectory .271483/.373880, 7/25 mismatches.
-//   Panel 1, natural prompts (one set of four, 196 positions), qualified on the RTX 5090 alone.
-//     The prompts are 35-39 tokens, so their prefill runs the [16384,2560] GDN input projection
-//     at 35-39 columns, whose route (64x64 GEMM or 40-column small-T MMA) sets the FP32
-//     K-reduction association. The B1 and B4 decode routes are the same under both profiles
-//     below, which differ only in the post-prefill states and hence in the B1 greedy
-//     trajectories the panel compares.
-//       64x64 GEMM prefill association (three profiles that differ only above 48 prefill
+//       A16, FP32: KL .064409/.322893/2.023610; gap .140500/.721426/2.864170; mismatches
+//         55/600; worst trajectory means .271483/.373880, 7/25 mismatches.
+//       A8: KL .0487556/.229502/4.22885; gap .126257/.566529/5.45136; mismatches 47/600;
+//         worst trajectory means .261016/.453857, 6/25 mismatches.
+//   Panel 1, natural prompts (one set of four, 196 positions). The 35-39 token prompts run the
+//     [16384,2560] GDN input projection at 35-39 columns. Its route (64x64 GEMM or 40-column
+//     small-T MMA) sets the FP32 K-reduction association. The decode routes are identical across
+//     the qualifying profiles for each batch size.
+//       A16, 64x64 GEMM prefill association (three profiles that differ only above 48 prefill
 //         tokens; identical results):
 //         KL .001456/.007106/.032054; gap .017395/.081709/.226830; mismatches 3/196, at most
-//         1/49 per lane; per-lane means .003201/.036605.
-//       Small-T MMA prefill association: KL .001639/.006436/.068282; gap .015735/.065315/
-//         .310341; mismatches 2/196, at most 1/49 per lane; per-lane means .001848/.021543.
+//         1/49 per lane; worst per-lane means .003201/.036605.
+//       A16, small-T MMA prefill association: KL .001639/.006436/.068282; gap .015735/.065315/
+//         .310341; mismatches 2/196, at most 1/49 per lane; worst per-lane means .001848/.021543.
+//       A8 expert prefill, small-T MMA prefill association: KL .00143777/.00671206/.0300009;
+//         gap .0170196/.0740768/.191889; mismatches 3/196, at most 2/49 per lane; worst
+//         per-lane means .00209922/.0252895.
 // The fixture executes only the resident Ops.
 constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
     {.mean_kl               = .13,
      .p95_kl                = .65,
-     .maximum_kl            = 4.1,
+     .maximum_kl            = 8.5,
      .mean_gap              = .29,
      .p95_gap               = 1.45,
-     .maximum_gap           = 5.8,
+     .maximum_gap           = 11.0,
      .mismatches            = 110,
      .trajectory_mean_kl    = .55,
-     .trajectory_mean_gap   = .75,
+     .trajectory_mean_gap   = .91,
      .trajectory_mismatches = 14},
     {.mean_kl               = .0033,
      .p95_kl                = .015,
@@ -68,23 +73,25 @@ constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
      .mismatches            = 6,
      .trajectory_mean_kl    = .0065,
      .trajectory_mean_gap   = .075,
-     .trajectory_mismatches = 2},
+     .trajectory_mismatches = 4},
 }};
 
 // Bounds of the Engine-history replay (the four 48-token answers one C=4 Engine batch gives the
 // seed-100 synthetic prompts, replayed B1 on the Program; 192 positions, 48 per lane), each twice
 // the extremum measured for its mode, rounded upward.
-//   Primary only: the qualification extrema of single-set regression-prompt teacher forcing,
-//     selected-token gap mean .100668 and 10 top-1 mismatches overall, per lane gap .210797 and 6
-//     mismatches.
-//   R9700 helper: the Engine's decode routes run on the helper or, through mirrors that follow
-//     prior traffic, on the primary, at a fixed-pool placement that the Engine's KV capacity and
-//     graph set move, so its histories differ from the Program's arithmetic more than B4 from B1.
+//   Primary only: A16 qualification uses the extrema of single-set regression-prompt teacher
+//     forcing: mean selected-token gap .100668 and 10 top-1 mismatches overall, at most .210797
+//     and 6 per lane. The A8 replay measures .0977437 and 8 overall, .158632 and 4 per lane.
+//   R9700 helper: decode routes run on the primary if resident there, including mirrors that
+//     follow prior traffic, and on the helper otherwise. The Engine's KV capacity and graph set
+//     move the fixed-pool placement, so its histories differ more from B1 replay than B4 from B1.
 //     Measured over four Engine placements (11308, 11516, 11619 and 11724 fixed records, from
 //     KV capacities 121000, 81000, 61000 and 41000 tokens with 128 MiB of helper runtime headroom;
 //     the 32 MiB headroom gives the test's 41000 tokens about 48 more) times the six
 //     kRegressionSeeds sets, 24 batches: at most 29/192 top-1 mismatches (seed 100: 19 to 26)
-//     and selected gap mean .270783 per batch, at most 14/48 mismatches and gap .568346 per lane.
+//     and mean selected-token gap .270783 per batch, at most 14/48 mismatches and gap .568346
+//     per lane. The A8 replay measures mean gap .197501 and 20/192 mismatches overall, at most
+//     .311476 and 9/48 per lane.
 // A replay that consumes another lane's history, or a state corrupted after prefill, disagrees at
 // most positions by several nats: above every bound without the helper, and above the helper's
 // gap bounds, which carry the check where 28/48 mismatches would admit a damaged lane. Smaller
@@ -92,8 +99,9 @@ constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
 // bound (mismatches scaled to length) also holds the B1 histories of repeated requests: 32-token
 // answers to 21000-token prompts, 16 and 8 tokens around a 40000-token interrupted prefill, and a
 // 48-token answer after cancellations, replayed against a Program whose mirror set differs.
-// Observed at the 11727-record placement: selected gap at most .122790 per history and at most
-// 4/32 top-1 mismatches, against bounds of 1.14 and 19/32, 10/16, 5/8, 28/48.
+// The A16 observations at the 11727-record placement have mean selected gap at most .122790
+// per history and at most 4/32 top-1 mismatches. The A8 histories have mean gap at most .289139
+// and a maximum mismatch rate of 3/16. The bounds are 1.14 and 19/32, 10/16, 5/8, 28/48.
 struct ReplayCriterion {
     double mean_gap;
     std::size_t mismatches;

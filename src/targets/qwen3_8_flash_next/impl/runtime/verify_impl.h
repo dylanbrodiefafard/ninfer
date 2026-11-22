@@ -218,7 +218,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) { helper_->finish_round(); }
 #endif
-        settle_round_cache_counts();
+        settle_round_cache_counts(chunk.rows);
         ++decode_profile_rounds_;
         pending_verify_width_ = width;
         pending_verify_rows_  = chunk.rows;

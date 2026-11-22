@@ -7,7 +7,9 @@ namespace ninfer::targets::qwen3_8_flash_next {
 
 // The KV space the expert cache can use as flex slots, in whole extents (kv_extents.h). The
 // demand is static for a Program: it depends only on the admission domain of the F3 pool, the
-// fixed F3 slots and the extent geometry.
+// fixed F3 slots and the extent geometry. Mirrors can compete for cache-held flex slots but do
+// not increase this target: their master still runs on the helper, so they do not justify extra
+// eviction of retained KV.
 struct FlexDemand {
     // Admittable F3 records that cannot be resident outside flex slots.
     std::int64_t slots = 0;

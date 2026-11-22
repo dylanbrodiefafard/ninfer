@@ -185,7 +185,7 @@ void flex_refill_parity(const Inputs& inputs) {
     options.lanes              = 2;
     options.expert_helper_pci  = inputs.expert_helper_pci;
     // With a helper, leave a real admitted tail even at this small KV capacity. After reclaim only
-    // one extent returns: its slots are needed by the tail, not mirrors.
+    // one extent returns, so the fixture still produces tail misses with weighted mirrors.
     if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
     // Both runs share one Program and so one placement: a helper sizes its bank from the R9700's
     // free memory, which falls from one helper Program to the next in a process. Each run
@@ -201,7 +201,7 @@ void flex_refill_parity(const Inputs& inputs) {
         program.close_lane(filler);
         require(program.extents().lent_extents() == 1,
                 "refill parity did not lend the highest extent with one spare");
-        const auto populated_flex = [&] {
+        const auto count_flex = [&](auto predicate) {
             const auto pool  = program.experts().cache().pools[1];
             const auto total = static_cast<std::size_t>(pool.owner.ne[0]);
             const auto fixed = total - static_cast<std::size_t>(program.experts().flex_slots());
@@ -209,7 +209,14 @@ void flex_refill_parity(const Inputs& inputs) {
             CUDA_CHECK(cudaMemcpy(owners.data(), pool.owner.data,
                                   owners.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
             return std::count_if(owners.begin() + static_cast<std::ptrdiff_t>(fixed), owners.end(),
-                                 [](std::int32_t owner) { return owner >= 0; });
+                                 predicate);
+        };
+        const auto populated_flex = [&] {
+            return count_flex([](std::int32_t owner) { return owner >= 0; });
+        };
+        const auto empty_flex = [&] {
+            return count_flex(
+                [](std::int32_t owner) { return owner == ninfer::ops::kMoeCacheEmptySlot; });
         };
         require(populated_flex() == 0, "returned flex extent did not start empty");
         if (refill) {
@@ -234,23 +241,37 @@ void flex_refill_parity(const Inputs& inputs) {
                 const auto churn =
                     program.open_lane(program.kv_free_tokens(), fn::LaneSampling{}).value();
                 program.close_lane(churn);
-                require(populated_flex() == 0, "miss-gate fixture did not return empty flex slots");
-                require(!program.service_expert_refill(true),
-                        "a demand-miss round issued a background refill");
-                // The next boundary ran no decode round, so the miss state is consumed and an
-                // idle boundary must issue the refill.
-                require(program.service_expert_refill(true),
-                        "an idle boundary after a demand-miss round did not issue refill");
+                // Reclaim can leave an abandoned helper readback draining. Settle it without
+                // consuming Forward's latest round or allowing residency to start a selection.
+                const auto deadline = Clock::now() + std::chrono::seconds(30);
+                while (program.experts().service_refill(device.stream, device.copy_stream, false)) {
+                    require(Clock::now() < deadline, "pending refill readback did not drain");
+                    device.synchronize_all();
+                }
                 device.synchronize_all();
+                const auto empty = empty_flex();
+                require(empty == program.extents().slots_per_extent() && populated_flex() == 0,
+                        "miss-gate fixture did not return an empty extent");
+                static_cast<void>(program.service_expert_refill(true));
+                device.synchronize_all();
+                require(empty_flex() == empty, "a demand-miss round reserved a background slot");
+                // No decode ran since that gate consumed the misses. A fresh selection at this
+                // idle boundary must reserve one slot, without publishing it yet.
+                static_cast<void>(program.service_expert_refill(true));
+                device.synchronize_all();
+                require(empty_flex() == empty - 1 && populated_flex() == 0,
+                        "an idle boundary after a demand-miss round did not reserve a slot");
                 miss_gate_exercised = true;
             }
             generated.push_back(next[0]);
-            const auto tensor = program.state().tail_logits(lane);
-            const auto offset = distributions.size();
-            distributions.resize(offset + fn::kTokenDomain);
-            CUDA_CHECK(cudaMemcpy(distributions.data() + offset, tensor.data,
-                                  std::size_t{fn::kTokenDomain} * sizeof(std::uint16_t),
-                                  cudaMemcpyDeviceToHost));
+            if (!options.expert_helper_pci) {
+                const auto tensor = program.state().tail_logits(lane);
+                const auto offset = distributions.size();
+                distributions.resize(offset + fn::kTokenDomain);
+                CUDA_CHECK(cudaMemcpy(distributions.data() + offset, tensor.data,
+                                      std::size_t{fn::kTokenDomain} * sizeof(std::uint16_t),
+                                      cudaMemcpyDeviceToHost));
+            }
         }
         if (refill) {
             require(miss_gate_exercised, "refill parity did not exercise demand-miss gating");
@@ -260,7 +281,13 @@ void flex_refill_parity(const Inputs& inputs) {
         return std::pair{generated, distributions};
     };
     const auto refilled = execute(true);
-    const auto control  = execute(false);
+    if (options.expert_helper_pci) {
+        // Refill can change the mirror split even with a single extent. The miss-gate checks
+        // above are exact; comparing logits across different splits would not be.
+        std::cout << "helper flex refill: extent return and demand-miss gate checked\n";
+        return;
+    }
+    const auto control = execute(false);
     require_equal(refilled.first, control.first, "background flex refill greedy output");
     require(refilled.second == control.second,
             "background flex refill changed represented BF16 decode logits");
@@ -1892,7 +1919,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     auto* count            = static_cast<std::int32_t*>(cache.cache().frequency.counts.data) + code;
     const std::int32_t hot = fn::kMirrorAdmitCount;
     CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
-    cache.note_decode_round();
+    cache.note_decode_round(kReclaimLanes);
     require(program.service_expert_refill(true), "live count must start a refill");
     require(gate_and_slots(1, 1) && read_entry(expert) == 1,
             "reservation must count exactly but remain unpublished");
@@ -1912,7 +1939,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
         require(read_entry(expert) == 1 && activity()[ninfer::ops::kMoeMirrorSlots] == 0,
                 "a forced-join case must start without a resident mirror");
         CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
-        cache.note_decode_round();
+        cache.note_decode_round(kReclaimLanes);
         require(program.service_expert_refill(true), "the reservation must start");
         if (start_helper_leg) {
             device.synchronize_all();
