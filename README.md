@@ -304,9 +304,10 @@ cache takes the GPU memory left after it, so a smaller pool raises the expert hi
 `--kv-capacity auto` reserves `--max-concurrency × --max-context` tokens. Up to twelve requests
 run in one decode batch; a prompt is processed in 16,384-token steps, between which other
 requests decode and a short prompt may start. `--qsa-select-budget 512|1024|2048` sets the QSA
-blocks each query attends to (default 512). Prefill runs the routed experts on BF16 activations
-(`--expert-prefill-activation a16`, the default); `a8` opts into E4M3 activations with FP32 row
-scales, faster but measured less accurate. Decode always uses BF16.
+blocks each query attends to (default 512). Routed experts use E4M3 activations with FP32 row
+scales by default (`--expert-prefill-activation a8`). This speeds up prefill at the cost of
+higher measured mean KL. Use `--expert-prefill-activation a16` for BF16 routed-expert prefill.
+Dense prefill, decode, and verification stay A16.
 
 Exact-prefix reuse retains complete QSA/GDN/PLE state and prefills only a new suffix. The shared
 RAM and inclusive SSD cache tiers preserve evicted continuations; RAM-on requests use funded

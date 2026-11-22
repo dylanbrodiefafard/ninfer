@@ -277,9 +277,16 @@ int main() {
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks1024,
                       "--ngram-table / --qsa-select-budget were not parsed");
+    const ServeOptions a16 =
+        parse({"ninfer-serve", "model.ninfer", "--expert-prefill-activation", "a16"});
     failures += check(flash_next.expert_prefill_activation == ninfer::ExpertPrefillActivation::A8 &&
+                          a16.expert_prefill_activation == ninfer::ExpertPrefillActivation::A16 &&
                           !configured.expert_prefill_activation.has_value(),
-                      "--expert-prefill-activation parsing/default failed");
+                      "--expert-prefill-activation parsing or unset forwarding failed");
+    failures += check(
+        ninfer::serve::serve_usage_text("ninfer-serve").find("activations: a8, the default") !=
+            std::string::npos,
+        "serve help omits the Flash-Next A8 routed-expert prefill default");
     failures += check(flash_next.expert_route_profile_path == "routes.json" &&
                           configured.expert_route_profile_path.empty(),
                       "--expert-route-profile parsing/default failed");
