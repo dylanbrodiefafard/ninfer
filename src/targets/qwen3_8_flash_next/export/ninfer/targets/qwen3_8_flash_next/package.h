@@ -197,7 +197,14 @@ public:
                                                                   runtime::PrefillPace pace);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
-                 std::span<const runtime::RoundBudget> budgets);
+                 std::span<const runtime::RoundBudget> budgets,
+                 std::span<const std::uint64_t> request_ids = {});
+    [[nodiscard]] bool speculation_logging() const noexcept;
+    // Executor-owned identity and output totals survive lane reuse, suspension and recovery.
+    void log_request_completion(std::uint64_t request, std::uint32_t prompt_tokens,
+                                std::size_t output_tokens,
+                                const ResolvedSamplingParameters& sampling,
+                                std::optional<FinishReason> reason) noexcept;
     [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t lane) const;
     // Every lane's prompt state (GDN, QSA, PLE and n-gram history) is its own, so a suspended
     // owner resumes with nothing to restage.

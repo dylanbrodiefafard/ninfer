@@ -59,6 +59,7 @@ enum class LogitColumns : std::uint8_t {
 enum class ExpertStaging : std::uint8_t { Disabled, Enabled };
 
 struct ForwardOptions {
+    bool capture_proposal_confidence = false;
     // Widest sub-chunk, in [1, ops::kMoeMaxTokens]: the token count each layer's Ops take at once.
     // Per-call activations and workspaces are sized for it.
     std::int32_t max_chunk_tokens = 4096;
@@ -255,6 +256,10 @@ struct SpeculativeRows {
     // Root constraint failures only; hypothetical failures clip counts and retry at the root.
     std::span<const std::exception_ptr> row_errors;
     std::span<const float> calibration;
+    // Optional pinned selector probabilities [candidate, draft column, compact row]. Valid
+    // until the next speculative replay; not part of the published token packet.
+    static constexpr std::size_t kProposalCandidates = 16;
+    std::span<const float> proposal_q;
     std::span<const float> logprobs;
     std::span<const std::int32_t> top_ids;
     std::span<const float> top_logprobs;
@@ -828,6 +833,7 @@ private:
     std::optional<PinnedHostBuffer> verify_ingress_staging_;
     std::optional<PinnedHostBuffer> verify_commit_staging_;
     std::optional<PinnedHostBuffer> spec_ingress_staging_, spec_egress_staging_;
+    std::optional<PinnedHostBuffer> proposal_q_staging_;
     std::optional<CudaEvent> drafts_ready_;
     // Shared output-policy transport; bindings change only between synchronized rounds.
     std::unique_ptr<qwen3_6::TokenMaskExchange> token_masks_;

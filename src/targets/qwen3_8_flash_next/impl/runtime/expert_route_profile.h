@@ -17,6 +17,10 @@ struct ExpertRouteProfile {
     std::uint64_t rounds     = 0;
 };
 
+// Reserve a private timestamped per-start directory beside the stem; return its snapshot
+// path (not yet published), or an empty path when disabled.
+[[nodiscard]] std::filesystem::path reserve_expert_route_profile(const std::filesystem::path& stem);
+
 // A single Program owns path. Closes a same-directory temporary file before atomic rename.
 // Invalid shape or I/O failure throws; the prior snapshot remains intact on write failure.
 void write_expert_route_profile(const std::filesystem::path& path,

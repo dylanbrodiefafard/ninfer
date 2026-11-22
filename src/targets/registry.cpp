@@ -118,6 +118,11 @@ void reject_flash_next_options(const EngineOptions& options, std::string_view ta
                                     "not to target '" +
                                     std::string(target_key) + "'");
     }
+    if (!options.speculation_log_path.empty()) {
+        throw std::invalid_argument("--speculation-log applies only to qwen3.8-flash-next "
+                                    "DFlash2, not to target '" +
+                                    std::string(target_key) + "'");
+    }
     if (!options.ngram_table_path.empty() || options.qsa_select_budget.has_value() ||
         options.expert_prefill_activation.has_value()) {
         throw std::invalid_argument(

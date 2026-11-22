@@ -129,7 +129,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--context-checkpoints off|on|a,b,c] "
            "[--ngram-table PATH] [--qsa-select-budget 512|1024|2048] "
            "[--expert-prefill-activation a8|a16] "
-           "[--expert-route-profile PATH] [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION] "
+           "[--expert-route-profile PATH] [--speculation-log PATH] "
+           "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION] "
            "[--lm-head-draft] [--no-thinking] [--preserve-thinking] [--system-prepend TEXT] "
            "[--default-thinking-token-budget N|off] "
            "[--cors] "
@@ -175,8 +176,9 @@ std::string serve_usage_text(const char* argv0) {
            "       --expert-helper-pci selects one gfx1201 helper for Flash-Next decode and "
            "prefill;\n"
            "       requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON. Experimental.\n"
-           "       --expert-route-profile PATH is Flash-Next only: overwrites decode route JSON\n"
-           "       every five minutes at a settled round boundary and at clean shutdown.\n"
+           "       --expert-route-profile PATH is Flash-Next only: writes a timestamped per-start\n"
+           "       decode route snapshot beside PATH every five minutes and at clean shutdown.\n"
+           "       --speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
            "       qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and "
            "accepts --qsa-select-budget (QSA blocks per query, default 512) and "
            "--expert-prefill-activation (routed-expert prefill activations: a8, the default, uses "
@@ -373,6 +375,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.allow_prefix_reuse = false;
         } else if (arg == "--expert-helper-pci") {
             options.expert_helper_pci = normalize_helper_pci(require_value("--expert-helper-pci"));
+        } else if (arg == "--speculation-log") {
+            options.speculation_log_path = require_value("--speculation-log");
+            if (options.speculation_log_path.empty()) {
+                throw std::invalid_argument("--speculation-log must not be empty");
+            }
         } else if (arg == "--expert-route-profile") {
             options.expert_route_profile_path = require_value("--expert-route-profile");
             if (options.expert_route_profile_path.empty()) {

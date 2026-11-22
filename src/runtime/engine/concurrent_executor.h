@@ -967,11 +967,25 @@ private:
         {
             std::lock_guard lock(request->mutex);
             if (request->done) { return; }
+            log_request_completion(*request, request->generated.size(), std::nullopt);
             request->error = std::move(error);
             request->done  = true;
         }
         if (mark_completed(request)) { release_reserved_capacity(); }
         request->cv.notify_one();
+    }
+
+    void log_request_completion(const Request& request, std::size_t output_tokens,
+                                std::optional<FinishReason> reason) noexcept {
+        if constexpr (requires {
+                          instance_.program->log_request_completion(
+                              request.id, request.prompt_summary.prompt_tokens, output_tokens,
+                              request.options.execution.sampling, reason);
+                      }) {
+            instance_.program->log_request_completion(
+                request.id, request.prompt_summary.prompt_tokens, output_tokens,
+                request.options.execution.sampling, reason);
+        }
     }
 
     static void discard_replacement(const std::shared_ptr<Request>& request) {
@@ -1106,6 +1120,7 @@ private:
         {
             std::lock_guard lock(request->mutex);
             if (request->done) { return; }
+            log_request_completion(*request, result.generated_token_ids.size(), reason);
             request->result = std::move(result);
             request->done   = true;
         }
@@ -4110,6 +4125,21 @@ private:
         publish_runtime_stats();
     }
 
+    [[nodiscard]] BatchedGeneratedRound decode_round(const RoundMembership& live) {
+        const auto lanes = live.lane_span();
+        if constexpr (requires { instance_.program->speculation_logging(); }) {
+            if (instance_.program->speculation_logging()) {
+                std::array<std::uint64_t, kMaximumConcurrency> ids{};
+                for (std::size_t row = 0; row < lanes.size(); ++row) {
+                    ids[row] = slots_[lanes[row]]->id;
+                }
+                return instance_.program->decode_batch(lanes, live.budget_span(),
+                                                       std::span(ids).first(lanes.size()));
+            }
+        }
+        return instance_.program->decode_batch(lanes, live.budget_span());
+    }
+
     // With `owner`, the round is mixed: the prefill owner's next step runs in the same target
     // forward (Program::decode_batch_with_prefill) and resolves after the decode rows.
     void run_decode_round(const RoundMembership& membership,
@@ -4145,7 +4175,7 @@ private:
             round = mixed.round;
             owner_step.emplace(mixed.prefill);
         } else {
-            round = instance_.program->decode_batch(lanes, live.budget_span());
+            round = decode_round(live);
         }
         // Rows the target could not sample fail alone after the others commit (row_errors).
         std::array<std::uint8_t, kMaximumConcurrency> failed{};

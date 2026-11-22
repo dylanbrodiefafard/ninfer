@@ -35,8 +35,9 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
             offsetof(SpecIngress, configs));
         Tensor drafts =
             at(verify_.spec_egress, offsetof(SpecEgress, drafts), DType::I32, {width - 1, rows});
-        Tensor selector_ids(verify_.selector_ids.data, DType::I32, {16, width - 1, rows});
-        Tensor selector_q(verify_.selector_q.data, DType::FP32, {16, width - 1, rows});
+        constexpr auto candidates = static_cast<std::int64_t>(SpeculativeRows::kProposalCandidates);
+        Tensor selector_ids(verify_.selector_ids.data, DType::I32, {candidates, width - 1, rows});
+        Tensor selector_q(verify_.selector_q.data, DType::FP32, {candidates, width - 1, rows});
         drafter_->propose(width, anchors, frontiers, valid, lanes, configs, drafts, selector_ids,
                           selector_q);
         Tensor ids = chunk.token_ids.view({width, rows});
@@ -125,13 +126,22 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
                                    stream_));
         CUDA_CHECK(cudaMemcpyAsync(anchors.data, roots.data, roots.bytes(),
                                    cudaMemcpyDeviceToDevice, stream_));
-        const Tensor selector_ids(verify_.selector_ids.data, DType::I32, {16, width - 1, rows});
-        const Tensor selector_q(verify_.selector_q.data, DType::FP32, {16, width - 1, rows});
+        constexpr auto candidates = static_cast<std::int64_t>(SpeculativeRows::kProposalCandidates);
+        const Tensor selector_ids(verify_.selector_ids.data, DType::I32,
+                                  {candidates, width - 1, rows});
+        const Tensor selector_q(verify_.selector_q.data, DType::FP32,
+                                {candidates, width - 1, rows});
         Tensor calibration = at(verify_.spec_egress, offsetof(SpecEgress, calibration), DType::FP32,
                                 {ops::kPLessProposalCalibrationTemperatureCount, width - 1, rows});
         ops::speculative_accept_greedy_drafts(
             target, packed_logits, drafts, extents, lengths, anchors, licensed, counts, accepted,
             kTokenDomain, configs, work_, stream_, &selector_ids, &selector_q, &calibration);
+        if (proposal_q_staging_) {
+            // Graph A produces the full Markov path even for clipped rows. The existing Graph B
+            // completion fence makes this numeric sidecar readable without a new host wait.
+            CUDA_CHECK(cudaMemcpyAsync(proposal_q_staging_->data(), selector_q.data,
+                                       selector_q.bytes(), cudaMemcpyDeviceToHost, stream_));
+        }
     }
     const Tensor enabled =
         at(verify_.spec_ingress, offsetof(SpecIngress, logprobs), DType::I32, {rows});
@@ -347,6 +357,11 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             .calibration =
                 span(output.calibration, lanes.size() * static_cast<std::size_t>(k) *
                                              ops::kPLessProposalCalibrationTemperatureCount),
+            .proposal_q   = proposal_q_staging_ && k > 0
+                                ? std::span(static_cast<const float*>(proposal_q_staging_->data()),
+                                            lanes.size() * static_cast<std::size_t>(k) *
+                                                SpeculativeRows::kProposalCandidates)
+                                : std::span<const float>{},
             .logprobs     = span(output.logprobs, count),
             .top_ids      = span(output.top_ids, count * kReportedAlternatives),
             .top_logprobs = span(output.top_logprobs, count * kReportedAlternatives)};

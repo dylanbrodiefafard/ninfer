@@ -46,6 +46,7 @@ struct Options {
     // qwen3.8-flash-next only.
     std::filesystem::path ngram_table_path;
     std::filesystem::path expert_route_profile_path;
+    std::filesystem::path speculation_log_path;
     std::optional<std::string> expert_helper_pci;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;

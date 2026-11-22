@@ -1,12 +1,32 @@
 #include "runtime/expert_route_profile.h"
 
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace ninfer::targets::qwen3_8_flash_next {
+
+std::filesystem::path reserve_expert_route_profile(const std::filesystem::path& stem) {
+    if (stem.empty()) { return {}; }
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch());
+    auto directory = stem.string() + '.' + std::to_string(seconds.count()) + "-XXXXXX";
+    // Reserve a private namespace, not a placeholder in the collection glob. Only the
+    // atomic rename of a complete snapshot publishes the JSON.
+    if (::mkdtemp(directory.data()) == nullptr) {
+        throw std::system_error(errno, std::generic_category(),
+                                "reserve expert route profile beside '" + stem.string() + "'");
+    }
+    const auto path = std::filesystem::path(directory) / "routes.json";
+    std::clog << "expert route profile: session snapshot " << path << '\n';
+    return path;
+}
 
 void write_expert_route_profile(const std::filesystem::path& path,
                                 const ExpertRouteProfile& profile, double uptime_s) {

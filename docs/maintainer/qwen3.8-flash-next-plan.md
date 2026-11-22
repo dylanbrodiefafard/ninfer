@@ -55,6 +55,26 @@ file is output-only. Helper-enabled same-column numerical, graph/eager, Engine/t
 qualification remain pending, as do end-to-end speed results. The ordinary measurements below
 are not evidence for helper mode.
 
+## Traffic-derived tuning
+
+Collect ordinary local traffic with `--speculation-log PATH` and `--expert-route-profile PATH`.
+See the [serving telemetry contract](../serving.md#flash-next-traffic-telemetry). The former
+appends settled DFlash2 lane-round/request statistics without publishing any token IDs or text;
+the latter preserves one cumulative routed-set snapshot per process start. Collection does not
+change K, drafter temperature, expert ownership or request scheduling.
+
+Use `tools/debug/qwen3_8_flash_next/analyze_speculation_log.py` under `python3 -I` to rank
+observed arms on measured batch costs and screen confidence-gated prefixes and a no-exploration
+v5 picker (online per-request hop learning and shared maximum K). The built-in helper cost table
+is from the two-panel p-less K sweep; other placements and batch/arm cells need measured costs.
+Do not infer an unobserved wider arm from narrow traces, or treat a truncated walk as rejection.
+Counterfactual narrower widths still need measured validation: the p-less block verifier and
+symmetric proposal path are width-dependent. Re-run a paired fixed-arm comparison before changing
+the policy table. The analyzer's `merge-routes` output is version-1 JSON suitable for
+`tools/convert/qwen3_8_flash_next/generate_expert_helper_profile.py --input`; generate and qualify
+new compiled placement only after collecting representative traffic. No runtime JSON placement
+loader is used.
+
 ## Baseline to beat
 
 Strata 0.2.13 (engine 0.1.59, `ghcr.io/niko1221/strata:0.2.13-cuda13`), IQ3_S GSQ-RCO, this

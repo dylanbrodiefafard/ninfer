@@ -152,8 +152,10 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     return pending_round_;
 }
 
-void Program::resolve_round(std::span<const std::int32_t> counts) {
-    if (!pending_batch_ || counts.size() != pending_round_.counts.size()) {
+void Program::resolve_round(std::span<const std::int32_t> counts,
+                            std::span<const std::uint64_t> request_ids) {
+    if (!pending_batch_ || counts.size() != pending_round_.counts.size() ||
+        (!request_ids.empty() && request_ids.size() != counts.size())) {
         throw std::logic_error("Flash-Next resolution does not match its pending packet");
     }
     for (std::size_t row = 0; row < counts.size(); ++row) {
@@ -230,7 +232,39 @@ void Program::resolve_round(std::span<const std::int32_t> counts) {
             }
         }
     }
+    if (speculation_log_ && pending_speculative_ && !request_ids.empty()) {
+        log_settled_round(counts, request_ids);
+    }
     pending_batch_       = false;
     pending_speculative_ = false;
     write_route_profile();
+}
+
+void Program::log_settled_round(std::span<const std::int32_t> counts,
+                                std::span<const std::uint64_t> request_ids) noexcept {
+    std::array<SpeculationLogRecord, kMaxLanes> records;
+    const auto batch          = ++logged_batch_;
+    const auto k              = static_cast<std::size_t>(pending_k_);
+    constexpr auto candidates = SpeculativeRows::kProposalCandidates;
+    for (std::size_t row = 0; row < counts.size(); ++row) {
+        const auto& config = round_sampling_[row];
+        LoggedSpeculationRound item{.request     = request_ids[row],
+                                    .batch       = batch,
+                                    .concurrency = counts.size(),
+                                    .helper   = placement() == SpeculativePlacement::ExpertHelper,
+                                    .k        = k,
+                                    .extent   = pending_extents_[row],
+                                    .accepted = std::min(pending_round_.accepted[row], counts[row]),
+                                    .published = counts[row],
+                                    .full_walk = counts[row] == pending_round_.raw_counts[row],
+                                    .sampler =
+                                        logged_sampler(config.temperature, config.p_less != 0)};
+        for (std::size_t hop = 0; hop < k; ++hop) {
+            const auto q =
+                pending_round_.proposal_q.subspan((row * k + hop) * candidates, candidates);
+            item.top1[hop] = *std::max_element(q.begin(), q.end());
+        }
+        records[row] = item;
+    }
+    speculation_log_->submit(std::span(records).first(counts.size()));
 }

@@ -162,6 +162,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     ProgramOptions out;
     out.ngram_table               = options.ngram_table_path;
     out.expert_route_profile_path = options.expert_route_profile_path;
+    out.speculation_log_path      = options.speculation_log_path;
     out.expert_helper_pci         = options.expert_helper_pci;
     out.load_progress             = options.load_progress.callback;
     out.context_tokens            = static_cast<std::int32_t>(options.max_context);
@@ -950,7 +951,9 @@ public:
     std::array<Lane, kMaximumConcurrency> decode_lanes{};
     std::array<TokenId, kMaximumConcurrency> decode_inputs{};
     std::array<std::uint32_t, kMaximumConcurrency> decode_limits{}, pending_members{};
-    std::size_t pending_size = 0;
+    std::array<std::uint64_t, kMaximumConcurrency> pending_request_ids{};
+    bool pending_logged_round = false;
+    std::size_t pending_size  = 0;
     // Successful executor rows map back into the full Program packet. Matcher root
     // errors resolve with zero publication before their lanes can be closed.
     std::array<std::size_t, kMaximumConcurrency> pending_program_rows{};
@@ -1337,10 +1340,12 @@ runtime::PrefillStepResult EngineProgram::advance_prefill_lane(std::uint32_t lan
 
 runtime::BatchedGeneratedRound
 EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
-                            std::span<const runtime::RoundBudget> budgets) {
+                            std::span<const runtime::RoundBudget> budgets,
+                            std::span<const std::uint64_t> request_ids) {
     Impl& self = *impl_;
     if (lanes.empty() || lanes.size() > static_cast<std::size_t>(self.program.lanes()) ||
-        budgets.size() != lanes.size()) {
+        budgets.size() != lanes.size() ||
+        (!request_ids.empty() && request_ids.size() != lanes.size())) {
         throw std::invalid_argument("qwen3.8-flash-next decode membership is invalid");
     }
     if (self.pending_size != 0) {
@@ -1378,8 +1383,9 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         self.decode_lanes.at(sampled_rows)  = *entry.lane;
         self.decode_inputs.at(sampled_rows) = entry.generated.back();
         self.decode_limits.at(sampled_rows) = budgets[row].generated_tokens_remaining;
-        row_of.at(sampled_rows++)           = row;
-        logprobs                            = logprobs || entry.token_logprobs;
+        if (!request_ids.empty()) { self.pending_request_ids.at(sampled_rows) = request_ids[row]; }
+        row_of.at(sampled_rows++) = row;
+        logprobs                  = logprobs || entry.token_logprobs;
     }
 
     const std::size_t batch = lanes.size();
@@ -1395,6 +1401,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         width                     = static_cast<std::size_t>(packet.width);
         const bool deferred       = self.program.pending_speculative();
         self.pending_program_size = sampled_rows;
+        self.pending_logged_round = !request_ids.empty();
         std::size_t pending_rows  = 0;
         for (std::size_t sampled = 0; sampled < sampled_rows; ++sampled) {
             const std::size_t row   = row_of.at(sampled);
@@ -1444,7 +1451,9 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         self.pending_size = pending_rows;
         if (pending_rows == 0) {
             const std::array<std::int32_t, kMaximumConcurrency> discard{};
-            self.program.resolve_round(std::span(discard).first(self.pending_program_size));
+            self.program.resolve_round(
+                std::span(discard).first(self.pending_program_size),
+                std::span(self.pending_request_ids).first(request_ids.empty() ? 0 : sampled_rows));
             self.pending_program_size = 0;
         }
     }
@@ -1461,6 +1470,28 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         };
     }
     return round;
+}
+
+bool EngineProgram::speculation_logging() const noexcept {
+    return impl_->program.speculation_log() != nullptr;
+}
+
+void EngineProgram::log_request_completion(std::uint64_t request, std::uint32_t prompt_tokens,
+                                           std::size_t output_tokens,
+                                           const ResolvedSamplingParameters& sampling,
+                                           std::optional<FinishReason> reason) noexcept {
+    if (auto* log = impl_->program.speculation_log()) {
+        const SpeculationLogRecord record = LoggedSpeculationRequest{
+            .request       = request,
+            .prompt_tokens = prompt_tokens,
+            .output_tokens = output_tokens,
+            .sampler       = logged_sampler(sampling.temperature, sampling.p_less),
+            .temperature   = sampling.temperature,
+            .outcome       = !reason                              ? LoggedOutcome::Failed
+                             : *reason == FinishReason::Cancelled ? LoggedOutcome::Cancelled
+                                                                  : LoggedOutcome::Completed};
+        log->submit(std::span(&record, 1));
+    }
 }
 
 std::uint32_t EngineProgram::prefill_remaining_tokens(std::uint32_t lane) const {
@@ -1555,7 +1586,9 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
     }
     const auto started = Clock::now();
     self.program.resolve_round(
-        std::span<const std::int32_t>(counts).first(self.pending_program_size));
+        std::span(counts).first(self.pending_program_size),
+        std::span(self.pending_request_ids)
+            .first(self.pending_logged_round ? self.pending_program_size : 0));
     self.pending_program_size = 0;
     const double seconds      = seconds_since(started);
     self.pending_size         = 0;

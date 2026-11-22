@@ -37,6 +37,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -545,6 +546,14 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         }
         spec_ingress_staging_.emplace(sizeof(SpecIngress));
         spec_egress_staging_.emplace(sizeof(SpecEgress));
+        if (options_.capture_proposal_confidence) {
+            const auto elems = SpeculativeRows::kProposalCandidates *
+                               static_cast<std::size_t>(options_.max_verify_width - 1) *
+                               static_cast<std::size_t>(state_.lanes());
+            proposal_q_staging_.emplace(elems * sizeof(float));
+            // Establish the host array lifetime before captured DMA writes its active prefix.
+            ::new (proposal_q_staging_->data()) float[elems];
+        }
         std::construct_at(static_cast<SpecIngress*>(spec_ingress_staging_->data()));
         std::construct_at(static_cast<SpecEgress*>(spec_egress_staging_->data()));
         drafts_ready_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);

@@ -244,9 +244,11 @@ struct EngineOptions {
     // qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file. Other
     // targets reject a non-empty path.
     std::filesystem::path ngram_table_path;
-    // Flash-Next only: overwrite this JSON with decode routed-set statistics every five minutes
-    // at a settled round boundary and at clean shutdown. Empty disables file output.
+    // Flash-Next only: stem for a private timestamped per-start routes.json snapshot. The
+    // stem itself is untouched. Refresh at settled five-minute boundaries and clean shutdown.
     std::filesystem::path expert_route_profile_path;
+    // Flash-Next DFlash2 only. Numeric lane-round and request statistics, appended as JSONL.
+    std::filesystem::path speculation_log_path;
     // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
     // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
     std::optional<std::string> expert_helper_pci;

@@ -449,6 +449,7 @@ int main(int argc, char** argv) {
         engine_options.use_cuda_graph            = cli.use_cuda_graph;
         engine_options.ngram_table_path          = cli.ngram_table_path;
         engine_options.expert_route_profile_path = cli.expert_route_profile_path;
+        engine_options.speculation_log_path      = cli.speculation_log_path;
         engine_options.expert_helper_pci         = cli.expert_helper_pci;
         engine_options.qsa_select_budget         = cli.qsa_select_budget;
         engine_options.expert_prefill_activation = cli.expert_prefill_activation;

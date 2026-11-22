@@ -95,6 +95,9 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
                                     "positive");
     }
     validate_speculative_options(options.speculative);
+    if (!options.speculation_log_path.empty() && !speculative_enabled(options)) {
+        throw std::invalid_argument("--speculation-log requires Flash-Next DFlash2 speculation");
+    }
     if ((speculative_enabled(options) && !model.view().dflash) ||
         (options.forced_adaptive_k &&
          (!options.speculative.adaptive_draft ||
@@ -151,6 +154,8 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
     if (speculative_enabled(options)) {
         forward.max_verify_width = round_width(options);
         forward.dflash_features  = DflashExecution::Enabled;
+        forward.capture_proposal_confidence =
+            !options.speculation_log_path.empty() && forward.max_verify_width > 1;
     }
     forward.expert_window_bytes =
         static_cast<std::size_t>(options.expert_window_layers * static_cast<double>(largest)) /
@@ -462,7 +467,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       mask_staging_(static_cast<std::size_t>(options.lanes) * State::kAllowedTokenWordStride *
                     sizeof(std::uint32_t)),
       speculative_options_(options.speculative), forced_adaptive_k_(options.forced_adaptive_k),
-      expert_route_profile_path_(options.expert_route_profile_path) {
+      expert_route_profile_path_(reserve_expert_route_profile(options.expert_route_profile_path)),
+      speculation_log_(options.speculation_log_path.empty()
+                           ? nullptr
+                           : std::make_unique<SpeculationLog>(options.speculation_log_path)) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
         // Forward owns the uploaded graphs. Planning now cannot displace any captured storage;
