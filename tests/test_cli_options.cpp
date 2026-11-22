@@ -163,7 +163,7 @@ int main() {
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks2048,
                       "--ngram-table / --qsa-select-budget were not parsed");
     failures += check(flash_next.expert_prefill_activation == ninfer::ExpertPrefillActivation::A16,
-                      "--expert-prefill-activation a16 was not parsed");
+                      "--expert-prefill-activation was not parsed");
     failures += check(flash_next.expert_route_profile_path == "routes.json",
                       "--expert-route-profile was not parsed");
     bool empty_profile = false;
@@ -186,9 +186,6 @@ int main() {
             {"ninfer", "model.ninfer", "--prompt", "hi", "--expert-prefill-activation", "A8"});
     } catch (const std::invalid_argument&) { bad_activation = true; }
     failures += check(bad_activation, "an unsupported --expert-prefill-activation was accepted");
-    failures += check(ninfer::cli::usage_text("ninfer").find("activations: a8, the default") !=
-                          std::string::npos,
-                      "CLI help omits the Flash-Next A8 routed-expert prefill default");
 
     failures += check(ninfer::cli::usage_text("ninfer").find("--capture-context-checkpoint") !=
                           std::string::npos,

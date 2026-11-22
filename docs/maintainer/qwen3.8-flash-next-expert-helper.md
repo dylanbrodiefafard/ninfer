@@ -772,10 +772,10 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   result is 5,120 B.
   The profile is `ForwardOptions::prefill_activation` (a typed `ops::MoeActivationProfile`); it
   selects the local prefill experts with or without a helper and, with one, the link form. Decode
-  and verification stay A16 with the FP32 join. Routed-expert prefill defaults to A8; select A16
-  with `--expert-prefill-activation a16` in the CLI or server, or `--prefill-activation A16` in
-  the parity tool. Dense prefill stays A16. See the plan's [A8 routed-expert prefill](qwen3.8-flash-next-plan.md#a8-routed-expert-prefill)
-  for the speed and accuracy evidence.
+  and verification stay A16 with the FP32 join. A16 is the default; the CLI and server opt into
+  A8 with `--expert-prefill-activation a8`, the parity tool with `--prefill-activation A8`. A8 is
+  measured, not the default: the plan's "A8 routed-expert prefill (2026-11-19, opt-in)" records
+  why.
 - **Transport.** A prefill round is one mailbox round of `48 x sub-chunks` requests, indexed
   `k = layer * sub-chunks + sub-chunk`. Requests use a two-entry ring of pinned host memory
   (request and response headers, activation, scale, route-id, route-weight and result planes,
@@ -837,8 +837,8 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
 
   ON A16 is at the floor against OFF A16. A8 is as close to the reference as A16 in mean and
   top-1, but its differences from A16 (mean 0.014 to 0.015) exceed the floor. The panel re-run
-  with BF16 contributions on both cards is in the plan's [A8 routed-expert prefill](qwen3.8-flash-next-plan.md#a8-routed-expert-prefill)
-  section. Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
+  with BF16 contributions on both cards is in the plan ("A8 routed-expert prefill (2026-11-19,
+  opt-in)"). Decode-forced (position 0 prefilled through the helper): OFF mean 0.01405, p99 0.192,
   top-1 0.9653; ON 0.01556, 0.219, 0.9614.
 - **Interruption** stays at 16,384-token super-chunk boundaries. A helper prefill round
   completes or poisons like a decode round. There is no CUDA-only fallback. A super-chunk's sink,

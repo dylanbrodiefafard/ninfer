@@ -924,7 +924,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
 | `--expert-route-profile PATH` | Flash-Next only: atomically overwrite decode/verify routed-set JSON at startup, every five minutes at a settled round boundary, and at clean shutdown; no restart accumulation | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
-| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
+| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a16` keeps BF16; `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes), measured faster but less accurate (see the Flash-Next plan). Decode and verification always use BF16. There is no per-request field. Other targets reject it | `a16` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--default-thinking-token-budget N\|off` | cap inherited by thinking requests that omit their reasoning budget | `off` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
@@ -1358,11 +1358,8 @@ enabled. Artifacts must remain immutable while an Engine is using them. KV dtype
 backend, page/state schema, and attention settings (`--sage`, `--keep-frac`, `--xattn-tau`, and the
 active C++ `xattn_min_len` option) also define compatibility. Token IDs, positions, and media
 identity are checked per entry; sampling defaults and chat rendering are not directory
-compatibility boundaries. Flash-Next's `--expert-prefill-activation` applies only to newly
-computed tokens and is not part of the disk fingerprint. After switching profiles (including an
-upgrade to the A8 default), SSD prefix reuse can restore state computed under the previous profile.
-Use separate cache directories to keep the profiles' retained states apart. Pre-v8 locations fail
-startup: select a new directory and retain the old one until its contents are no longer needed.
+compatibility boundaries. Pre-v8 locations fail startup: select a new directory and retain the old
+one until its contents are no longer needed.
 On stop, orderly shutdown copies active chats into the host cache, saves cache entries that are not
 yet on SSD, and finishes outstanding disk writes. The progress renderer prints `kv-disk`
 `copy active chats` / `save cache entries` / `finish disk writes` counts while shutdown runs.

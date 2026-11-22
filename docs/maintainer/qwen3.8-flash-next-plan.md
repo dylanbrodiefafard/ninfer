@@ -1556,9 +1556,9 @@ books.
   expert staging" below) or by pipelining two lane groups so one group's dense work overlaps the
   other's transfers: on this trace a 2 + 3 split routes 11% more distinct experts per layer
   (123.3 against 111.3) against up to 13.5 ms per round of dense work to hide.
-- **Precision.** The caller selects `MoeActivationProfile`: A16 (BF16 activations, used for
-  decode and verification and selectable for prefill) or A8, the default routed-expert prefill
-  profile shared with the R9700 helper. A8 encodes every
+- **Precision.** The caller selects `MoeActivationProfile`: A16 (BF16 activations; the Program
+  uses it for decode, verification and, by default, prefill) or A8, the opt-in prefill profile
+  shared with the R9700 helper. A8 encodes every
   gate|up input row (`moe_activation_quantize`: FP32 scale max|x|/448, E4M3 codes by IEEE FP32
   division and RNE satfinite, zero row +0) and every assignment's BF16 gate/up product with the
   same codec, expands weight codes exactly to E4M3 and runs one E4M3 MMA per weight block (F3:
@@ -1569,9 +1569,10 @@ books.
   subnormal/narrow scales, outlier activations, deferral, graph replay, local partial, T up to
   16384) measures relative L2 4.2-4.5e-2 against the 7e-2 bound derived from u = 2^-4 (expected
   4.5e-2), and 1.7e-3 against the oracle on the represented A8 activations (the partial: 1e-7);
-  the codec is bit-exact against an independent host encoder. See [A8 routed-expert prefill](#a8-routed-expert-prefill)
-  for the study KL and prefill throughput. A4 is deferred because PCIe, not compute, bounds
-  prefill while experts stream.
+  the codec is bit-exact against an independent host encoder. Prefill selects A8 on request
+  ("A8 routed-expert prefill (2026-11-19, opt-in)", which holds its panel KL); the study-harness
+  KL and the needle battery are not measured for it. A4 is deferred because PCIe, not
+  compute, bounds prefill while experts stream.
 - **A8 against A16 (2026-11-18, RTX 5090, `ninfer_moe_experts_bench --suite placement --config 0
   --activations both`, VRAM records, uniform routing, 32 NVFP4 + 480 F3, cold-L2 graph replay,
   median of 20).** T = 1,024 / 4,096 / 16,384: A16 954 / 3,003 / 11,297 us (116 / 148 / 157
@@ -1761,22 +1762,20 @@ overlap it. 16K is the default: within 7% of 32K at half the stall.
   prefill or not. The windows now borrow cache slots per windowed super-chunk; see "Transient
   streaming window (2026-11-15)".
 
-## A8 routed-expert prefill
+## A8 routed-expert prefill (2026-11-19, opt-in)
 
-The 2026-11-21 product decision makes A8 the default for routed-expert prefill sub-chunks
-(`ForwardOptions::prefill_activation`), with or without the R9700 helper. Use
-`--expert-prefill-activation a16` to keep BF16 routed-expert prefill. Dense prefill stays A16;
-its separate A8 trial was not adopted. Decode and verification stay A16 with FP32 contributions.
+Prefill sub-chunks can run the routed experts with A8 activations
+(`ForwardOptions::prefill_activation`, Engine `--expert-prefill-activation a8`), with and without
+the R9700 helper; decode and verification rounds stay A16 with FP32 contributions. A16 stays the
+default. A8 prefills faster: with the helper, 1.13x / 1.14x over A16 at 16K / 64K (bench below).
+But in the product configuration, helper on, it costs 0.7 points of top-1 against A16 on the same
+build (0.9550 against 0.9618) and 8% mean KL. The first panel, which led to approving A8, was more
+favourable; the re-run below is the evidence for keeping it opt-in. The helper-on panel's larger
+top-1 loss (0.68 against 0.15 points helper off) is not a helper defect (evidence below). Whether
+A8 becomes the default is a product choice between 13-15% faster helper-on prefill and about 8%
+higher mean prefill KL.
 
-In the dense-A16 qualification on `bf57ce20`, A8 routed experts sped up prefill by 4–10%
-(e.g. helper on at 16K: 7,710 → 8,525 tok/s). On the teacher-forced study panel, helper-off
-mean KL was 0.01481 → 0.01594 (+7.6%, within the +8% budget), and top-1 was 96.38% → 96.23%.
-Helper-on KL was 0.01387 → 0.01620 (above +8%), while top-1 was 96.28% → 96.38%. The product
-decision accepts this tradeoff for routed experts. With expert A8 and dense A16, the helper-on
-short needle suites passed; the two 240K/260K suites scored 7/10 and 8/10 before the mirror
-readback fix. Decode arithmetic was unchanged.
-
-Earlier measurements from when A8 was opt-in:
+Evidence:
 
 - **First panel (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, 2,044 positions,
   before the BF16 per-route contributions; helper doc §11.2).** A8 is as close to the study

@@ -175,6 +175,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     out.kv_format                  = qsa_kv_format(options.kv_cache);
     out.forward.max_chunk_tokens   = static_cast<std::int32_t>(options.prefill_chunk);
     out.forward.select_budget      = qsa_select_budget(options.qsa_select_budget);
+    // Unset keeps the Program's default profile (A16).
     if (options.expert_prefill_activation) {
         out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
     }
@@ -208,11 +209,6 @@ public:
         if (program.lanes() != static_cast<std::int32_t>(options.max_concurrency)) {
             throw std::logic_error("qwen3.8-flash-next Program lanes differ from the Engine's");
         }
-        std::clog << "Flash-Next routed-expert prefill activation: "
-                  << (program_options.forward.prefill_activation == ops::MoeActivationProfile::A8
-                          ? "A8"
-                          : "A16")
-                  << '\n';
         const std::int64_t extent_tokens =
             std::int64_t{program.extents().extent_pages()} * ops::kQsaPageTokens;
         idle_headroom_extents = (idle_headroom_tokens + extent_tokens - 1) / extent_tokens;

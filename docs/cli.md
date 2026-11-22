@@ -186,7 +186,7 @@ The RTX 5090 tree investigation is in
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
 | `--expert-route-profile PATH` | Flash-Next only: atomically overwrite decode/verify routed-set JSON at startup, every five minutes at a settled round boundary, and at clean shutdown; no restart accumulation | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
-| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
+| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a16` keeps BF16; `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes), measured faster but less accurate (see the Flash-Next plan). Decode and verification always use BF16. Other targets reject it | `a16` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
 | `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
@@ -301,7 +301,7 @@ cause. The dual-card container script sets both.
 
 The helper owns immutable resident experts chosen from the compiled CALIB profile and computes
 them in decode, verification and prefill; prefill sends it the routed-expert activations in the
-`--expert-prefill-activation` form (E4M3 rows with FP32 scales by default). Idle KV extents that the primary's tail
+`--expert-prefill-activation` form (BF16 rows by default). Idle KV extents that the primary's tail
 cache does not need hold mirrors (copies) of helper F3 experts, refilled from live decode counts
 while the cache holds at least an extent beyond the tail's needs, and displaced by tail records
 unless more than ten times hotter; a decode/verification route of a
@@ -496,12 +496,8 @@ enabled. Artifacts must remain immutable while an Engine is using them. KV dtype
 backend, page/state schema, and attention settings (`--sage`, `--keep-frac`, `--xattn-tau`, and the
 active C++ `xattn_min_len` option) also define compatibility. Token IDs, positions, and media
 identity are checked per entry; sampling defaults and chat rendering are not directory
-compatibility boundaries. Flash-Next's `--expert-prefill-activation` applies only to newly
-computed tokens and is not part of the disk fingerprint. After switching profiles (including an
-upgrade to the A8 default), SSD prefix reuse can restore state computed under the previous profile.
-Use a separate cache directory or disable prefix reuse for a clean profile comparison. Pre-v8
-locations fail startup: select a new directory and retain the old one until its contents are no
-longer needed.
+compatibility boundaries. Pre-v8 locations fail startup: select a new directory and retain the old
+one until its contents are no longer needed.
 Orderly Engine shutdown copies active chats into the host cache, saves cache entries that are not
 yet on SSD, and finishes outstanding disk writes. When disk is enabled, the same stderr progress
 renderer prints `kv-disk` `copy active chats` / `save cache entries` / `finish disk writes`

@@ -22,10 +22,11 @@ inline constexpr std::int32_t kMoeMaxTokens = 16384;
  * evaluate the same mathematical formula and are checked against the same FP64 oracle; they differ
  * only in how activations enter the tensor-core products (see "Numeric" in moe_experts).
  *
- *   A16  BF16 activations: the decode and verification profile, also selectable for prefill.
- *   A8   E4M3 activations with one FP32 scale per row (moe_activation_quantize's codec).
- *        The R9700 expert helper applies the same codec, so an expert's products agree across
- *        the two cards up to FP32 accumulation order. It doubles
+ *   A16  BF16 activations: the decode, verification and default prefill profile.
+ *   A8   E4M3 activations with one FP32 scale per row (moe_activation_quantize's codec): the
+ *        opt-in prefill profile shared with the R9700 expert helper, which applies the same
+ *        codec, so an
+ *        expert's products agree across the two cards up to FP32 accumulation order. It doubles
  *        the tensor-core rate of F3G32 experts (one E4M3 block scale per 32 K fits one m16n8k32
  *        step) and keeps that of NVFP4G16 experts (a scale per 16 K needs m16n8k16 steps). Valid
  *        for every T; its single 64-token tile is sized for prefill sub-chunks.
