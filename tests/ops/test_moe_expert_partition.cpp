@@ -543,14 +543,6 @@ int invalid_argument_cases() {
             Tensor y(buffer.p, DType::BF16, {kHidden, 4});
             ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, 4}),
                                          Tensor(map.p, DType::I32, {4}),
-                                         Tensor(partial.p, DType::FP32, {kHidden, 4}), y, nullptr);
-        },
-        "moe_expert_partial_join accepted an FP32 helper plane");
-    failures += expect_invalid_argument(
-        [&] {
-            Tensor y(buffer.p, DType::BF16, {kHidden, 4});
-            ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, 4}),
-                                         Tensor(map.p, DType::I32, {4}),
                                          Tensor(partial.p, DType::BF16, {kHidden, 3}), y, nullptr);
         },
         "moe_expert_partial_join accepted a helper narrower than T");

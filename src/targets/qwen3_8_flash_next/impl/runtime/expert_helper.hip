@@ -51,17 +51,17 @@ struct ExpertHelperExecution::Impl {
         const auto& bank = banks[layer];
         ops::moe_helper_experts(
             ops::MoeHelperExpertsArgs{
-                .tokens     = static_cast<const std::int32_t*>(count.data()),
-                .max_tokens = static_cast<std::int32_t>(tokens),
-                .x          = static_cast<const std::uint16_t*>(x.data()),
-                .routes     = {.experts = static_cast<const std::int32_t*>(ids.data()),
-                               .weights = static_cast<const float*>(weights.data())},
-                .bank       = {.expert_table  = bank.records,
-                               .matrix_scales = bank.matrix_scales,
-                               .f3_books      = bank.f3_books},
-                .y          = ring.slots[layer].partial,
+                .tokens       = static_cast<const std::int32_t*>(count.data()),
+                .max_tokens   = static_cast<std::int32_t>(tokens),
+                .x            = static_cast<const std::uint16_t*>(x.data()),
+                .routes       = {.experts = static_cast<const std::int32_t*>(ids.data()),
+                                 .weights = static_cast<const float*>(weights.data())},
+                .bank         = {.expert_table  = bank.records,
+                                 .matrix_scales = bank.matrix_scales,
+                                 .f3_books      = bank.f3_books},
+                .y            = ring.slots[layer].partial,
                 .output_dtype = ops::MoeHelperOutputDtype::Bf16,
-                .completion = signal},
+                .completion   = signal},
             workspace, static_cast<hipStream_t>(stream.get()));
         if (!signalled) { expert_mailbox_hip_publish(ring, layer, staged, tokens, stream); }
     }

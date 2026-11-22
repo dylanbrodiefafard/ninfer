@@ -889,16 +889,16 @@ int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store
                   ops::MoeHelperExpertsWorkspace& workspace, const BankState& bank, int tokens,
                   OutputDtype dtype) {
     const bool bf16 = dtype == OutputDtype::Bf16;
-    const std::string label = "T" + std::to_string(tokens) + (bf16 ? " BF16" : " FP32") +
-                              " y in mapped host memory";
+    const std::string label =
+        "T" + std::to_string(tokens) + (bf16 ? " BF16" : " FP32") + " y in mapped host memory";
     const Inputs inputs = make_inputs(bank, tokens, tokens, Routing::Skewed, 33U);
     Run device(fixture, store, inputs, dtype);
     Run mapped(fixture, store, inputs, dtype, Profile::A16, YMemory::MappedHost);
     device.set_bank(bank);
     mapped.set_bank(bank);
     const auto expected = device.invoke(workspace);
-    const auto actual = mapped.invoke(workspace);
-    int failures = 0;
+    const auto actual   = mapped.invoke(workspace);
+    int failures        = 0;
     if (actual != expected) {
         std::cerr << label << ": y differs from the device-memory call\n";
         ++failures;
