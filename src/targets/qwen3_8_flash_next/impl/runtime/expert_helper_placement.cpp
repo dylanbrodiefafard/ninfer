@@ -85,15 +85,18 @@ void ExpertHelperPlacement::validate(std::span<const ops::MoeExpertCodec> codecs
 
 ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
                                          std::span<const std::uint64_t> counts,
-                                         std::array<std::int32_t, 2> fixed,
-                                         std::size_t free_bytes) {
-    if (codecs.size() != kEntries || counts.size() != kEntries || fixed[0] < 0 || fixed[1] < 0 ||
-        free_bytes < kHelperReserveBytes) {
-        throw std::invalid_argument("expert helper placement requires [48,512], nonnegative fixed "
-                                    "capacity and 1 GiB reserve");
+                                         std::array<std::int32_t, 2> fixed, std::size_t free_bytes,
+                                         std::size_t reserve_bytes) {
+    if (codecs.size() != kEntries || counts.size() != kEntries || fixed[0] < 0 || fixed[1] < 0) {
+        throw std::invalid_argument("expert helper placement requires [48,512] and nonnegative "
+                                    "fixed capacity");
+    }
+    if (free_bytes < reserve_bytes) {
+        throw std::invalid_argument(
+            "expert helper free VRAM is smaller than its non-record reserve");
     }
     ExpertHelperPlacement result;
-    result.budget_bytes = (free_bytes - kHelperReserveBytes) / 256 * 256;
+    result.budget_bytes = (free_bytes - reserve_bytes) / 256 * 256;
     result.local_eligibility.assign(kEntries / 32, ~std::uint32_t{0});
     result.primary_mask.assign(kEntries / 32, 0);
     result.admission_mask.assign(kEntries / 32, 0);

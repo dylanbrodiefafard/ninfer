@@ -128,16 +128,22 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    graph allocation failure, an impossible fixed-cache budget or a registration that takes more
    VRAM than its planned mapping raises `StartupMemoryError`.
    The flex F3 addresses are still `extents_.flex_addresses()`; they are not guaranteed capacity
-   when KV is fully reserved. No part of the 5090 budget changes the helper's 1 GiB reserve.
+   when KV is fully reserved. The helper measures its reserve independently of the 5090 budget.
 2. Use the existing 11% NVFP4 split to define a primary hot core P: for each codec take its F
    highest-count `(layer,expert)` pairs, ties by lower layer-major index, including zero-count
    pairs if necessary. Counts are global across layers, not equal per-layer quotas. Defining P
    from fixed capacity is intentionally conservative: `auto = C × max_context`, explicit KV,
    concurrency, DFlash workspace and helper overhead all influence it through real planning.
-3. On the R9700 reserve **1 GiB** for runtime, Op scratch, staging and margin. Its record budget
-   H is actual free VRAM minus that reserve, rounded down to 256 bytes. Fail if the measured
-   non-record requirements exceed the reserve; never borrow primary KV capacity to cover them.
-   For a free 32 GiB card, H is at most 31 GiB = 33.286 GB, not 31 decimal GB.
+3. Before planning the R9700 record bank, allocate its mailbox, decode and prefill scratch and
+   bank metadata, and instantiate its graphs for the configured shapes. The graphs capture stable
+   metadata addresses; their contents and the records are filled before any replay. The reserve
+   is the measured drop in HIP free VRAM for those allocations, plus **32 MiB** for the two
+   upload staging buffers and **32 MiB** of headroom for later registrations, checksum state,
+   allocator granularity and runtime growth. Its record budget H is initial free VRAM minus that
+   reserve, rounded down to 256 bytes. After the bank and remaining startup resources are
+   allocated, remeasure non-record use (the drop in HIP free VRAM minus record bytes). Fail
+   startup if this exceeds the reserve less the upload staging allowance; never borrow primary
+   KV capacity to cover it.
 4. If the complement of P fits H, put **all of that complement** on the helper; leave spare
    helper memory unused. Do not move extra primary-hot experts merely to fill the card.
    Otherwise take pairs outside P in descending `count / record_bytes`, stable layer-major
@@ -170,8 +176,8 @@ helper keeps the master, so dropping a mirror never needs the helper.
 
 ### Capacity and hit-rate estimate
 
-There are **50.2891 GB** of routed record bytes. With H = 31 GiB, only **17.0031 GB** must remain
-on the primary, before slot-granularity loss. Thus this is potentially full two-card residency,
+There are **50.2891 GB** of routed record bytes. In the example H = 31 GiB, only **17.0031 GB**
+must remain on the primary, before slot-granularity loss. Actual H is measured at startup. Thus this is potentially full two-card residency,
 not simply a fractional improvement to the old hit rate. These are capacity examples, **not
 claims that the historical reported budgets are all fixed rather than fixed+flex**:
 
@@ -689,8 +695,8 @@ served route-profile JSON.
 
 - **P, pinned on the 5090:** the highest-count records filling every fixed slot of both codec
   pools (the 11% NVFP4 split is unchanged). P is written once at startup and never evicted.
-- **H, on the R9700:** as in §3, taken outside P in descending `count / record_bytes` until the
-  31 GiB budget is full.
+- **H, on the R9700:** as in §3, taken outside P in descending `count / record_bytes` until its
+  measured record budget is full.
 - **T, the tail:** everything else. It lives in a pinned, device-mapped **host residue** that
   holds only T. On the 5090, T uses flex slots, filled at startup, on demand and by the background
   refill, sharing the pool with mirrors of H by weighted value (§11.4). When a T
@@ -805,13 +811,13 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   the 5090's work on the next sub-chunk; request k + 2 reuses entry k % 2 only after request k was
   collected. Only each layer's last sub-chunk waits for its round trip. The deferred join keeps
   two rings of FP32 local partials and hyper-connection write scales on the 5090.
-- **Memory.** The helper allocates at startup, inside the 1 GiB non-record reserve, the prefill
-  workspace (about 281 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
-  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels,
-  which it allocates before graph capture and so before cache planning, and the pinned mailbox
-  grows by the ring (about 81 MiB). The
-  startup line `expert-helper ... nonrecord=` reports the measured non-record total, with the
-  prefill share in parentheses, so the reserve can be set from evidence.
+- **Memory.** The helper allocates its prefill workspace and the activation, scale, route and
+  BF16 result planes before measuring the reserve (together about 321 MiB at 4,096 tokens). These
+  are reused at every context length. The 5090 adds about 111 MiB of prefill panels before its
+  graph capture and cache planning, and the pinned mailbox grows by about 81 MiB. The startup
+  line `expert-helper ... nonrecord=` reports the measured HIP non-record total and the prefill
+  share; `prebank=` is the HIP measurement before the record bank. `cuda=` and `mailbox=` are
+  separate panel and host-allocation sizes, not amounts to add to the HIP measurement.
 - **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
   P is resident; H runs remotely; T is read through mapped memory.
 - **Numerical profile.** Both cards store per-route contributions by one shared profile

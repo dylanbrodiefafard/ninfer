@@ -363,8 +363,8 @@ weights, that pool and the Program's activations and workspace. Primary-only sta
 1 GiB reserve for graphs and runtime (prefill streaming windows borrow cache slots). With the
 helper, the RTX 5090 uploads the configured graphs first and leaves 32 MiB of runtime slack
 before sizing its pinned expert pool, so more lanes or wider draft arms leave less expert cache;
-the R9700 has a separate 1 GiB reserve. Both modes also leave the VRAM that mapping pinned host
-memory takes, about 2 MiB per GiB of `--kv-ram-capacity` and of the per-lane checkpoint images
+the R9700 separately measures its non-record VRAM and adds 32 MiB for upload staging and 32 MiB
+of headroom. Both modes also leave the VRAM that mapping pinned host memory takes, about 2 MiB per GiB of `--kv-ram-capacity` and of the per-lane checkpoint images
 (and, with the helper, of the host-resident expert tail). `--kv-capacity-headroom` does not apply. On top of that,
 the pool lends the cache its unreserved pages in extents of 244 NVFP4 pages (15,616 tokens, 84 expert records) or 122 BF16 pages, and takes an extent back before a
 request maps its pages, so an `auto` pool sized for every lane's whole context costs the cache only

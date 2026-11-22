@@ -2195,7 +2195,9 @@ the graph bytes, the planned mappings and P. Upload failures from exhausted VRAM
 budgets fail startup with `StartupMemoryError`, with no reduced graph set or fallback. The
 primary-only Program retains its 1 GiB reserve with Forward planned before the cache and also
 plans the caller's region mappings (its whole host store is registered before it measures), and
-the R9700 retains its own 1 GiB non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
+the R9700 reserves its measured non-record allocations plus 32 MiB for upload staging and
+32 MiB of headroom. Its decode graphs and maximum prefill scratch are allocated before measuring
+that reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
 
 **Invariants for the target.**
 - Every page id is in exactly one state: KV-free, KV-mapped, or cache extent.

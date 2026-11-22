@@ -438,7 +438,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       helper_(options.expert_helper_pci
                   ? std::make_unique<ExpertHelper>(
-                        *options.expert_helper_pci, options.lanes, round_width(options),
+                        model, *options.expert_helper_pci, options.lanes, round_width(options),
                         helper_prefill_tokens(options), options.helper_pipeline, device.stream)
                   : nullptr),
       records_(helper_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
