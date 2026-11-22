@@ -922,7 +922,8 @@ curl http://127.0.0.1:8080/v1/models \
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
-| `--expert-route-profile PATH` | Flash-Next only: atomically overwrite decode/verify routed-set JSON at startup, every five minutes at a settled round boundary, and at clean shutdown; no restart accumulation | unset |
+| `--expert-route-profile PATH` | Flash-Next only: atomically refresh a per-start decode/verify routed-set snapshot beside `PATH`; previous starts are preserved | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round and request statistics as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
@@ -940,6 +941,8 @@ curl http://127.0.0.1:8080/v1/models \
 | `--greedy` | force exact argmax for all requests | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
 
+### Flash-Next traffic telemetry
+
 `--expert-route-profile PATH` records unique `(layer, expert)` jobs per packed decode or
 verification round, not token assignments; prefill is excluded and rejected proposals count.
 Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
@@ -952,10 +955,54 @@ Misses count only non-resident local records demanded on the NVIDIA primary; `mi
 that logical demand times each codec's record size. It excludes helper activation/partial
 exchange bytes and speculative staging of unused records, so it is not measured PCIe traffic.
 This is **not** the 5090-domain cache hit rate, whose denominator excludes helper-owned experts.
-JSON v1 fields and global count invariants are unchanged. Miss MB/round logs use decimal MB. The Program writes on its execution thread, replacing a same-directory `.tmp` file by
-rename. The directory must exist and one process must own the path. Idle time does not force
-a write until the next round; SIGKILL cannot save the final partial interval. Existing files
-are overwritten, not merged. The CLI accepts the same flag and format.
+The Program creates a private directory `PATH.<unix-seconds>-<unique>/` once per start; the
+parent directory must exist. It atomically publishes `routes.json` there at startup, then
+refreshes it every five minutes at a settled round
+boundary and at clean shutdown. Idle time does not force a write until the next round; SIGKILL
+cannot save the final partial interval. Neither `PATH` itself nor snapshots from earlier starts
+are replaced. For offline placement, sum one snapshot per start with `merge-routes` below.
+
+`--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
+text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch
+counters are scoped by a JSONL `session` record (`version: 1`) at every open. Each settled
+lane-round records:
+
+- `type: "round"`, request `id`, `batch`, compact batch size `c` and the Program's `helper`
+  placement flag (not the fraction of routes actually executed on the helper).
+- Executed `k`, verified `extent`, accepted draft prefix `accepted`, published total `published`,
+  and `full_walk` (the entire raw verified output was published). Truncation/cancellation must
+  not be interpreted as rejection.
+- `sampler` (0 greedy, 1 p-less, 2 filtered) and `top1`, one maximum probability from the
+  16-way Markov selector's actual proposal law per executed draft column, including columns
+  clipped by extent. Greedy proposal laws are one-hot; K0 has no confidence values.
+
+A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `sampler` and
+`temperature`, and `outcome` (0 completed, 1 cancelled, 2 failed). Per-round sampler can differ
+from the initial sampler on a retry. `drops` records contain a cumulative `count` per session.
+The writer publishes batches of settled records from a bounded 4,096-record queue on a host
+thread. If it cannot keep up, a whole batch (or a single request summary) is dropped, never
+waiting on file I/O in decode. The writer flushes periodically and drains at clean shutdown;
+this is not crash-durable. An interrupted write can leave a torn final line. A write error
+is reported to stderr and disables further output without stopping decode.
+
+Use a private directory and a separate regular file from other logs; only one live writer
+may open the path. New files are created with mode `0600` (existing permissions are unchanged).
+The file grows across runs. To archive/rotate it, stop serving cleanly before moving it.
+
+```sh
+analyzer=tools/debug/qwen3_8_flash_next/analyze_speculation_log.py
+python3 -I "$analyzer" analyze /path/to/speculation.jsonl
+python3 -I "$analyzer" merge-routes /path/to/expert-route-profile.json.*/routes.json > /path/to/combined-routes.json
+```
+
+The analyzer reports per-placement, per-batch hop acceptance and measured-cost fixed-arm,
+picker, and confidence-gate simulations for p-less. Cross-arm comparisons use matched-prefix
+proxies rather than ranking yields from different adaptive cohorts. Those proxies
+hold recorded draft paths fixed; changing K can alter both the proposal and the p-less block
+verifier's earlier decisions. They screen tuning candidates, not correctness or speed claims.
+Both diagnostics are available with the same flags in the CLI.
+
+### Scheduling and cache options
 
 Mixed prefill defaults to `--mixed-forward 4096 --mixed-forward-rounds 12
 --mixed-forward-min-tokens 4096`. Remaining uncached suffixes below 4,096 tokens finish

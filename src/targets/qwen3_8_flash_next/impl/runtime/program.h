@@ -23,6 +23,8 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include "runtime/speculation_log.h"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -57,6 +59,7 @@ struct ExpertRecords {
 struct ProgramOptions {
     std::filesystem::path ngram_table;
     std::filesystem::path expert_route_profile_path;
+    std::filesystem::path speculation_log_path;
     // Longest context one request may reach (prompt plus output), in [1,
     // ops::kQsaMaximumCapacity].
     std::int32_t context_tokens = 4096;
@@ -307,7 +310,13 @@ public:
                                                std::span<const std::int32_t> anchors,
                                                std::span<const std::uint32_t> output_limits,
                                                RoundLogprobs logprobs);
-    void resolve_round(std::span<const std::int32_t> counts);
+    void resolve_round(std::span<const std::int32_t> counts,
+                       std::span<const std::uint64_t> request_ids = {});
+
+    [[nodiscard]] SpeculationLog* speculation_log() const noexcept {
+        return speculation_log_.get();
+    }
+
     void flush_context(std::span<const Lane> lanes);
     [[nodiscard]] SpeculativeStats speculative_stats(Lane lane) const;
 
@@ -348,6 +357,8 @@ private:
     // Runs only under exclusive Program ownership after the round transaction has settled.
     // Forced writes serve startup and destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
+    void log_settled_round(std::span<const std::int32_t> counts,
+                           std::span<const std::uint64_t> request_ids) noexcept;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Destruction diagnostic: lifetime decode lookups by tier and the share mirrors moved from
     // the helper to the 5090. Synchronizes the stream; CUDA failures propagate.
@@ -397,6 +408,8 @@ private:
     SpeculativeOptions speculative_options_;
     std::optional<std::uint32_t> forced_adaptive_k_;
     std::filesystem::path expert_route_profile_path_;
+    std::unique_ptr<SpeculationLog> speculation_log_;
+    std::uint64_t logged_batch_                                  = 0;
     const std::chrono::steady_clock::time_point profile_started_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point profile_written_{};
 

@@ -13,8 +13,12 @@
 int main() {
     using namespace ninfer::targets::qwen3_8_flash_next;
     try {
-        const auto path = std::filesystem::temp_directory_path() /
+        const auto stem = std::filesystem::temp_directory_path() /
                           ("ninfer-route-profile-" + std::to_string(getpid()) + ".json");
+        const auto path = reserve_expert_route_profile(stem);
+        if (std::filesystem::exists(path)) {
+            throw std::runtime_error("route profile exposed an incomplete startup snapshot");
+        }
         ExpertRouteProfile profile;
         profile.decode_lookups.resize(48 * 512);
         profile.decode_lookups[511] = 9007199254740993ULL;
@@ -45,13 +49,25 @@ int main() {
             std::filesystem::exists(path.string() + ".tmp")) {
             throw std::runtime_error("route profile replacement was not complete");
         }
+        const auto restarted = reserve_expert_route_profile(stem);
+        write_expert_route_profile(restarted, profile, 0.5);
+        input.open(path);
+        const auto prior_start = nlohmann::json::parse(input);
+        input.close();
+        if (restarted == path || prior_start.at("uptime_s") != 13 ||
+            std::filesystem::exists(stem) || !std::filesystem::remove(restarted) ||
+            !std::filesystem::remove(restarted.parent_path())) {
+            throw std::runtime_error("route profile restart replaced the prior snapshot");
+        }
         bool rejected = false;
         profile.decode_lookups.clear();
         try {
             write_expert_route_profile(path, profile, 0);
         } catch (const std::invalid_argument&) { rejected = true; }
         if (!rejected) { throw std::runtime_error("route profile accepted an invalid shape"); }
-        if (!std::filesystem::remove(path)) { throw std::runtime_error("profile cleanup failed"); }
+        if (!std::filesystem::remove(path) || !std::filesystem::remove(path.parent_path())) {
+            throw std::runtime_error("profile cleanup failed");
+        }
         std::cout << "OK expert route profile JSON\n";
         return 0;
     } catch (const std::exception& error) {

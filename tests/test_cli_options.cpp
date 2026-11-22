@@ -26,6 +26,20 @@ ninfer::cli::Options parse(std::vector<std::string> arguments) {
 
 int main() {
     int failures = 0;
+    failures +=
+        check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--speculation-log", "spec.jsonl"})
+                      .speculation_log_path == "spec.jsonl",
+              "CLI lost the speculation log path");
+    for (const auto& tail : {std::vector<std::string>{}, std::vector<std::string>{""}}) {
+        bool rejected = false;
+        try {
+            std::vector<std::string> args{"ninfer", "model.ninfer", "--prompt", "hi",
+                                          "--speculation-log"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            (void)parse(std::move(args));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "CLI accepted an empty or missing speculation log path");
+    }
     failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_pci,
                       "CLI enabled an expert helper by default");
     failures += check(

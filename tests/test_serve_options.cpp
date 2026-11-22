@@ -35,6 +35,18 @@ ninfer::RequestOptions test_request_options(const GenerationRequest& request,
 int main() {
     int failures      = 0;
     bool mtp_rejected = false;
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--speculation-log", "spec.jsonl"})
+                              .speculation_log_path == "spec.jsonl",
+                      "server lost the speculation log path");
+    for (const auto& tail : {std::vector<std::string>{}, std::vector<std::string>{""}}) {
+        bool rejected = false;
+        try {
+            std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--speculation-log"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            (void)parse(std::move(args));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an empty or missing speculation log path");
+    }
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_helper_pci,
                       "server enabled an expert helper by default");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
