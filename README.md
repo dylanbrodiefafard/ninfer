@@ -342,9 +342,10 @@ cause. The dual-card container script sets both.
 Placement uses a compiled routing profile, not a runtime JSON sidecar. Startup copies original
 expert records without repacking, checks their bytes and a mailbox nonce, and fails rather than
 falling back if the selected device or exchange is unusable. Extra host memory includes two
-16 MiB upload buffers (released after upload) and up to about 34 MiB of exchange storage; helper
-VRAM is separate from the CUDA KV budget. Local and helper FP32 partials join before one BF16
-rounding, so cross-mode arithmetic need not be bitwise identical. Helper-enabled inference,
+16 MiB upload buffers (released after upload) and exchange storage sized to the prefill ring and
+decode packet capacities. Helper VRAM is separate from the CUDA KV budget. The helper rounds its
+FP32 sum to BF16 on export; the primary widens it for the FP32 join and rounds the sum to BF16
+before residual injection. Cross-mode arithmetic need not be bitwise identical. Helper-enabled inference,
 startup/lifecycle and end-to-end performance qualification are **pending**; no speedup or
 production-readiness claim is made. Ordinary Flash-Next measurements above are CUDA-only.
 

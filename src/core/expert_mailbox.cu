@@ -7,18 +7,18 @@
 namespace ninfer {
 namespace {
 constexpr std::uint32_t kCopyThreads = 256;
-// Each acquiring CTA copies up to four FP32 [2560] response columns: 2560 uint4 units, ten per
+// Each acquiring CTA copies up to four BF16 [2560] response columns: 1280 uint4 units, five per
 // thread, all loaded before any is stored.
 constexpr std::uint32_t kAcquireColumns      = 4;
-constexpr std::uint32_t kColumnUnits         = kExpertPartialBytes / 16;
+constexpr std::uint32_t kColumnUnits         = kExpertDecodeResultBytes / 16;
 constexpr std::uint32_t kAcquireUnitsPerLane = kAcquireColumns * kColumnUnits / kCopyThreads;
-static_assert(kExpertPartialBytes % 16 == 0 && kExpertActivationBytes % 16 == 0);
+static_assert(kExpertDecodeResultBytes % 16 == 0 && kExpertActivationBytes % 16 == 0);
 static_assert(kAcquireColumns * kColumnUnits == kAcquireUnitsPerLane * kCopyThreads);
 
 // One CTA of kCopyThreads copies `units` uint4 units: thread i owns units i + k * kCopyThreads.
 // Every batch issues its kBatch loads before any of their stores, so a latency-bound source
 // (mapped host memory, or VRAM feeding posted mapped stores) keeps kBatch x 4 KiB in flight per
-// CTA instead of the 4 KiB of a load-store loop. Shape products <= 96 * 10240 bytes.
+// CTA instead of the 4 KiB of a load-store loop. The decode response uses 5120 bytes per column.
 template <std::uint32_t kBatch>
 __device__ void copy_units(uint4* __restrict__ destination, const uint4* __restrict__ source,
                            std::uint32_t units) {

@@ -895,21 +895,21 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
 **Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
 (`kExpertMailboxMaxTokens`). Request DMA transfers all columns of each packet of at least 48
 columns (`kExpertMailboxDmaTokens`); smaller packets use mapped transfers. On the R9700, rounds
-above 48 columns take the helper Op's grouped route with the FP32 return
+above 48 columns take the helper Op's grouped route
 (`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent route); the grouped route has no
 completion signal, so a one-thread publish kernel follows its
 call and release-stores the staged round sequence, where the persistent route's Op publishes its
-own response. `moe_expert_partition`/`moe_expert_partial_join` admit T ≤ 96 (three warp ballots).
-Routing wide verify rounds through the both-card prefill ring was rejected: the ring returns BF16
-(a prefill-only implementation profile, whereas decode and verification stay FP32-joined; rounds
-above 48 columns do carry the grouped route's BF16-rounded per-route contributions into that FP32
-sum),
-serializes requests through a two-entry ring with host-enqueued copies, and would give one round
-two transports. One per-layer slot per round packet (a pipelined round's two lane halves use
+own response. `moe_expert_partition` and `hyper_connection_inject_joined` admit T ≤ 96.
+Both decode routes round the helper's FP32 sum to BF16 on export. The fused join widens the helper
+partial, adds the unrounded local FP32 sum, and rounds to BF16 before injection. Rounds above 48
+columns also use the grouped route's BF16-rounded per-route contributions in the FP32 sums.
+Routing wide verify rounds through the both-card prefill ring was rejected: it serializes requests
+through a two-entry ring with host-enqueued copies and would give one round two transports.
+One per-layer slot per round packet (a pipelined round's two lane halves use
 one ring each), the prequeued HIP graph per round shape (48 layer programs, or 96 for a pipelined
 round: [expert-helper §12](qwen3.8-flash-next-expert-helper.md#12-lane-split-pipelining-of-decode-and-verification-rounds))
-and the FP32 join remain the single verify design; prefill keeps its ring. The helper pipelines
-only rounds with at least seven active rows, verify width `W >= 3` (`K >= 2`), and
+and the fused BF16-response join remain the single verify design; prefill keeps its ring. The helper
+pipelines only rounds with at least seven active rows, verify width `W >= 3` (`K >= 2`), and
 `T = rows × W <= 48`. With the K3 ceiling the maximum round width remains T48 (C12).
 
 **Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch
@@ -1610,9 +1610,9 @@ books.
   (`kMoeFp32ContributionMaxTokens` in `ninfer/ops/moe_expert_record.h`, which the R9700 grouped
   route also follows, and whose boundary the helper contract asserts equal to the helper's
   persistent route). Decode and verification calls of at most 48 columns keep FP32 contributions;
-  verification rounds of 49 to 96 columns (K4..K7 chains) store BF16 contributions on both cards,
-  the grouped route's profile, so both partials of their FP32 join agree;
-  `moe_experts_local_partial` follows the same boundary. The
+  verification rounds of 49 to 96 columns (K4..K7 chains) use the grouped route's BF16
+  contributions on both cards; `moe_experts_local_partial` follows the same boundary. The helper's
+  FP32 sum is separately rounded to BF16 on export and widened for the FP32 join. The
   workspace's contribution region halves (0.92 GB at T = 16,384). Layer T = 1,024 / 4,096 /
   16,384: A16 906 / 2,554 / 9,383 -> 850 / 2,404 / 8,811 us (-6.2 / -5.9 / -6.1%), A8 862 / 1,989
   / 6,897 -> 805 / 1,762 / 6,302 us (-6.6 / -11.4 / -8.6%); decode suite T = 16 / 48 unchanged
@@ -2196,7 +2196,9 @@ the graph bytes, the planned mappings and P. Upload failures from exhausted VRAM
 budgets fail startup with `StartupMemoryError`, with no reduced graph set or fallback. The
 primary-only Program retains its 1 GiB reserve with Forward planned before the cache and also
 plans the caller's region mappings (its whole host store is registered before it measures), and
-the R9700 retains its own 1 GiB non-record reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
+the R9700 reserves its measured non-record allocations plus 32 MiB for upload staging and
+32 MiB of headroom. Its decode graphs and maximum prefill scratch are allocated before measuring
+that reserve. See [expert-helper placement](qwen3.8-flash-next-expert-helper.md#deterministic-algorithm).
 
 **Invariants for the target.**
 - Every page id is in exactly one state: KV-free, KV-mapped, or cache extent.

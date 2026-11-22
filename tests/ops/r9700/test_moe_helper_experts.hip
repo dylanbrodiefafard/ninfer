@@ -623,7 +623,7 @@ enum class TokenRule : std::uint8_t { Checked, Reported };
 struct Output {
     Profile profile;
     std::vector<std::uint32_t> fp32;
-    std::vector<std::uint32_t> bf16; // empty at decode extents
+    std::vector<std::uint32_t> bf16; // optional, expanded to FP32 bits
     test::ReductionCriterion criterion;
 };
 
@@ -886,23 +886,32 @@ int queued_calls(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
 // acquires the signal value while the call may still be draining and must then read exactly those
 // bits of y. The grouped route takes no signal; the mailbox publishes its response afterwards.
 int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store,
-                  ops::MoeHelperExpertsWorkspace& workspace, const BankState& bank, int tokens) {
-    const std::string label = "T" + std::to_string(tokens) + " y in mapped host memory";
-    const Inputs inputs     = make_inputs(bank, tokens, tokens, Routing::Skewed, 33U);
-    Run device(fixture, store, inputs);
-    Run mapped(fixture, store, inputs, OutputDtype::Fp32, Profile::A16, YMemory::MappedHost);
+                  ops::MoeHelperExpertsWorkspace& workspace, const BankState& bank, int tokens,
+                  OutputDtype dtype) {
+    const bool bf16 = dtype == OutputDtype::Bf16;
+    const std::string label =
+        "T" + std::to_string(tokens) + (bf16 ? " BF16" : " FP32") + " y in mapped host memory";
+    const Inputs inputs = make_inputs(bank, tokens, tokens, Routing::Skewed, 33U);
+    Run device(fixture, store, inputs, dtype);
+    Run mapped(fixture, store, inputs, dtype, Profile::A16, YMemory::MappedHost);
     device.set_bank(bank);
     mapped.set_bank(bank);
-    const std::vector<std::uint32_t> expected = mapped.invoke(workspace);
-    int failures                              = 0;
-    if (device.invoke(workspace) != expected) {
+    const auto expected = device.invoke(workspace);
+    const auto actual   = mapped.invoke(workspace);
+    int failures        = 0;
+    if (actual != expected) {
         std::cerr << label << ": y differs from the device-memory call\n";
         ++failures;
     }
+    Output output{Profile::A16, actual, {}, kCriterion};
+    if (bf16) {
+        Run unrounded(fixture, store, inputs, OutputDtype::Fp32);
+        unrounded.set_bank(bank);
+        output.fp32 = unrounded.invoke(workspace);
+        output.bf16 = actual;
+    }
     if (tokens > ops::kMoeHelperPersistentMaxTokens) {
-        std::vector<Output> outputs;
-        outputs.push_back(Output{Profile::A16, expected, {}, kCriterion});
-        return failures + verify(label, fixture, bank, inputs, outputs);
+        return failures + verify(label, fixture, bank, inputs, {std::move(output)});
     }
     constexpr std::uint64_t kSignal = 0x9e3779b97f4a7c15ULL;
     MappedHostArray<std::uint64_t> flag(1);
@@ -919,16 +928,14 @@ int mapped_output(const Fixture& fixture, const DeviceArray<std::uint8_t>& store
         signalled =
             std::atomic_ref<std::uint64_t>(*flag.host()).load(std::memory_order_acquire) == kSignal;
     }
-    const std::vector<std::uint32_t> observed = mapped.output();
+    const bool matches = signalled && mapped.output() == expected;
     hip_check(hipDeviceSynchronize(), "signalled moe_helper_experts");
-    if (!signalled || observed != expected) {
+    if (!matches) {
         std::cerr << label << ": completion signal " << (signalled ? "preceded y" : "missing")
                   << "\n";
         ++failures;
     }
-    std::vector<Output> outputs;
-    outputs.push_back(Output{Profile::A16, expected, {}, kCriterion});
-    return failures + verify(label, fixture, bank, inputs, outputs);
+    return failures + verify(label, fixture, bank, inputs, {std::move(output)});
 }
 
 // At prefill extents a token's row depends only on its own inputs: reversing the tokens' order
@@ -1195,7 +1202,6 @@ int run() {
             if (profile == Profile::A8 && !prefill) { continue; }
             Output output{profile, {}, {}, profile == Profile::A8 ? kA8Criterion : kCriterion};
             for (const auto dtype : {OutputDtype::Fp32, OutputDtype::Bf16}) {
-                if (dtype == OutputDtype::Bf16 && !prefill) { continue; }
                 Run run(*fixture, store, inputs, dtype, profile);
                 run.set_bank(*c.bank);
                 auto& bits = dtype == OutputDtype::Bf16 ? output.bf16 : output.fp32;
@@ -1213,7 +1219,9 @@ int run() {
     };
     for (const Case& c : cases) { check_case(c); }
 
-    failures += mapped_output(*fixture, store, workspace, wide, 16);
+    for (const auto dtype : {OutputDtype::Fp32, OutputDtype::Bf16}) {
+        failures += mapped_output(*fixture, store, workspace, wide, 16, dtype);
+    }
     {
         // The production helper's workspace for twelve requests of eight verify columns: the
         // persistent route below 49 tokens and the grouped route up to 96 (whose cases also run
@@ -1225,7 +1233,8 @@ int run() {
                     Routing::Mixed48, 37U, &verify});
         check_case(
             {"N70 of max 96", &wide, 70, ops::kMoeHelperMaxTokens, Routing::Skewed, 38U, &verify});
-        failures += mapped_output(*fixture, store, verify, wide, ops::kMoeHelperMaxTokens);
+        failures += mapped_output(*fixture, store, verify, wide, ops::kMoeHelperMaxTokens,
+                                  OutputDtype::Bf16);
     }
     for (const auto dtype : {OutputDtype::Fp32, OutputDtype::Bf16}) {
         failures += queued_calls(*fixture, store, prefill, wide, dtype);
@@ -1255,9 +1264,9 @@ int run() {
         args.max_tokens = ops::kMoeHelperExpertsMaxTokens + 1;
         ops::moe_helper_experts(args, prefill, nullptr);
     });
-    failures += expect_rejected("BF16 output on decode extent", [&] {
+    failures += expect_rejected("invalid output dtype", [&] {
         auto args         = valid.args();
-        args.output_dtype = OutputDtype::Bf16;
+        args.output_dtype = static_cast<OutputDtype>(255);
         ops::moe_helper_experts(args, workspace, nullptr);
     });
     failures += expect_rejected("workspace too small",

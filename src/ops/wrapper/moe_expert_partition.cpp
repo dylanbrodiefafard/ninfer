@@ -1,4 +1,4 @@
-// ninfer::ops - moe_expert_partition / moe_expert_partial_join wrappers: validate parameters and
+// ninfer::ops - expert partition and prefill Op wrappers: validate parameters and
 // dispatch to the launcher. Host-compiled; never includes the kernel code.
 #include "ninfer/ops/moe_expert_partition.h"
 
@@ -120,29 +120,6 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
         static_cast<std::uint32_t*>(compact_count.data),
         static_cast<std::uint16_t*>(compact_x.data), static_cast<std::int32_t*>(compact_ids.data),
         static_cast<float*>(compact_weights.data), tokens, stream);
-}
-
-void moe_expert_partial_join(const Tensor& partial, const Tensor& compact_map, const Tensor& helper,
-                             Tensor& y, cudaStream_t stream) {
-    constexpr const char* kOp   = "moe_expert_partial_join";
-    const std::int32_t tokens   = partial.ne[1];
-    const std::int32_t capacity = helper.ne[1];
-    require(tokens >= 1 && tokens <= kMoeHelperMaxTokens, kOp, "T must be in [1,96]");
-    require(is_tensor(partial, DType::FP32, kMoeHidden, tokens), kOp,
-            "partial must be aligned contiguous FP32 [2560,T]");
-    require(is_tensor(compact_map, DType::I32, tokens, 1), kOp,
-            "compact_map must be aligned contiguous I32 [T]");
-    require(capacity >= tokens && is_tensor(helper, DType::FP32, kMoeHidden, capacity), kOp,
-            "helper must be aligned contiguous FP32 [2560,C] with C >= T");
-    require(is_tensor(y, DType::BF16, kMoeHidden, tokens), kOp,
-            "y must be aligned contiguous BF16 [2560,T]");
-    for (const Tensor* input : {&partial, &compact_map, &helper}) {
-        require(!overlaps(y, *input), kOp, "y must be disjoint from every input");
-    }
-    detail::moe_expert_partial_join_launch(static_cast<const float*>(partial.data),
-                                           static_cast<const std::int32_t*>(compact_map.data),
-                                           static_cast<const float*>(helper.data), capacity,
-                                           static_cast<std::uint16_t*>(y.data), tokens, stream);
 }
 
 void moe_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weights,

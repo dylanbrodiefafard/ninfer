@@ -15,7 +15,7 @@ class LoadedModel;
 struct ExpertSlotPlan;
 
 struct ExpertHelperMemory {
-    std::size_t free_at_start_bytes = 0, reserve_bytes = kHelperReserveBytes;
+    std::size_t free_at_start_bytes = 0, reserve_bytes = 0;
     std::size_t record_bytes = 0, nonrecord_device_bytes = 0;
     // Of the non-record bytes, the prefill workspace and planes on the helper.
     std::size_t prefill_device_bytes = 0;
@@ -26,15 +26,17 @@ struct ExpertHelperMemory {
 // The 5090 panels of one decode ring's packets, all for the ring's packet capacity C: an unsplit
 // round uses the primary ring's, the halves of a pipelined round one ring each (first half on the
 // primary ring). Compact VRAM sources: partition writes compact_*, then core owns the guarded
-// mapped copy; the local and the landed remote FP32 partials feed the join.
+// mapped copy; the FP32 local partial and BF16 remote partial feed the join.
 struct ExpertRoundPanels {
     ExpertMailboxView mailbox;
     // U32[16]: the layer's routed local set of this ring's packet, P union T union the resident
     // mirrors, that moe_expert_partition writes and moe_experts_local_partial reads (stream ordered
     // per layer and half).
     std::uint32_t* routed_local;
+    // Whole-round FP32 sums in token order. The split ring reads its slice from the primary
+    // ring's panel instead, so its own local_partial is null.
     float* local_partial;
-    float* remote_partial;
+    ExpertDecodeResult* remote_partial;
     std::uint16_t* compact_x;
     std::int32_t* compact_ids;
     float* compact_weights;
@@ -59,10 +61,13 @@ struct ExpertHelperCudaView {
     // Indexed by ExpertDecodeRing; the split ring's panels exist only with HelperPipeline::Enabled
     // and at least one pipelined round shape.
     std::array<ExpertRoundPanels, 2> rounds;
-    // A pipelined round's routed ids I32 [10,C] over the round's C columns (null without a split
-    // ring): each half copies its layer's routes to its column offset, and the second half admits
-    // the whole round's routed set from them (Forward::moe), so the cache sees one call per layer.
+    // Pipelined round routes: I32 ids [10,C], FP32 weights [10,C], and FP32 shared scale [C]
+    // (null without a split ring). Each half writes its aligned slices in place; misaligned
+    // slices use aligned scratch and copy back. B admits the whole round's routed set once per
+    // layer and runs the combined local experts over both halves (Forward::moe).
     std::int32_t* round_ids;
+    float* round_weights;
+    float* round_shared_scale;
     // Layer-major U32[48,16] device bitsets. local_eligibility is P union T, the routes the 5090
     // always computes; admission_eligibility is the F3 records of T, the only records its cache
     // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped). The
@@ -94,8 +99,9 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
 // One immutable placement and one serialized round owner for this Program. Construct the link
 // before Forward captures its graphs; the addresses are final, but the graphs cannot run yet.
-// place allocates the HIP bank and the per-shape HIP graphs and publishes eligibility once the
-// primary fixed budget is known. The Program streams records to their destinations, then
+// Construction allocates the HIP scratch and captures its per-shape graphs so the helper can
+// measure non-record use before planning. place allocates the HIP record bank and publishes
+// eligibility once the primary fixed budget is known. The Program streams records, then
 // finish_upload licenses execution. round_width is the startup-fixed packed columns per request
 // of the widest round, in [1, kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft
 // ceiling, or 1 without speculation. CUDA/HIP stream owners and the LoadedModel outlive it.
@@ -106,11 +112,11 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
-    ExpertHelper(std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                 std::uint32_t prefill_tokens, HelperPipeline pipeline, void* cuda_stream);
-    // The placement place() makes for fixed_primary, without allocating: a deterministic function
-    // of the model's codecs, the compiled routing counts, fixed_primary and the helper's free VRAM
-    // at construction. The Program sizes the fixed pools with it before placing.
+    ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
+                 std::int32_t round_width, std::uint32_t prefill_tokens, HelperPipeline pipeline,
+                 void* cuda_stream);
+    // The placement place() makes for fixed_primary, without allocating device storage. The
+    // Program sizes the fixed pools with the same measured helper budget before placing.
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
                                              const ExpertSlotPlan& fixed_primary) const;
     // Called once, after capture and before uploading any records.

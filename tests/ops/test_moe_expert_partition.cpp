@@ -1,4 +1,4 @@
-// moe_expert_partition and moe_expert_partial_join against exact oracles written from their
+// Expert partitioning and its joined residual injection against exact oracles written from their
 // contracts (ninfer/ops/moe_expert_partition.h).
 //
 // The partition is an exact selection and copy: routed_local, compact_map, the count, every
@@ -12,6 +12,7 @@
 // include round-half ties in both directions and signed zeros.
 #include "core/device.h"
 #include "ninfer/ops/moe_expert_cache.h"
+#include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_expert_partition.h"
 #include "ninfer/ops/moe_expert_record.h"
 #include "ops/op_tester.h"
@@ -348,12 +349,14 @@ std::uint32_t to_bits(float value) {
 // The join contract on the host: one FP32 addition, then BF16 round-to-nearest-even.
 std::vector<std::uint16_t> oracle_join(const std::vector<float>& partial,
                                        const std::vector<std::int32_t>& map,
-                                       const std::vector<float>& helper) {
+                                       const std::vector<std::uint16_t>& helper) {
     std::vector<std::uint16_t> y(partial.size());
     for (std::size_t t = 0; t < map.size(); ++t) {
         for (std::size_t c = 0; c < kHidden; ++c) {
             float sum = partial[t * kHidden + c];
-            if (map[t] >= 0) { sum = sum + helper[static_cast<std::size_t>(map[t]) * kHidden + c]; }
+            if (map[t] >= 0) {
+                sum += bf16_to_f32(helper[static_cast<std::size_t>(map[t]) * kHidden + c]);
+            }
             y[t * kHidden + c] = f32_to_bf16(sum);
         }
     }
@@ -367,7 +370,7 @@ std::vector<std::uint16_t> oracle_join(const std::vector<float>& partial,
 // distinct columns in a shuffled order, which the contract allows.
 int join_case(int tokens, double participating, std::uint32_t seed, cudaStream_t stream) {
     std::mt19937 rng(seed);
-    const std::string label = "moe_expert_partial_join T=" + std::to_string(tokens) +
+    const std::string label = "joined injection T=" + std::to_string(tokens) +
                               " participating=" + std::to_string(participating);
     const auto extent       = static_cast<std::size_t>(tokens);
     std::uniform_real_distribution<double> unit(0.0, 1.0);
@@ -381,9 +384,9 @@ int join_case(int tokens, double participating, std::uint32_t seed, cudaStream_t
     for (std::size_t i = 0; i < order.size(); ++i) {
         map[static_cast<std::size_t>(order[i])] = static_cast<std::int32_t>(i);
     }
-    // Unused columns at and above N are NaN; a read of one shows in the output.
-    std::vector<float> helper(std::size_t{kCapacity} * kHidden,
-                              std::numeric_limits<float>::quiet_NaN());
+    // Model the BF16 wire representation. The exact join oracle consumes these represented
+    // values; unused columns hold BF16 NaNs so accidental reads show in the output.
+    std::vector<std::uint16_t> helper(std::size_t{kCapacity} * kHidden, 0x7fc0U);
     std::vector<float> partial(extent * kHidden);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::uniform_int_distribution<std::uint32_t> low(0, 0xffff);
@@ -405,25 +408,61 @@ int join_case(int tokens, double participating, std::uint32_t seed, cudaStream_t
                 p = (low(rng) & 1U) != 0 ? -0.0F : 0.0F;
                 h = (low(rng) & 1U) != 0 ? -0.0F : 0.0F;
             }
+            if (c == 0) { p = h = -0.0F; }
             partial[t * kHidden + c] = p;
-            if (column >= 0) { helper[static_cast<std::size_t>(column) * kHidden + c] = h; }
+            if (column >= 0) {
+                helper[static_cast<std::size_t>(column) * kHidden + c] = f32_to_bf16(h);
+            }
         }
     }
     const DeviceBuffer partial_device = to_device(partial);
     const DeviceBuffer map_device     = to_device(map);
     const DeviceBuffer helper_device  = to_device(helper);
-    GuardedDeviceBuffer y(extent * kHidden * 2);
+    constexpr auto streams            = ops::kHyperConnectionStreams;
+    const auto words                  = extent * kHidden * streams;
+    std::vector<std::uint16_t> residual(words);
+    for (auto& bits : residual) { bits = f32_to_bf16(normal(rng)); }
+    std::vector<float> scales(extent * streams);
+    const auto joined = oracle_join(partial, map, helper);
+    std::vector<std::uint16_t> expected(words);
+    for (std::size_t t = 0; t < extent; ++t) {
+        for (int i = 0; i < streams; ++i) {
+            const auto s = t * streams + static_cast<std::size_t>(i);
+            scales[s] = 0.25F * static_cast<float>(i + 1) + 0.125F * static_cast<float>(unit(rng));
+            for (std::size_t c = 0; c < kHidden; ++c) {
+                const auto j = s * kHidden + c;
+                // A negative-zero residual makes the join's negative zero observable.
+                if (c == 0) { residual[j] = 0x8000U; }
+                expected[j] = f32_to_bf16(std::fma(scales[s], bf16_to_f32(joined[t * kHidden + c]),
+                                                   bf16_to_f32(residual[j])));
+            }
+        }
+    }
+    const auto r     = to_device(residual);
+    const auto scale = to_device(scales);
+    GuardedDeviceBuffer y(words * sizeof(std::uint16_t));
     y.fill(0xff);
     const Tensor partial_view(partial_device.p, DType::FP32, {kHidden, tokens});
     const Tensor map_view(map_device.p, DType::I32, {tokens});
-    const Tensor helper_view(helper_device.p, DType::FP32, {kHidden, kCapacity});
-    Tensor y_view(y.data(), DType::BF16, {kHidden, tokens});
-    ops::moe_expert_partial_join(partial_view, map_view, helper_view, y_view, stream);
+    const Tensor helper_view(helper_device.p, DType::BF16, {kHidden, kCapacity});
+    const Tensor scale_view(scale.p, DType::FP32, {streams, tokens});
+    Tensor y_view(y.data(), DType::BF16, {kHidden, streams, tokens});
+    ops::hyper_connection_inject_joined(Tensor(r.p, DType::BF16, {kHidden, streams, tokens}),
+                                        partial_view, map_view, helper_view, scale_view, y_view,
+                                        stream);
     cuda_synchronize(stream);
     int failures =
-        verify_exact(label.c_str(), from_device<std::uint16_t>(y.data(), extent * kHidden),
-                     oracle_join(partial, map, helper));
+        verify_exact(label.c_str(), from_device<std::uint16_t>(y.data(), words), expected);
     failures += y.verify_guards(label + " y");
+
+    CUDA_CHECK(cudaMemcpyAsync(y.data(), residual.data(), words * sizeof(std::uint16_t),
+                               cudaMemcpyHostToDevice, stream));
+    ops::hyper_connection_inject_joined(y_view, partial_view, map_view, helper_view, scale_view,
+                                        y_view, stream);
+    cuda_synchronize(stream);
+    failures += verify_exact((label + " in-place").c_str(),
+                             from_device<std::uint16_t>(y.data(), words), expected);
+    failures += y.verify_guards(label + " in-place y");
     return failures;
 }
 
@@ -517,35 +556,33 @@ int prefill_join_case(int tokens, std::uint32_t seed, cudaStream_t stream) {
 // Validation rejects these calls before any device access, so the views only need valid
 // addresses.
 int invalid_argument_cases() {
-    DeviceBuffer buffer(std::size_t{kCapacity + 1} * kHidden * 4);
-    DeviceBuffer partial(std::size_t{kCapacity + 1} * kHidden * 4);
-    DeviceBuffer map(std::size_t{kCapacity + 1} * 4);
-    int failures = 0;
-    failures += expect_invalid_argument(
-        [&] {
-            Tensor y(buffer.p, DType::BF16, {kHidden, 4});
-            ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, 4}),
-                                         Tensor(map.p, DType::I32, {4}),
-                                         Tensor(buffer.p, DType::FP32, {kHidden, 4}), y, nullptr);
-        },
-        "moe_expert_partial_join accepted y aliasing helper");
-    failures += expect_invalid_argument(
-        [&] {
-            Tensor y(buffer.p, DType::BF16, {kHidden, 4});
-            ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, 4}),
-                                         Tensor(map.p, DType::I32, {4}),
-                                         Tensor(partial.p, DType::FP32, {kHidden, 3}), y, nullptr);
-        },
-        "moe_expert_partial_join accepted a helper narrower than T");
-    failures += expect_invalid_argument(
-        [&] {
-            Tensor y(buffer.p, DType::BF16, {kHidden, kCapacity + 1});
-            ops::moe_expert_partial_join(Tensor(partial.p, DType::FP32, {kHidden, kCapacity + 1}),
-                                         Tensor(map.p, DType::I32, {kCapacity + 1}),
-                                         Tensor(partial.p, DType::FP32, {kHidden, kCapacity + 1}),
-                                         y, nullptr);
-        },
-        "moe_expert_partial_join accepted T=97");
+    constexpr auto streams = ops::kHyperConnectionStreams;
+    const auto call = [](int tokens, int remote_columns, bool alias_remote, bool offset_output,
+                         DType remote_dtype = DType::BF16) {
+        const auto extent = static_cast<std::size_t>(tokens);
+        DeviceBuffer buffer(extent * kHidden * streams * 2 + 16);
+        DeviceBuffer partial(extent * kHidden * sizeof(float));
+        DeviceBuffer remote(extent * kHidden * sizeof(float));
+        DeviceBuffer map(extent * sizeof(std::int32_t));
+        DeviceBuffer scale(extent * streams * sizeof(float));
+        Tensor y(static_cast<std::byte*>(buffer.p) + (offset_output ? 16 : 0), DType::BF16,
+                 {kHidden, streams, tokens});
+        ops::hyper_connection_inject_joined(
+            Tensor(buffer.p, DType::BF16, {kHidden, streams, tokens}),
+            Tensor(partial.p, DType::FP32, {kHidden, tokens}), Tensor(map.p, DType::I32, {tokens}),
+            Tensor(alias_remote ? buffer.p : remote.p, remote_dtype, {kHidden, remote_columns}),
+            Tensor(scale.p, DType::FP32, {streams, tokens}), y, nullptr);
+    };
+    int failures = expect_invalid_argument([&] { call(4, 4, true, false); },
+                                           "joined inject accepted y aliasing helper");
+    failures += expect_invalid_argument([&] { call(4, 3, false, false); },
+                                        "joined inject accepted a helper narrower than T");
+    failures += expect_invalid_argument([&] { call(kCapacity + 1, kCapacity + 1, false, false); },
+                                        "joined inject accepted T=97");
+    failures += expect_invalid_argument([&] { call(4, 4, false, true); },
+                                        "joined inject accepted partial residual overlap");
+    failures += expect_invalid_argument([&] { call(4, 4, false, false, DType::FP32); },
+                                        "joined inject accepted FP32 helper data");
     return failures;
 }
 
@@ -590,7 +627,7 @@ int main(int argc, char** argv) {
                 }
                 failures += prefill_join_case(tokens, seed++, stream);
             }
-            for (const int tokens : {1, 4, 20, 48, 96}) {
+            for (const int tokens : {1, 4, 6, 12, 16, 18, 20, 24, 36, 48, 49, 96}) {
                 for (const double participating : {0.0, 0.5, 1.0}) {
                     failures += join_case(tokens, participating, seed++, stream);
                 }

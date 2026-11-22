@@ -23,6 +23,12 @@ namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
+// Placement can still add the uploader's checksum/event state, optional mirror registration and
+// allocator rounding. After startup, the 4096-column prefill and C12 decode reused the measured
+// allocations (sub-MiB VRAM variation). Leave 32 MiB for those late costs, besides upload staging.
+constexpr std::size_t kHelperHeadroomBytes      = std::size_t{32} << 20;
+constexpr std::size_t kHelperUploadReserveBytes = 2 * kHelperUploadStagingBytes;
+
 // Each mirror readback has its own deadline, as long as the mailbox's decode-round deadline
 // (ExpertMailbox::begin). Discarding a reservation does not change that deadline.
 constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
@@ -33,15 +39,20 @@ constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
 constexpr std::size_t kHalfRowEntries = kMaxLanes;
 
 // One ring's ExpertRoundPanels for `capacity` packet columns, in allocation order; `split` adds
-// the pipelined halves' write scales and round inputs. Each allocation is 256-byte aligned.
+// the pipelined halves' write scales and round inputs. Only the primary ring owns a local
+// partial, large enough for the whole round. Each allocation is 256-byte aligned.
 template <class Allocate>
-ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, bool split, Allocate&& allocate) {
+ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, ExpertDecodeRing ring, bool split,
+                                        Allocate&& allocate) {
     const std::size_t c = capacity;
     ExpertRoundPanels panels{};
     panels.routed_local =
         static_cast<std::uint32_t*>(allocate(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)));
-    panels.local_partial   = static_cast<float*>(allocate(c * kExpertPartialBytes));
-    panels.remote_partial  = static_cast<float*>(allocate(c * kExpertPartialBytes));
+    if (ring == ExpertDecodeRing::Primary) {
+        panels.local_partial = static_cast<float*>(allocate(c * kExpertPartialBytes));
+    }
+    panels.remote_partial =
+        static_cast<ExpertDecodeResult*>(allocate(c * kExpertDecodeResultBytes));
     panels.compact_x       = static_cast<std::uint16_t*>(allocate(c * kExpertActivationBytes));
     panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * (kExpertMetadataBytes / 2)));
     panels.compact_weights = static_cast<float*>(allocate(c * (kExpertMetadataBytes / 2)));
@@ -60,12 +71,13 @@ ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, bool split, Allo
     return panels;
 }
 
-std::size_t round_panel_bytes(std::uint32_t capacity, bool split) {
+std::size_t round_panel_bytes(std::uint32_t capacity, ExpertDecodeRing ring, bool split) {
     std::size_t bytes = 0;
-    static_cast<void>(allocate_round_panels(capacity, split, [&bytes](std::size_t n) -> void* {
-        bytes += aligned(n);
-        return nullptr;
-    }));
+    static_cast<void>(
+        allocate_round_panels(capacity, ring, split, [&bytes](std::size_t n) -> void* {
+            bytes += aligned(n);
+            return nullptr;
+        }));
     return bytes;
 }
 
@@ -102,6 +114,7 @@ struct ExpertHelper::Impl {
     ExpertMailbox mailbox;
     ExpertHelperCudaView cuda{};
     ExpertHelperMemory memory;
+    std::size_t prepared_bytes = 0;
     std::unique_ptr<ExpertHelperExecution> execution;
     // Requests the active prefill round declared; its watchdog completes on the last of them.
     std::uint32_t prefill_requests = 0;
@@ -183,8 +196,9 @@ struct ExpertHelper::Impl {
         }
     }
 
-    Impl(std::string_view pci, std::int32_t lane_count, std::int32_t width,
-         std::uint32_t prefill_tokens, HelperPipeline round_pipeline, void* cuda_stream)
+    Impl(const LoadedModel& model, std::string_view pci, std::int32_t lane_count,
+         std::int32_t width, std::uint32_t prefill_tokens, HelperPipeline round_pipeline,
+         void* cuda_stream)
         : device(pci), initial(device.info()), cuda_queue(cuda_stream), pipeline(round_pipeline),
           split_tokens(ExpertHelper::split_capacity(round_pipeline, lane_count, width)),
           lanes(lane_count), round_width(width),
@@ -196,14 +210,17 @@ struct ExpertHelper::Impl {
         const auto allocate = [this](std::size_t bytes) {
             return cuda_storage.alloc_bytes(bytes).data;
         };
-        const bool split       = split_tokens != 0;
-        cuda.rounds[0]         = allocate_round_panels(max_t, split, allocate);
+        const bool split = split_tokens != 0;
+        cuda.rounds[0]   = allocate_round_panels(max_t, ExpertDecodeRing::Primary, split, allocate);
         cuda.rounds[0].mailbox = mailbox.cuda_view(ExpertDecodeRing::Primary);
         if (split) {
-            cuda.rounds[1]         = allocate_round_panels(split_tokens, true, allocate);
+            cuda.rounds[1] =
+                allocate_round_panels(split_tokens, ExpertDecodeRing::Split, true, allocate);
             cuda.rounds[1].mailbox = mailbox.cuda_view(ExpertDecodeRing::Split);
-            cuda.round_ids         = static_cast<std::int32_t*>(
-                cuda_storage.alloc_bytes(max_t * (kExpertMetadataBytes / 2)).data);
+            cuda.round_ids =
+                static_cast<std::int32_t*>(allocate(max_t * (kExpertMetadataBytes / 2)));
+            cuda.round_weights = static_cast<float*>(allocate(max_t * (kExpertMetadataBytes / 2)));
+            cuda.round_shared_scale = static_cast<float*>(allocate(max_t * sizeof(float)));
         }
         const auto eligibility =
             cuda_storage.alloc_bytes(kLayers * ops::kMoeExpertMaskWords * sizeof(std::uint32_t));
@@ -232,12 +249,36 @@ struct ExpertHelper::Impl {
                                    static_cast<cudaStream_t>(cuda_stream)));
         CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream)));
         qualify_expert_mailbox(mailbox, cuda_queue, stream);
+
+        // Graphs capture the stable address and scale tables, not their contents. They cannot
+        // execute until the bank's records and metadata are uploaded.
+        constexpr std::size_t entries = kLayers * 512;
+        table.emplace(entries * sizeof(std::uint64_t));
+        scales.emplace(entries * 3 * sizeof(float));
+        std::array<ExpertHelperBank, kLayers> banks{};
+        for (std::size_t l = 0; l < banks.size(); ++l) {
+            banks[l] = {.records       = static_cast<const std::uint64_t*>(table->data()) + l * 512,
+                        .matrix_scales = static_cast<const float*>(scales->data()) + l * 512 * 3,
+                        .f3_books      = model.view().layers[l].experts.f3_books};
+        }
+        execution = std::make_unique<ExpertHelperExecution>(
+            mailbox.hip_view(ExpertDecodeRing::Primary),
+            split ? std::optional<ExpertMailboxView>(mailbox.hip_view(ExpertDecodeRing::Split))
+                  : std::nullopt,
+            mailbox.hip_prefill_view(), banks, lanes, round_width, pipeline, stream);
+        prepared_bytes       = used_helper_bytes();
+        memory.reserve_bytes = prepared_bytes + kHelperHeadroomBytes + kHelperUploadReserveBytes;
+    }
+
+    [[nodiscard]] std::size_t used_helper_bytes() const {
+        const auto free = device.info().free_bytes;
+        return initial.free_bytes > free ? initial.free_bytes - free : 0;
     }
 
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
                                              const ExpertSlotPlan& fixed) const {
         return plan_expert_helper(codec_map(model.expert_records()), kExpertHelperCalibCounts,
-                                  fixed.slots, initial.free_bytes);
+                                  fixed.slots, initial.free_bytes, memory.reserve_bytes);
     }
 
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
@@ -245,14 +286,11 @@ struct ExpertHelper::Impl {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
         const auto max_t          = ExpertHelper::round_capacity(lanes, round_width);
         const auto prefill_tokens = cuda.prefill_tokens;
-        const bool split          = split_tokens != 0;
         const auto cuda_stream    = static_cast<cudaStream_t>(cuda_queue);
         const auto codecs         = codec_map(model.expert_records());
         placement                 = plan(model, fixed);
         primary                   = fixed;
         records.emplace(placement.helper_bytes[0] + placement.helper_bytes[1]);
-        table.emplace(codecs.size() * sizeof(std::uint64_t));
-        scales.emplace(codecs.size() * 3 * sizeof(float));
         CUDA_CHECK(cudaMemcpyAsync(const_cast<std::uint32_t*>(cuda.local_eligibility),
                                    placement.local_eligibility.data(),
                                    placement.local_eligibility.size() * sizeof(std::uint32_t),
@@ -286,14 +324,10 @@ struct ExpertHelper::Impl {
         uploader = std::make_unique<ExpertHelperUploader>(*records, stream,
                                                           static_cast<std::size_t>(owned));
         std::vector<float> matrix_scales(48 * 512 * 3);
-        std::array<ExpertHelperBank, 48> banks{};
-        for (std::size_t l = 0; l < 48; ++l) {
+        for (std::size_t l = 0; l < kLayers; ++l) {
             const auto& source = model.view().layers[l].experts;
             CUDA_CHECK(cudaMemcpy(matrix_scales.data() + l * 512 * 3, source.matrix_scales.data,
                                   512 * 3 * sizeof(float), cudaMemcpyDeviceToHost));
-            banks[l] = {.records       = static_cast<const std::uint64_t*>(table->data()) + l * 512,
-                        .matrix_scales = static_cast<const float*>(scales->data()) + l * 512 * 3,
-                        .f3_books      = source.f3_books};
         }
         // Metadata is small, exact and kept alive through stream completion, including unwinds.
         std::vector<std::uint64_t> check_table(addresses.size());
@@ -314,23 +348,19 @@ struct ExpertHelper::Impl {
             } catch (...) { std::terminate(); }
             throw;
         }
-        execution = std::make_unique<ExpertHelperExecution>(
-            mailbox.hip_view(ExpertDecodeRing::Primary),
-            split ? std::optional<ExpertMailboxView>(mailbox.hip_view(ExpertDecodeRing::Split))
-                  : std::nullopt,
-            mailbox.hip_prefill_view(), banks, lanes, round_width, pipeline, stream);
         if (primary_flex_slots != 0 && placement.mirror_count != 0) {
             mirror_staging = std::make_unique<MirrorStaging>();
         }
-        const auto after = device.info();
-        const auto used =
-            initial.free_bytes > after.free_bytes ? initial.free_bytes - after.free_bytes : 0;
+        const auto used       = used_helper_bytes();
         const auto nonrecords = used > records->size() ? used - records->size() : 0;
-        if (nonrecords > kHelperReserveBytes - 2 * kHelperUploadStagingBytes) {
-            throw HipError("expert helper non-record allocations exceed 1 GiB reserve");
+        const auto allowed    = memory.reserve_bytes - kHelperUploadReserveBytes;
+        if (nonrecords > allowed) {
+            throw HipError("expert helper non-record allocations exceed reserve: " +
+                           std::to_string(nonrecords) + " bytes used, " + std::to_string(allowed) +
+                           " bytes allowed before upload staging");
         }
         memory = {.free_at_start_bytes    = initial.free_bytes,
-                  .reserve_bytes          = kHelperReserveBytes,
+                  .reserve_bytes          = memory.reserve_bytes,
                   .record_bytes           = records->size(),
                   .nonrecord_device_bytes = nonrecords,
                   .prefill_device_bytes   = execution->prefill_device_bytes(),
@@ -341,14 +371,13 @@ struct ExpertHelper::Impl {
             stderr,
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
             "nonrecord=%zu (prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
-            "decode-max=%u split-max=%u transport=decode:T1-%u:mapped,T%u-:DMA "
-            "prefill:%u-token DMA ring nonce=ok\n",
+            "prebank=%zu decode-max=%u split-max=%u transport=decode:T1-%u:mapped,T%u-:DMA "
+            "response=BF16 prefill:%u-token DMA ring nonce=ok\n",
             initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
-            initial.runtime_version, initial.free_bytes, kHelperReserveBytes, used, records->size(),
-            nonrecords, memory.prefill_device_bytes,
-            kHelperReserveBytes - 2 * kHelperUploadStagingBytes, memory.cuda_device_bytes,
-            mailbox.bytes(), max_t, split_tokens, kExpertMailboxDmaTokens - 1,
-            kExpertMailboxDmaTokens, prefill_tokens);
+            initial.runtime_version, initial.free_bytes, memory.reserve_bytes, used,
+            records->size(), nonrecords, memory.prefill_device_bytes, allowed,
+            memory.cuda_device_bytes, mailbox.bytes(), prepared_bytes, max_t, split_tokens,
+            kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens, prefill_tokens);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
         // slots; the F3 records of T are admitted into the flex slots, and the F3 records of H
         // (the mirror domain) can compete with the tail for cache-held flex slots.
@@ -381,10 +410,11 @@ struct ExpertHelper::Impl {
     }
 };
 
-ExpertHelper::ExpertHelper(std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                           std::uint32_t prefill_tokens, HelperPipeline pipeline, void* cuda_stream)
-    : impl_(
-          std::make_unique<Impl>(pci, lanes, round_width, prefill_tokens, pipeline, cuda_stream)) {}
+ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
+                           std::int32_t round_width, std::uint32_t prefill_tokens,
+                           HelperPipeline pipeline, void* cuda_stream)
+    : impl_(std::make_unique<Impl>(model, pci, lanes, round_width, prefill_tokens, pipeline,
+                                   cuda_stream)) {}
 
 ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
                                          const ExpertSlotPlan& fixed_primary) const {
@@ -439,9 +469,10 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint3
     }
     const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
     const bool split          = split_tokens != 0;
-    return round_panel_bytes(max_tokens, split) +
-           (split ? round_panel_bytes(split_tokens, true) +
-                        aligned(std::size_t{max_tokens} * (kExpertMetadataBytes / 2))
+    return round_panel_bytes(max_tokens, ExpertDecodeRing::Primary, split) +
+           (split ? round_panel_bytes(split_tokens, ExpertDecodeRing::Split, true) +
+                        2 * aligned(std::size_t{max_tokens} * (kExpertMetadataBytes / 2)) +
+                        aligned(std::size_t{max_tokens} * sizeof(float))
                   : 0) +
            2 * aligned(48 * 16 * sizeof(std::uint32_t)) +
            aligned(prefill * (kExpertActivationBytes / 2)) +

@@ -72,7 +72,7 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream, const Hip
 // columns follow from the ingress line and the view's ring (expert_packet_tokens), and a ring
 // without a packet this round publishes a Failed header. Acquire spreads the response copy over
 // ceil(capacity / 4) CTAs of four columns, each acquiring the sequence before it reads; it skips
-// N=0 without polling/reading a response.
+// N=0 without polling/reading a response. Both aliases and `partial` hold BF16 bits.
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
                                  const void* ids, const void* weights, const std::uint32_t* count,
                                  void* stream);

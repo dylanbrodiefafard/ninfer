@@ -95,7 +95,7 @@ __device__ void copy_units(uint4* __restrict__ destination, const uint4* __restr
 
 // uint4 units cover the aligned prefix; the final two I32/FP32 metadata elements of an odd
 // compact count (40 N bytes) use scalar copies. Bases are 16-byte aligned; shape products
-// <= 96 * 10240 bytes.
+// <= 96 * 5120 bytes.
 __device__ void copy_bytes(void* destination, const void* source, std::uint32_t bytes) {
     copy_units<16>(static_cast<uint4*>(destination), static_cast<const uint4*>(source), bytes / 16);
     auto* tail_dst       = static_cast<std::uint32_t*>(destination);
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(kCopyThreads)
 __global__ void __launch_bounds__(kCopyThreads)
     store_partial(ExpertMailboxView view, std::uint32_t layer, const void* partial,
                   const std::uint32_t* count, const std::uint64_t* publication) {
-    copy_bytes(view.slots[layer].partial, partial, *count * kExpertPartialBytes);
+    copy_bytes(view.slots[layer].partial, partial, *count * kExpertDecodeResultBytes);
     __syncthreads();
     if (threadIdx.x == 0) {
         __hip_atomic_store(&view.slots[layer].response->sequence, *publication, __ATOMIC_RELEASE,

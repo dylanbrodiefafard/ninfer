@@ -7,8 +7,9 @@ placement, load and mirror contracts.
 ## 1. Selected design and evidence
 
 One optional gfx1201 R9700 owns an immutable, exclusive **decode-resident** subset of routed
-experts. It consumes the artifact's original F3G32/E2M1G16 records and returns one FP32 weighted
-partial per participating decode/verification token. The 5090 retains the router, shared expert,
+experts. It consumes the artifact's original F3G32/E2M1G16 records and returns one weighted
+partial per participating decode/verification token, accumulated in FP32 and written as BF16.
+The 5090 retains the router, shared expert,
 all non-MoE work, remaining expert cache/misses, proposal network and sampler. No CPU expert
 execution, peer access, requantization, runtime repacking, ownership swaps or new Engine
 scheduler. Prefill also runs the helper-owned records on the R9700, through its own DMA ring and
@@ -127,16 +128,22 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    graph allocation failure, an impossible fixed-cache budget or a registration that takes more
    VRAM than its planned mapping raises `StartupMemoryError`.
    The flex F3 addresses are still `extents_.flex_addresses()`; they are not guaranteed capacity
-   when KV is fully reserved. No part of the 5090 budget changes the helper's 1 GiB reserve.
+   when KV is fully reserved. The helper measures its reserve independently of the 5090 budget.
 2. Use the existing 11% NVFP4 split to define a primary hot core P: for each codec take its F
    highest-count `(layer,expert)` pairs, ties by lower layer-major index, including zero-count
    pairs if necessary. Counts are global across layers, not equal per-layer quotas. Defining P
    from fixed capacity is intentionally conservative: `auto = C × max_context`, explicit KV,
    concurrency, DFlash workspace and helper overhead all influence it through real planning.
-3. On the R9700 reserve **1 GiB** for runtime, Op scratch, staging and margin. Its record budget
-   H is actual free VRAM minus that reserve, rounded down to 256 bytes. Fail if the measured
-   non-record requirements exceed the reserve; never borrow primary KV capacity to cover them.
-   For a free 32 GiB card, H is at most 31 GiB = 33.286 GB, not 31 decimal GB.
+3. Before planning the R9700 record bank, allocate its mailbox, decode and prefill scratch and
+   bank metadata, and instantiate its graphs for the configured shapes. The graphs capture stable
+   metadata addresses; their contents and the records are filled before any replay. The reserve
+   is the measured drop in HIP free VRAM for those allocations, plus **32 MiB** for the two
+   upload staging buffers and **32 MiB** of headroom for later registrations, checksum state,
+   allocator granularity and runtime growth. Its record budget H is initial free VRAM minus that
+   reserve, rounded down to 256 bytes. After the bank and remaining startup resources are
+   allocated, remeasure non-record use (the drop in HIP free VRAM minus record bytes). Fail
+   startup if this exceeds the reserve less the upload staging allowance; never borrow primary
+   KV capacity to cover it.
 4. If the complement of P fits H, put **all of that complement** on the helper; leave spare
    helper memory unused. Do not move extra primary-hot experts merely to fill the card.
    Otherwise take pairs outside P in descending `count / record_bytes`, stable layer-major
@@ -169,8 +176,8 @@ helper keeps the master, so dropping a mirror never needs the helper.
 
 ### Capacity and hit-rate estimate
 
-There are **50.2891 GB** of routed record bytes. With H = 31 GiB, only **17.0031 GB** must remain
-on the primary, before slot-granularity loss. Thus this is potentially full two-card residency,
+There are **50.2891 GB** of routed record bytes. In the example H = 31 GiB, only **17.0031 GB**
+must remain on the primary, before slot-granularity loss. Actual H is measured at startup. Thus this is potentially full two-card residency,
 not simply a fractional improvement to the old hit rate. These are capacity examples, **not
 claims that the historical reported budgets are all fixed rather than fixed+flex**:
 
@@ -244,24 +251,24 @@ mathematics in the target:
    helper; helper-mode prefill uses `moe_experts_local_partial` and the BF16-return join of §11.2.
 3. **Helper branch.** HIP acquires the header, imports BF16 compact activations and metadata,
    groups its active assignments by expert, runs the separately qualified expert Op, and forms
-   FP32 `[2560,N]` weighted partials in original route-slot order, written in place into the
-   mapped response payload. No float atomics, shared
-   expert, routing, n-gram data or intermediate gate/up traffic. Return FP32 even if internal
-   matmul operands/intermediates follow the HIP Op's qualified private precision profile.
+   FP32 `[2560,N]` weighted partials in original route-slot order. The helper rounds each
+   final partial once to BF16 at the store into the mapped response payload. There are no
+   float atomics, shared expert, routing, n-gram data or intermediate gate/up traffic.
 4. **Join.** After local expert work and cache commit, core's captured CUDA wait acquires the
    matching response and vector-loads the partial into CUDA scratch with one CTA per four
    compact columns: each CTA's leader acquires the sequence, only the first CTA's leader records
-   failures, and every lane of a CTA issues all of its (up to ten) 16-byte mapped loads before storing
-   them, so the loads overlap their PCIe latency instead of serializing in 4 KiB steps. A
-   `moe_expert_partial_join` Op scatters compact rows and computes
-   `BF16(local_fp32[t,c] + helper_fp32[compact(t),c])`, rounding once at this observable MoE
-   boundary. No intermediate local BF16 output/add, and no repeated system acquire by every
-   output lane. Then the existing `hyper_connection_inject` and DFlash feature capture run.
+   failures, and every lane of a CTA issues all of its (up to five) 16-byte mapped loads before
+   storing them, so the loads overlap their PCIe latency instead of serializing in 4 KiB steps.
+   `hyper_connection_inject_joined` selects compact rows and computes
+   `BF16(local_fp32[t,c] + float(helper_bf16[compact(t),c]))`, widening the landed helper operand
+   exactly before the FP32 add and rounding once at the MoE boundary. It keeps the rounded sum
+   in registers while injecting into the four residual streams. DFlash feature capture follows.
    Waiting after local work overlaps all of its resident, deferred and mapped-miss execution
    with the helper; no per-expert join and no global device synchronization.
 
 These contracts evaluate the original complete MoE formula. They change reduction association
-(local slots + shared, then helper slots), not route weights or the mathematical operator.
+(local slots + shared, then helper slots) and the implementation's remote export precision,
+not route weights or the mathematical operator.
 Keep the default full MoE implementation's merge profile unchanged. The partial implementation
 shares private grouping/matmul machinery with it, rather than maintaining a second CUDA expert
 engine. New Op workspace planning must include both partial buffers and preserve work-arena
@@ -297,14 +304,14 @@ poisoning and drain, but has its own two entries, tickets, 30 s waits, 300 s rou
 export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
-the output is **10,240 FP32 bytes**. The original-token map stays in CUDA, so it is not transmitted.
+the output is **5120 BF16 bytes**. The original-token map stays in CUDA, so it is not transmitted.
 Headers contain protocol version, layer, the packet width (T for an unsplit round, the half's
 columns for a pipelined one: §12), N, execution status and a 64-bit round sequence.
 Qualify 64-bit system atomics on both devices in the startup protocol test; phase 0b's measured
 flag round trip alone does not establish this extended packet protocol. Aligned payloads use
-`uint4` transactions. At T96 the primary ring's 48 payload slots total 71.2 MB plus headers, at
-T48 35.6 MB, at C1 K3 about 3.0 MB; the split ring adds 48 slots for the widest second half
-(`ExpertHelper::split_capacity`, at most 25 columns, about 18.6 MB; §12). These are small exchange
+`uint4` transactions. At T96 the primary ring's 48 payload slots total 47.6 MB plus headers, at
+T48 23.8 MB, at C1 K3 about 2.0 MB; the split ring adds 48 slots for the widest second half
+(`ExpertHelper::split_capacity`, at most 25 columns, about 12.4 MB; §12). These are small exchange
 allocations next to the pinned host store of the tail, not a second expert arena. The primary
 ring's compact CUDA source panels add at most 499,712 device bytes (T96). With a split ring the
 CUDA side adds the split ring's panel set, each ring's copy of the halves' round inputs and write
@@ -318,11 +325,11 @@ columns), serialized on one helper stream with reusable VRAM scratch: per layer 
 packet per layer, or two for a pipelined round, §12), one import kernel
 (the bounded wait/import of request L, which also stages response L's header and publication
 value) and the helper Op, which takes the imported ID and weight planes as they arrive and writes
-its FP32 rows directly into response L's mapped payload through the HIP alias. On the persistent
+its BF16 rows directly into response L's mapped payload through the HIP alias. On the persistent
 route (T ≤ 48, `kMoeHelperPersistentMaxTokens`) the Op publishes response L itself as its
 completion signal: its last workgroup to finish release-stores the round sequence into the
 response sequence at system scope, so no kernel follows the Op on the response's critical path.
-Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the FP32 return, which
+Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the BF16 return, which
 takes no completion signal; a one-thread publish kernel queued after it writes back the device L2
 and release-stores the same sequence. For a packet of fewer than 48 columns, the import kernel
 copies populated request prefixes through the mapped aliases with one CTA per four columns,
@@ -334,7 +341,8 @@ workgroups and overlap its own compute (a one-CTA export kernel cost 48 µs per 
 T16); on the grouped route its combine kernel writes the mapped rows after the GEMMs.
 The grouped route also rounds each per-route contribution to BF16 before the FP32 sum (its
 implementation profile in `moe_helper_experts.h`), so a request's verify partial in a round above
-48 columns is not bit-identical to the same columns in a narrower round; the return stays FP32.
+48 columns is not necessarily bit-identical to the same columns in a narrower round. Both
+routes round the final FP32 sum to BF16 on export.
 Packets of 21–47 columns use mapped transfers because no measured crossover is established there.
 The Op consumes device N/job counts, so graph shape does not depend on host routing results.
 No device-side kernel launches, cross-runtime events, native uncancellable wait-value calls,
@@ -494,8 +502,8 @@ holds only T: 50.289 GB minus the P pool and the helper bank, which is 6.1 GB at
 `--kv-capacity 800000` placement (P 13.7 GB, H 30.5 GB) and larger as KV capacity grows
 (P shrinks), plus the embedding, checkpoint slabs, RAM tier, OS and table page cache. Mirror
 refills add one reusable 2 MB pinned buffer, not a copy of the domain. Startup temporarily adds
-32 MiB of HIP staging and four 64 MiB read buffers; maximum exchange memory is about 34 MiB,
-plus small metadata. Preserve `EngineProgram::Impl`'s available-RAM check and
+32 MiB of HIP staging and four 64 MiB read buffers. The pinned exchange contains the decode
+rings (sized to their packet capacities) and the two-entry prefill ring (§11.2). Preserve `EngineProgram::Impl`'s available-RAM check and
 4 GiB floor, accounting for enabled-only allocations and configured RAM capacity. At C12 with
 DFlash, three continuation slots alone are ~5.69 GB. Do not infer safety from physical RAM
 minus experts or from phase 0's unloaded ~98 GiB availability. No whole-arena registration test
@@ -526,7 +534,8 @@ helper weighted partials, CUDA local partials and the final BF16 join **directly
 respective restrictions of the same oracle. Start from existing `moe_experts` output-error
 criteria; specify and justify any HIP-profile criterion from cancellation-aware absolute and
 relative error, never choose a tolerance just to pass the observed maximum. Stable summation,
-finite results, route-slot association and no intermediate BF16 merge are separately checked.
+finite results, route-slot association and both BF16 rounding boundaries (helper export and
+join output) are separately checked; the local partial enters the join unrounded.
 
 Program qualification extends `tools/parity/qwen3_8_flash_next/{parity.cpp,compare.py}` with the
 helper option and matched teacher forcing. Run the existing 4×512 study-reference panel,
@@ -685,8 +694,8 @@ served route-profile JSON.
 
 - **P, pinned on the 5090:** the highest-count records filling every fixed slot of both codec
   pools (the 11% NVFP4 split is unchanged). P is written once at startup and never evicted.
-- **H, on the R9700:** as in §3, taken outside P in descending `count / record_bytes` until the
-  31 GiB budget is full.
+- **H, on the R9700:** as in §3, taken outside P in descending `count / record_bytes` until its
+  measured record budget is full.
 - **T, the tail:** everything else. It lives in a pinned, device-mapped **host residue** that
   holds only T. On the 5090, T uses flex slots, filled at startup, on demand and by the background
   refill, sharing the pool with mirrors of H by weighted value (§11.4). When a T
@@ -771,7 +780,7 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   result is 5,120 B.
   The profile is `ForwardOptions::prefill_activation` (a typed `ops::MoeActivationProfile`); it
   selects the local prefill experts with or without a helper and, with one, the link form. Decode
-  and verification stay A16 with the FP32 join. Routed-expert prefill defaults to A8; select A16
+  and verification stay A16 and use the BF16 return with FP32 addition in the join. Routed-expert prefill defaults to A8; select A16
   with `--expert-prefill-activation a16` in the CLI or server, or `--prefill-activation A16` in
   the parity tool. Dense prefill stays A16. See the plan's [A8 routed-expert prefill](qwen3.8-flash-next-plan.md#a8-routed-expert-prefill)
   for the speed and accuracy evidence.
@@ -800,14 +809,15 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   is enqueued after the mixer and routing of s + 1, so the helper's work and both transfers overlap
   the 5090's work on the next sub-chunk; request k + 2 reuses entry k % 2 only after request k was
   collected. Only each layer's last sub-chunk waits for its round trip. The deferred join keeps
-  two rings of FP32 local partials and hyper-connection write scales on the 5090.
-- **Memory.** The helper allocates at startup, inside the 1 GiB non-record reserve, the prefill
-  workspace (about 281 MiB at 4,096 tokens) and the activation, scale, route and BF16 result
-  planes; the 5090 adds the panels above (about 111 MiB at 4,096 tokens) to the helper panels,
-  which it allocates before graph capture and so before cache planning, and the pinned mailbox
-  grows by the ring (about 81 MiB). The
-  startup line `expert-helper ... nonrecord=` reports the measured non-record total, with the
-  prefill share in parentheses, so the reserve can be set from evidence.
+  two prefill staging entries for FP32 local partials and hyper-connection write scales on the
+  5090, separate from the single whole-round decode local partial panel.
+- **Memory.** The helper allocates its prefill workspace and the activation, scale, route and
+  BF16 result planes before measuring the reserve (together about 321 MiB at 4,096 tokens). These
+  are reused at every context length. The 5090 adds about 111 MiB of prefill panels before its
+  graph capture and cache planning, and the pinned mailbox grows by about 81 MiB. The startup
+  line `expert-helper ... nonrecord=` reports the measured HIP non-record total and the prefill
+  share; `prebank=` is the HIP measurement before the record bank. `cuda=` and `mailbox=` are
+  separate panel and host-allocation sizes, not amounts to add to the HIP measurement.
 - **Windows.** In helper mode there are no streaming windows and no per-super-chunk window copies.
   P is resident; H runs remotely; T is read through mapped memory.
 - **Numerical profile.** Both cards store per-route contributions by one shared profile
@@ -817,12 +827,13 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   slot-ordered FP32 sum (about 1.5e-3 relative RMS each, within the Ops' FP64-oracle criteria);
   decode and verification rounds of at most 48 columns keep FP32 contributions on both cards, and
   verification rounds of 49 to 96 columns, which also take the grouped route, store BF16 ones on
-  both. The BF16 return adds one BF16 rounding of the helper partial before the join; it and the
-  A8 profile are declared implementation profiles for prefill only, and they amend the §2 "no intermediate BF16 merge" boundary of the criteria
-  for this route. A8 adds the shared A8
-  activation profile (about 4e-2 relative L2 per expert product). Both are gated by the frozen
-  OFF-versus-ON method of §8's tonight gate: teacher-forced 4x512 panel, mean/p99 KL and top-1
-  against the same reference. Decode remains FP32-joined.
+  both. Prefill, decode and verification all round the helper's FP32 partial to BF16 on export.
+  The join widens it exactly, adds the unrounded local FP32 partial, and rounds the result to
+  BF16. These are separate rounding boundaries, in addition to any per-route rounding above.
+  The shared A8 activation profile (about 4e-2 relative L2 per expert product) is prefill-only.
+  The prefill profiles use the OFF-versus-ON method of §8's tonight gate: a teacher-forced 4x512
+  panel with mean/p99 KL and top-1 against the same reference. Decode return precision is checked
+  separately with helper-on teacher forcing against the FP32 return and an A16 rounding control.
 - **Measured (teacher-forced 4x512 panel, prefill mode, chunk 512, NVFP4 KV, KL against the
   study reference over 2,044 positions; rows predate the BF16 per-route contributions of both cards).** The route floor is OFF prefill versus OFF decode: mean
   0.0113, p99 0.166.
@@ -996,8 +1007,8 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   kernels; it was not done.
 - **Numerics.** A mirror is an exact record copy, so a mirrored route equals the
   same record computed as a P or T record bit for bit (`moe_experts` test, mirror split). Moving a
-  route changes which FP32 partial it joins (local slots plus shared, or helper) and which device's
-  qualified profile computes it, so helper-mode decode now depends on the mirror set, which evolves
+  route changes which partial it joins (local FP32, including shared, or helper BF16) and which
+  device's qualified profile computes it, so helper-mode decode now depends on the mirror set, which evolves
   with refill timing. There is no exact cross-placement contract to keep: helper-on decode is
   judged against the CUDA-only reference with the tolerance criterion of §8, and repeated
   helper-mode requests are equal only when the mirror set is.
@@ -1059,9 +1070,9 @@ rows; the second half is the rest. The two halves are skewed across layers. Half
 only half A's join of layer l - 1. The 5090 therefore runs in this order:
 
 1. A's join of layer l - 1.
-2. A's layer l through its local experts.
+2. A's layer l through its helper publish.
 3. B's join of layer l - 1.
-4. B's layer l.
+4. B's layer l through its helper publish, then layer l's local experts for both halves.
 
 The R9700 runs A(l), B(l), A(l+1) and so on back to back, while the 5090 runs the other half's
 layer.
@@ -1083,7 +1094,7 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
   (`ExpertHelper::split_capacity`).
 - The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
 - Both runtimes derive each ring's packet width (`expert_packet_tokens`), and headers carry it
-  (wire version 2). Both packets use mapped request transfers, even when the full round is 48
+  (wire version 3). Both packets use mapped request transfers, even when the full round is 48
   columns.
 - A split round completes when both rings' 48 responses are published.
 - The startup nonce exchange covers a split round.
@@ -1095,24 +1106,23 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
 - `Forward::enqueue_round_chunks` copies each half's lanes, slots, QSA positions, valid columns,
   PLE snapshot slots and axis-major rope positions into aligned per-half panels
   (`ExpertRoundPanels`). The QSA and route Ops require 16-byte-aligned bases.
-- Each half has its own compact, partial and remote panels, and its own MoE write scale, which
-  must survive the other half's mixer.
-- `moe` stops after the cache commit. `moe_join_round` acquires, joins and injects.
+- Each half has its own compact and remote panels and its own MoE write scale. The two halves
+  occupy disjoint slices of the layer's MoE activation, route and FP32 local partial panels.
+- A returns after publishing. B publishes, admits the whole round's IDs under the whole round's
+  row count, and runs a single local expert Op for both halves before the next acquire. Shared
+  records can be grouped together, but token sums stay separate. `moe_join_round` acquires,
+  joins and injects using its own slice of the local partial panel.
 - GDN records use the half's row offset.
-- The expert cache sees one call per layer, as in the unsplit round. The first half admits
-  nothing: its hits read their slots and its misses their mapped host records (the bytes an
-  admitted fill would copy), and it copies its routes into the round's ids panel
-  (`ExpertHelperCudaView::round_ids`). The second half admits the round's whole routed set from
-  that panel under the whole round's row count, then fills and commits. Route counts (and so the
-  route profiles behind `generate_expert_helper_profile.py`), lookup and miss counters, TinyLFU
-  frequencies and CLOCK transitions therefore equal the unsplit round's; no cache-state Op runs
-  between the two halves of a layer. The cost is a second PCIe read of each admitted miss the
-  first half routes (mapped by the first half, then copied by the fill).
+- The expert cache sees one admission and commit per layer, as in the unsplit round. Route
+  counts (and so the route profiles behind `generate_expert_helper_profile.py`), lookup and
+  miss counters, TinyLFU frequencies and CLOCK transitions therefore equal the unsplit round's.
+  Both halves use the fill deferral for newly admitted records.
 - Expert staging is off for halves; it is a residency overlay and changes no result.
 
 **Mirrors.** Each half's partition reads the layer's expert and host tables and writes its own
-routed local set (`ExpertRoundPanels::routed_local`), which its local partial reads. The first
-half admits nothing and no refill or reclaim runs inside a round, so both halves see the tables
+routed local set (`ExpertRoundPanels::routed_local`). The first half admits nothing and no refill
+or reclaim runs inside a round, so both masks agree; the combined local expert Op uses B's mask.
+Both halves see the tables
 the unsplit round's partition sees: a route a mirror makes local is computed on the 5090 and is
 absent from its half's packet, exactly as in the unsplit round, and a half whose routes are all
 local publishes a zero-job packet. The second half's admission receives the round's whole routed
@@ -1123,8 +1133,8 @@ only: it never waits on the mailbox stream, nor the mailbox on it), and the H2D 
 residency's refill stream writes a reserved slot that no round reads before a later boundary
 publishes it.
 
-**Numerics.** Each half computes exactly what a round of only its lanes computes. That differs
-from the unsplit round wherever an Op's route depends on T:
+**Numerics.** The grouped local expert call retains separate FP32 sums in lane order. The split
+round can differ from the unsplit round wherever the other Ops' routes depend on T:
 - QSA selected attention's split-KV partition (every width);
 - the FP8 GDN-input and mixer-output tiers and the hyper-connection read's tiers;
 - the R9700 Op's per-expert WMMA/SIMT choice, which depends on route entry counts.

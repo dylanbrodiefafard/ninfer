@@ -67,4 +67,10 @@ void hyper_connection_inject_launch(const std::uint16_t* residual,
                                     std::uint16_t* residual_out, std::int32_t tokens,
                                     cudaStream_t stream);
 
+void hyper_connection_inject_joined_launch(const std::uint16_t* residual, const float* local,
+                                           const std::int32_t* compact_map,
+                                           const std::uint16_t* remote, const float* write_scale,
+                                           std::uint16_t* residual_out, std::int32_t tokens,
+                                           std::int32_t remote_columns, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

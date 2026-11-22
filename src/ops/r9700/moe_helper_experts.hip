@@ -210,7 +210,8 @@ struct Params {
     const float* weights;
     const std::uint64_t* expert_table;
     const float* matrix_scales;
-    float* y;
+    void* y;
+    MoeHelperOutputDtype output_dtype;
     std::uint64_t* signal_flag; // null: no completion signal
     const std::uint64_t* signal_value;
     std::uint32_t* control;
@@ -881,7 +882,12 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
                                        column];
             }
         }
-        p.y[static_cast<std::int64_t>(token) * kMoeHidden + column] = sum;
+        const auto out = static_cast<std::int64_t>(token) * kMoeHidden + column;
+        if (p.output_dtype == MoeHelperOutputDtype::Bf16) {
+            static_cast<std::uint16_t*>(p.y)[out] = bf16_round(sum);
+        } else {
+            static_cast<float*>(p.y)[out] = sum;
+        }
         if (tid == 0) {
             __hip_atomic_store(p.merge + token * kDownGroups + group, 0U, __ATOMIC_RELAXED,
                                __HIP_MEMORY_SCOPE_AGENT);
@@ -1152,9 +1158,17 @@ __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
     }
     for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
         if (mask[t] != 0) { continue; }
-        auto* row = reinterpret_cast<float4*>(p.y + static_cast<std::int64_t>(t) * kMoeHidden);
-        for (int i = tid; i < kMoeHidden / 4; i += kThreads) {
-            row[i] = make_float4(0.F, 0.F, 0.F, 0.F);
+        const auto base = static_cast<std::int64_t>(t) * kMoeHidden;
+        if (p.output_dtype == MoeHelperOutputDtype::Bf16) {
+            auto* row = reinterpret_cast<uint4*>(static_cast<std::uint16_t*>(p.y) + base);
+            for (int i = tid; i < kMoeHidden / 8; i += kThreads) {
+                row[i] = make_uint4(0U, 0U, 0U, 0U);
+            }
+        } else {
+            auto* row = reinterpret_cast<float4*>(static_cast<float*>(p.y) + base);
+            for (int i = tid; i < kMoeHidden / 4; i += kThreads) {
+                row[i] = make_float4(0.F, 0.F, 0.F, 0.F);
+            }
         }
     }
 
@@ -1339,9 +1353,6 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
         output_bytes = sizeof(float);
         break;
     case MoeHelperOutputDtype::Bf16:
-        if (max_tokens <= kMoeHelperPersistentMaxTokens) {
-            reject("BF16 output requires max_tokens > 48");
-        }
         output_bytes = sizeof(std::uint16_t);
         break;
     default:
@@ -1398,7 +1409,8 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     params.weights       = args.routes.weights;
     params.expert_table  = args.bank.expert_table;
     params.matrix_scales = args.bank.matrix_scales;
-    params.y             = static_cast<float*>(args.y);
+    params.y             = args.y;
+    params.output_dtype  = args.output_dtype;
     params.signal_flag   = args.completion.flag;
     params.signal_value  = args.completion.value;
     params.control       = reinterpret_cast<std::uint32_t*>(base);

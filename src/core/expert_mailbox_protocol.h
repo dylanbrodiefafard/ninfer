@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace ninfer {
-inline constexpr std::uint32_t kExpertWireVersion   = 2;
+inline constexpr std::uint32_t kExpertWireVersion   = 3;
 inline constexpr std::uint32_t kExpertMailboxLayers = 48;
 // Packed columns of the widest round: twelve requests of eight DFlash2 chain columns.
 inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
@@ -16,8 +16,11 @@ inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
 inline constexpr std::uint32_t kExpertMailboxDmaTokens = 48;
 inline constexpr std::size_t kExpertActivationBytes    = 5120;
 inline constexpr std::size_t kExpertMetadataBytes      = 80;
-inline constexpr std::size_t kExpertPartialBytes       = 10240;
-inline constexpr std::uint64_t kExpertLayerDeadlineNs  = 5'000'000'000ULL;
+// Local accumulation and the mapped decode response are distinct representations.
+inline constexpr std::size_t kExpertPartialBytes = 10240; // FP32 local row
+using ExpertDecodeResult = std::uint16_t;                 // BF16 bits on both runtime aliases
+inline constexpr std::size_t kExpertDecodeResultBytes = 2560 * sizeof(ExpertDecodeResult);
+inline constexpr std::uint64_t kExpertLayerDeadlineNs = 5'000'000'000ULL;
 
 // Prefill link: one ring of kExpertPrefillRing request/response entries, shared by every layer
 // and sub-chunk of a prefill round. A request is named by its round-local index k; entry k % 2
@@ -112,7 +115,7 @@ static_assert(sizeof(ExpertWireControl) == 128);
 static_assert(sizeof(ExpertWireFailure) == 128);
 
 // Runtime-neutral aliases: these addresses are valid only on the named runtime. Input planes
-// are BF16[T,2560], I32[T,10], FP32[T,10]; output FP32[T,2560]. All bases are 16-byte aligned.
+// are BF16[T,2560], I32[T,10], FP32[T,10]; output BF16[T,2560]. All bases are 16-byte aligned.
 struct ExpertMailboxSlot {
     ExpertWireHeader* request;
     ExpertWireHeader* response;
