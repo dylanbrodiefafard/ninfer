@@ -32,7 +32,7 @@ __device__ bool failed(const ExpertWireLines& view) {
 
 __device__ void fail(const ExpertWireLines& view, ExpertDecodeRing ring, std::uint32_t layer,
                      ExpertWireError code) {
-    // One HIP stream, one leader per serialized kernel; never RMW a CUDA/CPU-owned line.
+    // One HIP writer stream, one leader per serialized kernel; never RMW a CUDA/CPU-owned line.
     // Fatal causes, including a seal timeout, supersede only benign cancellation records.
     const auto own = static_cast<ExpertWireError>(
         __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.failure->code), __ATOMIC_ACQUIRE,
@@ -331,15 +331,16 @@ __global__ void prefill_export_packet(ExpertPrefillView view, std::uint32_t requ
     auto* header                 = view.slots[request % kExpertPrefillRing].response;
     const std::uint64_t sequence = view.control->sequence;
     __threadfence_system();
-    if (relaxed(&view.cancellation->sequence) == sequence) {
-        fail(view, layer, ExpertWireError::Cancelled);
-    }
+    // The independent response stream never writes the HIP failure line. The import stream
+    // latches its faults; a late cancellation is observed by the CUDA acquire or host finish.
+    // Acquire the cancellation before publishing Failed so the response orders that observation.
+    const bool failed_request = acquire(&view.cancellation->sequence) == sequence ||
+                                failed(view) || *count != tokens;
     header->version        = kExpertWireVersion;
     header->layer          = layer;
     header->tokens         = tokens;
     header->compact_tokens = tokens;
-    header->status = (failed(view) || *count != tokens) ? ExpertWireStatus::Failed
-                                                        : ExpertWireStatus::Work;
+    header->status = failed_request ? ExpertWireStatus::Failed : ExpertWireStatus::Work;
     __threadfence_system();
     __hip_atomic_store(&header->sequence, expert_prefill_ticket(sequence, request),
                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);

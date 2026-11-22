@@ -122,6 +122,13 @@ void HipEvent::record(const HipStream& stream) {
           "record event");
 }
 
+void HipEvent::wait(const HipStream& stream) const {
+    stream.bind();
+    check(hipStreamWaitEvent(static_cast<hipStream_t>(stream.get()),
+                             static_cast<hipEvent_t>(event_), 0),
+          "stream wait for event");
+}
+
 void HipEvent::synchronize() const {
     check(hipSetDevice(device_), "bind event owner");
     check(hipEventSynchronize(static_cast<hipEvent_t>(event_)), "synchronize event");

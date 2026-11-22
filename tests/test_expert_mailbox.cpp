@@ -617,13 +617,15 @@ void round_deadline() {
 void prefill_round(bool inject_failure) {
     constexpr std::uint32_t kRequests = 6, kCapacity = 64;
     CudaStream cuda;
-    HipStream hip;
+    HipStream hip, response;
     ExpertMailbox box(1, 0, kCapacity);
     HipBuffer ax(kCapacity * kExpertActivationBytes), sc(kCapacity * kExpertPrefillScaleBytes),
         hi(kCapacity * kExpertPrefillPlaneBytes), hw(kCapacity * kExpertPrefillPlaneBytes),
-        out(kCapacity * kExpertPrefillResultBytes), count(4);
+        out(std::size_t{kExpertPrefillRing} * kCapacity * kExpertPrefillResultBytes),
+        counts(kExpertPrefillRing * sizeof(std::uint32_t));
+    std::array<HipEvent, kExpertPrefillRing> computed, exported;
     hip_zero(ax.data(), ax.size(), hip);
-    hip_zero(count.data(), 4, hip);
+    hip_zero(out.data(), out.size(), hip);
     hip.synchronize();
     std::array<void*, kRequests> input{}, result{}, ids{}, weights{};
     std::array<std::uint32_t, kRequests> width{};
@@ -658,18 +660,24 @@ void prefill_round(bool inject_failure) {
                                   .activation_row_bytes = kExpertActivationBytes,
                                   .row_scales           = false};
     };
-    static_cast<void>(box.begin_prefill(kRequests, cuda.value, hip));
+    static_cast<void>(box.begin_prefill(kRequests, cuda.value, hip, response));
     if (inject_failure) { mailbox_test_fail(box.hip_view(ExpertDecodeRing::Primary), hip); }
     for (std::uint32_t k = 0; k < kRequests; ++k) {
         expert_mailbox_cuda_prefill_publish(box.cuda_prefill_view(), shape(k), input[k], nullptr,
                                             ids[k], weights[k], cuda.value);
+        const auto slot     = k % kExpertPrefillRing;
+        auto* const count   = static_cast<std::uint32_t*>(counts.data()) + slot;
+        auto* const partial = static_cast<std::byte*>(out.data()) +
+                              std::size_t{slot} * kCapacity * kExpertPrefillResultBytes;
+        if (k >= kExpertPrefillRing) { exported[slot].wait(hip); }
         expert_mailbox_hip_prefill_import(box.hip_prefill_view(), shape(k), ax.data(), sc.data(),
-                                          hi.data(), hw.data(),
-                                          static_cast<std::uint32_t*>(count.data()), hip);
-        mailbox_test_prefill_echo(ax.data(), out.data(), static_cast<std::uint32_t*>(count.data()),
-                                  0xa5a50000U + k, hip);
-        expert_mailbox_hip_prefill_export(box.hip_prefill_view(), shape(k), out.data(),
-                                          static_cast<std::uint32_t*>(count.data()), hip);
+                                          hi.data(), hw.data(), count, hip);
+        mailbox_test_prefill_echo(ax.data(), partial, count, 0xa5a50000U + k, hip);
+        computed[slot].record(hip);
+        computed[slot].wait(response);
+        expert_mailbox_hip_prefill_export(box.hip_prefill_view(), shape(k), partial, count,
+                                          response);
+        exported[slot].record(response);
         if (k > 0) {
             expert_mailbox_cuda_prefill_acquire(box.cuda_prefill_view(), shape(k - 1),
                                                 result[k - 1], cuda.value);
@@ -686,7 +694,7 @@ void prefill_round(bool inject_failure) {
                 "a failed prefill round was not reported");
         bool refused = false;
         try {
-            static_cast<void>(box.begin_prefill(1, cuda.value, hip));
+            static_cast<void>(box.begin_prefill(1, cuda.value, hip, response));
         } catch (const HipError&) { refused = true; }
         require(refused, "a poisoned mailbox began another prefill round");
         std::puts("mailbox prefill poisoned round=ok");

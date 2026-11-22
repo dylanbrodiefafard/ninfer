@@ -23,9 +23,8 @@ namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// Placement can still add the uploader's checksum/event state, optional mirror registration and
-// allocator rounding. After startup, the 4096-column prefill and C12 decode reused the measured
-// allocations (sub-MiB VRAM variation). Leave 32 MiB for those late costs, besides upload staging.
+// Leave 32 MiB beyond the measured startup allocations and upload staging for late costs:
+// checksum/event state, optional mirror registration, allocator rounding and runtime growth.
 constexpr std::size_t kHelperHeadroomBytes      = std::size_t{32} << 20;
 constexpr std::size_t kHelperUploadReserveBytes = 2 * kHelperUploadStagingBytes;
 
@@ -100,7 +99,7 @@ std::vector<ops::MoeExpertCodec> codec_map(const ExpertRecordSource& records) {
 struct ExpertHelper::Impl {
     HipDevice device;
     HipDeviceInfo initial;
-    HipStream stream;
+    HipStream stream, prefill_response_stream;
     void* const cuda_queue;
     HelperPipeline pipeline;
     // Columns of the split ring's packets; 0 when no round shape is pipelined.
@@ -265,7 +264,8 @@ struct ExpertHelper::Impl {
             mailbox.hip_view(ExpertDecodeRing::Primary),
             split ? std::optional<ExpertMailboxView>(mailbox.hip_view(ExpertDecodeRing::Split))
                   : std::nullopt,
-            mailbox.hip_prefill_view(), banks, lanes, round_width, pipeline, stream);
+            mailbox.hip_prefill_view(), banks, lanes, round_width, pipeline, stream,
+            prefill_response_stream);
         prepared_bytes       = used_helper_bytes();
         memory.reserve_bytes = prepared_bytes + kHelperHeadroomBytes + kHelperUploadReserveBytes;
     }
@@ -606,7 +606,8 @@ void ExpertHelper::finish_round() {
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
     impl_->require_records();
     impl_->device.bind();
-    const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream);
+    const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream,
+                                                       impl_->prefill_response_stream);
     impl_->prefill_requests = requests;
     return sequence;
 }

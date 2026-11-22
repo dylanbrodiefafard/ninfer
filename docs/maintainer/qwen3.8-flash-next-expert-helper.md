@@ -803,7 +803,11 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   flags are never reset. Helper work for a request is queued eagerly right after its CUDA
   publication, so no helper wait can precede an enqueued publish. Waits are bounded at 30 s and a
   prefill round at 300 s (the watchdog completes on the last request's response); failures,
-  cancellation and poisoning are those of §5.
+  cancellation and poisoning are those of §5. The R9700 imports and computes on its main
+  stream and uses an ordered second stream for result DMA and publication. Per-entry events
+  protect the two VRAM result and count slots until publication; input staging and expert
+  scratch stay single-buffered. Finish and cancellation drain both streams, even for partial
+  submission. The measured startup reserve includes the two result slots and both streams.
 - **Overlap.** In the layer-major schedule each sub-chunk publishes its request before its local
   experts. The join of sub-chunk s (collect, `moe_expert_prefill_join`, injection, feature capture)
   is enqueued after the mixer and routing of s + 1, so the helper's work and both transfers overlap

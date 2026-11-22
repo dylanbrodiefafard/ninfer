@@ -168,12 +168,13 @@ struct ExpertMailbox::Impl {
     // Requests of the active prefill round; 0 for a decode round.
     std::uint32_t prefill_requests = 0;
     // Decode rings the active decode round publishes on: 1 (unsplit) or 2 (split).
-    std::uint32_t round_rings   = 1;
-    cudaStream_t cuda_stream    = nullptr;
-    const HipStream* hip_stream = nullptr;
-    bool active                 = false;
-    bool drained                = true;
-    bool host_cancel_requested  = false;
+    std::uint32_t round_rings        = 1;
+    cudaStream_t cuda_stream         = nullptr;
+    const HipStream* hip_stream      = nullptr;
+    const HipStream* response_stream = nullptr;
+    bool active                      = false;
+    bool drained                     = true;
+    bool host_cancel_requested       = false;
     ExpertWireFailure host_failure{.code = ExpertWireError::None, .side = ExpertWireSide::Host};
     std::mutex mutex;
     std::condition_variable_any wake;
@@ -280,12 +281,14 @@ struct ExpertMailbox::Impl {
     // 2^44 (never reached in practice).
     std::uint64_t start_round(std::uint32_t tokens, std::uint32_t first_tokens,
                               std::uint32_t requests, std::chrono::nanoseconds deadline,
-                              void* cuda_queue, const HipStream& hip_queue) {
+                              void* cuda_queue, const HipStream& hip_queue,
+                              const HipStream* response_queue) {
         if (sequence >= (std::uint64_t{1} << 44)) {
             throw HipError("expert mailbox sequence exhausted");
         }
         cuda_stream                   = static_cast<cudaStream_t>(cuda_queue);
         hip_stream                    = &hip_queue;
+        response_stream               = response_queue;
         host[0].control->tokens       = tokens;
         host[0].control->first_tokens = first_tokens;
         host[0].control->sequence     = ++sequence;
@@ -443,11 +446,12 @@ std::uint64_t ExpertMailbox::begin(std::uint32_t tokens, std::uint32_t first_tok
     }
     if (failure().code != ExpertWireError::None) { throw HipError("expert mailbox is poisoned"); }
     return impl_->start_round(tokens, first_tokens, 0, std::chrono::seconds(30), cuda_stream,
-                              hip_stream);
+                              hip_stream, nullptr);
 }
 
 std::uint64_t ExpertMailbox::begin_prefill(std::uint32_t requests, void* cuda_stream,
-                                           const HipStream& hip_stream) {
+                                           const HipStream& hip_stream,
+                                           const HipStream& response_stream) {
     if (impl_->active) { throw std::logic_error("expert mailbox round still active"); }
     if (impl_->prefill_capacity == 0) {
         throw std::logic_error("expert mailbox has no prefill ring");
@@ -458,7 +462,7 @@ std::uint64_t ExpertMailbox::begin_prefill(std::uint32_t requests, void* cuda_st
     if (failure().code != ExpertWireError::None) { throw HipError("expert mailbox is poisoned"); }
     return impl_->start_round(impl_->prefill_capacity, 0, requests,
                               std::chrono::nanoseconds(kExpertPrefillRoundNs), cuda_stream,
-                              hip_stream);
+                              hip_stream, &response_stream);
 }
 
 void ExpertMailbox::cancel() noexcept {
@@ -499,14 +503,20 @@ void ExpertMailbox::finish() {
     const auto query = cudaStreamQuery(impl_->cuda_stream);
     if (query != cudaSuccess && query != cudaErrorNotReady) { cancel(); }
     std::exception_ptr hip_error;
-    try {
-        impl_->hip_stream->synchronize();
-    } catch (...) {
-        hip_error = std::current_exception();
-        cancel();
+    const auto join_hip = [&](const HipStream& stream) {
+        try {
+            stream.synchronize();
+        } catch (...) {
+            if (!hip_error) { hip_error = std::current_exception(); }
+            cancel();
+        }
+    };
+    join_hip(*impl_->hip_stream);
+    if (impl_->response_stream != nullptr && impl_->response_stream != impl_->hip_stream) {
+        join_hip(*impl_->response_stream);
     }
     // No polling/sleep quantum on the completion path. The persistent watchdog remains armed
-    // during both blocking joins, unless all response sequences have already completed.
+    // during the blocking joins, unless all response sequences have already completed.
     const auto status = cudaStreamSynchronize(impl_->cuda_stream);
     impl_->disarm();
     impl_->active  = false;

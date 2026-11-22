@@ -41,8 +41,10 @@ public:
                                       void* cuda_stream, const HipStream& hip_stream);
     // Prefill round of `requests` ring requests (one per layer and sub-chunk, in publication
     // order), under the 300 s round deadline; otherwise as begin. Requires a prefill ring.
+    // Finish drains both HIP streams even when only part of a round was submitted.
     [[nodiscard]] std::uint64_t begin_prefill(std::uint32_t requests, void* cuda_stream,
-                                              const HipStream& hip_stream);
+                                              const HipStream& hip_stream,
+                                              const HipStream& response_stream);
     void cancel() noexcept;
     // Exception/teardown path: request cancellation and join. If both joins succeed and only
     // cancellation was latched, clear its device codes/seals at idle for reuse. Fatal errors
