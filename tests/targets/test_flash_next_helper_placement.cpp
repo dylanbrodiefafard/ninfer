@@ -33,9 +33,14 @@ void require(bool condition) {
     if (!condition) { throw std::runtime_error("placement independent model mismatch"); }
 }
 
+// Use a non-aligned sample reserve so the subtraction precedes budget rounding.
+constexpr std::size_t kSampleReserveBytes = (std::size_t{820} << 20) + 192;
+
 void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t> counts,
            std::array<std::int32_t, 2> fixed, std::size_t budget, bool expect_full) {
-    const auto actual = plan_expert_helper(codecs, counts, fixed, budget + kHelperReserveBytes);
+    const auto actual = plan_expert_helper(codecs, counts, fixed,
+                                           budget + kSampleReserveBytes + 127, kSampleReserveBytes);
+    require(actual.budget_bytes == budget);
     std::vector<bool> protected_core(counts.size(), false), helper(counts.size(), false);
     for (std::size_t codec = 0; codec < 2; ++codec) {
         std::set<std::pair<std::uint64_t, std::size_t>> ranked;
@@ -221,9 +226,20 @@ int main() {
         check(codecs, zeros, {0, 0}, 2764800, false); // cross products exceed U64
         bool invalid = false;
         try {
-            static_cast<void>(plan_expert_helper(codecs, zeros, {0, 0}, kHelperReserveBytes - 1));
+            static_cast<void>(plan_expert_helper(codecs, zeros, {0, 0}, kSampleReserveBytes - 1,
+                                                 kSampleReserveBytes));
         } catch (const std::invalid_argument&) { invalid = true; }
         require(invalid);
+        const auto zero =
+            plan_expert_helper(codecs, zeros, {0, 0}, kSampleReserveBytes, kSampleReserveBytes);
+        require(zero.budget_bytes == 0 && zero.helper_counts == std::array<std::int32_t, 2>{});
+        // With the same card and fixed pools, reclaiming one record of reserve moves it from T
+        // to H. None can fit with the old reserve.
+        constexpr std::size_t record = 1996800;
+        const auto trimmed = plan_expert_helper(codecs, zeros, {0, 0}, kSampleReserveBytes,
+                                                kSampleReserveBytes - record);
+        require(trimmed.budget_bytes == record && trimmed.helper_counts[1] == 1 &&
+                trimmed.tail_counts[1] + 1 == zero.tail_counts[1]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

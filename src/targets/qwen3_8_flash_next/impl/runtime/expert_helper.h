@@ -15,7 +15,7 @@ class LoadedModel;
 struct ExpertSlotPlan;
 
 struct ExpertHelperMemory {
-    std::size_t free_at_start_bytes = 0, reserve_bytes = kHelperReserveBytes;
+    std::size_t free_at_start_bytes = 0, reserve_bytes = 0;
     std::size_t record_bytes = 0, nonrecord_device_bytes = 0;
     // Of the non-record bytes, the prefill workspace and planes on the helper.
     std::size_t prefill_device_bytes = 0;
@@ -99,8 +99,9 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
 // One immutable placement and one serialized round owner for this Program. Construct the link
 // before Forward captures its graphs; the addresses are final, but the graphs cannot run yet.
-// place allocates the HIP bank and the per-shape HIP graphs and publishes eligibility once the
-// primary fixed budget is known. The Program streams records to their destinations, then
+// Construction allocates the HIP scratch and captures its per-shape graphs so the helper can
+// measure non-record use before planning. place allocates the HIP record bank and publishes
+// eligibility once the primary fixed budget is known. The Program streams records, then
 // finish_upload licenses execution. round_width is the startup-fixed packed columns per request
 // of the widest round, in [1, kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft
 // ceiling, or 1 without speculation. CUDA/HIP stream owners and the LoadedModel outlive it.
@@ -111,11 +112,11 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
-    ExpertHelper(std::string_view pci, std::int32_t lanes, std::int32_t round_width,
-                 std::uint32_t prefill_tokens, HelperPipeline pipeline, void* cuda_stream);
-    // The placement place() makes for fixed_primary, without allocating: a deterministic function
-    // of the model's codecs, the compiled routing counts, fixed_primary and the helper's free VRAM
-    // at construction. The Program sizes the fixed pools with it before placing.
+    ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
+                 std::int32_t round_width, std::uint32_t prefill_tokens, HelperPipeline pipeline,
+                 void* cuda_stream);
+    // The placement place() makes for fixed_primary, without allocating device storage. The
+    // Program sizes the fixed pools with the same measured helper budget before placing.
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
                                              const ExpertSlotPlan& fixed_primary) const;
     // Called once, after capture and before uploading any records.
