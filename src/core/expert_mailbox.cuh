@@ -246,8 +246,11 @@ __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uin
     if (cancelled(view, sequence)) {
         fail(view, layer, ExpertWireError::Cancelled);
     } else if (header->version != kExpertWireVersion || header->layer != layer ||
-               header->tokens != tokens || header->compact_tokens != tokens ||
-               header->status != ExpertWireStatus::Work) {
+               header->tokens != tokens || header->compact_tokens != tokens) {
+        fail(view, layer, ExpertWireError::Protocol);
+    } else if (header->status == ExpertWireStatus::Cancelled) {
+        fail(view, layer, ExpertWireError::Cancelled);
+    } else if (header->status != ExpertWireStatus::Work) {
         fail(view, layer, ExpertWireError::Protocol);
     }
 }

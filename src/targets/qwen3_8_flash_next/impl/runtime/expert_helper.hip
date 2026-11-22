@@ -89,12 +89,21 @@ struct ExpertHelperExecution::Impl {
                             &prefill_ids, &prefill_weights, &prefill_y}) {
                 hip_zero(p->data(), p->size(), stream);
             }
-            // Exercise the response stream and cross-stream events before measuring the reserve.
-            for (std::size_t slot = 0; slot < kExpertPrefillRing; ++slot) {
+            // Prime the events, mapped D2H and export kernel before measuring the reserve.
+            // No prefill round is active: these dummy response tickets use the idle control
+            // sequence, which is older than the sequence of any subsequently begun round.
+            for (std::uint32_t slot = 0; slot < kExpertPrefillRing; ++slot) {
                 computed[slot].record(stream);
                 computed[slot].wait(response_stream);
                 auto* count_slot = static_cast<std::uint32_t*>(prefill_counts.data()) + slot;
                 hip_zero(count_slot, sizeof(*count_slot), response_stream);
+                const auto* result = static_cast<const std::byte*>(prefill_y.data()) +
+                                     slot * std::size_t{prefill_capacity} * kExpertPrefillResultBytes;
+                expert_mailbox_hip_prefill_export(
+                    prefill, ExpertPrefillShape{.request = slot, .layer = 0, .tokens = 1,
+                                               .activation_row_bytes = kExpertActivationBytes,
+                                               .row_scales = false},
+                    result, count_slot, response_stream);
                 exported[slot].record(response_stream);
                 exported[slot].wait(stream);
             }

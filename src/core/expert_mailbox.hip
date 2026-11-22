@@ -22,12 +22,15 @@ __device__ std::uint64_t acquire(const std::uint64_t* p) {
     return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
+__device__ ExpertWireError failure_code(const ExpertWireFailure* failure) {
+    return static_cast<ExpertWireError>(
+        __hip_atomic_load(reinterpret_cast<const std::uint32_t*>(&failure->code),
+                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
+}
+
 __device__ bool failed(const ExpertWireLines& view) {
-    const auto own  = __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.failure->code),
-                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    const auto peer = __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.peer_failure->code),
-                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    return (own != 0) | (peer != 0);
+    return (failure_code(view.failure) != ExpertWireError::None) |
+           (failure_code(view.peer_failure) != ExpertWireError::None);
 }
 
 __device__ void fail(const ExpertWireLines& view, ExpertDecodeRing ring, std::uint32_t layer,
@@ -323,24 +326,30 @@ __global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t requ
     *count = valid ? tokens : 0;
 }
 
-// One thread, after the response payload's DMA completed in stream order. A failed round
-// publishes a Failed header so the waiting CUDA side stops instead of timing out.
+// One thread, after the response payload's DMA completed in stream order. The response ticket
+// publishes the status; a cancelled packet must not depend on CUDA seeing the host's flag.
 __global__ void prefill_export_packet(ExpertPrefillView view, std::uint32_t request,
                                       std::uint32_t layer, std::uint32_t tokens,
                                       const std::uint32_t* count) {
     auto* header                 = view.slots[request % kExpertPrefillRing].response;
     const std::uint64_t sequence = view.control->sequence;
     __threadfence_system();
-    // The independent response stream never writes the HIP failure line. The import stream
-    // latches its faults; a late cancellation is observed by the CUDA acquire or host finish.
-    // Acquire the cancellation before publishing Failed so the response orders that observation.
-    const bool failed_request = acquire(&view.cancellation->sequence) == sequence ||
-                                failed(view) || *count != tokens;
+    // Only the import stream latches HIP faults. The response stream may observe a late
+    // cancellation, but must not race the import stream's write of a fatal error.
+    const auto own = failure_code(view.failure), peer = failure_code(view.peer_failure);
+    const bool stop = relaxed(&view.cancellation->sequence) == sequence ||
+                      own == ExpertWireError::Cancelled || peer == ExpertWireError::Cancelled;
+    const auto fatal = [](ExpertWireError code) {
+        return code != ExpertWireError::None && code != ExpertWireError::Cancelled;
+    };
     header->version        = kExpertWireVersion;
     header->layer          = layer;
     header->tokens         = tokens;
     header->compact_tokens = tokens;
-    header->status = failed_request ? ExpertWireStatus::Failed : ExpertWireStatus::Work;
+    header->status = fatal(own) || fatal(peer) ? ExpertWireStatus::Failed
+                     : stop                    ? ExpertWireStatus::Cancelled
+                     : *count != tokens        ? ExpertWireStatus::Failed
+                                              : ExpertWireStatus::Work;
     __threadfence_system();
     __hip_atomic_store(&header->sequence, expert_prefill_ticket(sequence, request),
                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);

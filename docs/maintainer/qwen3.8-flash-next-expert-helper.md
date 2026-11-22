@@ -806,8 +806,11 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   cancellation and poisoning are those of §5. The R9700 imports and computes on its main
   stream and uses an ordered second stream for result DMA and publication. Per-entry events
   protect the two VRAM result and count slots until publication; input staging and expert
-  scratch stay single-buffered. Finish and cancellation drain both streams, even for partial
-  submission. The measured startup reserve includes the two result slots and both streams.
+  scratch stay single-buffered. A cancelled prefill response carries `Cancelled` in the header,
+  so the primary can classify it from the acquired ticket without observing the host flag. Only
+  the import stream writes the HIP failure line. Finish and cancellation drain both streams,
+  even for partial submission. The measured reserve includes both result slots and streams;
+  startup exercises the mapped response DMA and export kernel before measuring that reserve.
 - **Overlap.** In the layer-major schedule each sub-chunk publishes its request before its local
   experts. The join of sub-chunk s (collect, `moe_expert_prefill_join`, injection, feature capture)
   is enqueued after the mixer and routing of s + 1, so the helper's work and both transfers overlap

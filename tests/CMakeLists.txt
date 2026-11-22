@@ -755,8 +755,14 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   ninfer_add_test(ninfer_expert_mailbox_test
     SOURCES test_expert_mailbox.cpp test_expert_mailbox_cuda.cu
       $<TARGET_OBJECTS:ninfer_expert_mailbox_test_hip>
-    LIBRARIES ninfer_core Threads::Threads)
+    LIBRARIES ninfer_qwen3_8_flash_next Threads::Threads)
+  target_include_directories(ninfer_expert_mailbox_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
   set_target_properties(ninfer_expert_mailbox_test PROPERTIES LINKER_LANGUAGE CXX)
+  add_test(NAME ninfer_expert_mailbox_prefill_cancel_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cancel)
+  set_tests_properties(ninfer_expert_mailbox_prefill_cancel_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
   set_tests_properties(ninfer_expert_mailbox_test PROPERTIES LABELS "cuda;hip;slow" TIMEOUT 240)
   add_test(NAME ninfer_expert_mailbox_host_exception_reuse_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-exception-reuse)

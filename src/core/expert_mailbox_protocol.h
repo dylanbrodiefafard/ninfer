@@ -50,7 +50,9 @@ expert_prefill_ticket(std::uint64_t round, std::uint32_t request) noexcept {
     return (round << 20) | (static_cast<std::uint64_t>(request) + 1);
 }
 
-enum class ExpertWireStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3 };
+// Cancelled is a prefill response status. The acquired ticket carries the cancellation cause
+// even if the primary has not observed the host cancellation line.
+enum class ExpertWireStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3, Cancelled = 4 };
 // The two decode rings. A decode round of T packed columns either sends each layer's request on
 // the primary ring alone (one packet of T columns), or splits its columns into a first packet of
 // F columns on the primary ring and a second of T - F columns on the split ring, the same layer's
