@@ -443,14 +443,20 @@ std::vector<std::vector<double>> oracle_tokens(const Fixture& fixture, const Ban
 }
 
 // Compares the sampled tokens of y (BF16 bits [T][2560]) against the oracle with the profile's
-// criterion and, for A8, against the represented-activation control.
+// criterion and, for A8, against the represented-activation control. The split fixture can
+// account for the exact error of its synthetic BF16 helper export, indexed like y, without
+// widening the tolerance for the local computation or the final join rounding.
 int verify_output(const std::string& label, const Fixture& fixture, const BankState& state,
                   const Inputs& inputs, const std::vector<std::uint16_t>& bits,
-                  const std::vector<int>& sampled, MoeActivationProfile profile) {
+                  const std::vector<int>& sampled, MoeActivationProfile profile,
+                  std::span<const double> export_error = {}) {
     std::vector<double> got;
     for (const int token : sampled) {
         const auto row = static_cast<std::size_t>(token) * kHidden;
-        for (std::size_t n = 0; n < kHidden; ++n) { got.push_back(bf16_to_f32(bits[row + n])); }
+        for (std::size_t n = 0; n < kHidden; ++n) {
+            const auto i = row + n;
+            got.push_back(bf16_to_f32(bits[i]) - (export_error.empty() ? 0.0 : export_error[i]));
+        }
     }
     const auto compare = [&](const std::string& name, OracleInput input,
                              const ReductionCriterion& criterion) {
@@ -1052,11 +1058,14 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     const std::vector<std::vector<double>> remote = oracle_tokens(
         fixture, state, inputs, participants, Part::Helper, &routed,
         c.profile == MoeActivationProfile::A8 ? OracleInput::RepresentedA8 : OracleInput::Bf16);
+    std::vector<double> export_error(tokens * kHidden);
     for (std::size_t i = 0; i < participants.size(); ++i) {
-        const auto column =
-            static_cast<std::size_t>(map[static_cast<std::size_t>(participants[i])]) * kHidden;
+        const auto token  = static_cast<std::size_t>(participants[i]);
+        const auto column = static_cast<std::size_t>(map[token]) * kHidden;
         for (std::size_t n = 0; n < kHidden; ++n) {
-            helper[column + n] = f32_to_bf16(static_cast<float>(remote[i][n]));
+            const auto bits                   = f32_to_bf16(static_cast<float>(remote[i][n]));
+            helper[column + n]                = bits;
+            export_error[token * kHidden + n] = bf16_to_f32(bits) - remote[i][n];
         }
     }
     const DeviceBuffer helper_device = to_device(helper);
@@ -1073,9 +1082,9 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     }
     std::vector<int> all(tokens);
     std::iota(all.begin(), all.end(), 0);
-    failures +=
-        verify_output(label + " joined", fixture, state, inputs,
-                      from_device<std::uint16_t>(y.data(), tokens * kHidden), all, c.profile);
+    failures += verify_output(label + " joined", fixture, state, inputs,
+                              from_device<std::uint16_t>(y.data(), tokens * kHidden), all,
+                              c.profile, export_error);
     failures += y.verify_guards(label + " joined y");
     return failures;
 }
