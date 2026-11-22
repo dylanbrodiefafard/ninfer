@@ -86,7 +86,7 @@ void mailbox_test_delay(const ninfer::HipStream& stream) {
 
 // One thread keeps a response queued until the host cancels this round. The bound keeps the
 // stream joinable even if the test fails before writing the cancellation line.
-__global__ void wait_for_cancel(ExpertWireLines view, std::uint64_t ticks) {
+__global__ void wait_for_cancel(ninfer::ExpertWireLines view, std::uint64_t ticks) {
     const auto sequence = view.control->sequence;
     const auto start = static_cast<std::uint64_t>(wall_clock64());
     while (__hip_atomic_load(&view.cancellation->sequence, __ATOMIC_RELAXED,
@@ -96,17 +96,21 @@ __global__ void wait_for_cancel(ExpertWireLines view, std::uint64_t ticks) {
     }
 }
 
-void mailbox_test_wait_for_cancel(ExpertPrefillView view, const HipStream& stream) {
+void mailbox_test_wait_for_cancel(ninfer::ExpertPrefillView view, const ninfer::HipStream& stream) {
     stream.bind();
     int device = 0, rate = 0;
     auto status = hipGetDevice(&device);
     if (status == hipSuccess) {
         status = hipDeviceGetAttribute(&rate, hipDeviceAttributeWallClockRate, device);
     }
-    if (status != hipSuccess || rate <= 0) { throw HipError("prefill cancel clock query failed"); }
+    if (status != hipSuccess || rate <= 0) {
+        throw ninfer::HipError("prefill cancel clock query failed");
+    }
     wait_for_cancel<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
         view, static_cast<std::uint64_t>(rate) * 5000);
-    if (hipGetLastError() != hipSuccess) { throw HipError("prefill cancel gate launch failed"); }
+    if (hipGetLastError() != hipSuccess) {
+        throw ninfer::HipError("prefill cancel gate launch failed");
+    }
 }
 
 // One CTA. The prefill test's stand-in for the expert Op: result word i of the n imported BF16
