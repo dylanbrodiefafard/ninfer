@@ -162,11 +162,12 @@ lanes-bench and rounds for lanes-trace.
 Lanes-time mode is the fixed-work round timing A/B tool: per concurrency C of --lanes (each with
 its own Program), C lanes are prefilled with prompts i + --prompt-offset of length
 --prompt-lengths[0], then --decode captured speculative rounds of the fixed --draft-tokens K run
-teacher-forced. Each round commits exactly one token per row and takes the row's next anchor
-from the token file: row r's round i anchor is token (C + offset) * L + r * rounds + i of the
-stream, L the prompt length. Every build therefore executes the same round shapes and routes the
-same tokens, whatever its acceptance or sampling, so the host round time compares builds at equal
-work. It is valid with --expert-helper-pci. It writes c<C>/timing.json: prompt_tokens, lanes,
+teacher-forced. Each round commits exactly one token per row: round 0 takes the prefill's
+greedy token as its anchor, and row r's round i >= 1 takes token (C + offset) * L + r * rounds +
+i - 1 of the stream, L the prompt length. Every build therefore executes the same round shapes
+from the same anchors, whatever its acceptance or sampling (draft columns still come from each
+build's drafter, and with the helper the prefill argmax can differ, so routes are only
+approximately equal), and the host round time compares builds at equal work. It is valid with --expert-helper-pci. It writes c<C>/timing.json: prompt_tokens, lanes,
 width (K + 1), kv_capacity_tokens, warmup, round_ms (each round's host wall time from
 decode_round to resolve_round, milliseconds), round_sides (each round's per-card timing,
 RoundSides in microseconds: replay span, 5090 acquire waits and layer span, R9700 span, lead,
@@ -1875,9 +1876,6 @@ int run_lanes_trace(const Options& options, std::span<const std::int32_t> stream
     return 0;
 }
 
-// Teacher-forced decode panel: writes logprobs.npy like prefill mode's --logits all, with
-// position 0 from a one-token prefill and positions 1 .. T-2 from graph-replayed B=1 decode steps
-// whose input is the file's token. Position p's logits predict token p+1.
 // lanes-time (the usage text): fixed-work, teacher-forced speculative rounds at a fixed K for
 // same-work A/B timing of builds, helper or not. Per concurrency C of --lanes, <out>/c<C>/
 // timing.json holds every round's host wall time.
@@ -2005,6 +2003,9 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
     return 0;
 }
 
+// Teacher-forced decode panel: writes logprobs.npy like prefill mode's --logits all, with
+// position 0 from a one-token prefill and positions 1 .. T-2 from graph-replayed B=1 decode steps
+// whose input is the file's token. Position p's logits predict token p+1.
 int run_decode_forced(const Options& options, std::span<const std::int32_t> all_tokens,
                       std::int64_t sequences) {
     const auto length =
