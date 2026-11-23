@@ -68,7 +68,7 @@ Required:
 Options:
   --sequences S        sequences in a raw token file (default 1)
   --mode MODE          prefill (default), split, decode-forced, bench, trace, lanes-check,
-                       lanes-bench, lanes-trace, dflash-acceptance or pipeline-check
+                       lanes-bench, lanes-trace, lanes-time, dflash-acceptance or pipeline-check
   --logits WHICH       last (default) or all (prefill mode)
   --residuals          also dump the residual after every layer (prefill mode)
   --split K            split mode: prefill T-K tokens, then K single-token steps (default 8)
@@ -80,7 +80,8 @@ Options:
   --prompt-lengths L,..  bench mode: prompt lengths (default 1024,4096,16384), taken from the
                        token file's sequences concatenated in order
   --decode N           bench and trace modes: greedy decode steps after each prompt; lanes-bench:
-                       outputs per request; lanes-trace: rounds (default 2048)
+                       outputs per request; lanes-trace and lanes-time: rounds (default 2048)
+  --warmup N           lanes-time: leading rounds its steady summary excludes (default 20)
   --bucket N           trace mode: decode steps per expert-cache counter bucket (default 128)
   --teacher            trace mode: step through the token file's continuation of the prompt
                        instead of greedy tokens (teacher-forced routes)
@@ -108,12 +109,12 @@ Options:
                        every lane's context); a larger pool leaves idle extents for the flex
                        expert slots (with the helper, the mirrors)
   --spec none|dflash   lanes-bench/lanes-trace/pipeline-check: disabled (default) or native
-                       DFlash2 (pipeline-check requires it)
+                       DFlash2 (pipeline-check and lanes-time require it)
   --draft-tokens K     fixed K in [0,7]; lanes-bench also uses it as the adaptive ceiling
   --adaptive-draft     lanes-bench: batch-size K table with request-local step-down
   --interleave N       lanes-check: interleave an N-token prefill with the B=2 decode rounds
   --interleave-tokens PATH  raw I32 tokens of the interleaved prompt (N + 1024 tokens)
-  --prompt-offset K    lanes-bench: row i takes prompt i + K (default 0)
+  --prompt-offset K    lanes-bench, lanes-trace and lanes-time: row i takes prompt i + K (default 0)
   --sampler greedy|p-less
                        lanes-bench: greedy (default) is exact argmax for regression comparisons;
                        p-less is the product sampler and the representative speed workload, so
@@ -158,6 +159,16 @@ and exact post-prefill cache/frequency state for policy replay (see run_lanes_tr
 verification column with --spec dflash --draft-tokens K; it requires fixed K. Both modes take the
 prompt length from the first --prompt-lengths value. --decode counts outputs per request for
 lanes-bench and rounds for lanes-trace.
+Lanes-time mode is the fixed-work round timing A/B tool: per concurrency C of --lanes (each with
+its own Program), C lanes are prefilled with prompts i + --prompt-offset of length
+--prompt-lengths[0], then --decode captured speculative rounds of the fixed --draft-tokens K run
+teacher-forced. Each round commits exactly one token per row and takes the row's next anchor
+from the token file: row r's round i anchor is token (C + offset) * L + r * rounds + i of the
+stream, L the prompt length. Every build therefore executes the same round shapes and routes the
+same tokens, whatever its acceptance or sampling, so the host round time compares builds at equal
+work. It is valid with --expert-helper-pci. It writes c<C>/timing.json: prompt_tokens, lanes,
+width (K + 1), kv_capacity_tokens, warmup and round_ms (each round's host wall time from
+decode_round to resolve_round, milliseconds).
 Pipeline-check mode (a HIP-enabled build with --expert-helper-pci, --spec dflash and
 --draft-tokens K) gates lane-split pipelining of helper verification rounds (see
 run_pipeline_check): at every --lanes batch size and chain width 2..K+1 whose round the policy
@@ -200,9 +211,12 @@ struct Options {
     bool dflash_acceptance_mode = false;
     ninfer::SpeculativeOptions speculative{};
     bool lanes_trace_mode    = false;
+    bool lanes_time_mode     = false;
     bool pipeline_check_mode = false;
     std::int32_t bucket      = 128;
-    bool teacher             = false;
+    // lanes-time: leading rounds the steady summary excludes.
+    std::int32_t warmup = 20;
+    bool teacher        = false;
     std::vector<std::int32_t> prompt_lengths{1024, 4096, 16384};
     std::int32_t decode_tokens = 2048;
     bool profile_decode        = false;
@@ -288,11 +302,11 @@ Options parse(std::span<char*> args) {
             const std::string_view mode = value();
             if (mode != "prefill" && mode != "split" && mode != "decode-forced" &&
                 mode != "bench" && mode != "trace" && mode != "lanes-check" &&
-                mode != "lanes-bench" && mode != "lanes-trace" && mode != "dflash-acceptance" &&
-                mode != "pipeline-check") {
+                mode != "lanes-bench" && mode != "lanes-trace" && mode != "lanes-time" &&
+                mode != "dflash-acceptance" && mode != "pipeline-check") {
                 throw std::invalid_argument("--mode: prefill, split, bench, trace, lanes-check, "
-                                            "lanes-bench, lanes-trace, dflash-acceptance or "
-                                            "pipeline-check");
+                                            "lanes-bench, lanes-trace, lanes-time, "
+                                            "dflash-acceptance or pipeline-check");
             }
             options.split_mode             = mode == "split";
             options.decode_forced_mode     = mode == "decode-forced";
@@ -302,6 +316,7 @@ Options parse(std::span<char*> args) {
             options.lanes_bench_mode       = mode == "lanes-bench";
             options.dflash_acceptance_mode = mode == "dflash-acceptance";
             options.lanes_trace_mode       = mode == "lanes-trace";
+            options.lanes_time_mode        = mode == "lanes-time";
             options.pipeline_check_mode    = mode == "pipeline-check";
         } else if (flag == "--logits") {
             const std::string_view which = value();
@@ -351,6 +366,8 @@ Options parse(std::span<char*> args) {
             options.teacher = true;
         } else if (flag == "--bucket") {
             options.bucket = parse_int(value(), flag);
+        } else if (flag == "--warmup") {
+            options.warmup = parse_int(value(), flag);
         } else if (flag == "--window") {
             const std::string text(value());
             std::size_t used = 0;
@@ -443,10 +460,18 @@ Options parse(std::span<char*> args) {
     if (options.decode_tokens < 1) { throw std::invalid_argument("--decode must be positive"); }
     if (options.bucket < 1) { throw std::invalid_argument("--bucket must be positive"); }
     fn::validate_speculative_options(options.speculative);
-    if (!options.lanes_bench_mode && !options.lanes_trace_mode && !options.pipeline_check_mode &&
+    if (!options.lanes_bench_mode && !options.lanes_trace_mode && !options.lanes_time_mode &&
+        !options.pipeline_check_mode &&
         options.speculative.backend != ninfer::SpeculativeBackend::None) {
-        throw std::invalid_argument("--spec applies only to lanes-bench, lanes-trace and "
-                                    "pipeline-check; dflash-acceptance fixes K=3");
+        throw std::invalid_argument("--spec applies only to lanes-bench, lanes-trace, lanes-time "
+                                    "and pipeline-check; dflash-acceptance fixes K=3");
+    }
+    if (options.lanes_time_mode &&
+        (options.speculative.backend == ninfer::SpeculativeBackend::None ||
+         options.speculative.adaptive_draft || options.warmup < 0 ||
+         options.warmup >= options.decode_tokens)) {
+        throw std::invalid_argument("lanes-time needs --spec dflash with a fixed --draft-tokens K "
+                                    "and --warmup below --decode");
     }
     if (!options.lanes_bench_mode &&
         (options.bench_sampler || options.bench_temperature || options.bench_seed)) {
@@ -1848,6 +1873,84 @@ int run_lanes_trace(const Options& options, std::span<const std::int32_t> stream
 // Teacher-forced decode panel: writes logprobs.npy like prefill mode's --logits all, with
 // position 0 from a one-token prefill and positions 1 .. T-2 from graph-replayed B=1 decode steps
 // whose input is the file's token. Position p's logits predict token p+1.
+// lanes-time (the usage text): fixed-work, teacher-forced speculative rounds at a fixed K for
+// same-work A/B timing of builds, helper or not. Per concurrency C of --lanes, <out>/c<C>/
+// timing.json holds every round's host wall time.
+int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_tokens) {
+    const std::int32_t prompt_tokens = options.prompt_lengths.front();
+    const std::int32_t rounds        = options.decode_tokens;
+    const auto width = static_cast<std::int32_t>(options.speculative.draft_tokens) + 1;
+    // Each round appends at most the K + 1 verified columns of a row.
+    const std::int64_t reserve = std::int64_t{prompt_tokens} + std::int64_t{rounds} * width + 1;
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(options.artifact);
+    const fn::LoadedModel model(reader, device);
+    for (const std::int32_t lanes : options.lane_counts) {
+        // Prompts of rows 0 .. C - 1, then each row's run of `rounds` anchors.
+        const std::size_t continuation = static_cast<std::size_t>(lanes + options.prompt_offset) *
+                                         static_cast<std::size_t>(prompt_tokens);
+        if (lanes < 1 || lanes > fn::kMaxLanes ||
+            continuation + static_cast<std::size_t>(lanes) * static_cast<std::size_t>(rounds) >
+                stream_tokens.size()) {
+            throw std::invalid_argument("lanes-time: concurrency outside [1, 12] or too few "
+                                        "prompt and anchor tokens");
+        }
+        const std::int64_t context = options.kv_capacity
+                                         ? std::min<std::int64_t>(*options.kv_capacity / lanes,
+                                                                  ninfer::ops::kQsaMaximumCapacity)
+                                         : std::max<std::int64_t>(reserve, options.context);
+        if (context < reserve) {
+            throw std::invalid_argument("lanes-time: the lane context is below the prompt and "
+                                        "the decode rounds");
+        }
+        const std::filesystem::path dir = options.out / ("c" + std::to_string(lanes));
+        std::filesystem::create_directories(dir);
+        fn::Program program(model,
+                            program_options_for(options, static_cast<std::int32_t>(context),
+                                                fn::LogitColumns::Last, {}, lanes,
+                                                options.kv_capacity),
+                            device);
+        print_plan(program);
+        std::vector<fn::Lane> open;
+        std::vector<std::int32_t> tokens;
+        for (std::int32_t i = 0; i < lanes; ++i) {
+            open.push_back(open_greedy(program, reserve));
+            tokens.push_back(prefill_prompt(
+                program, open.back(),
+                stream_tokens.subspan(static_cast<std::size_t>(i + options.prompt_offset) *
+                                          static_cast<std::size_t>(prompt_tokens),
+                                      static_cast<std::size_t>(prompt_tokens))));
+        }
+        const std::vector<std::uint32_t> limits(static_cast<std::size_t>(lanes),
+                                                static_cast<std::uint32_t>(width));
+        const std::vector<std::int32_t> one_per_row(static_cast<std::size_t>(lanes), 1);
+        std::vector<double> round_ms;
+        round_ms.reserve(static_cast<std::size_t>(rounds));
+        for (std::int32_t round = 0; round < rounds; ++round) {
+            const auto start = std::chrono::steady_clock::now();
+            static_cast<void>(program.decode_round(open, tokens, limits, fn::RoundLogprobs::Skip));
+            program.resolve_round(one_per_row);
+            round_ms.push_back(seconds_since(start) * 1e3);
+            for (std::size_t row = 0; row < tokens.size(); ++row) {
+                tokens[row] = stream_tokens[continuation + row * static_cast<std::size_t>(rounds) +
+                                            static_cast<std::size_t>(round)];
+            }
+        }
+        std::ofstream report(dir / "timing.json");
+        report << "{\"prompt_tokens\":" << prompt_tokens << ",\"lanes\":" << lanes
+               << ",\"width\":" << width
+               << ",\"kv_capacity_tokens\":" << program.kv_capacity_tokens()
+               << ",\"warmup\":" << options.warmup << ",\"round_ms\":[";
+        for (std::size_t i = 0; i < round_ms.size(); ++i) {
+            report << (i ? "," : "") << round_ms[i];
+        }
+        report << "]}\n";
+        if (!report) { throw std::runtime_error("cannot write timing.json"); }
+        std::cerr << "C=" << lanes << ": timed " << rounds << " rounds\n";
+    }
+    return 0;
+}
+
 int run_decode_forced(const Options& options, std::span<const std::int32_t> all_tokens,
                       std::int64_t sequences) {
     const auto length =
@@ -1915,6 +2018,7 @@ int run(const Options& options) {
     if (options.lanes_bench_mode) { return run_lanes_bench(options, all_tokens); }
     if (options.dflash_acceptance_mode) { return run_dflash_acceptance(options, token_file); }
     if (options.lanes_trace_mode) { return run_lanes_trace(options, all_tokens); }
+    if (options.lanes_time_mode) { return run_lanes_time(options, all_tokens); }
     if (options.pipeline_check_mode) { return run_pipeline_check(options, all_tokens); }
     if (options.trace_mode) { return run_trace(options, all_tokens); }
     const auto length =
