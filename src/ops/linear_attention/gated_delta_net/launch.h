@@ -64,9 +64,20 @@ void launch_tree_schedule(const std::int32_t* parent_index, const std::int32_t* 
                           std::int32_t width, std::int32_t batch, std::int32_t* schedule,
                           cudaStream_t stream);
 
+// publish_convolution / advance_recurrence select the planes gdn_replay_fold writes; at least one
+// is true.
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        cudaStream_t stream);
+                        bool publish_convolution, bool advance_recurrence, cudaStream_t stream);
+
+// Chain record preceded by each row's pending-prefix fold (gated_delta_net_replay_record_pending).
+void launch_recurrent_record_pending(const Tensor& q, const Tensor& k, const Tensor& v,
+                                     const Tensor& g, const Tensor& beta, float scale,
+                                     Tensor& ssm_states, const Tensor& valid_columns,
+                                     const Tensor& initial_state_slots, Tensor& key_record,
+                                     Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                     const GdnReplayRecords& pending, std::int32_t pending_layer,
+                                     const Tensor& pending_rows, cudaStream_t stream);
 
 std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t tokens);
 

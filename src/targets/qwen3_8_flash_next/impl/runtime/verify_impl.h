@@ -1,6 +1,7 @@
-// Included inside the target namespace by forward.cpp. Chain recording leaves the canonical
-// recurrent states and logical frontiers untouched; QSA's causal consumers ignore provisional
-// slots beyond the frontier, which subsequent execution overwrites.
+// Included inside the target namespace by forward.cpp. Chain recording leaves the logical
+// frontiers and every committed state untouched; it writes a recurrent slot only to fold that
+// lane's deferred, already committed GDN prefix (State's class comment). QSA's causal consumers
+// ignore provisional slots beyond the frontier, which subsequent execution overwrites.
 
 template <class Allocator>
 Forward::VerifyStorage Forward::allocate_verify(Allocator& allocator, const ForwardOptions& options,
@@ -19,6 +20,12 @@ Forward::VerifyStorage Forward::allocate_verify(Allocator& allocator, const Forw
     storage.value_records = allocator.alloc(
         DType::BF16, {kGdnHeadDim, kGdnValueHeads, options.max_verify_width, outer});
     storage.gate_records =
+        allocator.alloc(DType::FP32, {2, kGdnValueHeads, options.max_verify_width, outer});
+    storage.pending_key_records =
+        allocator.alloc(DType::BF16, {kGdnHeadDim, kGdnKeyHeads, options.max_verify_width, outer});
+    storage.pending_value_records = allocator.alloc(
+        DType::BF16, {kGdnHeadDim, kGdnValueHeads, options.max_verify_width, outer});
+    storage.pending_gate_records =
         allocator.alloc(DType::FP32, {2, kGdnValueHeads, options.max_verify_width, outer});
     storage.commit_ingress =
         allocator.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(VerifyCommitIngress))});
@@ -103,6 +110,35 @@ GdnReplayRecords Forward::verify_records(std::int32_t width) const {
     return records;
 }
 
+GdnReplayRecords Forward::pending_records() const {
+    GdnReplayRecords records = verify_records(options_.max_verify_width);
+    records.conv             = Tensor();
+    records.key              = verify_.pending_key_records;
+    records.value            = verify_.pending_value_records;
+    records.gate             = verify_.pending_gate_records;
+    return records;
+}
+
+void Forward::copy_pending_records(std::int32_t width, std::int32_t rows, cudaStream_t stream) {
+    // Layer l's rows [0, rows) are one contiguous run of rows * width columns starting at column
+    // l * lanes * width, in both banks.
+    const GdnReplayRecords source = verify_records(width);
+    const auto copy               = [&](const Tensor& from, void* to, std::size_t column_bytes) {
+        const std::size_t pitch = column_bytes * static_cast<std::size_t>(width) *
+                                  static_cast<std::size_t>(state_.lanes());
+        const std::size_t run =
+            column_bytes * static_cast<std::size_t>(width) * static_cast<std::size_t>(rows);
+        CUDA_CHECK(cudaMemcpy2DAsync(to, pitch, from.data, pitch, run, kGdnLayers,
+                                     cudaMemcpyDeviceToDevice, stream));
+    };
+    copy(source.key, verify_.pending_key_records.data,
+         static_cast<std::size_t>(kGdnHeadDim) * kGdnKeyHeads * sizeof(std::uint16_t));
+    copy(source.value, verify_.pending_value_records.data,
+         static_cast<std::size_t>(kGdnHeadDim) * kGdnValueHeads * sizeof(std::uint16_t));
+    copy(source.gate, verify_.pending_gate_records.data,
+         static_cast<std::size_t>(2) * kGdnValueHeads * sizeof(float));
+}
+
 Forward::SubChunk Forward::verify_batch(std::int32_t width, std::int32_t rows) const {
     const std::int32_t tokens = width * rows;
     return SubChunk{
@@ -168,6 +204,33 @@ void Forward::prepare_verify(std::span<const std::int32_t> lanes,
             }
         }
     }
+    // Batch rows fold their lanes' deferred GDN prefixes inside the record Op. Every other lane's
+    // prefix is settled now, on the fold stream so the drafter's fork does not wait for it: the
+    // next deferring commit rewrites the bank it lives in. The round's layers wait for the settle
+    // through the GDN write event.
+    std::array<std::int32_t, kMaxLanes> absent{};
+    std::size_t absent_count = 0;
+    for (std::int32_t lane = 0; lane < state_.lanes(); ++lane) {
+        if (state_.gdn_deferred(lane) &&
+            std::find(lanes.begin(), lanes.end(), lane) == lanes.end()) {
+            absent[absent_count++] = lane;
+        }
+    }
+    state_.settle_gdn(std::span<const std::int32_t>(absent).first(absent_count),
+                      fold_stream_.value().get());
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        ingress.pending[row] = state_.gdn_pending(lanes[row]);
+    }
+}
+
+void Forward::settle_round_prefixes(std::span<const std::int32_t> lanes, RoundOutcome outcome) {
+    for (const std::int32_t lane : lanes) {
+        if (outcome == RoundOutcome::Completed) {
+            state_.consume_gdn_pending(lane);
+        } else {
+            state_.mark_gdn_ambiguous(lane);
+        }
+    }
 }
 
 Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std::int32_t> tokens,
@@ -179,6 +242,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         schedule == RoundSchedule::Whole ? HelperRoundSplit::Whole : round_split(rows, width);
     auto& ingress = *static_cast<VerifyIngress*>(verify_ingress_staging_.value().data());
     state_.order_after_gdn_writes(stream_);
+    bool layers_submitted = false;
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) { static_cast<void>(helper_->begin_round(rows, width, split)); }
@@ -195,6 +259,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         ops::embedding(chunk.token_ids, model_.embedding, embedded, stream_);
         Tensor residual = residual_columns(chunk);
         ops::hyper_connection_broadcast(embedded, residual, stream_);
+        layers_submitted = true;
         enqueue_layer_loop(enqueue_round_chunks(chunk, split), false, RowSource::Resident, {},
                            nullptr, 0, kPleLayer);
 
@@ -215,6 +280,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         head(0, chunk.tokens());
         enqueue_round_cache_counts();
         CUDA_CHECK(cudaStreamSynchronize(stream_));
+        settle_round_prefixes(lanes, RoundOutcome::Completed);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) { helper_->finish_round(); }
 #endif
@@ -224,6 +290,8 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         pending_verify_rows_  = chunk.rows;
         return logits(chunk.tokens());
     } catch (...) {
+        // Some layers may already have folded the rows' deferred prefixes.
+        if (layers_submitted) { settle_round_prefixes(lanes, RoundOutcome::Failed); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) {
             drain_helper_round();
@@ -238,6 +306,13 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
     }
 }
 
+void Forward::set_deferred_gdn_fold_rows(std::int32_t rows) {
+    if (rows < 1) {
+        throw std::invalid_argument("Flash-Next deferred GDN fold rows must be positive");
+    }
+    deferred_gdn_fold_rows_ = rows;
+}
+
 void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
     require_resolved();
     const std::int32_t width = pending_verify_width_;
@@ -248,6 +323,12 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
     const auto& ingress =
         *static_cast<const VerifyIngress*>(verify_ingress_staging_.value().data());
     auto& commit = *static_cast<VerifyCommitIngress*>(verify_commit_staging_.value().data());
+    // The round's rows applied every deferred prefix they had, and prepare_verify settled the
+    // others, so the bank holds nothing live and a deferring commit may overwrite it.
+    const bool defer = rows >= deferred_gdn_fold_rows_;
+    if (defer && state_.gdn_pending_any()) {
+        throw std::logic_error("Flash-Next commit would overwrite live deferred GDN prefixes");
+    }
     std::array<ops::GdnReplayFoldRow, kMaxLanes> fold{};
     for (std::int32_t row = 0; row < rows; ++row) {
         const auto index = static_cast<std::size_t>(row);
@@ -299,18 +380,31 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
     }
     // The fold reads only the records and GDN slots, which nothing above touches. Starting it
     // after the selects keeps their kernels from queueing behind the fold grid at equal priority;
-    // the next speculative drafter, which needs the pending features, runs beside it.
+    // the next speculative drafter, which needs the pending features, runs beside it. A deferring
+    // commit (gdn_fold_route.h) publishes only the convolution history and keeps the accepted
+    // recurrent records in the pending bank, which the round's record Ops have finished reading;
+    // the next verification or settle folds them. The convolution history must be current
+    // before the next round's projection reads it.
     cudaStream_t fold_stream = fold_stream_.value().get();
     CUDA_CHECK(cudaEventRecord(fold_fork_.get(), stream_));
     CUDA_CHECK(cudaStreamWaitEvent(fold_stream, fold_fork_.get(), 0));
-    ops::gdn_replay_fold(
-        verify_records(width), state_.gdn_all_layers(),
-        std::span<const ops::GdnReplayFoldRow>(fold.data(), static_cast<std::size_t>(rows)),
-        fold_stream);
+    const auto fold_rows =
+        std::span<const ops::GdnReplayFoldRow>(fold.data(), static_cast<std::size_t>(rows));
+    if (defer) {
+        copy_pending_records(width, rows, fold_stream);
+        ops::gdn_replay_fold(verify_records(width), state_.gdn_all_layers(), fold_rows, fold_stream,
+                             ops::GdnReplayFoldPart::Convolution);
+    } else {
+        ops::gdn_replay_fold(verify_records(width), state_.gdn_all_layers(), fold_rows, fold_stream,
+                             ops::GdnReplayFoldPart::Complete);
+    }
     state_.record_gdn_writes(fold_stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
     const auto lanes =
         std::span<const std::int32_t>(ingress.lanes).first(static_cast<std::size_t>(rows));
+    // Record the deferral as soon as the convolution part is enqueued: a later failure then leaves
+    // the recurrent prefix pending, as the Complete route leaves it folded, never lost.
+    if (defer) { state_.defer_gdn_prefixes(lanes, commit_counts, width); }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
     const auto tokens =
         std::span<const std::int32_t>(ingress.tokens)
             .first(static_cast<std::size_t>(rows) * static_cast<std::size_t>(width));
