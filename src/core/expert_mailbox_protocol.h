@@ -61,6 +61,12 @@ enum class ExpertDecodeRing : std::uint32_t { Primary = 0, Split = 1 };
 enum class ExpertWireError : std::uint32_t { None, Cancelled, Deadline, Protocol, Helper, Runtime };
 enum class ExpertWireSide : std::uint32_t { Cuda = 1, Hip = 2, Host = 3 };
 
+// Every error but cancellation poisons the round and the mailbox.
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr bool
+expert_wire_fatal(ExpertWireError code) noexcept {
+    return code != ExpertWireError::None && code != ExpertWireError::Cancelled;
+}
+
 // Each sequence has exactly one writer. Payload/status fields are protected by release/acquire
 // of sequence; host never changes them while a round is active. Cancellation has its own line.
 // After successful joins the host may clear benign cancellation codes and copy guards, never
@@ -98,8 +104,14 @@ expert_packet_tokens(ExpertDecodeRing ring, std::uint32_t tokens,
     return ring == ExpertDecodeRing::Primary ? first_tokens : tokens - first_tokens;
 }
 
+// Host-written drain lines, compared against the round's control sequence. `sequence` is benign
+// cancellation: decode waits stop on it, but prefill ticket waits do not, because a queued copy's
+// ring slot stays leased until its ticket arrives. `abort` names a round the host has already
+// poisoned (round watchdog deadline or failed runtime join); it, like a fatal code on either
+// failure line, ends every wait, since a poisoned round's slots are never reused.
 struct alignas(128) ExpertWireCancellation {
     std::uint64_t sequence;
+    std::uint64_t abort;
 };
 
 // The first fatal record of a side. `ring` names the decode ring of the failing slot; prefill-ring
@@ -114,6 +126,7 @@ struct alignas(128) ExpertWireFailure {
 
 static_assert(sizeof(ExpertWireHeader) == 128);
 static_assert(sizeof(ExpertWireControl) == 128);
+static_assert(sizeof(ExpertWireCancellation) == 128);
 static_assert(sizeof(ExpertWireFailure) == 128);
 
 // Runtime-neutral aliases: these addresses are valid only on the named runtime. Input planes

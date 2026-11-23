@@ -45,16 +45,21 @@ public:
     [[nodiscard]] std::uint64_t begin_prefill(std::uint32_t requests, void* cuda_stream,
                                               const HipStream& hip_stream,
                                               const HipStream& response_stream);
+    // Benign cancellation of the active round. Decode waits stop on it; prefill ticket waits
+    // keep their ring slots leased and still end only on their tickets, their deadlines, or a
+    // fatal failure or host abort of the round.
     void cancel() noexcept;
     // Exception/teardown path: request cancellation and join. If both joins succeed and only
     // cancellation was latched, clear its device codes/seals at idle for reuse. Fatal errors
     // remain sticky; failed runtime joins retain backing until process exit. No output from
     // the discarded round is licensed.
     void cancel_and_drain() noexcept;
-    // Coarse watchdog: 30 s until host cancellation, then drain bounded GPU polls. Throws HipError
-    // with the latched sequence/layer/side after both join attempts, never licenses failed output.
-    // A cancelled finish throws to prevent output licensing; cancel_and_drain may then recover
-    // benign host cancellation. Protocol, deadline, helper and runtime failures stay sticky.
+    // Coarse watchdog: past the round deadline (30 s decode, 300 s prefill) it latches a Host
+    // Deadline and aborts the round, which ends every mailbox ticket and response wait; a runtime
+    // fault seen while joining aborts it the same way before the other join. Throws HipError with
+    // the latched sequence/layer/side after both join attempts, never licenses failed output. A
+    // cancelled finish throws to prevent output licensing; cancel_and_drain may then recover benign
+    // host cancellation. Protocol, deadline, helper and runtime failures stay sticky.
     void finish();
     [[nodiscard]] ExpertWireFailure failure() const;
     // True at idle/joined boundaries. After a failed drain, enclosing owners must also be retained.
@@ -139,8 +144,9 @@ struct ExpertPrefillShape {
 // pinned request payload (activations [n, activation_row_bytes], scales [n] FP32 when
 // row_scales, route ids I32 [n,10] and weights FP32 [n,10]), then one kernel that
 // release-publishes the header (Failed after a latched error or cancellation). The acquire
-// waits for the matching response (bounded by kExpertPrefillWaitNs; a failure latches its error
-// and the round must not be licensed) and then DMA-copies BF16 [n,2560] into `result`. The copy
+// waits for the matching response (bounded by kExpertPrefillWaitNs and ended early only by a fatal
+// failure or host abort of the round, not by cancellation; a failure latches its error and the
+// round must not be licensed) and then DMA-copies BF16 [n,2560] into `result`. The copy
 // runs even after a failed wait, so the bytes of a failed round are unspecified and never
 // licensed. Planes are 16-byte aligned.
 void expert_mailbox_cuda_prefill_publish(ExpertPrefillView view, const ExpertPrefillShape& shape,

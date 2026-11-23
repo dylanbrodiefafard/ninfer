@@ -832,6 +832,121 @@ void prefill_cancel_mid_round() {
     }
     std::puts("mailbox prefill cancel-after-3, partial drain and fresh round=ok");
 }
+
+// One shape per request of a fault test round: full 64-token A16 packets, layer k.
+ExpertPrefillShape fault_shape(std::uint32_t k) {
+    return ExpertPrefillShape{.request              = k,
+                              .layer                = k,
+                              .tokens               = 64,
+                              .activation_row_bytes = kExpertActivationBytes,
+                              .row_scales           = false};
+}
+
+// Six requests queued in the production order (publish k, collect k - 1) against a helper that
+// never answers, as when a faulted HIP stream runs none of its queued exports. The first acquire
+// must latch its own Deadline after one kExpertPrefillWaitNs and every later acquire must stop on
+// that fatal record, so the round joins after one wait deadline, not one per queued request.
+void prefill_stalled_helper() {
+    constexpr std::uint32_t kRequests = 6, kCapacity = 64;
+    CudaStream cuda;
+    HipStream hip, response;
+    ExpertMailbox box(1, 0, kCapacity);
+    CudaBuffer x(kCapacity * kExpertActivationBytes), ids(kCapacity * kExpertPrefillPlaneBytes),
+        weights(kCapacity * kExpertPrefillPlaneBytes),
+        result(kCapacity * kExpertPrefillResultBytes);
+    cuda_check(cudaMemset(x.data, 0, kCapacity * kExpertActivationBytes));
+    cuda_check(cudaMemset(ids.data, 0xff, kCapacity * kExpertPrefillPlaneBytes));
+    cuda_check(cudaMemset(weights.data, 0, kCapacity * kExpertPrefillPlaneBytes));
+    cuda_check(cudaDeviceSynchronize());
+    const auto start = std::chrono::steady_clock::now();
+    static_cast<void>(box.begin_prefill(kRequests, cuda.value, hip, response));
+    for (std::uint32_t k = 0; k <= kRequests; ++k) {
+        if (k < kRequests) {
+            expert_mailbox_cuda_prefill_publish(box.cuda_prefill_view(), fault_shape(k), x.data,
+                                                nullptr, ids.data, weights.data, cuda.value);
+        }
+        if (k > 0) {
+            expert_mailbox_cuda_prefill_acquire(box.cuda_prefill_view(), fault_shape(k - 1),
+                                                result.data, cuda.value);
+        }
+    }
+    bool failed = false;
+    try {
+        box.finish();
+    } catch (const HipError&) { failed = true; }
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto error = box.failure();
+    require(failed && error.code == ExpertWireError::Deadline &&
+                error.side == ExpertWireSide::Cuda && error.layer == 0,
+            "stalled prefill helper did not latch the first acquire's Deadline");
+    require(box.drained() && hip.ready() && response.ready(),
+            "stalled prefill round did not join both runtimes");
+    constexpr double kWaitSeconds = static_cast<double>(kExpertPrefillWaitNs) * 1e-9;
+    require(seconds >= kWaitSeconds && seconds < kWaitSeconds + 10.0,
+            "queued prefill acquires did not stop on the first acquire's fatal record");
+    bool refused = false;
+    try {
+        static_cast<void>(box.begin_prefill(1, cuda.value, hip, response));
+    } catch (const HipError&) { refused = true; }
+    require(refused, "a stalled prefill round left the mailbox reusable");
+    std::printf("mailbox prefill stalled helper requests=%u seconds=%.2f ok\n", kRequests, seconds);
+}
+
+// Six helper requests queued (import, then export on the response stream, entry reuse behind the
+// export events) while the primary's context faults before it publishes any. finish() sees the
+// sticky CUDA error before the HIP join and aborts the round, so every queued import stops at
+// once instead of the first one running out its kExpertPrefillWaitNs deadline. Context poisoning
+// needs its own process; the CUDA stream is retained as in asynchronous_error().
+void prefill_cuda_fault() {
+    constexpr std::uint32_t kRequests = 6, kCapacity = 64;
+    cudaStream_t cuda = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&cuda, cudaStreamNonBlocking));
+    HipStream hip, response;
+    double seconds = 0;
+    {
+        ExpertMailbox box(1, 0, kCapacity);
+        HipBuffer ax(kCapacity * kExpertActivationBytes), sc(kCapacity * kExpertPrefillScaleBytes),
+            hi(kCapacity * kExpertPrefillPlaneBytes), hw(kCapacity * kExpertPrefillPlaneBytes),
+            out(std::size_t{kExpertPrefillRing} * kCapacity * kExpertPrefillResultBytes),
+            counts(kExpertPrefillRing * sizeof(std::uint32_t));
+        std::array<HipEvent, kExpertPrefillRing> computed, exported;
+        hip_zero(out.data(), out.size(), hip);
+        hip.synchronize();
+        static_cast<void>(box.begin_prefill(kRequests, cuda, hip, response));
+        for (std::uint32_t k = 0; k < kRequests; ++k) {
+            const auto slot     = k % kExpertPrefillRing;
+            auto* const count   = static_cast<std::uint32_t*>(counts.data()) + slot;
+            auto* const partial = static_cast<std::byte*>(out.data()) +
+                                  std::size_t{slot} * kCapacity * kExpertPrefillResultBytes;
+            if (k >= kExpertPrefillRing) { exported[slot].wait(hip); }
+            expert_mailbox_hip_prefill_import(box.hip_prefill_view(), fault_shape(k), ax.data(),
+                                              sc.data(), hi.data(), hw.data(), count, hip);
+            computed[slot].record(hip);
+            computed[slot].wait(response);
+            expert_mailbox_hip_prefill_export(box.hip_prefill_view(), fault_shape(k), partial,
+                                              count, response);
+            exported[slot].record(response);
+        }
+        const auto launch = mailbox_test_cuda_error(cuda);
+        require(launch == cudaSuccess || launch == cudaErrorIllegalAddress,
+                "unexpected fault-injection launch status");
+        // The fault is sticky before finish queries the stream.
+        require(cudaStreamSynchronize(cuda) != cudaSuccess, "CUDA fault injection did not fault");
+        const auto start = std::chrono::steady_clock::now();
+        bool typed       = false;
+        try {
+            box.finish();
+        } catch (const HipError&) { typed = true; }
+        seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        require(typed && box.failure().code == ExpertWireError::Runtime &&
+                    box.failure().side == ExpertWireSide::Host && !box.drained(),
+                "CUDA fault during a prefill round did not become a Host Runtime failure");
+        require(hip.ready() && response.ready(), "aborted prefill round left HIP work pending");
+        require(seconds < 5.0, "queued helper imports did not stop on the host abort");
+    }
+    std::printf("mailbox prefill CUDA fault requests=%u seconds=%.2f ok\n", kRequests, seconds);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -849,6 +964,10 @@ int main(int argc, char** argv) {
             prefill_round(true);
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-cancel") {
             prefill_cancel_mid_round();
+        } else if (argc == 2 && std::string_view(argv[1]) == "prefill-stall") {
+            prefill_stalled_helper();
+        } else if (argc == 2 && std::string_view(argv[1]) == "prefill-cuda-fault") {
+            prefill_cuda_fault();
         } else if (argc == 2 && std::string(argv[1]) == "late-finish") {
             late_finish();
         } else if (argc == 2 && std::string(argv[1]) == "host-exception-reuse") {

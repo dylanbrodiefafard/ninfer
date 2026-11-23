@@ -263,8 +263,7 @@ struct ExpertMailbox::Impl {
                                     .sequence = sequence,
                                     .layer    = pending,
                                     .ring     = pending_ring};
-                    std::atomic_ref<std::uint64_t>(host[0].cancellation->sequence)
-                        .store(sequence, std::memory_order_release);
+                    abort_round();
                     armed = false;
                     continue;
                 }
@@ -305,6 +304,17 @@ struct ExpertMailbox::Impl {
         }
         wake.notify_all();
         return sequence;
+    }
+
+    // Only for an active round that ends in a typed Host failure (round deadline or runtime
+    // fault), so it is never recovered: raises the cancellation line the decode waits stop on and
+    // the abort line that also ends the prefill ticket waits, which ignore cancellation. Both are
+    // host-only lines and guard no data.
+    void abort_round() noexcept {
+        std::atomic_ref<std::uint64_t>(host[0].cancellation->abort)
+            .store(sequence, std::memory_order_release);
+        std::atomic_ref<std::uint64_t>(host[0].cancellation->sequence)
+            .store(sequence, std::memory_order_release);
     }
 
     void disarm() {
@@ -501,14 +511,16 @@ void ExpertMailbox::finish() {
         return;
     }
     const auto query = cudaStreamQuery(impl_->cuda_stream);
-    if (query != cudaSuccess && query != cudaErrorNotReady) { cancel(); }
+    // A runtime fault always ends in a Host Runtime failure below, so it aborts the round: the
+    // peer's prefill waits then stop at once instead of each running out its own deadline.
+    if (query != cudaSuccess && query != cudaErrorNotReady) { impl_->abort_round(); }
     std::exception_ptr hip_error;
     const auto join_hip = [&](const HipStream& stream) {
         try {
             stream.synchronize();
         } catch (...) {
             if (!hip_error) { hip_error = std::current_exception(); }
-            cancel();
+            impl_->abort_round();
         }
     };
     join_hip(*impl_->hip_stream);

@@ -785,6 +785,15 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> async-error)
   set_tests_properties(ninfer_expert_mailbox_async_error_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 30)
+  add_test(NAME ninfer_expert_mailbox_prefill_cuda_fault_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cuda-fault)
+  set_tests_properties(ninfer_expert_mailbox_prefill_cuda_fault_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 30)
+  # One 30 s prefill wait deadline, then prompt exits of the queued acquires.
+  add_test(NAME ninfer_expert_mailbox_prefill_stall_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-stall)
+  set_tests_properties(ninfer_expert_mailbox_prefill_stall_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 75)
 
   # Keep the placement oracle independent of both GPU runtimes.
   set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)

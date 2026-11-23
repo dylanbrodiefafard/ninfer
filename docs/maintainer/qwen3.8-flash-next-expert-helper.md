@@ -796,8 +796,9 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   up to 20 MiB, which one stream-ordered DMA moves at link bandwidth, and the export kernel's
   release follows that completed copy, so the ring keeps its own export step while the decode
   slots keep the direct response published by the Op (by the publish kernel that follows the
-  grouped route above 48 columns). Ring waits are one-thread system-scope
-  acquire loads; the decode slots' relaxed polling with a fence on match is not applied to them.
+  grouped route above 48 columns). Ring waits are one thread each and poll the ticket together
+  with the abort line and both failure codes in relaxed loads, with a system acquire fence on the
+  match, like the decode slots.
   Headers carry the ticket
   `(round << 20) | (k + 1)`, unique across requests and rounds, so stale entries never match and
   flags are never reset. Helper work for a request is queued eagerly right after its CUDA
@@ -809,7 +810,14 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   scratch stay single-buffered. A cancelled prefill response carries `Cancelled` in the header,
   so the primary can classify it from the acquired ticket without observing the host flag.
   Cancellation does not skip the ticket waits for queued copies; a flag alone cannot release
-  a ring slot. Only the import stream writes the HIP failure line. Finish and cancellation drain
+  a ring slot. A fatal code on either failure line, or the host's abort line, ends every ring wait
+  at once: the host writes the abort line when the round watchdog expires (with a Host
+  `Deadline`) or finish observes a runtime fault (a CUDA stream error or a failed HIP join, with a
+  Host `Runtime`), and a poisoned round is never
+  recovered and its backing is freed only after both runtimes join, so the queued copies it lets
+  run move only unlicensed bytes. A stalled peer therefore costs one 30 s wait deadline per round,
+  not one per queued request, and the 300 s round bound holds. Only the import stream writes the
+  HIP failure line. Finish and cancellation drain
   both streams, even for partial submission. The measured reserve includes both result slots and streams;
   startup exercises the mapped response DMA and export kernel before measuring that reserve.
 - **Overlap.** In the layer-major schedule each sub-chunk publishes its request before its local
