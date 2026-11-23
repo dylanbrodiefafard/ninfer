@@ -1100,12 +1100,15 @@ with the half's width, and the R9700 gains only that difference minus its own pe
 `W >= 3` (`K >= 2`), and `T = rows × W <= 48`. In greedy 4K-prompt A/B with the helper and
 1M NVFP4 KV, splitting at the helper table's default K reduces round time by 9–14% at C7–C12.
 Below C7 the earlier results were mixed (+2.3% at C3, −0.4% at C4, −3.9% at C5 and +0.4% at C6).
-A later fixed-K3 greedy A/B (two alternating pairs per cell, split at `rows >= 5` against
-`rows >= 7`) measured batch rounds 24.04 → 21.86 ms at C5 and 25.64 → 22.94 ms at C6. The
-streams diverge between arms (the split changes the T-dependent numerics below, so acceptance
-differs: 835 → 810 and 925 → 965 accepted drafts), so those deltas are not same-token
-measurements; the round counts also differ, and a lane's drain rounds below the threshold
-contribute at every cell. C4 stays unsplit.
+Sampled and greedy Engine A/Bs cannot compare these cells on the same tokens, because the split
+changes the T-dependent numerics below and the streams diverge. A fixed-work timing (teacher-forced
+anchors, exactly one committed token per row each round, so both arms run identical round shapes;
+K3, verify width 4, 4K prompts, 100 measured rounds, two alternating pairs) measured split at
+`rows >= 5` against `rows >= 7`: 19.15 → 18.34 ms at C5 (−0.81 ms) and 20.84 → 19.91 ms at C6
+(−0.93 ms), with C7, split in both arms, as a noise control at +0.33 ms. `pipeline-check` passes
+for the newly split shapes (B 5–6, W 3–4): each half equals running it alone, the captured round
+equals eager verification, and pipelined against unsplit logits agree on top-1 at every step
+(mean KL 3.9e-4 to 1.2e-3, max 0.015). C4 stays unsplit.
 Width-2 (K1) results range from −6.0% to +1.3% at C9–C12, so width-2 rounds stay unsplit.
 Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns the rule
 (`round_split`), and Forward asks it, so the CUDA graphs and the HIP graph agree.

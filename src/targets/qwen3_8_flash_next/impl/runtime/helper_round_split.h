@@ -21,10 +21,10 @@ enum class HelperRoundSplit : std::uint8_t { Whole, Halves };
 // Which split an eager verification uses: the Program's policy, or the unsplit round.
 enum class RoundSchedule : std::uint8_t { Policy, Whole };
 
-// Greedy fixed-K A/B at the helper table's default widths: splitting shortens the round by 2.2 ms
-// at C5 and 2.7 ms at C6 (two alternating pairs each, 4K prompt, K3), and by 9-14% at C7-C12;
-// C4 and width 2 (K1) are not faster. Above the persistent Op's column limit, the whole round
-// takes the grouped route (expert-helper doc section 12).
+// Fixed-work round timing (teacher-forced, one commit per row, K3, 4K prompt, two alternating
+// pairs) shows splitting shortens the round by 0.81 ms at C5 and 0.93 ms at C6 (about 4-5%);
+// greedy A/B shows 9-14% at C7-C12. C4 and width 2 (K1) are not faster. Above the persistent Op's
+// column limit, the whole round takes the grouped route (expert-helper doc section 12).
 inline constexpr std::int32_t kHelperPipelineMinRows  = 5;
 inline constexpr std::int32_t kHelperPipelineMinWidth = 3;
 
