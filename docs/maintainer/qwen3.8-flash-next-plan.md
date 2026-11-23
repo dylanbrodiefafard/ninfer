@@ -1050,11 +1050,36 @@ image once more after the round's record Op had already read it.
   score and ordinary decode settle their lanes before the GDN mixer reads the slot. Images, tier
   payloads and their format are unchanged. A failure after a round's layers were submitted marks
   its pending lanes ambiguous: they refuse export and verification until closed or overwritten.
-- Smaller batches keep the forked Complete fold, whose overlap with the drafter costs less than
-  the deferred route's fixed work there (the bank copy, the convolution publication and a fold
-  that no longer overlaps the drafter). The deferred route covers every width including K0.
+- One- and two-row batches keep the forked Complete fold, whose overlap with the drafter costs
+  less there than the deferred route's fixed work (the bank copy, the convolution publication and
+  a fold that no longer overlaps the drafter). The deferred route covers every width including
+  K0.
 - Memory: one extra key/value/gate bank, 16,768 bytes per column × 36 layers × lanes × chain
   width (41.45 MiB at 12 lanes and K5), planned with the verify storage.
+
+RTX 5090 + R9700 helper, Release `sm_120a`, CUDA 13.1, lanes-bench greedy fixed K, 4096-token
+`long_tokens.i32` prompts, 256 outputs, 1M NVFP4 KV, context 125000. Builds of this change with
+deferral at every batch size and at none share one VRAM layout, so expert placement and tokens
+are identical; batch-round time is decode seconds / (rounds / C), mean of two alternating pairs
+(one pair at C1–C3):
+
+| C, K | Fold at commit ms | Deferred ms | Change |
+|---|---:|---:|---:|
+| 1, K5 | 11.27 | 11.38 | +0.11 |
+| 2, K5 | 15.23 | 15.17 | −0.06 |
+| 3, K5 | 18.62 | 18.45 | −0.17 |
+| 4, K5 | 23.88 | 23.67 | −0.21 (−0.9%) |
+| 5, K3 | 22.71 | 22.34 | −0.37 (−1.6%) |
+| 6, K3 | 25.77 | 25.34 | −0.43 (−1.7%) |
+| 7, K3 | 25.36 | 24.92 | −0.44 (−1.8%) |
+| 8, K3 | 25.57 | 24.89 | −0.68 (−2.6%) |
+| 12, K2 | 30.36 | 29.12 | −1.23 (−4.1%) |
+
+So `kDeferredGdnFoldMinRows` is 3. Against the unchanged base (`cad54ce8`), helper-on tokens
+differ: the bank's 20–40 MiB shrink the expert cache by a few records, and helper greedy output
+depends on placement, so that comparison mixes trajectories. Primary-only, where placement does
+not change arithmetic, the deferred build matches the base token for token at C8 K3 (103.93 →
+101.08 ms per round) and C12 K2 (141.61 → 139.87 ms), one pair each.
 
 Qualification: `ninfer_gdn_replay_record_pending_test` (36-layer bank, C1 W1, C4 split old W6 /
 current W3 with a zero prefix, C6 dense W5 over old W2, split C8 W4 and C12 W3) compares every
