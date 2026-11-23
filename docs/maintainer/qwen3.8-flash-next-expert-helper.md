@@ -1096,10 +1096,16 @@ Per-layer split-and-join, with both halves joined before the next layer, gains n
 per-call layer chain is almost all fixed cost (103/121/127 us at T 4/12/16), so it does not shrink
 with the half's width, and the R9700 gains only that difference minus its own per-call floor.
 
-**Policy.** `helper_round_split.h` admits a split only at `rows >= 7`, verify width per row
+**Policy.** `helper_round_split.h` admits a split only at `rows >= 5`, verify width per row
 `W >= 3` (`K >= 2`), and `T = rows × W <= 48`. In greedy 4K-prompt A/B with the helper and
 1M NVFP4 KV, splitting at the helper table's default K reduces round time by 9–14% at C7–C12.
-Below C7 the results are mixed: +2.3% at C3, −0.4% at C4, −3.9% at C5 and +0.4% at C6.
+Below C7 the earlier results were mixed (+2.3% at C3, −0.4% at C4, −3.9% at C5 and +0.4% at C6).
+A later fixed-K3 greedy A/B (two alternating pairs per cell, split at `rows >= 5` against
+`rows >= 7`) measured batch rounds 24.04 → 21.86 ms at C5 and 25.64 → 22.94 ms at C6. The
+streams diverge between arms (the split changes the T-dependent numerics below, so acceptance
+differs: 835 → 810 and 925 → 965 accepted drafts), so those deltas are not same-token
+measurements; the round counts also differ, and a lane's drain rounds below the threshold
+contribute at every cell. C4 stays unsplit.
 Width-2 (K1) results range from −6.0% to +1.3% at C9–C12, so width-2 rounds stay unsplit.
 Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns the rule
 (`round_split`), and Forward asks it, so the CUDA graphs and the HIP graph agree.
