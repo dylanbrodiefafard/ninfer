@@ -279,19 +279,19 @@ struct ExpertHelper::Impl {
                                    side_words.size_bytes(), cudaMemcpyHostToDevice,
                                    static_cast<cudaStream_t>(cuda_stream)));
         CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream)));
-        // The classes this Program can run: up to `lanes` rows of up to `round_width` columns.
+        // The classes the round policy runs: for each row count up to `lanes` and width up to
+        // `round_width`, the Halves class when the round is pipelined and the Whole class
+        // otherwise. (The Whole class of a pipelined shape is reached only by an explicit unsplit
+        // schedule.)
         std::int32_t helper_classes = 0, reachable = 0;
-        for (const HelperRoundSplit shape : {HelperRoundSplit::Whole, HelperRoundSplit::Halves}) {
-            for (std::int32_t rows = 1; rows <= lanes; ++rows) {
-                for (std::int32_t columns = 1; columns <= round_width; ++columns) {
-                    if (shape == HelperRoundSplit::Halves &&
-                        !helper_round_pipelined(pipeline, rows, columns)) {
-                        continue;
-                    }
-                    ++reachable;
-                    if (sides.side(rows, columns, shape) != ops::MoeMirrorSide::Primary) {
-                        ++helper_classes;
-                    }
+        for (std::int32_t rows = 1; rows <= lanes; ++rows) {
+            for (std::int32_t columns = 1; columns <= round_width; ++columns) {
+                const HelperRoundSplit shape = helper_round_pipelined(pipeline, rows, columns)
+                                                   ? HelperRoundSplit::Halves
+                                                   : HelperRoundSplit::Whole;
+                ++reachable;
+                if (sides.side(rows, columns, shape) != ops::MoeMirrorSide::Primary) {
+                    ++helper_classes;
                 }
             }
         }

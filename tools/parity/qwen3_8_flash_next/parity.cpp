@@ -105,8 +105,8 @@ Options:
   --expert-side-table PATH
                       with a helper, the startup side table of mirrored routes per round class
                       (runtime/expert_side_table.h; default: every class on the primary); not
-                      lanes-bench, which runs the Engine; pipeline-check takes only a table with
-                      one side for every class
+                      lanes-bench, which runs the Engine; lanes-check and pipeline-check take only
+                      a table with one side for every class
   --kv-format F        QSA state format: nvfp4 (default) or bf16
   --lanes L,..         lanes-check and pipeline-check: batch sizes (default 2,4,12);
                        lanes-bench: concurrencies
@@ -2083,7 +2083,18 @@ int run(const Options& options) {
     }
     if (options.decode_forced_mode) { return run_decode_forced(options, all_tokens, sequences); }
     if (options.bench_mode) { return run_bench(options, all_tokens); }
-    if (options.lanes_check_mode) { return run_lanes_check(options, all_tokens); }
+    if (options.lanes_check_mode) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        // Each batched lane is compared with its solo (one-row) run, so a table whose side
+        // depends on the row count would add a side change to the compared numerics.
+        const std::int32_t helper_classes = options.expert_sides.helper_classes();
+        if (helper_classes != 0 && helper_classes != fn::kExpertSideClasses) {
+            throw std::invalid_argument(
+                "lanes-check needs an expert side table with one side for every class");
+        }
+#endif
+        return run_lanes_check(options, all_tokens);
+    }
     if (options.lanes_bench_mode) { return run_lanes_bench(options, all_tokens); }
     if (options.dflash_acceptance_mode) { return run_dflash_acceptance(options, token_file); }
     if (options.lanes_trace_mode) { return run_lanes_trace(options, all_tokens); }

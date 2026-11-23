@@ -124,8 +124,8 @@ whose record is resident only on the primary runs there; a mirrored route runs o
 startup-fixed per-shape-class table selects (the primary by default and always in the Engine); the
 helper keeps every master copy. The helper returns its FP32 partial rounded to BF16; the primary
 adds it to the unrounded local partial in FP32 and rounds the result to BF16. Mirrors follow
-earlier traffic, so helper greedy output can depend on prior requests. Prefill keeps the static split and streams no windows:
-each prefill sub-chunk of at most 4,096 tokens sends its
+earlier traffic, so helper greedy output can depend on prior requests. Prefill keeps the static
+split and streams no windows: each prefill sub-chunk of at most 4,096 tokens sends its
 helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return), overlapped with the
 primary's work on the next sub-chunk, while the tail is read from mapped host memory. Startup
 streams each record once into the fixed slots, helper bank or mapped tail, copying selected

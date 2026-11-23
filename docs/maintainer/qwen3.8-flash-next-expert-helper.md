@@ -185,7 +185,8 @@ No Strata swaps. A static ownership mask avoids transfers, double ownership, gra
 replacement and state races at runtime. KV pressure changes only local residency, never
 ownership; flex reclaims cannot remove the helper's records. A helper-owned route executes
 remotely unless the primary holds a mirror of its record (§11.4): a copy in a flex slot, while the
-helper keeps the master, so dropping a mirror never needs the helper.
+helper keeps the master, so dropping a mirror never needs the helper. A mirrored route runs on the side that a
+startup-fixed per-shape-class table selects (the primary by default and always in the Engine).
 
 ### Capacity and hit-rate estimate
 
