@@ -44,6 +44,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -682,7 +683,6 @@ void verify_parity(const Inputs& inputs) {
 }
 
 #include "dflash_program_cases.h"
-#include "gdn_deferral_cases.h"
 
 void reuse_parity(const Inputs& inputs) {
     ninfer::DeviceContext device(0);
@@ -905,6 +905,8 @@ ninfer::GenerationResult reusable(ninfer::Engine& engine, const Tokens& prompt,
     return engine.generate(engine.prepare_tokens(prompt, true),
                            reuse_options(outputs, cache_write));
 }
+
+#include "gdn_deferral_cases.h"
 
 void idle_timeout_suite(const Inputs& inputs) {
     auto options                  = engine_options(inputs, 3, 4096, 12288);
@@ -2113,6 +2115,8 @@ int main(int argc, char** argv) {
             verify_parity(inputs);
         } else if (mode == "--gdn-deferral") {
             gdn_deferral_cases(inputs);
+        } else if (mode == "--gdn-deferral-engine") {
+            gdn_deferral_engine_cases(inputs);
         } else if (mode == "--dflash-program") {
             dflash_program_cases(inputs);
         } else if (mode == "--dflash-engine") {
@@ -2163,7 +2167,7 @@ int main(int argc, char** argv) {
             std::cerr
                 << "usage: " << argv[0]
                 << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
-                   "--reuse-parity|--verify-parity|--gdn-deferral|"
+                   "--reuse-parity|--verify-parity|--gdn-deferral|--gdn-deferral-engine|"
                    "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
                    "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"

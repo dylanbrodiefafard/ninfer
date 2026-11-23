@@ -344,9 +344,6 @@ ForwardOptions validated(const ForwardOptions& options) {
     if (options.dflash_features == DflashExecution::Enabled && options.max_verify_width == 0) {
         throw std::invalid_argument("Flash-Next DFlash features require a chain capacity");
     }
-    if (options.deferred_gdn_fold_rows < 1) {
-        throw std::invalid_argument("Flash-Next deferred GDN fold rows must be positive");
-    }
     return options;
 }
 
@@ -536,7 +533,6 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         priority_stream_.emplace(StreamPriority::Highest);
         std::construct_at(static_cast<VerifyIngress*>(verify_ingress_staging_->data()));
         std::construct_at(static_cast<VerifyCommitIngress*>(verify_commit_staging_->data()));
-        state_.bind_gdn_pending_bank(pending_records());
     }
     if ((drafter_ != nullptr) != (options_.dflash_features == DflashExecution::Enabled)) {
         throw std::invalid_argument("Flash-Next drafter and feature-capture configuration differ");
@@ -591,6 +587,9 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     if (options_.logits == LogitColumns::Last) { capture_decode_graphs(); }
     if (drafter_ != nullptr) { capture_spec_graphs(); }
     feature_columns_ = 0;
+    // Bound last, once nothing in the constructor can throw: the destructor, which unbinds, runs
+    // only for a constructed Forward.
+    if (options_.max_verify_width != 0) { state_.bind_gdn_pending_bank(pending_records()); }
 }
 
 Forward::~Forward() {

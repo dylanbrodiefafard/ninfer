@@ -80,8 +80,10 @@ namespace ninfer::targets::qwen3_8_flash_next {
  * by the next verification that includes the lane (gated_delta_net_replay_record_pending, then
  * consume_gdn_pending) or by settle_gdn, a Recurrence fold of the lane's bank row. This class is
  * the materialization point of every other GDN consumer: pack_continuation and copy_prefix settle
- * their source first, and close, unpack_continuation and the copy_prefix destination discard the
- * replaced prefix, so no image, fork or restore ever carries a pending prefix. A lane whose prefix
+ * their source first; close, unpack_continuation and the copy_prefix destination discard the
+ * replaced prefix, and a rewinding resize drops the prefix beyond its new frontier (keeping any
+ * ambiguity until an image replaces the slot), so no image, fork or restore ever carries a pending
+ * prefix. A lane whose prefix
  * may have been partly applied by a failed round is ambiguous (mark_gdn_ambiguous): settling or
  * exporting it throws std::logic_error until it is closed or overwritten.
  */

@@ -277,8 +277,10 @@ void State::resize(std::int32_t lane, std::int32_t frontier, std::int64_t reserv
         throw std::out_of_range("Flash-Next resize exceeds the lane's valid extent");
     }
     auto& state = lane_states_.at(static_cast<std::size_t>(lane));
-    // A rewind is followed by a restored image; a deferred prefix past the frontier is stale.
-    if (frontier < state.committed) { discard_gdn_pending(state); }
+    // A rewind is followed by a restored image (State::unpack_continuation, which also clears
+    // ambiguity); the deferred prefix past the new frontier is dropped now, while an ambiguous lane
+    // stays ambiguous until that image replaces its slot.
+    if (frontier < state.committed) { state.gdn_pending = 0; }
     const auto pages     = static_cast<std::uint32_t>(pages_of(reserve_tokens));
     const auto old_pages = state.pages.mapped_page_count();
     const PagedKVResize change{.allocation       = &state.pages,

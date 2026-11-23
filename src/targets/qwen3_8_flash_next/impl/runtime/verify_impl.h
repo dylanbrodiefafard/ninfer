@@ -306,6 +306,13 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
     }
 }
 
+void Forward::set_deferred_gdn_fold_rows(std::int32_t rows) {
+    if (rows < 1) {
+        throw std::invalid_argument("Flash-Next deferred GDN fold rows must be positive");
+    }
+    deferred_gdn_fold_rows_ = rows;
+}
+
 void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
     require_resolved();
     const std::int32_t width = pending_verify_width_;
@@ -318,7 +325,7 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
     auto& commit = *static_cast<VerifyCommitIngress*>(verify_commit_staging_.value().data());
     // The round's rows applied every deferred prefix they had, and prepare_verify settled the
     // others, so the bank holds nothing live and a deferring commit may overwrite it.
-    const bool defer = rows >= options_.deferred_gdn_fold_rows;
+    const bool defer = rows >= deferred_gdn_fold_rows_;
     if (defer && state_.gdn_pending_any()) {
         throw std::logic_error("Flash-Next commit would overwrite live deferred GDN prefixes");
     }
@@ -392,9 +399,12 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
                              ops::GdnReplayFoldPart::Complete);
     }
     state_.record_gdn_writes(fold_stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
     const auto lanes =
         std::span<const std::int32_t>(ingress.lanes).first(static_cast<std::size_t>(rows));
+    // Record the deferral as soon as the convolution part is enqueued: a later failure then leaves
+    // the recurrent prefix pending, as the Complete route leaves it folded, never lost.
+    if (defer) { state_.defer_gdn_prefixes(lanes, commit_counts, width); }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
     const auto tokens =
         std::span<const std::int32_t>(ingress.tokens)
             .first(static_cast<std::size_t>(rows) * static_cast<std::size_t>(width));
@@ -406,5 +416,4 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
             state_.set_dflash_pending_count(lanes[index], commit_counts[index]);
         }
     }
-    if (defer) { state_.defer_gdn_prefixes(lanes, commit_counts, width); }
 }

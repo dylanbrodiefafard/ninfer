@@ -79,10 +79,6 @@ struct ForwardOptions {
     DflashExecution dflash_features = DflashExecution::Disabled;
     // Diagnostic capture of packed verification routes, for expert-admission policy replay.
     bool trace_verify_routes = false;
-    // Smallest committing verification batch whose GDN recurrent fold is deferred to the next
-    // verification or settle (gdn_fold_route.h); qualification sets 1 or kMaxLanes + 1 to force
-    // one route at every batch size.
-    std::int32_t deferred_gdn_fold_rows = kDeferredGdnFoldMinRows;
     // Super-chunks of at least window_min_tokens stream each layer's non-resident expert records
     // through one of two VRAM windows of expert_window_bytes (a multiple of 256) and admit
     // nothing; narrower ones take the decode path (admit, fill, commit). The windows are F3 cache
@@ -381,11 +377,16 @@ public:
     // feature commits complete on the stream before the call returns; the GDN replay fold, which
     // follows them on the fold stream, may still run. State::record_gdn_writes marks its end:
     // every Forward call and State GDN copy orders its stream after it, and the next speculative
-    // round's drafter runs beside it (speculate()). A batch of at least
-    // options.deferred_gdn_fold_rows rows folds only the convolution history there and defers
+    // round's drafter runs beside it (speculate()). A batch of at least the deferred-fold row
+    // count (set_deferred_gdn_fold_rows) folds only the convolution history there and defers
     // the recurrent prefixes to State (its class comment), copying their records into the
     // pending bank on the fold stream.
     void commit_verify(std::span<const std::int32_t> commit_counts);
+    // Smallest committing batch whose GDN recurrent fold is deferred (gdn_fold_route.h). Only
+    // qualification changes it, to 1 or kMaxLanes + 1, to compare both routes in one Program; it
+    // may change at any resolved boundary, because no deferred prefix outlives the next
+    // verification's preparation. Throws std::invalid_argument for rows < 1.
+    void set_deferred_gdn_fold_rows(std::int32_t rows);
     // A highest-priority stream ordered after the work enqueued so far on the Forward's stream;
     // join_priority_stream orders the Forward's stream after the work then enqueued on the
     // priority stream. A pending GDN replay fold runs at the lowest priority, so kernels enqueued
@@ -844,6 +845,7 @@ private:
     ops::MoeMirrorState mirror_state_;
     GraphMemory graph_memory_;
     ForwardOptions options_;
+    std::int32_t deferred_gdn_fold_rows_ = kDeferredGdnFoldMinRows;
     cudaStream_t stream_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Program constructs this owner before Forward and destroys it after Forward's drain.

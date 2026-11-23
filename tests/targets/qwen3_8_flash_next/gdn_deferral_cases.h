@@ -1,9 +1,12 @@
 // Included inside the test namespace by test_engine_real.cpp. Deferred GDN prefixes
-// (fold-on-read) against folding at every commit: one scripted primary-only Program run per
-// route, greedy at fixed widths, must produce byte-identical continuation images at every
-// materialization point and identical tokens. The script covers K changes (including K0) with a
-// pending prefix, zero commits, a lane absent from a round, ordinary decode, a fork, prompt
-// continuation by prefill, and a suspend/restore of a pending lane through its packed image.
+// (fold-on-read) against folding at every commit: the same scripted run per route in one
+// Program, greedy at fixed widths, must produce byte-identical continuation state (GDN, PLE,
+// logits and DFlash metadata) at every materialization point and identical tokens. The script
+// covers K changes (including K0) with a pending prefix, zero commits, a lane absent from a round,
+// ordinary decode, a fork, prompt continuation by prefill, and a suspend/restore of a pending lane
+// through its packed image. With the expert helper the script runs eight requests, so K2+ rounds of
+// seven or eight rows run as pipelined halves whose second half reads its descriptors at a nonzero
+// row offset.
 
 struct DeferralTrace {
     std::vector<std::vector<std::byte>> images;
@@ -11,33 +14,49 @@ struct DeferralTrace {
     std::vector<std::int32_t> widths;
 };
 
-DeferralTrace gdn_deferral_script(const fn::LoadedModel& model, const Inputs& inputs,
-                                  ninfer::DeviceContext& device, std::int32_t deferred_rows) {
-    constexpr std::size_t kRequests = 6;
+// One Program serves both routes, so they share one expert placement: with the helper that keeps
+// arithmetic fixed only because the pinned cache size leaves no flex slots, hence no mirrors.
+fn::ProgramOptions gdn_deferral_options(const Inputs& inputs, std::size_t requests) {
     fn::ProgramOptions options;
-    options.ngram_table                    = inputs.ngram_table;
-    options.lanes                          = static_cast<std::int32_t>(kRequests + 1);
-    options.context_tokens                 = 256;
-    options.kv_capacity_tokens             = 256 * (kRequests + 1);
-    options.speculative.backend            = ninfer::SpeculativeBackend::DFlash;
-    options.speculative.draft_tokens       = 3;
-    options.speculative.adaptive_draft     = true;
-    options.forward.deferred_gdn_fold_rows = deferred_rows;
-    fn::Program program(model, options, device);
+    options.ngram_table                = inputs.ngram_table;
+    options.lanes                      = static_cast<std::int32_t>(requests + 1);
+    options.context_tokens             = 256;
+    options.kv_capacity_tokens         = static_cast<std::int64_t>(256 * (requests + 1));
+    options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
+    options.speculative.draft_tokens   = 3;
+    options.speculative.adaptive_draft = true;
+    options.expert_helper_pci          = inputs.expert_helper_pci;
+    if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
+    return options;
+}
+
+DeferralTrace gdn_deferral_script(fn::Program& program, ninfer::DeviceContext& device,
+                                  std::size_t requests, std::int32_t deferred_rows) {
+    constexpr std::size_t kMaxRequests = 8;
+    const std::size_t kRequests        = requests;
+    program.forward().set_deferred_gdn_fold_rows(deferred_rows);
 
     DeferralTrace trace;
     const auto bytes = program.state().continuation_bytes();
     ninfer::PinnedHostBuffer image(bytes);
-    const auto snapshot = [&](fn::Lane lane) {
+    // GDN, PLE and tail logits, then the 256-byte DFlash metadata block. The DFlash cyclic context
+    // and pending features between them are excluded: an open does not clear them, so the second
+    // run on the same lanes carries the first run's stale slots beyond what either reads.
+    const auto logits                          = program.state().continuation_tail_logits();
+    const auto state_end                       = logits.offset + logits.bytes;
+    constexpr std::size_t kDflashMetadataBytes = 256;
+    const auto snapshot                        = [&](fn::Lane lane) {
         program.state().pack_continuation(lane, image.data(), device.stream);
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         const auto* first = static_cast<const std::byte*>(image.data());
-        trace.images.emplace_back(first, first + bytes);
+        std::vector<std::byte> kept(first, first + state_end);
+        kept.insert(kept.end(), first + bytes - kDflashMetadataBytes, first + bytes);
+        trace.images.push_back(std::move(kept));
     };
 
-    std::array<fn::Lane, kRequests> lanes{};
-    std::array<std::int32_t, kRequests> anchors{};
-    std::array<Tokens, kRequests> history;
+    std::array<fn::Lane, kMaxRequests> lanes{};
+    std::array<std::int32_t, kMaxRequests> anchors{};
+    std::array<Tokens, kMaxRequests> history;
     for (std::size_t row = 0; row < kRequests; ++row) {
         lanes[row]         = program.open_lane(128, {}).value();
         history[row]       = prompt_tokens(17U + 5U * static_cast<std::uint32_t>(row),
@@ -50,9 +69,10 @@ DeferralTrace gdn_deferral_script(const fn::LoadedModel& model, const Inputs& in
     // One speculative round over rows `members` (indices into lanes) at width ceiling + 1.
     const auto round = [&](std::span<const std::size_t> members, std::int32_t ceiling,
                            Commit commit) {
-        std::array<fn::Lane, kRequests> batch{};
-        std::array<std::int32_t, kRequests> inputs_now{};
-        const std::array<std::uint32_t, kRequests> limits{64, 64, 64, 64, 64, 64};
+        std::array<fn::Lane, kMaxRequests> batch{};
+        std::array<std::int32_t, kMaxRequests> inputs_now{};
+        std::array<std::uint32_t, kMaxRequests> limits{};
+        limits.fill(64);
         for (std::size_t i = 0; i < members.size(); ++i) {
             batch[i]                                             = lanes[members[i]];
             inputs_now[i]                                        = anchors[members[i]];
@@ -66,7 +86,7 @@ DeferralTrace gdn_deferral_script(const fn::LoadedModel& model, const Inputs& in
         require(result.width >= 1 && result.width <= ceiling + 1,
                 "deferral round ran an unexpected width");
         trace.widths.push_back(result.width);
-        std::array<std::int32_t, kRequests> counts{};
+        std::array<std::int32_t, kMaxRequests> counts{};
         for (std::size_t i = 0; i < n; ++i) {
             counts[i] = commit == Commit::Reject                ? 0
                         : commit == Commit::Mixed && i % 3 == 1 ? 0
@@ -87,8 +107,9 @@ DeferralTrace gdn_deferral_script(const fn::LoadedModel& model, const Inputs& in
                                                 static_cast<std::size_t>(counts[i] - 1)];
         }
     };
-    const std::array<std::size_t, 6> all{0, 1, 2, 3, 4, 5};
-    const std::array<std::size_t, 5> without_last{0, 1, 2, 3, 4};
+    std::vector<std::size_t> all(kRequests);
+    std::iota(all.begin(), all.end(), std::size_t{0});
+    const std::span<const std::size_t> without_last = std::span(all).first(kRequests - 1);
 
     round(all, 3, Commit::Licensed);
     require(program.state().gdn_pending_any() ==
@@ -98,9 +119,9 @@ DeferralTrace gdn_deferral_script(const fn::LoadedModel& model, const Inputs& in
     round(all, 2, Commit::Mixed);
     snapshot(lanes[0]);
     round(all, 3, Commit::Licensed);
-    // Lane 5 is absent: its prefix settles before the round.
+    // The last lane is absent: its prefix settles before the round.
     round(without_last, 3, Commit::Licensed);
-    snapshot(lanes[5]);
+    snapshot(lanes[kRequests - 1]);
     // K0 consumes width-four prefixes, then a K3 round consumes width-one prefixes.
     round(all, 0, Commit::Licensed);
     round(all, 3, Commit::Licensed);
@@ -157,8 +178,8 @@ DeferralTrace gdn_deferral_script(const fn::LoadedModel& model, const Inputs& in
         trace.tokens.push_back(anchors[4]);
     }
     round(all, 3, Commit::Licensed);
-    for (const auto lane : lanes) { snapshot(lane); }
-    for (const auto lane : lanes) { program.close_lane(lane); }
+    for (std::size_t row = 0; row < kRequests; ++row) { snapshot(lanes[row]); }
+    for (std::size_t row = 0; row < kRequests; ++row) { program.close_lane(lanes[row]); }
     return trace;
 }
 
@@ -167,8 +188,10 @@ void gdn_deferral_cases(const Inputs& inputs) {
     const ninfer::artifact::Reader reader(inputs.artifact);
     const fn::LoadedModel model(reader, device);
     require(model.view().dflash.has_value(), "GDN deferral cases require the DFlash companion");
-    const DeferralTrace deferred = gdn_deferral_script(model, inputs, device, 1);
-    const DeferralTrace folded   = gdn_deferral_script(model, inputs, device, fn::kMaxLanes + 1);
+    const std::size_t requests = inputs.expert_helper_pci ? 8 : 6;
+    fn::Program program(model, gdn_deferral_options(inputs, requests), device);
+    const DeferralTrace deferred = gdn_deferral_script(program, device, requests, 1);
+    const DeferralTrace folded = gdn_deferral_script(program, device, requests, fn::kMaxLanes + 1);
     require(deferred.tokens == folded.tokens && deferred.widths == folded.widths,
             "deferred GDN folds changed greedy tokens or round widths");
     require(std::find(deferred.widths.begin(), deferred.widths.end(), 1) != deferred.widths.end() &&
@@ -183,4 +206,88 @@ void gdn_deferral_cases(const Inputs& inputs) {
     }
     std::cout << "gdn deferral: " << deferred.images.size() << " images, " << deferred.tokens.size()
               << " tokens and " << deferred.widths.size() << " round widths identical\n";
+}
+
+// Engine tiers over deferred prefixes: three concurrent greedy DFlash requests (fixed K3, so every
+// speculative round of three rows defers) end with pending prefixes in their retained lanes.
+// Their continuations then run once after idle expiry moved the lanes to RAM (copy-stream capture
+// of a pending lane) and once from the still-resident lanes (exact-prefix reuse and a
+// cache_write:false fork of a pending source); every continuation's tokens must agree, and the
+// original survives the disposable fork. Primary only, so placement cannot change arithmetic.
+void gdn_deferral_engine_cases(const Inputs& inputs) {
+    constexpr std::size_t kRequests = 3;
+    const auto concurrent = [](ninfer::Engine& engine, const std::array<Tokens, kRequests>& prompts,
+                               std::uint32_t outputs, std::size_t disposable) {
+        std::vector<ninfer::GenerationHandle> handles;
+        for (std::size_t row = 0; row < kRequests; ++row) {
+            handles.push_back(engine.submit(engine.prepare_tokens(prompts[row], true),
+                                            reuse_options(outputs, row != disposable)));
+        }
+        std::vector<ninfer::GenerationResult> results;
+        for (auto& handle : handles) { results.push_back(handle.wait()); }
+        return results;
+    };
+
+    struct Outcome {
+        std::vector<Tokens> generated;
+        std::vector<ninfer::PrefixReuseSource> sources;
+    };
+
+    const auto scenario = [&](bool expire) {
+        Inputs speculative                   = inputs;
+        speculative.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+        speculative.speculative.draft_tokens = 3;
+        speculative.expert_helper_pci.reset();
+        auto options                  = engine_options(speculative, 4, 4096, 16384);
+        options.kv_ram_capacity_bytes = std::size_t{1} << 30;
+        options.kv_idle_timeout       = expire ? 1U : 0U;
+        ninfer::Engine engine(options);
+        std::array<Tokens, kRequests> prompts;
+        for (std::size_t row = 0; row < kRequests; ++row) {
+            prompts[row] = prompt_tokens(300 + 40 * static_cast<std::uint32_t>(row),
+                                         611 + static_cast<std::uint32_t>(row));
+        }
+        const auto first = concurrent(engine, prompts, 40, kRequests);
+        if (expire) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (engine.runtime_stats().kv_ram_captures < kRequests - 1 &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            require(engine.runtime_stats().kv_ram_captures >= kRequests - 1,
+                    "idle expiry did not capture the pending retained lanes");
+        }
+        Outcome outcome;
+        std::array<Tokens, kRequests> continued;
+        for (std::size_t row = 0; row < kRequests; ++row) {
+            continued[row] = prompts[row];
+            continued[row].insert(continued[row].end(), first[row].generated_token_ids.begin(),
+                                  first[row].generated_token_ids.end());
+            const Tokens turn = prompt_tokens(12, 977 + static_cast<std::uint32_t>(row));
+            continued[row].insert(continued[row].end(), turn.begin(), turn.end());
+            outcome.generated.push_back(first[row].generated_token_ids);
+        }
+        // Row 0 is a disposable turn: it forks its source, which must survive unchanged.
+        const auto second = concurrent(engine, continued, 24, 0);
+        for (const auto& result : second) {
+            outcome.generated.push_back(result.generated_token_ids);
+            outcome.sources.push_back(result.prefix_reuse_source);
+            require(result.reused_prompt_tokens > 0, "a deferral continuation reused nothing");
+        }
+        const auto again = reusable(engine, continued[0], 24);
+        outcome.generated.push_back(again.generated_token_ids);
+        return outcome;
+    };
+    const Outcome resident = scenario(false);
+    const Outcome expired  = scenario(true);
+    require(resident.generated == expired.generated,
+            "RAM-restored continuations of deferred lanes differ from resident ones");
+    require(resident.generated[kRequests] == resident.generated.back(),
+            "the disposable fork changed its pending source");
+    require(std::count(expired.sources.begin(), expired.sources.end(),
+                       ninfer::PrefixReuseSource::HostRam) >= 1 &&
+                std::count(resident.sources.begin(), resident.sources.end(),
+                           ninfer::PrefixReuseSource::VramResident) == kRequests,
+            "the deferral tier case did not restore from RAM and reuse resident lanes");
+    std::cout << "gdn deferral engine: resident, fork and RAM-restored continuations agree\n";
 }
