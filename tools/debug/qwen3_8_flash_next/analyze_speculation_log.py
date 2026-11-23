@@ -64,9 +64,12 @@ def records(paths):
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError:
-                    # An interrupted append can leave one bad line before the next session.
+                    row = None
+                # An interrupted append can leave one bad line before the next session. A
+                # fragment that happens to parse as a JSON scalar or array is not a record either.
+                if not isinstance(row, dict):
                     print(
-                        f"{path}:{line_no}: skipped malformed JSON (possibly torn write)",
+                        f"{path}:{line_no}: skipped malformed record (possibly torn write)",
                         file=sys.stderr,
                     )
                     yield (file_index, session), "gap", {}

@@ -88,8 +88,22 @@ void SpeculationLog::CloseFile::operator()(std::FILE* file) const noexcept {
 
 SpeculationLog::File SpeculationLog::open(const std::filesystem::path& path) {
     const auto context = "speculation log '" + path.string() + "': ";
-    const int fd = ::open(path.c_str(), O_RDWR | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0600);
+    // O_NOFOLLOW rejects a symlink as the final component. O_NONBLOCK keeps an existing FIFO
+    // from blocking this open, so fstat rejects every non-regular file before any lock or write;
+    // it has no effect on regular-file I/O.
+    const int fd = ::open(path.c_str(),
+                          O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0) { throw std::system_error(errno, std::generic_category(), context + "open"); }
+    struct stat status{};
+    const bool stat_ok    = ::fstat(fd, &status) == 0;
+    const auto stat_error = errno;
+    if (!stat_ok || !S_ISREG(status.st_mode)) {
+        if (::close(fd) != 0) { std::cerr << context << "close failed\n"; }
+        if (!stat_ok) {
+            throw std::system_error(stat_error, std::generic_category(), context + "stat");
+        }
+        throw std::invalid_argument(context + "requires a regular file");
+    }
     // fdopen takes ownership only on success. Its mode preserves the descriptor's O_APPEND.
     File file(::fdopen(fd, "a"));
     if (!file) {
@@ -97,12 +111,9 @@ SpeculationLog::File SpeculationLog::open(const std::filesystem::path& path) {
         if (::close(fd) != 0) { std::cerr << context << "close failed\n"; }
         throw std::system_error(error, std::generic_category(), context + "fdopen");
     }
-    struct stat status{};
+    // The tail check needs the size observed under the lock, after any earlier writer's close.
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0 || ::fstat(fd, &status) != 0) {
         throw std::system_error(errno, std::generic_category(), context + "lock/stat");
-    }
-    if (!S_ISREG(status.st_mode)) {
-        throw std::invalid_argument(context + "requires a regular file");
     }
     if (status.st_size > 0) {
         char last = '\0';

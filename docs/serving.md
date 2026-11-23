@@ -981,12 +981,17 @@ A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `samp
 from the initial sampler on a retry. `drops` records contain a cumulative `count` per session.
 The writer publishes batches of settled records from a bounded 4,096-record queue on a host
 thread. If it cannot keep up, a whole batch (or a single request summary) is dropped, never
-waiting on file I/O in decode. The writer flushes periodically and drains at clean shutdown;
-this is not crash-durable. An interrupted write can leave a torn final line. A write error
-is reported to stderr and disables further output without stopping decode.
+waiting on file I/O in decode. The writer flushes periodically; this is not crash-durable. At
+clean shutdown it writes the at most 4,096 records still queued, a final `drops` record, flushes,
+and closes the file. Shutdown waits for those writes without a timeout, so a stalled filesystem
+delays shutdown until its writes return. An interrupted write can leave a torn final line, which
+the analyzer skips. A write error is reported to stderr and disables further output without
+stopping decode.
 
 Use a private directory and a separate regular file from other logs; only one live writer
-may open the path. New files are created with mode `0600` (existing permissions are unchanged).
+may open the path. A symlink, FIFO, device, or other non-regular `PATH` is rejected at startup
+before anything is written. New files are created with mode `0600` (existing permissions are
+unchanged).
 The file grows across runs. To archive/rotate it, stop serving cleanly before moving it.
 
 ```sh

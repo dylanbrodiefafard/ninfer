@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -9,6 +10,7 @@
 #include <system_error>
 #include <vector>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -111,6 +113,28 @@ void check_log(const std::filesystem::path& path) {
     check(data == std::vector{header, want_round, want_request, header, want_request},
           "wire data lost precision/shape, shutdown lost records, or restart overwrote data");
 }
+
+// Non-regular targets are refused at open, before any byte is written: a FIFO must neither block
+// the open nor receive the session header, and a symlink is not followed.
+void check_rejects_non_regular(const std::filesystem::path& directory,
+                               const std::filesystem::path& regular) {
+    const auto fifo = directory / "fifo.jsonl";
+    check(::mkfifo(fifo.c_str(), 0600) == 0, "cannot create test FIFO");
+    bool rejected = false;
+    try {
+        const SpeculationLog log(fifo);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "a FIFO was accepted as the log path");
+
+    const auto link = directory / "link.jsonl";
+    std::filesystem::create_symlink(regular, link);
+    rejected = false;
+    try {
+        const SpeculationLog log(link);
+    } catch (const std::system_error& error) { rejected = error.code().value() == ELOOP; }
+    check(rejected, "a symlinked log path was followed");
+    check(std::filesystem::file_size(regular) == 0, "a rejected open wrote to the target");
+}
 } // namespace
 
 int main() {
@@ -120,6 +144,13 @@ int main() {
                           ("ninfer-speculation-log-" + std::to_string(getpid()) + ".jsonl");
         check_log(path);
         check(std::filesystem::remove(path), "test log cleanup failed");
+        const auto directory = std::filesystem::temp_directory_path() /
+                               ("ninfer-speculation-log-" + std::to_string(getpid()));
+        check(std::filesystem::create_directory(directory), "cannot create test directory");
+        const auto regular = directory / "regular.jsonl";
+        std::ofstream{regular}.close();
+        check_rejects_non_regular(directory, regular);
+        check(std::filesystem::remove_all(directory) == 4, "test directory cleanup failed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

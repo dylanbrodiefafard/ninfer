@@ -61,8 +61,11 @@ private:
     alignas(64) std::atomic<std::uint64_t> read_{0};
 };
 
-// Owns one exclusive append session. Construction and shutdown may perform I/O; submit is
-// executor-thread-only. The owner must stop the producer before destroying the log.
+// Owns one exclusive append session on a regular file. Construction performs I/O; submit is
+// executor-thread-only and never waits for I/O. The owner must stop the producer before
+// destroying the log. Destruction joins the writer after it drains the at most one ringful still
+// queued, appends the final drops record, flushes, and closes; these writes cannot be
+// interrupted, so a stalled filesystem stalls destruction until its writes return.
 class SpeculationLog {
 public:
     explicit SpeculationLog(const std::filesystem::path& path);
