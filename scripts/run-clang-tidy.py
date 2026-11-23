@@ -7,6 +7,10 @@ re-executes itself there. nvcc compile commands are rewritten into clang CUDA co
 sm_120a, so kernels, launchers, and host code are analyzed by the same configuration
 (.clang-tidy). Diagnostics from headers are reported once, not once per including TU.
 
+Run from a git worktree under the main checkout (the builder mounts the main checkout at /src),
+the runner analyzes that worktree: git runs on the host, which the builder cannot do for a
+worktree, and the changed lines are passed to the builder-side run.
+
 Usage:
   ./scripts/run-clang-tidy.py                    # every project TU: the gate, zero findings
   ./scripts/run-clang-tidy.py --changed          # diagnostics on lines changed vs. origin/HEAD
@@ -68,6 +72,33 @@ def builder_running() -> bool:
         check=False,
     )
     return probe.stdout.strip() == "true"
+
+
+def container_checkout_root() -> Path:
+    """The path inside the builder of this checkout, which may be a worktree of the mounted one.
+
+    The builder bind-mounts the main checkout at /src, and a worktree's `.git` file names a host
+    path that git cannot follow there, so the checkout is located through that mount.
+    """
+    mounts = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "-f",
+            "{{range .Mounts}}{{.Destination}}={{.Source}}\n{{end}}",
+            BUILDER,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    source = next((Path(m.split("=", 1)[1]) for m in mounts if m.startswith("/src=")), None)
+    if source is None:
+        sys.exit(f"container {BUILDER} has no /src mount")
+    try:
+        return Path("/src", ROOT.relative_to(source.resolve()))
+    except ValueError:
+        sys.exit(f"{ROOT} is outside the builder's /src mount ({source}); it cannot be analyzed")
 
 
 def find_clang_tidy() -> str:
@@ -167,16 +198,52 @@ def translate_database(build: Path, output: Path) -> dict[str, dict]:
     return translated
 
 
+def text_include_closure(headers: set[str], sources: set[str]) -> set[str]:
+    """TUs that include any of `headers` directly or through other headers, by `#include` text.
+
+    An include path matches a project header when it equals the header's path or is a suffix of it
+    at a directory boundary, which can over-select but never misses an includer.
+    """
+    include = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
+    skipped = {"out", "build", "models", "sessions", "plans", "node_modules"}
+    includes: dict[str, list[str]] = {}
+    for directory, names, files in os.walk(ROOT):
+        names[:] = [n for n in names if not n.startswith(".") and n not in skipped]
+        for name in files:
+            if Path(name).suffix in SOURCE_SUFFIXES | HEADER_SUFFIXES:
+                relative = project_relative(Path(directory, name))
+                if relative is not None:
+                    text = Path(directory, name).read_text(errors="replace")
+                    includes[relative] = include.findall(text)
+    closure = set(headers)
+    pending = list(headers)
+    while pending:
+        target = pending.pop()
+        for file, included in includes.items():
+            if file not in closure and any(
+                target == i or target.endswith("/" + i) for i in included
+            ):
+                closure.add(file)
+                pending.append(file)
+    return closure & sources
+
+
 def header_includers(build: Path, headers: set[str], sources: set[str]) -> set[str]:
-    """Map changed headers to the TUs that include them, from Ninja's recorded dependencies."""
+    """Map changed headers to the TUs that include them.
+
+    Ninja's recorded dependencies are exact but exist only for built TUs; a header they never
+    mention (an unbuilt tree, or a newly added header) is resolved by include text instead, so
+    that it is never silently left unanalyzed.
+    """
     if not headers:
         return set()
     deps = subprocess.run(
         ["ninja", "-C", str(build), "-t", "deps"], capture_output=True, text=True, check=False
     )
     if deps.returncode != 0:
-        sys.exit("header changes need a built tree; run the build first (ninja -t deps failed)")
+        sys.exit("header changes need a configured Ninja tree; `ninja -t deps` failed")
     selected: set[str] = set()
+    known: set[str] = set()
     current: list[str] = []
     for line in [*deps.stdout.splitlines(), ""]:
         if line and not line.startswith(" "):
@@ -188,9 +255,18 @@ def header_includers(build: Path, headers: set[str], sources: set[str]) -> set[s
         if not current:
             continue
         paths = {project_relative(Path(build, dep)) for dep in current}
+        known |= paths
         if paths & headers:
             selected |= paths & sources
         current = []
+    unrecorded = headers - known
+    if unrecorded:
+        print(
+            f"clang-tidy: no recorded dependencies for {len(unrecorded)} changed header(s) "
+            "(unbuilt tree?); selecting includers by include text",
+            file=sys.stderr,
+        )
+        selected |= text_include_closure(unrecorded, sources)
     return selected
 
 
@@ -295,13 +371,20 @@ def main() -> int:
     )
     parser.add_argument("--fix", action="store_true", help="apply clang-tidy fix-its")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--changed-lines-json", help=argparse.SUPPRESS)
     parser.add_argument("files", nargs="*", help="source or header paths to check")
     args = parser.parse_args()
 
     if not args.inner and not in_container() and builder_running():
         forwarded = [argument for argument in sys.argv[1:] if argument != "--inner"]
-        command = ["docker", "exec", "-w", "/src", BUILDER, "python3"]
-        command += ["/src/scripts/run-clang-tidy.py", "--inner", *forwarded]
+        if args.changed is not None:
+            # git runs on the host: the builder cannot read a worktree's repository.
+            changed = changed_lines(args.changed or None)
+            encoded = {name: None if v is None else sorted(v) for name, v in changed.items()}
+            forwarded += ["--changed-lines-json", json.dumps(encoded)]
+        root = container_checkout_root()
+        command = ["docker", "exec", "-w", str(root), BUILDER, "python3"]
+        command += [str(root / "scripts" / "run-clang-tidy.py"), "--inner", *forwarded]
         return subprocess.run(command, check=False).returncode
 
     clang_tidy = find_clang_tidy()
@@ -314,7 +397,13 @@ def main() -> int:
 
     lines: dict[str, set[int] | None] | None = None
     if args.changed is not None:
-        lines = changed_lines(args.changed or None)
+        if args.changed_lines_json is not None:
+            lines = {
+                name: None if v is None else set(v)
+                for name, v in json.loads(args.changed_lines_json).items()
+            }
+        else:
+            lines = changed_lines(args.changed or None)
         requested = set(lines)
     elif args.files:
         requested = {project_relative(Path(name)) or name for name in args.files}

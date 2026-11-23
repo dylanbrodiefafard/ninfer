@@ -133,7 +133,15 @@ The whole tree is clean, and the full run is the gate: it must report zero findi
 change can expose a path-sensitive analyzer finding on a line it did not touch. The two widening
 checks apply to host translation units only: device index arithmetic is 32-bit by design and bounded
 by each kernel's shape contract, which its host launcher validates under those checks. Header
-changes are mapped to their includers through Ninja's dependency log, so build the tree first.
+changes are mapped to their includers through Ninja's dependency log; a header the log does not
+mention (an unbuilt tree, a new header) is resolved by `#include` text instead and reported on
+stderr, so it is never silently skipped.
+
+The runner also works from a git worktree under the main checkout, which the builder mounts at
+`/src`: it runs git on the host (the builder cannot follow a worktree's `.git` file), passes the
+changed lines to the builder-side run, and analyzes that worktree's own files and script. Point
+`-p` at a CMake tree configured from the worktree, since the default `/build` tree belongs to the
+main checkout. A checkout outside the `/src` mount is rejected.
 
 Runtime checkers are opt-in because they are slow:
 
