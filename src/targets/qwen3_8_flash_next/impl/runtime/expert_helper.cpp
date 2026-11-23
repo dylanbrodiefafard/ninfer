@@ -24,8 +24,9 @@ namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // Measure live VRAM use after graph setup and mapped prefill-response warm-up, before placing
-// the expert records. Leave 32 MiB besides upload staging for later checksum/event state,
-// optional mirror registration, allocator rounding and runtime growth.
+// the expert records. At C8 on the R9700, free VRAM was unchanged after the first 22K-token
+// prefill. Leave 32 MiB besides upload staging for later checksum/event state, optional mirror
+// registration, allocator rounding and runtime growth.
 constexpr std::size_t kHelperHeadroomBytes      = std::size_t{32} << 20;
 constexpr std::size_t kHelperUploadReserveBytes = 2 * kHelperUploadStagingBytes;
 
