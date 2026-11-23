@@ -142,7 +142,7 @@ add_test(NAME ninfer_qwen3_8_flash_next_program_parity_real_test
     $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --program-parity)
 set_tests_properties(ninfer_qwen3_8_flash_next_program_parity_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
-foreach(mode IN ITEMS retained reuse-parity ram-tiers disk-tiers live-tiers oversize-tiers dflash-masks
+foreach(mode IN ITEMS retained reuse-parity gdn-deferral gdn-deferral-engine ram-tiers disk-tiers live-tiers oversize-tiers dflash-masks
                      dflash-mask-program idle-timeout idle-headroom flex-refill)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_qwen3_8_flash_next_${test_mode}_real_test
@@ -618,6 +618,9 @@ ninfer_add_op_test(ninfer_gated_delta_net_replay_record_test
 ninfer_add_op_test(ninfer_gdn_replay_fold_test
   SOURCES ops/test_gdn_replay_fold.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gdn_replay_record_pending_test
+  SOURCES ops/test_gdn_replay_record_pending.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_fused_linear_test(
   ninfer_linear_add_bf16_a16_test
   ops/linear_add/test_bf16_a16.cpp
@@ -694,6 +697,7 @@ set(ninfer_sanitizer_racecheck_tests
   ninfer_gated_delta_net_test
   ninfer_gated_delta_net_replay_record_test
   ninfer_gdn_replay_fold_test
+  ninfer_gdn_replay_record_pending_test
   ninfer_gdn_gating_proj_test
   ninfer_prepare_masked_block_test
   ninfer_prepare_ragged_prefix_test

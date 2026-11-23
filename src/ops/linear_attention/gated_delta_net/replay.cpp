@@ -169,8 +169,12 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
            spec.value_heads == 48 && spec.conv_channels == 10240;
 }
 
+// Whether the conv record plane is an operand. Only a Recurrence fold leaves it unread.
+enum class ConvRecords : std::uint8_t { Required, Unused };
+
 // gdn_replay_fold admits width-one chain records; the accepted-history profile keeps T=2..16.
-void validate_fold_records(const GdnReplayRecords& records, std::int32_t min_width) {
+void validate_fold_records(const GdnReplayRecords& records, std::int32_t min_width,
+                           ConvRecords conv = ConvRecords::Required) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
@@ -182,18 +186,20 @@ void validate_fold_records(const GdnReplayRecords& records, std::int32_t min_wid
         throw std::overflow_error(std::string(kOp) + ": record outer extent overflows");
     }
     const std::int32_t outer = spec.layers * spec.record_capacity;
-    require_tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256, kOp,
-                   "conv records");
     require_tensor(records.key, DType::BF16, {kStateDim, spec.qk_heads, spec.width, outer}, 256,
                    kOp, "key records");
     require_tensor(records.value, DType::BF16, {kStateDim, spec.value_heads, spec.width, outer},
                    256, kOp, "value records");
     require_tensor(records.gate, DType::FP32, {2, spec.value_heads, spec.width, outer}, 256, kOp,
                    "gate records");
-
-    const std::array<MemoryRange, 4> record_ranges{
-        tensor_range(records.conv, kOp), tensor_range(records.key, kOp),
-        tensor_range(records.value, kOp), tensor_range(records.gate, kOp)};
+    std::vector<MemoryRange> record_ranges{tensor_range(records.key, kOp),
+                                           tensor_range(records.value, kOp),
+                                           tensor_range(records.gate, kOp)};
+    if (conv == ConvRecords::Required) {
+        require_tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256, kOp,
+                       "conv records");
+        record_ranges.push_back(tensor_range(records.conv, kOp));
+    }
     require_pairwise_disjoint(record_ranges, "gdn_replay_fold: record planes overlap");
 }
 
@@ -249,12 +255,15 @@ void validate_fold_states(const GdnReplayRecords& records,
 }
 
 void require_records_disjoint_from_states(const GdnReplayRecords& records,
-                                          LinearAttentionStateAllLayersView states) {
-    const std::array<MemoryRange, 4> record_ranges{
-        tensor_range(records.conv, "gdn_replay_fold conv records"),
+                                          LinearAttentionStateAllLayersView states,
+                                          ConvRecords conv_records = ConvRecords::Required) {
+    std::vector<MemoryRange> record_ranges{
         tensor_range(records.key, "gdn_replay_fold key records"),
         tensor_range(records.value, "gdn_replay_fold value records"),
         tensor_range(records.gate, "gdn_replay_fold gate records")};
+    if (conv_records == ConvRecords::Required) {
+        record_ranges.push_back(tensor_range(records.conv, "gdn_replay_fold conv records"));
+    }
     for (const MemoryRange record : record_ranges) {
         for (std::int32_t layer = 0; layer < records.spec.layers; ++layer) {
             const MemoryRange conv = layer_range(states.conv_layer0, states.conv_layer_stride_bytes,
@@ -427,14 +436,68 @@ void gated_delta_net_tree_schedule(const Tensor& parent_index, const Tensor& val
 }
 
 void gdn_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
-                     std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) {
-    validate_fold_records(records, 1);
+                     std::span<const GdnReplayFoldRow> rows, cudaStream_t stream,
+                     GdnReplayFoldPart part) {
+    if (part != GdnReplayFoldPart::Complete && part != GdnReplayFoldPart::Convolution &&
+        part != GdnReplayFoldPart::Recurrence) {
+        throw std::invalid_argument("gdn_replay_fold: unknown state part");
+    }
+    const ConvRecords conv =
+        part == GdnReplayFoldPart::Recurrence ? ConvRecords::Unused : ConvRecords::Required;
+    validate_fold_records(records, 1, conv);
     validate_fold_states(records, states);
-    require_records_disjoint_from_states(records, states);
+    require_records_disjoint_from_states(records, states, conv);
     const detail::gated_delta_net::GdnReplayFoldKernelRows packed =
         validate_fold_rows(records, states, rows);
-    detail::gated_delta_net::launch_replay_fold(records, states, packed,
-                                                static_cast<std::int32_t>(rows.size()), stream);
+    detail::gated_delta_net::launch_replay_fold(
+        records, states, packed, static_cast<std::int32_t>(rows.size()),
+        part != GdnReplayFoldPart::Recurrence, part != GdnReplayFoldPart::Convolution, stream);
+}
+
+void gated_delta_net_replay_record_pending(const Tensor& q, const Tensor& k, const Tensor& v,
+                                           const Tensor& g, const Tensor& beta, float scale,
+                                           Tensor& ssm_states, const Tensor& valid_columns,
+                                           const Tensor& initial_state_slots, Tensor& key_record,
+                                           Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                           const GdnPendingFold& pending, cudaStream_t stream) {
+    constexpr const char* kOp = "gated_delta_net_replay_record_pending";
+    validate_replay_record(q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots,
+                           key_record, value_record, gate_record, out, nullptr);
+    const GdnReplayRecordSpec& spec = pending.records.spec;
+    if (!is_registered_fold_geometry(spec) || spec.key_dim != kStateDim ||
+        spec.value_dim != kStateDim || spec.value_heads != v.ne[1] || spec.qk_heads != q.ne[1] ||
+        pending.layer < 0 || pending.layer >= spec.layers) {
+        throw std::invalid_argument(std::string(kOp) + ": unsupported pending bank geometry");
+    }
+    validate_fold_records(pending.records, 1, ConvRecords::Unused);
+    const std::int32_t rows = q.ne[3];
+    require_tensor(pending.rows, DType::I32, {4, rows}, 16, kOp, "pending rows");
+    const std::array<const Tensor*, 12> operands{&q,
+                                                 &k,
+                                                 &v,
+                                                 &g,
+                                                 &beta,
+                                                 &ssm_states,
+                                                 &valid_columns,
+                                                 &initial_state_slots,
+                                                 &key_record,
+                                                 &value_record,
+                                                 &gate_record,
+                                                 &out};
+    const std::array<MemoryRange, 4> bank{
+        tensor_range(pending.records.key, kOp), tensor_range(pending.records.value, kOp),
+        tensor_range(pending.records.gate, kOp), tensor_range(pending.rows, kOp)};
+    for (const MemoryRange& range : bank) {
+        for (const Tensor* operand : operands) {
+            if (operand->data != nullptr && overlaps(range, tensor_range(*operand, kOp))) {
+                throw std::invalid_argument(std::string(kOp) +
+                                            ": the pending bank overlaps another operand");
+            }
+        }
+    }
+    detail::gated_delta_net::launch_recurrent_record_pending(
+        q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+        value_record, gate_record, out, pending.records, pending.layer, pending.rows, stream);
 }
 
 void gated_delta_net_history_record(const Tensor& q, const Tensor& k, const Tensor& v,

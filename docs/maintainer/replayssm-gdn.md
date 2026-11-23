@@ -287,6 +287,15 @@ value heads, and batch rows are independent of each other. The parallel width of
 from 30/48 GDN layers, 32/48 value heads, and multiple active rows, while the single-row token
 loop has at most 6 or 16 iterations.
 
+The fold may also run later, as long as it finishes before anything else reads the state. The
+next verify reads \(S_0\) first anyway, so it can load \(S_0\), replay the previous round's
+accepted records \(R_{1:m}\), store \(S_m\), and continue with its own records from the same
+registers. This saves one full read and write of the state per round; the published state is the
+same, bit for bit. Qwen3.8-Flash-Next does this for large batches (`gdn_fold_route.h`,
+`gated_delta_net_replay_record_pending`). Every other reader settles the deferred prefix first.
+The causal-convolution history is still published at commit, because the next projection reads it
+before the recurrence runs.
+
 ### 3.4 Accepted-prefix correctness
 
 Denote the finite-precision transition used by verify as \(F_{\mathrm{fp}}\):

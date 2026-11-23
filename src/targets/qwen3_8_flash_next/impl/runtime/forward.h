@@ -21,6 +21,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/expert_route_profile.h"
+#include "runtime/gdn_fold_route.h"
 #include "runtime/graph_memory.h"
 #include "runtime/helper_round_split.h"
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
@@ -376,8 +377,16 @@ public:
     // feature commits complete on the stream before the call returns; the GDN replay fold, which
     // follows them on the fold stream, may still run. State::record_gdn_writes marks its end:
     // every Forward call and State GDN copy orders its stream after it, and the next speculative
-    // round's drafter runs beside it (speculate()).
+    // round's drafter runs beside it (speculate()). A batch of at least the deferred-fold row
+    // count (set_deferred_gdn_fold_rows) folds only the convolution history there and defers
+    // the recurrent prefixes to State (its class comment), copying their records into the
+    // pending bank on the fold stream.
     void commit_verify(std::span<const std::int32_t> commit_counts);
+    // Smallest committing batch whose GDN recurrent fold is deferred (gdn_fold_route.h). Only
+    // qualification changes it, to 1 or kMaxLanes + 1, to compare both routes in one Program; it
+    // may change at any resolved boundary, because no deferred prefix outlives the next
+    // verification's preparation. Throws std::invalid_argument for rows < 1.
+    void set_deferred_gdn_fold_rows(std::int32_t rows);
     // A highest-priority stream ordered after the work enqueued so far on the Forward's stream;
     // join_priority_stream orders the Forward's stream after the work then enqueued on the
     // priority stream. A pending GDN replay fold runs at the lowest priority, so kernels enqueued
@@ -606,6 +615,8 @@ private:
         alignas(16) std::array<std::int32_t, kMaxLanes> lanes;
         alignas(16) std::array<std::int32_t, kMaxLanes> valid_columns;
         alignas(16) std::array<std::int32_t, kMaxLanes> ple_snapshot_slots;
+        // Row b's deferred GDN prefix (State::gdn_pending), applied by the record Op.
+        alignas(16) std::array<ops::GdnPendingFoldRow, kMaxLanes> pending;
     };
 
     struct VerifyCommitIngress {
@@ -666,6 +677,11 @@ private:
         Tensor key_records;
         Tensor value_records;
         Tensor gate_records;
+        // Pending record bank (State's deferred GDN prefixes): key/value/gate planes shaped like
+        // the records above, written only by a deferring commit.
+        Tensor pending_key_records;
+        Tensor pending_value_records;
+        Tensor pending_gate_records;
         Tensor commit_ingress;
         Tensor selected_ple;
         Tensor selected_logits;
@@ -682,8 +698,19 @@ private:
                                                        std::int32_t lanes);
     [[nodiscard]] SubChunk verify_batch(std::int32_t width, std::int32_t rows) const;
     [[nodiscard]] GdnReplayRecords verify_records(std::int32_t width) const;
+    // The pending bank at its capacity width; its conv plane is empty.
+    [[nodiscard]] GdnReplayRecords pending_records() const;
+    // Copies the round's key/value/gate records of rows [0, rows) into the pending bank on
+    // `stream` (same layout at the same width).
+    void copy_pending_records(std::int32_t width, std::int32_t rows, cudaStream_t stream);
+    // Also writes each row's deferred GDN prefix descriptor and settles the prefixes of every
+    // lane outside the batch.
     void prepare_verify(std::span<const std::int32_t> lanes, std::span<const std::int32_t> tokens,
                         std::int32_t width, std::span<const std::int32_t> valid_columns);
+    // After a round's layers were submitted: Completed (its work finished without error) marks
+    // the rows' deferred prefixes applied; Failed marks lanes that had one ambiguous.
+    enum class RoundOutcome : std::uint8_t { Completed, Failed };
+    void settle_round_prefixes(std::span<const std::int32_t> lanes, RoundOutcome outcome);
     void enqueue_spec_a(std::int32_t width, std::int32_t rows);
     void enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchange_masks);
     void capture_spec_graphs();
@@ -818,6 +845,7 @@ private:
     ops::MoeMirrorState mirror_state_;
     GraphMemory graph_memory_;
     ForwardOptions options_;
+    std::int32_t deferred_gdn_fold_rows_ = kDeferredGdnFoldMinRows;
     cudaStream_t stream_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Program constructs this owner before Forward and destroys it after Forward's drain.

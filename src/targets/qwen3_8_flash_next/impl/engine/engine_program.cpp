@@ -717,7 +717,12 @@ public:
             if (!cut && !(entry.phase == Phase::Retained && entry.tier_image_current)) {
                 if (snapshot_mode == CaptureSnapshot::CopyStream) {
                     // Snapshot and page D2H can share the copy stream without making any
-                    // subsequent decode wait on either transfer.
+                    // subsequent decode wait on either transfer. A deferred GDN prefix is
+                    // settled on the compute stream first, so the copy stream records no GDN
+                    // write that later compute would wait for.
+                    const std::int32_t lane = *entry.lane;
+                    program.state().settle_gdn(std::span<const std::int32_t>(&lane, 1),
+                                               device.stream);
                     device.order_copy_after_compute();
                     program.state().pack_continuation(*entry.lane, entry.tier_image,
                                                       device.copy_stream);

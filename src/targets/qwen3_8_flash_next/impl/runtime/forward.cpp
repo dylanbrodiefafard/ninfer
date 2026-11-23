@@ -587,6 +587,9 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     if (options_.logits == LogitColumns::Last) { capture_decode_graphs(); }
     if (drafter_ != nullptr) { capture_spec_graphs(); }
     feature_columns_ = 0;
+    // Bound last, once nothing in the constructor can throw: the destructor, which unbinds, runs
+    // only for a constructed Forward.
+    if (options_.max_verify_width != 0) { state_.bind_gdn_pending_bank(pending_records()); }
 }
 
 Forward::~Forward() {
@@ -599,6 +602,9 @@ Forward::~Forward() {
     static_cast<void>(cudaStreamSynchronize(mask_stream_.get()));
     if (fold_stream_) { static_cast<void>(cudaStreamSynchronize(fold_stream_->get())); }
     if (priority_stream_) { static_cast<void>(cudaStreamSynchronize(priority_stream_->get())); }
+    // Pending GDN prefixes live in this Forward's bank. The Program destroys its State right
+    // after its Forward, so no state that still needed them survives.
+    state_.unbind_gdn_pending_bank();
 }
 
 cudaStream_t Forward::fork_priority_stream() {
@@ -757,6 +763,8 @@ std::int32_t Forward::prefill_step(std::int32_t lane, std::span<const std::int32
         feeder_.cancel();
         feeder_.begin(lane, chunk, options_.max_chunk_tokens);
     }
+    // The GDN mixer advances the slot itself, so a deferred prefix must be in it first.
+    state_.settle_gdn(std::span<const std::int32_t>(&lane, 1), stream_);
     state_.order_after_gdn_writes(stream_);
     run_super_chunk(lane, chunk, next, n == remaining.size() || tail == PrefillTail::Capture, sink,
                     observer, {});
@@ -798,6 +806,7 @@ std::vector<float> Forward::score(std::int32_t lane, std::span<const std::int32_
     }
     const auto span = static_cast<std::size_t>(options_.super_chunk_tokens);
     std::vector<float> out(inputs.size());
+    state_.settle_gdn(std::span<const std::int32_t>(&lane, 1), stream_);
     state_.order_after_gdn_writes(stream_);
     feeder_.cancel();
     feeder_.begin(lane, inputs.first(std::min(span, inputs.size())), options_.max_chunk_tokens);
@@ -1418,6 +1427,8 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
     const auto batch = static_cast<std::int32_t>(rows);
     feature_offset_  = 0;
     feature_columns_ = batch;
+    // Decode snapshots read and rewrite the slots, so deferred prefixes are folded first.
+    state_.settle_gdn(lanes, stream_);
     state_.order_after_gdn_writes(stream_);
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -1528,9 +1539,11 @@ void Forward::gdn_mixer(std::int32_t layer, const SubChunk& chunk) {
         ops::causal_conv1d_silu_split(s.qkv, weights.convolution, convolution_state, s.query, s.key,
                                       s.value, stream_);
     } else if (chunk.state_mode == StateMode::Record) {
-        // Every verify width, including a K0 root (W=1), reads the canonical pool and leaves it
-        // untouched; the records carry the round to the commit fold. At W=1 the record route runs
-        // the width-one snapshot's projection and convolution, so a K0 root matches decode.
+        // Every verify width, including a K0 root (W=1), reads the canonical convolution pool and
+        // leaves it untouched; the records carry the round to the commit. The recurrence below
+        // first folds each lane's deferred prefix, the only state the round writes. At W=1 the
+        // record route runs the width-one snapshot's projection and convolution, so a K0 root
+        // matches decode.
         const auto width   = chunk.width;
         const auto rows    = chunk.rows;
         const auto record  = verify_records(width).layer(index, chunk.row_offset, rows);
@@ -1577,13 +1590,24 @@ void Forward::gdn_mixer(std::int32_t layer, const SubChunk& chunk) {
         Tensor values     = record.value;
         Tensor gates      = record.gate;
         Tensor core       = s.core.view({kGdnHeadDim, kGdnValueHeads, width, rows});
-        ops::gated_delta_net_replay_record(s.query.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
-                                           s.key.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
-                                           s.value.view({kGdnHeadDim, kGdnValueHeads, width, rows}),
-                                           s.decay.view({kGdnValueHeads, width, rows}),
-                                           s.beta.view({kGdnValueHeads, width, rows}), kGdnScale,
-                                           state_.gdn_recurrent_pool(index), chunk.valid_columns,
-                                           chunk.lanes, keys, values, gates, core, stream_);
+        Tensor recurrent  = state_.gdn_recurrent_pool(index);
+        // Each row first folds its lane's deferred prefix into the slot (prepare_verify wrote the
+        // descriptors), then records the round from the folded state.
+        const ops::GdnPendingFold pending{
+            .records = pending_records(),
+            .layer   = index,
+            .rows =
+                at(verify_.ingress,
+                   offsetof(VerifyIngress, pending) +
+                       static_cast<std::size_t>(chunk.row_offset) * sizeof(ops::GdnPendingFoldRow),
+                   DType::I32, {4, rows})};
+        ops::gated_delta_net_replay_record_pending(
+            s.query.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
+            s.key.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
+            s.value.view({kGdnHeadDim, kGdnValueHeads, width, rows}),
+            s.decay.view({kGdnValueHeads, width, rows}), s.beta.view({kGdnValueHeads, width, rows}),
+            kGdnScale, recurrent, chunk.valid_columns, chunk.lanes, keys, values, gates, core,
+            pending, stream_);
     } else {
         const Tensor query = s.query.view({kGdnHeadDim, kGdnKeyHeads, 1, tokens});
         const Tensor key   = s.key.view({kGdnHeadDim, kGdnKeyHeads, 1, tokens});
