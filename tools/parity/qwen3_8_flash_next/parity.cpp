@@ -167,8 +167,13 @@ from the token file: row r's round i anchor is token (C + offset) * L + r * roun
 stream, L the prompt length. Every build therefore executes the same round shapes and routes the
 same tokens, whatever its acceptance or sampling, so the host round time compares builds at equal
 work. It is valid with --expert-helper-pci. It writes c<C>/timing.json: prompt_tokens, lanes,
-width (K + 1), kv_capacity_tokens, warmup and round_ms (each round's host wall time from
-decode_round to resolve_round, milliseconds).
+width (K + 1), kv_capacity_tokens, warmup, round_ms (each round's host wall time from
+decode_round to resolve_round, milliseconds), round_sides (each round's per-card timing,
+RoundSides in microseconds: replay span, 5090 acquire waits and layer span, R9700 span, lead,
+waits and busy time, validity, tail lookups and misses per codec, link bytes per card) and
+steady_layers (per shape class over the rounds after --warmup: round and invalid-round counts and
+mean [ring][layer] 5090 waits, R9700 waits and busy time in microseconds, helper tokens and
+routes).
 Pipeline-check mode (a HIP-enabled build with --expert-helper-pci, --spec dflash and
 --draft-tokens K) gates lane-split pipelining of helper verification rounds (see
 run_pipeline_check): at every --lanes batch size and chain width 2..K+1 whose round the policy
@@ -1926,11 +1931,17 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
         const std::vector<std::int32_t> one_per_row(static_cast<std::size_t>(lanes), 1);
         std::vector<double> round_ms;
         round_ms.reserve(static_cast<std::size_t>(rounds));
+        // Every round's per-card timing, and the per-class sums of the rounds after the warm-up.
+        std::vector<fn::RoundSides> round_sides;
+        round_sides.reserve(static_cast<std::size_t>(rounds));
+        fn::RoundTimingLedger steady;
         for (std::int32_t round = 0; round < rounds; ++round) {
             const auto start = std::chrono::steady_clock::now();
             static_cast<void>(program.decode_round(open, tokens, limits, fn::RoundLogprobs::Skip));
             program.resolve_round(one_per_row);
             round_ms.push_back(seconds_since(start) * 1e3);
+            round_sides.push_back(program.last_round().sides);
+            if (round >= options.warmup) { steady.add(round_sides.back()); }
             for (std::size_t row = 0; row < tokens.size(); ++row) {
                 tokens[row] = stream_tokens[continuation + row * static_cast<std::size_t>(rounds) +
                                             static_cast<std::size_t>(round)];
@@ -1943,6 +1954,49 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
                << ",\"warmup\":" << options.warmup << ",\"round_ms\":[";
         for (std::size_t i = 0; i < round_ms.size(); ++i) {
             report << (i ? "," : "") << round_ms[i];
+        }
+        const auto boolean = [](bool value) { return value ? "true" : "false"; };
+        report << "],\"round_sides\":[";
+        for (std::size_t i = 0; i < round_sides.size(); ++i) {
+            const fn::RoundSides& r = round_sides[i];
+            report << (i ? "," : "") << "{\"rows\":" << r.shape.rows
+                   << ",\"width\":" << r.shape.width << ",\"split\":" << boolean(r.shape.split)
+                   << ",\"helper\":" << boolean(r.helper) << ",\"valid\":" << boolean(r.valid)
+                   << ",\"replay_us\":" << r.replay_us << ",\"cuda_wait_us\":" << r.cuda_wait_us
+                   << ",\"cuda_layer_us\":" << r.cuda_layer_us
+                   << ",\"hip_span_us\":" << r.hip_span_us << ",\"hip_lead_us\":" << r.hip_lead_us
+                   << ",\"hip_wait_us\":" << r.hip_wait_us << ",\"hip_busy_us\":" << r.hip_busy_us
+                   << ",\"tail_lookups\":[" << r.tail.lookups[0] << "," << r.tail.lookups[1]
+                   << "],\"tail_misses\":[" << r.tail.misses[0] << "," << r.tail.misses[1]
+                   << "],\"link_5090_bytes\":" << r.link_5090_bytes
+                   << ",\"link_r9700_bytes\":" << r.link_r9700_bytes << "}";
+        }
+        report << "],\"steady_layers\":[";
+        bool first_class = true;
+        for (const auto& [shape, totals] : steady.classes()) {
+            const double n    = static_cast<double>(std::max<std::uint64_t>(totals.rounds, 1));
+            const auto layers = [&](const char* name, const fn::LayerTimes& sums) {
+                report << ",\"" << name << "\":[";
+                for (std::size_t ring = 0; ring < sums.size(); ++ring) {
+                    report << (ring ? ",[" : "[");
+                    for (std::size_t layer = 0; layer < sums[ring].size(); ++layer) {
+                        report << (layer ? "," : "") << sums[ring][layer] / n;
+                    }
+                    report << "]";
+                }
+                report << "]";
+            };
+            report << (first_class ? "" : ",") << "{\"rows\":" << shape.rows
+                   << ",\"width\":" << shape.width << ",\"split\":" << boolean(shape.split)
+                   << ",\"rounds\":" << totals.rounds
+                   << ",\"invalid_rounds\":" << totals.invalid_rounds;
+            layers("cuda_wait_us", totals.cuda_wait);
+            layers("hip_wait_us", totals.hip_wait);
+            layers("hip_busy_us", totals.hip_busy);
+            layers("helper_tokens", totals.tokens);
+            layers("helper_routes", totals.routes);
+            report << "}";
+            first_class = false;
         }
         report << "]}\n";
         if (!report) { throw std::runtime_error("cannot write timing.json"); }

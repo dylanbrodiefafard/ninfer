@@ -39,6 +39,32 @@ SAMPLERS = ("greedy", "p-less", "filtered")
 THRESHOLDS = tuple(i / 100 for i in range(0, 100, 2))
 
 
+# Per-card timing and link fields of a "timing" record; the side fields are present only with a helper.
+TIMING_FIELDS = ("replay_ms", "tail_misses", "link_5090_mb")
+HELPER_TIMING_FIELDS = (
+    "wait_5090_ms",
+    "busy_r9700_ms",
+    "wait_r9700_ms",
+    "lead_r9700_ms",
+    "helper_routes",
+    "link_r9700_mb",
+)
+
+
+def validate_timing(row):
+    fields = TIMING_FIELDS + (HELPER_TIMING_FIELDS if row["helper"] else ())
+    if not (
+        row["batch"] > 0
+        and 1 <= row["c"] <= 12
+        and 0 <= row["k"] <= 7
+        and type(row["helper"]) is bool
+        and type(row["split"]) is bool
+        and type(row["valid"]) is bool
+        and all(math.isfinite(row[f]) and row[f] >= 0 for f in fields)
+    ):
+        raise ValueError("invalid timing record")
+
+
 def validate_row(row):
     k, a, n, extent = (row[key] for key in ("k", "accepted", "published", "extent"))
     if not (
@@ -82,6 +108,8 @@ def records(paths):
                     raise ValueError(f"{path}:{line_no}: record before session")
                 if row["type"] == "round":
                     validate_row(row)
+                elif row["type"] == "timing":
+                    validate_timing(row)
                 yield (file_index, session), row["type"], row
 
 
@@ -206,6 +234,8 @@ class Analysis:
         self.sessions = 0
         self.malformed = 0
         self.partial = 0
+        # Sums of the timing records per (placement, c, k, split), with their batch count.
+        self.timing = collections.defaultdict(collections.Counter)
 
     def handle_batch(self, rows):
         first = rows[0]
@@ -327,6 +357,18 @@ class Analysis:
                     self.requests[SAMPLERS[row["sampler"]]] += 1
                     for pickers in self.pickers.values():
                         pickers.pop(row["id"], None)
+                elif kind == "timing":
+                    placement = "helper" if row["helper"] else "primary"
+                    sums = self.timing[(placement, row["c"], row["k"], row["split"])]
+                    # A round whose device stamps were out of order has no per-card times; it
+                    # keeps only its counts, apart from the means.
+                    if not row["valid"]:
+                        sums["invalid_batches"] += 1
+                        continue
+                    sums["batches"] += 1
+                    for field in TIMING_FIELDS + HELPER_TIMING_FIELDS:
+                        if field in row:
+                            sums[field] += row[field]
                 elif kind == "gap":
                     self.malformed += 1
                     self.pickers.clear()
@@ -368,6 +410,16 @@ class Analysis:
                         / (replay["logged_tokens"] / replay["logged_ms"])
                         - 1
                     )
+        for (placement, c, k, split), sums in sorted(self.timing.items()):
+            cell = cells.setdefault(f"{placement}/C{c}", {"acceptance": {}})
+            n = sums["batches"]
+            fields = TIMING_FIELDS + HELPER_TIMING_FIELDS
+            means = {f: sums[f] / n for f in fields if f in sums} if n else {}
+            cell.setdefault("round_timing_ms", {})[f"K{k}{'-split' if split else ''}"] = {
+                "batches": n,
+                "invalid_batches": sums["invalid_batches"],
+                **means,
+            }
         return {
             "sessions": self.sessions,
             "request_summaries": dict(self.requests),

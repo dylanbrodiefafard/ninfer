@@ -45,7 +45,27 @@ struct LoggedSpeculationRequest {
     LoggedOutcome outcome       = LoggedOutcome::Completed;
 };
 
-using SpeculationLogRecord = std::variant<LoggedSpeculationRound, LoggedSpeculationRequest>;
+// The per-card timing and exchange volume of one settled batch (round_timing.h, RoundSides):
+// times in milliseconds, link payloads in megabytes. The helper fields are meaningful only with
+// `helper`, its times only when `valid`.
+struct LoggedRoundTiming {
+    std::uint64_t batch     = 0;
+    std::size_t concurrency = 0;
+    std::size_t k           = 0;
+    bool helper             = false;
+    bool split              = false;
+    // False when the round's device stamps were not in stream order: its per-card times are 0.
+    bool valid                = true;
+    double replay_ms          = 0.0;
+    std::uint64_t tail_misses = 0;
+    double link_5090_mb       = 0.0;
+    double wait_5090_ms = 0.0, busy_r9700_ms = 0.0, wait_r9700_ms = 0.0, lead_r9700_ms = 0.0;
+    std::uint64_t helper_routes = 0;
+    double link_r9700_mb        = 0.0;
+};
+
+using SpeculationLogRecord =
+    std::variant<LoggedSpeculationRound, LoggedSpeculationRequest, LoggedRoundTiming>;
 
 // SPSC ring: the Engine executor is the sole producer; the I/O thread is the sole consumer.
 // An entire batch fits or drops together. Producer never allocates, locks, or waits for I/O.

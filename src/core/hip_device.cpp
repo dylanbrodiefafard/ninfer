@@ -75,6 +75,8 @@ HipDeviceInfo HipDevice::info() const {
         .pci = pci_, .name = properties.name, .architecture = properties.gcnArchName};
     check(hipRuntimeGetVersion(&result.runtime_version), "runtime version");
     check(hipMemGetInfo(&result.free_bytes, &result.total_bytes), "memory info");
+    check(hipDeviceGetAttribute(&result.wall_clock_khz, hipDeviceAttributeWallClockRate, ordinal_),
+          "wall clock rate");
     return result;
 }
 

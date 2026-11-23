@@ -603,6 +603,11 @@ Program::~Program() {
         // Destruction cannot propagate; a failed final diagnostic is visible to the user.
         std::cerr << "expert route profile or helper report failed: " << error.what() << '\n';
     }
+    try {
+        round_timing_.write_report(std::cerr);
+    } catch (const std::exception& error) {
+        std::cerr << "round-timing report failed: " << error.what() << '\n';
+    }
 }
 
 std::optional<std::chrono::milliseconds> Program::service_expert_refill(bool allow) {
@@ -904,7 +909,9 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         std::copy_n(sampled.top_logprobs.begin(), ranked, top_logprobs.begin());
     }
     last_round_ = RoundTiming{.gather_seconds = forward_.last_gather_seconds(),
-                              .replay_ms      = forward_.last_replay_ms()};
+                              .replay_ms      = forward_.last_replay_ms(),
+                              .sides          = forward_.last_round_sides()};
+    round_timing_.add(last_round_.sides);
     write_route_profile();
 }
 

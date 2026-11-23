@@ -50,6 +50,26 @@ json encode(const SpeculationLogRecord& record) {
                         {"full_walk", row.full_walk},
                         {"sampler", row.sampler},
                         {"top1", std::move(top1)}};
+            } else if constexpr (std::is_same_v<std::decay_t<decltype(row)>, LoggedRoundTiming>) {
+                json timing = {{"type", "timing"},
+                               {"batch", row.batch},
+                               {"c", row.concurrency},
+                               {"k", row.k},
+                               {"helper", row.helper},
+                               {"split", row.split},
+                               {"valid", row.valid},
+                               {"replay_ms", row.replay_ms},
+                               {"tail_misses", row.tail_misses},
+                               {"link_5090_mb", row.link_5090_mb}};
+                if (row.helper) {
+                    timing["helper_routes"] = row.helper_routes;
+                    timing["link_r9700_mb"] = row.link_r9700_mb;
+                    timing["wait_5090_ms"]  = row.wait_5090_ms;
+                    timing["busy_r9700_ms"] = row.busy_r9700_ms;
+                    timing["wait_r9700_ms"] = row.wait_r9700_ms;
+                    timing["lead_r9700_ms"] = row.lead_r9700_ms;
+                }
+                return timing;
             } else {
                 return {{"type", "request"},
                         {"id", row.request},

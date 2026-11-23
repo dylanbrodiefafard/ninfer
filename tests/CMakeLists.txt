@@ -96,6 +96,10 @@ ninfer_add_test(ninfer_flash_next_speculation_log_test
   SOURCES targets/qwen3_8_flash_next/test_speculation_log.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
 set_tests_properties(ninfer_flash_next_speculation_log_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_round_timing_test
+  SOURCES targets/qwen3_8_flash_next/test_round_timing.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_round_timing_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_ngram_table_test
   SOURCES targets/qwen3_8_flash_next/test_ngram_table.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)

@@ -23,6 +23,8 @@ struct HipDeviceInfo {
     std::string pci, name, architecture;
     int runtime_version    = 0;
     std::size_t free_bytes = 0, total_bytes = 0;
+    // Constant wall-clock rate (wall_clock64, s_memrealtime) in kHz.
+    int wall_clock_khz = 0;
 };
 
 class HipDevice {

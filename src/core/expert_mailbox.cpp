@@ -81,6 +81,13 @@ std::size_t decode_bytes(std::uint32_t capacity, std::uint32_t split) {
     return 512 + ring_bytes(capacity) + ring_bytes(split);
 }
 
+// The round timestamps follow the decode rings and the prefill ring; every region is a multiple
+// of 128 bytes.
+std::size_t times_offset(std::uint32_t capacity, std::uint32_t split, std::uint32_t prefill) {
+    return decode_bytes(capacity, split) +
+           (prefill == 0 ? 0 : kExpertPrefillRing * prefill_stride(prefill));
+}
+
 ExpertPrefillView prefill_view_at(void* base, std::size_t decode, std::uint32_t prefill) {
     auto* p = static_cast<std::byte*>(base);
     ExpertPrefillView result{};
@@ -105,12 +112,16 @@ ExpertPrefillView prefill_view_at(void* base, std::size_t decode, std::uint32_t 
     return result;
 }
 
-// The view of `ring` in a mailbox whose primary ring has `capacity` columns per slot and whose
-// split ring has `split` (the split ring's view needs a nonzero `split`).
+// The view of `ring` in a mailbox whose primary ring has `capacity` columns per slot, whose
+// split ring has `split` (the split ring's view needs a nonzero `split`) and whose prefill ring
+// entries have `prefill` tokens.
 ExpertMailboxView view_at(void* base, std::uint32_t capacity, std::uint32_t split,
-                          ExpertDecodeRing ring) {
+                          std::uint32_t prefill, ExpertDecodeRing ring) {
     auto* p = static_cast<std::byte*>(base);
     ExpertMailboxView result{};
+    result.cuda_times = nullptr;
+    result.hip_times =
+        reinterpret_cast<ExpertHipRoundTimes*>(p + times_offset(capacity, split, prefill));
     result.control      = reinterpret_cast<ExpertWireControl*>(p);
     result.cancellation = reinterpret_cast<ExpertWireCancellation*>(p + 128);
     result.failure      = reinterpret_cast<ExpertWireFailure*>(p + 256);
@@ -155,6 +166,7 @@ struct CudaMappedMemory {
         }
     }
 };
+
 } // namespace
 
 struct ExpertMailbox::Impl {
@@ -195,9 +207,10 @@ struct ExpertMailbox::Impl {
         for (const auto ring : {ExpertDecodeRing::Primary, ExpertDecodeRing::Split}) {
             const auto r = static_cast<std::size_t>(ring);
             if (ring == ExpertDecodeRing::Split && split == 0) { continue; }
-            host[r] = view_at(storage.host, cap, split, ring);
-            cuda[r] = view_at(alias, cap, split, ring);
-            hip[r]  = view_at(registration.alias(), cap, split, ring);
+            host[r]           = view_at(storage.host, cap, split, prefill, ring);
+            cuda[r]           = view_at(alias, cap, split, prefill, ring);
+            cuda[r].hip_times = nullptr;
+            hip[r]            = view_at(registration.alias(), cap, split, prefill, ring);
             std::swap(hip[r].failure, hip[r].peer_failure);
             for (std::uint32_t i = 0; i < kExpertMailboxLayers; ++i) {
                 for (auto* view : {&cuda[r], &hip[r]}) {
@@ -382,8 +395,7 @@ std::size_t ExpertMailbox::allocation_bytes(std::uint32_t capacity, std::uint32_
     if (split_capacity > kExpertMailboxMaxTokens) {
         throw std::invalid_argument("expert mailbox split capacity must be in [0,96]");
     }
-    return decode_bytes(capacity, split_capacity) +
-           (prefill_capacity == 0 ? 0 : kExpertPrefillRing * prefill_stride(prefill_capacity));
+    return times_offset(capacity, split_capacity, prefill_capacity) + sizeof(ExpertHipRoundTimes);
 }
 
 ExpertMailbox::ExpertMailbox(std::uint32_t capacity, std::uint32_t split_capacity,
@@ -443,6 +455,20 @@ ExpertPrefillView ExpertMailbox::hip_prefill_view() const noexcept { return impl
 std::size_t ExpertMailbox::bytes() const noexcept { return impl_->bytes; }
 
 std::uint32_t ExpertMailbox::split_capacity() const noexcept { return impl_->split_capacity; }
+
+const ExpertHipRoundTimes& ExpertMailbox::hip_round_times() const {
+    if (impl_->active || !impl_->drained) {
+        throw std::logic_error("expert mailbox round times are read only at a joined boundary");
+    }
+    return *impl_->host[0].hip_times;
+}
+
+const ExpertMailboxView& ExpertMailbox::host_view(ExpertDecodeRing ring) const {
+    if (impl_->active || !impl_->drained) {
+        throw std::logic_error("expert mailbox host view is read only at a joined boundary");
+    }
+    return impl_->host[ring_index(ring, impl_->split_capacity)];
+}
 
 std::uint64_t ExpertMailbox::begin(std::uint32_t tokens, std::uint32_t first_tokens,
                                    void* cuda_stream, const HipStream& hip_stream) {

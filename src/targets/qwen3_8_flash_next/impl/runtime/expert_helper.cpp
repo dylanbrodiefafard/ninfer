@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "load/binder.h"
 #include "ninfer/ops/moe_helper_contract.h"
+#include "ninfer/ops/moe_route.h"
 #include "runtime/expert_helper_device.h"
 #include "runtime/expert_helper_profile.h"
 #include "runtime/expert_helper_upload.h"
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -128,8 +130,11 @@ struct ExpertHelper::Impl {
     std::size_t serving_free_bytes       = 0;
     std::uint32_t reported_decode_tokens = 0;
     bool reported_prefill                = false;
-    // Columns of the active decode round; 0 for a prefill round.
-    std::uint32_t round_tokens = 0;
+    // Columns of the active decode round and of its first half (0: unsplit); round_tokens is 0 for
+    // a prefill round.
+    std::uint32_t round_tokens = 0, round_first_tokens = 0;
+    // The R9700 wall-clock rate, ticks per microsecond.
+    double wall_clock_ticks_per_us = 0.0;
     std::unique_ptr<ExpertHelperExecution> execution;
     // Requests the active prefill round declared; its watchdog completes on the last of them.
     std::uint32_t prefill_requests = 0;
@@ -221,8 +226,12 @@ struct ExpertHelper::Impl {
               ExpertHelper::round_capacity(lanes, round_width), split_tokens,
               checked_prefill_tokens(prefill_tokens))),
           mailbox(ExpertHelper::round_capacity(lanes, round_width), split_tokens, prefill_tokens) {
-        const auto max_t    = ExpertHelper::round_capacity(lanes, round_width);
-        const auto allocate = [this](std::size_t bytes) {
+        if (initial.wall_clock_khz <= 0) {
+            throw HipError("expert helper " + initial.pci + " has no constant wall clock");
+        }
+        wall_clock_ticks_per_us = static_cast<double>(initial.wall_clock_khz) * 1e-3;
+        const auto max_t        = ExpertHelper::round_capacity(lanes, round_width);
+        const auto allocate     = [this](std::size_t bytes) {
             return cuda_storage.alloc_bytes(bytes).data;
         };
         const bool split = split_tokens != 0;
@@ -657,6 +666,7 @@ std::uint64_t ExpertHelper::begin_round(std::int32_t rows, std::int32_t width,
     impl_->device.bind();
     const auto sequence = impl_->mailbox.begin(tokens, first, impl_->cuda_queue, impl_->stream);
     impl_->round_tokens = tokens;
+    impl_->round_first_tokens = first;
     try {
         impl_->execution->launch(tokens, first);
     } catch (...) {
@@ -678,6 +688,45 @@ void ExpertHelper::finish_round() {
         cancel_and_drain();
         throw;
     }
+}
+
+RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
+                                     const TailDemand& tail, float replay_ms,
+                                     RoundEnds previous) const noexcept {
+    // The joined-boundary readers below cannot throw once the mailbox is drained.
+    const bool joined =
+        impl_->mailbox.drained() && impl_->round_tokens != 0 &&
+        impl_->round_tokens == static_cast<std::uint32_t>(shape.rows * shape.width) &&
+        shape.split == (impl_->round_first_tokens != 0);
+    // Each ring's request header names its packet's columns and compact count; the route plane
+    // holds ten I32 ids per compact token, kMoeHelperInactiveExpert for a route kept local. A
+    // header whose count exceeds its columns cannot belong to a completed round.
+    LayerPackets packets{};
+    bool headers_valid      = joined;
+    const std::size_t rings = shape.split ? 2 : 1;
+    for (std::size_t ring = 0; joined && ring < rings; ++ring) {
+        const ExpertMailboxView& view =
+            impl_->mailbox.host_view(static_cast<ExpertDecodeRing>(ring));
+        for (std::size_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+            const ExpertWireHeader& header = *view.slots[layer].request;
+            if (header.compact_tokens > header.tokens || header.tokens > view.capacity) {
+                headers_valid = false;
+                continue;
+            }
+            const std::span<const std::int32_t> ids(
+                static_cast<const std::int32_t*>(view.slots[layer].ids),
+                std::size_t{header.compact_tokens} * ops::kMoeTopK);
+            packets[ring][layer] = {
+                .columns = header.tokens,
+                .tokens  = header.compact_tokens,
+                .routes  = static_cast<std::uint32_t>(std::ranges::count_if(
+                    ids, [](std::int32_t id) { return id != ops::kMoeHelperInactiveExpert; }))};
+        }
+    }
+    if (!headers_valid) { return invalid_helper_round(shape, packets, tail, replay_ms, previous); }
+    return helper_round_sides(cuda, impl_->mailbox.hip_round_times(), packets, tail, shape,
+                              impl_->round_first_tokens, impl_->wall_clock_ticks_per_us, replay_ms,
+                              previous);
 }
 
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {

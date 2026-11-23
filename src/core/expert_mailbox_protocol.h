@@ -129,6 +129,37 @@ static_assert(sizeof(ExpertWireControl) == 128);
 static_assert(sizeof(ExpertWireCancellation) == 128);
 static_assert(sizeof(ExpertWireFailure) == 128);
 
+// Device timestamps of a decode round, rewritten by every round and read by the host only after
+// both runtimes joined it. Each field has one writer thread on one side. The CUDA fields are
+// %globaltimer nanoseconds and the HIP fields gfx1201 constant wall-clock ticks
+// (hipDeviceAttributeWallClockRate). The two clocks are not aligned, so only differences within
+// one side are meaningful. Fields of a ring that carried no packet keep an older round's values.
+// The CUDA stamps go to caller-owned device memory, which the caller copies to the host with its
+// other end-of-round results: a mapped store would make each acquire kernel, which otherwise
+// only loads, wait at its end for a posted PCIe write. The HIP stamps go to the mailbox's mapped
+// region directly; those kernels already end with mapped stores.
+struct ExpertCudaPacketTimes {
+    // The request publication's release store (publish kernel), and the response acquire
+    // kernel's entry and the end of its wait (both at entry for a packet with no remote route).
+    std::uint64_t publish_end, acquire_start, acquire_end, reserved;
+};
+
+struct ExpertHipPacketTimes {
+    // The import kernel's entry and the end of its wait for the request.
+    std::uint64_t import_start, import_acquired;
+};
+
+// Indexed [ring][layer].
+struct ExpertCudaRoundTimes {
+    ExpertCudaPacketTimes cuda[2][kExpertMailboxLayers];
+};
+
+struct alignas(128) ExpertHipRoundTimes {
+    ExpertHipPacketTimes hip[2][kExpertMailboxLayers];
+    // The end of the HIP round graph: after the last layer's response publication.
+    std::uint64_t round_end;
+};
+
 // Runtime-neutral aliases: these addresses are valid only on the named runtime. Input planes
 // are BF16[T,2560], I32[T,10], FP32[T,10]; output BF16[T,2560]. All bases are 16-byte aligned.
 struct ExpertMailboxSlot {
@@ -179,6 +210,11 @@ struct ExpertWireLines {
 // prefill ring has its own view.
 struct ExpertMailboxView : ExpertWireLines {
     ExpertMailboxSlot slots[kExpertMailboxLayers];
+    // The round timestamps both rings share; the kernels write the view's ring's entries.
+    // cuda_times (CUDA views only) is caller-owned device memory, null for no stamps (the
+    // mailbox's own views); hip_times (HIP and host views) is the mailbox's mapped region.
+    ExpertCudaRoundTimes* cuda_times;
+    ExpertHipRoundTimes* hip_times;
     std::uint32_t capacity;
     ExpertDecodeRing ring;
 };

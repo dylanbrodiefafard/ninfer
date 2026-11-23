@@ -155,10 +155,12 @@ __device__ std::optional<std::uint32_t> request_compact(const ExpertWireHeader& 
 __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uint32_t layer,
                                          std::uint32_t* count, std::uint64_t* publication,
                                          std::uint32_t tokens, std::uint64_t deadline_ticks) {
+    // Taken before the ingress reads, so their mapped round trips count toward this import's wait
+    // (import_start) and its deadline.
+    const auto start             = static_cast<std::uint64_t>(wall_clock64());
     const std::uint64_t sequence = view.control->sequence;
     const std::uint32_t packet =
         expert_packet_tokens(view.ring, view.control->tokens, view.control->first_tokens);
-    const auto start = static_cast<std::uint64_t>(wall_clock64());
     auto* header                 = view.slots[layer].request;
     std::optional<std::uint32_t> n;
     for (;;) {
@@ -198,6 +200,12 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
         }
     }
     const std::uint32_t compact = n.value_or(0);
+    // Relaxed system-scope stores: the response publication's system release that follows in
+    // stream order (or the round-end fence) writes them back before the host reads them.
+    auto& times = view.hip_times->hip[static_cast<std::uint32_t>(view.ring)][layer];
+    __hip_atomic_store(&times.import_start, start, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&times.import_acquired, static_cast<std::uint64_t>(wall_clock64()),
+                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     *count                      = compact;
     auto* response              = view.slots[layer].response;
     response->version           = kExpertWireVersion;
@@ -290,6 +298,14 @@ __global__ void publish_packet(ExpertMailboxView view, std::uint32_t layer,
     __threadfence_system();
     __hip_atomic_store(&view.slots[layer].response->sequence, *publication, __ATOMIC_RELEASE,
                        __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// One thread, the HIP round graph's last node: the system-scope fence writes back the device L2
+// (every earlier kernel's mapped timestamp stores included) before the round-end stamp.
+__global__ void round_end(ExpertHipRoundTimes* times) {
+    __threadfence_system();
+    __hip_atomic_store(&times->round_end, static_cast<std::uint64_t>(wall_clock64()),
+                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 // One thread. Bounded wait for a queued prefill request. Benign cancellation does not end it:
@@ -433,6 +449,12 @@ void expert_mailbox_hip_publish(ExpertMailboxView view, std::uint32_t layer,
     validate(layer, tokens, view);
     publish_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(view, layer, publication);
     check(hipGetLastError(), "publish launch");
+}
+
+void expert_mailbox_hip_round_end(ExpertMailboxView view, const HipStream& stream) {
+    stream.bind();
+    round_end<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(view.hip_times);
+    check(hipGetLastError(), "round-end launch");
 }
 
 void expert_mailbox_hip_store_partial(ExpertMailboxView view, std::uint32_t layer,

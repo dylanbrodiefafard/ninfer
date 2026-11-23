@@ -9,6 +9,7 @@
 #include "ngram_table.h"
 #include "runtime/expert_residency.h"
 #include "runtime/forward.h"
+#include "runtime/round_timing.h"
 #include "runtime/flex_demand.h"
 #include "runtime/kv_extents.h"
 #include "runtime/ple_feeder.h"
@@ -167,6 +168,8 @@ struct RoundTiming {
     // Elapsed stream time across the graph pair in milliseconds, including exposed gather waits.
     // The host gather overlaps this interval; the two fields are not additive.
     float replay_ms = 0.0F;
+    // Per-card timing of the round (Forward::last_round_sides).
+    RoundSides sides;
 };
 
 /** Device bytes of the Program's parts, for memory reporting. */
@@ -348,6 +351,10 @@ public:
 
     [[nodiscard]] const RoundTiming& last_round() const noexcept { return last_round_; }
 
+    // Per-shape-class sums of every decode and speculative round's RoundSides since
+    // construction; destruction writes its report to stderr.
+    [[nodiscard]] const RoundTimingLedger& round_timing() const noexcept { return round_timing_; }
+
     // Settled round boundary only; no prefill window may be active when allow is true. Copies
     // also require zero local demand misses in the latest decode/verification round. Completed
     // copies can publish while issuance is gated. Captured addresses and model state stay fixed.
@@ -407,6 +414,7 @@ private:
     cudaStream_t copy_stream_;
     std::array<LaneControl, kMaxLanes> lanes_{};
     RoundTiming last_round_;
+    RoundTimingLedger round_timing_;
     // Pinned U32 [lanes][State::kAllowedTokenWordStride], the host image of State's eligibility
     // bitsets (lane l's words at l * stride), and whether it changed since the last upload.
     PinnedHostBuffer mask_staging_;

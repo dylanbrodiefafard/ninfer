@@ -62,6 +62,10 @@ __global__ void __launch_bounds__(kCopyThreads)
         copy_bytes(view.slots[layer].weights, weights, n * 40);
     }
     expert_wire_cuda::publish_request(view, layer, n, round);
+    if (threadIdx.x == 0 && view.cuda_times != nullptr) {
+        view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer].publish_end =
+            expert_wire_cuda::now_ns();
+    }
 }
 
 // Grid ceil(capacity / kAcquireColumns), block kCopyThreads: CTA b copies response columns
@@ -69,18 +73,31 @@ __global__ void __launch_bounds__(kCopyThreads)
 // polls nor reads). Each active CTA's leader acquires the response sequence itself, and a shared
 // flag plus barrier transfers that acquisition to its payload readers; CTA 0's leader alone
 // records failures (acquire_response), the others only observe (observe_response). Consumers
-// may not license any result on a latched error.
+// may not license any result on a latched error. With view.cuda_times, CTA 0's leader also stamps
+// the packet's acquire_start at entry and acquire_end when its wait ends (both at entry for N = 0).
 __global__ void __launch_bounds__(kCopyThreads)
     acquire(ExpertMailboxView view, std::uint32_t layer, const std::uint32_t* count,
             uint4* __restrict__ partial) {
     __shared__ bool valid;
+    const bool timer = blockIdx.x == 0 && threadIdx.x == 0 && view.cuda_times != nullptr;
+    const auto entry = timer ? expert_wire_cuda::now_ns() : 0;
     const auto n     = *count;
     const auto first = blockIdx.x * kAcquireColumns;
+    if (timer && n == 0) {
+        auto& times         = view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer];
+        times.acquire_start = entry;
+        times.acquire_end   = entry;
+    }
     if (first >= n) { return; }
     if (threadIdx.x == 0) {
         const auto round = expert_wire_cuda::ingress(view);
         valid = blockIdx.x == 0 ? expert_wire_cuda::acquire_response(view, layer, n, round)
                                 : expert_wire_cuda::observe_response(view, layer, n, round);
+        if (timer) {
+            auto& times = view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer];
+            times.acquire_start = entry;
+            times.acquire_end   = expert_wire_cuda::now_ns();
+        }
     }
     __syncthreads();
     if (!valid) { return; }

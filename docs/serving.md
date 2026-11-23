@@ -923,7 +923,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
 | `--expert-route-profile PATH` | Flash-Next only: atomically refresh a per-start decode/verify routed-set snapshot beside `PATH`; previous starts are preserved | unset |
-| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round and request statistics as JSONL | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
@@ -976,6 +976,17 @@ lane-round records:
   16-way Markov selector's actual proposal law per executed draft column, including columns
   clipped by extent. Greedy proposal laws are one-hot; K0 has no confidence values.
 
+Each settled batch also records one `type: "timing"` record with its `batch`, `c`, executed `k`,
+`helper` placement flag, `split` (the round's helper exchange ran as two pipelined halves),
+`valid` (false when its device stamps were out of order: its per-card times are then 0 and the
+analyzer counts it as `invalid_batches`) and `replay_ms`, the 5090 stream time of the round, `tail_misses` (5090 cache demand misses, each a
+record moved over its link) and `link_5090_mb` (logical 5090 link payload). With the helper it
+adds `helper_routes`, `link_r9700_mb` and the per-card fields of
+the [round timing](maintainer/qwen3.8-flash-next-expert-helper.md#round-timing), each measured on
+one card's own clock: `wait_5090_ms` (the 5090 waiting for R9700 partials), `busy_r9700_ms`,
+`wait_r9700_ms` (the R9700 waiting for 5090 requests) and `lead_r9700_ms` (its wait for the
+round's first request).
+
 A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `sampler` and
 `temperature`, and `outcome` (0 completed, 1 cancelled, 2 failed). Per-round sampler can differ
 from the initial sampler on a retry. `drops` records contain a cumulative `count` per session.
@@ -1005,6 +1016,8 @@ picker, and confidence-gate simulations for p-less. Cross-arm comparisons use ma
 proxies rather than ranking yields from different adaptive cohorts. Those proxies
 hold recorded draft paths fixed; changing K can alter both the proposal and the p-less block
 verifier's earlier decisions. They screen tuning candidates, not correctness or speed claims.
+Each cell's `round_timing_ms` gives the mean `timing` fields per executed K (`-split` for
+pipelined rounds).
 Both diagnostics are available with the same flags in the CLI.
 
 ### Scheduling and cache options

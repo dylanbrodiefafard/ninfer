@@ -145,7 +145,9 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
             std::span<const std::int32_t>(pending_extents_).first(lanes.size()), logprobs,
             std::span<const qwen3_6::OutputSession* const>(outputs).first(lanes.size()));
         last_round_ = {.gather_seconds = forward_.last_gather_seconds(),
-                       .replay_ms      = forward_.last_replay_ms()};
+                       .replay_ms      = forward_.last_replay_ms(),
+                       .sides          = forward_.last_round_sides()};
+        round_timing_.add(last_round_.sides);
         for (const auto lane : lanes) { clear_allowed_tokens(lane); }
     }
     pending_batch_ = true;
@@ -242,7 +244,8 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
 
 void Program::log_settled_round(std::span<const std::int32_t> counts,
                                 std::span<const std::uint64_t> request_ids) noexcept {
-    std::array<SpeculationLogRecord, kMaxLanes> records;
+    // The lane rounds and the batch's timing record, submitted together.
+    std::array<SpeculationLogRecord, kMaxLanes + 1> records;
     const auto batch          = ++logged_batch_;
     const auto k              = static_cast<std::size_t>(pending_k_);
     constexpr auto candidates = SpeculativeRows::kProposalCandidates;
@@ -266,5 +269,26 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
         }
         records[row] = item;
     }
-    speculation_log_->submit(std::span(records).first(counts.size()));
+    const RoundSides& sides = last_round_.sides;
+    std::uint64_t routes    = 0;
+    for (const auto& ring : sides.packets) {
+        for (const PacketCounts& packet : ring) { routes += packet.routes; }
+    }
+    records[counts.size()] =
+        LoggedRoundTiming{.batch         = batch,
+                          .concurrency   = counts.size(),
+                          .k             = k,
+                          .helper        = sides.helper,
+                          .split         = sides.shape.split,
+                          .valid         = sides.valid,
+                          .replay_ms     = sides.replay_us * 1e-3,
+                          .tail_misses   = sides.tail.misses[0] + sides.tail.misses[1],
+                          .link_5090_mb  = sides.link_5090_bytes * 1e-6,
+                          .wait_5090_ms  = sides.cuda_wait_us * 1e-3,
+                          .busy_r9700_ms = sides.hip_busy_us * 1e-3,
+                          .wait_r9700_ms = sides.hip_wait_us * 1e-3,
+                          .lead_r9700_ms = sides.hip_lead_us * 1e-3,
+                          .helper_routes = routes,
+                          .link_r9700_mb = sides.link_r9700_bytes * 1e-6};
+    speculation_log_->submit(std::span(records).first(counts.size() + 1));
 }

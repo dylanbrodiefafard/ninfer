@@ -3,6 +3,7 @@
 #include "core/expert_mailbox.h"
 #include "runtime/expert_helper_placement.h"
 #include "runtime/helper_round_split.h"
+#include "runtime/round_timing.h"
 
 #include <array>
 #include <cstdint>
@@ -182,6 +183,15 @@ public:
     [[nodiscard]] std::uint64_t begin_round(std::int32_t rows, std::int32_t width,
                                             HelperRoundSplit split);
     void finish_round();
+    // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
+    // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
+    // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
+    // request headers and route planes (helper_round_sides; previous is the last settled
+    // round's ends). Any inconsistency (not at a joined decode boundary, another shape, a request
+    // header outside its packet) gives an invalid round.
+    [[nodiscard]] RoundSides round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
+                                         const TailDemand& tail, float replay_ms,
+                                         RoundEnds previous) const noexcept;
     // Prefill round of `requests` requests, one per layer and sub-chunk in publication order.
     // submit_prefill enqueues, on the CUDA stream, the DMA of the sub-chunk's planes and the
     // request header, then queues the helper's end of the request; collect_prefill enqueues the

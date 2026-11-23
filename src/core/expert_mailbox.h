@@ -27,6 +27,13 @@ public:
     [[nodiscard]] std::size_t bytes() const noexcept;
     // The split ring's packet capacity; 0 when the mailbox has no split ring.
     [[nodiscard]] std::uint32_t split_capacity() const noexcept;
+    // Host alias of the HIP timestamps the last joined decode round wrote (ExpertHipRoundTimes).
+    // Valid only at an idle, drained boundary (std::logic_error otherwise); the next begin lets
+    // the helper rewrite it.
+    [[nodiscard]] const ExpertHipRoundTimes& hip_round_times() const;
+    // Host alias of `ring` (request headers and payload planes of the last joined decode round),
+    // under the same boundary rule as hip_round_times; std::logic_error for a missing split ring.
+    [[nodiscard]] const ExpertMailboxView& host_view(ExpertDecodeRing ring) const;
     [[nodiscard]] static std::size_t allocation_bytes(std::uint32_t capacity,
                                                       std::uint32_t split_capacity,
                                                       std::uint32_t prefill_capacity);
@@ -79,7 +86,10 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream, const Hip
 // columns follow from the ingress line and the view's ring (expert_packet_tokens), and a ring
 // without a packet this round publishes a Failed header. Acquire spreads the response copy over
 // ceil(capacity / 4) CTAs of four columns, each acquiring the sequence before it reads; it skips
-// N=0 without polling/reading a response. Both aliases and `partial` hold BF16 bits.
+// N=0 without polling/reading a response. Both aliases and `partial` hold BF16 bits. With a
+// non-null view.cuda_times, publish stamps the packet's publish_end after its release store and
+// the acquire's first CTA stamps acquire_start at entry and acquire_end once its wait ends (at
+// entry for N=0).
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
                                  const void* ids, const void* weights, const std::uint32_t* count,
                                  void* stream);
@@ -98,7 +108,8 @@ void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
 // activation rows) and one from there on, where DMA of all T request rows, whatever the compact
 // count, is ordered after the kernel. The Op's completion signal serves calls of at most
 // ops::kMoeHelperPersistentMaxTokens; a wider round's helper call is followed by
-// expert_mailbox_hip_publish, which publishes response L the same way.
+// expert_mailbox_hip_publish, which publishes response L the same way. The import's request
+// acquirer stamps import_start at entry and import_acquired when its wait ends.
 void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* ids,
                                void* weights, std::uint32_t* count, std::uint64_t* publication,
                                std::uint32_t tokens, const HipStream& stream);
@@ -109,6 +120,10 @@ void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void
 void expert_mailbox_hip_publish(ExpertMailboxView view, std::uint32_t layer,
                                 const std::uint64_t* publication, std::uint32_t tokens,
                                 const HipStream& stream);
+// One thread, queued after the round's last helper call or publish in stream order: a system-scope
+// fence that writes back every earlier timestamp and payload store, then the round-end stamp
+// (ExpertHipRoundTimes::round_end). It publishes nothing the protocol reads.
+void expert_mailbox_hip_round_end(ExpertMailboxView view, const HipStream& stream);
 // Startup qualification's stand-in for the helper Op: writes rows [0, *count) of a VRAM partial
 // into response `layer`'s payload through the HIP alias with plain stores, then publishes it with
 // the Op's completion signal (a system-scope release store of *publication).

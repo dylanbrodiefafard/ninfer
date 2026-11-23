@@ -26,11 +26,12 @@ public:
     // [1, lanes] and width in [1, round_width], and one 96-program graph per pipelined round
     // shape (helper_round_pipelined under `pipeline`), keyed by (T, F) with F the first half's
     // columns: per layer, the first half on the primary ring, then the second half on the split
-    // ring. mailbox.capacity must equal lanes * round_width; `split` is the split ring's view,
-    // required exactly when some shape is pipelined. prefill_tokens is the token capacity of one
-    // prefill request, in [49, 4096]; the prefill workspace and planes are allocated for it.
-    // Construction then executes every helper Op kernel of those graphs and of prefill once, with
-    // no work, so the runtime's first-execution allocations precede the owner's measurement.
+    // ring, followed by the round-end timestamp. mailbox.capacity must equal lanes * round_width;
+    // `split` is the split ring's view, required exactly when some shape is pipelined.
+    // prefill_tokens is the token capacity of one prefill request, in [49, 4096]; the prefill
+    // workspace and planes are allocated for it. Construction then executes every helper Op kernel
+    // of those graphs and of prefill once, with no work, so the runtime's first-execution
+    // allocations precede the owner's measurement.
     ExpertHelperExecution(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
                           ExpertPrefillView prefill, const std::array<ExpertHelperBank, 48>& banks,
                           std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,

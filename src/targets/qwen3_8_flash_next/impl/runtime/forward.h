@@ -23,6 +23,7 @@
 #include "runtime/expert_route_profile.h"
 #include "runtime/graph_memory.h"
 #include "runtime/helper_round_split.h"
+#include "runtime/round_timing.h"
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper.h"
@@ -265,6 +266,14 @@ struct SpeculativeRows {
     std::span<const float> top_logprobs;
 };
 
+// The device results a decode or verification round copies to the host in one transfer at its
+// end: the decode admit counters (ops::MoeCacheCounter kinds per codec), then, with a helper,
+// the 5090's mailbox stamps, which the round's CUDA views of the mailbox write.
+struct RoundResults {
+    std::array<std::uint64_t, 4> cache_counters;
+    ExpertCudaRoundTimes stamps;
+};
+
 class Forward {
 public:
     Forward(const ModelView& model, State& state, PleRowFeeder& feeder, ExpertResidency& experts,
@@ -410,6 +419,11 @@ public:
     [[nodiscard]] double last_gather_seconds() const noexcept { return last_gather_seconds_; }
 
     [[nodiscard]] float last_replay_ms() const noexcept { return last_replay_ms_; }
+
+    // Per-card timing of the last decode (graph or eager) or speculative round (round_timing.h):
+    // with a helper from both cards' device stamps, otherwise the 5090 replay span alone. Eager
+    // verification does not update it.
+    [[nodiscard]] const RoundSides& last_round_sides() const noexcept { return last_round_sides_; }
 
     /**
      * Teacher-forced log p(tokens[i] | tokens[0..i)) for i in [1, tokens.size()), tokens.size() >=
@@ -583,7 +597,9 @@ private:
         Tensor score_top_logprobs;
         // I64 [2,2] moe_expert_cache_admit counters (kind, codec) for prefill admits.
         Tensor expert_cache_counters;
-        // Lifetime-stable addresses shared by eager verification and every decode graph.
+        // Lifetime-stable addresses shared by eager verification and every decode graph: one
+        // RoundResults block, whose cache_counters decode_cache_counters views.
+        Tensor round_results;
         Tensor decode_cache_counters; // I64 [2,2]
         Tensor decode_route_counts;   // I64 [512,48]
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -690,6 +706,10 @@ private:
     void require_resolved() const;
     void enqueue_round_cache_counts();
     void settle_round_cache_counts(std::int32_t rows);
+    // After a joined decode or speculative round of `rows` rows of `width` columns under `split`:
+    // forms last_round_sides_ from last_replay_ms_ and, with a helper, its round stamps.
+    // Never throws: inconsistent stamps or headers give an invalid round (RoundSides::valid).
+    void settle_round_sides(std::int32_t rows, std::int32_t width, HelperRoundSplit split) noexcept;
 
     // Run against a WorkspaceLayoutBuilder (planning) and the DeviceArena (binding) so both share
     // every size, alignment and order.
@@ -861,7 +881,11 @@ private:
     std::uint64_t decode_profile_rounds_ = 0;
     std::array<std::uint64_t, 4> diagnostic_decode_baseline_{};
     std::array<std::uint64_t, 4> previous_round_cache_counts_{};
-    PinnedHostBuffer round_cache_counts_{sizeof(previous_round_cache_counts_)};
+    // The host copy of chunk_.round_results; a round copies the stamps only with a helper.
+    PinnedHostBuffer round_cache_counts_{sizeof(RoundResults)};
+    // The last settled helper round's final stamps on each card, which every later round's
+    // stamps must follow (RoundEnds).
+    RoundEnds round_ends_;
     bool last_round_demand_misses_   = false;
     std::int32_t settled_round_rows_ = 0;
     std::int32_t feature_offset_     = 0;
@@ -883,6 +907,7 @@ private:
     CudaEvent replay_stop_;
     double last_gather_seconds_ = 0.0;
     float last_replay_ms_       = 0.0F;
+    RoundSides last_round_sides_;
     // Each layer's moe_expert_cache_fill runs on fill_stream_ between admitted_ (recorded on
     // stream_ after admit) and filled_, overlapping moe_experts' resident experts; moe_experts
     // waits for filled_ before the deferred ones. Captured into the decode graphs as a fork/join.

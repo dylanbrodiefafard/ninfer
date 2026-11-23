@@ -411,9 +411,11 @@ Forward::ChunkStorage Forward::allocate_chunk(Allocator& allocator, const Forwar
     storage.score_top_logprobs = allocator.alloc(DType::FP32, {logit_width});
     storage.expert_cache_counters =
         allocator.alloc(DType::I64, {ops::kMoeCacheCounterKinds, ops::kMoeCacheCodecTags});
-    storage.decode_cache_counters =
-        allocator.alloc(DType::I64, {ops::kMoeCacheCounterKinds, ops::kMoeCacheCodecTags});
-    storage.decode_route_counts = allocator.alloc(DType::I64, {ops::kMoeExperts, kLayers});
+    storage.round_results =
+        allocator.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(RoundResults))});
+    storage.decode_cache_counters = Tensor(storage.round_results.data, DType::I64,
+                                           {ops::kMoeCacheCounterKinds, ops::kMoeCacheCodecTags});
+    storage.decode_route_counts   = allocator.alloc(DType::I64, {ops::kMoeExperts, kLayers});
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     storage.decode_mirror_counters = allocator.alloc(DType::I64, {2});
 #endif
@@ -565,8 +567,15 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     constexpr std::int32_t kOne = 1;
     CUDA_CHECK(cudaMemcpyAsync(chunk_.row_enabled.data, &kOne, sizeof(kOne), cudaMemcpyHostToDevice,
                                stream_));
-    CUDA_CHECK(cudaMemsetAsync(chunk_.decode_cache_counters.data, 0,
-                               chunk_.decode_cache_counters.bytes(), stream_));
+    CUDA_CHECK(
+        cudaMemsetAsync(chunk_.round_results.data, 0, chunk_.round_results.bytes(), stream_));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // The rounds' CUDA mailbox views stamp the round results block (RoundResults); graphs
+    // capture these views below.
+    for (auto& round : helper_view_.rounds) {
+        round.mailbox.cuda_times = &static_cast<RoundResults*>(chunk_.round_results.data)->stamps;
+    }
+#endif
     CUDA_CHECK(cudaMemsetAsync(chunk_.decode_route_counts.data, 0,
                                chunk_.decode_route_counts.bytes(), stream_));
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -673,9 +682,39 @@ Forward::MirrorCounts Forward::expert_mirror_counts() {
 }
 #endif
 
+void Forward::settle_round_sides(std::int32_t rows, std::int32_t width,
+                                 HelperRoundSplit split) noexcept {
+    const RoundShape shape{
+        .rows = rows, .width = width, .split = split == HelperRoundSplit::Halves};
+    // The round's admit counter deltas; enqueue_round_cache_counts' copy completed with the round,
+    // and settle_round_cache_counts advances the baseline afterwards.
+    const auto* counts = static_cast<const std::uint64_t*>(round_cache_counts_.data());
+    TailDemand tail;
+    for (std::size_t codec = 0; codec < tail.lookups.size(); ++codec) {
+        const auto lookups  = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Lookups);
+        const auto misses   = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Misses);
+        tail.lookups[codec] = counts[lookups] - previous_round_cache_counts_[lookups];
+        tail.misses[codec]  = counts[misses] - previous_round_cache_counts_[misses];
+    }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        const auto& stamps = static_cast<const RoundResults*>(round_cache_counts_.data())->stamps;
+        last_round_sides_ = helper_->round_sides(shape, stamps, tail, last_replay_ms_, round_ends_);
+        round_ends_       = last_round_sides_.ends;
+        return;
+    }
+#endif
+    last_round_sides_ = primary_round_sides(shape, tail, last_replay_ms_);
+}
+
 void Forward::enqueue_round_cache_counts() {
-    CUDA_CHECK(cudaMemcpyAsync(round_cache_counts_.data(), chunk_.decode_cache_counters.data,
-                               round_cache_counts_.size(), cudaMemcpyDeviceToHost, stream_));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const std::size_t bytes = helper_ ? sizeof(RoundResults) : sizeof(RoundResults::cache_counters);
+#else
+    const std::size_t bytes = sizeof(RoundResults::cache_counters);
+#endif
+    CUDA_CHECK(cudaMemcpyAsync(round_cache_counts_.data(), chunk_.round_results.data, bytes,
+                               cudaMemcpyDeviceToHost, stream_));
 }
 
 void Forward::settle_round_cache_counts(std::int32_t rows) {
@@ -1468,6 +1507,8 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
         CUDA_CHECK(cudaStreamSynchronize(fill_stream_.get()));
         throw;
     }
+    // Timing reads the admit-counter deltas, so it settles before their baseline advances.
+    settle_round_sides(batch, 1, round_split(batch, 1));
     settle_round_cache_counts(batch);
     ++decode_profile_rounds_;
     for (const std::int32_t lane : lanes) { state_.advance(lane, 1); }

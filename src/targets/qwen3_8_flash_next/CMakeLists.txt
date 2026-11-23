@@ -12,6 +12,7 @@ add_library(ninfer_qwen3_8_flash_next STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/ple_feeder.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/program.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_route_profile.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/round_timing.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/speculation_log.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/state.cpp)
 target_include_directories(ninfer_qwen3_8_flash_next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/impl)

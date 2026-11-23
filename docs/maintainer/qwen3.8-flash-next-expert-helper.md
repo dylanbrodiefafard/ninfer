@@ -529,6 +529,60 @@ seconds and validation result. Keep primary `expert-cache=<fixed>+kv-lendable=<f
 from helper VRAM; never add AMD bytes to CUDA free memory or KV capacity. `ProgramMemory` and
 public memory reporting need an optional helper-device summary, absent/zero when disabled.
 
+### Round timing
+
+Every decode and speculative round records how long each card works and waits, the signal
+for balancing work between the cards. The two clocks (the 5090's `%globaltimer`, the R9700's
+constant wall clock behind `wall_clock64`) are not aligned, so every duration is formed within one
+device; no field compares an instant on one card with an instant on the other. The existing
+transfer kernels write the stamps with single-thread stores, inside the captured CUDA and HIP
+graphs, indexed `[ring][layer]`: the R9700 into `ExpertHipRoundTimes`, a fixed region of the
+pinned mailbox, and the 5090 into `ExpertCudaRoundTimes` in the Forward's device `RoundResults`
+block beside the decode admit counters, which the round already copies to the host in one
+transfer at its end (a mapped store from the acquire kernel, which otherwise only loads, made each
+of its 96 split-round launches wait for a posted PCIe write and cost 0.6% of a C8/C12 round): the
+5090's publish kernel stamps the end of its request
+publication and the acquire kernel's first CTA its entry and the end of its response wait; the
+R9700's import stamps its entry and the end of its request wait; and one single-thread kernel
+after the HIP graph's last program fences and stamps the round end. After both runtimes join and
+the round's state is committed, the host reads both stamp blocks (4.6 KB) and the request headers
+and route planes of the round's packets, and derives, per round
+(`round_timing.h`, `RoundSides`):
+
+| Field | Card | Meaning |
+|---|---|---|
+| `replay` | 5090 | stream span of the round's graphs (CUDA events), host gaps between them included |
+| `5090-wait` | 5090 | sum over layers and halves of the acquire wait: the 5090 idles for an R9700 partial |
+| `5090-busy` | 5090 | `replay - 5090-wait` |
+| `5090-layers` | 5090 | first request publication to the last acquire's end |
+| `R9700-lead` | R9700 | first import's wait: the 5090's work before its first publication (drafter included) |
+| `R9700-wait` | R9700 | sum of the other imports' waits: the R9700 idles for a 5090 request |
+| `R9700-busy` | R9700 | imports, request DMA, expert Op and publication: span less the waits |
+| `R9700-span` | R9700 | first import's start to the round end |
+| `helper-tokens`, `helper-routes` | both | per layer and ring: the packet's compact tokens N and active helper routes, from its request header and route plane |
+| `tail-lookups`, `tail-misses` | 5090 | the round's admission-domain lookups and demand misses (decode admit counters, per round, not per layer); each miss moves one record by an admitted fill or a mapped read |
+| `5090-link-MB` | 5090 | logical payload: `N x (5200 request + 5120 response)` bytes per packet plus each miss's record (2,764,800 B NVFP4, 1,996,800 B F3) |
+| `R9700-link-MB` | R9700 | logical payload: the request rows it reads (all T rows on the DMA route, `T >= 48`, else N) x 5200 plus `N x 5120` |
+
+Link bytes exclude headers, sequence polls and the speculative staging of the next layer's
+records; with the per-card times they let a cost model rescale the exchange to another link
+width. A round whose stamps are not in stream order or not all later than the previous settled round's
+final stamps (a stamp it did not write keeps an older value), or whose request headers or shape
+are inconsistent, keeps its counts but no durations and is reported as `invalid`; timing never
+throws and never fails a round. Per layer and ring the 5090
+wait, R9700 wait and R9700 busy time are kept too. A layer with a
+5090 wait has a longer remote branch (the R9700 is critical there); a layer with an R9700 wait
+has a longer 5090 branch. Without a helper only `replay`, `tail-*` and `5090-link` exist. Every round is recorded: the
+stamps cost a few nanoseconds of device time each; on the host the round's route planes are
+counted (up to 46,080 ids at 96 columns, a few tens of microseconds on the CPU between rounds) and
+the rest is derived in a few microseconds. Fixed-work timing (`lanes-time`, two alternating pairs)
+measured +0.16% at C1 K5, +0.19% C4 K5, +0.16% C8 K3 and +0.06% C12 K2, so there is no
+sampling. The Program sums rounds per shape class (rows, columns per row,
+split) and writes one `round-timing` line per class to stderr at destruction, as per-round means
+in milliseconds; `--speculation-log` adds one `timing` record per settled batch
+([serving](../serving.md#flash-next-traffic-telemetry)); and the parity tool's fixed-work
+`--mode lanes-time` writes every round's sides and the steady per-layer means into `timing.json`.
+
 ## 8. Numerical and lifecycle qualification
 
 The oracle is the complete formula in `include/ninfer/ops/moe_experts.h`: represented BF16 x,

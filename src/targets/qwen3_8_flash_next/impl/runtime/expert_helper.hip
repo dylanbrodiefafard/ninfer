@@ -84,6 +84,7 @@ struct ExpertHelperExecution::Impl {
             prefill_workspace, static_cast<hipStream_t>(stream.get()));
     }
 
+    // A round graph is the layer programs in publication order, then the round-end stamp.
     // One layer's program for the `tokens`-column packet on `ring`: the import kernel (acquiring
     // the request and staging the response) and the helper Op, which writes the response payload
     // in place through the ring's HIP alias. On the persistent route (T <= 48) the Op publishes
@@ -117,8 +118,8 @@ struct ExpertHelperExecution::Impl {
     // zero compact count (N = 0) executes the same kernels at the same grids without reading a
     // route, record or activation or writing an output row, and leaves the workspaces zeroed.
     // The mailbox import, store-partial and prefill export kernels ran during the startup nonce
-    // and the export warm-up; the publish and prefill import kernels share their code object and
-    // are single-thread launches. The instantiated graphs are already uploaded.
+    // and the export warm-up; the publish, round-end and prefill import kernels share their code
+    // object and are single-thread launches. The instantiated graphs are already uploaded.
     void warm_up_kernels(ExpertMailboxView mailbox, const std::set<std::uint32_t>& packet_tokens) {
         const auto* zero_decode = static_cast<const std::int32_t*>(count.data());
         const auto* zero_prefill = static_cast<const std::uint32_t*>(prefill_counts.data());
@@ -211,6 +212,7 @@ struct ExpertHelperExecution::Impl {
                         enqueue_layer(*split, layer, t - first);
                     }
                 }
+                expert_mailbox_hip_round_end(mailbox, stream);
                 graph->instantiate();
                 graphs.emplace(std::pair{t, first}, std::move(graph));
             }

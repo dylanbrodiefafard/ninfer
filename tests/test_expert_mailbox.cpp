@@ -81,6 +81,9 @@ struct Panels {
     HipBuffer hx{std::size_t{kTokens} * kExpertActivationBytes}, hi{std::size_t{kTokens} * 40},
         hw{std::size_t{kTokens} * 40}, hn{4}, publication{8}, bad{4};
 
+    // The CUDA views' round stamps, or null for none (ExpertMailboxView::cuda_times).
+    ExpertCudaRoundTimes* stamps = nullptr;
+
     void initialize(const HipStream& stream) {
         for (auto* p : {&hx, &hi, &hw, &hn, &publication, &bad}) {
             hip_zero(p->data(), p->size(), stream);
@@ -153,8 +156,10 @@ struct Panels {
     void publish(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream,
                  ExpertDecodeRing ring = ExpertDecodeRing::Primary) {
         const auto layer_index = static_cast<std::size_t>(layer);
+        ExpertMailboxView view = box.cuda_view(ring);
+        view.cuda_times        = stamps;
         expert_mailbox_cuda_publish(
-            box.cuda_view(ring), layer,
+            view, layer,
             static_cast<std::byte*>(x.data) + layer_index * kTokens * kExpertActivationBytes,
             static_cast<std::byte*>(ids.data) + layer_index * kTokens * 40,
             static_cast<std::byte*>(weights.data) + layer_index * kTokens * 40,
@@ -163,11 +168,13 @@ struct Panels {
 
     void acquire(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream,
                  ExpertDecodeRing ring = ExpertDecodeRing::Primary) {
-        expert_mailbox_cuda_acquire(
-            box.cuda_view(ring), layer, static_cast<std::uint32_t*>(count.data),
-            static_cast<std::byte*>(out.data) +
-                static_cast<std::size_t>(layer) * kTokens * kExpertDecodeResultBytes,
-            stream);
+        ExpertMailboxView view = box.cuda_view(ring);
+        view.cuda_times        = stamps;
+        expert_mailbox_cuda_acquire(view, layer, static_cast<std::uint32_t*>(count.data),
+                                    static_cast<std::byte*>(out.data) +
+                                        static_cast<std::size_t>(layer) * kTokens *
+                                            kExpertDecodeResultBytes,
+                                    stream);
     }
 
     void primary(ExpertMailbox& box, std::uint32_t layer, cudaStream_t stream) {
@@ -176,11 +183,65 @@ struct Panels {
     }
 };
 
+// Caller-owned device memory for the CUDA views' round stamps (ExpertCudaRoundTimes).
+struct DeviceStamps {
+    ExpertCudaRoundTimes* data = nullptr;
+
+    DeviceStamps() {
+        cuda_check(cudaMalloc(reinterpret_cast<void**>(&data), sizeof(ExpertCudaRoundTimes)));
+        cuda_check(cudaMemset(data, 0, sizeof(ExpertCudaRoundTimes)));
+    }
+
+    ~DeviceStamps() { static_cast<void>(cudaFree(data)); }
+
+    DeviceStamps(const DeviceStamps&)            = delete;
+    DeviceStamps& operator=(const DeviceStamps&) = delete;
+};
+
+// The last checked round's final stamps on each card: the 5090's last acquire end and the
+// R9700's round end.
+struct StampEnds {
+    std::uint64_t cuda = 0, hip = 0;
+};
+
+// The device stamps of a joined round: on each card's own clock, every program's stamps follow
+// its stream order (publish, acquire start, acquire end on the 5090; import start, import
+// acquired on the R9700, in publication order), the HIP round end follows the last import, and
+// every stamp is strictly later than the previous round's ends (a stamp this round did not write
+// keeps an older value). `rings` is 1 for an unsplit round and 2 for a split one, whose programs
+// run per layer on the primary ring and then on the split ring. Advances `previous`.
+void require_ordered_times(const ExpertMailbox& box, const DeviceStamps& stamps, std::size_t rings,
+                           StampEnds& previous) {
+    ExpertCudaRoundTimes cuda{};
+    cuda_check(cudaMemcpy(&cuda, stamps.data, sizeof(cuda), cudaMemcpyDeviceToHost));
+    const ExpertHipRoundTimes& hip = box.hip_round_times();
+    std::uint64_t hip_previous     = previous.hip;
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        for (std::size_t r = 0; r < rings; ++r) {
+            const auto& packet = cuda.cuda[r][l];
+            require(packet.publish_end > previous.cuda &&
+                        packet.publish_end <= packet.acquire_start &&
+                        packet.acquire_start <= packet.acquire_end,
+                    "5090 packet stamps out of stream order or not rewritten");
+            const auto& program = hip.hip[r][l];
+            require(hip_previous < program.import_start &&
+                        program.import_start <= program.import_acquired,
+                    "R9700 import stamps out of stream order or not rewritten");
+            hip_previous = program.import_acquired;
+        }
+    }
+    require(hip_previous <= hip.round_end, "R9700 round end precedes the last import");
+    previous = {.cuda = cuda.cuda[rings - 1][kLayers - 1].acquire_end, .hip = hip.round_end};
+}
+
 void replay() {
     CudaStream cuda;
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
+    const DeviceStamps stamps;
+    panels.stamps = stamps.data;
+    StampEnds ends;
     ExpertMailbox box(kTokens, 0, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     // Changing packed T reuses the same slots/ingress; graph shape is fixed within each replay.
@@ -188,6 +249,7 @@ void replay() {
     for (const auto t : {1U, 4U, 20U, 47U, 48U, 60U, kTokens, 4U, 1U}) {
         HipGraph helper(hip);
         for (std::uint32_t l = 0; l < 48; ++l) { panels.helper(box, l, t, hip); }
+        expert_mailbox_hip_round_end(box.hip_view(ExpertDecodeRing::Primary), hip);
         helper.instantiate();
         CudaGraph primary;
         cuda_check(cudaStreamBeginCapture(cuda.value, cudaStreamCaptureModeThreadLocal));
@@ -205,6 +267,7 @@ void replay() {
             cuda_check(cudaGraphLaunch(primary.exec, cuda.value));
             box.finish();
             panels.output(n, seed, hip, 48);
+            require_ordered_times(box, stamps, 1, ends);
         }
         std::printf("mailbox T=%u graph replays=7 layers=48 SKIP/work/last-slot=ok bytes=%zu\n", t,
                     box.bytes());
@@ -367,7 +430,8 @@ std::uint32_t split_seed(std::size_t half, std::uint32_t round) {
 
 // Enqueues every layer's HIP programs, the first half's before the second's, and the CUDA
 // publishes and acquires in the 5090's skewed order: per layer l, the first half's acquire of
-// layer l - 1 and publish of layer l, then the second half's; the last layer's acquires follow.
+// layer l - 1 and publish of layer l, then the second half's; the last layer's acquires follow,
+// and the HIP round-end stamp follows the helper's last program.
 void enqueue_split(ExpertMailbox& box, std::array<Panels, 2>& panels,
                    const std::array<std::uint32_t, 2>& packet, cudaStream_t cuda,
                    const HipStream& hip) {
@@ -381,6 +445,7 @@ void enqueue_split(ExpertMailbox& box, std::array<Panels, 2>& panels,
         }
     }
     for (std::size_t h = 0; h < 2; ++h) { panels[h].acquire(box, kLayers - 1, cuda, kRings[h]); }
+    expert_mailbox_hip_round_end(box.hip_view(ExpertDecodeRing::Primary), hip);
 }
 
 // The startup nonce exchange with its split round, then split rounds of mapped packets (equal and
@@ -389,7 +454,12 @@ void split_rounds() {
     CudaStream cuda;
     HipStream hip;
     std::array<Panels, 2> panels;
-    for (auto& half : panels) { half.initialize(hip); }
+    const DeviceStamps stamps;
+    for (auto& half : panels) {
+        half.initialize(hip);
+        half.stamps = stamps.data;
+    }
+    StampEnds ends;
     ExpertMailbox box(kTokens, kSplitCapacity, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     for (const auto& [t, first] :
@@ -407,6 +477,7 @@ void split_rounds() {
             for (std::size_t h = 0; h < 2; ++h) {
                 panels[h].output(n[h], split_seed(h, round), hip, kLayers);
             }
+            require_ordered_times(box, stamps, 2, ends);
         }
         std::printf("mailbox split T=%u first=%u rounds=3 layers=48 skewed order=ok\n", t, first);
     }
