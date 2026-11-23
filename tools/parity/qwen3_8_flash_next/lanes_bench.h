@@ -12,6 +12,9 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
     if (options.helper_pipeline != fn::HelperPipeline::Enabled) {
         throw std::invalid_argument("lanes-bench runs the Engine's helper pipelining policy");
     }
+    if (options.expert_sides != fn::ExpertSideTable{}) {
+        throw std::invalid_argument("lanes-bench runs the Engine's default expert side table");
+    }
 #endif
     // Greedy is the default: an A/B against a parity binary without --sampler then compares argmax
     // tokens with argmax tokens, and every p-less run names its sampler explicitly.

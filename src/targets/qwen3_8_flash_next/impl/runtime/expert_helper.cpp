@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -218,7 +219,7 @@ struct ExpertHelper::Impl {
 
     Impl(const LoadedModel& model, std::string_view pci, std::int32_t lane_count,
          std::int32_t width, std::uint32_t prefill_tokens, HelperPipeline round_pipeline,
-         void* cuda_stream)
+         const ExpertSideTable& sides, void* cuda_stream)
         : device(pci), initial(device.info()), cuda_queue(cuda_stream), pipeline(round_pipeline),
           split_tokens(ExpertHelper::split_capacity(round_pipeline, lane_count, width)),
           lanes(lane_count), round_width(width),
@@ -252,8 +253,11 @@ struct ExpertHelper::Impl {
         const auto admission =
             cuda_storage.alloc_bytes(kLayers * ops::kMoeExpertMaskWords * sizeof(std::uint32_t));
         cuda.admission_eligibility = static_cast<const std::uint32_t*>(admission.data);
-        cuda.prefill_tokens        = prefill_tokens;
-        cuda.prefill_codes         = static_cast<std::uint8_t*>(
+        const auto side_words      = sides.words();
+        cuda.mirror_sides          = static_cast<const std::int32_t*>(
+            cuda_storage.alloc_bytes(side_words.size_bytes()).data);
+        cuda.prefill_tokens = prefill_tokens;
+        cuda.prefill_codes  = static_cast<std::uint8_t*>(
             cuda_storage.alloc_bytes(prefill_tokens * (kExpertActivationBytes / 2)).data);
         cuda.prefill_scales = static_cast<float*>(
             cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillScaleBytes).data);
@@ -271,7 +275,31 @@ struct ExpertHelper::Impl {
         }
         CUDA_CHECK(cudaMemsetAsync(cuda_storage.base(), 0, cuda_storage.capacity(),
                                    static_cast<cudaStream_t>(cuda_stream)));
+        CUDA_CHECK(cudaMemcpyAsync(const_cast<std::int32_t*>(cuda.mirror_sides), side_words.data(),
+                                   side_words.size_bytes(), cudaMemcpyHostToDevice,
+                                   static_cast<cudaStream_t>(cuda_stream)));
         CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream)));
+        // The classes this Program can run: up to `lanes` rows of up to `round_width` columns.
+        std::int32_t helper_classes = 0, reachable = 0;
+        for (const HelperRoundSplit shape : {HelperRoundSplit::Whole, HelperRoundSplit::Halves}) {
+            for (std::int32_t rows = 1; rows <= lanes; ++rows) {
+                for (std::int32_t columns = 1; columns <= round_width; ++columns) {
+                    if (shape == HelperRoundSplit::Halves &&
+                        !helper_round_pipelined(pipeline, rows, columns)) {
+                        continue;
+                    }
+                    ++reachable;
+                    if (sides.side(rows, columns, shape) != ops::MoeMirrorSide::Primary) {
+                        ++helper_classes;
+                    }
+                }
+            }
+        }
+        if (helper_classes > 0) {
+            std::fprintf(stderr,
+                         "expert-side: mirrored routes run on helper0 in %d of %d round classes\n",
+                         helper_classes, reachable);
+        }
         qualify_expert_mailbox(mailbox, cuda_queue, stream);
 
         // Graphs capture the stable address and scale tables, not their contents. They cannot
@@ -494,8 +522,8 @@ struct ExpertHelper::Impl {
 
 ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
                            std::int32_t round_width, std::uint32_t prefill_tokens,
-                           HelperPipeline pipeline, void* cuda_stream)
-    : impl_(std::make_unique<Impl>(model, pci, lanes, round_width, prefill_tokens, pipeline,
+                           HelperPipeline pipeline, const ExpertSideTable& sides, void* cuda_stream)
+    : impl_(std::make_unique<Impl>(model, pci, lanes, round_width, prefill_tokens, pipeline, sides,
                                    cuda_stream)) {}
 
 ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
@@ -557,6 +585,7 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint3
                         aligned(std::size_t{max_tokens} * sizeof(float))
                   : 0) +
            2 * aligned(48 * 16 * sizeof(std::uint32_t)) +
+           aligned(kExpertSideClasses * sizeof(ops::MoeMirrorSide)) +
            aligned(prefill * (kExpertActivationBytes / 2)) +
            aligned(prefill * kExpertPrefillScaleBytes) +
            2 * aligned(prefill * kExpertPrefillPlaneBytes) +

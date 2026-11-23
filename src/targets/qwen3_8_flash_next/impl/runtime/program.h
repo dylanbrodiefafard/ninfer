@@ -108,6 +108,10 @@ struct ProgramOptions {
     // With a helper, whether decode and verification rounds the policy admits run as two
     // pipelined halves (helper_round_split.h). Disabled serves the unsplit comparison.
     HelperPipeline helper_pipeline = HelperPipeline::Enabled;
+    // With a helper, the card that runs a decode or verification route whose record is mirrored
+    // on the 5090, per round shape class (expert_side_table.h): startup-fixed, Primary everywhere
+    // by default. A table with any helper class requires expert_helper_pci.
+    ExpertSideTable expert_sides;
 #endif
     // Receives the startup record pass's "experts" phase (record bytes delivered so far, total)
     // from the constructing thread; empty for none.

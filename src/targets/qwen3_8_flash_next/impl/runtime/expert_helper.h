@@ -2,6 +2,7 @@
 
 #include "core/expert_mailbox.h"
 #include "runtime/expert_helper_placement.h"
+#include "runtime/expert_side_table.h"
 #include "runtime/helper_round_split.h"
 #include "runtime/round_timing.h"
 
@@ -75,6 +76,9 @@ struct ExpertHelperCudaView {
     // mirror domain, the F3 records of H, belongs to the cache (ExpertResidency::mirror_state).
     const std::uint32_t* local_eligibility;
     const std::uint32_t* admission_eligibility;
+    // I32 [kExpertSideClasses]: the startup side table's words (ExpertSideTable::words), written
+    // once before any graph is captured; each round's partitions read the word of its class.
+    const std::int32_t* mirror_sides;
     // Prefill link panels, all for `prefill_tokens` columns. The sub-chunk's activation codes and
     // scales (A8 only), its helper route planes, the landing buffer of the helper's BF16
     // partial and two rings (indexed by request parity) of the FP32 local partial and the
@@ -113,12 +117,14 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 // GPU storage. Internal activation is startup-only; flag-off construction never calls this class.
 // The helper owns the round-split policy (round_split), fixed at construction, so the CUDA graphs
 // Forward captures before placement and the HIP graph a round launches always agree on it.
+// Construction also uploads `sides`, the side of mirrored routes per round shape class
+// (ExpertHelperCudaView::mirror_sides), which never changes afterwards.
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
     ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
                  std::int32_t round_width, std::uint32_t prefill_tokens, HelperPipeline pipeline,
-                 void* cuda_stream);
+                 const ExpertSideTable& sides, void* cuda_stream);
     // The placement place() makes for fixed_primary, without allocating device storage. The
     // Program sizes the fixed pools with the same measured helper budget before placing.
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
@@ -135,7 +141,8 @@ public:
     // and second halves of pipelined rounds of up to split_tokens in [0, kExpertMailboxMaxTokens]
     // columns (0: no pipelined round, no split ring). Only the split ring needs the round-wide
     // routed-id panel of max_tokens columns the second half admits from. The total also includes
-    // the two layer-major eligibility masks and the prefill panels for requests of prefill_tokens.
+    // the two layer-major eligibility masks, the side table and the prefill panels for requests of
+    // prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
                                                        std::uint32_t split_tokens,
                                                        std::uint32_t prefill_tokens);

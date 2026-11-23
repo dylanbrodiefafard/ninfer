@@ -20,23 +20,28 @@ namespace ninfer::ops {
 /**
  * The expert cache as moe_expert_partition sees one layer of it (ninfer/ops/moe_expert_cache.h):
  * expert_ptr and host_ptr I64 [512], the layer's columns of the cache's tables, and activity I32
- * [2], the cache's MoeMirrorState::activity. All three are read only, on the device.
+ * [3], the cache's MoeMirrorState::activity; and side I32 [1], the MoeMirrorSide word that decides
+ * where the round's mirrored routes run. All four are read only, on the device.
  */
 struct MoePartitionMirrors {
     Tensor expert_ptr;
     Tensor host_ptr;
     Tensor activity;
+    Tensor side;
 };
 
 /**
  * Op: moe_expert_partition
  *
  * The layer's local experts L are S = {e : local_experts bit e set} without mirrors, and with
- * mirrors S united with {e : expert_ptr[e] != host_ptr[e]}, the experts resident in an RTX 5090
- * slot: a resident helper-owned expert is a mirror of the helper's record (MoeMirrorState), so its
- * routes run locally. While activity[kMoeMirrorSlots] is 0 no slot holds a mirror, so L = S and the
- * Op reads neither table column: the static split for one extra word read, so a cache that holds no
- * mirror pays nothing for being able to. routed_local receives L as a bitset (bit e % 32 of word e
+ * mirrors and side[0] == MoeMirrorSide::Primary, S united with {e : expert_ptr[e] !=
+ * host_ptr[e]}, the experts resident in an RTX 5090 slot: a resident helper-owned expert is a
+ * mirror of the helper's record (MoeMirrorState), so its routes run locally. With any other side
+ * word (MoeMirrorSide::Helper0) L = S: the mirrored routes run on the helper, which holds every
+ * master copy, and the Op reads neither the activity nor the table columns. While
+ * activity[kMoeMirrorSlots] is 0 no slot holds a mirror, so L = S and the Op reads neither table
+ * column: the static split for two extra word reads, so a cache that holds no mirror pays nothing
+ * for being able to. routed_local receives L as a bitset (bit e % 32 of word e
  * / 32), the local set moe_experts_local_partial then computes. With H the experts outside L, token
  * t participates when one of its route entries expert_ids[j,t] is in H. The N participating tokens,
  * in ascending t, get compact rows 0..N-1:
@@ -61,8 +66,8 @@ struct MoePartitionMirrors {
  * [10,T]; local_experts I32 [16]; mirrors null or as MoePartitionMirrors; routed_local I32 [16];
  * compact_map I32 [T]; compact_count I32 [1] (a U32 count consumers may read as such); compact_x
  * BF16 [2560,C], compact_ids I32 [10,C] and compact_weights FP32 [10,C] for a capacity C >= T; 1 <=
- * T <= kMoeHelperMaxTokens. All are contiguous and 16-byte aligned (the activity 4-byte aligned);
- * every output is disjoint from every input and from the other outputs.
+ * T <= kMoeHelperMaxTokens. All are contiguous and 16-byte aligned (the activity and the side
+ * 4-byte aligned); every output is disjoint from every input and from the other outputs.
  *
  * Residency: activity[kMoeMirrorSlots] is 0 only when no expert outside S is resident (the cache
  * keeps that count exact, MoeMirrorState). The schedule must not make a routed expert of this layer
@@ -73,9 +78,10 @@ struct MoePartitionMirrors {
  * routed_local that admit evicts is read by nobody.
  *
  * Execution: one CTA of 256 threads on `stream`, asynchronous, no host synchronization or
- * workspace; inputs (including local_experts, the tables and the activity) are read on the device,
- * so a captured graph stays valid while their contents change. The outputs are complete in stream
- * order; publishing them to the helper (and the fences that requires) belongs to the transport.
+ * workspace; inputs (including local_experts, the tables, the activity and the side) are read on
+ * the device, so a captured graph stays valid while their contents change. The outputs are
+ * complete in stream order; publishing them to the helper (and the fences that requires) belongs
+ * to the transport.
  * Invalid shapes, dtypes, alignment or aliasing throw std::invalid_argument before any work is
  * queued.
  */

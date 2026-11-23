@@ -120,11 +120,11 @@ mirrors enter refill on their second counted lookup, and either class can replac
 incumbent past a one-unit deadband. Demand keeps GCLOCK and never evicts a
 mirror the current layer routes. KV reclaims whole low extents first, regardless of class; mirrors
 use cache-held slots but do not count toward idle-KV eviction demand. A decode/verification route
-whose record is resident on the primary, mirrors included, runs there; the helper keeps every
-master copy. The helper returns its FP32 partial rounded to BF16; the primary adds it to the
-unrounded local partial in FP32 and rounds the result to BF16. Mirrors follow earlier traffic,
-so helper greedy output can depend on prior
-requests. Prefill keeps the static split and streams no windows:
+whose record is resident only on the primary runs there; a mirrored route runs on the side that a
+startup-fixed per-shape-class table selects (the primary by default and always in the Engine); the
+helper keeps every master copy. The helper returns its FP32 partial rounded to BF16; the primary
+adds it to the unrounded local partial in FP32 and rounds the result to BF16. Mirrors follow
+earlier traffic, so helper greedy output can depend on prior requests. Prefill keeps the static split and streams no windows:
 each prefill sub-chunk of at most 4,096 tokens sends its
 helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return), overlapped with the
 primary's work on the next sub-chunk, while the tail is read from mapped host memory. Startup

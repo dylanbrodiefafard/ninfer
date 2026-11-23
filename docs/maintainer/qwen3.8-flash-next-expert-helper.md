@@ -996,6 +996,21 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   It writes that set (`ExpertRoundPanels::routed_local`), which `moe_experts_local_partial` reads,
   so a mirrored route runs on the 5090 from the slot copy and is absent from the mailbox request.
   The tables are read on the device, so captured graphs need no recapture.
+- **Mirrored-route side.** A startup-fixed table (`runtime/expert_side_table.h`) names, per round
+  shape class (rows, packed columns per row, split; the classes the round-timing ledger reports),
+  the card that runs a route whose record is resident on both cards: `ops::MoeMirrorSide::Primary`
+  (the execution above, the default for every class) or `Helper0`, which leaves the partition's
+  local set at P union T, so mirrored routes join the mailbox request and run on the R9700 from
+  the master copy. The table is the parity tool's `--expert-side-table` file (format in the
+  header), derived offline from the per-class coefficients `lanes-time` writes; the Engine always
+  runs the default table. `ExpertHelper` uploads it once, before any graph is captured, as I32
+  [192] beside the eligibility masks; each partition reads the word of its round's class, whose
+  address the captured graph fixes, so the table adds one word read per layer and no feedback
+  loop. Admission is unchanged: it still protects and counts the mirrors a Helper0 round routes, so
+  in such classes `mirror-hits` counts lookups the helper served and refill ranks mirrors by
+  lookups that did not use them. A round's outputs are a pure function of its inputs, the
+  residency at its start and the table; with the default table they are the base round's, bit for
+  bit.
 - **Activity.** The cache's `ops::MoeMirrorState` carries, beside the domain, a device word pair
   `activity`: whether placement is open (the gate below, which `ExpertResidency::set_flex_held`
   writes in stream order when it changes) and the number of flex slots that hold a mirror or a
@@ -1218,9 +1233,11 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
   Both halves use the fill deferral for newly admitted records.
 - Expert staging is off for halves; it is a residency overlay and changes no result.
 
-**Mirrors.** Each half's partition reads the layer's expert and host tables and writes its own
-routed local set (`ExpertRoundPanels::routed_local`). The first half admits nothing and no refill
-or reclaim runs inside a round, so both masks agree; the combined local expert Op uses B's mask.
+**Mirrors.** Each half's partition reads the layer's expert and host tables and the side word of
+the whole round's class (§11.4) and writes its own routed local set
+(`ExpertRoundPanels::routed_local`). The first half admits nothing, no refill or reclaim runs
+inside a round and both halves read one side word, so both masks agree; the combined local expert
+Op uses B's mask.
 Both halves see the tables
 the unsplit round's partition sees: a route a mirror makes local is computed on the 5090 and is
 absent from its half's packet, exactly as in the unsplit round, and a half whose routes are all

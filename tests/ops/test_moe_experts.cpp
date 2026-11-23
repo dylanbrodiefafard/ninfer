@@ -1024,6 +1024,9 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
     }
     const DeviceBuffer activity =
         to_device(std::vector<std::int32_t>(activity_words.begin(), activity_words.end()));
+    // The round runs its mirrored routes on the primary, so the resident experts are local.
+    const DeviceBuffer side = to_device(
+        std::vector<std::int32_t>{static_cast<std::int32_t>(ops::MoeMirrorSide::Primary)});
     {
         Tensor x(run.x_data(), DType::BF16, {kHidden, c.tokens});
         Tensor ids(run.ids_data(), DType::I32, {kTopK, c.tokens});
@@ -1032,7 +1035,8 @@ int partition_and_join(const std::string& label, const Fixture& fixture, const B
         const ops::MoePartitionMirrors mirrors{
             .expert_ptr = Tensor(resident.p, DType::I64, {kExperts}),
             .host_ptr   = Tensor(host.p, DType::I64, {kExperts}),
-            .activity   = Tensor(activity.p, DType::I32, {ops::kMoeMirrorActivityEntries})};
+            .activity   = Tensor(activity.p, DType::I32, {ops::kMoeMirrorActivityEntries}),
+            .side       = Tensor(side.p, DType::I32, {1})};
         Tensor routed_view(routed_local.p, DType::I32, {ops::kMoeExpertMaskWords});
         Tensor map(compact_map.p, DType::I32, {c.tokens});
         Tensor count(compact_count.p, DType::I32, {1});
