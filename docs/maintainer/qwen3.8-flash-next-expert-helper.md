@@ -346,7 +346,11 @@ Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the B
 takes no completion signal; a one-thread publish kernel queued after it writes back the device L2
 and release-stores the same sequence. For a packet of fewer than 48 columns, the import kernel
 copies populated request prefixes through the mapped aliases with one CTA per four columns,
-each copying up to four compact tokens' activation rows. At a packet width of 48 or greater
+each copying up to four compact tokens' activation rows, plus one CTA that copies the ID and
+weight planes with both planes' loads issued together, so the planes cost one mapped round trip
+in parallel with the activation rows instead of two serialized round trips after one CTA's rows
+(fixed-work `lanes-time`, two alternating pairs: R9700 busy −0.17 to −0.42 ms/round; rounds
+C1 K5 −1.5%, C4 K5 −0.9%, C8 K3 −0.3%, C12 K2 neutral). At a packet width of 48 or greater
 (`kExpertMailboxDmaTokens`), one import CTA acquires the request, followed by H2D DMA of all the
 packet's rows into VRAM staging. Initialize VRAM DMA staging as well as host backing once.
 The response needs no copy: on the persistent route the Op's epilogue stores spread over its
@@ -401,8 +405,8 @@ bounded by the layer deadline, records failures and, on HIP, writes the count an
 response; the others only observe, and each of the first leader's early stops leaves a
 cancellation or failure code that ends their unbounded waits. A request import whose first leader
 sees a drain flag in the poll that matches licenses nothing: the count stays zero and the response
-is staged Failed (observer CTAs may still have copied their rows into staging, which nothing
-reads).
+is staged Failed (observer CTAs, the route-plane CTA included, may still have copied their rows
+or planes into staging, which nothing reads because the Op consumes only the zero count).
 
 All device polling is bounded: a **5-second layer wait deadline**, cancellation checks and a
 latched first-fatal-error record containing sequence/layer/side. One persistent host watchdog
