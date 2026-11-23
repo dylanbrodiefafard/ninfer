@@ -52,6 +52,7 @@ Runtime and Op references:
 - [DFlash2 chain verify speed and historical tree A/Bs](maintainer/dflash2-tree-speed.md)
 - [ReplaySSM GDN technical reference](maintainer/replayssm-gdn.md)
 - [Linear benchmark contract and registered suites](maintainer/linear-benchmark.md)
+- [Ladder benchmark: sampler and model quality at low GPU cost](maintainer/ladder-benchmark.md)
 - [Code-quality gates: warnings, clang-tidy, formatters, linters, sanitizers](maintainer/code-quality.md)
 - [Merging into master: the full gate set and how to record it](maintainer/merging-to-master.md)
 - [Upstream (Neroued/ninfer) sync log and review watermark](maintainer/upstream-sync.md)

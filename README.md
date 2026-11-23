@@ -166,12 +166,37 @@ NInfer uses p-less sampling, which derives its cutoff from the model’s probabi
 together with an epsilon-sampling probability floor of 1/1024 and a small logit-precision margin. This replaces top-k, top-p, min-p and
 presence/frequency penalties. The default temperature is **1.5**.
 
-The working hypothesis is that sampling settings developed for BF16 may suit quantized models
-less well because quantization changes the probability distribution. Limited local tests suggest
-better answers, but this has not been established by a controlled evaluation.
-
 Use `--temperature` to tune sampling, `--greedy` for argmax, or `--no-p-less-sampling` for
 conventional filters and penalties. The [CLI guide](docs/cli.md) and `--help` list the controls.
+
+**Measured on Qwen3.8-27B NVFP4 with DFlash2, 2026-11-23, twelve concurrent requests:**
+
+| Sampler | Temperature | Items | Accuracy | Draft acceptance | Tokens/s per request |
+|---|---:|---:|---:|---:|---:|
+| p-less | greedy | 2,058 | 56.8% | 79.9% | 123.0 |
+| p-less | 1.0 | 2,058 | 56.1% | 79.4% | 122.7 |
+| p-less (default) | 1.5 | 2,059 | 56.0% | 78.8% | 122.1 |
+| p-less | 2.0 | 303 | 44.2% | 74.3% | 118.2 |
+| top-p 0.95, top-k 20 | 0.6 | 2,725 | 52.6% | 78.9% | 121.9 |
+| top-p 0.95, top-k 20 | 1.0 | 1,105 | 47.7% | 76.2% | 119.5 |
+| top-p 0.95, top-k 20 | 1.5 | 304 | 24.1% | 67.7% | 111.8 |
+| top-p 0.95, top-k 20 | 2.0 | 305 | 1.7% | 46.3% | 87.9 |
+
+On the same 2,059 items, p-less at its default temperature is **3.7 points more accurate** than
+the best conventional setting (95% interval 1.2 to 6.1), at the same output-token cost and the
+same speed. P-less accuracy is flat from greedy decoding to temperature 1.5 and falls by 2.0.
+The conventional filters lose accuracy and DFlash2 draft acceptance with every step up in
+temperature; p-less keeps both through 1.5.
+
+The workload is NInfer's ladder benchmark: generated reasoning tasks in five families (program
+tracing, exact multiplication, route finding, subset sum and constraint satisfaction), placed at
+the difficulty the model solves about half the time with a 4,096-token reasoning budget. Settings
+with fewer items were eliminated early and ran only the first items, so compare them through the
+paired differences in the full results. Three limits apply: about three trials in four reach the
+reasoning budget, so the differences are mostly in the answer given after reasoning is closed;
+the best conventional setting was the lowest temperature tested, so a lower one may narrow the
+gap; and this is one model on synthetic tasks. Full results, intervals and method are in the
+[ladder benchmark reference](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-with-dflash2-p-less-against-the-conventional-sampler-2026-11-23).
 
 Papers:
 

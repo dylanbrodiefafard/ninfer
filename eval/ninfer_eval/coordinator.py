@@ -263,7 +263,7 @@ class Coordinator:
                 final_status = "cancelled"
             elif all(result.status == "completed" for result in ordered):
                 final_status = "completed"
-            elif any(result.status == "completed" for result in ordered):
+            elif any(result.status in ("completed", "partial") for result in ordered):
                 final_status = "partial"
             else:
                 final_status = "failed"
@@ -337,9 +337,11 @@ class Coordinator:
             backend_run = backend.run(context, events)
             result = backend.normalize(context, backend_run)
             _atomic_json(job_dir / "job-result.json", result.to_dict())
+            # A backend reports "partial" for a job it stopped on purpose with work remaining
+            # (a spent time budget). Recording that status keeps the job runnable on resume.
             state.update_job(
                 job.id,
-                status="completed",
+                status=result.status,
                 finished_at=datetime.now(UTC).isoformat(),
                 result=str((job_dir / "job-result.json").relative_to(jobs_dir.parent)),
             )
@@ -352,7 +354,7 @@ class Coordinator:
                     completed=result.counts.completed,
                     total=plan.total,
                     unit=plan.unit,
-                    message="completed",
+                    message=result.status,
                 )
             )
             return result
