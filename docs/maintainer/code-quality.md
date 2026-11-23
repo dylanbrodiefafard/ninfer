@@ -135,8 +135,13 @@ checks apply to host translation units only: device index arithmetic is 32-bit b
 by each kernel's shape contract, which its host launcher validates under those checks. Header
 changes are mapped to their includers through Ninja's dependency log; a header the log does not
 mention (an unbuilt tree, a new header) is resolved by `#include` text instead and reported on
-stderr. A changed header that no translation unit includes is reported and fails the run, as does
-a clang-tidy run that crashes or cannot find its compile command without printing a diagnostic.
+stderr (`.hip` files are not scanned). The run ends with `N diagnostics, M failed runs` and exits 1
+unless both are zero; a failed run is a clang-tidy crash, a missing compile command, or a compile
+error in a translation unit, even on an unchanged line. A changed file that nothing analyzes (a
+header no compiled translation unit includes, a source missing from the compile database, as with
+HIP-only files in a build without the helper) is listed as "not analyzed (not in this build
+configuration)" and does not fail `--changed`; a file named on the command line that nothing
+analyzes fails the run.
 
 The runner also works from a git worktree under the main checkout, which the builder mounts at
 `/src`: it runs git on the host (the builder cannot follow a worktree's `.git` file), passes the

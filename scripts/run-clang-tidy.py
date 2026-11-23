@@ -253,7 +253,11 @@ def include_index() -> dict[str, set[str]]:
 
 
 def text_includers(header: str, index: dict[str, set[str]], sources: set[str]) -> set[str]:
-    """TUs that include `header` directly or through other headers, per `include_index`."""
+    """TUs that include `header` directly or through other headers, per `include_index`.
+
+    Only `SOURCE_SUFFIXES` and `HEADER_SUFFIXES` files are scanned, so a header included only by
+    `.hip` files (the HIP-enabled build's sources) has no includer here.
+    """
     closure = {header}
     pending = [header]
     while pending:
@@ -371,7 +375,8 @@ def run_one(
     """Run clang-tidy on one TU; return its stdout and, if the run itself failed, why.
 
     clang-tidy exits non-zero for diagnostics too, so a failure of the run is a non-zero exit
-    that printed no diagnostic (a crash, an unloadable database, a missing compile command).
+    that printed no diagnostic (a crash, an unloadable database, a missing compile command), or
+    any compile error.
     """
     command = [clang_tidy, "--quiet", f"-p={database}", str(ROOT / source)]
     if cuda:
@@ -379,11 +384,14 @@ def run_one(
     if fix:
         command.append("--fix")
     result = subprocess.run(command, capture_output=True, text=True, check=False)
-    if result.returncode != 0 and not any(
-        DIAGNOSTIC.match(row) for row in result.stdout.splitlines()
-    ):
+    rows = result.stdout.splitlines()
+    if result.returncode != 0 and not any(DIAGNOSTIC.match(row) for row in rows):
         detail = result.stderr.strip() or result.stdout.strip() or "no output"
         return result.stdout, f"{source}: clang-tidy exited {result.returncode}: {detail}"
+    # A compile error stops the analysis of the TU, wherever it lies; it must not be filtered
+    # out with the unchanged lines.
+    if error := next((row for row in rows if row.endswith("[clang-diagnostic-error]")), None):
+        return result.stdout, f"{source}: compile error: {error}"
     return result.stdout, None
 
 
@@ -472,13 +480,26 @@ def main() -> int:
     else:
         requested = sources
     headers = {name for name in requested if Path(name).suffix in HEADER_SUFFIXES}
-    includers, unanalyzed = header_includers(build, headers, sources)
-    for header in sorted(unanalyzed):
-        print(f"clang-tidy: no translation unit includes {header}; it is not analyzed")
+    includers, headers_without_includer = header_includers(build, headers, sources)
     selected = sorted((requested & sources) | includers)
+    # Files that nothing analyzes: a header no compiled TU includes, or a source missing from the
+    # compile database, as with HIP-only files in a build without the helper. Under --changed
+    # they are expected and only noted; a file named on the command line must be analyzed.
+    candidates = (
+        requested
+        if args.files
+        else {n for n in requested if Path(n).suffix in SOURCE_SUFFIXES | HEADER_SUFFIXES}
+    )
+    skipped = sorted(candidates - sources - (headers - headers_without_includer))
+    if skipped:
+        print(
+            "clang-tidy: not analyzed (not in this build configuration): " + ", ".join(skipped),
+            flush=True,
+        )
+    unanalyzed_request = bool(skipped) and args.changed is None
     if not selected:
         print("clang-tidy: no project translation units selected")
-        return 1 if unanalyzed else 0
+        return 1 if unanalyzed_request else 0
 
     print(f"clang-tidy {CLANG_TIDY_VERSION}: {len(selected)} translation units", flush=True)
     seen: set[str] = set()
@@ -502,7 +523,7 @@ def main() -> int:
     for failure in failures:
         print(f"clang-tidy: run failed: {failure}", file=sys.stderr)
     print(f"clang-tidy: {reported} diagnostics, {len(failures)} failed runs")
-    return 1 if reported or failures or unanalyzed else 0
+    return 1 if reported or failures or unanalyzed_request else 0
 
 
 if __name__ == "__main__":

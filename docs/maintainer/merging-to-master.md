@@ -24,7 +24,7 @@ Cheap gates come first so a failure stops the run early.
 |---|---|---|---|
 | 1 | Formatters, linters, spelling, file hygiene | `pre-commit run --all-files` | every hook passes and no file is rewritten |
 | 2 | Compiler warnings | `./scripts/dev-setup.sh`, then `docker exec ninfer-builder cmake --build /build` | the tree builds with tests and benchmarks on; `NINFER_WARNINGS_AS_ERRORS` is `ON` |
-| 3 | clang-tidy, whole tree | `./scripts/run-clang-tidy.py` | `0 diagnostics` |
+| 3 | clang-tidy, whole tree | `./scripts/run-clang-tidy.py` | `0 diagnostics, 0 failed runs` |
 | 4 | Unit tests, all of them | `./scripts/run-unit-tests.sh` | every test passes, the tests labelled `slow` included |
 | 5 | Engine tests on real artifacts | `./scripts/run-unit-tests.sh --real` | every Engine test passes with the supported artifacts bound |
 | 6 | compute-sanitizer memcheck | `./scripts/run-unit-tests.sh --compute-sanitizer memcheck -L sanitizer` | every test in the sanitizer set passes with `0 errors` |
