@@ -351,9 +351,15 @@ public:
     // Settled round boundary only; no prefill window may be active when allow is true. Copies
     // also require zero local demand misses in the latest decode/verification round. Completed
     // copies can publish while issuance is gated. Captured addresses and model state stay fixed.
-    [[nodiscard]] bool service_expert_refill(bool allow);
+    // Returns the delay after which an idle caller services again while refill work remains:
+    // 1 ms for a reservation or eligible work, and for an abandoned helper readback that is still
+    // draining a delay that doubles per consecutive busy poll from 1 ms to 64 ms. A healthy drain
+    // settles at the first poll; a hung helper is polled about 470 times before its 30 s
+    // readback deadline poisons it, not once per millisecond.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> service_expert_refill(bool allow);
 
 private:
+    static constexpr std::chrono::milliseconds kRefillPoll{1}, kRefillDrainPollMax{64};
     // Runs only under exclusive Program ownership after the round transaction has settled.
     // Forced writes serve startup and destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
@@ -412,6 +418,8 @@ private:
     std::uint64_t logged_batch_                                  = 0;
     const std::chrono::steady_clock::time_point profile_started_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point profile_written_{};
+    // service_expert_refill's next delay while a helper readback drain stays busy.
+    std::chrono::milliseconds refill_drain_poll_ = kRefillPoll;
 
     std::array<Lane, kMaxLanes> pending_lanes_{};
     std::array<std::int32_t, kMaxLanes> pending_extents_{};

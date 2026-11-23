@@ -244,7 +244,8 @@ void flex_refill_parity(const Inputs& inputs) {
                 // Reclaim can leave an abandoned helper readback draining. Settle it without
                 // consuming Forward's latest round or allowing residency to start a selection.
                 const auto deadline = Clock::now() + std::chrono::seconds(30);
-                while (program.experts().service_refill(device.stream, device.copy_stream, false)) {
+                while (program.experts().service_refill(device.stream, device.copy_stream, false) !=
+                       fn::ExpertResidency::RefillService::Idle) {
                     require(Clock::now() < deadline, "pending refill readback did not drain");
                     device.synchronize_all();
                 }
@@ -1920,7 +1921,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     const std::int32_t hot = fn::kMirrorAdmitCount;
     CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
     cache.note_decode_round(kReclaimLanes);
-    require(program.service_expert_refill(true), "live count must start a refill");
+    require(program.service_expert_refill(true).has_value(), "live count must start a refill");
     require(gate_and_slots(1, 1) && read_entry(expert) == 1,
             "reservation must count exactly but remain unpublished");
     drain();
@@ -1940,7 +1941,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
                 "a forced-join case must start without a resident mirror");
         CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
         cache.note_decode_round(kReclaimLanes);
-        require(program.service_expert_refill(true), "the reservation must start");
+        require(program.service_expert_refill(true).has_value(), "the reservation must start");
         if (start_helper_leg) {
             device.synchronize_all();
             static_cast<void>(program.service_expert_refill(true));
@@ -1964,6 +1965,15 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     require(read_entry(expert) == 1 && program.verify_helper_mirrors() == 0,
             "KV reclaim must settle a reservation whose HIP leg started");
     close_all(reclaimed_late);
+    // That reclaim joined a reservation whose readback was queued: it abandoned a readback still
+    // in flight, or published a finished one that the reclaim then evicted. Reserving the record
+    // again must settle any drain, begin a new readback into the same staging and publish
+    // exactly the bank's bytes.
+    reserve(false);
+    drain();
+    require(gate_and_slots(1, 1) && read_entry(expert) != 1 && program.verify_helper_mirrors() == 1,
+            "a readback after a forced join must publish the bank's exact bytes");
+    close_all(occupy_all());
 
     const Tokens prompt = prompt_tokens(128, 4409);
     const auto prefill  = [&](bool start_helper_leg) {
@@ -1982,7 +1992,8 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     prefill(true);
     require(consistent(), "prefill must settle a reservation whose HIP leg started");
     std::cout << "helper mirrors: " << warm
-              << " exact warm copies, exact refill, reclaim and prefill joins: ok\n";
+              << " exact warm copies, exact refill, reclaim joins, refill after a forced join and "
+                 "prefill joins: ok\n";
 }
 #endif
 

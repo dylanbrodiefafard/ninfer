@@ -605,7 +605,7 @@ Program::~Program() {
     }
 }
 
-bool Program::service_expert_refill(bool allow) {
+std::optional<std::chrono::milliseconds> Program::service_expert_refill(bool allow) {
     if (pending_batch_ || pending_speculative_) {
         throw std::logic_error("expert refill requires a settled round");
     }
@@ -616,16 +616,23 @@ bool Program::service_expert_refill(bool allow) {
     if (demand.rows != 0) { residency_.note_decode_round(demand.rows); }
     // The refill select would otherwise queue behind the whole grid of a pending GDN replay fold,
     // and the next round's graph A, ordered after it, would lose its overlap with the fold.
-    cudaStream_t priority = forward_.fork_priority_stream();
-    bool active           = false;
+    cudaStream_t priority                  = forward_.fork_priority_stream();
+    ExpertResidency::RefillService service = ExpertResidency::RefillService::Idle;
     try {
-        active = residency_.service_refill(priority, copy_stream_, allow && !demand.misses);
+        service = residency_.service_refill(priority, copy_stream_, allow && !demand.misses);
     } catch (...) {
         forward_.join_priority_stream();
         throw;
     }
     forward_.join_priority_stream();
-    return active;
+    if (service != ExpertResidency::RefillService::Draining) {
+        refill_drain_poll_ = kRefillPoll;
+        if (service == ExpertResidency::RefillService::Idle) { return std::nullopt; }
+        return kRefillPoll;
+    }
+    const auto delay   = refill_drain_poll_;
+    refill_drain_poll_ = std::min(2 * refill_drain_poll_, kRefillDrainPollMax);
+    return delay;
 }
 
 void Program::write_route_profile(bool force) {

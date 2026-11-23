@@ -282,7 +282,8 @@ void test_full_coverage(const fn::ExpertHostStore& store,
     expect(cache.frequency.halving_lookups == ops::kMoeCacheMaxHalvingLookups,
            "full coverage: no admittable slot, so no halving period over zero slots");
     full.request_refill();
-    expect(!full.service_refill(stream, stream, true), "full coverage: refill is off");
+    expect(full.service_refill(stream, stream, true) == fn::ExpertResidency::RefillService::Idle,
+           "full coverage: refill is off");
 
     Tensor table            = full.expert_table();
     Tensor fill             = full.fill_table();

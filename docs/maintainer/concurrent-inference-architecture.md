@@ -140,6 +140,8 @@ answers:
   Completed copies publish through stable cache tables. Before prefill or reclaim, a queued CUDA
   copy is ordered by its event. If no mirror H2D was queued, the reservation is released without a
   host wait; any orphaned HIP readback keeps its own staging and deadline until a later poll.
+  While refill work remains, an idle worker's next boundary is the delay the Program returns:
+  1 ms, backing off to 64 ms while an orphaned readback stays busy.
 
 ---
 

@@ -16,6 +16,8 @@
 #include <cstring>
 #include <numeric>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -23,12 +25,14 @@ namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// Measure live VRAM use after graph setup and mapped prefill-response warm-up, before placing
-// the expert records. At C8 on the R9700, free VRAM was unchanged after the first 22K-token
-// prefill. Leave 32 MiB besides upload staging for later checksum/event state, optional mirror
-// registration, allocator rounding and runtime growth.
-constexpr std::size_t kHelperHeadroomBytes      = std::size_t{32} << 20;
-constexpr std::size_t kHelperUploadReserveBytes = 2 * kHelperUploadStagingBytes;
+// The reserve for the helper's non-record device memory is the use measured after graph setup,
+// kernel warm-up and the mapped prefill-response warm-up (Impl::measured_use_bytes), plus the
+// upload checksums of the largest possible bank, plus 32 MiB of headroom for allocator rounding
+// and what no startup step exercises. Upload staging and mirror staging are pinned host memory.
+// The first service rounds report any further device use (Impl::report_service_memory).
+constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
+constexpr std::size_t kHelperUploadDeviceBytes =
+    ExpertHelperUploader::device_bytes(static_cast<std::size_t>(kLayers) * 512);
 
 // Each mirror readback has its own deadline, as long as the mailbox's decode-round deadline
 // (ExpertMailbox::begin). Discarding a reservation does not change that deadline.
@@ -115,7 +119,17 @@ struct ExpertHelper::Impl {
     ExpertMailbox mailbox;
     ExpertHelperCudaView cuda{};
     ExpertHelperMemory memory;
-    std::size_t prepared_bytes = 0;
+    // Startup measurement: the free VRAM of the latest sample, and the measured and requested
+    // device bytes before the record bank.
+    std::size_t sampled_free_bytes = initial.free_bytes;
+    std::size_t prepared_bytes = 0, prepared_requested_bytes = 0;
+    // Free VRAM once the upload released its checksums, and the widest decode packet and
+    // whether a prefill round completed since then, for report_service_memory.
+    std::size_t serving_free_bytes       = 0;
+    std::uint32_t reported_decode_tokens = 0;
+    bool reported_prefill                = false;
+    // Columns of the active decode round; 0 for a prefill round.
+    std::uint32_t round_tokens = 0;
     std::unique_ptr<ExpertHelperExecution> execution;
     // Requests the active prefill round declared; its watchdog completes on the last of them.
     std::uint32_t prefill_requests = 0;
@@ -268,13 +282,58 @@ struct ExpertHelper::Impl {
                   : std::nullopt,
             mailbox.hip_prefill_view(), banks, lanes, round_width, pipeline, stream,
             prefill_response_stream);
-        prepared_bytes       = used_helper_bytes();
-        memory.reserve_bytes = prepared_bytes + kHelperHeadroomBytes + kHelperUploadReserveBytes;
+        prepared_requested_bytes = execution->device_bytes() + table->size() + scales->size();
+        prepared_bytes           = measured_use_bytes(prepared_requested_bytes, "graph setup");
+        memory.reserve_bytes     = prepared_bytes + kHelperUploadDeviceBytes + kHelperHeadroomBytes;
     }
 
-    [[nodiscard]] std::size_t used_helper_bytes() const {
+    // Device memory this helper has taken since construction began: the drop in HIP free VRAM.
+    // Only this process's allocations can lower free VRAM deterministically, so the measurement
+    // is refused, with a HipError, when free VRAM grew since the previous sample or the drop is
+    // below `requested_bytes`, the requested size of the helper's own live device buffers: both
+    // prove that another process released device memory and that the drop understates this
+    // helper's use. Another process's allocations can only overstate it, which keeps the reserve
+    // conservative. Every startup sample follows its predecessor's allocations, and no device
+    // memory sampled before is released between samples.
+    [[nodiscard]] std::size_t measured_use_bytes(std::size_t requested_bytes,
+                                                 std::string_view stage) {
         const auto free = device.info().free_bytes;
-        return initial.free_bytes > free ? initial.free_bytes - free : 0;
+        if (free > sampled_free_bytes || initial.free_bytes - free < requested_bytes) {
+            throw HipError("expert helper " + initial.pci + " free VRAM changed outside this " +
+                           "process during " + std::string(stage) + " (free " +
+                           std::to_string(sampled_free_bytes) + " -> " + std::to_string(free) +
+                           " bytes, " + std::to_string(requested_bytes) +
+                           " bytes requested); restart with the helper device otherwise idle");
+        }
+        sampled_free_bytes = free;
+        return initial.free_bytes - free;
+    }
+
+    // At the first completed prefill round and at each decode round wider than every earlier
+    // one, logs free VRAM and the device memory taken since the upload finished. Startup
+    // warm-up executed every kernel of those rounds at its widest grid, so the expected growth
+    // is zero; a nonzero value names runtime allocations the reserve did not measure, and one
+    // beyond the headroom shows the reserve was undersized. Other processes on the device also
+    // move this figure, so it is a diagnostic, not a licensing check.
+    void report_service_memory() {
+        const bool prefill = round_tokens == 0;
+        if (prefill ? reported_prefill : round_tokens <= reported_decode_tokens) { return; }
+        if (prefill) {
+            reported_prefill = true;
+        } else {
+            reported_decode_tokens = round_tokens;
+        }
+        const auto free = device.info().free_bytes;
+        const auto growth =
+            static_cast<long long>(serving_free_bytes) - static_cast<long long>(free);
+        std::fprintf(stderr,
+                     "expert-helper service-vram round=%s tokens=%u free=%zu "
+                     "growth-since-upload=%lld headroom=%zu%s\n",
+                     prefill ? "prefill" : "decode", round_tokens, free, growth,
+                     kHelperHeadroomBytes,
+                     growth > static_cast<long long>(kHelperHeadroomBytes)
+                         ? " (exceeds the reserve headroom)"
+                         : "");
     }
 
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
@@ -292,7 +351,9 @@ struct ExpertHelper::Impl {
         const auto codecs         = codec_map(model.expert_records());
         placement                 = plan(model, fixed);
         primary                   = fixed;
-        records.emplace(placement.helper_bytes[0] + placement.helper_bytes[1]);
+        HipBuffer& bank = records.emplace(placement.helper_bytes[0] + placement.helper_bytes[1]);
+        const HipBuffer& table_buffer = table.value();
+        const HipBuffer& scale_buffer = scales.value();
         CUDA_CHECK(cudaMemcpyAsync(const_cast<std::uint32_t*>(cuda.local_eligibility),
                                    placement.local_eligibility.data(),
                                    placement.local_eligibility.size() * sizeof(std::uint32_t),
@@ -307,7 +368,7 @@ struct ExpertHelper::Impl {
         bank_slots.resize(addresses.size());
         std::size_t offset = 0;
         std::int64_t owned = 0;
-        const auto base    = reinterpret_cast<std::uintptr_t>(records->data());
+        const auto base    = reinterpret_cast<std::uintptr_t>(bank.data());
         if (base % 256 != 0) {
             throw HipError("expert helper record allocation is not 256-byte aligned");
         }
@@ -317,14 +378,13 @@ struct ExpertHelper::Impl {
             addresses[i]  = (base + offset) | static_cast<std::uint64_t>(codecs[i]);
             offset += static_cast<std::size_t>(ops::moe_expert_record_bytes(codecs[i]));
         }
-        if (offset != records->size() ||
-            static_cast<std::size_t>(owned) !=
-                static_cast<std::size_t>(placement.helper_counts[0]) +
-                    static_cast<std::size_t>(placement.helper_counts[1])) {
+        if (offset != bank.size() || static_cast<std::size_t>(owned) !=
+                                         static_cast<std::size_t>(placement.helper_counts[0]) +
+                                             static_cast<std::size_t>(placement.helper_counts[1])) {
             throw HipError("expert helper record inventory mismatch");
         }
-        uploader = std::make_unique<ExpertHelperUploader>(*records, stream,
-                                                          static_cast<std::size_t>(owned));
+        uploader =
+            std::make_unique<ExpertHelperUploader>(bank, stream, static_cast<std::size_t>(owned));
         std::vector<float> matrix_scales(48 * 512 * 3);
         for (std::size_t l = 0; l < kLayers; ++l) {
             const auto& source = model.view().layers[l].experts;
@@ -335,13 +395,14 @@ struct ExpertHelper::Impl {
         std::vector<std::uint64_t> check_table(addresses.size());
         std::vector<float> check_scales(matrix_scales.size());
         try {
-            hip_copy_to_device(table->data(), addresses.data(), table->size(), stream);
-            hip_copy_to_device(scales->data(), matrix_scales.data(), scales->size(), stream);
-            hip_copy_to_host(check_table.data(), table->data(), table->size(), stream);
-            hip_copy_to_host(check_scales.data(), scales->data(), scales->size(), stream);
+            hip_copy_to_device(table_buffer.data(), addresses.data(), table_buffer.size(), stream);
+            hip_copy_to_device(scale_buffer.data(), matrix_scales.data(), scale_buffer.size(),
+                               stream);
+            hip_copy_to_host(check_table.data(), table_buffer.data(), table_buffer.size(), stream);
+            hip_copy_to_host(check_scales.data(), scale_buffer.data(), scale_buffer.size(), stream);
             stream.synchronize();
             if (check_table != addresses ||
-                std::memcmp(check_scales.data(), matrix_scales.data(), scales->size()) != 0) {
+                std::memcmp(check_scales.data(), matrix_scales.data(), scale_buffer.size()) != 0) {
                 throw HipError("expert helper metadata upload mismatch");
             }
         } catch (...) {
@@ -352,18 +413,26 @@ struct ExpertHelper::Impl {
         }
         if (primary_flex_slots != 0 && placement.mirror_count != 0) {
             mirror_staging = std::make_unique<MirrorStaging>();
+            // One D2H on the readback's own stream, so the measurement below includes that
+            // queue's first-copy allocations. The bank is not uploaded yet and the staging is
+            // Idle, so the copied bytes are never read.
+            hip_copy_to_host(mirror_staging->bytes.data(), bank.data(),
+                             mirror_staging->bytes.size(), mirror_staging->copy_stream);
+            mirror_staging->copy_stream.synchronize();
         }
-        const auto used       = used_helper_bytes();
-        const auto nonrecords = used > records->size() ? used - records->size() : 0;
-        const auto allowed    = memory.reserve_bytes - kHelperUploadReserveBytes;
+        const auto requested  = prepared_requested_bytes + bank.size() +
+                                ExpertHelperUploader::device_bytes(static_cast<std::size_t>(owned));
+        const auto used       = measured_use_bytes(requested, "placement");
+        const auto nonrecords = used - bank.size();
+        const auto allowed    = memory.reserve_bytes;
         if (nonrecords > allowed) {
             throw HipError("expert helper non-record allocations exceed reserve: " +
                            std::to_string(nonrecords) + " bytes used, " + std::to_string(allowed) +
-                           " bytes allowed before upload staging");
+                           " bytes allowed");
         }
         memory = {.free_at_start_bytes    = initial.free_bytes,
                   .reserve_bytes          = memory.reserve_bytes,
-                  .record_bytes           = records->size(),
+                  .record_bytes           = bank.size(),
                   .nonrecord_device_bytes = nonrecords,
                   .prefill_device_bytes   = execution->prefill_device_bytes(),
                   .cuda_device_bytes      = cuda_storage.capacity(),
@@ -372,14 +441,16 @@ struct ExpertHelper::Impl {
         std::fprintf(
             stderr,
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
-            "nonrecord=%zu (prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
-            "prebank=%zu decode-max=%u split-max=%u transport=decode:T1-%u:mapped,T%u-:DMA "
+            "nonrecord=%zu (requested=%zu, prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
+            "prebank=%zu (requested=%zu) decode-max=%u split-max=%u "
+            "transport=decode:T1-%u:mapped,T%u-:DMA "
             "response=BF16 prefill:%u-token DMA ring nonce=ok\n",
             initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
-            initial.runtime_version, initial.free_bytes, memory.reserve_bytes, used,
-            records->size(), nonrecords, memory.prefill_device_bytes, allowed,
-            memory.cuda_device_bytes, mailbox.bytes(), prepared_bytes, max_t, split_tokens,
-            kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens, prefill_tokens);
+            initial.runtime_version, initial.free_bytes, memory.reserve_bytes, used, bank.size(),
+            nonrecords, requested - bank.size(), memory.prefill_device_bytes, allowed,
+            memory.cuda_device_bytes, mailbox.bytes(), prepared_bytes, prepared_requested_bytes,
+            max_t, split_tokens, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
+            prefill_tokens);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
         // slots; the F3 records of T are admitted into the flex slots, and the F3 records of H
         // (the mirror domain) can compete with the tail for cache-held flex slots.
@@ -515,10 +586,12 @@ void ExpertHelper::finish_upload() {
     impl_->device.bind();
     const ExpertHelperUploadStats upload = impl_->uploader->finish();
     impl_->uploader.reset();
-    impl_->records_uploaded = true;
-    std::fprintf(
-        stderr, "expert-helper upload records=%zu bytes=%zu record-pass-seconds=%.3f checksum=ok\n",
-        upload.records, upload.bytes, upload.elapsed_seconds);
+    impl_->records_uploaded   = true;
+    impl_->serving_free_bytes = impl_->device.info().free_bytes;
+    std::fprintf(stderr,
+                 "expert-helper upload records=%zu bytes=%zu record-pass-seconds=%.3f checksum=ok "
+                 "free=%zu\n",
+                 upload.records, upload.bytes, upload.elapsed_seconds, impl_->serving_free_bytes);
 }
 
 bool ExpertHelper::begin_mirror_readback(std::int32_t index) {
@@ -583,6 +656,7 @@ std::uint64_t ExpertHelper::begin_round(std::int32_t rows, std::int32_t width,
                             : 0U;
     impl_->device.bind();
     const auto sequence = impl_->mailbox.begin(tokens, first, impl_->cuda_queue, impl_->stream);
+    impl_->round_tokens = tokens;
     try {
         impl_->execution->launch(tokens, first);
     } catch (...) {
@@ -599,6 +673,7 @@ void ExpertHelper::finish_round() {
         // The stream is already joined; retire the execution's pending event for the next round.
         impl_->execution->join();
         impl_->prefill_requests = 0;
+        impl_->report_service_memory();
     } catch (...) {
         cancel_and_drain();
         throw;
@@ -611,6 +686,7 @@ std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
     const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream,
                                                        impl_->prefill_response_stream);
     impl_->prefill_requests = requests;
+    impl_->round_tokens     = 0;
     return sequence;
 }
 

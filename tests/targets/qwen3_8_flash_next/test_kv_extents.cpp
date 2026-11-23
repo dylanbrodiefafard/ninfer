@@ -302,7 +302,8 @@ void test_idle_reclaim_refill() {
            "timeout releases every nonexempt idle lane");
     expect(extents.lent_extents() == 1 && extents.lent(0) && !extents.lent(1),
            "timeout returns the top extent and keeps one spare");
-    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+    while (cache.service_refill(device.stream, device.copy_stream, true) !=
+           fn::ExpertResidency::RefillService::Idle) {
         device.synchronize_all();
     }
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -331,7 +332,8 @@ void test_idle_reclaim_refill() {
     // event dependency, and every following KV writer must observe that dependency.
     extents.make_room(kExtent + 1, cache);
     extents.give_back(cache);
-    expect(cache.service_refill(device.stream, device.copy_stream, true),
+    expect(cache.service_refill(device.stream, device.copy_stream, true) ==
+               fn::ExpertResidency::RefillService::Pending,
            "returned empty flex slots start a background copy");
     extents.make_room(kExtent + 1, cache);
     const auto restored = state.open(std::int64_t{2} * kExtent * 64, device.stream).value();
@@ -396,7 +398,8 @@ void test_borrow_restarts_refill() {
     ops::moe_expert_cache_fill(cache.host_table(), fills, 0, device.stream);
     ops::moe_expert_cache_commit(table, fills, 0, device.stream);
     cache.request_refill();
-    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+    while (cache.service_refill(device.stream, device.copy_stream, true) !=
+           fn::ExpertResidency::RefillService::Idle) {
         device.synchronize_all();
     }
     const auto slots = extents.slots_per_extent();
@@ -411,7 +414,8 @@ void test_borrow_restarts_refill() {
     constexpr std::int64_t kTail = 10;
     extents.make_room(state.pool().free_pages() + 1, cache);
     expect(extents.lent_extents() == 1, "only the low extent is borrowed");
-    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+    while (cache.service_refill(device.stream, device.copy_stream, true) !=
+           fn::ExpertResidency::RefillService::Idle) {
         device.synchronize_all();
     }
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -522,7 +526,8 @@ void test_pinned_extents() {
     extents.give_back(cache);
     expect(extents.lent_extents() == 1 && extents.lent(0), "give_back returns the top extent");
     pinned_intact("give_back");
-    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+    while (cache.service_refill(device.stream, device.copy_stream, true) !=
+           fn::ExpertResidency::RefillService::Idle) {
         device.synchronize_all();
     }
     const auto refilled = owners();
@@ -655,7 +660,8 @@ void test_mirror_extents() {
     CUDA_CHECK(cudaMemcpy(static_cast<std::int32_t*>(cache.cache().frequency.counts.data) + 1,
                           &kTailLookups, sizeof(kTailLookups), cudaMemcpyHostToDevice));
     cache.request_refill();
-    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+    while (cache.service_refill(device.stream, device.copy_stream, true) !=
+           fn::ExpertResidency::RefillService::Idle) {
         device.synchronize_all();
     }
     const auto swapped = download<std::uint64_t>(cache.expert_table().data, fn::kRoutedExperts);
@@ -688,7 +694,8 @@ void test_mirror_extents() {
 
     extents.give_back(cache);
     expect(extents.lent_extents() == 1 && extents.lent(0), "the top two extents return");
-    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+    while (cache.service_refill(device.stream, device.copy_stream, true) !=
+           fn::ExpertResidency::RefillService::Idle) {
         device.synchronize_all();
     }
     expect(tail_resident() == kTail && cache.resident_mirrors(device.stream) == 0,
@@ -751,7 +758,8 @@ void test_mirror_extents() {
     counted_rounds();
     expect(download<std::int64_t>(sums.p, 2) == std::vector<std::int64_t>{0, 0},
            "inactive mirrors count no lookup");
-    while (cache.service_refill(device.stream, device.copy_stream, true)) {
+    while (cache.service_refill(device.stream, device.copy_stream, true) !=
+           fn::ExpertResidency::RefillService::Idle) {
         device.synchronize_all();
     }
     expect(cache.resident_mirrors(device.stream) == 0 && tail_resident() == kTail,

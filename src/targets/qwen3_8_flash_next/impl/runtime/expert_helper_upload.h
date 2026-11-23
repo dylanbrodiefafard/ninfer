@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -44,6 +45,12 @@ public:
 
     void add(std::size_t ordinal, std::span<const std::byte> source,
              std::size_t destination_offset);
+
+    // Device bytes an uploader of `records` records allocates: one U64 checksum per record. Its
+    // staging is pinned host memory and takes no device memory.
+    [[nodiscard]] static constexpr std::size_t device_bytes(std::size_t records) noexcept {
+        return records * sizeof(std::uint64_t);
+    }
 
     // Joins the stream and verifies every record; after all `records` were added.
     [[nodiscard]] ExpertHelperUploadStats finish();
