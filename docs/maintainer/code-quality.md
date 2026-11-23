@@ -135,13 +135,15 @@ checks apply to host translation units only: device index arithmetic is 32-bit b
 by each kernel's shape contract, which its host launcher validates under those checks. Header
 changes are mapped to their includers through Ninja's dependency log; a header the log does not
 mention (an unbuilt tree, a new header) is resolved by `#include` text instead and reported on
-stderr, so it is never silently skipped.
+stderr. A changed header that no translation unit includes is reported and fails the run, as does
+a clang-tidy run that crashes or cannot find its compile command without printing a diagnostic.
 
 The runner also works from a git worktree under the main checkout, which the builder mounts at
 `/src`: it runs git on the host (the builder cannot follow a worktree's `.git` file), passes the
-changed lines to the builder-side run, and analyzes that worktree's own files and script. Point
-`-p` at a CMake tree configured from the worktree, since the default `/build` tree belongs to the
-main checkout. A checkout outside the `/src` mount is rejected.
+changed lines to the builder-side run, and analyzes that worktree's own files and script. A build tree
+configured from another checkout is rejected, so point `-p` at a tree configured from the
+worktree (the default `/build` belongs to the main checkout). A checkout outside the `/src` mount
+is rejected.
 
 Runtime checkers are opt-in because they are slow:
 
