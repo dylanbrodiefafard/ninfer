@@ -893,6 +893,63 @@ void prefill_stalled_helper() {
     std::printf("mailbox prefill stalled helper requests=%u seconds=%.2f ok\n", kRequests, seconds);
 }
 
+// Six helper requests queued in the production order (import, then export on the response
+// stream, entry reuse behind the export events) against a primary that never publishes, as when
+// the CUDA side stalls before its first request. The first import must latch its own HIP Deadline
+// after one kExpertPrefillWaitNs and every later import must stop on that fatal record, so the
+// round joins after one wait deadline, not one per queued request.
+void prefill_stalled_primary() {
+    constexpr std::uint32_t kRequests = 6, kCapacity = 64;
+    CudaStream cuda;
+    HipStream hip, response;
+    ExpertMailbox box(1, 0, kCapacity);
+    HipBuffer ax(kCapacity * kExpertActivationBytes), sc(kCapacity * kExpertPrefillScaleBytes),
+        hi(kCapacity * kExpertPrefillPlaneBytes), hw(kCapacity * kExpertPrefillPlaneBytes),
+        out(std::size_t{kExpertPrefillRing} * kCapacity * kExpertPrefillResultBytes),
+        counts(kExpertPrefillRing * sizeof(std::uint32_t));
+    std::array<HipEvent, kExpertPrefillRing> computed, exported;
+    hip_zero(out.data(), out.size(), hip);
+    hip.synchronize();
+    const auto start = std::chrono::steady_clock::now();
+    static_cast<void>(box.begin_prefill(kRequests, cuda.value, hip, response));
+    for (std::uint32_t k = 0; k < kRequests; ++k) {
+        const auto slot     = k % kExpertPrefillRing;
+        auto* const count   = static_cast<std::uint32_t*>(counts.data()) + slot;
+        auto* const partial = static_cast<std::byte*>(out.data()) +
+                              std::size_t{slot} * kCapacity * kExpertPrefillResultBytes;
+        if (k >= kExpertPrefillRing) { exported[slot].wait(hip); }
+        expert_mailbox_hip_prefill_import(box.hip_prefill_view(), fault_shape(k), ax.data(),
+                                          sc.data(), hi.data(), hw.data(), count, hip);
+        computed[slot].record(hip);
+        computed[slot].wait(response);
+        expert_mailbox_hip_prefill_export(box.hip_prefill_view(), fault_shape(k), partial, count,
+                                          response);
+        exported[slot].record(response);
+    }
+    bool failed = false;
+    try {
+        box.finish();
+    } catch (const HipError&) { failed = true; }
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto error = box.failure();
+    require(failed && error.code == ExpertWireError::Deadline &&
+                error.side == ExpertWireSide::Hip && error.layer == 0,
+            "stalled prefill primary did not latch the first import's Deadline");
+    require(box.drained() && hip.ready() && response.ready(),
+            "stalled prefill round did not join both runtimes");
+    constexpr double kWaitSeconds = static_cast<double>(kExpertPrefillWaitNs) * 1e-9;
+    require(seconds >= kWaitSeconds && seconds < kWaitSeconds + 10.0,
+            "queued prefill imports did not stop on the first import's fatal record");
+    bool refused = false;
+    try {
+        static_cast<void>(box.begin_prefill(1, cuda.value, hip, response));
+    } catch (const HipError&) { refused = true; }
+    require(refused, "a stalled prefill round left the mailbox reusable");
+    std::printf("mailbox prefill stalled primary requests=%u seconds=%.2f ok\n", kRequests,
+                seconds);
+}
+
 // Six helper requests queued (import, then export on the response stream, entry reuse behind the
 // export events) while the primary's context faults before it publishes any. finish() sees the
 // sticky CUDA error before the HIP join and aborts the round, so every queued import stops at
@@ -966,6 +1023,8 @@ int main(int argc, char** argv) {
             prefill_cancel_mid_round();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-stall") {
             prefill_stalled_helper();
+        } else if (argc == 2 && std::string_view(argv[1]) == "prefill-hip-stall") {
+            prefill_stalled_primary();
         } else if (argc == 2 && std::string_view(argv[1]) == "prefill-cuda-fault") {
             prefill_cuda_fault();
         } else if (argc == 2 && std::string(argv[1]) == "late-finish") {
