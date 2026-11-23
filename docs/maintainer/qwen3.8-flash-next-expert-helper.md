@@ -576,8 +576,8 @@ has a longer 5090 branch. Without a helper only `replay`, `tail-*` and `5090-lin
 stamps cost a few nanoseconds of device time each; on the host the round's route planes are
 counted (up to 46,080 ids at 96 columns, a few tens of microseconds on the CPU between rounds) and
 the rest is derived in a few microseconds. Fixed-work timing (`lanes-time`, two alternating pairs)
-measured +0.16% at C1 K5, +0.19% C4 K5, +0.16% C8 K3 and +0.06% C12 K2, so there is no
-sampling. The Program sums rounds per shape class (rows, columns per row,
+measured +0.16% at C1 K5, +0.19% C4 K5, +0.16% C8 K3 and +0.06% C12 K2 (and +0.06% C4 K5,
++0.28% C12 K2 over the fold-on-read trial head b031570f2), so there is no sampling. The Program sums rounds per shape class (rows, columns per row,
 split) and writes one `round-timing` line per class to stderr at destruction, as per-round means
 in milliseconds; `--speculation-log` adds one `timing` record per settled batch
 ([serving](../serving.md#flash-next-traffic-telemetry)); and the parity tool's fixed-work
