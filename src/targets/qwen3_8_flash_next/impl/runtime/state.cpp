@@ -276,7 +276,9 @@ void State::resize(std::int32_t lane, std::int32_t frontier, std::int64_t reserv
         frontier > reserve_tokens || frontier > checked.committed) {
         throw std::out_of_range("Flash-Next resize exceeds the lane's valid extent");
     }
-    auto& state          = lane_states_.at(static_cast<std::size_t>(lane));
+    auto& state = lane_states_.at(static_cast<std::size_t>(lane));
+    // A rewind is followed by a restored image; a deferred prefix past the frontier is stale.
+    if (frontier < state.committed) { discard_gdn_pending(state); }
     const auto pages     = static_cast<std::uint32_t>(pages_of(reserve_tokens));
     const auto old_pages = state.pages.mapped_page_count();
     const PagedKVResize change{.allocation       = &state.pages,
@@ -329,8 +331,9 @@ Tensor State::tail_logits(std::int32_t lane) const {
     return tail_logits_.slice(1, lane, 1);
 }
 
-void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream) const {
+void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream) {
     static_cast<void>(open_lane(lane));
+    settle_gdn(std::span<const std::int32_t>(&lane, 1), stream);
     auto* bytes            = static_cast<std::byte*>(destination);
     const std::size_t conv = gdn_.conv_host_image_bytes();
     order_after_gdn_writes(stream);
@@ -425,6 +428,8 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
     }
     const std::size_t conv = gdn_.conv_host_image_bytes();
     order_after_gdn_writes(stream);
+    // Validation has passed; the image replaces the slot and any deferred prefix with it.
+    discard_gdn_pending(lane_states_[static_cast<std::size_t>(lane)]);
     gdn_.unpack_slot_from_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdn_.recurrent_host_image_bytes();
     const Tensor ple = ple_history_.slice(2, lane, 1);
@@ -450,7 +455,9 @@ void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int3
     if (destination == source || frontier < 1 || frontier > from.committed) {
         throw std::out_of_range("Flash-Next prefix copy has an invalid source extent");
     }
+    settle_gdn(std::span<const std::int32_t>(&source, 1), stream);
     auto& to = lane_states_.at(static_cast<std::size_t>(destination));
+    discard_gdn_pending(to);
     copy_paged_kv_allocation(from.pages, to.pages, *pool_,
                              static_cast<std::uint32_t>(pages_of(frontier)), stream);
     order_after_gdn_writes(stream);
@@ -489,6 +496,133 @@ void State::set_dflash_pending_count(std::int32_t lane, std::int32_t count) {
 
 void State::record_gdn_writes(cudaStream_t writer) {
     CUDA_CHECK(cudaEventRecord(gdn_written_.get(), writer));
+}
+
+void State::bind_gdn_pending_bank(const GdnReplayRecords& bank) {
+    if (gdn_pending_any() || bank.spec.record_capacity != lanes_ || bank.spec.width < 1 ||
+        bank.key.data == nullptr || bank.value.data == nullptr || bank.gate.data == nullptr) {
+        throw std::invalid_argument("Flash-Next pending GDN bank binding is invalid");
+    }
+    gdn_bank_       = bank;
+    gdn_bank_width_ = 0;
+    gdn_bank_rows_  = 0;
+}
+
+void State::unbind_gdn_pending_bank() noexcept {
+    for (LaneState& lane : lane_states_) { discard_gdn_pending(lane); }
+    gdn_bank_       = {};
+    gdn_bank_width_ = 0;
+    gdn_bank_rows_  = 0;
+}
+
+void State::defer_gdn_prefixes(std::span<const std::int32_t> lanes,
+                               std::span<const std::int32_t> counts, std::int32_t width) {
+    if (gdn_bank_.key.data == nullptr || gdn_pending_any() || lanes.size() != counts.size() ||
+        lanes.empty() || lanes.size() > static_cast<std::size_t>(lanes_) || width < 1 ||
+        width > gdn_bank_.spec.width) {
+        throw std::logic_error("Flash-Next GDN prefix deferral is invalid");
+    }
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        static_cast<void>(open_lane(lanes[row]));
+        if (counts[row] < 0 || counts[row] > width ||
+            std::find(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(row),
+                      lanes[row]) != lanes.begin() + static_cast<std::ptrdiff_t>(row)) {
+            throw std::logic_error("Flash-Next GDN prefix deferral has an invalid row");
+        }
+    }
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        LaneState& lane      = lane_states_[static_cast<std::size_t>(lanes[row])];
+        lane.gdn_pending     = counts[row];
+        lane.gdn_record_row  = static_cast<std::int32_t>(row);
+        gdn_bank_lanes_[row] = lanes[row];
+    }
+    gdn_bank_width_ = width;
+    gdn_bank_rows_  = static_cast<std::int32_t>(lanes.size());
+}
+
+ops::GdnPendingFoldRow State::gdn_pending(std::int32_t lane) const {
+    const LaneState& state = open_lane(lane);
+    if (state.gdn_ambiguous) {
+        throw std::logic_error("Flash-Next lane GDN state is ambiguous after a failed round");
+    }
+    if (state.gdn_pending == 0) {
+        return {.record_row = 0, .commit_columns = 0, .width = 1, .reserved = 0};
+    }
+    return {.record_row     = state.gdn_record_row,
+            .commit_columns = state.gdn_pending,
+            .width          = gdn_bank_width_,
+            .reserved       = 0};
+}
+
+bool State::gdn_pending_any() const noexcept {
+    return std::any_of(lane_states_.begin(), lane_states_.end(),
+                       [](const LaneState& lane) { return lane.gdn_pending != 0; });
+}
+
+bool State::gdn_deferred(std::int32_t lane) const noexcept {
+    return lane >= 0 && lane < lanes_ && lane_states_[static_cast<std::size_t>(lane)].open &&
+           lane_states_[static_cast<std::size_t>(lane)].gdn_pending != 0;
+}
+
+void State::consume_gdn_pending(std::int32_t lane) {
+    static_cast<void>(open_lane(lane));
+    lane_states_[static_cast<std::size_t>(lane)].gdn_pending = 0;
+}
+
+void State::mark_gdn_ambiguous(std::int32_t lane) noexcept {
+    if (lane >= 0 && lane < lanes_ && lane_states_[static_cast<std::size_t>(lane)].open) {
+        LaneState& state    = lane_states_[static_cast<std::size_t>(lane)];
+        state.gdn_ambiguous = state.gdn_ambiguous || state.gdn_pending != 0;
+        state.gdn_pending   = 0;
+    }
+}
+
+void State::discard_gdn_pending(LaneState& lane) noexcept {
+    lane.gdn_pending    = 0;
+    lane.gdn_record_row = 0;
+    lane.gdn_ambiguous  = false;
+}
+
+void State::settle_gdn(std::span<const std::int32_t> lanes, cudaStream_t stream) {
+    // Bank row r was written for gdn_bank_lanes_[r]; those lanes are distinct, so every fold row
+    // names a distinct slot, and rows that settle nothing are the Op's strict no-ops.
+    std::array<ops::GdnReplayFoldRow, kMaxLanes> rows{};
+    bool any = false;
+    for (std::int32_t row = 0; row < gdn_bank_rows_; ++row) {
+        rows[static_cast<std::size_t>(row)] = {.linear_state_slot =
+                                                   gdn_bank_lanes_[static_cast<std::size_t>(row)],
+                                               .commit_columns = 0,
+                                               .path_length    = -1};
+    }
+    for (const std::int32_t lane : lanes) {
+        const LaneState& state = open_lane(lane);
+        if (state.gdn_ambiguous) {
+            throw std::logic_error("Flash-Next lane GDN state is ambiguous after a failed round");
+        }
+        if (state.gdn_pending == 0) { continue; }
+        rows[static_cast<std::size_t>(state.gdn_record_row)].commit_columns = state.gdn_pending;
+        any                                                                 = true;
+    }
+    if (!any) { return; }
+    const std::int32_t outer = lanes_ * gdn_bank_.spec.layers;
+    GdnReplayRecords bank    = gdn_bank_;
+    bank.spec.width          = gdn_bank_width_;
+    bank.key   = Tensor(gdn_bank_.key.data, DType::BF16,
+                        {bank.spec.key_dim, bank.spec.qk_heads, gdn_bank_width_, outer});
+    bank.value = Tensor(gdn_bank_.value.data, DType::BF16,
+                        {bank.spec.value_dim, bank.spec.value_heads, gdn_bank_width_, outer});
+    bank.gate  = Tensor(gdn_bank_.gate.data, DType::FP32,
+                        {2, bank.spec.value_heads, gdn_bank_width_, outer});
+    bank.conv  = Tensor();
+    order_after_gdn_writes(stream);
+    ops::gdn_replay_fold(bank, gdn_.all_layers_view(),
+                         std::span<const ops::GdnReplayFoldRow>(
+                             rows.data(), static_cast<std::size_t>(gdn_bank_rows_)),
+                         stream, ops::GdnReplayFoldPart::Recurrence);
+    record_gdn_writes(stream);
+    for (const std::int32_t lane : lanes) {
+        lane_states_[static_cast<std::size_t>(lane)].gdn_pending = 0;
+    }
 }
 
 void State::order_after_gdn_writes(cudaStream_t consumer) const {

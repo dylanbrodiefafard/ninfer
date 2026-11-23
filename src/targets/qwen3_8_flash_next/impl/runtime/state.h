@@ -12,9 +12,11 @@
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
+#include "core/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
+#include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/speculative_round.h"
 
@@ -25,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
@@ -67,6 +70,20 @@ namespace ninfer::targets::qwen3_8_flash_next {
  * first orders that stream after the latest such write (order_after_gdn_writes), and this class's
  * own GDN copies (open, pack/unpack_continuation, copy_prefix) do so on their stream. Not
  * thread-safe.
+ *
+ * Deferred GDN prefixes. A lane's resident GDN state is its slot plus, optionally, one accepted
+ * prefix whose FP32 recurrence is not yet in the slot: `count` raw key/value/{g,beta} records of
+ * one row of the pending bank, a Forward-owned GdnReplayRecords bound here (bind_gdn_pending_bank)
+ * and written by the latest deferring commit (defer_gdn_prefixes); every pending lane refers to
+ * that one round, whose width the bank rows use. The convolution history, PLE, logits and the
+ * frontier are always current; `committed` counts the pending tokens. The prefix is applied either
+ * by the next verification that includes the lane (gated_delta_net_replay_record_pending, then
+ * consume_gdn_pending) or by settle_gdn, a Recurrence fold of the lane's bank row. This class is
+ * the materialization point of every other GDN consumer: pack_continuation and copy_prefix settle
+ * their source first, and close, unpack_continuation and the copy_prefix destination discard the
+ * replaced prefix, so no image, fork or restore ever carries a pending prefix. A lane whose prefix
+ * may have been partly applied by a failed round is ambiguous (mark_gdn_ambiguous): settling or
+ * exporting it throws std::logic_error until it is closed or overwritten.
  */
 struct DflashLaneState {
     std::int32_t pending    = 0;
@@ -141,7 +158,8 @@ public:
     };
 
     [[nodiscard]] ImageRange continuation_tail_logits() const noexcept;
-    void pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream) const;
+    // Settles the lane's pending GDN prefix first, so the image is canonical.
+    void pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream);
     void unpack_continuation(std::int32_t lane, const void* source, cudaStream_t stream);
     // Copies independent page payloads and the source's current continuation; both lanes must be
     // open and the destination's reservation and mapped extent must cover frontier. When frontier
@@ -167,6 +185,30 @@ public:
     // Marks the end of the GDN slot writes enqueued so far on `writer`, a stream that no other
     // GDN access is ordered after by stream order.
     void record_gdn_writes(cudaStream_t writer);
+
+    // Binds the pending record bank (spec.width is its capacity width; spec.record_capacity is
+    // lanes()). The bank must outlive the binding; unbind before releasing it. Requires that no
+    // lane is pending.
+    void bind_gdn_pending_bank(const GdnReplayRecords& bank);
+    void unbind_gdn_pending_bank() noexcept;
+    // Records that bank rows [0, lanes.size()) of a width-`width` round hold accepted prefixes:
+    // row r holds counts[r] records of open lane lanes[r] (lanes distinct, counts in [0, width]).
+    // Requires that no lane is pending, since the caller has just overwritten the bank.
+    void defer_gdn_prefixes(std::span<const std::int32_t> lanes,
+                            std::span<const std::int32_t> counts, std::int32_t width);
+    // The lane's descriptor for gated_delta_net_replay_record_pending: commit_columns 0 when it
+    // has no pending prefix. Throws std::logic_error for an ambiguous lane.
+    [[nodiscard]] ops::GdnPendingFoldRow gdn_pending(std::int32_t lane) const;
+    [[nodiscard]] bool gdn_pending_any() const noexcept;
+    // Whether the open lane `lane` has a deferred prefix (false for closed or ambiguous lanes).
+    [[nodiscard]] bool gdn_deferred(std::int32_t lane) const noexcept;
+    // The lane's prefix is applied by work already enqueued and completed without error.
+    void consume_gdn_pending(std::int32_t lane);
+    // The lane's prefix may have been partly applied (see the class comment).
+    void mark_gdn_ambiguous(std::int32_t lane) noexcept;
+    // Folds the pending prefixes of `lanes` (lanes without one are skipped) into their slots on
+    // `stream`, ordered after every earlier GDN write and recorded as the latest one.
+    void settle_gdn(std::span<const std::int32_t> lanes, cudaStream_t stream);
     // Orders `consumer` after the writes of the latest record_gdn_writes (a no-op before the
     // first). While `consumer` captures a graph, the wait is an external event wait node, which
     // waits for the latest record made before each launch of the graph.
@@ -212,7 +254,13 @@ private:
         DflashLaneState dflash;
         std::int64_t reserved_tokens = 0;
         PagedKVAllocation pages;
+        // Deferred GDN prefix: gdn_pending records of pending-bank row gdn_record_row.
+        std::int32_t gdn_pending    = 0;
+        std::int32_t gdn_record_row = 0;
+        bool gdn_ambiguous          = false;
     };
+
+    void discard_gdn_pending(LaneState& lane) noexcept;
 
     [[nodiscard]] const LaneState& open_lane(std::int32_t lane) const;
 
@@ -231,6 +279,11 @@ private:
     std::unique_ptr<CyclicKVCache> dflash_cache_;
     Tensor dflash_pending_features_;
     CudaEvent gdn_written_{cudaEventDisableTiming};
+    GdnReplayRecords gdn_bank_;
+    // Width and row-to-lane map of the round that last wrote gdn_bank_.
+    std::int32_t gdn_bank_width_ = 0;
+    std::int32_t gdn_bank_rows_  = 0;
+    std::array<std::int32_t, kMaxLanes> gdn_bank_lanes_{};
     // Declared after pool_ so that every allocation is released before the pool is destroyed.
     std::vector<LaneState> lane_states_;
 };

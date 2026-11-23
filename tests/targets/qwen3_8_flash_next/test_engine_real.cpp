@@ -682,6 +682,7 @@ void verify_parity(const Inputs& inputs) {
 }
 
 #include "dflash_program_cases.h"
+#include "gdn_deferral_cases.h"
 
 void reuse_parity(const Inputs& inputs) {
     ninfer::DeviceContext device(0);
@@ -2110,6 +2111,8 @@ int main(int argc, char** argv) {
             reuse_parity(inputs);
         } else if (mode == "--verify-parity") {
             verify_parity(inputs);
+        } else if (mode == "--gdn-deferral") {
+            gdn_deferral_cases(inputs);
         } else if (mode == "--dflash-program") {
             dflash_program_cases(inputs);
         } else if (mode == "--dflash-engine") {
@@ -2160,7 +2163,7 @@ int main(int argc, char** argv) {
             std::cerr
                 << "usage: " << argv[0]
                 << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
-                   "--reuse-parity|--verify-parity|"
+                   "--reuse-parity|--verify-parity|--gdn-deferral|"
                    "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"
                    "--live-tiers|--oversize-tiers|--dflash-ram-tiers|--dflash-disk-tiers|"

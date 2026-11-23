@@ -442,9 +442,11 @@ after each target layer's MoE inject (not an HC read).
   before layer 1, so a round is graph A (context append, propose, drafts to host, verify
   embedding + layer 0), a host draft-column row fetch, then graph B (layers 1..47, head, accept).
   Authoritative publication commits the input prefix and starts an asynchronous fetch for the next
-  anchor, using the last published output and a snapshot of the committed raw history. Its GDN
-  replay fold runs on a lowest-priority stream beside the next round's drafter, which reads no
-  GDN state ([GDN fold beside the drafter](#gdn-fold-beside-the-drafter-2026-11-20)). The next
+  anchor, using the last published output and a snapshot of the committed raw history. Below
+  `kDeferredGdnFoldMinRows` rows its GDN replay fold runs on a lowest-priority stream beside the
+  next round's drafter, which reads no GDN state ([GDN fold beside the
+  drafter](#gdn-fold-beside-the-drafter-2026-11-20)); larger batches defer the recurrent fold to
+  the next verification's record Op ([GDN fold-on-read](#gdn-fold-on-read-2026-11-22)). The next
   round consumes it only if lane, token and both predecessors match. Fetches do not advance raw
   histories; zero publication starts no fetch. Lane reset/restore joins the worker and invalidates
   that lane's entry, so retained/RAM/SSD/live restoration needs no pending I/O in its image.
@@ -1021,6 +1023,47 @@ dynamic shared memory to limit fold CTAs per SM gave C8 590.8 (uncapped), 595.0 
 launch (two CTAs per SM, item order and arithmetic unchanged) implements that cap; it needs its
 Op-test, sanitizer and A/B qualification, plus a check that a K0 round after a fold, which has no
 drafter to overlap, does not lose more to the slower fold than the overlap gains.
+
+### GDN fold-on-read (2026-11-22)
+
+The forked fold of the previous section is mostly on the critical path: a causal A/B that
+serialized it on the main stream (greedy, identical tokens) lengthened rounds by only 0.11 / 0.25 /
+0.38 ms at C4 / C8 / C12 against fold times of 0.62 / 1.27 / 1.92 ms, so about 80% of the fold is
+already paid as DRAM contention with the drafter. Rescheduling cannot recover it; removing the
+extra state pass can. A positive commit read and wrote each lane's 113,246,208-byte FP32 state
+image once more after the round's record Op had already read it.
+
+- A commit of at least `kDeferredGdnFoldMinRows` rows (`gdn_fold_route.h`) publishes only the
+  BF16 convolution history (`gdn_replay_fold` Convolution part; the next projection reads it) and
+  copies the round's accepted key/value/{g,beta} records into a second, Forward-owned record bank
+  on the fold stream. `State` then holds each lane as its slot plus one deferred prefix (bank row,
+  count, round width); every pending lane refers to the latest deferring round.
+- The next verification's `gated_delta_net_replay_record_pending` folds each row's prefix in
+  registers after loading the state, stores the folded FP32 state once, and records the current
+  chain from the same registers. Descriptors are device data in the verify ingress, so the
+  captured graphs serve every old/new width pair. `prepare_verify` settles the prefixes of lanes
+  outside the batch (`gdn_replay_fold` Recurrence part), so at most one pending generation exists
+  and a deferring commit always finds the bank free.
+- `State` is the one materialization point for everything else: `pack_continuation` (RAM/SSD
+  capture, suspension, direct-to-SSD staging, idle eviction) and `copy_prefix` settle their source;
+  `close`, `unpack_continuation` and the fork destination discard the replaced prefix; prefill,
+  score and ordinary decode settle their lanes before the GDN mixer reads the slot. Images, tier
+  payloads and their format are unchanged. A failure after a round's layers were submitted marks
+  its pending lanes ambiguous: they refuse export and verification until closed or overwritten.
+- Smaller batches keep the forked Complete fold, whose overlap with the drafter costs less than
+  the deferred route's fixed work there (the bank copy, the convolution publication and a fold
+  that no longer overlaps the drafter). The deferred route covers every width including K0.
+- Memory: one extra key/value/gate bank, 16,768 bytes per column × 36 layers × lanes × chain
+  width (41.45 MiB at 12 lanes and K5), planned with the verify storage.
+
+Qualification: `ninfer_gdn_replay_record_pending_test` (36-layer bank, C1 W1, C4 split old W6 /
+current W3 with a zero prefix, C6 dense W5 over old W2, split C8 W4 and C12 W3) compares every
+folded FP32 bit, record and output bit with fold-then-record, checks Convolution-then-Recurrence
+against Complete byte for byte, and checks the folded state and every readout against an
+independent sequential FP64 recurrence. `--gdn-deferral` (real artifact, primary only) runs one
+scripted six-request Program with every commit deferred and one with none, and requires identical
+greedy tokens and byte-identical continuation images across K changes including K0, zero commits,
+an absent lane, ordinary decode, a fork, prompt continuation and a pack/restore round trip.
 
 ### Rejected confidence gate and cost refit (2026-11-17)
 

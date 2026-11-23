@@ -1,6 +1,8 @@
 // Included inside the target namespace by forward.cpp. The two compute graphs expose only
 // licensed candidates. Engine publication resolves their authoritative prefix through the same
-// record fold used by eager qualification; it never needs to undo provisional QSA slots.
+// commit used by eager qualification; it never needs to undo provisional QSA slots. The graphs'
+// record Ops fold each row's deferred GDN prefix, read from the descriptors prepare_verify writes
+// into the verify ingress that graph A uploads.
 
 void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
     feature_offset_  = 0;
@@ -57,8 +59,9 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
     ops::embedding(chunk.token_ids, model_.embedding, embedded, stream_);
     Tensor residual = residual_columns(chunk);
     ops::hyper_connection_broadcast(embedded, residual, stream_);
-    // The previous commit's replay fold may still be rewriting the GDN slots this round's layers
-    // read and the records they overwrite; nothing above touches either.
+    // The previous commit's replay fold or record-bank copy may still be rewriting the GDN slots
+    // and convolution history this round's layers read, or reading the records they overwrite;
+    // nothing above touches any of them.
     state_.order_after_gdn_writes(stream_);
     enqueue_layer_loop(enqueue_round_chunks(chunk, round_split(rows, width)), false,
                        RowSource::Resident, {}, nullptr, 0, kPleLayer);
@@ -257,6 +260,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                        static_cast<std::size_t>(rows - 1);
     auto& output     = *static_cast<SpecEgress*>(spec_egress_staging_.value().data());
     std::span<const qwen3_6::TokenMaskResult> mask_results;
+    bool layers_submitted = false;
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) {
@@ -268,6 +272,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         feature_columns_ = width * rows;
         // Graph A's drafter runs beside the previous commit's GDN fold, which the graph waits for
         // before its first target layer; stream_ resumes after the whole graph.
+        layers_submitted = true;
         spec_a_graphs_.at(index).launch(fork_priority_stream());
         join_priority_stream();
         CUDA_CHECK(cudaEventSynchronize(drafts_ready_.value().get()));
@@ -293,12 +298,15 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         enqueue_round_cache_counts();
         CUDA_CHECK(cudaEventRecord(replay_stop_.get(), stream_));
         CUDA_CHECK(cudaEventSynchronize(replay_stop_.get()));
+        settle_round_prefixes(lanes, RoundOutcome::Completed);
         if (exchange_masks) { mask_results = token_masks_->results(); }
         CUDA_CHECK(cudaEventElapsedTime(&last_replay_ms_, replay_start_.get(), replay_stop_.get()));
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) { helper_->finish_round(); }
 #endif
     } catch (...) {
+        // Graph A's first GDN layers may already have folded the rows' deferred prefixes.
+        if (layers_submitted) { settle_round_prefixes(lanes, RoundOutcome::Failed); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (helper_) {
             drain_helper_round();
