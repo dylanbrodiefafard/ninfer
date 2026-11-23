@@ -1,7 +1,8 @@
 // Included inside the test namespace by test_engine_real.cpp. Deferred GDN prefixes
 // (fold-on-read) against folding at every commit: the same scripted run per route in one
 // Program, greedy at fixed widths, must produce byte-identical continuation state (GDN, PLE,
-// logits and DFlash metadata) at every materialization point and identical tokens. The script
+// logits, live DFlash context and features, and DFlash metadata) at every materialization point
+// and identical tokens. The script
 // covers K changes (including K0) with a pending prefix, zero commits, a lane absent from a round,
 // ordinary decode, a fork, prompt continuation by prefill, and a suspend/restore of a pending lane
 // through its packed image. With the expert helper the script runs eight requests, so K2+ rounds of
@@ -39,17 +40,47 @@ DeferralTrace gdn_deferral_script(fn::Program& program, ninfer::DeviceContext& d
     DeferralTrace trace;
     const auto bytes = program.state().continuation_bytes();
     ninfer::PinnedHostBuffer image(bytes);
-    // GDN, PLE and tail logits, then the 256-byte DFlash metadata block. The DFlash cyclic context
-    // and pending features between them are excluded: an open does not clear them, so the second
-    // run on the same lanes carries the first run's stale slots beyond what either reads.
+    // GDN, PLE and tail logits; the live DFlash state; then the 256-byte DFlash metadata block.
+    // Live DFlash state is what the drafter can read: the cyclic-context slots p mod W of the
+    // appended positions p in [max(0, L - W), L), L = committed - pending, of every layer's K and
+    // V, and the first `pending` pending-feature columns. Other slots and columns are excluded: an
+    // open does not clear them, so the second run on reused lanes carries the first run's stale
+    // values there, which nothing reads.
     const auto logits                          = program.state().continuation_tail_logits();
     const auto state_end                       = logits.offset + logits.bytes;
     constexpr std::size_t kDflashMetadataBytes = 256;
-    const auto snapshot                        = [&](fn::Lane lane) {
+    const ninfer::CyclicKVCache& context       = program.state().dflash_cache();
+    const auto window                          = static_cast<std::int64_t>(context.capacity());
+    const std::size_t slot_bytes =
+        static_cast<std::size_t>(context.head_dim()) * sizeof(std::uint16_t);
+    const std::size_t plane_bytes =
+        slot_bytes * context.padded_capacity() * static_cast<std::size_t>(context.num_kv_heads());
+    const std::size_t features_offset = state_end + context.lane_host_bytes();
+    const std::size_t feature_column_bytes =
+        static_cast<std::size_t>(fn::kDflashFeatures) * sizeof(std::uint16_t);
+    const auto snapshot = [&](fn::Lane lane) {
         program.state().pack_continuation(lane, image.data(), device.stream);
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         const auto* first = static_cast<const std::byte*>(image.data());
         std::vector<std::byte> kept(first, first + state_end);
+        const std::int64_t pending  = program.state().dflash_pending_count(lane);
+        const std::int64_t appended = program.state().committed(lane) - pending;
+        for (std::size_t plane = 0; plane < 2 * static_cast<std::size_t>(context.layer_count());
+             ++plane) {
+            const auto* base = first + state_end + plane * plane_bytes;
+            for (std::int32_t head = 0; head < context.num_kv_heads(); ++head) {
+                for (std::int64_t position = std::max<std::int64_t>(0, appended - window);
+                     position < appended; ++position) {
+                    const auto slot = static_cast<std::size_t>(head) * context.padded_capacity() +
+                                      static_cast<std::size_t>(position % window);
+                    kept.insert(kept.end(), base + slot * slot_bytes,
+                                base + (slot + 1) * slot_bytes);
+                }
+            }
+        }
+        kept.insert(kept.end(), first + features_offset,
+                    first + features_offset +
+                        static_cast<std::size_t>(pending) * feature_column_bytes);
         kept.insert(kept.end(), first + bytes - kDflashMetadataBytes, first + bytes);
         trace.images.push_back(std::move(kept));
     };
@@ -282,8 +313,11 @@ void gdn_deferral_engine_cases(const Inputs& inputs) {
     };
     const Outcome resident = scenario(false);
     const Outcome expired  = scenario(true);
-    require(resident.generated == expired.generated,
-            "RAM-restored continuations of deferred lanes differ from resident ones");
+    for (std::size_t index = 0; index < resident.generated.size(); ++index) {
+        require(resident.generated[index] == expired.generated[index],
+                "continuation " + std::to_string(index) +
+                    " of deferred lanes differs between the RAM-restored and resident runs");
+    }
     require(resident.generated[kRequests] == resident.generated.back(),
             "the disposable fork changed its pending source");
     require(std::count(expired.sources.begin(), expired.sources.end(),
