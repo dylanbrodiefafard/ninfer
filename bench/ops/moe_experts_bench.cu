@@ -20,7 +20,8 @@
 //              before ready (an admitted-miss layer as the Program runs it); and the same m
 //              experts read through mapped host memory with nothing deferred (misses the admission
 //              filter rejected). m is a tenth of the distinct routed experts, at least one, close
-//              to the miss rate at four lanes.
+//              to the miss rate at four lanes, or the --mapped count (capped at the distinct
+//              routed experts), the controlled knob for the cost of mapped reads.
 #include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/moe_experts.h"
 
@@ -381,7 +382,8 @@ std::pair<int, int> decode_shape(int tokens) {
     throw std::invalid_argument("decode T is 1..12, or a multiple of 4 up to 48");
 }
 
-void run_decode_point(int tokens, const Stores& stores) {
+// `mapped` is the number of missed experts, or -1 for a tenth of the distinct routed experts.
+void run_decode_point(int tokens, int mapped, const Stores& stores) {
     const auto [lanes, lane_tokens] = decode_shape(tokens);
     Point point;
     point.ids      = make_lane_routes(lanes, lane_tokens, 11U + static_cast<std::uint32_t>(tokens));
@@ -396,7 +398,9 @@ void run_decode_point(int tokens, const Stores& stores) {
     }
     std::mt19937 rng(13U + static_cast<std::uint32_t>(tokens));
     std::shuffle(routed.begin(), routed.end(), rng);
-    const std::size_t misses = std::max<std::size_t>(1, routed.size() / 10);
+    const std::size_t misses = mapped < 0
+                                   ? std::max<std::size_t>(1, routed.size() / 10)
+                                   : std::min(static_cast<std::size_t>(mapped), routed.size());
 
     print(point, "none", measure(point, stores));
     point.with_deferral = true;
@@ -428,12 +432,16 @@ int main(int argc, char** argv) {
                                                            ops::MoeActivationProfile::A8};
         int warmup                                      = 3;
         int repeat                                      = 20;
+        int mapped                                      = -1;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--tokens" && i + 1 < argc) {
                 const int tokens = parse_number<int>(argv[++i], "--tokens");
                 placement_tokens = {tokens};
                 decode_tokens    = {tokens};
+            } else if (arg == "--mapped" && i + 1 < argc) {
+                mapped = parse_number<int>(argv[++i], "--mapped");
+                if (mapped < 0) { throw std::invalid_argument("--mapped must be nonnegative"); }
             } else if (arg == "--repeat" && i + 1 < argc) {
                 repeat = parse_number<int>(argv[++i], "--repeat");
             } else if (arg == "--suite" && i + 1 < argc) {
@@ -462,10 +470,11 @@ int main(int argc, char** argv) {
             } else {
                 throw std::invalid_argument(
                     "usage: ninfer_moe_experts_bench [--suite placement|decode] [--tokens T] "
-                    "[--config 0..2] [--activations a16|a8|both] [--repeat N] (placement configs: "
-                    "0 vram uniform, 1 host uniform, 2 mixed skewed; activations apply to the "
-                    "placement suite; decode T is 1..12 lanes x 1 token, or 4..48 as lanes x 4 "
-                    "tokens)");
+                    "[--config 0..2] [--activations a16|a8|both] [--mapped M] [--repeat N] "
+                    "(placement "
+                    "configs: 0 vram uniform, 1 host uniform, 2 mixed skewed; activations apply "
+                    "to the placement suite; --mapped sets the decode suite's missed experts; "
+                    "decode T is 1..12 lanes x 1 token, or 4..48 as lanes x 4 tokens)");
             }
         }
         if (suite != Suite::Placement) {
@@ -508,7 +517,7 @@ int main(int argc, char** argv) {
             }
         }
         if (suite != Suite::Placement) {
-            for (const int tokens : decode_tokens) { run_decode_point(tokens, stores); }
+            for (const int tokens : decode_tokens) { run_decode_point(tokens, mapped, stores); }
         }
         return 0;
     } catch (const std::exception& error) {
