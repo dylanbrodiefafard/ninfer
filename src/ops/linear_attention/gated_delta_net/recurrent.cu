@@ -281,6 +281,7 @@ template <class Geometry>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
                               const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
+                              bool publish_convolution, bool advance_recurrence,
                               cudaStream_t stream) {
     const FoldAccess<Geometry> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
@@ -294,12 +295,67 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
         records.spec.record_capacity,
         records.spec.width,
         rows,
+        publish_convolution,
     };
+    const dim3 block(kWarpSize, kNumWarps, 1);
+    if (!advance_recurrence) {
+        const dim3 grid(static_cast<unsigned>(Geometry::kConvChannels / 128),
+                        static_cast<unsigned>(active_rows),
+                        static_cast<unsigned>(Geometry::kLayers));
+        replay_fold_convolution_kernel<Geometry><<<grid, block, 0, stream>>>(access);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const dim3 grid(static_cast<unsigned>(Geometry::kValueHeads),
                     static_cast<unsigned>(active_rows),
                     static_cast<unsigned>(Geometry::kLayers * (kStateDim / kBlockDv)));
-    const dim3 block(kWarpSize, kNumWarps, 1);
     recurrent_fold_kernel<Geometry><<<grid, block, 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool Masked>
+void launch_recurrent_record_pending_fixed(const Tensor& q, const Tensor& k, const Tensor& v,
+                                           const Tensor& g, const Tensor& beta, float scale,
+                                           Tensor& ssm_states, const Tensor& valid_columns,
+                                           const Tensor& initial_state_slots, Tensor& key_record,
+                                           Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                           const GdnReplayRecords& pending,
+                                           std::int32_t pending_layer, const Tensor& pending_rows,
+                                           cudaStream_t stream) {
+    const auto heads = head_map::of(q.ne[1], v.ne[1]);
+    const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
+                    static_cast<unsigned>(kStateDim / kBlockDv));
+    const dim3 block(kWarpSize, kNumWarps, 1);
+    const RecordAccess<Masked, false> record{
+        static_cast<const __nv_bfloat16*>(q.data),
+        static_cast<const __nv_bfloat16*>(k.data),
+        static_cast<const __nv_bfloat16*>(v.data),
+        static_cast<const float*>(g.data),
+        static_cast<const float*>(beta.data),
+        static_cast<const float*>(ssm_states.data),
+        Masked ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
+        static_cast<const std::int32_t*>(initial_state_slots.data),
+        nullptr,
+        static_cast<__nv_bfloat16*>(key_record.data),
+        static_cast<__nv_bfloat16*>(value_record.data),
+        reinterpret_cast<uint2*>(gate_record.data),
+        static_cast<__nv_bfloat16*>(out.data),
+        heads,
+        q.ne[2],
+        static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2],
+        scale,
+    };
+    const PendingFoldAccess access{
+        static_cast<const __nv_bfloat16*>(pending.key.data),
+        static_cast<const __nv_bfloat16*>(pending.value.data),
+        reinterpret_cast<const uint2*>(pending.gate.data),
+        static_cast<const int4*>(pending_rows.data),
+        static_cast<float*>(ssm_states.data),
+        pending_layer,
+        pending.spec.record_capacity,
+        pending.spec.width,
+    };
+    recurrent_record_pending_kernel<Masked><<<grid, block, 0, stream>>>(record, access);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -408,22 +464,45 @@ void launch_tree_schedule(const std::int32_t* parent_index, const std::int32_t* 
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        cudaStream_t stream) {
+                        bool publish_convolution, bool advance_recurrence, cudaStream_t stream) {
+    if (!publish_convolution && !advance_recurrence) {
+        throw std::invalid_argument("GDN replay fold launcher received no state plane");
+    }
     if (records.spec.layers == FoldGeometry48x48::kLayers &&
         records.spec.qk_heads == FoldGeometry48x48::kQkHeads &&
         records.spec.value_heads == FoldGeometry48x48::kValueHeads &&
         records.spec.conv_channels == FoldGeometry48x48::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry48x48>(records, states, rows, active_rows, stream);
+        launch_replay_fold_fixed<FoldGeometry48x48>(
+            records, states, rows, active_rows, publish_convolution, advance_recurrence, stream);
         return;
     }
     if (records.spec.layers == FoldGeometry36x48::kLayers &&
         records.spec.qk_heads == FoldGeometry36x48::kQkHeads &&
         records.spec.value_heads == FoldGeometry36x48::kValueHeads &&
         records.spec.conv_channels == FoldGeometry36x48::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry36x48>(records, states, rows, active_rows, stream);
+        launch_replay_fold_fixed<FoldGeometry36x48>(
+            records, states, rows, active_rows, publish_convolution, advance_recurrence, stream);
         return;
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
+}
+
+void launch_recurrent_record_pending(const Tensor& q, const Tensor& k, const Tensor& v,
+                                     const Tensor& g, const Tensor& beta, float scale,
+                                     Tensor& ssm_states, const Tensor& valid_columns,
+                                     const Tensor& initial_state_slots, Tensor& key_record,
+                                     Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                     const GdnReplayRecords& pending, std::int32_t pending_layer,
+                                     const Tensor& pending_rows, cudaStream_t stream) {
+    if (valid_columns.data != nullptr) {
+        launch_recurrent_record_pending_fixed<true>(
+            q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+            value_record, gate_record, out, pending, pending_layer, pending_rows, stream);
+    } else {
+        launch_recurrent_record_pending_fixed<false>(
+            q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+            value_record, gate_record, out, pending, pending_layer, pending_rows, stream);
+    }
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net

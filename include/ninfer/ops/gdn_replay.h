@@ -40,10 +40,76 @@ struct GdnReplayFoldRow {
  *
  * The record width T is 1..16. The Op admits the two registered all-layer geometries only, 48 or
  * 36 GDN layers of 16 q/k heads, 48 value heads of 128, and 10240 convolution channels; it owns no
- * workspace or metadata allocation, and does not read query or generate token output. The four
- * record planes are read-only, disjoint, and do not overlap either state region.
+ * workspace or metadata allocation, and does not read query or generate token output. The record
+ * planes it reads are read-only, disjoint, and do not overlap either state region.
+ *
+ * `part` selects the state planes written. Complete writes both as described above. Convolution
+ * writes only the convolution history and reads only the conv records; Recurrence writes only the
+ * FP32 recurrent state and does not read the conv records, whose tensor may then be empty. The two
+ * parts applied once each in either order leave the same bytes as one Complete fold, because the
+ * recurrence never reads convolution history and the history update never reads recurrent state.
  */
+enum class GdnReplayFoldPart : std::uint8_t { Complete, Convolution, Recurrence };
+
 void gdn_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
-                     std::span<const GdnReplayFoldRow> rows, cudaStream_t stream);
+                     std::span<const GdnReplayFoldRow> rows, cudaStream_t stream,
+                     GdnReplayFoldPart part = GdnReplayFoldPart::Complete);
+
+/**
+ * Device descriptor of one current row's pending accepted prefix: four I32 words.
+ *
+ * record_row is the physical row in the pending bank, in [0,capacity). commit_columns is the
+ * accepted prefix still to apply, in [0,width]; zero means the row has no pending prefix. width is
+ * the packed record width of the round that wrote the bank, in [1,capacity width]. reserved is
+ * zero.
+ */
+struct GdnPendingFoldRow {
+    std::int32_t record_row;
+    std::int32_t commit_columns;
+    std::int32_t width;
+    std::int32_t reserved;
+};
+
+static_assert(sizeof(GdnPendingFoldRow) == 16);
+
+/**
+ * One GDN layer's view of a pending record bank.
+ *
+ * `records` is an all-layer bank whose spec.width is its capacity width; a row written at a
+ * narrower width w occupies columns ((layer * record_capacity + record_row) * w + t), the layout of
+ * GdnReplayRecords at width w, which fits inside the capacity allocation. Only the key, value and
+ * gate planes are read; the conv plane may be empty. `rows` is device I32 [4,B], one
+ * GdnPendingFoldRow per current row, 16-byte aligned.
+ */
+struct GdnPendingFold {
+    GdnReplayRecords records;
+    std::int32_t layer = 0;
+    Tensor rows;
+};
+
+/**
+ * Op: gated_delta_net_replay_record_pending
+ *
+ * gated_delta_net_replay_record (chain form, same q/k/v/g/beta/state/valid/slot/record/out
+ * contracts and output bits) preceded, for every row whose pending descriptor has a positive
+ * commit_columns c, by the in-place fold of that row's pending prefix: the c raw key, value and
+ * {g,beta} records of the descriptor's bank row at pending.layer, replayed in packed order with
+ * the arithmetic of gdn_replay_fold, advance the absolute slot initial_state_slots[b], and the
+ * folded FP32 state is stored there before any current column's transition. The stored state is
+ * bit-identical to gdn_replay_fold's Recurrence part over the same records; the chain then runs
+ * from the folded registers, so records and out equal gated_delta_net_replay_record's run on the
+ * folded pool. Rows with c == 0 read and write no state beyond the record Op.
+ *
+ * Unlike gated_delta_net_replay_record, the pool is written, so initial_state_slots must be
+ * distinct across rows; the convolution history is never touched. Descriptors are device data
+ * (graph-replayable); a descriptor outside its documented ranges traps the kernel. The pending
+ * bank does not overlap any other operand. B = 1..12, T = 1..16, Hq = 16, Hv = 48.
+ */
+void gated_delta_net_replay_record_pending(const Tensor& q, const Tensor& k, const Tensor& v,
+                                           const Tensor& g, const Tensor& beta, float scale,
+                                           Tensor& ssm_states, const Tensor& valid_columns,
+                                           const Tensor& initial_state_slots, Tensor& key_record,
+                                           Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                           const GdnPendingFold& pending, cudaStream_t stream);
 
 } // namespace ninfer::ops
