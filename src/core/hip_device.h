@@ -116,7 +116,9 @@ private:
 };
 
 // Explicit stream-capture transaction: destruction aborts an unfinished capture. Instantiate
-// only once, outside CUDA capture. Executables must be idle before destruction.
+// only once, outside CUDA capture; it also enqueues the executable's upload on the capture
+// stream, so the device resources of the graph are allocated before its first launch.
+// Executables must be idle before destruction.
 class HipGraph {
 public:
     explicit HipGraph(const HipStream& stream);

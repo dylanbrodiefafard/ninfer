@@ -216,6 +216,7 @@ void HipGraph::instantiate() {
     hipGraphExec_t executable = nullptr;
     check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate graph");
     executable_ = executable;
+    check(hipGraphUpload(executable, static_cast<hipStream_t>(stream_)), "upload graph");
 }
 
 void HipGraph::launch(const HipStream& stream) const {

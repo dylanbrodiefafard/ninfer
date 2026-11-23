@@ -78,8 +78,8 @@ struct Panels {
     static constexpr std::uint32_t kResultWords = kExpertDecodeResultBytes / sizeof(std::uint32_t);
     CudaBuffer x{kRows * kExpertActivationBytes}, ids{kRows * 40}, weights{kRows * 40},
         out{kRows * kExpertDecodeResultBytes}, count{4};
-    HipBuffer hx{kTokens * kExpertActivationBytes}, hi{kTokens * 40}, hw{kTokens * 40}, hn{4},
-        publication{8}, bad{4};
+    HipBuffer hx{std::size_t{kTokens} * kExpertActivationBytes}, hi{std::size_t{kTokens} * 40},
+        hw{std::size_t{kTokens} * 40}, hn{4}, publication{8}, bad{4};
 
     void initialize(const HipStream& stream) {
         for (auto* p : {&hx, &hi, &hw, &hn, &publication, &bad}) {
@@ -89,7 +89,7 @@ struct Panels {
     }
 
     void input(std::uint32_t n, std::uint32_t seed) {
-        std::vector<std::uint32_t> data(kLayers * kTokens * 1280);
+        std::vector<std::uint32_t> data(kRows * 1280);
         for (std::uint32_t l = 0; l < kLayers; ++l) {
             for (std::uint32_t i = 0; i < kTokens * 1280; ++i) {
                 data[l * kTokens * 1280 + i] = seed ^ (l << 16) ^ i;
@@ -101,15 +101,13 @@ struct Panels {
                 data[l * kTokens * 10 + i] = seed ^ (l << 16) ^ i ^ 0x12340000U;
             }
         }
-        cuda_check(
-            cudaMemcpy(ids.data, data.data(), kLayers * kTokens * 40, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(ids.data, data.data(), kRows * 40, cudaMemcpyHostToDevice));
         for (std::uint32_t l = 0; l < kLayers; ++l) {
             for (std::uint32_t i = 0; i < kTokens * 10; ++i) {
                 data[l * kTokens * 10 + i] = seed ^ (l << 16) ^ i ^ 0x56780000U;
             }
         }
-        cuda_check(
-            cudaMemcpy(weights.data, data.data(), kLayers * kTokens * 40, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(weights.data, data.data(), kRows * 40, cudaMemcpyHostToDevice));
         cuda_check(cudaMemcpy(count.data, &n, 4, cudaMemcpyHostToDevice));
         cuda_check(cudaMemset(out.data, 0xcd, kRows * kExpertDecodeResultBytes));
     }

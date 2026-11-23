@@ -29,6 +29,8 @@ public:
     // ring. mailbox.capacity must equal lanes * round_width; `split` is the split ring's view,
     // required exactly when some shape is pipelined. prefill_tokens is the token capacity of one
     // prefill request, in [49, 4096]; the prefill workspace and planes are allocated for it.
+    // Construction then executes every helper Op kernel of those graphs and of prefill once, with
+    // no work, so the runtime's first-execution allocations precede the owner's measurement.
     ExpertHelperExecution(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
                           ExpertPrefillView prefill, const std::array<ExpertHelperBank, 48>& banks,
                           std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,
@@ -44,6 +46,9 @@ public:
     // after its CUDA publication was enqueued; seal_prefill_round records response completion.
     void launch_prefill(const ExpertPrefillShape& shape);
     void seal_prefill_round();
+    // Requested bytes of every device buffer and workspace this object allocated, prefill
+    // included; runtime-internal allocations (graphs, queues, scratch, code objects) excluded.
+    [[nodiscard]] std::size_t device_bytes() const noexcept;
     // Device bytes of the prefill workspace and planes.
     [[nodiscard]] std::size_t prefill_device_bytes() const noexcept;
     // Joins a sealed round's completion event; no CPU polling tax.

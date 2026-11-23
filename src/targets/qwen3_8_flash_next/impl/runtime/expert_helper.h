@@ -99,16 +99,19 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
 // One immutable placement and one serialized round owner for this Program. Construct the link
 // before Forward captures its graphs; the addresses are final, but the graphs cannot run yet.
-// Construction allocates the HIP scratch and captures its per-shape graphs so the helper can
-// measure non-record use before planning. place allocates the HIP record bank and publishes
-// eligibility once the primary fixed budget is known. The Program streams records, then
-// finish_upload licenses execution. round_width is the startup-fixed packed columns per request
-// of the widest round, in [1, kDflashWidth]: the DFlash2 chain width K + 1 of the configured draft
-// ceiling, or 1 without speculation. CUDA/HIP stream owners and the LoadedModel outlive it.
-// Destruction cancels/joins before destroying graphs or any GPU storage. Internal activation is
-// startup-only; flag-off construction never calls this class. The helper owns the round-split
-// policy (round_split), fixed at construction, so the CUDA graphs Forward captures before
-// placement and the HIP graph a round launches always agree on it.
+// Construction allocates the HIP scratch, captures and uploads its per-shape graphs and executes
+// every helper kernel once without work, so the helper can measure non-record use, runtime
+// first-execution allocations included, before planning; construction and place throw HipError
+// when free VRAM shows that another process released device memory during that measurement.
+// The first completed prefill round and each wider decode round log the helper's free VRAM.
+// place allocates the HIP record bank and publishes eligibility once the primary fixed budget
+// is known. The Program streams records, then finish_upload licenses execution. round_width is the
+// startup-fixed packed columns per request of the widest round, in [1, kDflashWidth]: the DFlash2
+// chain width K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP stream
+// owners and the LoadedModel outlive it. Destruction cancels/joins before destroying graphs or any
+// GPU storage. Internal activation is startup-only; flag-off construction never calls this class.
+// The helper owns the round-split policy (round_split), fixed at construction, so the CUDA graphs
+// Forward captures before placement and the HIP graph a round launches always agree on it.
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].

@@ -252,9 +252,10 @@ public:
     // releases without capture. No active request can own this lane.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> idle_lane_deadline() const;
     [[nodiscard]] std::optional<std::uint32_t> expire_idle_lane();
-    // Publishes completed refill copies and optionally starts one. Returns whether refill work
-    // remains, so an idle executor can arrange its next control boundary.
-    [[nodiscard]] bool service_expert_refill(bool allow_refill);
+    // Publishes completed refill copies and optionally starts one. While refill work remains,
+    // returns the delay after which an idle executor arranges its next control boundary
+    // (Program::service_expert_refill).
+    [[nodiscard]] std::optional<std::chrono::milliseconds> service_expert_refill(bool allow_refill);
 
     void evict_retained_lane(std::uint32_t lane);
     void mark_turn_closed(std::uint32_t lane) noexcept;

@@ -664,15 +664,18 @@ bool ExpertResidency::advance_refill() {
                                    std::to_string(selected.slot) + " outside the flex range");
         }
         if (!helper_->begin_mirror_readback(selected.code)) { return false; }
+        const std::uint64_t address = flex_addresses_[static_cast<std::size_t>(flex_slot)];
         // NOLINTNEXTLINE(performance-no-int-to-ptr): flex slots are stored as device addresses.
-        mirror_destination_ =
-            reinterpret_cast<void*>(flex_addresses_[static_cast<std::size_t>(flex_slot)]);
-        refill_phase_ = RefillPhase::HelperRead;
+        mirror_destination_ = reinterpret_cast<void*>(address);
+        refill_phase_       = RefillPhase::HelperRead;
     }
     if (refill_phase_ == RefillPhase::HelperRead) {
+        if (helper_ == nullptr) {
+            throw std::logic_error("ExpertResidency: helper readback phase without a helper");
+        }
         const void* source = helper_->mirror_readback(MirrorReadback::Poll);
         if (source == nullptr) { return false; }
-        const cudaStream_t copy_stream = mirror_copy_stream_.value().get();
+        auto* const copy_stream = mirror_copy_stream_.value().get();
         CUDA_CHECK(cudaMemcpyAsync(mirror_destination_, source, ops::kMoeF3RecordBytes,
                                    cudaMemcpyHostToDevice, copy_stream));
         CUDA_CHECK(cudaEventRecord(mirror_copied_.get(), copy_stream));
@@ -704,17 +707,22 @@ void ExpertResidency::join_refill(cudaStream_t stream) {
     refill_phase_ = RefillPhase::Idle;
 }
 
-bool ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow) {
+ExpertResidency::RefillService
+ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow) {
     if (refill_copy_stream_ && *refill_copy_stream_ != copy_stream) {
         throw std::invalid_argument("ExpertResidency: refill copy stream changed");
     }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Keep polling even if no refill can start, so an idle worker still detects a failed drain.
-    if (helper_ != nullptr && !helper_->settle_mirror_drain(MirrorReadback::Poll)) { return true; }
+    if (helper_ != nullptr && !helper_->settle_mirror_drain(MirrorReadback::Poll)) {
+        return RefillService::Draining;
+    }
 #endif
     if (refill_phase_ != RefillPhase::Idle) {
         // The reservation was gated when issued; finish its transfer even if new work arrived.
-        if (!advance_refill() || !event_complete(refill_done_.get())) { return true; }
+        if (!advance_refill() || !event_complete(refill_done_.get())) {
+            return RefillService::Pending;
+        }
         // Feedback belongs to this completed selection. A subsequent give_back must not be
         // lost if this selection found no placement before those slots became available.
         if (refill_result().code < 0 && selected_generation_ == refill_generation_) {
@@ -742,7 +750,9 @@ bool ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stre
         selected_generation_ = refill_generation_;
         refill_phase_        = placement_open_ ? RefillPhase::Selection : RefillPhase::LocalCopy;
     }
-    return refill_phase_ != RefillPhase::Idle || (allow && refill_requested_);
+    return refill_phase_ != RefillPhase::Idle || (allow && refill_requested_)
+               ? RefillService::Pending
+               : RefillService::Idle;
 }
 
 ops::MoeExpertCache ExpertResidency::cache() {

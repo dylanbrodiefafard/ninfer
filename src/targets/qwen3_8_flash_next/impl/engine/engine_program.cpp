@@ -1749,7 +1749,7 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
     impl_->idle_lanes.idle(source, !from.cache_write, Clock::now());
 }
 
-bool EngineProgram::service_expert_refill(bool allow_refill) {
+std::optional<std::chrono::milliseconds> EngineProgram::service_expert_refill(bool allow_refill) {
     return impl_->program.service_expert_refill(allow_refill);
 }
 

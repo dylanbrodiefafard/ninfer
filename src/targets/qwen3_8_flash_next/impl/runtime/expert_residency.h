@@ -297,7 +297,9 @@ public:
     // traffic on copy_stream never delays it; service only polls their events. Demand can run
     // meanwhile; the slot remains protected until publication or release. Service polls any
     // abandoned helper readback even when new refills are disallowed. Returns whether another
-    // boundary is needed for a drain, an outstanding reservation or more eligible refill work.
+    // boundary is needed: Draining while an abandoned helper readback is still busy (no refill
+    // can start until it settles), Pending for an outstanding reservation or more eligible
+    // refill work, Idle otherwise.
     // Every call passes the same copy_stream (std::invalid_argument otherwise), which with
     // `stream` and the flex address span must outlive this object.
     //
@@ -305,8 +307,10 @@ public:
     // wait. A queued CUDA fill or mirror copy publishes after a stream wait. A mirror whose CUDA
     // copy was never queued is released (ops::moe_expert_cache_refill_release_mirror) for later
     // reselection; any HIP readback drains separately into its own staging.
+    enum class RefillService : std::uint8_t { Idle, Pending, Draining };
     void request_refill();
-    [[nodiscard]] bool service_refill(cudaStream_t stream, cudaStream_t copy_stream, bool allow);
+    [[nodiscard]] RefillService service_refill(cudaStream_t stream, cudaStream_t copy_stream,
+                                               bool allow);
     void join_refill(cudaStream_t stream);
     // At a settled decode/verification boundary, use the latest round's width for refill.
     void note_decode_round(std::int32_t rows);

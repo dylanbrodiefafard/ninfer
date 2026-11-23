@@ -4454,11 +4454,11 @@ private:
                         std::scoped_lock lock(queue_mutex_);
                         pending = !pending_.empty() || stopping_;
                     }
-                    const bool refill = instance_.program->service_expert_refill(
+                    const auto refill_poll = instance_.program->service_expert_refill(
                         !pending && !prefill_lane_ && !suspended_prefill_lane_ && !copy_hold_ &&
                         !live_transfer_);
-                    if (refill) {
-                        const auto deadline = Clock::now() + std::chrono::milliseconds(1);
+                    if (refill_poll) {
+                        const auto deadline = Clock::now() + *refill_poll;
                         if (!maintenance_deadline || deadline < *maintenance_deadline) {
                             maintenance_deadline = deadline;
                         }

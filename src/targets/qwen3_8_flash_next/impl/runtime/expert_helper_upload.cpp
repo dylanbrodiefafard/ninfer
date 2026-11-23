@@ -16,9 +16,8 @@ ExpertHelperUploader::ExpertHelperUploader(HipBuffer& destination, const HipStre
     : destination_(destination), stream_(stream),
       staging_{HipPinnedBuffer(kHelperUploadStagingBytes),
                HipPinnedBuffer(kHelperUploadStagingBytes)},
-      device_checksums_(records * sizeof(std::uint64_t)),
-      checksums_(records * sizeof(std::uint64_t)), expected_(records), placements_(records),
-      started_(std::chrono::steady_clock::now()) {}
+      device_checksums_(device_bytes(records)), checksums_(records * sizeof(std::uint64_t)),
+      expected_(records), placements_(records), started_(std::chrono::steady_clock::now()) {}
 
 ExpertHelperUploader::~ExpertHelperUploader() {
     // A failed synchronization is not permission to free a still-referenced staging buffer.

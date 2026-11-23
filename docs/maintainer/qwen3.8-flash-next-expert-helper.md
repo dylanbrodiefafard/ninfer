@@ -135,15 +135,28 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    from fixed capacity is intentionally conservative: `auto = C × max_context`, explicit KV,
    concurrency, DFlash workspace and helper overhead all influence it through real planning.
 3. Before planning the R9700 record bank, allocate its mailbox, decode and prefill scratch and
-   bank metadata, and instantiate its graphs for the configured shapes. The graphs capture stable
-   metadata addresses; their contents and the records are filled before any replay. The reserve
-   is the measured drop in HIP free VRAM for those allocations, plus **32 MiB** for the two
-   upload staging buffers and **32 MiB** of headroom for later registrations, checksum state,
-   allocator granularity and runtime growth. Its record budget H is initial free VRAM minus that
-   reserve, rounded down to 256 bytes. After the bank and remaining startup resources are
-   allocated, remeasure non-record use (the drop in HIP free VRAM minus record bytes). Fail
-   startup if this exceeds the reserve less the upload staging allowance; never borrow primary
-   KV capacity to cover it.
+   bank metadata, and instantiate and upload its graphs for the configured shapes. The graphs
+   capture stable metadata addresses; their contents and the records are filled before any
+   replay. Then execute every helper Op kernel service can dispatch once, on the stream that
+   serves it and with a zero compact count: the persistent or grouped route of each decode packet
+   width the graphs use, and the widest prefill request under A16 and A8. ROCm allocates a
+   queue's scratch on the first dispatch whose private segment and grid need it, and loads code
+   objects lazily, so without this warm-up the first C12 or 4,096-token round would allocate
+   after the bank filled the card and poison the Engine. The reserve is the measured drop in HIP
+   free VRAM through that warm-up, plus the device checksums of the largest possible upload
+   (192 KiB; both upload staging buffers and the mirror staging are pinned host memory; the
+   mirror readback stream copies once before the post-placement measurement) and
+   **32 MiB** of headroom for allocator granularity and runtime growth no startup step
+   exercises. Its record budget H is initial free VRAM minus that reserve, rounded down to 256
+   bytes. After the bank and remaining startup resources are allocated, remeasure non-record use
+   (the drop in HIP free VRAM minus record bytes). Fail startup if this exceeds the reserve;
+   never borrow primary KV capacity to cover it. Each measurement fails with `HipError` when free
+   VRAM grew since the previous sample or dropped by less than the requested bytes of the
+   helper's own device buffers: either proves another process released R9700 memory, which
+   would understate the helper's use. Another process's allocations can only overstate it. The
+   first completed prefill round and each decode round wider than all earlier ones log
+   `expert-helper service-vram` with free VRAM and the growth since the upload, which the warm-up
+   makes zero; the line marks growth beyond the headroom.
 4. If the complement of P fits H, put **all of that complement** on the helper; leave spare
    helper memory unused. Do not move extra primary-hot experts merely to fill the card.
    Otherwise take pairs outside P in descending `count / record_bytes`, stable layer-major
@@ -502,7 +515,7 @@ holds only T: 50.289 GB minus the P pool and the helper bank, which is 6.1 GB at
 `--kv-capacity 800000` placement (P 13.7 GB, H 30.5 GB) and larger as KV capacity grows
 (P shrinks), plus the embedding, checkpoint slabs, RAM tier, OS and table page cache. Mirror
 refills add one reusable 2 MB pinned buffer, not a copy of the domain. Startup temporarily adds
-32 MiB of HIP staging and four 64 MiB read buffers. The pinned exchange contains the decode
+32 MiB of HIP-pinned upload staging and four 64 MiB read buffers. The pinned exchange contains the decode
 rings (sized to their packet capacities) and the two-entry prefill ring (§11.2). Preserve `EngineProgram::Impl`'s available-RAM check and
 4 GiB floor, accounting for enabled-only allocations and configured RAM capacity. At C12 with
 DFlash, three continuation slots alone are ~5.69 GB. Do not infer safety from physical RAM
@@ -819,7 +832,8 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
   not one per queued request, and the 300 s round bound holds. Only the import stream writes the
   HIP failure line. Finish and cancellation drain
   both streams, even for partial submission. The measured reserve includes both result slots and streams;
-  startup exercises the mapped response DMA and export kernel before measuring that reserve.
+  startup exercises the mapped response DMA, the export kernel and the prefill expert kernels
+  before measuring that reserve.
 - **Overlap.** In the layer-major schedule each sub-chunk publishes its request before its local
   experts. The join of sub-chunk s (collect, `moe_expert_prefill_join`, injection, feature capture)
   is enqueued after the mixer and routing of s + 1, so the helper's work and both transfers overlap
@@ -987,7 +1001,9 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   reservation is released without a host wait (`moe_expert_cache_refill_release_mirror`: slot
   empty, mirror count less one). Any queued HIP D2H drains independently into the same staging
   under its original 30 s deadline. Refill service polls that D2H even when it cannot start a
-  refill. A HIP error or a D2H still unfinished when polled at expiry poisons execution; a copy
+  refill. An idle Engine services refill work again after 1 ms; while that D2H stays busy the
+  delay doubles per poll up to 64 ms, so a healthy drain settles at the first poll and a hung
+  R9700 costs about 470 polls before its deadline, not one per millisecond for 30 s. A HIP error or a D2H still unfinished when polled at expiry poisons execution; a copy
   found complete after a long prefill does not. A new D2H starts with a fresh deadline only
   after the previous D2H and any H2D from the staging have completed.
   Mirror lookups are counted only while the mirrors are active (placement open or a mirror slot

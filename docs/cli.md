@@ -313,10 +313,14 @@ residency, never helper ownership.
 `--expert-route-profile PATH` writes statistics and is **not** a helper placement input flag.
 There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
 cross-device nonce before readiness; missing/unsupported devices, allocation, registration or
-exchange errors fail startup without CUDA-only fallback. Helper errors after launch poison the
-round/Engine rather than licensing results or retrying on CUDA.
+exchange errors fail startup without CUDA-only fallback. Startup sizes the helper's expert bank
+from the R9700 memory its own allocations and a no-work run of every helper kernel take, and
+fails when another process frees R9700 memory during that measurement; start the helper on an
+otherwise idle R9700. The first prefill and each wider decode round log `expert-helper
+service-vram` with the R9700's free memory. Helper errors after launch poison the round/Engine
+rather than licensing results or retrying on CUDA.
 
-Host overhead includes 32 MiB upload staging (released after upload), the prefill mailbox ring
+Host overhead includes 32 MiB pinned upload staging (released after upload), the prefill mailbox ring
 (about 81 MiB for 4,096 columns), and decode mailboxes sized to the configured round and split
 capacities. Helper memory is reported separately; its CUDA panels are already included in
 workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
