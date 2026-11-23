@@ -219,11 +219,13 @@ void gdn_deferral_engine_cases(const Inputs& inputs) {
     const auto concurrent = [](ninfer::Engine& engine, const std::array<Tokens, kRequests>& prompts,
                                std::uint32_t outputs, std::size_t disposable) {
         std::vector<ninfer::GenerationHandle> handles;
+        handles.reserve(kRequests);
         for (std::size_t row = 0; row < kRequests; ++row) {
             handles.push_back(engine.submit(engine.prepare_tokens(prompts[row], true),
                                             reuse_options(outputs, row != disposable)));
         }
         std::vector<ninfer::GenerationResult> results;
+        results.reserve(kRequests);
         for (auto& handle : handles) { results.push_back(handle.wait()); }
         return results;
     };
