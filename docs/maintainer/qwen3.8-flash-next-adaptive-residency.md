@@ -1,61 +1,63 @@
 # Flash-Next adaptive expert residency
 
 Design for adaptive placement of the 24,576 routed-expert records of `qwen3.8-flash-next/f3-fp8-nvfp4`
-across the RTX 5090, the R9700 expert helper, host RAM and the `.ninfer` artifact on disk, in helper
-mode. It evolves the placement of the [expert-helper design](qwen3.8-flash-next-expert-helper.md)
-(§3, §11.1, §11.4) in gated stages. The helper-off configuration is unchanged: its full pinned
-store and GCLOCK cache stay as they are. This document is the design authority until the stages
-land. Each stage moves its settled contract into the expert-helper document and `AGENTS.md` (§15).
-The file is removed when every scheduled stage is merged, parked or abandoned.
+across the RTX 5090, the R9700 expert helper (or two), host RAM and the `.ninfer` artifact on disk,
+in helper mode. It evolves the placement of the [expert-helper design](qwen3.8-flash-next-expert-helper.md)
+(§3, §11.1, §11.4) in gated stages. The helper-off configuration is unchanged: its full pinned store
+and GCLOCK cache stay. This document is the design authority until the stages land. Each stage moves
+its settled contract into the expert-helper document and `AGENTS.md` (§15). The file is removed
+when every scheduled stage is merged, parked or abandoned.
 
 ## 1. Objective, priorities and recorded decisions
 
-The objective is **minimal decode and verification round time**. In unsplit rounds, a layer costs
+The objective is **minimal decode and verification round time**. For unsplit rounds, a layer costs
 
 `layer = dense_5090 + max(local_5090, exchange + remote_R9700) + join`
 
-and lane-split pipelined rounds (expert-helper §12) cost about
-`max(busy_5090, busy_R9700 + exposed_exchange)` over the round.
+For lane-split pipelined rounds (expert-helper §12), a round costs about
+`max(busy_5090, busy_R9700 + exposed_exchange)`.
 
 Priorities, in order:
 
 1. **Decode first.** Value, admission, eviction, movement and balancing optimize decode and
    verification round time. Only decode/verification lookups feed value counters.
-2. **Prefill is opportunistic.** Prefill may route to resident copies and use the class rule. It
-   never evicts an occupied slot, never starts, delays or consumes the budget of a movement, and
-   never changes durable placement. A long prefill can cost decode only what the KV contract
-   already makes it cost: the lendable copies over the extents its reservation reclaims.
+2. **Prefill is opportunistic.** From stage 2a, prefill never evicts an occupied slot (§5.2). No
+   stage lets prefill start or delay a movement, or change durable placement. A super-chunk's KV
+   reservation still reclaims lendable extents before its prefill round, because that is the KV
+   contract, not prefill admission.
 3. **Reclaim never waits on movement I/O.**
-4. **Outputs are deterministic per residency snapshot**, not across histories (§11).
+4. **Outputs are deterministic per residency snapshot and policy table**, not across histories
+   (§11).
 5. **No stage is rejected for a benefit that only appears with a later stage** (§3).
 
 User decisions, recorded:
 
 - **D1.** Experts live in host RAM only when they do not fit on the cards because of the configured
-  maximum KV. In stage 2b the RAM pool is pinned once at startup, sized from that maximum KV
-  (§7.5), and holds the coldest records. Pinning all non-helper records (about 19–20 GB) is
-  rejected. Until 2b, today's RAM tail (the records not on either card at maximum KV) already meets
-  this rule.
-- **D2.** No disk-only records. No route ever reads the disk, and no graph has a fault path.
+  maximum KV. In stage 2b the RAM pool is pinned once at startup, sized from that maximum KV (§7.5),
+  and holds the coldest records. Pinning all non-helper records (about 19–20 GB) is rejected.
+  Until 2b, today's tail store (the records on neither card at maximum KV) already meets this.
+- **D2.** No disk-only records. No route reads the disk, and no graph has a fault path.
 - **D3.** Prefill numerics may depend on residency history.
 - **D4.** An R9700 movement rate of about one record per decode round (40–50 records/s) is
   acceptable.
 - **D5.** When a stage needs direct RAM ↔ R9700 DMA (2b, 3b), the expert RAM pool is registered with
-  HIP as well as CUDA. This supersedes expert-helper §5's rule for those stages.
-- **D6.** Helper-off is unchanged. Its full pinned store stays. A helper-off RAM-saving variant is
-  outside this plan (§14).
-- **D7.** The stages are phased as §3 lays out. Stages 2a and 4a ship together, and today's mirror
-  readback stays until a disk- or RAM-sourced path for R9700-held records exists.
-- **D8.** A second R9700 is anticipated **in data shapes only**: a per-helper location bit, a
-  remote slot per helper, per-helper link and cost coefficients, and a `Side` enum in the class rule.
-  There is no multi-helper scheduler.
+  HIP as well as CUDA, superseding expert-helper §5's rule for those stages.
+- **D6.** Helper-off is unchanged (§14).
+- **D7.** The stage order is that of §3.2 (alternatives check 3). Stage 2a is a fixed weight table,
+  and stage 4a takes its decisions fixed at startup. Neither has a live feedback loop. Today's
+  mirror readback stays until DC.
+- **D8.** A second R9700 appears in data shapes only: a per-helper location bit, `remote_slot[H]`,
+  per-helper link and cost coefficients, and a `Side` enum. There is no multi-helper scheduler. The
+  decision to add a second card is taken at M, before any 2b work.
+
+The current offline placement (the compiled profile through `plan_expert_helper`) is the **initial
+placement**.
 
 ## 2. Evidence
 
 The host has an RTX 5090 (Gen5 x16), an R9700 on PCIe Gen4 x4 behind the chipset, no P2P between the
 vendors, 124 GB of RAM, and the artifact on NVMe (`O_DIRECT` single stream 5.3 GB/s). Records are F3
-1,996,800 B (22,993) and NVFP4 2,764,800 B (1,583), 50.29 GB in all
-(`ninfer/ops/moe_expert_record.h`).
+1,996,800 B (22,993) and NVFP4 2,764,800 B (1,583): 50.29 GB in all.
 
 **Offline counts mispredict live traffic.** A CPU analysis compares the held-out Half-B census
 (`out/sol/gpu-train/fable-l5-l3/runs/b-c*.counts.json`, p-less, adaptive DFlash, 800K NVFP4 KV)
@@ -68,142 +70,203 @@ against the compiled profile:
 | C8 | 57.1% | 83.5% | 57% | 0.89% |
 | C12 | 57.5% | 79.0% | 60% | 0.69% |
 
-The profile predicts 71.1% and 0.10% for these two sets. The hindsight column overfits short runs
-and is an upper bound. A placement trained on the other half of the census gains only +4.7 to +6.7
-points (fable L3). Most of the gap is therefore conversation-scale locality, and most of it sits on
-the R9700/5090 boundary, which only mirrors in lendable slots reach today. The RAM tail carries 0.7–0.9%
-of live lookups. So swaps between the RAM tail and dedicated slots alone (stage 2b) move about one
-point of coverage, not the 57 → 79–88% gap.
+The profile predicts 71.1% and 0.10%. A placement trained on the other half gains only +4.7 to
++6.7 points (fable L3), so most of the gap is conversation-scale locality on the R9700/5090
+boundary. Only mirrors in lendable slots reach that boundary today. The RAM tail carries 0.7–0.9%
+of live lookups, so tail-only swaps (2b) move about one point of coverage.
 
 **Per-lookup costs** (fable L3 proxies): 5090 from a slot 1.6–1.8 µs; R9700 4.2–4.9 µs plus the
 wire; 5090 from mapped RAM about 42 µs (2.0 MB at 47–49 GB/s inside the expert kernel).
 
-**Critical side** (baseline `d611f6fe`). In unsplit rounds the remote branch is longer: at C1 92.5
-against 56.8 µs per layer, and the 5090 waits for 14.0% of the round; at C4 257.5 against 107.8 µs,
-and the 5090 waits for 30.5%. In split rounds (C8 K3, C12 K2) the 5090 waits only 7.2% and 7.1% and
-is about 93% busy. There, a mapped tail read costs about 40 µs on the critical card, and a mirror
-saves almost nothing, because it moves work from the R9700, which has slack, onto the critical 5090.
-The 5090's value function (`flex_tail_weight`, which falls to 1 at C8) therefore underprices tail
-records by about 20× in split classes. Stage 2a fixes that.
+**Critical side** (baseline `d611f6fe`):
 
-**Prefill** (`out/sol/gpu-train/prefill-mirror/phase-a.md`): the R9700 is the bottleneck, and the
-5090 waits for about 17.5% of a 16K prefill. Running resident copies locally projects +2.45–3.53%
-at 16K–64K with the current DMA.
+- Unsplit C1: remote branch 92.5 µs per layer against 56.8 µs local; the 5090 waits for 14.0% of the
+  round.
+- Unsplit C4: 257.5 against 107.8 µs; the 5090 waits for 30.5% of the round.
+- Split C8 K3 and C12 K2: the 5090 waits only 7.2% and 7.1% and is about 93% busy.
 
-**Second R9700.** Two banks hold about 66 GB, more than the 50.3 GB of all records. The helper-on
-RAM residue would become 0, durable copies on both cards free, and balancing across three sides the
-lever. If the second card takes 5090 lanes (Gen5 x8), mapped reads and refills cost twice as much,
-which raises the value of stage 2a.
+In split classes a mapped tail read costs about 40 µs on the critical card, and a mirror saves
+almost nothing, because it moves work from the R9700, which has slack, onto the critical 5090.
+`flex_tail_weight` falls to 1 at C8, so it underprices tail records there. In unsplit classes
+(C1–C4) today's weights already favor mirrors correctly: one 42 µs mapped read exceeds the about
+35 µs per-layer local slack at C1, which a linear criticality weight would misprice.
+
+**Prefill** (`out/sol/gpu-train/prefill-mirror/phase-a.md`): the R9700 is the bottleneck and the 5090
+waits for about 17.5% of a 16K prefill. Running resident copies locally projects +2.45–3.53% at
+16K–64K with the current DMA.
+
+**Second R9700.** Two banks hold about 66 GB, more than the 50.3 GB of all records. With two
+helpers the helper-on tail is therefore 0. Stage 2a, stage 2b and probe 2 then lose their purpose.
+Durable copies on both cards become free, and balancing across three sides (4a + 4b) becomes the
+lever. A Gen5 x8 5090 link would double the cost of any remaining mapped read or refill, but with no
+tail there are none. So the second-card decision comes at M, before 2b, and DC is not moved earlier.
 
 ## 3. Stages, dependencies and gate classes
 
 ### 3.1 Gate classes
 
-- **Enabling (E).** Infrastructure that a later stage needs. It is gated on correctness and on **no
-  decode regression beyond noise** (|Δ| ≤ 0.5% in every fixed-work cell, §13), never on a speed
-  gain.
+- **Enabling (E).** Gated on correctness and on **no decode regression beyond noise**: per cell
+  |Δ| ≤ 0.5%, the same threshold for overhead (§13). Never gated on a speed gain.
 - **Benefit (B).** Gated on measured speed at the stage's claimed scope.
-- **Stacked (S).** When a stage's gain needs a later stage, the two are built as stacked branches,
-  and the pair is measured and gated **together**. The earlier stage merges only with or after the
-  later one, or alone as enabling under the no-regression gate.
+- **Stacked (S).** When a stage's gain needs a later stage, they are built as stacked branches and
+  measured and gated **together**. The earlier stage merges only with or after the later one, or
+  alone under the E gate.
+- **Parked pending hardware (P).** The gain needs hardware that is absent (a second R9700). The
+  stage may merge under the E gate; its benefit gate runs when the hardware exists.
 
-**End-state check for every benefit gate.** Before a benefit stage is rejected, the phase-1 timing
-model (§12.2) predicts its marginal gain in the end state, with every later scheduled stage
-enabled. If the predicted marginal gain there is at least 1%, the stage is **parked** on its
-branch, stacked with the stage that unlocks it, and not abandoned.
+**Parking rule.** A benefit stage that misses its gate is parked with its stacked partner, not
+abandoned, when stage 1b's model gives its end-state marginal gain an uncertainty interval that
+includes 1% or more (§4.2).
 
-### 3.2 Dependency graph
+### 3.2 Order and dependency graph
 
 ```text
-1  timing export + contention probes  (E)
-├── 2a criticality-weighted flex value ─┐
-├── 4a per-shape-class rule ────────────┴─ one deliverable (B)
-│      └── 4b per-layer balancer (B; needs 4a's measured residual slack)
-├── 3a restart-time bank refresh  (B, small; no runtime state)
-├── M  leftover high-fill tail-read measurement after 2a+4a+3a  (decision, not a stage)
-│      └── 2b unified 5090 pool + swaps + adaptive RAM pool  (B, triggered by M)
-├── DC disk/RAM-sourced copy path for R9700-held records  (E)
-│      └── 3b adaptive R9700 bank  (B)            [stacked with DC]
-│      └── mirror readback removal                [only after DC]
-└── X  second-helper data shapes  (E; folded into 1, 2a/4a, 2b, DC as they land)
+2a  fixed per-class flex weight table           (B; buildable before or alongside 1; uses the
+    + prefill empty-slot-only admission                existing fixed-work lanes-trace timing)
+1   device-local timing, counters, probes 1-2   (E)
+└── 1b  route dump + CPU replay model           (E; own validation gate)
+    ├── 4a  startup-fixed per-class Side table  (E now; B together with 4b at H = 2: P)
+    ├── 3a  restart-time bank refresh           (B, small)
+    ├── TS  copy-engine tail staging            (B; only if probe 2 shows SM stalls)
+    └── M   leftover high-fill tail reads + second-card decision   (decision point)
+        ├── one helper:  2b unified pool/swaps  (B, triggered)  ──┐
+        │                 DC disk/RAM-sourced copies (E)         ├─ stack 2b → 3b → DC
+        │                 3b adaptive R9700 bank (B)           ──┘
+        └── two helpers: 4b balancer over three sides (B, with 4a)
+X   second-helper data shapes: folded into 1, 4a, 2b and DC as they land   (E)
 ```
 
 ### 3.3 Stage table
 
-| Stage | Class | Needs | Stacked pair and why | Gate (§13) |
+| Stage | Class | Needs | Stacked partner | Gate (§13) |
 |---|---|---|---|---|
-| 1 | E | — | — | correctness; ≤ 0.3% overhead |
-| X | E | 1 | — | no regression; tests over H = 1 and H = 2 shapes (H = 2 CPU-only) |
-| 2a + 4a | B | 1 | 2a raises tail value in split classes, which pays only where 4a stops running mirrors locally | speed, C8/C12 high fill |
-| 3a | B | 1 | — | live-coverage gain and no speed regression |
-| 2b | B or S | 1, M | **2b + 3b**: 2b gains on the R9700/5090 boundary only when R9700 membership adapts. **2b + second helper**: a second bank removes the residue, and 2b's unified pool then serves durable copies on both cards. | alone: C8/C12 high fill; stacked: the pair's gain |
-| DC | E | 1 | **DC + 3b**: 3b moves R9700 records without the x4 link only through DC. **DC + mirror removal**: removing the readback without DC would regress coverage. | no regression; per-path checksums |
-| 3b | B / S | DC, 2b's directory | **3b + DC** (above) | pair: C1/C4 and high fill C8/C12 |
-| 4b | B | 4a | **4b + 2b/3b**: more records on both cards, more to balance | ≥ +1% over 4a in a class |
+| 2a | B | fixed-work timing (exists) | — | high-fill C8/C12 |
+| 1 | E | — | — | correctness, overhead ≤ 0.5% |
+| 1b | E | 1 | — | reproduces measured deltas (§4.2) |
+| 4a | E / P | 1, 1b | **4b at H = 2** (the `Side` lever pays with three sides) | E now; B with 4b on two helpers |
+| 3a | B | 1 | — | coverage + no regression |
+| TS | B | probe 2 evidence | — | C8/C12 |
+| 2b | B / S | M (one helper) | **2b → 3b → DC**: 2b's gain on the R9700/5090 boundary needs adaptive R9700 membership (3b), which needs x4-free sourcing (DC). **2b with two helpers** is parked pending hardware (its purpose largely disappears with zero tail). | alone: C8/C12 high fill; stacked: the triple's gain |
+| DC | E | 1 | **DC + mirror-readback removal** (removing the readback without DC regresses coverage) | E; mirror hit rate within 1 point |
+| 3b | B / S | DC, 2b's directory | 2b → 3b → DC triple | the triple |
+| 4b | B / P | 4a | 4a at H = 2 | ≥ +1% over 4a in a class; H = 2 parked pending hardware |
+| X | E | — | — | shapes at H = 1 (GPU) and H = 2 (CPU oracle) |
 
-**Parking rule.** A benefit stage that misses its gate is parked when §12.2's end-state model
-predicts it pays at least 1% with its stacked partner. Each parked stage names that partner.
+## 4. Stages 1 and 1b (enabling)
 
-## 4. Stage 1: timing export and probes (enabling)
+### 4.1 Stage 1: timing, counters and probes
 
-The implementation is being built on branch `flash-next-residency-p1`.
+Being built on `flash-next-residency-p1`.
 
-- **Device-local timestamps**, stored by existing kernels into per-layer rings:
-  - `%globaltimer` on CUDA: publish end, acquire start, acquire end, local expert end.
-  - `s_memrealtime` on gfx1201: import acquired, expert start, expert end.
+- **Device-local timestamps** stored by existing kernels into per-layer rings. On CUDA
+  (`%globaltimer`): publish end, acquire start, acquire end, local expert end. On gfx1201
+  (`s_memrealtime`): import acquired, expert start, expert end. Durations come only from one
+  device. One round in eight is copied asynchronously, about 9 KB.
+- **Validation as per-round sums over named spans:** Σ layers of acquire wait, local experts, import
+  wait and HIP experts per round, against CUDA/HIP event-timed round spans. Agreement within 5% per
+  round sum; per-layer values are not gated, because globaltimer granularity is too coarse.
+- **Counters per layer and round:** mapped tail reads (count and bytes); resident-local, mirrored-local
+  and remote routes; extra packet tokens (compact tokens present only because of remote routes);
+  bytes per link per round (x4 mailbox, x4 movement, Gen5 mapped reads, Gen5 copies, NVMe). Per-link
+  bytes let costs rescale to a different link, such as a Gen5 x8 5090.
+- **Probe 1:** Gen5 refill against the mailbox import gap and acquire latency at C1 and C8, with no
+  concurrent copy, one 2 MB H2D, and 4 × 2 MB.
+- **Probe 2:** mapped-read SM stalls. The 5090 local-expert time against mapped bytes per round is
+  swept with a **controlled knob**: a diagnostic `ProgramOptions::flex_slot_cap` that bounds held flex
+  slots, which sets the tail-read count.
+- **Coefficients file:** per-class JSON (costs, waits, per-link bytes), written by `lanes-trace`. It
+  is the only input of 4a's table and of 1b.
+- **Gate (E):** span sums within 5%; CUDA memcheck; overhead ≤ 0.5% per cell.
 
-  Durations are formed only within one device. One round in eight is copied asynchronously
-  (about 9 KB). The host derives per shape class (`rows`, `width`, split, and later the helper
-  count) EWMA, p50 and p90 of the 5090 acquire wait (κR, the R9700 critical), the R9700 import wait
-  (κ5, the 5090 critical), local and remote busy time, and job and token counts.
-- **Fixed-work tool:** the teacher-forced `lanes-trace` round timing is merged into this branch.
-- **Probe 1, Gen5 contention:** mailbox import gap and acquire latency at C1 and C8, with and without
-  a concurrent 2 MB H2D refill and a burst of 4 × 2 MB.
-- **Probe 2, mapped-read SM stall:** 5090 local-expert time against mapped bytes per round at high
-  fill, to see whether in-kernel tail reads hold SMs waiting on PCIe.
-- **Coefficients file:** JSON per shape class, read by the parity tool for Frozen runs (§11).
-- **Gate:** timestamps ordered; durations within 5% of event timing; CUDA memcheck; overhead ≤ 0.3%
-  in all eight cells.
+### 4.2 Stage 1b: end-state model
 
-## 5. Stage 2a + 4a: criticality-weighted value and the shape-class rule (benefit)
+- **Route dump:** per round, its shape class, the weight W and class decisions in force, routed
+  experts per layer and packet, and the residency events at its boundary. It comes from the parity
+  tool under fixed-work teacher forcing.
+- **CPU replay** (extends `tools/parity/qwen3_8_flash_next/replay_cache.py`): it runs the
+  admit/refill/residency policy of a given stage set. Per layer it uses the coefficients file's
+  per-class costs: for unsplit classes `dense + max(local, exchange + remote) + join`, for split
+  classes the busy-time form.
+- **Validation on measured deltas, not absolute time:** the model must reproduce known A/B deltas
+  with stated intervals:
+  - split at rows ≥ 5: −0.81 ms at C5 and −0.93 ms at C6 (fixed-work);
+  - mirrors against the base: −12.3% C8 4K;
+  - high fill +2.1%.
 
-There is no new residency state. Today's P/H/T placement, mirrors and mirror readback stay.
+  The gate is that every measured delta lies inside the model's interval and the intervals are no
+  wider than ±0.3 ms or ±30%. It also reports a 2a delta once 2a is measured.
+- **Use:** for each benefit gate, the stage's predicted marginal gain on the current base and in the
+  end state (every later scheduled stage; H = 2 where marked P), each with its interval. A stage is
+  parked, not abandoned, when the end-state interval includes 1%.
 
-**2a.** `flex_tail_weight(rows)` is replaced by a per-shape-class weight from phase-1 timing:
+## 5. Stage 2a: fixed per-class weight table, prefill empty-slot admission (benefit)
 
-`W_class = clamp(κ5·c_map / max(ε, net mirror saving), 1, kMoeCacheMaxPrimaryWeight)`
+### 5.1 Weight table
 
-The net mirror saving is `κR·cR − κ5·c5` when the class runs mirrors locally, and 0 when 4a routes
-them to the R9700. Refill uses the weight of the latest settled round's class. Demand admission
-reads the weight of its graph's class from a device word, so it updates without recapture; this is
-a small Op contract change (`primary_weight` passed by device pointer). The mirror value folds in the
-share of recent rounds in classes that run mirrors locally. Mirrors that never run locally lose to
-tail records.
+No live κ and no new residency state; mirrors and the readback stay. A round's class is (`rows`,
+`width`, `HelperRoundSplit`), with `HelperRoundSplit` from `ExpertHelper::round_split`. The table:
 
-**4a.** A device struct holds one `Side` decision per shape class for a dual-resident route (the
-helper holds it and a mirror is resident): `Primary` or `Helper(h)`. The defaults equal today's
-behavior (`Primary`). Phase-1 timing sets `Helper(0)` for classes where the R9700 import wait
-exceeds the mirrored routes' remote cost, typically split C8–C12, and keeps `Primary` where the
-5090 waits (C1–C4). The partition reads one word per layer. The decision is per class and
-deterministic. Split rounds use one class decision for both halves, so the combined local call keeps
-its single mask. A prefill class may also choose `Primary` for mirrored routes (phase A's
-+2.45–3.53%), merged only if decode is unchanged.
+| Class | `W_class` |
+|---|---|
+| `Halves` (pipelined split rounds) | `kMoeCacheMaxPrimaryWeight` (1024) |
+| `Whole`, including eager verification with `RoundSchedule::Whole` | `flex_tail_weight(rows)`, today's value (10 at C1, 6 at C4) |
 
-**Size:** about 400–600 LOC including tests. **Expected:** C1 0–0.5%, C4 0–1%, high-fill C8/C12
-+1–4%.
+C1 and C4 pricing is therefore unchanged, which resolves the mispricing risk of a linear
+criticality weight. Any refinement of the split entry is derived **offline** from the coefficients
+file and compiled in, never fed back live.
 
-## 6. Stage 3a: restart-time bank refresh (benefit, small)
+- **Demand admission:** the weight is fixed by the graph shape, as today, since class = shape. No
+  device word is needed, and the host range check stays where it is.
+- **Refill:** W = the round-share-weighted mean of `W_class` over the last 64 settled decode rounds,
+  integer, clamped to [1, 1024]. Adaptive K and split/unsplit alternation therefore do not flip it
+  per round.
+- **Warm start** (`plan_warm_flex`): the class of the configured lanes at the startup draft ceiling.
 
-`--expert-route-profile` output accumulated across sessions feeds `generate_expert_helper_profile.py`
-(offline, explicit input, rebuild). Startup placement then reflects the durable shift. There is no
-runtime state. **Expected:** about +5 points of live local coverage (fable L3: +4.7 to +6.7 points),
-0–1% round time. **Gate:** coverage gain in a held-out census, and no speed regression.
+### 5.2 Prefill admission
+
+Today prefill admits with `EveryMiss` (its rows are below 2) and may evict lendable occupants, mirrors
+included, under the weighted comparison. Stage 2a adds `MoeCacheAdmission::EmptyOnly`: prefill
+fills only empty slots and counts nothing. KV reservations at super-chunk boundaries still reclaim
+extents before the prefill round. That is the KV contract and is unchanged; refill restores the
+lost copies once extents return.
+
+**Size:** about 80–150 LOC plus the Op's `EmptyOnly` mode and its oracle case. **Expected:** +1–3% at
+high-fill C8/C12, 0% at C1/C4. Prefill tok/s may fall slightly where tail records were admitted
+mid-prefill; it is reported, and decode-after-prefill is the gate.
+
+## 6. Stage 4a: startup-fixed per-class Side table (enabling; parked pending hardware)
+
+A device struct holds one `Side` per class: `Primary` or `Helper(h)`. It decides where a route goes
+whose record is resident on the 5090 and on helper h. The struct is written once at startup from the
+coefficients file and never changed while serving, so it has no decision loop. The default is
+`Primary` everywhere, today's behavior. The partition reads one word per layer for the round's class
+(indexed by the class id fixed at capture). Split rounds use one decision for both halves, so the
+combined local call keeps a single mask.
+
+At H = 1, a file may set `Helper(0)` for split classes, worth 0–1% at C8/C12. The value is
+enabling: the `Side` lever for a second card. **Gate:** E with the default table and with the file's
+table. The benefit gate runs on 4a + 4b at H = 2 (P). **Size:** about 250–400 LOC.
+
+## 6a. Stage 3a: restart-time bank refresh (benefit, small)
+
+Accumulated `--expert-route-profile` output feeds `generate_expert_helper_profile.py` (offline,
+explicit input, rebuild), so startup placement reflects the durable shift. There is no runtime
+state. **Expected:** about +5 points of live local coverage, 0–1% round time. **Gate:** coverage
+gain ≥ 3 points on a held-out census, and E on speed.
+
+## 6b. Stage TS: copy-engine tail staging (benefit, conditional)
+
+Only if probe 2 shows the 5090's SMs stalling on mapped reads. During the split overlap, the copy
+engine stages the next layer's routed tail records into a small slot ring, so the expert kernel
+reads them from VRAM. The numerics are unchanged, since the bytes are the same.
+**Expected:** 0.5–2% at C8/C12. **Gate:** B at C8/C12, E elsewhere.
 
 ## 7. Stage 2b: unified 5090 pool, swaps and adaptive RAM pool (benefit, triggered)
 
-**Trigger (measurement M):** after 2a, 4a and 3a, high-fill C8/C12 still show more than 5 mapped tail
-reads per round, or the end-state model gives 2b at least 1% with its stacked partner. **Expected
-over 2a:** helper-on 0–2%.
+**Trigger (decision point M, one helper only):** after 2a, 4a and 3a, high-fill C8/C12 still show
+more than 5 mapped tail reads per round, or stage 1b's model gives the 2b → 3b → DC triple an
+interval that includes 1%. With a second helper the tail is 0 and 2b is parked pending hardware.
+**Expected over 2a:** 0–2%.
 
 ### 7.1 Locations and coverage
 
@@ -347,7 +410,7 @@ membership. With two helpers (about 66 GB of banks), every row's RAM pool is 0 +
 ### 7.6 Churn and value
 
 - **Fast layer** (all 5090 slots): TinyLFU counts from decode lookups (halving about every 0.7 s at
-  C8), valued with stage 2a's class weights.
+  C8), valued with stage 2a's class table.
 - **Swap deadband:** ×1.25 plus one count unit.
 - **Ping-pong guard:** 5 s per (record, slot kind).
 - **λ** (host EWMA of decode lookups per second, half-life 10 minutes of wall time, refreshed every
@@ -364,7 +427,7 @@ source, are counted as a typed `ExpertMoveError` in diagnostics, and after three
 disable disk sourcing for the Program; the readback stays as the source while it exists. DC is an
 enabling stage.
 
-## 9. Stage 3b: adaptive R9700 bank (benefit, stacked with DC)
+## 9. Stage 3b: adaptive R9700 bank (benefit, stacked 2b → 3b → DC)
 
 - The bank becomes slot pools with per-layer tables rewritten between rounds. The HIP graph reads
   them on the device, so it needs no recapture.
@@ -373,18 +436,19 @@ enabling stage.
 - Removing a remote copy: `drop_remote(h)` at a boundary; rounds are serialized and joined, so the
   slot is reusable after the feedback.
 - Durable duals stay at `D_max = 0` unless 4b wants them.
-- **Gate:** the end-state model must project ≥ 1% at C1/C4, or at high fill, for the 3b + DC pair.
-  Speed gate on the pair.
+- **Gate:** measured on the 2b → 3b → DC triple. Stage 1b's model must give the triple an interval
+  that includes ≥ 1% at C1/C4 or at high fill before the build starts.
 - **Expected:** 0–1% at low fill, 1–3% at high fill.
 
 ## 10. Stage 4b: per-layer balancer (benefit)
 
-Built only if 4a leaves at least 3% exposed wait in some class. It is a deterministic LPT greedy in
+With one helper, 4b is built only if 4a leaves at least 3% exposed wait in some class. With two
+helpers it is the main lever, gated with 4a at H = 2. It is a deterministic LPT greedy in
 one CTA over dual-resident experts, using per-side linear costs `a + b·n_e`, a wire cost per new
 compact token and per-class offsets, all integer nanoseconds. Budget: at most 2 µs per layer. Split
 rounds get per-half masks: the combined local call takes two masks and the half boundary, and the
 second half's admission protects the union of both halves' local routed sets. A CPU oracle covers
-per-half masks. With H = 2, the `Side` enum is ternary, but no three-way scheduler is built.
+per-half masks. At H = 2, `Side` has three values, and the greedy assigns each dual-resident expert among the sides that hold it; this is not a general multi-helper scheduler.
 **Expected:** 0–2% over 4a.
 
 ## 11. Numerics, determinism and Frozen
@@ -393,97 +457,96 @@ per-half masks. With H = 2, the `Side` enum is ternary, but no three-way schedul
 - Moving a route between cards changes the partial it joins and the qualified profile that computes
   it.
 - **Contract:** a round's outputs are a pure function of its inputs, the residency snapshot at its
-  start and the device policy structs (class weights and decisions). Graph and eager from one
-  snapshot are bit-identical. Helper output, prefill included (D3), can depend on prior requests.
-  Helper-on results are judged against CUDA-only with expert-helper §8's valid-route envelope.
-- **Frozen** (`ProgramOptions::expert_residency`; parity tool and tests only): coefficients and class
-  decisions from startup defaults or the phase-1 coefficients file, no λ updates and no boundary
-  moves.
+  start, the compiled 2a table and the startup 4a table. Graph and eager execution from one snapshot
+  are bit-identical. Helper output, prefill included (D3), can depend on prior requests. Helper-on
+  results are judged against CUDA-only with expert-helper §8's valid-route envelope.
+- **Frozen** (`ProgramOptions::expert_residency`; parity tool and tests only, from 2b): no λ updates
+  and no boundary moves. The 2a and 4a tables are fixed anyway.
   - Frozen reproduces a run only with `--kv-idle-timeout 0`, a fixed request sequence and arrival
-    order, and the same startup placement and KV configuration (M-4). Demand admission and KV
-    reclaim then evolve identically.
-  - Frozen is **not used for speed A/Bs**, because it is unrepresentative. Speed uses the product
-    mode under fixed-work teacher forcing.
-- The Engine test that holds a repeated request to its solo first token runs under Frozen.
-- **Prefill rounds use a fixed residency.** The directory does not change during a prefill round:
-  no movement, `join_refill` before the round, no reclaim inside it, and only empty-slot fills.
+    order, and the same startup placement, KV configuration and coefficients file.
+  - It is **not used for speed A/Bs**. Speed uses the product mode under fixed-work teacher forcing.
+- **Prefill rounds use a fixed residency.** From 2a, prefill admits only into empty slots. From 2b,
+  nothing moves during a prefill round, and `join_refill` precedes it.
 
-## 12. Observability and the end-state model
+## 12. Observability
 
-### 12.1 Counters
-
-- Phase-1 per-class timing in `lanes-trace` JSON.
-- A destruction line `expert-residency`: records and bytes per location; lookups executed as 5090
-  slot, 5090 mapped and R9700; class decisions; swaps, refills, write-backs, disk reads and
-  failures; deadband rejections; churn; live local coverage; RAM pool high-water mark.
+- Stage-1 per-class timing, per-layer counters and per-link bytes in `lanes-trace` JSON and in the
+  coefficients file.
+- The route dump of stage 1b.
+- A destruction line `expert-residency`:
+  - records and bytes per location;
+  - lookups executed as 5090 slot, 5090 mapped and R9700;
+  - class weight and `Side` in force;
+  - refills, swaps, write-backs, disk reads and failures;
+  - deadband rejections, churn, live local coverage and the RAM pool high-water mark.
 - `--expert-route-profile` schema v2 with the executed-location split.
-
-### 12.2 End-state model (the sanity check of every benefit gate)
-
-A CPU replay over a recorded route trace (a route dump of the qualification workload) runs the cache,
-refill and residency policy of a given stage set. For each layer it uses phase-1 per-class costs: for
-unsplit classes `dense + max(local, exchange + remote) + join`, and for split classes the busy-time
-form. Both cards use device-local durations only. Validation: it must reproduce the measured
-fixed-work round time of the current build within 5% in each cell. For each benefit gate it reports:
-
-1. the stage's predicted marginal gain on the current base;
-2. its predicted marginal gain in the end state (every later scheduled stage enabled, plus H = 2
-   for 2b);
-3. the stacked partner whose presence changes (2) most.
-
-A stage whose measured gain misses its gate but whose (2) is at least 1% is parked with that
-partner (§3.1).
 
 ## 13. Qualification
 
-Every stage runs:
-- the review-before-GPU rule, with NVFP4 KV and both GPU locks;
-- at most 2 h of GPU per stage;
-- **decode fixed-work round time** at C1/C4/C8/C12 under low fill (4K prompts on 1M KV) and high fill
-  (8 × 100K prompts on 1M KV, about 1,008 lendable slots), two alternating pairs.
+**Common rules:**
+- Review before GPU work, NVFP4 KV, both GPU locks, at most 2 h of GPU per stage.
+- **Decode fixed-work round time** at C1/C4/C8/C12 under low fill (4K prompts on 1M KV) and high fill
+  (8 × 100K prompts on 1M KV, about 1,008 lendable slots), two alternating pairs. Noise and the
+  E-gate threshold are |Δ| ≤ 0.5% per cell.
+- Stages that reach prefill (2a, 4a if its file sets a prefill class, 2b) also measure decode before
+  and after a 128K prefill on another lane, against a control with the same reservation and no
+  prefill compute.
 
-Stages that reach prefill also measure decode before and after a 128K prefill on another lane,
-against a control with the same reservation and no prefill compute. Noise means |Δ| ≤ 0.5%.
-
-| Stage | Class | Correctness | Speed gate | End-state check |
+| Stage | Class | Correctness | Speed gate | End-state check (1b) |
 |---|---|---|---|---|
-| 1 | E | timestamps ordered; ±5% against events; memcheck | overhead ≤ 0.3% | — |
-| X | E | shape tests at H = 1 (GPU) and H = 2 (CPU oracle only) | no regression | — |
-| 2a + 4a | B | refill/admit CPU model with class weights, exact on recorded routes; partition oracle for class decisions; graph replay; decode-forced KL panel within the envelope; `pipeline-check` | high-fill C8 or C12 ≥ +1%, no cell worse than −0.5%; decode after 128K prefill unchanged; prefill class change kept only if decode unchanged and prefill ≥ +2% | model with 2b and 3b |
-| 3a | B | placement oracle; held-out census coverage | coverage ≥ +3 points; no regression | model with 3b |
-| 2b | B/S | exact CPU model of admit/refill/swap; directory invariant checker after every boundary; reuse-fence poison-pattern test (CUDA and HIP slots); swap-ordering test; startup fixed-point oracle; memcheck and racecheck (CUDA-only tests) | alone: high-fill C8/C12 ≥ +1% over 2a+4a; stacked: the pair ≥ +1%; no cell worse than −0.5% | model with 3b and H = 2 |
-| DC | E | per-path destination checksums; disk fault injection keeps (C) | no regression; mirror hit rate within 1 point of the readback | — |
-| 3b + DC | B/S | epoch poison test; HIP deadline poisons; teardown with moves in flight; C1 mailbox gap ≤ 40 µs added | movement on vs off ≤ 1% loss; pair ≥ +1% in a C1/C4 or high-fill cell | model with 4b |
-| 4b | B | balancer oracle (per-half masks, union protection); two-mask partial against FP64; ≤ 2 µs/layer microbenchmark | ≥ +1% over 4a in that class | — |
+| 2a | B | refill/admit CPU model with the class table, exact on recorded routes; `EmptyOnly` oracle case; graph replay; `pipeline-check` | high-fill C8 or C12 ≥ +1%; no cell worse than −0.5%; decode after 128K prefill within 0.5% of control | with 4a and 2b; uses the fixed-work A/B until 1b exists |
+| 1 | E | span sums within 5%; memcheck | overhead ≤ 0.5% | — |
+| 1b | E | measured deltas inside the model's intervals; intervals ≤ ±0.3 ms or ±30% | — | — |
+| 4a | E / P | partition oracle for class decisions; graph replay; decode-forced KL panel with a file table | E with the default and the file table | 4a + 4b at H = 2 |
+| 3a | B | placement oracle; held-out coverage | coverage ≥ +3 points; E on speed | with 3b |
+| TS | B | staged bytes equal mapped bytes (exact); memcheck/racecheck | C8/C12 ≥ +0.5%; E elsewhere | — |
+| 2b | B / S | exact CPU model of admit/refill/swap; directory invariant checker after every boundary; reuse-fence poison tests (CUDA and HIP); swap ordering; startup fixed point | alone: high-fill C8/C12 ≥ +1% over the base; stacked: the 2b → 3b → DC triple ≥ +1%; no cell worse than −0.5% | triple; H = 2 (P) |
+| DC | E | per-path destination checksums; disk fault injection keeps (C) | E; mirror hit rate within 1 point of the readback | — |
+| 3b | B / S | epoch poison test; HIP deadline poisons; teardown with moves in flight; C1 mailbox gap ≤ 40 µs added | movement on vs off ≤ 1% loss; triple ≥ +1% in a C1/C4 or high-fill cell | with 4b |
+| 4b | B / P | balancer oracle (per-half masks, union protection); two-mask partial against FP64; ≤ 2 µs/layer microbenchmark | ≥ +1% over 4a in that class; at H = 2 the 4a + 4b benefit gate | — |
+| X | E | shape tests at H = 1 (GPU) and H = 2 (CPU oracle) | E | — |
 
 Lifecycle checks run once on the last merged stage: continuations, disposable turns, interrupted
 prefill, cancellation and the needle battery.
+
+**Expected gains** (bounds, not measurements):
+
+| Stage | Expected decode gain |
+|---|---|
+| 2a | +1–3% at high-fill C8/C12, 0% at C1/C4 |
+| 4a alone | 0–1% at C8/C12 |
+| 3a | 0–1% |
+| TS (conditional) | 0.5–2% at C8/C12 |
+| 2b over 2a | 0–2% |
+| 3b | 1–3% at high fill |
+| 4b | 0–2% over 4a; the main lever at H = 2 |
 
 ## 14. Rejected or out-of-plan alternatives
 
 - **Disk-only records** (D2).
 - **Pinning all non-helper records** (D1).
-- **Helper-off phase 2** (D6). Helper-off would trade GCLOCK reach for about 13–25 GB of RAM, which
-  is a RAM saving, not a speed gain, and would freeze dedicated sole copies. Revisit only as its own
-  RAM stage.
+- **Helper-off changes** (D6). Helper-off would trade GCLOCK reach for 13–25 GB of RAM, and would
+  freeze dedicated sole copies.
+- **Live κ in 2a, or online 4a flipping:** both feed back on their own measurement, which makes
+  them unstable.
+- **Moving DC earlier.**
 - **Durable copies on both cards by default:** `D_max = 0` until 4b.
 - **x4-sourced bulk moves while decode runs.**
 - **Layer-parallel splits, request partitioning, R9700 drafter/GDN/attention, replicas,
-  drafter-predicted prefetch, lower-precision cold experts** (alternatives review).
+  drafter-predicted prefetch, lower-precision cold experts.**
 
 ## 15. Contract changes per stage (AGENTS.md)
 
-- **2a + 4a:**
+- **2a:**
   - "a tail record's live count is weighted 10 at one active request, falling linearly to 1 at
-    eight or more, a mirror's is not" → "a tail record's live count is weighted by the measured
-    per-shape-class cost of a mapped read on the critical card relative to a mirror's net saving"
-  - "A decode/verification route whose record is resident on the primary, mirrors included, runs
-    there; the helper keeps every master copy." → "A decode/verification route runs on the primary
-    when its record is resident only there; a mirrored route runs on the side that the device-read
-    per-shape-class rule selects; the helper keeps every master copy."
-  - If the prefill class change merges: "Prefill keeps the static split and streams no windows:" →
-    "Prefill keeps the residency fixed for its round, uses the class rule for mirrored routes, and
-    streams no windows:"
+    eight or more, a mirror's is not" → "a tail record's live count is weighted by a compiled
+    per-shape-class table (today's 10-to-1 interpolation for unsplit rounds, the maximum weight for
+    pipelined rounds); a mirror's is not"
+  - Add "Prefill admits only into empty expert slots."
+- **4a:** "A decode/verification route whose record is resident on the primary, mirrors included,
+  runs there; the helper keeps every master copy." → "A decode/verification route whose record is
+  resident only on the primary runs there; a mirrored route runs on the side that a startup-fixed
+  per-shape-class table selects (primary by default); the helper keeps every master copy."
 - **3a:** "Compiled routing counts are placement policy, not artifact metadata or continuation
   state." → append "; they are regenerated from accumulated route profiles and set only the initial
   placement."
@@ -492,9 +555,8 @@ prefill, cancellation and the needle battery.
     record keeps at least one durable runnable copy in a primary dedicated slot, a helper bank slot
     or a startup-pinned RAM pool sized from the configured maximum KV; KV-lent copies are always
     duplicates."
-  - The flex-class and demand sentences are replaced accordingly. "(admittable F3 records beyond the
-    fixed F3 slots, in whole extents)" → "(RAM-only records worth a lendable slot, in whole
-    extents)".
+  - "(admittable F3 records beyond the fixed F3 slots, in whole extents)" → "(RAM-only records worth
+    a lendable slot, in whole extents)"
 - **DC:** "mirror refills from the helper bank use one pinned record of staging" → "mirror refills
   read the artifact through a four-entry staging ring".
 - **3b:** "for static expert ownership in decode, verification and prefill" → "for adaptive expert
@@ -506,16 +568,14 @@ The expert-helper document, `paged-kv-cache.md` §5 and `docs/cli.md` change wit
 ## 16. Risks and open questions
 
 **Risks**
-- Class-weight noise. Mitigations: per-class EWMA, clamps, defaults equal to today's behavior.
-- Gen5 swap or refill traffic against mapped reads and C1 mailbox latency. Phase-1 probe 1 decides
-  the chunk size and the rates.
-- A large pinned residue at extreme KV (auto C8 × 256K: about 16.7 GB) is pinned whether or not KV
-  fills (D1).
-- The end-state model can be wrong. It must reproduce the measured rounds within 5% before any
-  gate uses it.
+- Gen5 traffic (refill, swaps, TS staging) against mapped reads and C1 mailbox latency. Probe 1
+  sets the chunk sizes and rates.
+- The 1b model may fail validation. Benefit gates then use measured A/Bs only, and no stage is
+  parked on model evidence.
+- A large pinned residue at extreme KV in 2b (auto C8 × 256K: about 16.7 GB), pinned whether or not
+  KV fills (D1).
 
 **Open questions**
 1. `D_max` after 4b: keep 0, or allow about 256 durable copies on both cards (about 0.5 GB of RAM)?
 2. Should the per-lane VRAM term in §7.5 be measured at C1/C12 before 2b?
-3. Second helper: should X include the H = 2 GPU test harness now (needs the hardware), or only the
-   CPU shape tests?
+3. Should X include an H = 2 GPU harness now, or only CPU shape tests?
