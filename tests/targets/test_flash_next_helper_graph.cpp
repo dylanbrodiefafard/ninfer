@@ -21,9 +21,9 @@ using namespace ninfer;
 using namespace ninfer::targets::qwen3_8_flash_next;
 
 namespace {
-static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 6, 4));
-static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 7, 2));
-static_assert(helper_round_pipelined(HelperPipeline::Enabled, 7, 3));
+static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 4, 4));
+static_assert(helper_round_pipelined(HelperPipeline::Enabled, 5, 3));
+static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 5, 2));
 static_assert(helper_round_pipelined(HelperPipeline::Enabled, 12, 4));
 static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 7, 7));
 static_assert(!helper_round_pipelined(HelperPipeline::Disabled, 7, 3));

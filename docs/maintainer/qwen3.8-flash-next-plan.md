@@ -929,7 +929,7 @@ One per-layer slot per round packet (a pipelined round's two lane halves use
 one ring each), the prequeued HIP graph per round shape (48 layer programs, or 96 for a pipelined
 round: [expert-helper §12](qwen3.8-flash-next-expert-helper.md#12-lane-split-pipelining-of-decode-and-verification-rounds))
 and the fused BF16-response join remain the single verify design; prefill keeps its ring. The helper
-pipelines only rounds with at least seven active rows, verify width `W >= 3` (`K >= 2`), and
+pipelines only rounds with at least five active rows, verify width `W >= 3` (`K >= 2`), and
 `T = rows × W <= 48`. With the K3 ceiling the maximum round width remains T48 (C12).
 
 **Qualification** (RTX 5090 + R9700, CUDA 13.1 / ROCm core-10.0, Release, branch
