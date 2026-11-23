@@ -61,6 +61,8 @@ public:
     HipEvent(const HipEvent&)            = delete;
     HipEvent& operator=(const HipEvent&) = delete;
     void record(const HipStream& stream);
+    // Order subsequent work on the stream after the most recently submitted record.
+    void wait(const HipStream& stream) const;
     void synchronize() const;
     [[nodiscard]] bool ready() const;
 private:

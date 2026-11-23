@@ -759,8 +759,14 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   ninfer_add_test(ninfer_expert_mailbox_test
     SOURCES test_expert_mailbox.cpp test_expert_mailbox_cuda.cu
       $<TARGET_OBJECTS:ninfer_expert_mailbox_test_hip>
-    LIBRARIES ninfer_core Threads::Threads)
+    LIBRARIES ninfer_qwen3_8_flash_next Threads::Threads)
+  target_include_directories(ninfer_expert_mailbox_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
   set_target_properties(ninfer_expert_mailbox_test PROPERTIES LINKER_LANGUAGE CXX)
+  add_test(NAME ninfer_expert_mailbox_prefill_cancel_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cancel)
+  set_tests_properties(ninfer_expert_mailbox_prefill_cancel_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
   set_tests_properties(ninfer_expert_mailbox_test PROPERTIES LABELS "cuda;hip;slow" TIMEOUT 240)
   add_test(NAME ninfer_expert_mailbox_host_exception_reuse_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-exception-reuse)
@@ -779,6 +785,15 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> async-error)
   set_tests_properties(ninfer_expert_mailbox_async_error_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 30)
+  add_test(NAME ninfer_expert_mailbox_prefill_cuda_fault_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cuda-fault)
+  set_tests_properties(ninfer_expert_mailbox_prefill_cuda_fault_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 30)
+  # One 30 s prefill wait deadline, then prompt exits of the queued acquires.
+  add_test(NAME ninfer_expert_mailbox_prefill_stall_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-stall)
+  set_tests_properties(ninfer_expert_mailbox_prefill_stall_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 75)
 
   # Keep the placement oracle independent of both GPU runtimes.
   set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)

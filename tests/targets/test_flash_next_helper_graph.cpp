@@ -293,7 +293,7 @@ int main() {
     try {
         HipDevice device("0000:13:00.0");
         Primary primary;
-        HipStream hip;
+        HipStream hip, response;
         // Every expert of every layer reads one F3 test record at matrix scale 1/64, so payload
         // exchanges compute real, bounded expert outputs; the other exchanges route no entry.
         const test::moe_record::Canonical canonical = test::moe_record::make_canonical(
@@ -322,9 +322,10 @@ int main() {
                         .matrix_scales = static_cast<const float*>(scales.data()) + l * 512 * 3,
                         .f3_books      = {0x76543210U, 0x76543210U, 0x76543210U}};
         }
-        ExpertHelperExecution execution(
-            mailbox.hip_view(ExpertDecodeRing::Primary), mailbox.hip_view(ExpertDecodeRing::Split),
-            mailbox.hip_prefill_view(), banks, kLanes, kWidth, HelperPipeline::Enabled, hip);
+        ExpertHelperExecution execution(mailbox.hip_view(ExpertDecodeRing::Primary),
+                                        mailbox.hip_view(ExpertDecodeRing::Split),
+                                        mailbox.hip_prefill_view(), banks, kLanes, kWidth,
+                                        HelperPipeline::Enabled, hip, response);
         std::set<std::uint32_t> shapes;
         for (std::uint32_t c = 1; c <= kLanes; ++c) {
             for (std::uint32_t w = 1; w <= kWidth; ++w) { shapes.insert(c * w); }

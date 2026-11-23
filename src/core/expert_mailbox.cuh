@@ -72,6 +72,16 @@ __device__ inline bool cancelled(const ExpertWireLines& view, std::uint64_t sequ
     return (cancel == sequence) | (own != ExpertWireError::None) | (peer != ExpertWireError::None);
 }
 
+// Drain flags of the prefill ticket waits: the host's abort of this round or a fatal code on
+// either failure line, never benign cancellation. Relaxed loads issued together, as above.
+__device__ inline bool aborted(const ExpertWireLines& view, std::uint64_t sequence) {
+    const auto host_abort = Sequence(view.cancellation->abort).load(cuda::memory_order_relaxed);
+    const auto own        = Error(view.failure->code).load(cuda::memory_order_relaxed);
+    const auto peer       = Error(view.peer_failure->code).load(cuda::memory_order_relaxed);
+    const bool own_fatal = expert_wire_fatal(own), peer_fatal = expert_wire_fatal(peer);
+    return (host_abort == sequence) | own_fatal | peer_fatal;
+}
+
 // CTA collective before any mapped payload store. The leader reads the ingress line into the
 // shared `round`, which the barrier publishes to every thread. Serializes an in-flight CUDA
 // writer against the HIP failure seal, so unconditional fixed DMA cannot race a late failed
@@ -225,15 +235,26 @@ __device__ inline void publish_prefill_request(ExpertPrefillView view, std::uint
     Sequence(header->sequence).store(ticket, cuda::memory_order_release);
 }
 
-// One thread. Bounded wait for the response of the prefill request named by `ticket`.
+// One thread. Each queued acquire has a queued HIP export. Benign cancellation cannot release
+// the slot: the following result DMA and the request reuse must wait for HIP to finish its
+// payload accesses, so the wait ends only on its ticket, its own kExpertPrefillWaitNs deadline
+// (which poisons the round), or an aborted() round. A poisoned round is never recovered, and its
+// backing is freed only after both runtimes join, so an aborted wait may let the remaining
+// queued copies race on payload bytes nothing licenses. Without that exit, a helper that stopped
+// answering would cost one full deadline per queued request instead of one per round. The
+// relaxed polls become the ticket's acquire through the system fence after the match.
 __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uint32_t entry,
                                                 std::uint32_t layer, std::uint32_t tokens,
                                                 std::uint64_t ticket) {
     const std::uint64_t start    = now_ns();
     const std::uint64_t sequence = view.control->sequence;
     auto* header                 = view.slots[entry].response;
-    while (Sequence(header->sequence).load(cuda::memory_order_acquire) != ticket) {
-        if (cancelled(view, sequence)) {
+    for (;;) {
+        const auto seen = Sequence(header->sequence).load(cuda::memory_order_relaxed);
+        const bool stop = aborted(view, sequence);
+        if (seen == ticket) { break; }
+        if (stop) {
+            // A no-op beside a fatal record; after a host abort it names the stopped layer.
             fail(view, layer, ExpertWireError::Cancelled);
             return;
         }
@@ -243,11 +264,13 @@ __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uin
         }
         __nanosleep(256);
     }
-    if (cancelled(view, sequence)) {
+    cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+    const auto status  = header->status;
+    const bool matches = header->version == kExpertWireVersion && header->layer == layer &&
+                         header->tokens == tokens && header->compact_tokens == tokens;
+    if (cancelled(view, sequence) || (matches && status == ExpertWireStatus::Cancelled)) {
         fail(view, layer, ExpertWireError::Cancelled);
-    } else if (header->version != kExpertWireVersion || header->layer != layer ||
-               header->tokens != tokens || header->compact_tokens != tokens ||
-               header->status != ExpertWireStatus::Work) {
+    } else if (!matches || status != ExpertWireStatus::Work) {
         fail(view, layer, ExpertWireError::Protocol);
     }
 }

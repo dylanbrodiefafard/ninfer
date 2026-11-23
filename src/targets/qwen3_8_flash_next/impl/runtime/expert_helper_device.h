@@ -32,25 +32,24 @@ public:
     ExpertHelperExecution(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
                           ExpertPrefillView prefill, const std::array<ExpertHelperBank, 48>& banks,
                           std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,
-                          const HipStream& stream);
+                          const HipStream& stream, const HipStream& prefill_response_stream);
     ~ExpertHelperExecution();
     ExpertHelperExecution(const ExpertHelperExecution&)            = delete;
     ExpertHelperExecution& operator=(const ExpertHelperExecution&) = delete;
     // Launches the graph of a round of `tokens` columns whose first half has first_tokens columns
     // (0: unsplit).
     void launch(std::uint32_t tokens, std::uint32_t first_tokens);
-    // Queues the helper's end of one prefill request on the fixed stream: wait and import,
-    // moe_helper_experts (BF16 return; the E4M3 profile when shape.row_scales), export. Requests
-    // of a round are launched in publication order, each after its CUDA publication was enqueued;
-    // seal_prefill_round after the last one records the completion event join waits for.
+    // Imports and computes on the fixed stream; the response stream exports the BF16 return
+    // and publishes its ticket after compute. Requests are launched in publication order, each
+    // after its CUDA publication was enqueued; seal_prefill_round records response completion.
     void launch_prefill(const ExpertPrefillShape& shape);
     void seal_prefill_round();
     // Device bytes of the prefill workspace and planes.
     [[nodiscard]] std::size_t prefill_device_bytes() const noexcept;
-    // Joins the completion event on the constructor's fixed stream; no CPU polling tax.
+    // Joins a sealed round's completion event; no CPU polling tax.
     void join();
-    // The fixed stream must already have synchronized successfully. Retires pending-event
-    // bookkeeping after an external drain without another fallible runtime call.
+    // All streams used by the round must already have synchronized successfully. Retires
+    // pending-event bookkeeping after an external drain without another fallible runtime call.
     void retire_joined_round() noexcept;
 private:
     struct Impl;

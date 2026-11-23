@@ -16,23 +16,20 @@ __device__ std::uint64_t relaxed(const std::uint64_t* p) {
     return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// The prefill ring's one-thread waits, one per sub-chunk request rather than per decode layer,
-// acquire their ticket with a plain system-scope acquire load.
-__device__ std::uint64_t acquire(const std::uint64_t* p) {
-    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+__device__ ExpertWireError failure_code(const ExpertWireFailure* failure) {
+    return static_cast<ExpertWireError>(
+        __hip_atomic_load(reinterpret_cast<const std::uint32_t*>(&failure->code),
+                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
 }
 
 __device__ bool failed(const ExpertWireLines& view) {
-    const auto own  = __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.failure->code),
-                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    const auto peer = __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.peer_failure->code),
-                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    return (own != 0) | (peer != 0);
+    const auto own = failure_code(view.failure), peer = failure_code(view.peer_failure);
+    return own != ExpertWireError::None || peer != ExpertWireError::None;
 }
 
 __device__ void fail(const ExpertWireLines& view, ExpertDecodeRing ring, std::uint32_t layer,
                      ExpertWireError code) {
-    // One HIP stream, one leader per serialized kernel; never RMW a CUDA/CPU-owned line.
+    // One HIP writer stream, one leader per serialized kernel; never RMW a CUDA/CPU-owned line.
     // Fatal causes, including a seal timeout, supersede only benign cancellation records.
     const auto own = static_cast<ExpertWireError>(
         __hip_atomic_load(reinterpret_cast<std::uint32_t*>(&view.failure->code), __ATOMIC_ACQUIRE,
@@ -68,6 +65,15 @@ __device__ void fail(const ExpertPrefillView& view, std::uint32_t layer, ExpertW
 __device__ bool cancelled(const ExpertWireLines& view, std::uint64_t sequence) {
     const auto cancel = relaxed(&view.cancellation->sequence);
     return (cancel == sequence) | failed(view);
+}
+
+// Drain flags of the prefill ticket waits: the host's abort of this round or a fatal code on
+// either failure line, never benign cancellation.
+__device__ bool aborted(const ExpertWireLines& view, std::uint64_t sequence) {
+    const auto host_abort = relaxed(&view.cancellation->abort);
+    const auto own = failure_code(view.failure), peer = failure_code(view.peer_failure);
+    const bool own_fatal = expert_wire_fatal(own), peer_fatal = expert_wire_fatal(peer);
+    return (host_abort == sequence) | own_fatal | peer_fatal;
 }
 
 constexpr std::uint32_t kCopyThreads = 256;
@@ -286,9 +292,14 @@ __global__ void publish_packet(ExpertMailboxView view, std::uint32_t layer,
                        __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// One thread. Bounded wait for prefill request `request`, then *count = tokens when the request is
-// the expected well-formed Work packet and 0 after any wait failure or latched error. The wall
-// clock has the constant frequency queried by the host.
+// One thread. Bounded wait for a queued prefill request. Benign cancellation does not end it:
+// the following DMA must not read the request while CUDA is still writing it, nor may the
+// export release a reused response slot before CUDA has collected the previous ticket. The wait
+// ends on its ticket, its own deadline (which poisons the round), or an aborted() round; a
+// poisoned round is never recovered and its backing outlives both runtime joins, so the copies
+// queued behind an aborted wait move only bytes nothing licenses, and one stalled peer costs one
+// deadline per round rather than one per queued request. The relaxed polls become the ticket's
+// acquire through the system fence after the match. Only a valid Work packet enables compute.
 __global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t request,
                                       std::uint32_t layer, std::uint32_t tokens,
                                       std::uint32_t* count, std::uint64_t deadline_ticks) {
@@ -297,8 +308,15 @@ __global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t requ
     const auto ticket            = expert_prefill_ticket(sequence, request);
     const auto start             = static_cast<std::uint64_t>(wall_clock64());
     bool valid                   = true;
-    while (acquire(&header->sequence) != ticket) {
-        if (cancelled(view, sequence)) {
+    for (;;) {
+        const auto seen  = relaxed(&header->sequence);
+        const bool stop  = aborted(view, sequence);
+        if (seen == ticket) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            break;
+        }
+        if (stop) {
+            // A no-op beside a fatal record; after a host abort it names the stopped layer.
             fail(view, layer, ExpertWireError::Cancelled);
             valid = false;
             break;
@@ -323,23 +341,27 @@ __global__ void prefill_import_packet(ExpertPrefillView view, std::uint32_t requ
     *count = valid ? tokens : 0;
 }
 
-// One thread, after the response payload's DMA completed in stream order. A failed round
-// publishes a Failed header so the waiting CUDA side stops instead of timing out.
+// One thread, after the response payload's DMA completed in stream order. The response ticket
+// publishes the status; a cancelled packet must not depend on CUDA seeing the host's flag.
 __global__ void prefill_export_packet(ExpertPrefillView view, std::uint32_t request,
                                       std::uint32_t layer, std::uint32_t tokens,
                                       const std::uint32_t* count) {
     auto* header                 = view.slots[request % kExpertPrefillRing].response;
     const std::uint64_t sequence = view.control->sequence;
     __threadfence_system();
-    if (relaxed(&view.cancellation->sequence) == sequence) {
-        fail(view, layer, ExpertWireError::Cancelled);
-    }
+    // Only the import stream latches HIP faults. The response stream may observe a late
+    // cancellation, but must not race the import stream's write of a fatal error.
+    const auto own = failure_code(view.failure), peer = failure_code(view.peer_failure);
+    const bool stop = relaxed(&view.cancellation->sequence) == sequence ||
+                      own == ExpertWireError::Cancelled || peer == ExpertWireError::Cancelled;
     header->version        = kExpertWireVersion;
     header->layer          = layer;
     header->tokens         = tokens;
     header->compact_tokens = tokens;
-    header->status = (failed(view) || *count != tokens) ? ExpertWireStatus::Failed
-                                                        : ExpertWireStatus::Work;
+    header->status = aborted(view, sequence) ? ExpertWireStatus::Failed
+                     : stop                  ? ExpertWireStatus::Cancelled
+                     : *count != tokens      ? ExpertWireStatus::Failed
+                                             : ExpertWireStatus::Work;
     __threadfence_system();
     __hip_atomic_store(&header->sequence, expert_prefill_ticket(sequence, request),
                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
