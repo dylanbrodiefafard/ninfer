@@ -241,19 +241,20 @@ void gdn_deferral_cases(const Inputs& inputs) {
 
 // Engine tiers over deferred prefixes: three concurrent greedy DFlash requests (fixed K3, so every
 // speculative round of three rows defers) end with pending prefixes in their retained lanes.
-// Their continuations then run once after idle expiry moved the lanes to RAM (copy-stream capture
-// of a pending lane) and once from the still-resident lanes (exact-prefix reuse and a
-// cache_write:false fork of a pending source); every continuation's tokens must agree, and the
-// original survives the disposable fork. Primary only, so placement cannot change arithmetic.
+// Their continuations, one at a time, then run once after idle expiry moved the lanes to RAM
+// (copy-stream capture of a pending lane) and once from the still-resident lanes (exact-prefix
+// reuse and a cache_write:false fork of a pending source); every continuation's tokens must agree,
+// and the original survives the disposable fork. Primary only, so placement cannot change
+// arithmetic.
 void gdn_deferral_engine_cases(const Inputs& inputs) {
     constexpr std::size_t kRequests = 3;
     const auto concurrent = [](ninfer::Engine& engine, const std::array<Tokens, kRequests>& prompts,
-                               std::uint32_t outputs, std::size_t disposable) {
+                               std::uint32_t outputs) {
         std::vector<ninfer::GenerationHandle> handles;
         handles.reserve(kRequests);
         for (std::size_t row = 0; row < kRequests; ++row) {
-            handles.push_back(engine.submit(engine.prepare_tokens(prompts[row], true),
-                                            reuse_options(outputs, row != disposable)));
+            handles.push_back(
+                engine.submit(engine.prepare_tokens(prompts[row], true), reuse_options(outputs)));
         }
         std::vector<ninfer::GenerationResult> results;
         results.reserve(kRequests);
@@ -280,7 +281,7 @@ void gdn_deferral_engine_cases(const Inputs& inputs) {
             prompts[row] = prompt_tokens(300 + 40 * static_cast<std::uint32_t>(row),
                                          611 + static_cast<std::uint32_t>(row));
         }
-        const auto first = concurrent(engine, prompts, 40, kRequests);
+        const auto first = concurrent(engine, prompts, 40);
         if (expire) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             while (engine.runtime_stats().kv_ram_captures < kRequests - 1 &&
@@ -300,8 +301,15 @@ void gdn_deferral_engine_cases(const Inputs& inputs) {
             continued[row].insert(continued[row].end(), turn.begin(), turn.end());
             outcome.generated.push_back(first[row].generated_token_ids);
         }
-        // Row 0 is a disposable turn: it forks its source, which must survive unchanged.
-        const auto second = concurrent(engine, continued, 24, 0);
+        // Row 0 is a disposable turn: it forks its source, which must survive unchanged. The
+        // continuations run one at a time, so both scenarios run the same single-row rounds: run
+        // concurrently, their round composition follows restore timing, and batch-dependent
+        // arithmetic made greedy tokens differ in about one run in ten even with deferral off.
+        std::vector<ninfer::GenerationResult> second;
+        second.reserve(kRequests);
+        for (std::size_t row = 0; row < kRequests; ++row) {
+            second.push_back(reusable(engine, continued[row], 24, row != 0));
+        }
         for (const auto& result : second) {
             outcome.generated.push_back(result.generated_token_ids);
             outcome.sources.push_back(result.prefix_reuse_source);
@@ -314,6 +322,13 @@ void gdn_deferral_engine_cases(const Inputs& inputs) {
     const Outcome resident = scenario(false);
     const Outcome expired  = scenario(true);
     for (std::size_t index = 0; index < resident.generated.size(); ++index) {
+        const auto& a = resident.generated[index];
+        const auto& b = expired.generated[index];
+        if (a != b) {
+            std::size_t first = 0;
+            while (first < std::min(a.size(), b.size()) && a[first] == b[first]) { ++first; }
+            std::cout << "continuation " << index << " first differing token " << first << '\n';
+        }
         require(resident.generated[index] == expired.generated[index],
                 "continuation " + std::to_string(index) +
                     " of deferred lanes differs between the RAM-restored and resident runs");
