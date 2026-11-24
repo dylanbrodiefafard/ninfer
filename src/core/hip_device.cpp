@@ -202,6 +202,14 @@ HipGraph::~HipGraph() {
         if (abandoned != nullptr) {
             destroy_check(hipGraphDestroy(abandoned), "destroy abandoned graph");
         }
+        hipStreamCaptureStatus left = hipStreamCaptureStatusNone;
+        destroy_check(hipStreamIsCapturing(static_cast<hipStream_t>(stream_), &left),
+                      "capture status after abort");
+        if (left != hipStreamCaptureStatusNone) {
+            std::fputs("expert helper HIP teardown: abort capture: stream still capturing\n",
+                       stderr);
+            std::terminate();
+        }
     }
     if (executable_ != nullptr) {
         destroy_check(hipGraphExecDestroy(static_cast<hipGraphExec_t>(executable_)),
@@ -215,11 +223,14 @@ HipGraph::~HipGraph() {
 void HipGraph::instantiate() {
     check(hipSetDevice(device_), "bind graph owner");
     if (!capturing_) { throw std::logic_error("HIP graph is already instantiated"); }
-    hipGraph_t graph        = nullptr;
-    const hipError_t status = hipStreamEndCapture(static_cast<hipStream_t>(stream_), &graph);
-    capturing_              = false;
+    hipGraph_t graph            = nullptr;
+    const hipError_t status     = hipStreamEndCapture(static_cast<hipStream_t>(stream_), &graph);
+    graph_                      = graph;
+    hipStreamCaptureStatus left = hipStreamCaptureStatusNone;
+    check(hipStreamIsCapturing(static_cast<hipStream_t>(stream_), &left), "capture status");
+    // A failed end that left the stream capturing stays this object's capture to abort.
+    capturing_ = left != hipStreamCaptureStatusNone;
     check(status, "end capture");
-    graph_                    = graph;
     hipGraphExec_t executable = nullptr;
     check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate graph");
     executable_ = executable;

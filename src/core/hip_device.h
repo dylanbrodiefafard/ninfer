@@ -117,7 +117,9 @@ private:
     int device_  = -1;
 };
 
-// Explicit stream-capture transaction: destruction aborts an unfinished capture. Instantiate
+// Explicit stream-capture transaction: destruction aborts an unfinished capture, and terminates if
+// the stream is still capturing afterwards, since nothing could use the stream again; a failed
+// instantiate that left the stream capturing leaves that capture to the destructor. Instantiate
 // only once, outside CUDA capture; it also enqueues the executable's upload on the capture
 // stream, so the device resources of the graph are allocated before its first launch.
 // Executables must be idle before destruction.
