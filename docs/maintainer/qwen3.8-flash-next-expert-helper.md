@@ -248,8 +248,9 @@ mathematics in the target:
    *new* helper contract, never of ordinary `moe_experts` or cache IDs. Preserve original
    route-slot order; do not renormalize either partition. The compact map is also the join's
    participation mask; no unused U16 helper-mask panel is allocated. Core's CUDA publish kernel
-   claims the mailbox writer guard **before** copying these panels, then supplies the system
-   fences and the request-header release. The Op never writes mapped storage. This keeps wire
+   copies these panels (claiming the mailbox writer guard **before** the copy on the request-DMA
+   route), then supplies the system fences and the release of the request's publication word.
+   The Op never writes mapped storage. This keeps wire
    synchronization in core rather than introducing a second guarded partition implementation.
    For N compact tokens this adds a 5200 N-byte local VRAM read/write staging pair, not another
    PCIe transfer: the same 5200 N bytes are sent to mapped host memory. Maximum compact storage
@@ -319,10 +320,20 @@ export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
 the output is **5120 BF16 bytes**. The original-token map stays in CUDA, so it is not transmitted.
-Headers contain protocol version, layer, the packet width (T for an unsplit round, the half's
-columns for a pipelined one: §12), N, execution status and a 64-bit round sequence.
-Qualify 64-bit system atomics on both devices in the startup protocol test; phase 0b's measured
-flag round trip alone does not establish this extended packet protocol. Aligned payloads use
+Each decode header is one 64-bit **publication word** (`ExpertDecodeHeader`, wire version 4):
+the round sequence (bits 63..22, below 2^42), the layer (21..16), the status (15..14: Work, Skip
+or Failed), the packet width (13..7: T for an unsplit round, the half's columns for a pipelined
+one, §12) and N (6..0). One aligned 64-bit system-scope release store publishes a packet, so a
+consumer's matching poll load returns every field it checks and its payload reads follow the
+acquire fence without another mapped round trip (one R9700 round trip, R ≈ 1.9 µs idle, and one
+5090 round trip, r ≈ 0.63 µs idle, per packet; under a concurrent bulk copy on the same link they
+grow to about 14.5 and 3.2 µs). The word's fields share one load with the sequence's low bits, so
+the protocol depends on **8-byte single-copy atomicity of racing reads** across both links: an
+aligned QW access is a single TLP, but PCIe leaves racing-read granularity unspecified, so the
+mailbox test's `word-atomicity` fuzz (both directions, beside 64 MiB copy loops on both links,
+every write changing both 32-bit halves) is its qualification. The startup nonce exchange
+qualifies aliases and payload directions; it does not race. The prefill ring keeps
+`ExpertWireHeader` with its 64-bit tickets. Aligned payloads use
 `uint4` transactions. At T96 the primary ring's 48 payload slots total 47.6 MB plus headers, at
 T48 23.8 MB, at C1 K3 about 2.0 MB; the split ring adds 48 slots for the widest second half
 (`ExpertHelper::split_capacity`, at most 25 columns, about 12.4 MB; §12). These are small exchange
@@ -337,8 +348,7 @@ For every round, target `ExpertHelper::begin_round(rows, width, split)` launches
 pre-instantiated HIP graph of the round's shape (T, and for a pipelined round the first half's
 columns), serialized on one helper stream with reusable VRAM scratch: per layer L and packet (one
 packet per layer, or two for a pipelined round, §12), one import kernel
-(the bounded wait/import of request L, which also stages response L's header and publication
-value) and the helper Op, which takes the imported ID and weight planes as they arrive and writes
+(the bounded wait/import of request L, which also stages response L's publication word) and the helper Op, which takes the imported ID and weight planes as they arrive and writes
 its BF16 rows directly into response L's mapped payload through the HIP alias. On the persistent
 route (T ≤ 48, `kMoeHelperPersistentMaxTokens`) the Op publishes response L itself as its
 completion signal: its last workgroup to finish release-stores the round sequence into the
@@ -366,41 +376,53 @@ The Op consumes device N/job counts, so graph shape does not depend on host rout
 No device-side kernel launches, cross-runtime events, native uncancellable wait-value calls,
 per-layer CPU thread dispatch or GPU-wide resident-worker barriers.
 
-If N=0, CUDA publishes a sequence-stamped SKIP header only and casts its local FP32 partial
+If N=0, CUDA publishes a SKIP publication word only and casts its local FP32 partial
 directly to the BF16 MoE output: **no CUDA wait, remote output read or helper-vector add**. HIP consumes/acknowledges SKIP, zeroes job
 counts, and its Op kernels do no jobs. The mapped path transfers no token payload. For packets
 of 48 columns or more, prequeued DMA nodes still move all rows even for SKIP; the request DMA
 is not device-conditional. Measure that queue overhead and the round-end drain explicitly.
-Per-layer slots prevent consecutive skipped layers from overwriting unconsumed headers.
+Per-layer slots prevent consecutive skipped layers from overwriting unconsumed words.
 Join the HIP completion event before reusing any slot for the next round, including an all-SKIP
 round; CUDA's skip alone does not grant host reuse. For sparse DMA packets this fixed transfer
 cost is a qualification risk.
 
-Sequence equality, layer and shape checks reject stale/late responses; flags are not reset per
-layer or graph replay. Requests: write payload → writer system fences → group barrier → release
-sequence; consumer leader acquire → group barrier → payload read. For request DMA, the Op reads
-only after the stream-ordered copies complete. Responses: the import leader writes the response
-header fields (plain stores) and the publication value (VRAM) before the Op in stream order; every
+Sequence equality, layer and shape checks of the publication word reject stale/late packets;
+words are not reset per layer or graph replay. Requests: write payload → writer system fences →
+group barrier → release store of the word; consumer leader acquire → group barrier → payload
+read. For request DMA, the Op reads only after the stream-ordered copies complete. The publisher
+issues the ingress loads at entry, overlapped with its copy, and validates the packet only at
+publication: an ingress width other than the captured graph's, a ring narrower than it or N above
+it records CUDA Protocol and then publishes a Failed word, so HIP drains at once. The publisher
+reads no drain flags; a cancelled round's request may be published, which nothing licenses.
+Responses: the import leader stages the response word (VRAM) before the Op in stream order; every
 Op thread's payload stores precede a workgroup barrier, after which one thread counts the
 workgroup out with an agent-scope acq_rel RMW; the last workgroup to count out then release-stores
-the publication value into the response sequence at system scope. Happens-before is transitive
+the staged word into the response word at system scope. Happens-before is transitive
 across the barrier, the agent-scope counter and the system-scope release, so every payload store
-of every workgroup and every earlier kernel's header store precede the sequence; on gfx12 the
+of every workgroup precedes the word; on gfx12 the
 release store is `global_wb scope:SCOPE_SYS`, `s_wait_storecnt 0`, then the store at
-`scope:SCOPE_SYS`, so the device L2 writeback of mapped stores precedes the flag. Consumer
-leader acquire → group barrier → payload read. A response is staged Failed when its import
-failed or was cancelled. A cancellation or failure that arrives after the import is reported by
-the consumer's post-acquire drain-flag check when it lands before that check, and otherwise by the
-host's cancellation and failure checks at finish; no such payload is licensed whatever the Op
-wrote. Abort/error status uses the same ordering. Use atomics with the measured supported system scope, never
-`volatile` as synchronization. At 64-bit sequence exhaustion, fail at an idle boundary rather
-than wrap into a stale packet. Each round has at most one outstanding request per layer slot.
+`scope:SCOPE_SYS`, so the device L2 writeback of mapped stores precedes the word. Consumer
+leader acquire → group barrier → payload read. A response is staged Failed (zero width and count)
+when its import failed or was cancelled, after its failure record. Each consumer classifies a
+matched word without another load: a drain flag loaded in the matching poll drains it; a Failed
+word drains it as Cancelled (its writer recorded the cause before publishing, and a fatal record
+keeps `fail(Cancelled)` a no-op); any other mismatch is Protocol. A cancellation or failure that
+arrives after the matching poll is reported by the host's cancellation and failure checks at
+finish; no such payload is licensed whatever the Op wrote. Abort/error status uses the same
+ordering. Use atomics with the measured supported system scope, never
+`volatile` as synchronization. Round sequences stop below 2^42 at an idle boundary rather than
+wrap into a stale packet. Each round has at most one outstanding request per layer slot.
 Each mapped load is a PCIe round trip on the layer's critical path, so a polling leader reads
-the round's ingress line once, polls the sequence with relaxed loads issued together with the
-cancellation and both failure codes, and on a match issues one system-scope acquire fence before
-the header and payload reads (the fence-based form of the leader acquire). Drain flags guard no
-data and are always relaxed loads issued together; the writer-guard handshake keeps its
-sequentially consistent store, fence and load. Multi-CTA consumers (the CUDA response acquire and
+the round's ingress line once, together with its first poll, polls the word with relaxed loads
+issued together with the cancellation and both failure codes, and on a match issues one
+system-scope acquire fence before the payload reads (the fence-based form of the leader acquire).
+Drain flags guard no data and are always relaxed loads issued together. The request-DMA route
+(packets of at least `kExpertMailboxDmaTokens` columns) adds the writer guard: the publisher's
+sequentially consistent guard store, system fence and seal load before any payload store, and the
+guard clear after publication; a failed import on that route seals the slot and waits for a
+claimed writer before its DMA nodes run. The mapped route has no guard: HIP reads its payload
+only after a matching publication, and the slot is reused only after both runtimes join.
+Multi-CTA consumers (the CUDA response acquire and
 the HIP request import below T48) acquire in every CTA's leader: the first CTA's leader alone is
 bounded by the layer deadline, records failures and, on HIP, writes the count and stages the
 response; the others only observe, and each of the first leader's early stops leaves a
@@ -550,7 +572,7 @@ of its 96 split-round launches wait for a posted PCIe write and cost 0.6% of a C
 publication and the acquire kernel's first CTA its entry and the end of its response wait; the
 R9700's import stamps its entry and the end of its request wait; and one single-thread kernel
 after the HIP graph's last program fences and stamps the round end. After both runtimes join and
-the round's state is committed, the host reads both stamp blocks (4.6 KB) and the request headers
+the round's state is committed, the host reads both stamp blocks (4.6 KB) and the request words
 and route planes of the round's packets, and derives, per round
 (`round_timing.h`, `RoundSides`):
 
@@ -564,15 +586,15 @@ and route planes of the round's packets, and derives, per round
 | `R9700-wait` | R9700 | sum of the other imports' waits: the R9700 idles for a 5090 request |
 | `R9700-busy` | R9700 | imports, request DMA, expert Op and publication: span less the waits |
 | `R9700-span` | R9700 | first import's start to the round end |
-| `helper-tokens`, `helper-routes` | both | per layer and ring: the packet's compact tokens N and active helper routes, from its request header and route plane |
+| `helper-tokens`, `helper-routes` | both | per layer and ring: the packet's compact tokens N and active helper routes, from its request word and route plane |
 | `tail-lookups`, `tail-misses` | 5090 | the round's admission-domain lookups and demand misses (decode admit counters, per round, not per layer); each miss moves one record by an admitted fill or a mapped read |
 | `5090-link-MB` | 5090 | logical payload: `N x (5200 request + 5120 response)` bytes per packet plus each miss's record (2,764,800 B NVFP4, 1,996,800 B F3) |
 | `R9700-link-MB` | R9700 | logical payload: the request rows it reads (all T rows on the DMA route, `T >= 48`, else N) x 5200 plus `N x 5120` |
 
-Link bytes exclude headers, sequence polls and the speculative staging of the next layer's
+Link bytes exclude publication words, polls and the speculative staging of the next layer's
 records; with the per-card times they let a cost model rescale the exchange to another link
 width. A round whose stamps are not in stream order or not all later than the previous settled round's
-final stamps (a stamp it did not write keeps an older value), or whose request headers or shape
+final stamps (a stamp it did not write keeps an older value), or whose request words (this round's Work or Skip packets) or shape
 are inconsistent, keeps its counts but no durations and is reported as `invalid`; timing never
 throws and never fails a round. Per layer and ring the 5090
 wait, R9700 wait and R9700 busy time are kept too. A layer with a
@@ -1208,8 +1230,8 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
 - The split ring is a second ring of 48 decode slots, sized for the widest second half
   (`ExpertHelper::split_capacity`).
 - The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
-- Both runtimes derive each ring's packet width (`expert_packet_tokens`), and headers carry it
-  (wire version 3). Both packets use mapped request transfers, even when the full round is 48
+- Both runtimes derive each ring's packet width (`expert_packet_tokens`), and publication words
+  carry it (wire version 4). Both packets use mapped request transfers, even when the full round is 48
   columns.
 - A split round completes when both rings' 48 responses are published.
 - The startup nonce exchange covers a split round.

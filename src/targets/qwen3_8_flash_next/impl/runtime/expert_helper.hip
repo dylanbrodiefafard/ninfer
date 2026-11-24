@@ -175,16 +175,16 @@ struct ExpertHelperExecution::Impl {
     // One layer's program for the `tokens`-column packet on `ring`: the import kernel (acquiring
     // the request and staging the response) and the helper Op, which writes the response payload
     // in place through the ring's HIP alias. On the persistent route (T <= 48) the Op publishes
-    // the response sequence as its completion signal; a wider call takes no signal, so a
+    // the response word as its completion signal; a wider call takes no signal, so a
     // one-thread publish kernel follows it in stream order. Staging, count, publication and
     // workspace are reused by the next program in stream order.
     void enqueue_layer(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens) {
         const bool signalled =
             tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
         const auto* staged   = static_cast<const std::uint64_t*>(publication.data());
-        auto* const sequence = &ring.slots[layer].response->sequence;
+        auto* const word = &ring.slots[layer].response->word;
         const ops::MoeHelperCompletionSignal signal =
-            signalled ? ops::MoeHelperCompletionSignal{.flag = sequence, .value = staged}
+            signalled ? ops::MoeHelperCompletionSignal{.flag = word, .value = staged}
                       : ops::MoeHelperCompletionSignal{};
         expert_mailbox_hip_import(ring, layer, x.data(), ids.data(), weights.data(),
                                   static_cast<std::uint32_t*>(count.data()),

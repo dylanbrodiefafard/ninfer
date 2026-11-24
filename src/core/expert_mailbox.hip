@@ -10,8 +10,8 @@ namespace ninfer {
 namespace {
 // Polling loads are relaxed, so independent loads are in flight together (one mapped round trip),
 // where each system acquire would wait for its own round trip and cache invalidation. Drain and
-// failure flags guard no data; a matching request sequence becomes the acquire of the payload
-// through the system acquire fence that follows the match (request_compact).
+// failure flags guard no data; a matching request word becomes the acquire of the payload
+// through the system acquire fence that follows the match (acquire_request, observe_request).
 __device__ std::uint64_t relaxed(const std::uint64_t* p) {
     return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
@@ -147,56 +147,66 @@ __device__ void copy_route_planes(void* ids, void* weights, const void* id_sourc
     }
 }
 
-// Leader only, after the request sequence matched: the compact count of a header that describes
-// exactly this layer's request for the packet the view's ring carries this round (`packet`
-// columns, expert_packet_tokens, which the graph's `tokens` must equal), or nullopt. The system
-// acquire fence makes the matching relaxed sequence load the acquire, so the header and payload
-// reads that follow observe the CUDA writer's stores. Every field is loaded before any comparison.
-__device__ std::optional<std::uint32_t> request_compact(const ExpertWireHeader& header,
-                                                        std::uint32_t layer, std::uint32_t tokens,
-                                                        std::uint32_t packet) {
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    const auto version = header.version, at = header.layer, shape = header.tokens,
-               compact = header.compact_tokens;
-    const auto status  = header.status;
-    const bool matches = (version == kExpertWireVersion) & (at == layer) & (shape == tokens) &
-                         (shape == packet) & (compact <= tokens) &
-                         (status == (compact == 0 ? ExpertWireStatus::Skip : ExpertWireStatus::Work));
-    return matches ? std::optional<std::uint32_t>(compact) : std::nullopt;
+// A matched request word (its sequence is this round's). Valid: a Work or Skip word that
+// describes exactly this layer's packet of the graph's `tokens` columns, which the view's ring
+// carries this round (`packet`, expert_packet_tokens). Failed: the CUDA writer found its packet
+// invalid and recorded Protocol before publishing. Invalid: anything else.
+enum class RequestWord : std::uint32_t { Valid, Failed, Invalid };
+
+__device__ RequestWord classify_request(std::uint64_t word, std::uint32_t layer,
+                                        std::uint32_t tokens, std::uint32_t packet) {
+    if (expert_decode_failed(word)) { return RequestWord::Failed; }
+    return tokens == packet && expert_decode_packet_valid(word, layer, tokens)
+               ? RequestWord::Valid
+               : RequestWord::Invalid;
 }
 
 // Leader of import CTA 0, the layer's single HIP failure writer. Performs the bounded system
-// acquire of request `layer` (each poll issues the sequence and drain-flag loads together, one
-// mapped round trip; a drain flag stops it), writes the compact count the helper Op consumes
-// (zero on SKIP/error), and stages response `layer`: its header fields (Failed when the import
-// failed or was cancelled) and, in *publication, the round sequence that the helper Op's
-// completion signal release-stores into the response sequence after the Op's last payload store.
-// A request observed published and valid is imported even if cancellation arrives later: its
-// writer completed every payload store before publishing the sequence and publishes a layer once
-// per round, so no writer store can race the import or the request DMA; the CUDA consumer
-// checks the drain flags after it acquires the response, and the host licenses no cancelled
-// round. The wall clock has the constant frequency queried by the host (not the variable shader
-// clock).
+// acquire of request `layer` and returns its compact count, which it also writes for the helper Op
+// (zero on SKIP/error), and stages response `layer`'s publication word in *publication (Failed when
+// the import failed or was cancelled), which the helper Op's completion signal release-stores into
+// the response word after the Op's last payload store.
+// Each poll issues the request word and drain-flag loads together, one mapped round trip; the
+// ingress loads before the loop are not used until the first poll's loads have been issued, so
+// they share its round trip. A drain flag seen with the match still drains. The matched word
+// carries every field the import checks, so the system acquire fence that follows the match makes
+// the relaxed word load the acquire, and the payload reads follow without another mapped load.
+// A Failed word records Cancelled: the writer's Protocol record, visible after the fence, makes it
+// a no-op and keeps the cause. A request observed published and valid is imported even if
+// cancellation arrives later: its writer completed every payload store before publishing and
+// publishes a layer once per round, so no writer store can race the import or the request DMA;
+// the host licenses no cancelled round. The wall clock has the constant frequency queried by the
+// host (not the variable shader clock).
 __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uint32_t layer,
                                          std::uint32_t* count, std::uint64_t* publication,
                                          std::uint32_t tokens, std::uint64_t deadline_ticks) {
-    // Taken before the ingress reads, so their mapped round trips count toward this import's wait
+    // Taken before the ingress reads, so their mapped round trip counts toward this import's wait
     // (import_start) and its deadline.
-    const auto start             = static_cast<std::uint64_t>(wall_clock64());
-    const std::uint64_t sequence = view.control->sequence;
-    const std::uint32_t packet =
-        expert_packet_tokens(view.ring, view.control->tokens, view.control->first_tokens);
-    auto* header                 = view.slots[layer].request;
+    const auto start                = static_cast<std::uint64_t>(wall_clock64());
+    auto* const header              = view.slots[layer].request;
+    const std::uint64_t sequence    = view.control->sequence;
+    const std::uint32_t round_tokens = view.control->tokens;
+    const std::uint32_t first_tokens = view.control->first_tokens;
     std::optional<std::uint32_t> n;
-    for (;;) {
-        const auto seen = relaxed(&header->sequence);
-        const bool stop = cancelled(view, sequence);
-        // A drain flag seen with the match still drains: the count stays zero and the response
-        // is staged Failed, so the Op consumes nothing of a stopping round.
+    // The first poll is peeled so that its loads issue with the ingress loads: the compiler
+    // completes every load live into a loop before entering it.
+    auto seen = relaxed(&header->word);
+    auto stop = cancelled(view, sequence);
+    for (;; seen = relaxed(&header->word), stop = cancelled(view, sequence)) {
         if (stop) { break; }
-        if (seen == sequence) {
-            n = request_compact(*header, layer, tokens, packet);
-            if (!n) { fail(view, layer, ExpertWireError::Protocol); }
+        if (expert_decode_sequence(seen) == sequence) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const std::uint32_t packet = expert_packet_tokens(view.ring, round_tokens, first_tokens);
+            switch (classify_request(seen, layer, tokens, packet)) {
+            case RequestWord::Valid:
+                n = expert_decode_compact(seen);
+                break;
+            case RequestWord::Failed:
+                break;
+            case RequestWord::Invalid:
+                fail(view, layer, ExpertWireError::Protocol);
+                break;
+            }
             break;
         }
         if (static_cast<std::uint64_t>(wall_clock64()) - start >= deadline_ticks) {
@@ -207,21 +217,24 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
     }
     if (!n) {
         fail(view, layer, ExpertWireError::Cancelled);
-        // Failed DMA-route imports still have their DMA nodes. Seal the source against future
-        // writers, joining an already-claimed writer before those DMA nodes may execute.
-        __hip_atomic_store(&view.slots[layer].response->copy_guard, sequence, __ATOMIC_SEQ_CST,
-                           __HIP_MEMORY_SCOPE_SYSTEM);
-        __threadfence_system();
-        const auto seal_start = static_cast<std::uint64_t>(wall_clock64());
-        while (__hip_atomic_load(&header->copy_guard, __ATOMIC_SEQ_CST,
-                                 __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
-            if (static_cast<std::uint64_t>(wall_clock64()) - seal_start >= deadline_ticks) {
-                // The round is poisoned and count stays zero. Never abort the process for a
-                // failed publisher; fixed DMA bytes cannot license any helper jobs.
-                fail(view, layer, ExpertWireError::Deadline);
-                break;
+        // Failed request-DMA imports still have their DMA nodes. Seal the source against future
+        // writers, joining an already-claimed writer before those DMA nodes may execute. The
+        // mapped route reads no payload after a failed wait, so it needs no seal.
+        if (tokens >= kExpertMailboxDmaTokens) {
+            __hip_atomic_store(&view.slots[layer].response->copy_guard, sequence, __ATOMIC_SEQ_CST,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+            __threadfence_system();
+            const auto seal_start = static_cast<std::uint64_t>(wall_clock64());
+            while (__hip_atomic_load(&header->copy_guard, __ATOMIC_SEQ_CST,
+                                     __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
+                if (static_cast<std::uint64_t>(wall_clock64()) - seal_start >= deadline_ticks) {
+                    // The round is poisoned and count stays zero. Never abort the process for a
+                    // failed publisher; fixed DMA bytes cannot license any helper jobs.
+                    fail(view, layer, ExpertWireError::Deadline);
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(1);
             }
-            __builtin_amdgcn_s_sleep(1);
         }
     }
     const std::uint32_t compact = n.value_or(0);
@@ -231,37 +244,39 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
     __hip_atomic_store(&times.import_start, start, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     __hip_atomic_store(&times.import_acquired, static_cast<std::uint64_t>(wall_clock64()),
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    *count                      = compact;
-    auto* response              = view.slots[layer].response;
-    response->version           = kExpertWireVersion;
-    response->layer             = layer;
-    response->tokens            = tokens;
-    response->compact_tokens    = compact;
-    response->status            = !n ? ExpertWireStatus::Failed
-                                     : (compact == 0 ? ExpertWireStatus::Skip : ExpertWireStatus::Work);
-    *publication                = sequence;
+    *count       = compact;
+    *publication = n ? expert_decode_word(sequence, layer,
+                                          compact == 0 ? ExpertDecodeStatus::Skip
+                                                       : ExpertDecodeStatus::Work,
+                                          tokens, compact)
+                     : expert_decode_word(sequence, layer, ExpertDecodeStatus::Failed, 0, 0);
     return compact;
 }
 
-// Leader of every other import CTA: the same acquire and header check, but no deadline, no
+// Leader of every other import CTA: the same acquire and classification, but no deadline, no
 // failure record and no staging. CTA 0 runs in every import, and every way its leader
-// stops without the request sequence becoming visible (cancellation, deadline, seal) leaves a
+// stops without the request becoming visible (cancellation, deadline, seal) leaves a
 // cancellation or failure code that cancelled() observes, so this wait ends within that leader's
-// deadline. A CTA that stops early copies nothing; that happens only in a cancelled or failed
-// round, whose response the CUDA consumer and the host never license.
+// deadline. A CTA that stops early or sees anything but a valid word copies nothing; that happens
+// only in a cancelled or failed round, whose response the CUDA consumer and the host never license.
 __device__ std::uint32_t observe_request(const ExpertMailboxView& view, std::uint32_t layer,
                                          std::uint32_t tokens) {
-    const std::uint64_t sequence = view.control->sequence;
-    const std::uint32_t packet =
-        expert_packet_tokens(view.ring, view.control->tokens, view.control->first_tokens);
-    auto* header = view.slots[layer].request;
-    for (;;) {
-        const auto seen = relaxed(&header->sequence);
-        const bool stop = cancelled(view, sequence);
-        if (seen == sequence) {
-            return request_compact(*header, layer, tokens, packet).value_or(0);
-        }
+    auto* const header               = view.slots[layer].request;
+    const std::uint64_t sequence     = view.control->sequence;
+    const std::uint32_t round_tokens = view.control->tokens;
+    const std::uint32_t first_tokens = view.control->first_tokens;
+    // The first poll is peeled, as in acquire_request.
+    auto seen = relaxed(&header->word);
+    auto stop = cancelled(view, sequence);
+    for (;; seen = relaxed(&header->word), stop = cancelled(view, sequence)) {
         if (stop) { return 0; }
+        if (expert_decode_sequence(seen) == sequence) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const std::uint32_t packet = expert_packet_tokens(view.ring, round_tokens, first_tokens);
+            return classify_request(seen, layer, tokens, packet) == RequestWord::Valid
+                       ? expert_decode_compact(seen)
+                       : 0;
+        }
         __builtin_amdgcn_s_sleep(1);
     }
 }
@@ -300,14 +315,14 @@ __global__ void __launch_bounds__(kCopyThreads)
 // One 256-thread CTA writes rows [0, *count) of a VRAM partial into the slot's response payload
 // through the HIP alias with plain stores and then publishes the response as the helper Op's
 // completion signal does (startup qualification): the barrier orders every thread's stores before
-// the leader's system-scope release store of *publication into the response sequence.
+// the leader's system-scope release store of *publication into the response word.
 __global__ void __launch_bounds__(kCopyThreads)
     store_partial(ExpertMailboxView view, std::uint32_t layer, const void* partial,
                   const std::uint32_t* count, const std::uint64_t* publication) {
     copy_rows(view.slots[layer].partial, partial, *count * kExpertDecodeResultBytes);
     __syncthreads();
     if (threadIdx.x == 0) {
-        __hip_atomic_store(&view.slots[layer].response->sequence, *publication, __ATOMIC_RELEASE,
+        __hip_atomic_store(&view.slots[layer].response->word, *publication, __ATOMIC_RELEASE,
                            __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
@@ -315,13 +330,13 @@ __global__ void __launch_bounds__(kCopyThreads)
 // One thread, after the round's helper call for `layer` in stream order: the completion signal of a
 // call wider than the persistent route. The system-scope release fence writes back the device L2
 // (gfx12: global_wb scope:SCOPE_SYS, then s_wait_storecnt 0), covering every earlier kernel's
-// mapped payload stores and the import's staged header fields, before the release store of the
-// staged round sequence. A failed or cancelled import staged a Failed header and a zero count, so
-// the published payload is never licensed.
+// mapped payload stores, before the release store of the staged publication word. A failed or
+// cancelled import staged a Failed word and a zero count, so the published payload is never
+// licensed.
 __global__ void publish_packet(ExpertMailboxView view, std::uint32_t layer,
                                const std::uint64_t* publication) {
     __threadfence_system();
-    __hip_atomic_store(&view.slots[layer].response->sequence, *publication, __ATOMIC_RELEASE,
+    __hip_atomic_store(&view.slots[layer].response->word, *publication, __ATOMIC_RELEASE,
                        __HIP_MEMORY_SCOPE_SYSTEM);
 }
 

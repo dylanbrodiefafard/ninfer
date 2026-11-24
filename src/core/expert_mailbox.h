@@ -76,46 +76,52 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Startup-only exact nonce exchange qualifying both aliases, payload directions and 64-bit
-// sequence atomics before graph capture/readiness, on the primary ring and, when present, on both
-// rings of a split round. Leaves the mailbox idle; failures poison it.
+// Startup-only exact nonce exchange qualifying both aliases, payload directions and the transfer of
+// 64-bit publication words with both halves nonzero before graph capture/readiness, on the primary
+// ring and, when present, on both rings of a split round. The exchange does not race, so it does
+// not qualify single-copy atomicity of racing reads (the mailbox test's word-atomicity fuzz does).
+// Leaves the mailbox idle; failures poison it.
 void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream, const HipStream& hip_stream);
 
 // Capturable raw transfers on the ring `view` names. These own no expert semantics. Input/output
-// are CUDA VRAM planes. Publish is one CTA and uses the current ingress sequence; the packet's
-// columns follow from the ingress line and the view's ring (expert_packet_tokens), and a ring
-// without a packet this round publishes a Failed header. Acquire spreads the response copy over
-// ceil(capacity / 4) CTAs of four columns, each acquiring the sequence before it reads; it skips
+// are CUDA VRAM planes. Publish is one CTA and uses the current ingress sequence; `tokens` is the
+// columns of the packet the captured graph sends on the view's ring (in [1, view.capacity],
+// std::invalid_argument otherwise), which must equal expert_packet_tokens of the ingress line: a
+// mismatch, including a ring without a packet this round, or a count above tokens records Protocol
+// and publishes a Failed word. Packets of at least kExpertMailboxDmaTokens columns take the
+// writer-guard handshake that excludes the helper's request DMA. Acquire spreads the response
+// copy over ceil(capacity / 4) CTAs of four columns, each acquiring the publication word before it
+// reads; it skips
 // N=0 without polling/reading a response. Both aliases and `partial` hold BF16 bits. With a
 // non-null view.cuda_times, publish stamps the packet's publish_end after its release store and
 // the acquire's first CTA stamps acquire_start at entry and acquire_end once its wait ends (at
 // entry for N=0).
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
                                  const void* ids, const void* weights, const std::uint32_t* count,
-                                 void* stream);
+                                 std::uint32_t tokens, void* stream);
 void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
                                  const std::uint32_t* count, void* partial, void* stream);
 
 // HIP side of a round, in stream order per layer L and ring: expert_mailbox_hip_import(L) acquires
 // request L of the view's ring, whose packet must have `tokens` columns, into caller-owned VRAM
 // staging (x, ids and weights planes; count is always zero on SKIP/error,
-// and downstream Op kernels must consume it) and stages response L, its header fields and, in the
-// caller-owned VRAM word *publication, the round sequence. The helper Op then writes rows
-// [0, count) of response L in place through the slot's HIP partial alias and, as its completion
-// signal, release-stores *publication into the response sequence at system scope after its last
-// payload store. count and publication are read by the Op, rewritten by the next import. The
-// import is ceil(T / 4) CTAs below kExpertMailboxDmaTokens (each copying four compact tokens'
-// activation rows) and one from there on, where DMA of all T request rows, whatever the compact
-// count, is ordered after the kernel. The Op's completion signal serves calls of at most
-// ops::kMoeHelperPersistentMaxTokens; a wider round's helper call is followed by
-// expert_mailbox_hip_publish, which publishes response L the same way. The import's request
-// acquirer stamps import_start at entry and import_acquired when its wait ends.
+// and downstream Op kernels must consume it) and stages, in the caller-owned VRAM word
+// *publication, response L's publication word (expert_decode_word: Failed when the import failed
+// or was cancelled). The helper Op then writes rows [0, count) of response L in place through the
+// slot's HIP partial alias and, as its completion signal, release-stores *publication into the
+// response word at system scope after its last payload store. count and publication are read by the
+// Op, rewritten by the next import. The import is ceil(T / 4) CTAs below kExpertMailboxDmaTokens
+// (each copying four compact tokens' activation rows) and one from there on, where DMA of all T
+// request rows, whatever the compact count, is ordered after the kernel. The Op's completion signal
+// serves calls of at most ops::kMoeHelperPersistentMaxTokens; a wider round's helper call is
+// followed by expert_mailbox_hip_publish, which publishes response L the same way. The import's
+// request acquirer stamps import_start at entry and import_acquired when its wait ends.
 void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* ids,
                                void* weights, std::uint32_t* count, std::uint64_t* publication,
                                std::uint32_t tokens, const HipStream& stream);
 // Publishes response `layer` of a round whose helper call takes no completion signal (more than
 // ops::kMoeHelperPersistentMaxTokens columns): one thread, queued after that call in stream order,
-// release-stores *publication (the import's staged round sequence) into the response sequence at
+// release-stores *publication (the import's staged publication word) into the response word at
 // system scope, which also writes back every earlier kernel's mapped payload stores.
 void expert_mailbox_hip_publish(ExpertMailboxView view, std::uint32_t layer,
                                 const std::uint64_t* publication, std::uint32_t tokens,

@@ -109,7 +109,7 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
                 execution.launch(t, 0);
                 for (std::uint32_t l = 0; l < kLayers; ++l) {
                     expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
-                                                x.data, ids.data, weights.data, primary.count,
+                                                x.data, ids.data, weights.data, primary.count, t,
                                                 primary.stream);
                     expert_mailbox_cuda_acquire(
                         mailbox.cuda_view(ExpertDecodeRing::Primary), l, primary.count,
@@ -201,7 +201,7 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
             for (std::uint32_t l = 0; l < kLayers; ++l) {
                 const ExpertMailboxView view = mailbox.cuda_view(ExpertDecodeRing::Primary);
                 expert_mailbox_cuda_publish(view, l, x.data, ids.data, weights.data, count_planes,
-                                            primary.stream);
+                                            t, primary.stream);
                 expert_mailbox_cuda_acquire(view, l, count_planes, at(reference, l * layer_bytes),
                                             primary.stream);
             }
@@ -241,7 +241,7 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
                                         at(x, offset[r] * kExpertActivationBytes),
                                         at(ids, offset[r] * kRoutes * sizeof(std::int32_t)),
                                         at(weights, offset[r] * kRoutes * sizeof(float)),
-                                        count_planes + 1 + r, primary.stream);
+                                        count_planes + 1 + r, packet[r + 1], primary.stream);
         };
         const auto acquire = [&](std::size_t r, std::uint32_t l) {
             expert_mailbox_cuda_acquire(
@@ -339,7 +339,7 @@ int main() {
                     const auto queued = std::chrono::steady_clock::now();
                     for (std::uint32_t l = 0; l < 48; ++l) {
                         expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
-                                                    nullptr, nullptr, nullptr, primary.count,
+                                                    nullptr, nullptr, nullptr, primary.count, t,
                                                     primary.stream);
                     }
                     const auto drain_start = std::chrono::steady_clock::now();
@@ -386,7 +386,7 @@ int main() {
                     static_cast<void>(mailbox.begin(tokens, 0, primary.stream, hip));
                     execution.launch(tokens, 0);
                     expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), 0,
-                                                nullptr, nullptr, nullptr, primary.count,
+                                                nullptr, nullptr, nullptr, primary.count, tokens,
                                                 primary.stream);
                     throw std::runtime_error("injected host gather failure");
                 } catch (...) {
@@ -406,7 +406,7 @@ int main() {
             execution.launch(tokens, 0);
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
                 expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), layer,
-                                            nullptr, nullptr, nullptr, primary.count,
+                                            nullptr, nullptr, nullptr, primary.count, tokens,
                                             primary.stream);
             }
             mailbox.finish();

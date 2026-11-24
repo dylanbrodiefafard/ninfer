@@ -138,8 +138,8 @@ ExpertMailboxView view_at(void* base, std::uint32_t capacity, std::uint32_t spli
     for (std::uint32_t i = 0; i < kExpertMailboxLayers; ++i) {
         auto* slot      = first + i * stride(columns);
         result.slots[i] = {
-            .request     = reinterpret_cast<ExpertWireHeader*>(slot),
-            .response    = reinterpret_cast<ExpertWireHeader*>(slot + 128),
+            .request     = reinterpret_cast<ExpertDecodeHeader*>(slot),
+            .response    = reinterpret_cast<ExpertDecodeHeader*>(slot + 128),
             .activations = slot + 256,
             .ids         = slot + ids,
             .weights     = slot + weights,
@@ -256,9 +256,10 @@ struct ExpertMailbox::Impl {
                         pending      = 0;
                         pending_ring = static_cast<ExpertDecodeRing>(r);
                         while (pending < kExpertMailboxLayers &&
-                               std::atomic_ref<std::uint64_t>(
-                                   host[r].slots[pending].response->sequence)
-                                       .load(std::memory_order_acquire) == sequence) {
+                               expert_decode_sequence(std::atomic_ref<std::uint64_t>(
+                                                          host[r].slots[pending].response->word)
+                                                          .load(std::memory_order_acquire)) ==
+                                   sequence) {
                             ++pending;
                         }
                         complete = pending == kExpertMailboxLayers;
@@ -289,13 +290,13 @@ struct ExpertMailbox::Impl {
 
     // Idle, unpoisoned boundary only (the caller checks). `requests` is 0 for a decode round of
     // `tokens` tokens whose primary packet has `first_tokens` columns (0: unsplit); a prefill
-    // round has first_tokens 0. Tickets shift the round sequence by 20 bits, which bounds it below
-    // 2^44 (never reached in practice).
+    // round has first_tokens 0. The decode publication word holds the sequence in 42 bits, so
+    // the last round sequence is kExpertSequenceLimit - 1 (never reached in practice).
     std::uint64_t start_round(std::uint32_t tokens, std::uint32_t first_tokens,
                               std::uint32_t requests, std::chrono::nanoseconds deadline,
                               void* cuda_queue, const HipStream& hip_queue,
                               const HipStream* response_queue) {
-        if (sequence >= (std::uint64_t{1} << 44)) {
+        if (sequence + 1 >= kExpertSequenceLimit) {
             throw HipError("expert mailbox sequence exhausted");
         }
         cuda_stream                   = static_cast<cudaStream_t>(cuda_queue);
@@ -640,7 +641,7 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
             mailbox.hip_view(ring), 0, hp.data(), static_cast<std::uint32_t*>(hn.data()),
             static_cast<std::uint64_t*>(publication.data()), 1, hip_stream);
         expert_mailbox_cuda_publish(mailbox.cuda_view(ring), 0, x.pointer, ids.pointer,
-                                    weights.pointer, static_cast<std::uint32_t*>(count.pointer),
+                                    weights.pointer, static_cast<std::uint32_t*>(count.pointer), 1,
                                     cuda_stream);
         expert_mailbox_cuda_acquire(mailbox.cuda_view(ring), 0,
                                     static_cast<std::uint32_t*>(count.pointer), destination,

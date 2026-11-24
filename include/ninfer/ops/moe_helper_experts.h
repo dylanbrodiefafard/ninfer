@@ -99,7 +99,7 @@ struct MoeHelperE4m3Rows {
 
 /**
  * Completion signal of a call with max_tokens <= kMoeHelperPersistentMaxTokens (48), for an
- * observer on another agent (the expert-helper mailbox's response sequence):
+ * observer on another agent (the expert-helper mailbox's response publication word):
  *
  *   flag   U64, 8-byte aligned, may be host memory mapped into the device: receives *value.
  *   value  U64 [1], 8-byte aligned device memory, read on the device when the call executes.

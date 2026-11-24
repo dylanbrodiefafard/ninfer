@@ -802,6 +802,11 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> split)
   set_tests_properties(ninfer_expert_mailbox_split_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 90)
+  # The decode publication word's 8-byte racing-read atomicity across both links, under copies.
+  add_test(NAME ninfer_expert_mailbox_word_atomicity_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)
+  set_tests_properties(ninfer_expert_mailbox_word_atomicity_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 300)
   add_test(NAME ninfer_expert_mailbox_late_finish_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> late-finish)
   set_tests_properties(ninfer_expert_mailbox_late_finish_test PROPERTIES
@@ -825,6 +830,12 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-hip-stall)
   set_tests_properties(ninfer_expert_mailbox_prefill_hip_stall_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 75)
+
+  add_executable(ninfer_expert_mailbox_word_test test_expert_mailbox_word.cpp)
+  target_include_directories(ninfer_expert_mailbox_word_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  add_test(NAME ninfer_expert_mailbox_word_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
+  set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
 
   # Keep the placement oracle independent of both GPU runtimes.
   set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)

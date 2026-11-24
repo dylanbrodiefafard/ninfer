@@ -48,21 +48,40 @@ __device__ void copy_bytes(void* destination, const void* source, std::uint32_t 
     }
 }
 
-// One CTA of kCopyThreads per slot: the request writer guard and header have one writer. No
-// payload access for SKIP.
+// One CTA of kCopyThreads per slot, the request's single writer, for a packet of `tokens` columns
+// (the captured graph's). Mapped route (tokens < kExpertMailboxDmaTokens): the leader issues the
+// ingress loads at entry and uses them only at publication, so their mapped round trip overlaps
+// the copy of min(N, tokens) compact rows and both route planes; HIP reads the payload only after
+// it matches the publication, so no writer guard is needed. Request-DMA route: the leader reads
+// the ingress line and claims the writer guard (claim_writer) before any payload store, and clears
+// it after publication. Every writer's stores precede its system fence and the CTA barrier, which
+// precede the leader's release store of the publication word. No payload access for SKIP.
 __global__ void __launch_bounds__(kCopyThreads)
     publish(ExpertMailboxView view, std::uint32_t layer, const void* x, const void* ids,
-            const void* weights, const std::uint32_t* count) {
-    __shared__ expert_wire_cuda::Ingress round;
-    if (!expert_wire_cuda::begin_request(view, layer, round)) { return; }
-    const auto n = *count;
-    if (n <= round.tokens && round.tokens <= view.capacity) {
-        copy_bytes(view.slots[layer].activations, x, n * kExpertActivationBytes);
-        copy_bytes(view.slots[layer].ids, ids, n * 40);
-        copy_bytes(view.slots[layer].weights, weights, n * 40);
+            const void* weights, const std::uint32_t* count, std::uint32_t tokens) {
+    __shared__ bool writable;
+    const bool guarded = tokens >= kExpertMailboxDmaTokens;
+    expert_wire_cuda::Ingress round{};
+    if (threadIdx.x == 0) {
+        round    = expert_wire_cuda::ingress(view);
+        writable = !guarded || expert_wire_cuda::claim_writer(view, layer, round.sequence);
     }
-    expert_wire_cuda::publish_request(view, layer, n, round);
-    if (threadIdx.x == 0 && view.cuda_times != nullptr) {
+    __syncthreads();
+    if (!writable) { return; }
+    const auto n    = *count;
+    const auto rows = min(n, min(tokens, view.capacity));
+    copy_bytes(view.slots[layer].activations, x, rows * kExpertActivationBytes);
+    copy_bytes(view.slots[layer].ids, ids, rows * 40);
+    copy_bytes(view.slots[layer].weights, weights, rows * 40);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x != 0) { return; }
+    expert_wire_cuda::publish_request(view, layer, tokens, n, round);
+    if (guarded) {
+        expert_wire_cuda::Sequence(view.slots[layer].request->copy_guard)
+            .store(0, cuda::memory_order_release);
+    }
+    if (view.cuda_times != nullptr) {
         view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer].publish_end =
             expert_wire_cuda::now_ns();
     }
@@ -90,9 +109,8 @@ __global__ void __launch_bounds__(kCopyThreads)
     }
     if (first >= n) { return; }
     if (threadIdx.x == 0) {
-        const auto round = expert_wire_cuda::ingress(view);
-        valid = blockIdx.x == 0 ? expert_wire_cuda::acquire_response(view, layer, n, round)
-                                : expert_wire_cuda::observe_response(view, layer, n, round);
+        valid = blockIdx.x == 0 ? expert_wire_cuda::acquire_response(view, layer, n)
+                                : expert_wire_cuda::observe_response(view, layer, n);
         if (timer) {
             auto& times = view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer];
             times.acquire_start = entry;
@@ -151,10 +169,13 @@ void checked_copy(cudaError_t status) {
 
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
                                  const void* ids, const void* weights, const std::uint32_t* count,
-                                 void* stream) {
+                                 std::uint32_t tokens, void* stream) {
     check_layer(layer);
+    if (tokens == 0 || tokens > view.capacity) {
+        throw std::invalid_argument("expert mailbox packet columns outside the ring's capacity");
+    }
     publish<<<1, kCopyThreads, 0, static_cast<cudaStream_t>(stream)>>>(view, layer, x, ids, weights,
-                                                                       count);
+                                                                       count, tokens);
     checked_launch();
 }
 

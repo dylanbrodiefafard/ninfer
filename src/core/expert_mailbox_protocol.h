@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace ninfer {
-inline constexpr std::uint32_t kExpertWireVersion   = 3;
+inline constexpr std::uint32_t kExpertWireVersion   = 4;
 inline constexpr std::uint32_t kExpertMailboxLayers = 48;
 // Packed columns of the widest round: twelve requests of eight DFlash2 chain columns.
 inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
@@ -37,6 +37,11 @@ inline constexpr std::uint64_t kExpertPrefillWaitNs    = 30'000'000'000ULL;
 inline constexpr std::uint64_t kExpertPrefillRoundNs   = 300'000'000'000ULL;
 // Request indices of one prefill round fit the low 20 bits of its tickets.
 inline constexpr std::uint32_t kExpertPrefillMaxRequests = (1U << 20) - 1;
+// Round sequences (decode and prefill share one counter) stay below this bound, the width of the
+// decode publication word's sequence field; prefill tickets (round << 20) fit 64 bits with room.
+inline constexpr unsigned kExpertDecodeSequenceShift = 22;
+inline constexpr std::uint64_t kExpertSequenceLimit  = std::uint64_t{1}
+                                                       << (64 - kExpertDecodeSequenceShift);
 
 // The header sequence that publishes request `request` of the round whose control sequence is
 // `round`. Distinct across requests and rounds, so a stale ring entry never matches.
@@ -50,9 +55,13 @@ expert_prefill_ticket(std::uint64_t round, std::uint32_t request) noexcept {
     return (round << 20) | (static_cast<std::uint64_t>(request) + 1);
 }
 
-// Cancelled is a prefill response status. The acquired ticket carries the cancellation cause
-// even if the primary has not observed the host cancellation line.
-enum class ExpertWireStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3, Cancelled = 4 };
+// Status of a prefill ring header. Cancelled is a response status: the acquired ticket carries
+// the cancellation cause even if the primary has not observed the host cancellation line.
+enum class ExpertWireStatus : std::uint32_t { Work = 1, Failed = 3, Cancelled = 4 };
+// Status of a decode packet, the 2-bit status field of its publication word (raw 0 is invalid).
+// A request is Failed only when its CUDA writer found the packet invalid and recorded Protocol; a
+// response is Failed only when its HIP import failed or was cancelled and recorded the cause.
+enum class ExpertDecodeStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3 };
 // The two decode rings. A decode round of T packed columns either sends each layer's request on
 // the primary ring alone (one packet of T columns), or splits its columns into a first packet of
 // F columns on the primary ring and a second of T - F columns on the split ring, the same layer's
@@ -70,19 +79,100 @@ expert_wire_fatal(ExpertWireError code) noexcept {
 // Each sequence has exactly one writer. Payload/status fields are protected by release/acquire
 // of sequence; host never changes them while a round is active. Cancellation has its own line.
 // After successful joins the host may clear benign cancellation codes and copy guards, never
-// sequence flags. Each GPU owns its failure record while active; fatal causes supersede only
-// cancellation, and are retained across rounds.
+// sequence flags or publication words. Each GPU owns its failure record while active; fatal causes
+// supersede only cancellation, and are retained across rounds.
+// A prefill ring entry's request or response header.
 struct alignas(128) ExpertWireHeader {
     std::uint64_t sequence;
-    // A decode header's `tokens` is its packet's columns (expert_packet_tokens), a prefill
-    // header's the request's tokens; `compact_tokens` is the compact count N <= tokens.
+    // The request's tokens; `compact_tokens` equals it.
     std::uint32_t version, layer, tokens, compact_tokens;
     ExpertWireStatus status;
-    // Raw DMA exclusion, not a packet flag. Request: CUDA's writer-active sequence (0 idle).
-    // Response: HIP's failed-source seal sequence (0 unsealed). Separate single writers use
-    // system sequentially-consistent stores/loads, not unsupported mapped-host atomic RMW.
+};
+
+// A decode slot's request or response header: one publication word, written by one aligned 64-bit
+// system-scope release store that publishes the packet (expert_decode_word), so a consumer's
+// polling load returns the sequence and every field it checks at once. Correctness depends on
+// 8-byte single-copy atomicity of a racing read across both PCIe links (an aligned QW is one TLP);
+// the mailbox test's word-atomicity fuzz qualifies it. Never written as part of a vector access.
+struct alignas(128) ExpertDecodeHeader {
+    std::uint64_t word;
+    // Raw DMA exclusion of the request-DMA route (packets of at least kExpertMailboxDmaTokens
+    // columns), not a packet flag. Request: CUDA's writer-active sequence (0 idle). Response:
+    // HIP's failed-source seal sequence (0 unsealed). Separate single writers use system
+    // sequentially-consistent stores/loads, not unsupported mapped-host atomic RMW.
     std::uint64_t copy_guard;
 };
+
+// Decode publication word: bits 63..22 the round sequence (< kExpertSequenceLimit), 21..16 the
+// layer, 15..14 the ExpertDecodeStatus, 13..7 the packet's columns (expert_packet_tokens) and 6..0
+// the compact count N <= columns. Every field is masked to its width, so an out-of-range input
+// never changes another field. A Failed word carries zero columns and count.
+inline constexpr unsigned kExpertDecodeLayerShift       = 16;
+inline constexpr unsigned kExpertDecodeStatusShift      = 14;
+inline constexpr unsigned kExpertDecodeColumnsShift     = 7;
+inline constexpr std::uint64_t kExpertDecodeLayerMask   = 0x3f;
+inline constexpr std::uint64_t kExpertDecodeStatusMask  = 0x3;
+inline constexpr std::uint64_t kExpertDecodeColumnsMask = 0x7f;
+inline constexpr std::uint64_t kExpertDecodeCompactMask = 0x7f;
+static_assert(kExpertMailboxMaxTokens <= kExpertDecodeColumnsMask &&
+              kExpertMailboxLayers <= kExpertDecodeLayerMask + 1);
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
+expert_decode_word(std::uint64_t sequence, std::uint32_t layer, ExpertDecodeStatus status,
+                   std::uint32_t columns, std::uint32_t compact) noexcept {
+    return (sequence << kExpertDecodeSequenceShift) |
+           ((layer & kExpertDecodeLayerMask) << kExpertDecodeLayerShift) |
+           ((static_cast<std::uint64_t>(status) & kExpertDecodeStatusMask)
+            << kExpertDecodeStatusShift) |
+           ((columns & kExpertDecodeColumnsMask) << kExpertDecodeColumnsShift) |
+           (compact & kExpertDecodeCompactMask);
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
+expert_decode_sequence(std::uint64_t word) noexcept {
+    return word >> kExpertDecodeSequenceShift;
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_layer(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>((word >> kExpertDecodeLayerShift) & kExpertDecodeLayerMask);
+}
+
+// The raw status field; 0 names no ExpertDecodeStatus.
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_status(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>((word >> kExpertDecodeStatusShift) & kExpertDecodeStatusMask);
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_columns(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>((word >> kExpertDecodeColumnsShift) &
+                                      kExpertDecodeColumnsMask);
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_compact(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>(word & kExpertDecodeCompactMask);
+}
+
+// The compact count of a Work or Skip word that describes exactly `layer`'s packet of `columns`
+// columns: N <= columns, Skip exactly when N is zero. Anything else, including a Failed word, is
+// not a valid packet (callers classify Failed themselves before this check).
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr bool
+expert_decode_packet_valid(std::uint64_t word, std::uint32_t layer,
+                           std::uint32_t columns) noexcept {
+    const std::uint32_t compact = expert_decode_compact(word);
+    const std::uint32_t status  = expert_decode_status(word);
+    const auto expected = static_cast<std::uint32_t>(compact == 0 ? ExpertDecodeStatus::Skip
+                                                                  : ExpertDecodeStatus::Work);
+    return expert_decode_layer(word) == layer && expert_decode_columns(word) == columns &&
+           compact <= columns && status == expected;
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr bool
+expert_decode_failed(std::uint64_t word) noexcept {
+    return expert_decode_status(word) == static_cast<std::uint32_t>(ExpertDecodeStatus::Failed);
+}
 
 // The round's ingress line. `tokens` is a decode round's packed columns T (a prefill round's
 // ring-entry capacity); `first_tokens` is F, the columns of the primary ring's packet of a round
@@ -124,7 +214,7 @@ struct alignas(128) ExpertWireFailure {
     ExpertDecodeRing ring;
 };
 
-static_assert(sizeof(ExpertWireHeader) == 128);
+static_assert(sizeof(ExpertWireHeader) == 128 && sizeof(ExpertDecodeHeader) == 128);
 static_assert(sizeof(ExpertWireControl) == 128);
 static_assert(sizeof(ExpertWireCancellation) == 128);
 static_assert(sizeof(ExpertWireFailure) == 128);
@@ -163,8 +253,8 @@ struct alignas(128) ExpertHipRoundTimes {
 // Runtime-neutral aliases: these addresses are valid only on the named runtime. Input planes
 // are BF16[T,2560], I32[T,10], FP32[T,10]; output BF16[T,2560]. All bases are 16-byte aligned.
 struct ExpertMailboxSlot {
-    ExpertWireHeader* request;
-    ExpertWireHeader* response;
+    ExpertDecodeHeader* request;
+    ExpertDecodeHeader* response;
     void* activations;
     void* ids;
     void* weights;

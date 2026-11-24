@@ -29,9 +29,20 @@ One wire revision (`kExpertWireVersion` 4) makes three changes to the decode slo
      at publish time.
    - Together these remove about 3-4.5 µs of dependent round trips and fences from every
      mapped-route packet on the 5090 stream.
-3. **Ingress hoist on the R9700.** The control-line loads and the first poll's loads are issued
-   together. If the ISA check (§9) shows them serialized, the kernel is restructured until it
-   shows one round trip.
+3. **Ingress hoist on both sides.** The control-line loads and the first poll's loads are issued
+   together.
+   - The ISA of `678165f73` showed them serialized in the R9700 import: the leader's `global_load_b128`
+     of the control line was followed by `s_wait_loadcnt 0`, because the compiler completes every
+     load live into a loop and the packet width branched on the loaded values. The observer CTAs
+     serialized them the same way through scalar loads.
+   - The SASS showed the same on the 5090: the acquire branched on the ingress values before
+     polling, and the publisher branched on them before its copy.
+   - The fix peels the first poll and derives the packet width only after a match or at
+     publication.
+   - The checked ISA/SASS now shows the control and first-poll loads issued back to back, with one
+     wait (import leader and observers, acquire), and the publisher's ingress loads outstanding
+     across its copy.
+   - What remains before the first poll is the dependent kernarg pointer load.
 
 Out of scope:
 

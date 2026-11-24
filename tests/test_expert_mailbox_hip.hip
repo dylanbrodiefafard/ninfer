@@ -1,6 +1,10 @@
 #include "core/expert_mailbox.h"
+#include "expert_mailbox_word_fuzz.h"
+
 #include <hip/hip_runtime.h>
 
+#include <atomic>
+#include <cstddef>
 #include <string>
 
 // One CTA of 256 independent lanes checks every transported word, including odd-count metadata
@@ -125,4 +129,104 @@ void mailbox_test_prefill_echo(const void* x, void* out, const std::uint32_t* co
     prefill_echo<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(
         static_cast<const std::uint32_t*>(x), static_cast<std::uint32_t*>(out), count, seed);
     if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("prefill echo launch failed"); }
+}
+
+namespace {
+using ninfer::mailbox_fuzz::FuzzResult;
+
+std::uint64_t wall_clock_ticks_per_second(const ninfer::HipStream& stream) {
+    stream.bind();
+    int device = 0, rate_khz = 0;
+    auto status = hipGetDevice(&device);
+    if (status == hipSuccess) {
+        status = hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device);
+    }
+    if (status != hipSuccess || rate_khz <= 0) { throw ninfer::HipError("fuzz clock query failed"); }
+    return static_cast<std::uint64_t>(rate_khz) * 1000;
+}
+
+// One thread: publishes writer steps 0, 1, ... into *word with system-scope release stores, as the
+// helper Op's completion signal does, until `duration_ticks` pass, then release-stores 1 into
+// *stop.
+__global__ void fuzz_writer(std::uint64_t* word, std::uint64_t* stop, std::uint64_t duration_ticks) {
+    const auto start = static_cast<std::uint64_t>(wall_clock64());
+    for (std::uint64_t step = 0; step < ninfer::mailbox_fuzz::kFuzzMaxSteps &&
+                                 static_cast<std::uint64_t>(wall_clock64()) - start < duration_ticks;
+         ++step) {
+        __hip_atomic_store(word, ninfer::mailbox_fuzz::fuzz_word(step), __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __hip_atomic_store(stop, std::uint64_t{1}, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// One thread: polls *word with relaxed system-scope loads, as the request import does, issuing the
+// stop-flag load with each, until it sees the stop flag (then one last read) or `timeout_ticks`
+// pass. Classifies every changed value (FuzzResult).
+__global__ void fuzz_reader(const std::uint64_t* word, const std::uint64_t* stop,
+                            std::uint64_t timeout_ticks, FuzzResult* result) {
+    const auto start = static_cast<std::uint64_t>(wall_clock64());
+    FuzzResult r{};
+    std::uint64_t last  = 0;
+    std::int64_t newest = -2;
+    for (bool done = false;;) {
+        const auto seen = __hip_atomic_load(word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const auto flag = __hip_atomic_load(stop, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        ++r.reads;
+        if (seen != last) {
+            ++r.changes;
+            const std::int64_t step = ninfer::mailbox_fuzz::fuzz_step(seen);
+            if (step == -1) {
+                ++r.tears;
+            } else if (step < newest) {
+                ++r.regressions;
+            } else {
+                newest = step;
+            }
+            last = seen;
+        }
+        if (done) { break; }
+        done = flag != 0;
+        if (static_cast<std::uint64_t>(wall_clock64()) - start >= timeout_ticks) {
+            r.timed_out = 1;
+            break;
+        }
+    }
+    *result = r;
+}
+} // namespace
+
+void mailbox_test_fuzz_writer(std::uint64_t* word, std::uint64_t* stop, double seconds,
+                              const ninfer::HipStream& stream) {
+    const auto ticks = static_cast<std::uint64_t>(seconds * static_cast<double>(
+                                                                wall_clock_ticks_per_second(stream)));
+    fuzz_writer<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(word, stop, ticks);
+    if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("fuzz writer launch failed"); }
+}
+
+void mailbox_test_fuzz_reader(const std::uint64_t* word, const std::uint64_t* stop,
+                              double timeout_seconds, FuzzResult* result,
+                              const ninfer::HipStream& stream) {
+    const auto ticks = static_cast<std::uint64_t>(
+        timeout_seconds * static_cast<double>(wall_clock_ticks_per_second(stream)));
+    fuzz_reader<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(word, stop, ticks, result);
+    if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("fuzz reader launch failed"); }
+}
+
+// Keeps the R9700's link busy until `stop`: alternating 64 MiB host-to-device and device-to-host
+// copies between pinned host memory and VRAM on `stream`, one direction at a time.
+void mailbox_test_hip_copy_loop(const std::atomic<bool>& stop, const ninfer::HipStream& stream) {
+    constexpr std::size_t kBytes = std::size_t{64} << 20;
+    stream.bind();
+    const ninfer::HipPinnedBuffer host(kBytes);
+    const ninfer::HipBuffer device(kBytes);
+    const auto queue = static_cast<hipStream_t>(stream.get());
+    for (bool upload = true; !stop.load(std::memory_order_relaxed); upload = !upload) {
+        auto status =
+            upload ? hipMemcpyAsync(device.data(), host.data(), kBytes, hipMemcpyHostToDevice, queue)
+                   : hipMemcpyAsync(host.data(), device.data(), kBytes, hipMemcpyDeviceToHost, queue);
+        if (status == hipSuccess) { status = hipStreamSynchronize(queue); }
+        if (status != hipSuccess) {
+            throw ninfer::HipError(std::string("fuzz copy loop: ") + hipGetErrorString(status));
+        }
+    }
 }

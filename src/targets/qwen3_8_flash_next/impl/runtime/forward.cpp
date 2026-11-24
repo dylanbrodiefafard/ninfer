@@ -2003,7 +2003,8 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                   compact_x, compact_ids, compact_weights, stream_);
         expert_mailbox_cuda_publish(panels.mailbox, static_cast<std::uint32_t>(layer),
                                     compact_x.data, compact_ids.data, compact_weights.data,
-                                    panels.compact_count, stream_);
+                                    panels.compact_count, static_cast<std::uint32_t>(tokens),
+                                    stream_);
     }
 #endif
     // Both halves snapshot placement before the single union admission. Once B has published,

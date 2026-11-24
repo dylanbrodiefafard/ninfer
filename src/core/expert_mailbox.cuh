@@ -16,18 +16,16 @@ __device__ inline std::uint64_t now_ns() {
 }
 
 // The round's ingress line, host-written before either runtime's graph launches and constant
-// until both join. A polling or publishing leader reads it once (one mapped round trip) and
-// passes the values on. `tokens` is the columns of the packet the view's ring carries this round
-// (expert_packet_tokens; 0 when the ring carries none).
+// until both join: the raw values, read once by a leader (one mapped round trip). Nothing derived
+// from them is computed at the read, so their latency overlaps whatever the leader issues next
+// until the first use (expert_packet_tokens gives the ring's packet width).
 struct Ingress {
     std::uint64_t sequence;
-    std::uint32_t tokens;
+    std::uint32_t tokens, first_tokens;
 };
 
 __device__ inline Ingress ingress(const ExpertMailboxView& view) {
-    const auto sequence = view.control->sequence;
-    const auto tokens = view.control->tokens, first = view.control->first_tokens;
-    return {sequence, expert_packet_tokens(view.ring, tokens, first)};
+    return {view.control->sequence, view.control->tokens, view.control->first_tokens};
 }
 
 __device__ inline void fail(const ExpertWireLines& view, ExpertDecodeRing ring, std::uint32_t layer,
@@ -82,87 +80,85 @@ __device__ inline bool aborted(const ExpertWireLines& view, std::uint64_t sequen
     return (host_abort == sequence) | own_fatal | peer_fatal;
 }
 
-// CTA collective before any mapped payload store. The leader reads the ingress line into the
-// shared `round`, which the barrier publishes to every thread. Serializes an in-flight CUDA
-// writer against the HIP failure seal, so unconditional fixed DMA cannot race a late failed
-// publication.
-__device__ inline bool begin_request(const ExpertMailboxView& view, std::uint32_t layer,
-                                     Ingress& round) {
-    __shared__ bool writable;
-    if (threadIdx.x == 0) {
-        round               = ingress(view);
-        const auto sequence = round.sequence;
-        // Store→system fence→peer load is the two-single-writer exclusion handshake. If HIP
-        // has already observed idle and sealed, CUDA must observe that seal before any store.
-        Sequence(view.slots[layer].request->copy_guard).store(sequence, cuda::memory_order_seq_cst);
-        __threadfence_system();
-        const auto seal =
-            Sequence(view.slots[layer].response->copy_guard).load(cuda::memory_order_seq_cst);
-        writable = (seal != sequence) & !cancelled(view, sequence);
-        if (!writable) {
-            Sequence(view.slots[layer].request->copy_guard).store(0, cuda::memory_order_release);
-            fail(view, layer, ExpertWireError::Cancelled);
-        }
-    }
-    __syncthreads();
-    return writable;
-}
-
-// CTA collective, exactly one 256-thread block per slot. Called after every payload writer has
-// finished its vector/scalar stores. Every writer fences; the barrier precedes leader release.
-// N==0 transmits only a SKIP header, and must still be consumed by the prequeued helper graph.
-__device__ inline void publish_request(const ExpertMailboxView& view, std::uint32_t layer,
-                                       std::uint32_t count, Ingress round) {
+// Leader only, request-DMA route (packets of at least kExpertMailboxDmaTokens columns), before
+// any mapped payload store: claims the slot's writer guard for `round`. Store -> system fence ->
+// peer load is the two-single-writer exclusion handshake: if HIP has already observed a failed
+// import and sealed the slot, CUDA observes that seal before any store; otherwise HIP's seal waits
+// for the guard to clear. Writability depends on the seal alone: a cancelled round's packet may be
+// written, since nothing licenses it and the seal joins the writer. An unwritable slot is released
+// at once and the packet is never published.
+__device__ inline bool claim_writer(const ExpertMailboxView& view, std::uint32_t layer,
+                                    std::uint64_t sequence) {
+    Sequence(view.slots[layer].request->copy_guard).store(sequence, cuda::memory_order_seq_cst);
     __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        auto* header           = view.slots[layer].request;
-        header->version        = kExpertWireVersion;
-        header->layer          = layer;
-        header->tokens         = round.tokens;
-        header->compact_tokens = count;
-        // A ring without a packet this round (tokens 0) cannot publish, nor can a packet wider
-        // than the ring's slots.
-        const bool invalid =
-            (count > round.tokens) | (round.tokens == 0) | (round.tokens > view.capacity);
-        if (invalid) { fail(view, layer, ExpertWireError::Protocol); }
-        header->status = (invalid || cancelled(view, round.sequence))
-                             ? ExpertWireStatus::Failed
-                             : (count == 0 ? ExpertWireStatus::Skip : ExpertWireStatus::Work);
-        Sequence(header->sequence).store(round.sequence, cuda::memory_order_release);
-        Sequence(header->copy_guard).store(0, cuda::memory_order_release);
+    const auto seal =
+        Sequence(view.slots[layer].response->copy_guard).load(cuda::memory_order_seq_cst);
+    if (seal == sequence) {
+        Sequence(view.slots[layer].request->copy_guard).store(0, cuda::memory_order_release);
+        fail(view, layer, ExpertWireError::Cancelled);
+        return false;
     }
+    return true;
 }
 
-// Leader only, after the sequence matched: the header must describe exactly this layer's Work
-// response of the ring's packet for count compact tokens. Reads nothing but the header.
-// Every field is loaded before any comparison (non-short-circuit &), so the loads issue together.
-__device__ inline bool response_matches(const ExpertWireHeader& header, std::uint32_t layer,
-                                        std::uint32_t count, Ingress round) {
-    const auto version = header.version, at = header.layer, tokens = header.tokens,
-               compact = header.compact_tokens;
-    const auto status  = header.status;
-    return (version == kExpertWireVersion) & (at == layer) & (tokens == round.tokens) &
-           (compact == count) & (status == ExpertWireStatus::Work);
+// Leader only, after every payload writer's system fence and the CTA barrier: publishes request
+// `layer` of `round` for the packet of `tokens` columns (the captured graph's) with `count`
+// compact columns, as one release store of its publication word. A packet is invalid when the
+// round's ingress packet is not `tokens`, the ring's slots are narrower, or count exceeds tokens;
+// it is then published Failed after CUDA's Protocol record (release-ordered before the word), so
+// HIP's import drains instead of waiting out its deadline. N == 0 publishes Skip, which the
+// prequeued helper graph must still consume.
+__device__ inline void publish_request(const ExpertMailboxView& view, std::uint32_t layer,
+                                       std::uint32_t tokens, std::uint32_t count, Ingress round) {
+    const bool invalid =
+        (expert_packet_tokens(view.ring, round.tokens, round.first_tokens) != tokens) |
+        (tokens > view.capacity) | (count > tokens);
+    if (invalid) { fail(view, layer, ExpertWireError::Protocol); }
+    const auto word =
+        invalid
+            ? expert_decode_word(round.sequence, layer, ExpertDecodeStatus::Failed, 0, 0)
+            : expert_decode_word(round.sequence, layer,
+                                 count == 0 ? ExpertDecodeStatus::Skip : ExpertDecodeStatus::Work,
+                                 tokens, count);
+    Sequence(view.slots[layer].request->word).store(word, cuda::memory_order_release);
 }
 
-// Response states a polling leader distinguishes.
-enum class ResponseWait : std::uint32_t { Published, Stopped, Expired };
+// Response states a polling leader distinguishes. Published: a valid Work word of this round for
+// the expected count. Drained: a drain flag (cancellation or a failure code) was set in the poll
+// that ended the wait, or the word is Failed, whose cause HIP recorded before publishing it.
+// Invalid: this round's word describes another packet than `count` columns of the ring's packet.
+// Expired: the layer deadline passed.
+enum class ResponseWait : std::uint32_t { Published, Drained, Invalid, Expired };
 
-// Leader only: polls response `layer` until its sequence is this round's, a drain flag is set
-// (Stopped) or, when bounded, the layer deadline passes (Expired). Each poll issues the sequence
-// and drain-flag loads together, one mapped round trip; the system acquire fence after a match
-// makes the matching relaxed load the response acquire (PTX fence-based acquire pattern), so
-// header and payload reads that follow observe the publisher's stores.
+// Leader only: polls response `layer` until its word carries this round's sequence, a drain flag
+// is set or, when bounded, the layer deadline passes. The ingress loads and the first poll are
+// issued together (the first poll is peeled and the ring's packet width is derived only after a
+// match), and each poll issues the word and drain-flag loads together, one mapped round trip. A
+// drain flag loaded with the matching word still drains, so no payload of a round the host has
+// already cancelled is read. The matched word is classified without another load: it carries the
+// response's layer, status, columns and count. On Published the system acquire fence makes the
+// matching relaxed load the response acquire (PTX fence-based acquire pattern), so the payload
+// reads that follow observe the publisher's stores.
 __device__ inline ResponseWait wait_response(const ExpertMailboxView& view, std::uint32_t layer,
-                                             Ingress round, bool bounded) {
+                                             std::uint32_t count, bool bounded) {
     const std::uint64_t start = now_ns();
-    auto* header              = view.slots[layer].response;
-    for (;;) {
-        const auto seen = Sequence(header->sequence).load(cuda::memory_order_relaxed);
-        const bool stop = cancelled(view, round.sequence);
-        if (seen == round.sequence) { break; }
-        if (stop) { return ResponseWait::Stopped; }
+    auto* const header        = view.slots[layer].response;
+    const Ingress round       = ingress(view);
+    auto seen                 = Sequence(header->word).load(cuda::memory_order_relaxed);
+    auto stop                 = cancelled(view, round.sequence);
+    for (;; seen = Sequence(header->word).load(cuda::memory_order_relaxed),
+            stop = cancelled(view, round.sequence)) {
+        if (stop) { return ResponseWait::Drained; }
+        if (expert_decode_sequence(seen) == round.sequence) {
+            if (expert_decode_failed(seen)) { return ResponseWait::Drained; }
+            const std::uint32_t packet =
+                expert_packet_tokens(view.ring, round.tokens, round.first_tokens);
+            if (count > packet || !expert_decode_packet_valid(seen, layer, packet) ||
+                expert_decode_compact(seen) != count) {
+                return ResponseWait::Invalid;
+            }
+            break;
+        }
         if (bounded && now_ns() - start >= kExpertLayerDeadlineNs) { return ResponseWait::Expired; }
         __nanosleep(64);
     }
@@ -171,51 +167,34 @@ __device__ inline ResponseWait wait_response(const ExpertMailboxView& view, std:
 }
 
 // Leader of the first acquiring CTA only, the layer's single CUDA failure writer. Caller
-// broadcasts the result with a CTA barrier before any payload reader runs.
+// broadcasts the result with a CTA barrier before any payload reader runs. A Drained wait records
+// Cancelled, a no-op beside an existing record (HIP's cause of a Failed word in particular).
 __device__ inline bool acquire_response(const ExpertMailboxView& view, std::uint32_t layer,
-                                        std::uint32_t count, Ingress round) {
-    if (count > round.tokens) {
-        fail(view, layer, ExpertWireError::Protocol);
-        return false;
-    }
-    switch (wait_response(view, layer, round, true)) {
-    case ResponseWait::Stopped:
+                                        std::uint32_t count) {
+    switch (wait_response(view, layer, count, true)) {
+    case ResponseWait::Published:
+        return true;
+    case ResponseWait::Drained:
         fail(view, layer, ExpertWireError::Cancelled);
+        return false;
+    case ResponseWait::Invalid:
+        fail(view, layer, ExpertWireError::Protocol);
         return false;
     case ResponseWait::Expired:
         fail(view, layer, ExpertWireError::Deadline);
         return false;
-    case ResponseWait::Published:
-        break;
     }
-    // The drain-flag and header loads all issue before either result is tested.
-    const bool stop    = cancelled(view, round.sequence);
-    const bool matches = response_matches(*view.slots[layer].response, layer, count, round);
-    if (stop) {
-        fail(view, layer, ExpertWireError::Cancelled);
-        return false;
-    }
-    if (!matches) {
-        fail(view, layer, ExpertWireError::Protocol);
-        return false;
-    }
-    return true;
+    return false;
 }
 
-// Leader of every other acquiring CTA: the same acquire and checks, but no deadline and no
-// failure record. The first CTA is active whenever another is (count >= 1), and every way its
-// leader stops early (protocol, cancellation, deadline) leaves a cancellation or failure code
-// that cancelled() observes, so this wait ends within that leader's deadline. Caller broadcasts
-// the result with a CTA barrier before any payload reader runs.
+// Leader of every other acquiring CTA: the same wait and checks, but no deadline and no failure
+// record. The first CTA is active whenever another is (count >= 1), and every way its leader
+// stops early (protocol, cancellation, deadline) leaves a cancellation or failure code that
+// cancelled() observes, so this wait ends within that leader's deadline. Caller broadcasts the
+// result with a CTA barrier before any payload reader runs.
 __device__ inline bool observe_response(const ExpertMailboxView& view, std::uint32_t layer,
-                                        std::uint32_t count, Ingress round) {
-    if (count > round.tokens ||
-        wait_response(view, layer, round, false) != ResponseWait::Published) {
-        return false;
-    }
-    const bool stop    = cancelled(view, round.sequence);
-    const bool matches = response_matches(*view.slots[layer].response, layer, count, round);
-    return !stop && matches;
+                                        std::uint32_t count) {
+    return wait_response(view, layer, count, false) == ResponseWait::Published;
 }
 
 // One thread. Release-publishes prefill request `shape.request` after its payload DMA completed
