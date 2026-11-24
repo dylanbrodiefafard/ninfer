@@ -680,8 +680,9 @@ Complete → Commit → Fence → Free:
 3. **Complete.** At a boundary, the host polls the copy event; it never blocks. A copy into RAM
    is then checksummed on the CPU against the record's startup checksum while the source is still
    durable (M3). In adaptive mode the startup record pass computes the checksum table (U64 per
-   record, 196 KB) for all 24,576 records as it streams them (N8). On a mismatch the copy is redone once, and a second mismatch fails the Program
-   with `ExpertMoveError`.
+   record, 196 KB) for all 24,576 records as it streams them (N8). A mismatch fails the Program
+   with `ExpertMoveError`: the copy engines do not corrupt data silently, so a mismatch is a bug
+   or a hardware fault, and a retry would hide it.
 4. **Commit** at a later settled boundary (§17.3, commit).
 5. **Fence**, then **Free** s, which clears its busy mark.
 
@@ -828,7 +829,7 @@ reader that can still name it has passed.
 - **Candidates,** once per epoch, per codec and per boundary pair (hi, lo) ∈ {(P, RAM), (H, RAM),
   (P, H)}:
   - Zip the hottest non-busy records of lo with the coldest non-busy records of hi.
-  - Accept a pair while `λ_r ≥ hysteresis · λ_v + margin` and neither record committed a move
+  - Accept a pair while `λ_r > λ_v` and `λ_r ≥ hysteresis · λ_v + margin` and neither record committed a move
     within the last `guard` lookups of volume.
   - The gain is `(λ_r − λ_v) · (cost_lo − cost_hi)`, with per-lookup costs from §2's measured
     proxies: P 1.7 µs, H 4.5 µs, RAM 42 µs.
@@ -1034,6 +1035,15 @@ The CPU policy, its oracle and the replay tool are built alongside steps 1–2.
    Gates: tests 2 and 5–9.
 3. **Policy:** the criticality gate, the flag and parameters, the service hook and the telemetry.
    Gates: tests 1 and 10, and the replay tool.
+
+**Status.** Steps 1–3 are implemented with these items open:
+
+- test 6 (R9700 coherence of a reused bank slot) and the N7 delay kernels of test 5;
+- tests 2 (CPU executor model), 8 (graph against eager) and 9 (lifecycle and injected failures);
+- the R9700 reserve for the HIP registration of the RAM pool (§17.2);
+- the route-profile `movement` telemetry (§17.4); `ExpertMovementStats` holds its counters;
+- the bank slot is not poisoned: no bank slot enters a free list, and the exchange that empties
+  one rewrites it, so test 6 is the check that covers it.
 
 ### 17.8 Contract changes (AGENTS.md, expert-helper document, `docs/cli.md`, `docs/serving.md`)
 

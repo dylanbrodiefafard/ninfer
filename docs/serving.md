@@ -1126,7 +1126,9 @@ an OFF build are rejected. There is no request JSON field or per-request toggle;
 Anthropic schemas are unchanged. Omitting the flag keeps the ordinary CUDA path. The server environment needs
 `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` and `HIP_VISIBLE_DEVICES=0`: HIP also honors
 `CUDA_VISIBLE_DEVICES` as its device filter, which hides the R9700 when it selects the NVIDIA
-primary (see [CLI](cli.md#experimental-flash-next-expert-helper)).
+primary (see [CLI](cli.md#experimental-flash-next-expert-helper)). `--expert-residency adaptive`
+and its `--expert-residency-*` parameters (see [CLI](cli.md)) move records between the cards and
+host RAM while serving; the default `static` keeps the startup placement.
 
 One gfx1201 R9700 holds an immutable, compiled-profile-selected subset of routed experts for
 packed decode/verification. One RTX 5090 remains primary; prefill, shared experts, routing,
