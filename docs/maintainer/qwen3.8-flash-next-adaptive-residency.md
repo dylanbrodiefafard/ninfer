@@ -762,6 +762,13 @@ commit out of H clears it. Both kernels run on the HIP execution stream before t
 `begin_round`. Prefill splits by the local bit, so each prefill round, super-chunk included, sees the
 directory as it stands at its start (L2).
 
+**Side table (stage 4a, merged).** The startup-fixed per-class `MoeMirrorSide` word only chooses
+where a round runs routes of records that are resident in a flex slot while their durable copy is
+in H. The commit keeps that meaning exact: the mirror-domain bit is F3 ∧ H from the directory, a
+record leaving H loses its flex copy at the same commit, and with `Helper0` the partition reads
+only the local bits (P ∪ RAM), which the same commit sets. Neither the table nor its device word
+changes under movement.
+
 With no admit-eligible record (`T_F3 = 0`), `kMoeMirrorPaces` stays set while a P ↔ H exchange
 briefly holds a record in RAM. That affects only the halving pace, and the oracle accepts it (L6).
 
