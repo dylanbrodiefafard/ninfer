@@ -431,10 +431,27 @@ class Analysis:
         }
 
 
+def latest_route_snapshot(path):
+    """Return `path` itself, or for a per-start snapshot directory its newest snapshot.
+
+    Snapshot names embed a zero-padded write sequence, so the lexicographic maximum is the last
+    cumulative snapshot of that start.
+    """
+    if not path.is_dir():
+        return path
+    snapshots = sorted(path.glob("routes-*.json"))
+    if not snapshots:
+        raise ValueError(f"{path}: no routes-*.json snapshot")
+    return snapshots[-1]
+
+
 def merge_routes(paths):
-    """Sum one cumulative snapshot per serving start, for the offline placement generator."""
+    """Sum one cumulative snapshot per serving start, for the offline placement generator.
+
+    Each input is a snapshot file or a per-start snapshot directory (its newest snapshot).
+    """
     merged = None
-    for path in paths:
+    for path in map(latest_route_snapshot, paths):
         with path.open(encoding="utf-8") as source:
             profile = json.load(source)
         matrix = profile["decode_lookups"]
@@ -482,7 +499,9 @@ def main():
         help="override measured costs with nested JSON "
         "{placement:{C:{start_k:int, batch_ms:{K:ms}, priors:{K:[p,...]}}}}; priors optional",
     )
-    routes = commands.add_parser("merge-routes", help="sum one route snapshot per start")
+    routes = commands.add_parser(
+        "merge-routes", help="sum the newest snapshot of each start (file or per-start directory)"
+    )
     routes.add_argument("inputs", nargs="+", type=Path)
     args = parser.parse_args()
     paths = [path.resolve() for path in args.inputs]

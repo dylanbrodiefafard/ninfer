@@ -1,6 +1,8 @@
 #include "runtime/expert_route_profile.h"
 
 #include <cerrno>
+#include <cstdint>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -23,13 +25,14 @@ std::filesystem::path reserve_expert_route_profile(const std::filesystem::path& 
         throw std::system_error(errno, std::generic_category(),
                                 "reserve expert route profile beside '" + stem.string() + "'");
     }
-    const auto path = std::filesystem::path(directory) / "routes.json";
-    std::clog << "expert route profile: session snapshot " << path << '\n';
-    return path;
+    std::clog << "expert route profile: session snapshot directory " << directory << '\n';
+    return directory;
 }
 
-void write_expert_route_profile(const std::filesystem::path& path,
-                                const ExpertRouteProfile& profile, double uptime_s) {
+std::filesystem::path write_expert_route_profile(const std::filesystem::path& directory,
+                                                 std::uint64_t sequence,
+                                                 const ExpertRouteProfile& profile,
+                                                 double uptime_s) {
     constexpr std::size_t kLayers  = 48;
     constexpr std::size_t kExperts = 512;
     if (profile.decode_lookups.size() != kLayers * kExperts) {
@@ -43,6 +46,13 @@ void write_expert_route_profile(const std::filesystem::path& path,
     const double mb_per_round = profile.rounds == 0 ? 0
                                                     : static_cast<double>(profile.miss_bytes) /
                                                           static_cast<double>(profile.rounds) / 1e6;
+    const auto unix_seconds   = std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+    char name[64];
+    std::snprintf(name, sizeof name, "routes-%06llu-%lld.json",
+                  static_cast<unsigned long long>(sequence), static_cast<long long>(unix_seconds));
+    const std::filesystem::path path      = directory / name;
     const std::filesystem::path temporary = path.string() + ".tmp";
     try {
         std::ofstream out;
@@ -74,6 +84,7 @@ void write_expert_route_profile(const std::filesystem::path& path,
     }
     std::clog << "expert route profile: decode hit rate=" << hit_rate * 100
               << "% miss MB/round=" << mb_per_round << " rounds=" << profile.rounds << '\n';
+    return path;
 }
 
 } // namespace ninfer::targets::qwen3_8_flash_next
