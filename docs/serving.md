@@ -957,9 +957,10 @@ exchange bytes and speculative staging of unused records, so it is not measured 
 This is **not** the 5090-domain cache hit rate, whose denominator excludes helper-owned experts.
 The Program creates a private directory `PATH.<unix-seconds>-<unique>/` once per start; the
 parent directory must exist. It atomically publishes a new file there at startup, every five
-minutes at a settled round boundary, and at clean shutdown, and never replaces one. Files are
-named `routes-<sequence>-<unix-seconds>.json` (six-digit zero-padded write sequence from 000000,
-wall-clock seconds of the write). Each file is cumulative since process start, so subtracting
+minutes at a settled round boundary, and at clean shutdown. The file is fsynced before its
+atomic rename, and the single writer never reuses a name in the start's unique directory. Files
+are named `routes-<sequence>-<unix-seconds>.json` (six-digit zero-padded write sequence from
+000000, wall-clock seconds of the write); the sequence, not the timestamp, orders them. Each file is cumulative since process start, so subtracting
 consecutive files gives per-interval counts and the file series replays routing drift at
 five-minute resolution; the newest file is the whole start. Each file is about 140 KB, so a
 continuously busy server accumulates roughly 40 MB per day. There is no retention: delete old
@@ -1016,7 +1017,8 @@ python3 -I "$analyzer" analyze /path/to/speculation.jsonl
 python3 -I "$analyzer" merge-routes /path/to/expert-route-profile.json.* > /path/to/combined-routes.json
 ```
 
-`merge-routes` takes one input per start: a start directory (its newest snapshot is used) or one
+`merge-routes` takes one input per start: a start directory (its newest snapshot is used; an
+empty one, from a server stopped before its first write, is skipped with a warning) or one
 snapshot file.
 
 The analyzer reports per-placement, per-batch hop acceptance and measured-cost fixed-arm,

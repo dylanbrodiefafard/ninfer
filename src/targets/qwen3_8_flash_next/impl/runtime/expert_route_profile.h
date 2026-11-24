@@ -22,13 +22,12 @@ struct ExpertRouteProfile {
 [[nodiscard]] std::filesystem::path reserve_expert_route_profile(const std::filesystem::path& stem);
 
 // Publish one cumulative snapshot of the start as `routes-<sequence, 6 digits>-<unix seconds>.json`
-// in `directory`, never replacing an earlier file: a single Program owns the directory and passes
-// a strictly increasing `sequence`, so names sort in write order. Closes a same-directory
-// temporary file before the atomic rename. Invalid shape or I/O failure throws and publishes
-// nothing; earlier snapshots stay intact. Returns the published path.
-std::filesystem::path write_expert_route_profile(const std::filesystem::path& directory,
-                                                 std::uint64_t sequence,
-                                                 const ExpertRouteProfile& profile,
-                                                 double uptime_s);
+// in `directory`. The zero-padded sequence, not the timestamp (wall clock, which can step
+// backwards), orders the files. The file is fsynced, then renamed into place; rename replaces an
+// existing file, so history is kept only because a single Program owns the unique per-start
+// directory and passes a strictly increasing `sequence`. Invalid shape or I/O failure throws,
+// removes the temporary file and publishes nothing; earlier snapshots stay intact.
+void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
+                                const ExpertRouteProfile& profile, double uptime_s);
 
 } // namespace ninfer::targets::qwen3_8_flash_next

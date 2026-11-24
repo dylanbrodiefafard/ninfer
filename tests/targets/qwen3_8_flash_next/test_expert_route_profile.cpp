@@ -26,7 +26,17 @@ int main() {
         profile.misses              = {1, 2};
         profile.miss_bytes          = 6758400;
         profile.rounds              = 3;
-        const auto first            = write_expert_route_profile(directory, 0, profile, 12.5);
+        const auto only_snapshot    = [&directory] {
+            std::filesystem::path found;
+            for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+                if (entry.path().filename().string().rfind("routes-", 0) == 0) {
+                    found = entry.path();
+                }
+            }
+            return found;
+        };
+        write_expert_route_profile(directory, 0, profile, 12.5);
+        const auto first = only_snapshot();
         std::ifstream input(first);
         const auto json = nlohmann::json::parse(input);
         if (json.at("version") != 1 || json.at("rounds") != 3 ||
@@ -41,7 +51,13 @@ int main() {
         input.close();
         profile.decode_lookups[511] = 0;
         profile.rounds              = 4;
-        const auto second           = write_expert_route_profile(directory, 1, profile, 13);
+        write_expert_route_profile(directory, 1, profile, 13);
+        std::filesystem::path second;
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+            if (entry.path().filename().string().rfind("routes-000001-", 0) == 0) {
+                second = entry.path();
+            }
+        }
         input.open(first);
         const auto kept = nlohmann::json::parse(input);
         input.close();
@@ -64,7 +80,11 @@ int main() {
             throw std::runtime_error("route profile history was not kept complete and ordered");
         }
         const auto restarted = reserve_expert_route_profile(stem);
-        const auto third     = write_expert_route_profile(restarted, 0, profile, 0.5);
+        write_expert_route_profile(restarted, 0, profile, 0.5);
+        std::filesystem::path third;
+        for (const auto& entry : std::filesystem::directory_iterator(restarted)) {
+            third = entry.path();
+        }
         if (restarted == directory || !std::filesystem::exists(first) ||
             std::filesystem::exists(stem) || !std::filesystem::remove(third) ||
             !std::filesystem::remove(restarted)) {
@@ -73,7 +93,7 @@ int main() {
         bool rejected = false;
         profile.decode_lookups.clear();
         try {
-            (void)write_expert_route_profile(directory, 2, profile, 0);
+            write_expert_route_profile(directory, 2, profile, 0);
         } catch (const std::invalid_argument&) { rejected = true; }
         if (!rejected) { throw std::runtime_error("route profile accepted an invalid shape"); }
         if (!std::filesystem::remove(first) || !std::filesystem::remove(second) ||

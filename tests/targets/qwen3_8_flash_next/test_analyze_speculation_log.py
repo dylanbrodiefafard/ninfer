@@ -127,3 +127,7 @@ def test_route_directory_resolves_to_its_newest_snapshot(tmp_path) -> None:
     assert latest_route_snapshot(tmp_path).name == "routes-000010-90.json"
     explicit = tmp_path / "routes-000002-300.json"
     assert latest_route_snapshot(explicit) == explicit
+
+
+def test_empty_route_directory_has_no_snapshot(tmp_path) -> None:
+    assert latest_route_snapshot(tmp_path) is None
