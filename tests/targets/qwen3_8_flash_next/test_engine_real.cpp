@@ -124,14 +124,17 @@ std::string captured_stderr(Body&& body) {
     const bool restored = ::dup2(saved, STDERR_FILENO) >= 0;
     ::close(saved);
     require(restored, "cannot restore stderr");
-    std::rewind(file.get());
+    // Nothing went through the FILE's buffer, so the descriptor holds every byte written.
+    const int fd = ::fileno(file.get());
+    require(::lseek(fd, 0, SEEK_SET) == 0, "cannot rewind the captured stderr");
     std::string text;
     std::array<char, 4096> buffer{};
-    for (std::size_t read = 0;
-         (read = std::fread(buffer.data(), 1, buffer.size(), file.get())) > 0;) {
-        text.append(buffer.data(), read);
+    for (;;) {
+        const ssize_t got = ::read(fd, buffer.data(), buffer.size());
+        require(got >= 0, "cannot read the captured stderr");
+        if (got == 0) { return text; }
+        text.append(buffer.data(), static_cast<std::size_t>(got));
     }
-    return text;
 }
 
 // Deterministic in-vocabulary tokens; the content only needs to differ between prompts.
