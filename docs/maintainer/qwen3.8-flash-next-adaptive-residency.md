@@ -602,8 +602,14 @@ User decisions of 2026-11-23, which take precedence over §3, §7.6, §9 and §1
   against off, with the paired telemetry of §17.4.
 - **D11.** `--expert-residency static|adaptive` (CLI and serve, helper mode only; default `static`)
   selects movement. `static` keeps the startup placement for the process lifetime. Its storage
-  layout, startup placement and slot sizing equal the base, so for the same inputs and the same
-  mirror set its outputs are bit-identical to the base.
+  layout and slot sizing equal the base. Its startup placement equals the base whenever the base's
+  bank is at most 33,403,437,056 bytes, the fixed bank bound of §17.2 (for example the production
+  C12, 1M-token KV shape, whose bank is 33.25 GB); for the same inputs and the same mirror set its
+  outputs are then bit-identical to the base. Shapes whose base bank exceeded the bound, such as
+  decode-max 12 at small KV with a 620–633 MB reserve (33.48–33.51 GB banks), move about 36 of the
+  coldest F3 records from the bank to the host tail, so their H, tail, mirror domain and warm set
+  differ from the base and greedy helper output changes against base `9cb766cb0`; the placement
+  is still reproducible across restarts.
 - **D12.** Policy rates, thresholds, gates and costs are startup parameters
   (`ProgramOptions::expert_movement`; the main ones have CLI and serve flags), so serving evidence
   can retune them without a rebuild.
@@ -641,8 +647,9 @@ slot set is fixed at startup.
 | `RAM` | the pinned host store at today's packed layer-major offsets (chunk sizes unchanged), plus, in `adaptive` mode only, `K_c` slack slots in one further pinned chunk | `T_c` (+ `K_c`) |
 
 - `K_F3 = K_NVFP4 = 8` (38 MB). `static` has no slack chunk, so its layout and the startup mapping
-  reserve (`tail_store_mapping_bytes`) are those of the base, and so is its startup placement. Test 4
-  checks this line by line.
+  reserve (`tail_store_mapping_bytes`) are those of the base, and so is its startup placement
+  wherever the bank bound below does not bind. Test 4 checks this line by line at full-coverage
+  placements, where it never binds; the capped shapes are not covered by an identity check.
 - Every move stays within a codec, so each location's occupied count per codec stays constant.
   Only slack slots are in use transiently. The admittable F3 count that `FlexDemand` uses stays
   `T_F3`.
@@ -656,15 +663,16 @@ slot set is fixed at startup.
   mapping does not lower reported free VRAM).
 - **Bank allocation limit (both modes).** One `hipMalloc` of the whole bank budget can fail with
   free VRAM to spare. On the R9700, 33.55 GB failed with about 340 MB more free, and the largest
-  allocation that succeeded varied between runs from 33.48 GB to 33.52 GB (about total VRAM
-  less 690 to 730 MB). The bank budget is therefore at most the device's total VRAM less a fixed
+  allocation that succeeded varied between runs from 33.48 GB to 33.54 GB (about total VRAM
+  less 670 to 730 MB). The bank budget is therefore at most the device's total VRAM less a fixed
   768 MiB, a bound that depends only on the device, so a restart reproduces the placement; a bank
   allocation that still fails stops startup with an error naming that bound. Before this, a
   startup whose bank filled the budget (a host tail beside the bank) failed intermittently with
   "allocate device buffer: out of memory", for example `--with-helper --flex-refill` at two lanes
   on base 5d02b5ce6 (3 of 3 runs), and 8 lanes with a 5 GiB primary cache (1 of 3). Placements whose
   bank is within the bound (33.40 GB on the R9700), every full-coverage placement among them, are
-  those of the base; a capped placement holds less than the base attempted.
+  those of the base; a capped placement holds less than the base attempted (D11 names the shapes).
+  The bound is empirical, for this card and ROCm 7.1, not a driver guarantee.
 
 **Invariant (C′).** After every commit, each record has exactly one durable location, and its slot
 is named only by that location's tables. Flex slots hold clean duplicates of RAM records (tail
@@ -978,7 +986,8 @@ time of day.
 4. **Static identity** (H2), in three parts:
    - The startup placement lines (`expert-helper tiers …`, fixed and flex slots) are identical to
      base `5d02b5ce6` (the step-1 merge base, stage 4a with the default all-Primary side table) at
-     the test's KV configurations (N6).
+     the test's KV configurations (N6). These are decode-max 1, full-coverage placements with
+     22.0 GB banks, below the bank bound; capped placements (D11) are outside this check.
    - `parity decode-forced` with the helper, which never refills after startup, gives bit-exact
      teacher-forced logits against base `5d02b5ce6` built with the same flags.
    - The helper-on Engine suite with its existing `HistoryReplay` criteria passes.
@@ -1008,17 +1017,21 @@ time of day.
    - When a slot passes its fence, it is filled with 0xFF bytes: P by a device memset on the
      movement stream, RAM by a host memset, bank by a HIP memset on the x4 stream. The test checks
      once that each codec's scales decode that pattern to a non-finite value on both cards.
-   - Delay kernels run in front of the readers that host polling can race (N7): the start of
-     graph A and of refill select on the priority stream, the refill fill on `copy_stream_`, and
-     the demand fill stream.
+   - A delay kernel runs in front of each refill copy on the refill copy stream, the one reader of
+     host records whose work spans boundaries, so a host-side poll that raced it would read a
+     poisoned or reused slot (N7). Graph A, refill select and the demand fill stream read freed
+     slots only within the round that frees them and get no delay.
    - Test 5's schedule runs under this with speculation and pipelined halves. Every logit must be
      finite.
-8. **Graph against eager** (L5). For one round from one Program state after moves, with refill
-   issuance off, the graph and eager logits are bit-identical.
+8. **Graph against eager** (L5). For one round from one Program state after moves, the graph and
+   eager logits are bit-identical. Instead of turning refill issuance off, the test compares only
+   round pairs whose expert tables are equal at the start (at least 6 of 8 pairs): with the same
+   table and the same routes, both rounds' demand admissions match.
 9. **Lifecycle:**
    - teardown with a Gen5 and an x4 copy in flight;
-   - teardown after an injected x4 deadline expiry, which must release (leak) and not free, then
-     construct a fresh Program (H1);
+   - teardown after an injected x4 deadline expiry, which must release (leak) and not free (H1);
+     a fresh Program in the same process is not possible, since the leaked bank stays allocated on
+     the R9700, so restart after a fault is a process restart;
    - an injected HIP copy failure during a move, which poisons, gives no fallback and destroys
      cleanly;
    - cancellation, idle-timeout RAM eviction and continuation restore with movement on.
@@ -1065,7 +1078,8 @@ the R9700's caches. Test 8 compares graph and eager decode bit for bit after the
 over round pairs that start from the same expert table. Test 9 covers teardown with exchanges in
 flight, and `--helper-residency-fault-expiry` and `--helper-residency-fault-failure` inject a
 passed deadline or a failed completion into an H->RAM copy held in flight: the boundary fails
-with HipError, nothing commits, the next decode refuses to run and teardown keeps the pool. Open:
+with HipError, nothing commits, the next decode refuses to run, and the test captures teardown's
+stderr and requires the retention lines of the RAM pool, the host store and the helper. Open:
 
 - test 2 (CPU executor model);
 - bank slots are not poisoned: no bank slot enters a free list, and the exchange that empties one

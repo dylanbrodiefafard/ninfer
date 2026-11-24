@@ -218,10 +218,11 @@ struct ExpertResidencyOptions {
 // Applies one of the --expert-residency flags (--expert-residency static|adaptive,
 // --expert-residency-half-life LOOKUPS, --expert-residency-hysteresis RATIO,
 // --expert-residency-gen5-rate N, --expert-residency-x4-rate N, --expert-residency-gate on|off).
-// Returns false for any other flag; a malformed value throws std::invalid_argument. The target
-// checks the ranges.
-[[nodiscard]] inline bool parse_expert_residency_flag(ExpertResidencyOptions& options,
-                                                      std::string_view flag, std::string_view raw) {
+// Callers select the flag with is_expert_residency_flag before taking its value, so any other
+// flag is a caller bug and throws std::logic_error; a malformed value throws
+// std::invalid_argument. The target checks the ranges.
+inline void parse_expert_residency_flag(ExpertResidencyOptions& options, std::string_view flag,
+                                        std::string_view raw) {
     const auto number = [&](auto& out) {
         using Value = std::remove_reference_t<decltype(out)>;
         const std::string text(raw);
@@ -259,9 +260,8 @@ struct ExpertResidencyOptions {
         }
         options.criticality_gate = raw == "on";
     } else {
-        return false;
+        throw std::logic_error(std::string(flag) + " is not an --expert-residency flag");
     }
-    return true;
 }
 
 struct EngineOptions {

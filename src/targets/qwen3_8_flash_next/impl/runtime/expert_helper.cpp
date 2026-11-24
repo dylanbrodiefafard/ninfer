@@ -189,7 +189,10 @@ struct ExpertHelper::Impl {
         BankCopy direction{};
         HipEvent done;
         std::chrono::steady_clock::time_point deadline{};
-        bool finished = false;
+        // Qualification (inject_bulk_copy_fault Expiry): the deadline was moved to the injection
+        // time, so expiry does not mean the copy ran for kMirrorReadbackDeadline.
+        bool deadline_injected = false;
+        bool finished          = false;
     };
 
     std::vector<BankSlot> bank_slots;
@@ -232,8 +235,11 @@ struct ExpertHelper::Impl {
         }
         if (!copy.finished && std::chrono::steady_clock::now() >= copy.deadline) {
             mirror_failed = true;
-            throw HipError("expert helper bank copy exceeded its " +
-                           std::to_string(kMirrorReadbackDeadline.count()) + " s deadline");
+            throw HipError(copy.deadline_injected
+                               ? std::string("expert helper bank copy passed its injected deadline")
+                               : "expert helper bank copy exceeded its " +
+                                     std::to_string(kMirrorReadbackDeadline.count()) +
+                                     " s deadline");
         }
         return copy.finished;
     }
@@ -945,7 +951,8 @@ void ExpertHelper::inject_bulk_copy_fault(BulkCopyFault fault, std::chrono::micr
     }
     case BulkCopyFault::Expiry:
         for (const auto& copy : impl_->bulk_copies) {
-            copy->deadline = std::chrono::steady_clock::now();
+            copy->deadline          = std::chrono::steady_clock::now();
+            copy->deadline_injected = true;
         }
         break;
     case BulkCopyFault::Failure:

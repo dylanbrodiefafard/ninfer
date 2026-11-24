@@ -44,6 +44,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -58,6 +59,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -98,6 +100,38 @@ void apply_residency(fn::ProgramOptions& options, const Inputs& inputs) {
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
+}
+
+// Runs `body` with file descriptor 2 redirected to a temporary file and returns what it wrote.
+// stderr is unbuffered, so every fprintf in `body` reaches the file before the descriptor is
+// restored.
+template <typename Body>
+std::string captured_stderr(Body&& body) {
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(std::tmpfile(), &std::fclose);
+    require(file != nullptr, "cannot create a temporary file for stderr");
+    std::fflush(stderr);
+    const int saved = ::dup(STDERR_FILENO);
+    require(saved >= 0 && ::dup2(::fileno(file.get()), STDERR_FILENO) >= 0,
+            "cannot redirect stderr");
+    try {
+        std::forward<Body>(body)();
+    } catch (...) {
+        ::dup2(saved, STDERR_FILENO);
+        ::close(saved);
+        throw;
+    }
+    std::fflush(stderr);
+    const bool restored = ::dup2(saved, STDERR_FILENO) >= 0;
+    ::close(saved);
+    require(restored, "cannot restore stderr");
+    std::rewind(file.get());
+    std::string text;
+    std::array<char, 4096> buffer{};
+    for (std::size_t read = 0;
+         (read = std::fread(buffer.data(), 1, buffer.size(), file.get())) > 0;) {
+        text.append(buffer.data(), read);
+    }
+    return text;
 }
 
 // Deterministic in-vocabulary tokens; the content only needs to differ between prompts.
@@ -1912,8 +1946,9 @@ void helper_residency_startup(const Inputs& inputs, std::string_view pci) {
 // process: a poisoned helper keeps its bank until exit): with a copy into RAM held in flight on
 // the x4 stream, a passed deadline or a failed completion query must fail the next boundary with
 // HipError, commit nothing, poison the helper so the next decode round refuses to run (no round
-// with weights the move left half-copied), and leave a teardown that keeps the pool without
-// crashing.
+// with weights the move left half-copied), and leave a teardown that keeps the RAM pool, the host
+// store's pinned chunks and the helper's resources (it cannot free memory a held DMA may still
+// write), which the test reads from the retention lines teardown prints to stderr.
 void helper_residency_fault(const Inputs& inputs, std::string_view pci,
                             fn::ExpertHelper::BulkCopyFault fault) {
     ninfer::DeviceContext device(0);
@@ -1930,7 +1965,8 @@ void helper_residency_fault(const Inputs& inputs, std::string_view pci,
         options.expert_cache_bytes           = std::size_t{5} << 30;
         options.expert_residency             = fn::ExpertResidencyMode::Adaptive;
         options.expert_movement.epoch_rounds = 1 << 30; // only the requested exchange runs
-        fn::Program program(model, options, device);
+        std::optional<fn::Program> owner;
+        fn::Program& program                 = owner.emplace(model, options, device);
         fn::ExpertMovement& movement         = *program.expert_movement();
         const fn::ExpertDirectory& directory = *program.experts().directory();
         const fn::Lane lane                  = program.open_lane(4096, fn::LaneSampling{}).value();
@@ -1970,14 +2006,22 @@ void helper_residency_fault(const Inputs& inputs, std::string_view pci,
             program.decode(std::array{lane}, token, next);
         } catch (const ninfer::HipError&) { refused = true; }
         require(refused, std::string("a decode round ran on a helper poisoned by the ") + name);
-    } // ~Program keeps the pool behind the held copy
+        const std::string teardown = captured_stderr([&] { owner.reset(); });
+        std::cerr << teardown;
+        for (const char* retained :
+             {"expert movement retaining the RAM pool", "expert host store retaining",
+              "expert helper retaining unjoined resources"}) {
+            require(teardown.find(retained) != std::string::npos,
+                    std::string("the ") + name + " teardown did not report: " + retained);
+        }
+    }
     std::cout << "helper residency fault " << name
               << ": the helper is poisoned, nothing committed, "
-              << "teardown completed\n";
+              << "teardown kept the pool, the store and the helper\n";
 }
 
 // Test 5's schedule (--helper-residency-schedule): adaptive residency under aggressive policy
-// parameters, poisoned freed slots and 2 ms reader delays at every boundary, across DFlash K3
+// parameters, poisoned freed slots and a 20 ms delay in front of each refill copy, across DFlash K3
 // verification rounds of up to eight lanes (pipelined helper halves), a 40,000-token prefill whose
 // super-chunks have movement boundaries and verification rounds between them, and KV reclaims of
 // the lent extents while exchanges are in flight. Every round's tail logits must stay finite; the
