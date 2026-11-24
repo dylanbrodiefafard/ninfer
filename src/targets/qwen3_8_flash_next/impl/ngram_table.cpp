@@ -581,7 +581,7 @@ void NgramTable::read_pages(std::uint8_t* out) {
          finished != requests; finished = finished_requests_.load(std::memory_order_acquire)) {
         finished_requests_.wait(finished, std::memory_order_acquire);
     }
-    pages_read_ += requests;
+    pages_read_.fetch_add(requests, std::memory_order_relaxed);
     std::exception_ptr failure;
     {
         const std::lock_guard lock(failure_mutex_);
@@ -683,9 +683,9 @@ void NgramTable::fetch(std::span<std::uint8_t> out, NgramReplay replay) {
         page_starts_.push_back(misses_.size());
         read_pages(out.data());
     }
-    row_accesses_ += accesses_.size();
-    resident_row_accesses_ += resident_hits;
-    cached_row_accesses_ += cache_hits;
+    row_accesses_.fetch_add(accesses_.size(), std::memory_order_relaxed);
+    resident_row_accesses_.fetch_add(resident_hits, std::memory_order_relaxed);
+    cached_row_accesses_.fetch_add(cache_hits, std::memory_order_relaxed);
     if (replay == NgramReplay::Immediate) {
         for (const Access& access : accesses_) {
             if (!access.resident) { cache_touch(access.row, out.data() + access.offset); }

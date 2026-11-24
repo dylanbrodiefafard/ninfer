@@ -109,20 +109,28 @@ public:
 
     [[nodiscard]] std::int64_t rows() const noexcept { return rows_; }
 
+    // Statistics counters. A gather adds to each once, with relaxed atomics, so any thread may read
+    // them while a gather runs on another; a read sees whole gathers' contributions only per
+    // counter, not as a consistent set across counters.
+    //
     // Pages read from the file by gather() since construction (one per issued page read), counted
     // when a gather's reads finish, whether or not they succeeded.
-    [[nodiscard]] std::uint64_t pages_read() const noexcept { return pages_read_; }
+    [[nodiscard]] std::uint64_t pages_read() const noexcept {
+        return pages_read_.load(std::memory_order_relaxed);
+    }
 
     // Row accesses of every successful gather since construction, and those the resident tier
     // and the row cache served (the rest came from page reads).
-    [[nodiscard]] std::uint64_t row_accesses() const noexcept { return row_accesses_; }
+    [[nodiscard]] std::uint64_t row_accesses() const noexcept {
+        return row_accesses_.load(std::memory_order_relaxed);
+    }
 
     [[nodiscard]] std::uint64_t resident_row_accesses() const noexcept {
-        return resident_row_accesses_;
+        return resident_row_accesses_.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::uint64_t cached_row_accesses() const noexcept {
-        return cached_row_accesses_;
+        return cached_row_accesses_.load(std::memory_order_relaxed);
     }
 
     /**
@@ -260,10 +268,10 @@ private:
     FileDescriptor file_;
     std::int64_t rows_ = 0;
     NgramHashConstants constants_;
-    std::uint64_t pages_read_            = 0;
-    std::uint64_t row_accesses_          = 0;
-    std::uint64_t resident_row_accesses_ = 0;
-    std::uint64_t cached_row_accesses_   = 0;
+    std::atomic<std::uint64_t> pages_read_{0};
+    std::atomic<std::uint64_t> row_accesses_{0};
+    std::atomic<std::uint64_t> resident_row_accesses_{0};
+    std::atomic<std::uint64_t> cached_row_accesses_{0};
 
     std::size_t cache_sets_ = 0;
     std::vector<CacheWay> cache_ways_;
