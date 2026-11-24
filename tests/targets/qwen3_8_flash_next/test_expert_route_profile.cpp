@@ -13,10 +13,10 @@
 int main() {
     using namespace ninfer::targets::qwen3_8_flash_next;
     try {
-        const auto stem = std::filesystem::temp_directory_path() /
-                          ("ninfer-route-profile-" + std::to_string(getpid()) + ".json");
-        const auto path = reserve_expert_route_profile(stem);
-        if (std::filesystem::exists(path)) {
+        const auto stem      = std::filesystem::temp_directory_path() /
+                               ("ninfer-route-profile-" + std::to_string(getpid()) + ".json");
+        const auto directory = reserve_expert_route_profile(stem);
+        if (!std::filesystem::is_directory(directory) || !std::filesystem::is_empty(directory)) {
             throw std::runtime_error("route profile exposed an incomplete startup snapshot");
         }
         ExpertRouteProfile profile;
@@ -26,8 +26,18 @@ int main() {
         profile.misses              = {1, 2};
         profile.miss_bytes          = 6758400;
         profile.rounds              = 3;
-        write_expert_route_profile(path, profile, 12.5);
-        std::ifstream input(path);
+        const auto only_snapshot    = [&directory] {
+            std::filesystem::path found;
+            for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+                if (entry.path().filename().string().rfind("routes-", 0) == 0) {
+                    found = entry.path();
+                }
+            }
+            return found;
+        };
+        write_expert_route_profile(directory, 0, profile, 12.5);
+        const auto first = only_snapshot();
+        std::ifstream input(first);
         const auto json = nlohmann::json::parse(input);
         if (json.at("version") != 1 || json.at("rounds") != 3 ||
             json.at("identity").at("model_id") != "qwen3.8-flash-next" ||
@@ -41,31 +51,53 @@ int main() {
         input.close();
         profile.decode_lookups[511] = 0;
         profile.rounds              = 4;
-        write_expert_route_profile(path, profile, 13);
-        input.open(path);
-        const auto replaced = nlohmann::json::parse(input);
+        write_expert_route_profile(directory, 1, profile, 13);
+        std::filesystem::path second;
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+            if (entry.path().filename().string().rfind("routes-000001-", 0) == 0) {
+                second = entry.path();
+            }
+        }
+        input.open(first);
+        const auto kept = nlohmann::json::parse(input);
         input.close();
-        if (replaced.at("rounds") != 4 || replaced.at("decode_lookups").at(0).at(511) != 0 ||
-            std::filesystem::exists(path.string() + ".tmp")) {
-            throw std::runtime_error("route profile replacement was not complete");
+        input.open(second);
+        const auto added = nlohmann::json::parse(input);
+        input.close();
+        std::size_t files = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+            files += entry.path().extension() == ".json" ? 1 : 0;
+        }
+        const auto name = [](const std::filesystem::path& path) {
+            return path.filename().string();
+        };
+        if (first == second || files != 2 || name(first).rfind("routes-000000-", 0) != 0 ||
+            name(second).rfind("routes-000001-", 0) != 0 || name(first) >= name(second) ||
+            kept.at("rounds") != 3 || added.at("rounds") != 4 ||
+            added.at("decode_lookups").at(0).at(511) != 0 ||
+            std::filesystem::exists(first.string() + ".tmp") ||
+            std::filesystem::exists(second.string() + ".tmp")) {
+            throw std::runtime_error("route profile history was not kept complete and ordered");
         }
         const auto restarted = reserve_expert_route_profile(stem);
-        write_expert_route_profile(restarted, profile, 0.5);
-        input.open(path);
-        const auto prior_start = nlohmann::json::parse(input);
-        input.close();
-        if (restarted == path || prior_start.at("uptime_s") != 13 ||
-            std::filesystem::exists(stem) || !std::filesystem::remove(restarted) ||
-            !std::filesystem::remove(restarted.parent_path())) {
-            throw std::runtime_error("route profile restart replaced the prior snapshot");
+        write_expert_route_profile(restarted, 0, profile, 0.5);
+        std::filesystem::path third;
+        for (const auto& entry : std::filesystem::directory_iterator(restarted)) {
+            third = entry.path();
+        }
+        if (restarted == directory || !std::filesystem::exists(first) ||
+            std::filesystem::exists(stem) || !std::filesystem::remove(third) ||
+            !std::filesystem::remove(restarted)) {
+            throw std::runtime_error("route profile restart disturbed the prior start");
         }
         bool rejected = false;
         profile.decode_lookups.clear();
         try {
-            write_expert_route_profile(path, profile, 0);
+            write_expert_route_profile(directory, 2, profile, 0);
         } catch (const std::invalid_argument&) { rejected = true; }
         if (!rejected) { throw std::runtime_error("route profile accepted an invalid shape"); }
-        if (!std::filesystem::remove(path) || !std::filesystem::remove(path.parent_path())) {
+        if (!std::filesystem::remove(first) || !std::filesystem::remove(second) ||
+            !std::filesystem::remove(directory)) {
             throw std::runtime_error("profile cleanup failed");
         }
         std::cout << "OK expert route profile JSON\n";

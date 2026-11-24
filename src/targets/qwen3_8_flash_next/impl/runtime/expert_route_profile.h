@@ -17,13 +17,17 @@ struct ExpertRouteProfile {
     std::uint64_t rounds     = 0;
 };
 
-// Reserve a private timestamped per-start directory beside the stem; return its snapshot
-// path (not yet published), or an empty path when disabled.
+// Reserve a private timestamped per-start directory beside the stem and return it (empty when
+// the stem is empty, i.e. disabled). The directory holds the start's snapshot history.
 [[nodiscard]] std::filesystem::path reserve_expert_route_profile(const std::filesystem::path& stem);
 
-// A single Program owns path. Closes a same-directory temporary file before atomic rename.
-// Invalid shape or I/O failure throws; the prior snapshot remains intact on write failure.
-void write_expert_route_profile(const std::filesystem::path& path,
+// Publish one cumulative snapshot of the start as `routes-<sequence, 6 digits>-<unix seconds>.json`
+// in `directory`. The zero-padded sequence, not the timestamp (wall clock, which can step
+// backwards), orders the files. The file is fsynced, then renamed into place; rename replaces an
+// existing file, so history is kept only because a single Program owns the unique per-start
+// directory and passes a strictly increasing `sequence`. Invalid shape or I/O failure throws,
+// removes the temporary file and publishes nothing; earlier snapshots stay intact.
+void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
                                 const ExpertRouteProfile& profile, double uptime_s);
 
 } // namespace ninfer::targets::qwen3_8_flash_next

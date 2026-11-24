@@ -9,6 +9,7 @@ from tools.debug.qwen3_8_flash_next.analyze_speculation_log import (
     HELPER_PRIORS,
     START_K,
     Analysis,
+    latest_route_snapshot,
     records,
 )
 
@@ -118,3 +119,15 @@ def test_timing_records_average_per_cell(tmp_path) -> None:
         "tail_misses": 2.0,
         "link_5090_mb": 4.0,
     }
+
+
+def test_route_directory_resolves_to_its_newest_snapshot(tmp_path) -> None:
+    for name in ("routes-000009-100.json", "routes-000010-90.json", "routes-000002-300.json"):
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    assert latest_route_snapshot(tmp_path).name == "routes-000010-90.json"
+    explicit = tmp_path / "routes-000002-300.json"
+    assert latest_route_snapshot(explicit) == explicit
+
+
+def test_empty_route_directory_has_no_snapshot(tmp_path) -> None:
+    assert latest_route_snapshot(tmp_path) is None
