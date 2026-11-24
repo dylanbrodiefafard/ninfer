@@ -1024,8 +1024,8 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
         shape.split == (impl_->round_first_tokens != 0);
     // Each ring's request word names its packet's columns and compact count; the route plane
     // holds ten I32 ids per compact token, kMoeHelperInactiveExpert for a route kept local. A word
-    // of another round, a Failed word or one whose packet does not fit the ring cannot belong to
-    // a completed round.
+    // of another round, a Failed word or one whose width is not the ring's packet width this round
+    // (expert_packet_tokens of the round's shape) cannot belong to a completed round.
     LayerPackets packets{};
     bool headers_valid      = joined;
     const std::size_t rings = shape.split ? 2 : 1;
@@ -1033,12 +1033,13 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
         const ExpertMailboxView& view =
             impl_->mailbox.host_view(static_cast<ExpertDecodeRing>(ring));
         for (std::size_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
-            const std::uint64_t word    = view.slots[layer].request->word;
-            const std::uint32_t columns = expert_decode_columns(word);
+            const std::uint64_t word = view.slots[layer].request->word;
+            const std::uint32_t columns =
+                expert_packet_tokens(static_cast<ExpertDecodeRing>(ring), impl_->round_tokens,
+                                     impl_->round_first_tokens);
             const std::uint32_t compact = expert_decode_compact(word);
             if (expert_decode_sequence(word) != impl_->round_sequence ||
-                !expert_decode_packet_valid(word, static_cast<std::uint32_t>(layer), columns) ||
-                columns > view.capacity) {
+                !expert_decode_packet_valid(word, static_cast<std::uint32_t>(layer), columns)) {
                 headers_valid = false;
                 continue;
             }

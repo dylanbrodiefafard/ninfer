@@ -351,8 +351,8 @@ packet per layer, or two for a pipelined round, §12), one import kernel
 (the bounded wait/import of request L, which also stages response L's publication word) and the helper Op, which takes the imported ID and weight planes as they arrive and writes
 its BF16 rows directly into response L's mapped payload through the HIP alias. On the persistent
 route (T ≤ 48, `kMoeHelperPersistentMaxTokens`) the Op publishes response L itself as its
-completion signal: its last workgroup to finish release-stores the round sequence into the
-response sequence at system scope, so no kernel follows the Op on the response's critical path.
+completion signal: its last workgroup to finish release-stores the staged publication word into
+the response word at system scope, so no kernel follows the Op on the response's critical path.
 Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the BF16 return, which
 takes no completion signal; a one-thread publish kernel queued after it writes back the device L2
 and release-stores the same sequence. For a packet of fewer than 48 columns, the import kernel
@@ -434,7 +434,7 @@ or planes into staging, which nothing reads because the Op consumes only the zer
 All device polling is bounded: a **5-second layer wait deadline**, cancellation checks and a
 latched first-fatal-error record containing sequence/layer/side. One persistent host watchdog
 observes response completion and progress at coarse intervals while armed for a round, with a **30-second round deadline**;
-these are failure bounds, not performance targets. All 48 matching response sequences disarm
+these are failure bounds, not performance targets. All 48 response words of the round's sequence disarm
 it even if the host has not called finish; a host stall after completion is not a deadline error.
 Finish blocks on the HIP stream and then the CUDA stream without a polling sleep. Runtime errors
 are latched as typed Host failures only after the watchdog is disarmed and the round marked
@@ -533,7 +533,8 @@ with bounded per-record checksum readback compared to CPU checksums of the immut
 This transport check supplements, not replaces, exact codec/oracle tests. Run one small
 nonce-bearing request/response before graph capture/service readiness to catch unusable
 registration/system visibility. That exchange qualifies the wire (aliases, payload directions,
-64-bit sequences); its one-CTA stand-in publishes as the Op's completion signal does, but the
+64-bit publication words with both halves nonzero; it does not race, so 8-byte racing-read
+atomicity is qualified by the mailbox test's word-atomicity fuzz instead); its one-CTA stand-in publishes as the Op's completion signal does, but the
 Op's multi-workgroup publication path is covered by the Op's mapped-output test and the
 production-graph exchange tests, not at startup. An enabled runtime device/API failure must surface before serving.
 

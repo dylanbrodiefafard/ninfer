@@ -21,15 +21,19 @@ using ninfer::expert_wire_cuda::Sequence;
 using ninfer::mailbox_fuzz::FuzzResult;
 
 // One thread: publishes writer steps 0, 1, ... into *word with system-scope release stores, as the
-// request publisher does, until `duration_ns` have passed, then release-stores 1 into *stop.
-__global__ void fuzz_writer(std::uint64_t* word, std::uint64_t* stop, std::uint64_t duration_ns) {
+// request publisher does, until `duration_ns` have passed, then release-stores 1 into *stop and
+// writes the number of steps to *steps (device memory).
+__global__ void fuzz_writer(std::uint64_t* word, std::uint64_t* stop, std::uint64_t duration_ns,
+                            std::uint64_t* steps) {
     const std::uint64_t start = ninfer::expert_wire_cuda::now_ns();
-    for (std::uint64_t step = 0; step < ninfer::mailbox_fuzz::kFuzzMaxSteps &&
-                                 ninfer::expert_wire_cuda::now_ns() - start < duration_ns;
+    std::uint64_t step        = 0;
+    for (; step < ninfer::mailbox_fuzz::kFuzzMaxSteps &&
+           ninfer::expert_wire_cuda::now_ns() - start < duration_ns;
          ++step) {
         Sequence(*word).store(ninfer::mailbox_fuzz::fuzz_word(step), cuda::memory_order_release);
     }
     Sequence(*stop).store(1, cuda::memory_order_release);
+    *steps = step;
 }
 
 // One thread: polls *word with relaxed system-scope loads, as the response acquire does, issuing
@@ -55,6 +59,7 @@ __global__ void fuzz_reader(const std::uint64_t* word, const std::uint64_t* stop
             } else if (step < newest) {
                 ++r.regressions;
             } else {
+                r.skips += step > newest + 1 ? 1 : 0;
                 newest = step;
             }
             last = seen;
@@ -71,8 +76,9 @@ __global__ void fuzz_reader(const std::uint64_t* word, const std::uint64_t* stop
 } // namespace
 
 cudaError_t mailbox_test_fuzz_writer(std::uint64_t* word, std::uint64_t* stop,
-                                     std::uint64_t duration_ns, cudaStream_t stream) {
-    fuzz_writer<<<1, 1, 0, stream>>>(word, stop, duration_ns);
+                                     std::uint64_t duration_ns, std::uint64_t* steps,
+                                     cudaStream_t stream) {
+    fuzz_writer<<<1, 1, 0, stream>>>(word, stop, duration_ns, steps);
     return cudaGetLastError();
 }
 

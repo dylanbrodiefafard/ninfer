@@ -193,7 +193,8 @@ struct ExpertMailbox::Impl {
     bool armed = false;
     std::chrono::steady_clock::time_point round_deadline;
     std::jthread watchdog;
-    // Nonzero high word makes the startup exchange qualify the complete 64-bit sequence.
+    // Starting above 2^32 gives every publication word nonzero halves, so the startup exchange
+    // transfers complete 64-bit words.
     std::uint64_t sequence = std::uint64_t{1} << 32;
 
     Impl(std::uint32_t cap, std::uint32_t split, std::uint32_t prefill)
@@ -555,7 +556,8 @@ void ExpertMailbox::finish() {
         join_hip(*impl_->response_stream);
     }
     // No polling/sleep quantum on the completion path. The persistent watchdog remains armed
-    // during the blocking joins, unless all response sequences have already completed.
+    // during the blocking joins, unless all response words of the round have already been
+    // published.
     const auto status = cudaStreamSynchronize(impl_->cuda_stream);
     impl_->disarm();
     impl_->active  = false;

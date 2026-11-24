@@ -147,16 +147,19 @@ std::uint64_t wall_clock_ticks_per_second(const ninfer::HipStream& stream) {
 
 // One thread: publishes writer steps 0, 1, ... into *word with system-scope release stores, as the
 // helper Op's completion signal does, until `duration_ticks` pass, then release-stores 1 into
-// *stop.
-__global__ void fuzz_writer(std::uint64_t* word, std::uint64_t* stop, std::uint64_t duration_ticks) {
-    const auto start = static_cast<std::uint64_t>(wall_clock64());
-    for (std::uint64_t step = 0; step < ninfer::mailbox_fuzz::kFuzzMaxSteps &&
-                                 static_cast<std::uint64_t>(wall_clock64()) - start < duration_ticks;
+// *stop and writes the number of steps to *steps (device memory).
+__global__ void fuzz_writer(std::uint64_t* word, std::uint64_t* stop, std::uint64_t duration_ticks,
+                            std::uint64_t* steps) {
+    const auto start   = static_cast<std::uint64_t>(wall_clock64());
+    std::uint64_t step = 0;
+    for (; step < ninfer::mailbox_fuzz::kFuzzMaxSteps &&
+           static_cast<std::uint64_t>(wall_clock64()) - start < duration_ticks;
          ++step) {
         __hip_atomic_store(word, ninfer::mailbox_fuzz::fuzz_word(step), __ATOMIC_RELEASE,
                            __HIP_MEMORY_SCOPE_SYSTEM);
     }
     __hip_atomic_store(stop, std::uint64_t{1}, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    *steps = step;
 }
 
 // One thread: polls *word with relaxed system-scope loads, as the request import does, issuing the
@@ -180,6 +183,7 @@ __global__ void fuzz_reader(const std::uint64_t* word, const std::uint64_t* stop
             } else if (step < newest) {
                 ++r.regressions;
             } else {
+                r.skips += step > newest + 1 ? 1 : 0;
                 newest = step;
             }
             last = seen;
@@ -196,10 +200,10 @@ __global__ void fuzz_reader(const std::uint64_t* word, const std::uint64_t* stop
 } // namespace
 
 void mailbox_test_fuzz_writer(std::uint64_t* word, std::uint64_t* stop, double seconds,
-                              const ninfer::HipStream& stream) {
+                              std::uint64_t* steps, const ninfer::HipStream& stream) {
     const auto ticks = static_cast<std::uint64_t>(seconds * static_cast<double>(
                                                                 wall_clock_ticks_per_second(stream)));
-    fuzz_writer<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(word, stop, ticks);
+    fuzz_writer<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(word, stop, ticks, steps);
     if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("fuzz writer launch failed"); }
 }
 

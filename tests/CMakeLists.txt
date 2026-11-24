@@ -773,6 +773,14 @@ add_test(NAME ninfer_qwen3_8_27b_eight_windows_real_test
     --eight-windows)
 set_tests_properties(ninfer_qwen3_8_27b_eight_windows_real_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+# The decode mailbox's wire codec is host/device-neutral C++, so its exact oracle runs in every
+# build, with or without the HIP expert helper.
+add_executable(ninfer_expert_mailbox_word_test test_expert_mailbox_word.cpp)
+target_include_directories(ninfer_expert_mailbox_word_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME ninfer_expert_mailbox_word_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
+set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
+
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_qwen3_8_flash_next_helper_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}
@@ -830,12 +838,6 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-hip-stall)
   set_tests_properties(ninfer_expert_mailbox_prefill_hip_stall_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 75)
-
-  add_executable(ninfer_expert_mailbox_word_test test_expert_mailbox_word.cpp)
-  target_include_directories(ninfer_expert_mailbox_word_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
-  add_test(NAME ninfer_expert_mailbox_word_test
-    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
-  set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
 
   # Keep the placement oracle independent of both GPU runtimes.
   set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)

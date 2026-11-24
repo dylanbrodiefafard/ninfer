@@ -17,11 +17,12 @@ inline constexpr std::uint64_t kFuzzStride = 1025;
 // Steps whose sequences stay below kExpertSequenceLimit.
 inline constexpr std::uint64_t kFuzzMaxSteps = (kExpertSequenceLimit - kFuzzBase) / kFuzzStride;
 
-// Reader results, in device memory: reads issued, value changes observed, values that are no
-// writer step (tears), values older than an earlier observation, and 1 when the reader gave up
-// waiting for the writer's stop flag.
+// Reader results, in device memory: reads issued, value changes observed, changes that skipped
+// writer steps (the writer stored more than once between two reads, so its stores kept arriving
+// while the reader's loads were in flight), values that are no writer step (tears), values older
+// than an earlier observation, and 1 when the reader gave up waiting for the writer's stop flag.
 struct FuzzResult {
-    std::uint64_t reads, changes, tears, regressions, timed_out;
+    std::uint64_t reads, changes, skips, tears, regressions, timed_out;
 };
 
 [[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t

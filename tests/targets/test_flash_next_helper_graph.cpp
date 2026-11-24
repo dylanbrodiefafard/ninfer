@@ -96,7 +96,7 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
         std::vector<double> rounds;
         for (unsigned round = 0; round < 21; ++round) {
             // Poison both the CUDA output and every response payload, so exact zeros prove that
-            // the Op wrote rows [0, T) before the response sequence published them.
+            // the Op wrote rows [0, T) before the response word published them.
             check(cudaMemset(partial.data, 0x7f, kLayers * layer_bytes));
             for (std::uint32_t l = 0; l < kLayers; ++l) {
                 check(cudaMemset(mailbox.cuda_view(ExpertDecodeRing::Primary).slots[l].partial,

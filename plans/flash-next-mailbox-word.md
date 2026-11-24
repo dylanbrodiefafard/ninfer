@@ -384,9 +384,11 @@ Verification, in order:
        It now also asserts that the joined failure is CUDA's Protocol record, and that HIP adds
        no Protocol record of its own. Cancellation no longer produces request words, so no
        cancel variant exists.
-     - **Failed response word, with host cancel:** a HIP failure record of Cancelled plus a
-       Failed staged response, then `box.cancel()`. Expected: a Cancelled record with this round's
-       sequence, a successful `cancel_and_drain`, and a successful `begin`.
+     - **Failed response word, with host cancel:** a Failed response word of this round seeded
+       through the host alias with no HIP record visible (the stricter case), so the acquire's
+       poll sees neither a record nor a drain flag, then `box.cancel()`. Expected: a Cancelled
+       record with this round's sequence, no payload copy, a successful `cancel_and_drain`, and a
+       successful `begin`.
      - **The same without a host cancel:** the mailbox refuses reuse, and no Protocol record is
        written.
      - **Late writer at T20 after a HIP deadline:** licenses nothing.

@@ -29,10 +29,12 @@ void mailbox_test_fail(ExpertMailboxView, const HipStream&);
 void mailbox_test_wait_for_cancel(ExpertPrefillView, const HipStream&);
 cudaError_t mailbox_test_cuda_error(cudaStream_t);
 cudaError_t mailbox_test_claim_writer(ExpertMailboxView, cudaStream_t);
-cudaError_t mailbox_test_fuzz_writer(std::uint64_t*, std::uint64_t*, std::uint64_t, cudaStream_t);
+cudaError_t mailbox_test_fuzz_writer(std::uint64_t*, std::uint64_t*, std::uint64_t, std::uint64_t*,
+                                     cudaStream_t);
 cudaError_t mailbox_test_fuzz_reader(const std::uint64_t*, const std::uint64_t*, std::uint64_t,
                                      mailbox_fuzz::FuzzResult*, cudaStream_t);
-void mailbox_test_fuzz_writer(std::uint64_t*, std::uint64_t*, double, const HipStream&);
+void mailbox_test_fuzz_writer(std::uint64_t*, std::uint64_t*, double, std::uint64_t*,
+                              const HipStream&);
 void mailbox_test_fuzz_reader(const std::uint64_t*, const std::uint64_t*, double,
                               mailbox_fuzz::FuzzResult*, const HipStream&);
 void mailbox_test_hip_copy_loop(const std::atomic<bool>&, const HipStream&);
@@ -749,15 +751,18 @@ void cuda_copy_loop(const std::atomic<bool>& stop) {
 // The qualification of the publication word's one platform assumption: 8-byte single-copy
 // atomicity of racing system-scope reads across both links (expert_mailbox_word_fuzz.h). For
 // `seconds` per direction, one device republishes a word of the mailbox's mapped memory while the
-// other polls it, beside 64 MiB copy loops on both links; any torn or regressing value fails.
+// other polls it, beside 64 MiB copy loops on both links; any torn or regressing value fails. The
+// writer stores continuously for the reader's whole poll window, so every read races stores in
+// flight; the report gives the writer's steps against the reader's reads, changes and skips (a
+// change past more than one step: stores kept landing between consecutive reads).
 void word_atomicity(double seconds) {
     CudaStream cuda;
     HipStream hip, hip_copies;
     const ExpertMailbox box(1, 0, 0);
     const ExpertMailboxView c = box.cuda_view(ExpertDecodeRing::Primary);
     const ExpertMailboxView h = box.hip_view(ExpertDecodeRing::Primary);
-    CudaBuffer cuda_result(sizeof(mailbox_fuzz::FuzzResult));
-    const HipBuffer hip_result(sizeof(mailbox_fuzz::FuzzResult));
+    CudaBuffer cuda_result(sizeof(mailbox_fuzz::FuzzResult)), cuda_steps(sizeof(std::uint64_t));
+    const HipBuffer hip_result(sizeof(mailbox_fuzz::FuzzResult)), hip_steps(sizeof(std::uint64_t));
     std::atomic<bool> stop{false};
     std::exception_ptr copy_error;
     std::atomic<bool> copy_failed{false};
@@ -775,27 +780,34 @@ void word_atomicity(double seconds) {
     const double timeout  = seconds + 30.0;
     const auto timeout_ns = static_cast<std::uint64_t>(timeout * 1e9);
     std::array<mailbox_fuzz::FuzzResult, 2> results{};
+    std::array<std::uint64_t, 2> steps{};
     std::exception_ptr run_error;
     try {
         // CUDA writes slot 0's request word (stop flag: slot 1's), the R9700 reads it.
         mailbox_test_fuzz_reader(&h.slots[0].request->word, &h.slots[1].request->word, timeout,
                                  static_cast<mailbox_fuzz::FuzzResult*>(hip_result.data()), hip);
         cuda_check(mailbox_test_fuzz_writer(&c.slots[0].request->word, &c.slots[1].request->word,
-                                            static_cast<std::uint64_t>(seconds * 1e9), cuda.value));
+                                            static_cast<std::uint64_t>(seconds * 1e9),
+                                            static_cast<std::uint64_t*>(cuda_steps.data),
+                                            cuda.value));
         cuda_check(cudaStreamSynchronize(cuda.value));
         hip.synchronize();
         hip_copy_to_host(&results[0], hip_result.data(), sizeof(results[0]), hip);
         hip.synchronize();
+        cuda_check(
+            cudaMemcpy(&steps[0], cuda_steps.data, sizeof(steps[0]), cudaMemcpyDeviceToHost));
         // The R9700 writes slot 2's request word (stop flag: slot 3's), CUDA reads it.
         cuda_check(mailbox_test_fuzz_reader(
             &c.slots[2].request->word, &c.slots[3].request->word, timeout_ns,
             static_cast<mailbox_fuzz::FuzzResult*>(cuda_result.data), cuda.value));
         mailbox_test_fuzz_writer(&h.slots[2].request->word, &h.slots[3].request->word, seconds,
-                                 hip);
+                                 static_cast<std::uint64_t*>(hip_steps.data()), hip);
         hip.synchronize();
         cuda_check(cudaStreamSynchronize(cuda.value));
         cuda_check(
             cudaMemcpy(&results[1], cuda_result.data, sizeof(results[1]), cudaMemcpyDeviceToHost));
+        hip_copy_to_host(&steps[1], hip_steps.data(), sizeof(steps[1]), hip);
+        hip.synchronize();
     } catch (...) { run_error = std::current_exception(); }
     stop = true;
     cuda_copies.join();
@@ -805,17 +817,19 @@ void word_atomicity(double seconds) {
     const std::array<const char*, 2> names{"cuda->hip", "hip->cuda"};
     for (std::size_t d = 0; d < 2; ++d) {
         const auto& r = results[d];
-        std::printf("mailbox word atomicity %s seconds=%.0f reads=%llu changes=%llu tears=%llu "
-                    "regressions=%llu timed_out=%llu\n",
-                    names[d], seconds, static_cast<unsigned long long>(r.reads),
-                    static_cast<unsigned long long>(r.changes),
-                    static_cast<unsigned long long>(r.tears),
-                    static_cast<unsigned long long>(r.regressions),
-                    static_cast<unsigned long long>(r.timed_out));
+        std::printf(
+            "mailbox word atomicity %s seconds=%.0f writer-steps=%llu reads=%llu "
+            "changes=%llu skips=%llu tears=%llu regressions=%llu timed_out=%llu\n",
+            names[d], seconds, static_cast<unsigned long long>(steps[d]),
+            static_cast<unsigned long long>(r.reads), static_cast<unsigned long long>(r.changes),
+            static_cast<unsigned long long>(r.skips), static_cast<unsigned long long>(r.tears),
+            static_cast<unsigned long long>(r.regressions),
+            static_cast<unsigned long long>(r.timed_out));
         require(r.timed_out == 0, "fuzz reader never saw the writer finish");
         require(r.tears == 0 && r.regressions == 0, "publication word read torn or out of order");
         // Each change is a racing read of a word in flight; too few would exercise nothing.
-        require(r.changes >= 100000, "fuzz observed too few publications to qualify atomicity");
+        require(steps[d] >= 100000 && r.changes >= 100000,
+                "fuzz observed too few publications to qualify atomicity");
     }
 }
 

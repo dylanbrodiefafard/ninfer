@@ -89,7 +89,7 @@ __global__ void __launch_bounds__(kCopyThreads)
 
 // Grid ceil(capacity / kAcquireColumns), block kCopyThreads: CTA b copies response columns
 // [4 b, min(4 b + 4, N)) and exits without any mapped access when 4 b >= N (so N = 0 neither
-// polls nor reads). Each active CTA's leader acquires the response sequence itself, and a shared
+// polls nor reads). Each active CTA's leader acquires the response word itself, and a shared
 // flag plus barrier transfers that acquisition to its payload readers; CTA 0's leader alone
 // records failures (acquire_response), the others only observe (observe_response). Consumers
 // may not license any result on a latched error. With view.cuda_times, CTA 0's leader also stamps
