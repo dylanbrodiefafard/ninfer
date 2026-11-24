@@ -922,7 +922,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
-| `--expert-route-profile PATH` | Flash-Next only: atomically refresh a per-start decode/verify routed-set snapshot beside `PATH`; previous starts are preserved | unset |
+| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
@@ -956,11 +956,17 @@ that logical demand times each codec's record size. It excludes helper activatio
 exchange bytes and speculative staging of unused records, so it is not measured PCIe traffic.
 This is **not** the 5090-domain cache hit rate, whose denominator excludes helper-owned experts.
 The Program creates a private directory `PATH.<unix-seconds>-<unique>/` once per start; the
-parent directory must exist. It atomically publishes `routes.json` there at startup, then
-refreshes it every five minutes at a settled round
-boundary and at clean shutdown. Idle time does not force a write until the next round; SIGKILL
-cannot save the final partial interval. Neither `PATH` itself nor snapshots from earlier starts
-are replaced. For offline placement, sum one snapshot per start with `merge-routes` below.
+parent directory must exist. It atomically publishes a new file there at startup, every five
+minutes at a settled round boundary, and at clean shutdown. The file is fsynced before its
+atomic rename, and the single writer never reuses a name in the start's unique directory. Files
+are named `routes-<sequence>-<unix-seconds>.json` (six-digit zero-padded write sequence from
+000000, wall-clock seconds of the write); the sequence, not the timestamp, orders them. Each file is cumulative since process start, so subtracting
+consecutive files gives per-interval counts and the file series replays routing drift at
+five-minute resolution; the newest file is the whole start. Each file is about 140 KB, so a
+continuously busy server accumulates roughly 40 MB per day. There is no retention: delete old
+start directories yourself. Idle time does not force a write until the next round; SIGKILL cannot
+save the final partial interval. Neither `PATH` itself nor files from earlier starts are
+replaced. For offline placement, sum one snapshot per start with `merge-routes` below.
 
 `--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
 text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch
@@ -1008,8 +1014,12 @@ The file grows across runs. To archive/rotate it, stop serving cleanly before mo
 ```sh
 analyzer=tools/debug/qwen3_8_flash_next/analyze_speculation_log.py
 python3 -I "$analyzer" analyze /path/to/speculation.jsonl
-python3 -I "$analyzer" merge-routes /path/to/expert-route-profile.json.*/routes.json > /path/to/combined-routes.json
+python3 -I "$analyzer" merge-routes /path/to/expert-route-profile.json.* > /path/to/combined-routes.json
 ```
+
+`merge-routes` takes one input per start: a start directory (its newest snapshot is used; an
+empty one, from a server stopped before its first write, is skipped with a warning) or one
+snapshot file.
 
 The analyzer reports per-placement, per-batch hop acceptance and measured-cost fixed-arm,
 picker, and confidence-gate simulations for p-less. Cross-arm comparisons use matched-prefix

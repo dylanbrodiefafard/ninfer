@@ -62,7 +62,7 @@ are not evidence for helper mode.
 Collect ordinary local traffic with `--speculation-log PATH` and `--expert-route-profile PATH`.
 See the [serving telemetry contract](../serving.md#flash-next-traffic-telemetry). The former
 appends settled DFlash2 lane-round/request statistics without publishing any token IDs or text;
-the latter preserves one cumulative routed-set snapshot per process start. Collection does not
+the latter keeps every five-minute cumulative routed-set snapshot of each process start. Collection does not
 change K, drafter temperature, expert ownership or request scheduling.
 
 Use `tools/debug/qwen3_8_flash_next/analyze_speculation_log.py` under `python3 -I` to rank

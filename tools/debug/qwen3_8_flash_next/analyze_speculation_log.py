@@ -431,10 +431,31 @@ class Analysis:
         }
 
 
+def latest_route_snapshot(path):
+    """Return `path` itself, or for a per-start snapshot directory its newest snapshot.
+
+    Returns None for a directory without snapshots (a server stopped before its first write).
+
+    Snapshot names embed a zero-padded write sequence, so the lexicographic maximum is the last
+    cumulative snapshot of that start.
+    """
+    if not path.is_dir():
+        return path
+    snapshots = sorted(path.glob("routes-*.json"))
+    return snapshots[-1] if snapshots else None
+
+
 def merge_routes(paths):
-    """Sum one cumulative snapshot per serving start, for the offline placement generator."""
+    """Sum one cumulative snapshot per serving start, for the offline placement generator.
+
+    Each input is a snapshot file or a per-start snapshot directory (its newest snapshot).
+    """
     merged = None
-    for path in paths:
+    for given in paths:
+        path = latest_route_snapshot(given)
+        if path is None:
+            print(f"{given}: no snapshot, skipped", file=sys.stderr)
+            continue
         with path.open(encoding="utf-8") as source:
             profile = json.load(source)
         matrix = profile["decode_lookups"]
@@ -461,6 +482,8 @@ def merge_routes(paths):
         for target, source_counts in zip(merged["decode_lookups"], matrix, strict=True):
             for expert, count in enumerate(source_counts):
                 target[expert] += count
+    if merged is None:
+        raise ValueError("no route snapshot to merge")
     lookups = sum(c["decode_lookups"] for c in merged["codecs"].values())
     misses = sum(c["decode_misses"] for c in merged["codecs"].values())
     if not lookups:
@@ -482,7 +505,9 @@ def main():
         help="override measured costs with nested JSON "
         "{placement:{C:{start_k:int, batch_ms:{K:ms}, priors:{K:[p,...]}}}}; priors optional",
     )
-    routes = commands.add_parser("merge-routes", help="sum one route snapshot per start")
+    routes = commands.add_parser(
+        "merge-routes", help="sum the newest snapshot of each start (file or per-start directory)"
+    )
     routes.add_argument("inputs", nargs="+", type=Path)
     args = parser.parse_args()
     paths = [path.resolve() for path in args.inputs]

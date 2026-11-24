@@ -190,7 +190,7 @@ The RTX 5090 tree investigation is in
 | `--expert-residency-gen5-rate N` | adaptive only: 5090 <-> RAM exchanges started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-x4-rate N` | adaptive only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-gate on\|off` | adaptive only: start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5% | `on` |
-| `--expert-route-profile PATH` | Flash-Next only: atomically refresh a per-start decode/verify routed-set snapshot beside `PATH`; previous starts are preserved | unset |
+| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |

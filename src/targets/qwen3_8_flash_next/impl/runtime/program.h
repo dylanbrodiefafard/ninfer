@@ -402,7 +402,8 @@ public:
 private:
     static constexpr std::chrono::milliseconds kRefillPoll{1}, kRefillDrainPollMax{64};
     // Runs only under exclusive Program ownership after the round transaction has settled.
-    // Forced writes serve startup and destruction; I/O and CUDA failures propagate.
+    // Every write adds a snapshot file to the start's directory. Forced writes serve startup and
+    // destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
     void log_settled_round(std::span<const std::int32_t> counts,
                            std::span<const std::uint64_t> request_ids) noexcept;
@@ -460,7 +461,8 @@ private:
     bool masks_staged_ = false;
     SpeculativeOptions speculative_options_;
     std::optional<std::uint32_t> forced_adaptive_k_;
-    std::filesystem::path expert_route_profile_path_;
+    std::filesystem::path expert_route_profile_path_; // per-start snapshot directory
+    std::uint64_t route_profile_sequence_ = 0;
     std::unique_ptr<SpeculationLog> speculation_log_;
     std::uint64_t logged_batch_                                  = 0;
     const std::chrono::steady_clock::time_point profile_started_ = std::chrono::steady_clock::now();

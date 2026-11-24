@@ -855,8 +855,10 @@ void Program::write_route_profile(bool force) {
     if (pending_batch_ || pending_speculative_) {
         throw std::logic_error("expert route profile requires a settled round");
     }
-    write_expert_route_profile(expert_route_profile_path_, forward_.expert_route_profile(),
+    write_expert_route_profile(expert_route_profile_path_, route_profile_sequence_,
+                               forward_.expert_route_profile(),
                                std::chrono::duration<double>(now - profile_started_).count());
+    ++route_profile_sequence_;
     profile_written_ = now;
 }
 
