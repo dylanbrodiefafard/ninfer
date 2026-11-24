@@ -386,9 +386,11 @@ struct Package {
     // n-gram table, and a context beyond the QSA state capacity; std::invalid_argument names the
     // option.
     static void validate_options(const EngineOptions& options);
-    // Loads the opened artifact (identity already dispatched by the registry).
-    [[nodiscard]] static std::unique_ptr<LoadedModel>
-    load(const artifact::Reader& reader, DeviceContext& device, artifact::LoadProgress* progress);
+    // Reads the host resources and starts streaming dense tensors at stable addresses. The
+    // Reader and device must outlive Program construction, which joins before the first use.
+    [[nodiscard]] static std::unique_ptr<LoadedModel> start_load(const artifact::Reader& reader,
+                                                                 DeviceContext& device,
+                                                                 artifact::LoadProgress* progress);
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);
     // Builds the Program over all free device memory after the model: QSA state for the Engine's
     // KV capacity (Automatic: max_concurrency * max_context), then the expert cache. `arenas` comes

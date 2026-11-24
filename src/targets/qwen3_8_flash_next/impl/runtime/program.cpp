@@ -503,6 +503,8 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
 
 // A primary-only Program shares the model's complete host store.
 ExpertRecords load_primary_expert_records(const LoadedModel& model, const ProgramOptions& options) {
+    // Serialize the dense and routed reads and their progress callbacks.
+    model.finish_dense_load();
     const artifact::LoadProgress progress{.callback = options.load_progress};
     return ExpertRecords{std::nullopt,
                          &model.full_expert_store(options.load_progress ? &progress : nullptr),
@@ -679,6 +681,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     bool ngram_loaded = false;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
+        // DFlash and the helper constructor read descriptors and initialize their own buffers.
+        // Forward captures and uploads graphs without replaying them. Place is the first dense
+        // reader (matrix_scales D2H); release the dense staging before sampling free memory.
+        model.finish_dense_load();
         // Forward owns the uploaded graphs. Planning now cannot displace any captured storage;
         // the pinned record pools enter the graphs only as contents of the expert address table.
         std::size_t free_bytes  = 0;

@@ -1029,7 +1029,12 @@ the only transient host memory besides the residue.
 - Overlap: the n-gram resident tier's scan runs on its own thread during the pass (it reads its
   own SSD; both share the chipset uplink), and the Engine's checkpoint slab and KV RAM tier are
   allocated and registered on another thread while the dense weights load, before the Program
-  measures device memory. Tail and adaptive-slack registration also overlaps streaming, after
+  measures device memory. The dense load allocates backing and slots before streaming, so
+  State, DFlash, helper setup and graph capture can run against stable addresses. Graph capture
+  does not replay the graphs or read dense values. The Program joins the load before measuring
+  fixed-slot capacity or calling helper placement, which reads the dense matrix scales. Without
+  a helper the Program joins before opening the full routed-record pass.
+  Tail and adaptive-slack registration also overlaps streaming, after
   fixed pools and read slots exist. Only registration can change free device memory between its
   budget samples. Each chunk waits on the registration result before writing its first tail record;
   a registration failure propagates to the reader and aborts startup.

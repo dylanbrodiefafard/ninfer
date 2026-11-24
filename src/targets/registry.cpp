@@ -221,8 +221,8 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
                              .sampling_defaults = sampling_defaults};
 }
 
-// qwen3.8-flash-next loads its dense weights and routed experts, then builds its Program over
-// the device memory left: QSA state for the requested capacity, then the expert cache. The KV
+// qwen3.8-flash-next allocates the dense backing first, builds its Program over the remaining
+// memory (QSA state, then the expert cache) and loads routed experts after the dense pass. The KV
 // capacity is not traded against device memory by a sizing curve; Automatic reserves
 // max_concurrency * max_context tokens.
 ConstructedTarget construct_flash_next(const EngineOptions& options, DeviceContext& device,
@@ -241,15 +241,13 @@ ConstructedTarget construct_flash_next(const EngineOptions& options, DeviceConte
     // before it measures device memory.
     auto host_arenas = Qwen3_8FlashNext::Program::start_host_arenas(options, device);
     auto progress    = artifact_progress(options.load_progress);
-    auto model       = timed_startup_phase("dense-weights", [&] {
-        return Qwen3_8FlashNext::load(reader, device, progress.callback ? &progress : nullptr);
+    auto model       = timed_startup_phase("dense-weights-setup", [&] {
+        return Qwen3_8FlashNext::start_load(reader, device,
+                                            progress.callback ? &progress : nullptr);
     });
-    device.synchronize();
-    // Reported only: the host arenas may still be registering, so this can include part of their
-    // mappings (about 2 MiB per GiB).
-    const std::size_t available_after_weights  = current_free_device_bytes();
-    const artifact::MaterializationStats stats = model->materialization_stats();
-    auto loaded                                = timed_startup_phase(
+    // Reported only: dense backing and slots are allocated; host arenas may still be registering.
+    const std::size_t available_after_weights = current_free_device_bytes();
+    auto loaded                               = timed_startup_phase(
         "frontend", [&] { return std::make_unique<LoadedQwen3_8FlashNext>(std::move(model)); });
     auto instance = timed_startup_phase("flash-next-program", [&] {
         return std::make_unique<Qwen3_8FlashNextInstance>(std::move(loaded), options, device,
@@ -257,7 +255,8 @@ ConstructedTarget construct_flash_next(const EngineOptions& options, DeviceConte
     });
     device.synchronize();
 
-    const MemorySummary memory = instance->program->memory_summary();
+    const artifact::MaterializationStats stats = instance->loaded->model->materialization_stats();
+    const MemorySummary memory                 = instance->program->memory_summary();
     const std::uint32_t pages =
         memory.kv_capacity / static_cast<std::uint32_t>(ops::kQsaPageTokens);
     runtime::KvCapacityResolution& resolved    = instance->kv_capacity_resolution;

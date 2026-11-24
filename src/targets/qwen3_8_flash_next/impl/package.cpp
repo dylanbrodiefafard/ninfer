@@ -87,9 +87,11 @@ void Package::validate_options(const EngineOptions& options) {
     }
 }
 
-std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, DeviceContext& device,
-                                           artifact::LoadProgress* progress) {
-    return std::make_unique<LoadedModel>(reader, device, progress);
+std::unique_ptr<LoadedModel> Package::start_load(const artifact::Reader& reader,
+                                                 DeviceContext& device,
+                                                 artifact::LoadProgress* progress) {
+    return std::make_unique<LoadedModel>(reader, device, progress,
+                                         LoadedModel::DenseLoad::Overlapped);
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {
