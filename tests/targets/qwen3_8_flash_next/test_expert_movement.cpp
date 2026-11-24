@@ -15,13 +15,19 @@
 // exchanges of every kind, valid or not, and check after every boundary and every device step:
 // the directory's validate() (one durable copy per record, slot <-> record bijection), that each
 // record's durable slot holds its bytes, the tables and bitsets against the directory, the bank
-// table before every R9700 round, the busy marks, that no RAM slot is released while a reader
-// queued before its fence is pending, and that every reader saw the record it was queued for
+// table before every R9700 round, that no RAM slot is released while a reader queued before
+// its fence is pending, and that every reader saw the record it was queued for
 // (freed slots are poisoned). Some runs inject a failed copy, a corrupted copy into RAM or a
 // refused commit, which must stop the boundary with nothing committed for the move. Each run
 // ends quiescent with every exchange finished, no busy mark and all RAM slack free. Focused cases
 // check each exchange kind's edge order, commits and bank entries, the waits for slack behind
 // fences, the refusal of a record two queues request, a stale request and the failure paths.
+// Busy marks are checked at quiescence and through the refusal of busy records.
+//
+// The simulated device states the device-side ordering itself (a copy into a P slot after the
+// latest commit, fences over the three host-record readers, a synchronous commit), so this test
+// covers the executor, not ExpertMovementCudaHip; the real-artifact adaptive-residency Engine
+// modes cover that.
 
 #include "runtime/expert_directory.h"
 #include "runtime/expert_helper_placement.h"
@@ -302,11 +308,11 @@ public:
             if (!apply(entries[i]) && failed == 0) { failed = static_cast<std::int32_t>(i) + 1; }
         }
         // The marker stays queued: a copy into a P slot runs only after it.
-        last_commit_ = encode(issue(Lane::Service, Op{.kind = Op::Kind::Mark}));
         if (failed != 0) {
             refused_ = true;
             throw ExpertMoveError("simulated commit refused entry " + std::to_string(failed - 1));
         }
+        last_commit_ = encode(issue(Lane::Service, Op{.kind = Op::Kind::Mark}));
     }
 
     void write_bank_entry(std::int32_t code, std::uint64_t entry,

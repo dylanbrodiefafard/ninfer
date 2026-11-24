@@ -1090,9 +1090,13 @@ stderr and requires the retention lines of the RAM pool, the host store and the 
 AddressSanitizer and UBSan. It drives the real `ExpertMovement::service` against a simulated
 `ExpertMovementDevice`, whose streams complete in random order and whose rounds read records across
 boundaries. Its focused cases check each exchange kind's edges, commits and bank entries, the slack
-waits behind fences, the refusal of a busy or stale request, and the failure paths. Test 3's
-racecheck case runs the commit on one forked stream against a demand admission, fill commit and
-refill select on another, and compares the result exactly with the sequential order. Open:
+waits behind fences, the refusal of a busy or stale request, and the failure paths. The simulated
+device states the device-side ordering itself, so `ExpertMovementCudaHip` is covered by the
+real-artifact modes above, not by test 2. Test 3's concurrent case runs the commit on one forked
+stream against a demand admission, fill commit and refill select on another, and compares the
+interleaving the device ran exactly with the sequential order. The two touch disjoint entries
+and update shared bitset words atomically, which is what excludes a race; compute-sanitizer
+racecheck, which the case also runs under, checks each kernel's shared memory only. Open:
 
 - bank slots are not poisoned: no bank slot enters a free list, and the exchange that empties one
   rewrites it, so test 6 is the check that covers it;

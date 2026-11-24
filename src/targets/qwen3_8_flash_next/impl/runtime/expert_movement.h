@@ -58,13 +58,13 @@ public:
     // of it. Never waits.
     [[nodiscard]] virtual Ticket copy(ExpertMoveEdge edge, const ExpertSlot& from,
                                       const ExpertSlot& to, std::size_t bytes) = 0;
-    // x4 copies queued and not yet retired, mirror readbacks included.
+    // x4 copies in flight, mirror readbacks included: a HelperToRam copy until done reports it
+    // complete, a RamToHelper copy until write_bank_entry names it.
     [[nodiscard]] virtual std::int32_t x4_copies_in_flight() const = 0;
     // Whether the ticket's work has completed; polls, never waits.
     [[nodiscard]] virtual bool done(Ticket ticket) = 0;
-    // Ends the executor's use of a ticket (std::logic_error for an unknown one). An x4 copy
-    // leaves the x4 count when done reports it complete (HelperToRam) or when write_bank_entry
-    // names it (RamToHelper), not at retire.
+    // Ends the executor's use of a ticket (std::logic_error for an unknown one); it does not
+    // change x4_copies_in_flight.
     virtual void retire(Ticket ticket) = 0;
 
     // On `stream`, ordered after every round that read the old table entries: waits for the
@@ -108,9 +108,9 @@ struct ExpertMovementStats {
 class ExpertMovement {
 public:
     // directory is the Program's durable placement, with the RAM pool's slack slots; it outlives
-    // the executor. device carries out the executor's device work; the executor owns it and
-    // destroys it after its own state. checksums holds every record's startup checksum
-    // (expert_record_checksum), layer-major.
+    // every call, and the destructor does not touch it. device carries out the executor's device
+    // work; the executor owns it and destroys it after its own state. checksums holds every
+    // record's startup checksum (expert_record_checksum), layer-major.
     struct Resources {
         ExpertDirectory* directory = nullptr;
         std::unique_ptr<ExpertMovementDevice> device;

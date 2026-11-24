@@ -71,12 +71,13 @@ ExpertMovementCudaHip::Work& ExpertMovementCudaHip::work(Ticket ticket) {
 }
 
 ExpertMovementDevice::Ticket ExpertMovementCudaHip::record(std::span<const cudaStream_t> streams) {
-    const auto ticket = static_cast<Ticket>(next_ticket_++);
-    Work& entry       = work_[ticket];
+    Work entry;
     for (cudaStream_t stream : streams) {
         entry.events.push_back(std::make_unique<CudaEvent>(cudaEventDisableTiming));
         CUDA_CHECK(cudaEventRecord(entry.events.back()->get(), stream));
     }
+    const auto ticket = static_cast<Ticket>(next_ticket_++);
+    work_.emplace(ticket, std::move(entry));
     return ticket;
 }
 

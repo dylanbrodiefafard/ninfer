@@ -14,9 +14,10 @@
 // concurrent case queues a commit on one forked stream while another runs a decode layer's demand
 // admission, the commit of its fills and a refill select (the same tables, bitset words and mirror
 // state); the commit moves NVFP4 records, which neither admission nor refill reads beyond their
-// codec, so every interleaving must equal the sequential order, which it is compared with
-// exactly. The `--sanitizer` case runs one round of each, the concurrent case included (for
-// racecheck, design review H4), for compute-sanitizer.
+// codec, so every interleaving must equal the sequential order: the run's interleaving is
+// compared with it exactly. The `--sanitizer` case runs one round of each, the concurrent case
+// included (design review H4), for compute-sanitizer; racecheck covers each kernel's shared
+// memory, not global-memory races between the streams, which the disjointness argument excludes.
 
 #include "core/device.h"
 #include "ninfer/ops/moe_expert_cache.h"
@@ -643,8 +644,10 @@ int run_mismatches(cudaStream_t stream) {
 // commit and refill select on another, with nothing ordering the two (design review H4). The
 // commit's records are never eligible, mirrors or flex-held, and the demand side routes only F3
 // records, so the two touch disjoint table entries and the same bitset words and mirror state, and
-// every interleaving equals the sequential order. The committed entries must also hold their
-// placements, and the demand side must have admitted and reserved.
+// every interleaving equals the sequential order (the commit's bitset and count updates are
+// atomic). This compares the one interleaving the device runs; the disjointness is what excludes a
+// race. The committed entries must also hold their placements, and the demand side must have
+// admitted and reserved.
 int run_concurrent(cudaStream_t stream) {
     std::mt19937 rng(17);
     Model model = random_model(rng);
