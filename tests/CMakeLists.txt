@@ -782,6 +782,12 @@ add_test(NAME ninfer_expert_mailbox_word_test
 set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
 
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # Adaptive residency's executor against a simulated device: host code only, no GPU.
+  ninfer_add_test(ninfer_flash_next_expert_movement_test
+    SOURCES targets/qwen3_8_flash_next/test_expert_movement.cpp
+    LIBRARIES ninfer_qwen3_8_flash_next)
+  set_tests_properties(ninfer_flash_next_expert_movement_test PROPERTIES LABELS cpu)
+
   add_test(NAME ninfer_qwen3_8_flash_next_helper_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}
       $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --helper-smoke)
