@@ -1105,9 +1105,9 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   can occupy them. Fixed device memory goes to P, not to mirrors. The primary's graph allocations,
   32 MiB runtime headroom and planned host-memory mappings are not part of that capacity.
   A smaller `--kv-capacity` is the user's lever: it moves memory into fixed slots, so into P.
-- **Prefill** keeps the static split: `moe_expert_prefill_routes` and the prefill local partial use
-  `local_eligibility`, so mirrored records still run on the helper during prefill (it holds the
-  master); prefill admits protect the mirrors they route and weigh other mirror victims like
+- **Prefill** splits by the residency at its round's start: `moe_expert_prefill_routes` and the
+  prefill local partial use the local bitset, so mirrored records still run on the helper during
+  prefill (it holds the durable copy); prefill admits protect the mirrors they route and weigh other mirror victims like
   decode admits. Mirroring prefill routes would move
   compute-bound prefill work onto the 5090, whose prefill is not idle, and would touch the prefill
   kernels; it was not done.

@@ -67,6 +67,7 @@ struct ServeOptions {
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
     std::optional<std::string> expert_helper_pci;
+    ExpertResidencyOptions expert_residency;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     bool enable_thinking =

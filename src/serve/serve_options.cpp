@@ -146,6 +146,9 @@ std::string serve_usage_text(const char* argv0) {
            "[--expert-prefill-activation a8|a16] "
            "[--expert-route-profile PATH] [--speculation-log PATH] "
            "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION] "
+           "[--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS] "
+           "[--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N] "
+           "[--expert-residency-x4-rate N] [--expert-residency-gate on|off] "
            "[--lm-head-draft] [--no-thinking] [--preserve-thinking] [--system-prepend TEXT] "
            "[--default-thinking-token-budget N|off] "
            "[--cors] "
@@ -191,6 +194,9 @@ std::string serve_usage_text(const char* argv0) {
            "       --expert-helper-pci selects one gfx1201 helper for Flash-Next decode and "
            "prefill;\n"
            "       requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON. Experimental.\n"
+           "       --expert-residency adaptive (with --expert-helper-pci) moves expert records\n"
+           "       between the 5090, the helper and host RAM while serving; static (default)\n"
+           "       keeps the startup placement. --expert-residency-* tune adaptive movement.\n"
            "       --expert-route-profile PATH is Flash-Next only: writes a timestamped per-start\n"
            "       cumulative decode route snapshots (one file each) beside PATH every five "
            "minutes and at\n"
@@ -394,6 +400,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.allow_prefix_reuse = false;
         } else if (arg == "--expert-helper-pci") {
             options.expert_helper_pci = normalize_helper_pci(require_value("--expert-helper-pci"));
+        } else if (is_expert_residency_flag(arg)) {
+            parse_expert_residency_flag(options.expert_residency, arg, require_value(arg.c_str()));
         } else if (arg == "--speculation-log") {
             options.speculation_log_path = require_value("--speculation-log");
             if (options.speculation_log_path.empty()) {

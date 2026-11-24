@@ -157,6 +157,9 @@ std::string usage_text(const char* argv0) {
            "       [--expert-prefill-activation a8|a16]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]\n"
+           "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
+           "       [--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N]\n"
+           "       [--expert-residency-x4-rate N] [--expert-residency-gate on|off]\n"
            "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
@@ -186,6 +189,9 @@ std::string usage_text(const char* argv0) {
            "--no-p-less-sampling opts into the registered production sampler.\n"
            "--expert-helper-pci selects one gfx1201 expert helper for Flash-Next decode and\n"
            "prefill. Requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON; experimental.\n"
+           "--expert-residency adaptive (with --expert-helper-pci) moves expert records between\n"
+           "the 5090, the helper and host RAM while serving; static (default) keeps the startup\n"
+           "placement. The --expert-residency-* parameters tune adaptive movement.\n"
            "--expert-route-profile PATH is Flash-Next only: writes a timestamped per-start\n"
            "cumulative decode route snapshots (one file each) beside PATH every five minutes and "
            "at\n"
@@ -304,6 +310,8 @@ Options parse_options(int argc, char** argv) {
             options.context_checkpoint_marks = parse_context_checkpoint_marks_flag(value(arg));
         } else if (arg == "--expert-helper-pci") {
             options.expert_helper_pci = normalize_helper_pci(value(arg));
+        } else if (is_expert_residency_flag(arg)) {
+            parse_expert_residency_flag(options.expert_residency, arg, value(arg));
         } else if (arg == "--speculation-log") {
             options.speculation_log_path = value(arg);
             if (options.speculation_log_path.empty()) {

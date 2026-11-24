@@ -371,6 +371,7 @@ void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observ
     options.kv_capacity_tokens = kEngineKvTokens;
     options.lanes              = static_cast<std::int32_t>(kLanes);
     options.expert_helper_pci  = inputs.expert_helper_pci;
+    apply_residency(options, inputs);
     fn::Program program(model, options, device);
 
     {

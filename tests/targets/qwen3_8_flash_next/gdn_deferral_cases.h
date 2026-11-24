@@ -27,6 +27,7 @@ fn::ProgramOptions gdn_deferral_options(const Inputs& inputs, std::size_t reques
     options.speculative.draft_tokens   = 3;
     options.speculative.adaptive_draft = true;
     options.expert_helper_pci          = inputs.expert_helper_pci;
+    apply_residency(options, inputs);
     if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
     return options;
 }

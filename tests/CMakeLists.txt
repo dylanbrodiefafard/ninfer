@@ -104,6 +104,14 @@ ninfer_add_test(ninfer_flash_next_expert_side_table_test
   SOURCES targets/qwen3_8_flash_next/test_expert_side_table.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
 set_tests_properties(ninfer_flash_next_expert_side_table_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_expert_directory_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_directory.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_expert_directory_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_expert_movement_policy_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_movement_policy.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_expert_movement_policy_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_ngram_table_test
   SOURCES targets/qwen3_8_flash_next/test_ngram_table.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
@@ -541,6 +549,7 @@ set(ninfer_op_tests
   moe_expert_cache_fill
   moe_expert_cache_stage
   moe_expert_cache_window
+  moe_expert_residency_commit
   moe_experts
   moe_activation_quantize
   moe_expert_partition
@@ -569,6 +578,7 @@ set_tests_properties(ninfer_moe_expert_cache_mirrors_test PROPERTIES LABELS "ker
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_fill_test)
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_stage_test)
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_window_test)
+ninfer_add_sanitizer_cases(ninfer_moe_expert_residency_commit_test)
 ninfer_add_sanitizer_cases(ninfer_moe_expert_partition_test)
 ninfer_add_sanitizer_cases(ninfer_moe_experts_test)
 ninfer_add_sanitizer_cases(ninfer_moe_activation_quantize_test)

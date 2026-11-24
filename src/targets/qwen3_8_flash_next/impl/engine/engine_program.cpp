@@ -160,14 +160,38 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
 
 [[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
-    out.ngram_table               = options.ngram_table_path;
-    out.ngram_ram_capacity_bytes  = options.ngram_ram_capacity_bytes;
-    out.expert_route_profile_path = options.expert_route_profile_path;
-    out.speculation_log_path      = options.speculation_log_path;
-    out.expert_helper_pci         = options.expert_helper_pci;
-    out.load_progress             = options.load_progress.callback;
-    out.context_tokens            = static_cast<std::int32_t>(options.max_context);
-    out.lanes                     = static_cast<std::int32_t>(options.max_concurrency);
+    out.ngram_table                                 = options.ngram_table_path;
+    out.ngram_ram_capacity_bytes                    = options.ngram_ram_capacity_bytes;
+    out.expert_route_profile_path                   = options.expert_route_profile_path;
+    out.speculation_log_path                        = options.speculation_log_path;
+    out.expert_helper_pci                           = options.expert_helper_pci;
+    const ninfer::ExpertResidencyOptions& residency = options.expert_residency;
+    if ((residency.mode == ninfer::ExpertResidency::Adaptive || residency.tuned()) &&
+        !options.expert_helper_pci) {
+        throw std::invalid_argument("--expert-residency needs --expert-helper-pci");
+    }
+    if (residency.tuned() && residency.mode != ninfer::ExpertResidency::Adaptive) {
+        throw std::invalid_argument("--expert-residency-* parameters need --expert-residency "
+                                    "adaptive");
+    }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    out.expert_residency           = residency.mode == ninfer::ExpertResidency::Adaptive
+                                         ? ExpertResidencyMode::Adaptive
+                                         : ExpertResidencyMode::Static;
+    ExpertMovementParams& movement = out.expert_movement;
+    if (residency.half_life_lookups) {
+        movement.half_life_lookups = *residency.half_life_lookups;
+        movement.guard_lookups     = *residency.half_life_lookups / 4;
+    }
+    if (residency.hysteresis) { movement.hysteresis = *residency.hysteresis; }
+    if (residency.gen5_starts) { movement.gen5_starts = *residency.gen5_starts; }
+    if (residency.x4_starts) { movement.x4_starts = *residency.x4_starts; }
+    if (residency.criticality_gate) { movement.criticality_gate = *residency.criticality_gate; }
+    movement.validate();
+#endif
+    out.load_progress  = options.load_progress.callback;
+    out.context_tokens = static_cast<std::int32_t>(options.max_context);
+    out.lanes          = static_cast<std::int32_t>(options.max_concurrency);
     if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
         out.kv_capacity_tokens = options.kv_capacity.explicit_tokens;
     }

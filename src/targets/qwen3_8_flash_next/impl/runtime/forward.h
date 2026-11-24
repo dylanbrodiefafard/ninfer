@@ -479,6 +479,13 @@ public:
     // Forward ownership is required; synchronizes the compute stream before returning.
     [[nodiscard]] ExpertRouteProfile expert_route_profile();
 
+    // Lifetime decode/verification routed-set lookups per record, I64 [512,48] on the device
+    // (the route profile's source), which admits on the compute stream increment.
+    [[nodiscard]] Tensor decode_route_counts() const { return chunk_.decode_route_counts; }
+
+    // The stream of demand fills and staging, which copy from mapped host records.
+    [[nodiscard]] cudaStream_t fill_stream() const noexcept { return fill_stream_.get(); }
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Lifetime decode/verification mirror totals (unique per layer call): routed mirror-domain
     // records and those computed locally from a mirror. Synchronizes the compute stream.
@@ -873,6 +880,10 @@ private:
     std::int32_t deferred_gdn_fold_rows_ = kDeferredGdnFoldMinRows;
     cudaStream_t stream_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // The residency's local and admission-eligible bitsets, I32 [16,48], which a helper Program's
+    // partition and admits read (null tensors without a helper).
+    Tensor local_bits_;
+    Tensor admission_bits_;
     // Program constructs this owner before Forward and destroys it after Forward's drain.
     ExpertHelper* helper_;
     ExpertHelperCudaView helper_view_{};

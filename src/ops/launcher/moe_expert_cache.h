@@ -80,13 +80,26 @@ void moe_expert_cache_refill_select_launch(
     std::int32_t* state, std::uint64_t* source, std::uint64_t* destination,
     const std::uint32_t* eligible, MoeMirrorStateArgs mirrors, std::int32_t mirror_min_count,
     std::int32_t primary_weight, cudaStream_t stream);
-void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr, std::int32_t* slot_index,
+void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr,
+                                            const std::uint64_t* host_ptr, std::int32_t* slot_index,
                                             MoeExpertSlotPoolArgs pool, std::int32_t* state,
+                                            const std::uint64_t* source, MoeMirrorStateArgs mirrors,
                                             cudaStream_t stream);
-// Returns a reserved mirror slot empty and counts it out of mirrors.activity; any other state is
-// left unchanged.
+// Returns a reserved mirror slot (source[0] a codec tag only) empty and counts it out of
+// mirrors.activity; any other state is left unchanged.
 void moe_expert_cache_refill_release_mirror_launch(MoeExpertSlotPoolArgs pool, std::int32_t* state,
+                                                   const std::uint64_t* source,
                                                    MoeMirrorStateArgs mirrors, cudaStream_t stream);
+
+// moe_expert_residency_commit over `count` entries (I64 [8,count]); local, eligible and the mirror
+// domain are U32 bitsets over every layer, `pools` the cache's two pools.
+void moe_expert_residency_commit_launch(std::uint64_t* expert_ptr, std::uint64_t* host_ptr,
+                                        std::int32_t* slot_index,
+                                        const MoeExpertSlotPoolArgs (&pools)[2],
+                                        std::uint32_t* domain, std::int32_t* activity,
+                                        std::uint32_t* local, std::uint32_t* eligible,
+                                        const std::int64_t* entries, std::int32_t count,
+                                        std::int32_t* error, cudaStream_t stream);
 
 // Whether moe_expert_cache_lend_launch borrows (owner -2, evicting) or returns (owner -1).
 enum class MoeCacheLend : std::uint8_t { Borrow, Return };

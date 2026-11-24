@@ -469,13 +469,15 @@ public:
                                             destination, stream, eligible, mirrors);
     }
 
-    void refill_publish(Tensor& state, cudaStream_t stream) {
-        ops::moe_expert_cache_refill_publish(expert_view_, host_view_, cache_, state, stream);
+    void refill_publish(Tensor& state, const Tensor& source, cudaStream_t stream,
+                        const ops::MoeMirrorState* mirrors = nullptr) {
+        ops::moe_expert_cache_refill_publish(expert_view_, host_view_, cache_, state, source,
+                                             stream, mirrors);
     }
 
-    void refill_release_mirror(Tensor& state, const ops::MoeMirrorState& mirrors,
-                               cudaStream_t stream) {
-        ops::moe_expert_cache_refill_release_mirror(cache_, state, mirrors, stream);
+    void refill_release_mirror(Tensor& state, const Tensor& source,
+                               const ops::MoeMirrorState& mirrors, cudaStream_t stream) {
+        ops::moe_expert_cache_refill_release_mirror(cache_, state, source, mirrors, stream);
     }
 
     void commit(std::int32_t layer, cudaStream_t stream) {
@@ -964,7 +966,7 @@ int run_refill(cudaStream_t stream) {
                     model.pools[1].referenced[slot] = 0;
                 }
             }
-            device.refill_publish(state, stream);
+            device.refill_publish(state, source, stream);
             cuda_synchronize(stream);
             failures += device.compare(model, "published refill");
             failures += verify_exact("cleared refill reservation", from_device<int>(state.data, 2),
@@ -1415,7 +1417,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
         const bool released_mirror = releases && pending_mirror;
         if (released_mirror) { ++released_mirrors; }
         if (releases) {
-            device.refill_release_mirror(state, mirror_state, stream);
+            device.refill_release_mirror(state, source, mirror_state, stream);
             cuda_synchronize(stream);
             if (released_mirror) {
                 const auto slot            = static_cast<std::size_t>(want[1]);
@@ -1443,7 +1445,7 @@ int run_mirrors(std::uint32_t seed, cudaStream_t stream) {
             }
         }
         pending_mirror = false;
-        device.refill_publish(state, stream);
+        device.refill_publish(state, source, stream, &mirror_state);
         cuda_synchronize(stream);
         failures += device.compare(model, label + " published");
         failures += check_activity(label + " published");

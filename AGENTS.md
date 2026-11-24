@@ -111,29 +111,34 @@ placement (K0–3 on the primary alone, up to K5 with the expert helper), and ot
 explicit fixed arms. Complete retained, RAM and SSD continuations include its cyclic draft context,
 pending features and calibration; live suspension also preserves request statistics. It rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
-sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201
-R9700 in an opt-in HIP-enabled build for static expert ownership in decode, verification and
-prefill. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state.
-In helper mode the primary's fixed expert slots hold a pinned hot set. F3 tail records and
-mirrors of helper-owned F3 records share its flex slots by value: a tail record's live count is
-weighted 10 at one active request, falling linearly to 1 at eight or more, a mirror's is not,
-mirrors enter refill on their second counted lookup, and either class can replace a less valuable
-incumbent past a one-unit deadband. Demand keeps GCLOCK and never evicts a
-mirror the current layer routes. KV reclaims whole low extents first, regardless of class; mirrors
-use cache-held slots but do not count toward idle-KV eviction demand. A decode/verification route
-whose record is resident only on the primary runs there; a mirrored route runs on the side that a
-startup-fixed per-shape-class table selects (the primary by default and always in the Engine); the
-helper keeps every master copy. The helper returns its FP32 partial rounded to BF16; the primary
-adds it to the unrounded local partial in FP32 and rounds the result to BF16. Mirrors follow
-earlier traffic, so helper greedy output can depend on prior requests. Prefill keeps the static
-split and streams no windows: each prefill sub-chunk of at most 4,096 tokens sends its
-helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return), overlapped with the
-primary's work on the next sub-chunk, while the tail is read from mapped host memory. Startup
-streams each record once into the fixed slots, helper bank or mapped tail, copying selected
-helper records to warm mirrors in the same pass. The store pins only the tail; mirror refills
-from the helper bank use one pinned record of staging.
+sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201 R9700
+in an opt-in HIP-enabled build for expert ownership in decode, verification and prefill, static or
+adaptive. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state. In
+helper mode each routed record has exactly one durable copy, in a primary fixed slot, a helper bank
+slot or a startup-pinned host pool; with `--expert-residency adaptive`, same-codec exchanges
+between these locations at settled boundaries follow volume-decayed decode/verification lookup
+counts, and `static` (the default) keeps the startup placement. F3 tail records and mirrors of
+helper-owned F3 records share its flex slots by value: a tail record's live count is weighted 10 at
+one active request, falling linearly to 1 at eight or more, a mirror's is not, mirrors enter refill
+on their second counted lookup, and either class can replace a less valuable incumbent past a
+one-unit deadband. Demand keeps GCLOCK and never evicts a mirror the current layer routes. KV
+reclaims whole low extents first, regardless of class; mirrors use cache-held slots but do not
+count toward idle-KV eviction demand. A decode/verification route whose record is resident only on
+the primary runs there; a mirrored route runs on the side that a startup-fixed per-shape-class
+table selects (the primary by default and always in the Engine); a mirror copies the helper's
+durable copy. The helper returns its FP32 partial rounded to BF16; the primary adds it to the
+unrounded local partial in FP32 and rounds the result to BF16. Mirrors and adaptive residency
+follow earlier traffic, so helper greedy output can depend on prior requests. Prefill splits by the
+residency at its round's start and streams no windows: each prefill sub-chunk of at most 4,096
+tokens sends its helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return),
+overlapped with the primary's work on the next sub-chunk, while the tail is read from mapped host
+memory. Startup streams each record once into the fixed slots, helper bank or mapped tail, copying
+selected helper records to warm mirrors in the same pass. The host pool pins the tail, plus a fixed
+slack registered with HIP when residency is adaptive; mirror refills from the helper bank use one
+pinned record of staging.
 Helper completion joins settled rounds; failures poison execution without fallback.
-Compiled routing counts are placement policy, not artifact metadata or continuation state.
+Compiled routing counts are placement policy, not artifact metadata or continuation state; they
+set the initial placement and the adaptive policy's prior.
 Helper-enabled inference/performance qualification remains pending; default execution is unchanged.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active

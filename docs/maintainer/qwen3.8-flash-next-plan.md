@@ -31,11 +31,13 @@ exclusive decode placement, immutable original record bytes, partial arithmetic,
 mailboxes and failure drains. Prefill runs on both cards (below); shared experts and drafting remain local; Engine scheduling
 and continuation formats do not change. Helper memory is reported separately from CUDA KV/cache.
 
-In helper mode the primary's fixed expert slots hold the pinned hot set P (written once, never
-evicted). F3 tail records and mirrors of helper-owned F3 records share flex slots by weighted
+In helper mode the primary's fixed expert slots hold the hot set P (never evicted; with
+`--expert-residency adaptive` same-codec exchanges with the helper bank and host RAM rewrite it at
+settled boundaries, [§17](qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)).
+F3 tail records and mirrors of helper-owned F3 records share flex slots by weighted
 value at warm start and during refill. KV reclaims low extents first, regardless of class;
-decode/verification routes of a resident mirror run on the 5090. Prefill keeps the static split
-and streams no windows
+decode/verification routes of a resident mirror run on the 5090. Prefill splits by the residency
+at its round's start and streams no windows
 ([three-tier placement](qwen3.8-flash-next-expert-helper.md#111-three-tier-placement),
 [mirrors](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots)).
 

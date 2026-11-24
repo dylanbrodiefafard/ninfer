@@ -289,7 +289,8 @@ The [artifact guide](docs/maintainer/qwen3.8-flash-next-artifact.md) covers the 
 52 GB n-gram table (`ngram_table.int8.bin`) stays outside the artifact. Loading takes about a
 minute and needs at least 70 GB of free host RAM, of which the experts pin about 50 GB. With the
 experimental expert helper (`--expert-helper-pci`) the host pins only the tail records neither GPU
-holds, about 6 GB at `--kv-capacity 800000`.
+holds, about 6 GB at `--kv-capacity 800000`; `--expert-residency adaptive` adds 8 empty records
+per codec of slack, about 38 MB, and moves records between the cards and host RAM while serving.
 
 ```bash
 build/apps/ninfer-serve models/qwen3.8-flash-next-f3-fp8-nvfp4.ninfer \
