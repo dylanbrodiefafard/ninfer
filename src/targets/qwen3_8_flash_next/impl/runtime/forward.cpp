@@ -362,6 +362,34 @@ Tensor at(const Tensor& base, std::size_t offset, DType dtype,
     return Tensor(static_cast<std::byte*>(base.data) + offset, dtype, shape);
 }
 
+// Longest host poll of a speculative round's completion event after its warning event fired.
+// Under the device's BlockingSync scheduling a blocking wait returns about 45-60 us after its
+// event completes, so each host wait of a round blocks on a warning that the graph records ahead
+// of the completion and polls only the remainder. Graph A records its warning after the
+// drafter's vocabulary projection, 57-88 us of device time before the drafts are ready; graph B
+// after the target head, 36-110 us before the round's last copy (C1 K5 to C12 K2 at 4K-token
+// contexts, RTX 5090). The poll is then usually under 60 us. The bound covers twice C12 K2's
+// verification tail, the widest adaptive arm, with margin; a round still running at the bound (a
+// mask exchange's host matcher can hold graph B) is waited for blocking, so a stalled round
+// costs at most this much busy host time.
+constexpr std::chrono::microseconds kCompletionPollBound{200};
+
+// Returns once `done` has completed: blocks until `warning`, which the same stream order records
+// before `done`, then polls `done` for up to kCompletionPollBound before blocking on it. Throws
+// through CUDA_CHECK on any error either event reports.
+void wait_after_warning(cudaEvent_t warning, cudaEvent_t done) {
+    CUDA_CHECK(cudaEventSynchronize(warning));
+    const auto deadline = std::chrono::steady_clock::now() + kCompletionPollBound;
+    do {
+        const cudaError_t status = cudaEventQuery(done);
+        if (status != cudaErrorNotReady) {
+            CUDA_CHECK(status);
+            return;
+        }
+    } while (std::chrono::steady_clock::now() < deadline);
+    CUDA_CHECK(cudaEventSynchronize(done));
+}
+
 } // namespace
 
 template <class Allocator>
@@ -559,6 +587,8 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         std::construct_at(static_cast<SpecIngress*>(spec_ingress_staging_->data()));
         std::construct_at(static_cast<SpecEgress*>(spec_egress_staging_->data()));
         drafts_ready_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
+        draft_head_done_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
+        target_head_done_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
         token_masks_ = std::make_unique<qwen3_6::TokenMaskExchange>(
             verify_.token_masks, verify_.mask_sampling, verify_.mask_nodes, stream_);
         CUDA_CHECK(

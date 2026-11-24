@@ -144,10 +144,6 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
             std::span<const ops::SamplingConfig>(round_sampling_).first(lanes.size()), k,
             std::span<const std::int32_t>(pending_extents_).first(lanes.size()), logprobs,
             std::span<const qwen3_6::OutputSession* const>(outputs).first(lanes.size()));
-        last_round_ = {.gather_seconds = forward_.last_gather_seconds(),
-                       .replay_ms      = forward_.last_replay_ms(),
-                       .sides          = forward_.last_round_sides()};
-        round_timing_.add(last_round_.sides);
         for (const auto lane : lanes) { clear_allowed_tokens(lane); }
     }
     pending_batch_ = true;
@@ -165,7 +161,14 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             throw std::invalid_argument("Flash-Next resolution exceeds its licensed packet");
         }
     }
-    if (pending_speculative_) { forward_.resolve_speculative(counts); }
+    if (pending_speculative_) {
+        forward_.resolve_speculative(counts);
+        // The round's timing settles with its resolution, after the commit is enqueued.
+        last_round_ = {.gather_seconds = forward_.last_gather_seconds(),
+                       .replay_ms      = forward_.last_replay_ms(),
+                       .sides          = forward_.last_round_sides()};
+        round_timing_.add(last_round_.sides);
+    }
     for (std::size_t row = 0; row < counts.size(); ++row) {
         if (!dflash_ || counts[row] == 0) { continue; }
         auto& stats             = open_control(pending_lanes_[row]).speculative;

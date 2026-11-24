@@ -41,7 +41,7 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
         Tensor selector_ids(verify_.selector_ids.data, DType::I32, {candidates, width - 1, rows});
         Tensor selector_q(verify_.selector_q.data, DType::FP32, {candidates, width - 1, rows});
         drafter_->propose(width, anchors, frontiers, valid, lanes, configs, drafts, selector_ids,
-                          selector_q);
+                          selector_q, draft_head_done_.value().get());
         Tensor ids = chunk.token_ids.view({width, rows});
         ops::speculative_prepare_verify_ids(anchors, drafts, extents, ids, stream_);
         auto& host = *static_cast<SpecEgress*>(spec_egress_staging_.value().data());
@@ -85,6 +85,8 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
     enqueue_layer_loop(enqueue_round_chunks(batch.front(), round_split(rows, width)), false,
                        RowSource::Resident, {}, nullptr, kPleLayer, kLayers);
     head(0, columns_count);
+    CUDA_CHECK(cudaEventRecordWithFlags(target_head_done_.value().get(), stream_,
+                                        cudaEventRecordExternal));
     const auto* configs = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const std::byte*>(verify_.spec_ingress.data) + offsetof(SpecIngress, configs));
     if (masks) {
@@ -275,7 +277,13 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         layers_submitted = true;
         spec_a_graphs_.at(index).launch(fork_priority_stream());
         join_priority_stream();
-        CUDA_CHECK(cudaEventSynchronize(drafts_ready_.value().get()));
+        // A K0 graph A runs no drafter, so it records no draft_head_done_, and its drafts_ready_
+        // follows only the ingress uploads.
+        if (k > 0) {
+            wait_after_warning(draft_head_done_.value().get(), drafts_ready_.value().get());
+        } else {
+            CUDA_CHECK(cudaEventSynchronize(drafts_ready_.value().get()));
+        }
         auto& verify_ingress = *static_cast<VerifyIngress*>(verify_ingress_staging_.value().data());
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             state_.set_dflash_pending_count(lanes[row], 0);
@@ -297,7 +305,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         spec_b_graphs_.at(2 * index + static_cast<std::size_t>(exchange_masks)).launch(stream_);
         enqueue_round_cache_counts();
         CUDA_CHECK(cudaEventRecord(replay_stop_.get(), stream_));
-        CUDA_CHECK(cudaEventSynchronize(replay_stop_.get()));
+        wait_after_warning(target_head_done_.value().get(), replay_stop_.get());
         settle_round_prefixes(lanes, RoundOutcome::Completed);
         if (exchange_masks) { mask_results = token_masks_->results(); }
         CUDA_CHECK(cudaEventElapsedTime(&last_replay_ms_, replay_start_.get(), replay_stop_.get()));
@@ -326,9 +334,6 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         throw std::logic_error(
             "Flash-Next CPU n-gram packet differs from its GPU verification IDs");
     }
-    // Timing reads the admit-counter deltas, so it settles before their baseline advances.
-    settle_round_sides(rows, width, round_split(rows, width));
-    settle_round_cache_counts(rows);
     ++decode_profile_rounds_;
     pending_verify_width_ = width;
     pending_verify_rows_  = rows;
@@ -457,4 +462,11 @@ void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
         feeder_.prefetch_anchors(std::span<const std::int32_t>(next_lanes).first(next_rows),
                                  std::span<const std::int32_t>(next_tokens).first(next_rows));
     }
+    // The round's timing and cache demand settle after the commit and the next anchors' fetch
+    // start, so this host work overlaps them instead of delaying the commit; both are read only
+    // at a resolved boundary (last_round_sides, take_round_demand). The pinned counter copy they
+    // read completed with the round, and only the next round rewrites it. Timing reads the
+    // admit-counter deltas, so it settles before their baseline advances.
+    settle_round_sides(rows, width, round_split(rows, width));
+    settle_round_cache_counts(rows);
 }

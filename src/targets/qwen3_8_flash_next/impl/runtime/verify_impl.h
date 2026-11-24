@@ -404,7 +404,9 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
     // Record the deferral as soon as the convolution part is enqueued: a later failure then leaves
     // the recurrent prefix pending, as the Complete route leaves it folded, never lost.
     if (defer) { state_.defer_gdn_prefixes(lanes, commit_counts, width); }
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    // No wait: the host work below reads only the pinned verify ingress, which the round's
+    // upload finished reading before its completion fence, and every later device reader of the
+    // committed state is ordered after this stream (commit_verify's contract).
     const auto tokens =
         std::span<const std::int32_t>(ingress.tokens)
             .first(static_cast<std::size_t>(rows) * static_cast<std::size_t>(width));

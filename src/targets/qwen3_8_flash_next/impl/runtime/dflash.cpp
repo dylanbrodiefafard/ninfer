@@ -340,7 +340,7 @@ void Dflash::restore_context(const Tensor& slots, const Tensor& keys, const Tens
 void Dflash::propose(std::int32_t width, const Tensor& anchors, const Tensor& frontiers,
                      const Tensor& valid_columns, const Tensor& lanes,
                      const ops::SamplingConfig* configs, Tensor& drafts, Tensor& selector_ids,
-                     Tensor& selector_q) {
+                     Tensor& selector_q, cudaEvent_t head_done) {
     const auto batch = lanes.ne[0];
     if (width < 2 || width > chain_width_ || batch < 1 || batch > state_.lanes()) {
         throw std::invalid_argument("Flash-Next drafter proposal dimensions are invalid");
@@ -415,6 +415,7 @@ void Dflash::propose(std::int32_t width, const Tensor& anchors, const Tensor& fr
     ops::rmsnorm(s.draft_raw, weights_.final_norm, kRmsEpsilon, false, s.draft_hidden, stream_);
     ops::linear_packed_sequences(s.draft_hidden, model_.head, s.full_logits, stream_,
                                  drafts_per_row);
+    CUDA_CHECK(cudaEventRecordWithFlags(head_done, stream_, cudaEventRecordExternal));
     ops::extract_bf16_columns(s.full_logits, 0, s.logits, stream_);
     ops::dflash2_path_select(s.logits.view({kTokenDomain, drafts_per_row, batch}),
                              s.draft_hidden.view({kHidden, drafts_per_row, batch}),
