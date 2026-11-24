@@ -106,15 +106,6 @@ void MaterializedArtifact::finish_streaming() const {
     stream_task_.reset();
 }
 
-bool MaterializedArtifact::poll_streaming() const {
-    if (!stream_task_) { return false; }
-    if (stream_task_->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-        return true;
-    }
-    finish_streaming();
-    return false;
-}
-
 void* MaterializedArtifact::device_data(ObjectHandle handle) const {
     if (handle.index >= objects_.size() || objects_[handle.index].device == nullptr) {
         throw ArtifactError("object handle does not name a materialized tensor");

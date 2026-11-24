@@ -86,10 +86,6 @@ public:
     // join is sticky: every later call rethrows the load error and streaming_pending() stays true.
     void finish_streaming() const;
 
-    // Joins if the stream has already ended (propagating its error) and returns whether
-    // streaming is still pending; never blocks.
-    [[nodiscard]] bool poll_streaming() const;
-
     [[nodiscard]] bool streaming_pending() const noexcept { return stream_task_ != nullptr; }
 
 private:
