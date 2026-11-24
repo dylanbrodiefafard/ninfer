@@ -216,7 +216,9 @@ NgramTable::AnonymousRegion::AnonymousRegion(std::size_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(mapping_);
     // NOLINTNEXTLINE(performance-no-int-to-ptr): aligning inside the mapping just created.
     data_ = reinterpret_cast<std::uint8_t*>((address + kHugePageBytes - 1) & ~(kHugePageBytes - 1));
-    if (::madvise(data_, bytes, MADV_HUGEPAGE) != 0) {
+    // Huge pages only spare TLB misses, so a kernel without transparent huge pages (EINVAL) keeps
+    // the region on base pages.
+    if (::madvise(data_, bytes, MADV_HUGEPAGE) != 0 && errno != EINVAL) {
         const int error = errno;
         ::munmap(mapping_, mapped_);
         mapping_ = nullptr;
@@ -392,9 +394,10 @@ NgramResidency NgramTable::load_resident(std::uint64_t capacity_bytes) {
     const std::array<std::int64_t, 2> quotas{bigram_quota, trigram_quota};
     const std::array<std::int64_t, 2> class_rows{bigram_rows, trigram_rows};
     for (std::size_t kind = 0; kind < 2; ++kind) {
-        ScaleHistogram merged{};
-        std::uint64_t count = 0;
-        for (std::size_t t = 0; t < kScanThreads; ++t) {
+        // Merged into the first thread's histogram, kept off the stack.
+        ScaleHistogram& merged = histograms[kind][0];
+        std::uint64_t count    = sampled[kind][0];
+        for (std::size_t t = 1; t < kScanThreads; ++t) {
             for (std::uint32_t value = 0; value < kScaleBins; ++value) {
                 merged[value] += histograms[kind][t][value];
             }
@@ -597,8 +600,10 @@ void NgramTable::add_accesses(std::size_t t, const std::array<std::int64_t, kNgr
 
 void NgramTable::check_gather_size(std::size_t tokens, std::size_t out_bytes) {
     // A batch claim word holds the request count in 32 bits; every access is at most one request.
-    if (tokens > std::numeric_limits<std::uint32_t>::max() / kNgramHeads ||
-        out_bytes != tokens * static_cast<std::size_t>(kNgramTokenBytes)) {
+    if (tokens > std::numeric_limits<std::uint32_t>::max() / kNgramHeads) {
+        throw std::invalid_argument("ngram table: a gather holds at most 2^28 - 1 tokens");
+    }
+    if (out_bytes != tokens * static_cast<std::size_t>(kNgramTokenBytes)) {
         throw std::invalid_argument("ngram table: out must hold 2592 bytes per token");
     }
 }

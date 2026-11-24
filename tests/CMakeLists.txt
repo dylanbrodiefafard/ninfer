@@ -203,6 +203,10 @@ ninfer_add_test(ninfer_sampling_defaults_test
 target_include_directories(ninfer_sampling_defaults_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export)
+ninfer_add_test(ninfer_host_memory_test
+  SOURCES test_host_memory.cpp
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_host_memory_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)

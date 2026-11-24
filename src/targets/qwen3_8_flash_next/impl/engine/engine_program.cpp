@@ -233,10 +233,19 @@ public:
         // tier) are already resident here and therefore already outside the budget; only future
         // checkpoint/RAM allocations enter host_bytes.
         const std::uint64_t host_bytes = slab_bytes + options.kv_ram_capacity_bytes;
-        if (host_bytes + kHostMemoryHeadroomBytes > host_memory_budget().bytes()) {
+        if (const HostMemoryBudget budget = host_memory_budget();
+            host_bytes + kHostMemoryHeadroomBytes > budget.bytes()) {
+            constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
             throw std::runtime_error(
-                "Flash-Next checkpoint and RAM arenas must leave 4096 MiB of host memory "
-                "available (MemAvailable and the cgroup limit)");
+                "Flash-Next checkpoint and RAM arenas of " + std::to_string(host_bytes / kMiB) +
+                " MiB must leave " + std::to_string(kHostMemoryHeadroomBytes / kMiB) +
+                " MiB of the " + std::to_string(budget.bytes() / kMiB) +
+                " MiB of host memory available (MemAvailable " +
+                std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
+                (budget.cgroup_headroom_bytes
+                     ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
+                     : std::string("unlimited")) +
+                ")");
         }
         // The Program's expert cache plan left the mappings of both regions; the disk tier's page
         // staging and the tiers' streams come out of its runtime headroom.

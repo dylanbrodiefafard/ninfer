@@ -542,7 +542,7 @@ void Program::load_ngram_residency(const ProgramOptions& options) {
     constexpr std::uint64_t kMiB     = std::uint64_t{1} << 20;
     if (capacity > budget.bytes() || caller_bytes > budget.bytes() - capacity ||
         kHostMemoryHeadroomBytes > budget.bytes() - capacity - caller_bytes) {
-        throw StartupMemoryError(
+        throw std::runtime_error(
             "Flash-Next n-gram resident tier: " + std::to_string(capacity / kMiB) + " MiB plus " +
             std::to_string(caller_bytes / kMiB) + " MiB of checkpoint images and KV RAM tier and " +
             std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of headroom exceed the " +

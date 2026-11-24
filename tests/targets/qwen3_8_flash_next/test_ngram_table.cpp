@@ -427,11 +427,44 @@ int check_large_table(const SyntheticTable& synthetic) {
     return failures;
 }
 
-// Recomputes the documented admission rule from the returned thresholds: per class, the first
-// min(quota, candidates) rows at or above the threshold, in row order.
+// The documented threshold of a class, computed from the synthetic magnitudes of the rows in every
+// 512th body page: the largest magnitude t whose sampled share at or above t reaches quota /
+// class_rows (0x8000 for an empty quota, 0 for a full one).
+std::uint32_t expected_threshold(const SyntheticTable& synthetic, bool bigram, std::int64_t quota,
+                                 std::int64_t class_rows) {
+    if (quota == 0) { return 0x8000; }
+    if (quota >= class_rows) { return 0; }
+    const std::int64_t bigrams = synthetic.constants.head_offsets[fn::kNgramHeads / 2];
+    std::vector<std::uint64_t> histogram(0x8000, 0);
+    std::uint64_t sampled         = 0;
+    const std::int64_t body_pages = (synthetic.rows - 1) / fn::kNgramRowsPerPage + 1;
+    for (std::int64_t page = 0; page < body_pages; page += 512) {
+        for (std::int64_t row = page * fn::kNgramRowsPerPage;
+             row < std::min(synthetic.rows, (page + 1) * fn::kNgramRowsPerPage); ++row) {
+            if ((row < bigrams) == bigram) {
+                ++histogram[synthetic_magnitude(row)];
+                ++sampled;
+            }
+        }
+    }
+    std::uint64_t at_or_above = 0;
+    for (std::uint32_t value = 0x7fff;; --value) {
+        at_or_above += histogram[value];
+        if (static_cast<double>(at_or_above) * static_cast<double>(class_rows) >=
+            static_cast<double>(quota) * static_cast<double>(sampled)) {
+            return value;
+        }
+        if (value == 0) { return 0; }
+    }
+}
+
+// Checks the returned thresholds against expected_threshold() and the residency against the
+// documented admission rule: per class, the first min(quota, candidates) rows at or above the
+// threshold, in row order. With `fill_tolerance` >= 0, each class must also admit at least its
+// quota minus that fraction of its rows (the synthetic magnitudes are nearly uniform).
 int check_admission(const fn::NgramTable& table, const SyntheticTable& synthetic,
                     std::uint64_t capacity, const fn::NgramResidency& residency,
-                    const std::string& label) {
+                    const std::string& label, double fill_tolerance = -1.0) {
     int failures     = 0;
     const auto slots = static_cast<std::int64_t>((capacity - table.resident_index_bytes()) /
                                                  fn::kNgramRecordBytes);
@@ -441,8 +474,18 @@ int check_admission(const fn::NgramTable& table, const SyntheticTable& synthetic
         std::min(trigrams, slots - std::min(bigrams, slots * 3 / 10));
     const std::int64_t bigram_quota = std::min(bigrams, slots - trigram_quota);
     const std::array<std::int64_t, 2> quotas{bigram_quota, trigram_quota};
+    const std::array<std::int64_t, 2> class_rows{bigrams, trigrams};
     const std::array<std::uint32_t, 2> thresholds{residency.bigram_threshold,
                                                   residency.trigram_threshold};
+    for (std::size_t kind = 0; kind < 2; ++kind) {
+        const std::uint32_t expected =
+            expected_threshold(synthetic, kind == 0, quotas[kind], class_rows[kind]);
+        if (thresholds[kind] != expected) {
+            std::cerr << label << ": class " << kind << " threshold " << thresholds[kind]
+                      << ", expected " << expected << '\n';
+            ++failures;
+        }
+    }
     std::array<std::int64_t, 2> admitted{};
     for (std::int64_t row = 0; row < synthetic.rows; ++row) {
         const std::size_t kind = row < bigrams ? 0 : 1;
@@ -459,6 +502,15 @@ int check_admission(const fn::NgramTable& table, const SyntheticTable& synthetic
         std::cerr << label << ": reported resident counts differ from the rule\n";
         ++failures;
     }
+    for (std::size_t kind = 0; fill_tolerance >= 0.0 && kind < 2; ++kind) {
+        if (static_cast<double>(admitted[kind]) <
+            static_cast<double>(quotas[kind]) -
+                fill_tolerance * static_cast<double>(class_rows[kind])) {
+            std::cerr << label << ": class " << kind << " admitted " << admitted[kind]
+                      << " of its quota " << quotas[kind] << '\n';
+            ++failures;
+        }
+    }
     return failures;
 }
 
@@ -471,6 +523,10 @@ int check_resident(const SyntheticTable& synthetic) {
         const std::uint64_t limit          = table.resident_capacity_limit();
         const fn::NgramResidency residency = table.load_resident(limit);
         failures += check_admission(table, synthetic, limit, residency, "full tier");
+        if (residency.bigram_threshold != 0 || residency.trigram_threshold != 0) {
+            std::cerr << "full tier: thresholds are not 0\n";
+            ++failures;
+        }
         if (residency.bigram_rows + residency.trigram_rows != synthetic.rows) {
             std::cerr << "full tier: not every row is resident\n";
             ++failures;
@@ -495,7 +551,17 @@ int check_resident(const SyntheticTable& synthetic) {
                                                          percent / 100 * fn::kNgramRecordBytes;
         const std::string label            = "tier " + std::to_string(percent) + "%";
         const fn::NgramResidency residency = table.load_resident(capacity);
-        failures += check_admission(table, synthetic, capacity, residency, label);
+        failures += check_admission(table, synthetic, capacity, residency, label, 0.1);
+        // Selection is a function of the file and the capacity alone.
+        fn::NgramTable again({.path = synthetic.path, .cache_rows = 64, .io_threads = 2});
+        static_cast<void>(again.load_resident(capacity));
+        for (std::int64_t row = 0; row < synthetic.rows; ++row) {
+            if (again.resident(row) != table.resident(row)) {
+                std::cerr << label << ": a second load selects row " << row << " differently\n";
+                ++failures;
+                break;
+            }
+        }
         LruModel model(512, table);
         for (int round = 0; round < 3; ++round) {
             failures += gather_round(
@@ -504,6 +570,18 @@ int check_resident(const SyntheticTable& synthetic) {
                 synthetic.constants, model,
                 round == 1 ? fn::NgramReplay::Immediate : fn::NgramReplay::Deferred,
                 label + " round " + std::to_string(round));
+        }
+    }
+    {
+        // One slot: the bigram share rounds to nothing (threshold 0x8000), one trigram row.
+        fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
+        const std::uint64_t capacity       = table.resident_index_bytes() + fn::kNgramRecordBytes;
+        const fn::NgramResidency residency = table.load_resident(capacity);
+        failures += check_admission(table, synthetic, capacity, residency, "one slot");
+        if (residency.bigram_threshold != 0x8000 || residency.bigram_rows != 0 ||
+            residency.trigram_rows != 1) {
+            std::cerr << "one slot: expected no bigram and one trigram row\n";
+            ++failures;
         }
     }
     {

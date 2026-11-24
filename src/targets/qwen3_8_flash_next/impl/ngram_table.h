@@ -127,7 +127,8 @@ public:
      * capacity_bytes (records plus index), once, before or between gathers.
      *
      * Selection is a deterministic function of the file and the capacity. Of S = (capacity -
-     * index) / 162 slots, the bigram rows [0, head_offsets[8]) get min(bigram rows,
+     * index) / 162 slots, the bigram rows [0, head_offsets[8]) (the header's heads are ascending
+     * and contiguous) get min(bigram rows,
      * floor(0.3 S)), the trigram rows the rest up to their count, and any remainder returns to
      * the bigrams. Each class's threshold is the largest FP16 scale magnitude whose share of that
      * class's rows in a sample (one page in 512 of the body) reaches the class quota's share; a
@@ -135,9 +136,9 @@ public:
      * the class quota lasts. The tier holds verbatim records.
      *
      * Throws std::invalid_argument when capacity_bytes holds no record or exceeds
-     * resident_capacity_limit(), std::logic_error when a tier is already loaded, and
-     * std::runtime_error on an I/O failure or a failed mapping (no tier is then loaded). The host
-     * memory budget is the caller's to check.
+     * resident_capacity_limit() (no silent clamp to the whole table), std::logic_error when a tier
+     * is already loaded, and std::runtime_error on an I/O failure or a failed mapping (no tier is
+     * then loaded). The host memory budget is the caller's to check.
      */
     NgramResidency load_resident(std::uint64_t capacity_bytes);
 
@@ -279,10 +280,13 @@ private:
 
     // Batch handoff. The calling thread writes pending_out_, misses_ and page_starts_, resets
     // finished_requests_, and then publishes claim_ = requests << 32 | 0 with release order; a
-    // thread owns request i once its compare-exchange advances claim_ from (requests, i), so it
-    // acquires the batch the word names and a thread that woke for an earlier batch can neither
-    // take nor miscount a request of a later one. wake_ counts publications for the sleeping
-    // threads. The failure slot is the only state behind a mutex.
+    // thread owns request i once its compare-exchange advances claim_ from (requests, i). The
+    // successful exchange reads a value in the release sequence of the publication that wrote the
+    // word, so it acquires that batch's state, and the request count it compares completions with
+    // comes from the same word. A thread that read the word of an earlier batch therefore either
+    // fails the exchange or, when a later batch's word is identical, legitimately owns that
+    // request of the later batch, which it reads only after the exchange. wake_ counts
+    // publications for the sleeping threads. The failure slot is the only state behind a mutex.
     std::atomic<std::uint64_t> claim_{0};
     std::atomic<std::uint32_t> wake_{0};
     std::atomic<std::uint32_t> finished_requests_{0};

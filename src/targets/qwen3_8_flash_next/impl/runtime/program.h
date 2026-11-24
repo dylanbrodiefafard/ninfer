@@ -61,7 +61,7 @@ struct ProgramOptions {
     std::filesystem::path ngram_table;
     // Host RAM (records plus index) of the table's scale-ranked resident tier
     // (NgramTable::load_resident), loaded at the end of construction once every other host region
-    // is allocated or planned; 0 for none. Construction throws StartupMemoryError unless this,
+    // is allocated or planned; 0 for none. Construction throws std::runtime_error unless this,
     // the caller's later regions below and kHostMemoryHeadroomBytes fit the host memory budget.
     std::uint64_t ngram_ram_capacity_bytes = 0;
     std::filesystem::path expert_route_profile_path;
@@ -212,8 +212,8 @@ struct ProgramMemory {
  * model must outlive the Program; construction synchronizes the device stream while warming the
  * cache and capturing the graphs. Invalid options throw std::invalid_argument. Insufficient graph
  * or fixed-cache capacity in helper startup, and a tail-store registration that takes more device
- * memory than planned, throw StartupMemoryError, as does an n-gram resident tier that does not fit
- * the host memory budget.
+ * memory than planned, throw StartupMemoryError; an n-gram resident tier that does not fit the
+ * host memory budget throws std::runtime_error.
  */
 class Program {
 public:
