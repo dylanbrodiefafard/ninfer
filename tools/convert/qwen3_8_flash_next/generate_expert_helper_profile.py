@@ -65,7 +65,8 @@ def read_server_profile(path: Path) -> tuple[list[int], dict, str]:
         raise ValueError("server count exceeds decode rounds")
     if profile["miss_bytes"] != misses[0] * 2764800 + misses[1] * 1996800:
         raise ValueError("server miss_bytes disagrees with codec misses")
-    hit_rate = 1 - sum(misses) / sum(lookups) if sum(lookups) else 1.0
+    # The server writes 0, not 1, for a snapshot taken before any lookup (the startup snapshot).
+    hit_rate = 1 - sum(misses) / sum(lookups) if sum(lookups) else 0.0
     if not math.isfinite(profile["hit_rate"]) or abs(profile["hit_rate"] - hit_rate) > 1e-12:
         raise ValueError("server hit_rate disagrees with codec counters")
     if not math.isfinite(profile["uptime_s"]) or profile["uptime_s"] < 0:
