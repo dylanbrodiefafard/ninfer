@@ -131,13 +131,18 @@ Options:
   --interleave-tokens PATH  raw I32 tokens of the interleaved prompt (N + 1024 tokens)
   --prompt-offset K    lanes-bench, lanes-trace and lanes-time: row i takes prompt i + K (default 0)
   --sampler greedy|p-less
-                       lanes-bench: greedy (default) is exact argmax for regression comparisons;
-                       p-less is the product sampler and the representative speed workload, so
-                       speed and K-calibration runs pass --sampler p-less explicitly
-  --temperature T      lanes-bench: (0,2] for p-less (default 1.5, the product default); 0 for
-                       greedy (default 0)
-  --seed S             lanes-bench: unsigned 64-bit base seed (default 0); row i uses S + i. Greedy
-                       rows ignore it.
+                       lanes-bench and lanes-time: greedy (default) is exact argmax for regression
+                       comparisons; p-less is the product sampler and the representative speed
+                       workload, so speed and K-calibration runs pass --sampler p-less explicitly
+  --temperature T      lanes-bench and lanes-time: (0,2] for p-less (default 1.5, the product
+                       default); 0 for greedy (default 0)
+  --seed S             lanes-bench and lanes-time: unsigned 64-bit base seed (default 0); row i
+                       uses S + i. Greedy rows ignore it.
+  --publish one|licensed
+                       lanes-time: one (default) teacher-forces one committed token per row and
+                       round; licensed publishes every licensed token and continues from the last
+                       one, as the Engine does without stops
+  --count-digest       lanes-time: also write each lane's token-count column digest at the end
 
 Prefill mode prefills every sequence independently from an empty state and writes:
   logits_s<s>.bf16           --logits last: BF16 [1,248320], the last position's logits
@@ -174,7 +179,7 @@ and exact post-prefill cache/frequency state for policy replay (see run_lanes_tr
 verification column with --spec dflash --draft-tokens K; it requires fixed K. Both modes take the
 prompt length from the first --prompt-lengths value. --decode counts outputs per request for
 lanes-bench and rounds for lanes-trace.
-Lanes-time mode is the fixed-work round timing A/B tool: per concurrency C of --lanes (each with
+Lanes-time mode is the round timing A/B tool: per concurrency C of --lanes (each with
 its own Program), C lanes are prefilled with prompts i + --prompt-offset of length
 --prompt-lengths[0], then --decode captured speculative rounds of the fixed --draft-tokens K run
 teacher-forced. Each round commits exactly one token per row: round 0 takes the prefill's
@@ -182,8 +187,16 @@ greedy token as its anchor, and row r's round i >= 1 takes token (C + offset) * 
 i - 1 of the stream, L the prompt length. Every build therefore executes the same round shapes
 from the same anchors, whatever its acceptance or sampling (draft columns still come from each
 build's drafter, and with the helper the prefill argmax can differ, so routes are only
-approximately equal), and the host round time compares builds at equal work. It is valid with --expert-helper-pci. It writes c<C>/timing.json: prompt_tokens, lanes,
-width (K + 1), kv_capacity_tokens, warmup, round_ms (each round's host wall time from
+approximately equal), and the host round time compares builds at equal work (with --sampler
+p-less, round 0's anchor is the prefill's sampled token). At positive temperature every row that
+produced more than one token then publishes fewer than it produced, so the count undo of a
+truncated publication runs on it. --publish licensed instead publishes each round's
+licensed tokens and takes the next anchor from them: the production path for speed A/Bs, whose
+work follows each build's acceptance. It is valid with --expert-helper-pci. It writes
+c<C>/timing.json: prompt_tokens, lanes, width (K + 1), sampler, temperature, seed, publish,
+count_digests and packet_digest (with --count-digest, hexadecimal word-wise FNV-1a: each lane's
+I32 token-count column after the rounds, and every round's licensed token packet and produced
+counts in order), kv_capacity_tokens, warmup, round_ms (each round's host wall time from
 decode_round to resolve_round, milliseconds), round_sides (each round's per-card timing,
 RoundSides in microseconds: replay span, 5090 acquire waits and layer span, R9700 span, lead,
 waits and busy time, validity, tail lookups and misses per codec, link bytes per card) and
@@ -275,6 +288,10 @@ struct Options {
     std::optional<BenchSampler> bench_sampler;
     std::optional<float> bench_temperature;
     std::optional<std::uint64_t> bench_seed;
+    // lanes-time: publish each round's licensed tokens instead of one teacher-forced token.
+    bool publish_licensed = false;
+    // lanes-time: digest each lane's token-count column after the rounds.
+    bool count_digest = false;
 };
 
 std::int32_t parse_int(std::string_view text, std::string_view flag) {
@@ -489,6 +506,14 @@ Options parse(std::span<char*> args) {
                 throw std::invalid_argument("--seed: an unsigned 64-bit integer");
             }
             options.bench_seed = seed;
+        } else if (flag == "--publish") {
+            const auto publish = value();
+            if (publish != "one" && publish != "licensed") {
+                throw std::invalid_argument("--publish: one or licensed");
+            }
+            options.publish_licensed = publish == "licensed";
+        } else if (flag == "--count-digest") {
+            options.count_digest = true;
         } else {
             throw std::invalid_argument("unknown argument " + std::string(flag));
         }
@@ -530,10 +555,13 @@ Options parse(std::span<char*> args) {
         throw std::invalid_argument("lanes-time needs --spec dflash with a fixed --draft-tokens K "
                                     "and --warmup below --decode");
     }
-    if (!options.lanes_bench_mode &&
+    if (!options.lanes_bench_mode && !options.lanes_time_mode &&
         (options.bench_sampler || options.bench_temperature || options.bench_seed)) {
         throw std::invalid_argument(
-            "--sampler, --temperature and --seed apply only to lanes-bench");
+            "--sampler, --temperature and --seed apply only to lanes-bench and lanes-time");
+    }
+    if (!options.lanes_time_mode && (options.publish_licensed || options.count_digest)) {
+        throw std::invalid_argument("--publish and --count-digest apply only to lanes-time");
     }
     return options;
 }
@@ -1176,7 +1204,6 @@ struct LaneComparison {
     }
 };
 
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // Word-wise FNV-1a over a byte range (a trailing partial word zero-padded), seeded with its length.
 // Every step is a bijection of the running hash, so ranges that differ in a single word always
 // digest differently; any other collision has probability about 2^-64.
@@ -1194,6 +1221,7 @@ std::uint64_t image_digest(std::span<const std::byte> bytes) {
     return (hash ^ tail) * kPrime;
 }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // Digests of one lane's continuation image (State::continuation_tail_logits): the state before
 // the tail logits (GDN convolution and recurrent slots, PLE history), the tail logits (the head's
 // output), and the state after them (DFlash2 context, pending features and metadata).
@@ -1941,6 +1969,17 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
     const auto width = static_cast<std::int32_t>(options.speculative.draft_tokens) + 1;
     // Each round appends at most the K + 1 verified columns of a row.
     const std::int64_t reserve = std::int64_t{prompt_tokens} + std::int64_t{rounds} * width + 1;
+    const bool greedy =
+        options.bench_sampler.value_or(BenchSampler::Greedy) == BenchSampler::Greedy;
+    const float temperature = options.bench_temperature.value_or(greedy ? 0.0F : 1.5F);
+    if (greedy ? temperature != 0.0F : temperature <= 0.0F) {
+        throw std::invalid_argument(
+            "--temperature must be zero for greedy (the default sampler) and positive for p-less");
+    }
+    const auto base_seed = options.bench_seed.value_or(0);
+    if (base_seed > std::numeric_limits<std::uint64_t>::max() - fn::kMaxLanes) {
+        throw std::invalid_argument("--seed plus the last row exceeds the uint64 range");
+    }
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(options.artifact);
     const fn::LoadedModel model(reader, device);
@@ -1973,7 +2012,14 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
         std::vector<fn::Lane> open;
         std::vector<std::int32_t> tokens;
         for (std::int32_t i = 0; i < lanes; ++i) {
-            open.push_back(open_greedy(program, reserve));
+            const std::optional<fn::Lane> lane = program.open_lane(
+                reserve, fn::LaneSampling{.temperature = temperature,
+                                          .p_less      = !greedy,
+                                          .seed = base_seed + static_cast<std::uint64_t>(i)});
+            if (!lane.has_value()) {
+                throw std::runtime_error("lanes-time: no lane or pages for the prompt and rounds");
+            }
+            open.push_back(*lane);
             tokens.push_back(prefill_prompt(
                 program, open.back(),
                 stream_tokens.subspan(static_cast<std::size_t>(i + options.prompt_offset) *
@@ -1995,26 +2041,78 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
         const std::uint64_t resident_before   = table.resident_row_accesses();
         const std::uint64_t cached_before     = table.cached_row_accesses();
         const std::uint64_t pages_read_before = table.pages_read();
+        std::vector<std::int32_t> published(static_cast<std::size_t>(lanes));
+        // --count-digest: every round's licensed packet [width,lanes] and produced counts [lanes].
+        std::vector<std::int32_t> packets;
         for (std::int32_t round = 0; round < rounds; ++round) {
             const auto start = std::chrono::steady_clock::now();
-            static_cast<void>(program.decode_round(open, tokens, limits, fn::RoundLogprobs::Skip));
-            program.resolve_round(one_per_row);
+            const fn::SpeculativeRows packet =
+                program.decode_round(open, tokens, limits, fn::RoundLogprobs::Skip);
+            if (options.count_digest) {
+                packets.insert(packets.end(), packet.tokens.begin(), packet.tokens.end());
+                packets.insert(packets.end(), packet.raw_counts.begin(), packet.raw_counts.end());
+            }
+            if (options.publish_licensed) {
+                // The packet's spans stay valid until the resolution; copy what follows it.
+                std::copy(packet.counts.begin(), packet.counts.end(), published.begin());
+                for (std::size_t row = 0; row < tokens.size(); ++row) {
+                    if (published[row] < 1) {
+                        throw std::logic_error("lanes-time: a round licensed no token");
+                    }
+                    tokens[row] = packet.tokens[row * static_cast<std::size_t>(packet.width) +
+                                                static_cast<std::size_t>(published[row] - 1)];
+                }
+                program.resolve_round(published);
+            } else {
+                program.resolve_round(one_per_row);
+            }
             round_ms.push_back(seconds_since(start) * 1e3);
             round_sides.push_back(program.last_round().sides);
             if (round >= options.warmup) { steady.add(round_sides.back()); }
             // The Engine's settled boundary: movement and refill service between rounds.
-            if (options.expert_adaptive || !options.expert_route_profile.empty()) {
-                static_cast<void>(program.service_expert_refill(true));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            const bool service = options.expert_adaptive || !options.expert_route_profile.empty();
+#else
+            const bool service = !options.expert_route_profile.empty();
+#endif
+            if (service) { static_cast<void>(program.service_expert_refill(true)); }
+            if (!options.publish_licensed) {
+                for (std::size_t row = 0; row < tokens.size(); ++row) {
+                    tokens[row] =
+                        stream_tokens[continuation + row * static_cast<std::size_t>(rounds) +
+                                      static_cast<std::size_t>(round)];
+                }
             }
-            for (std::size_t row = 0; row < tokens.size(); ++row) {
-                tokens[row] = stream_tokens[continuation + row * static_cast<std::size_t>(rounds) +
-                                            static_cast<std::size_t>(round)];
+        }
+        // Each lane's token-count column: what positive-temperature rounds counted and, for
+        // truncated publications, undid. Equal digests across builds mean equal counts.
+        std::vector<std::uint64_t> count_digests;
+        if (options.count_digest) {
+            std::vector<std::int32_t> column(static_cast<std::size_t>(fn::kVocabRows));
+            for (const fn::Lane lane : open) {
+                CUDA_CHECK(cudaMemcpyAsync(column.data(), program.state().token_counts(lane),
+                                           column.size() * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToHost, device.stream));
+                CUDA_CHECK(cudaStreamSynchronize(device.stream));
+                count_digests.push_back(
+                    image_digest(std::as_bytes(std::span<const std::int32_t>(column))));
             }
         }
         std::ofstream report(dir / "timing.json");
         report << "{\"prompt_tokens\":" << prompt_tokens << ",\"lanes\":" << lanes
-               << ",\"width\":" << width
-               << ",\"kv_capacity_tokens\":" << program.kv_capacity_tokens()
+               << ",\"width\":" << width << ",\"sampler\":\"" << (greedy ? "greedy" : "p-less")
+               << "\",\"temperature\":" << temperature << ",\"seed\":" << base_seed
+               << ",\"publish\":\"" << (options.publish_licensed ? "licensed" : "one") << "\"";
+        if (options.count_digest) {
+            report << ",\"count_digests\":[";
+            for (std::size_t i = 0; i < count_digests.size(); ++i) {
+                report << (i ? "," : "") << '"' << std::hex << count_digests[i] << std::dec << '"';
+            }
+            report << "],\"packet_digest\":\"" << std::hex
+                   << image_digest(std::as_bytes(std::span<const std::int32_t>(packets)))
+                   << std::dec << '"';
+        }
+        report << ",\"kv_capacity_tokens\":" << program.kv_capacity_tokens()
                << ",\"warmup\":" << options.warmup
                << ",\"ngram_row_accesses\":" << table.row_accesses() - accesses_before
                << ",\"ngram_resident_rows\":" << table.resident_row_accesses() - resident_before

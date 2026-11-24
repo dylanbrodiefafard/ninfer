@@ -3,6 +3,8 @@
 #include "ops/common/sampling_workspace.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <utility>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -255,6 +257,37 @@ void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& sele
         throw std::invalid_argument("speculative_select_accepted_hidden: invalid output shape");
     }
     detail::speculative_select_accepted_hidden_launch(hidden, selectors, out, stream);
+}
+
+void speculative_rollback_token_counts(const Tensor& tokens, const Tensor& produced,
+                                       const Tensor& published, const Tensor& enabled,
+                                       const Tensor& lanes, Tensor& counts, cudaStream_t stream) {
+    constexpr const char* op = "speculative_rollback_token_counts";
+    const std::int32_t width = tokens.ne[0];
+    const std::int32_t batch = tokens.ne[1];
+    if (width < 1 || width > 32) {
+        throw std::invalid_argument("speculative_rollback_token_counts: width must be in [1,32]");
+    }
+    require_matrix(tokens, DType::I32, width, batch, op, "tokens");
+    require_vector(produced, DType::I32, batch, op, "produced");
+    require_vector(published, DType::I32, batch, op, "published");
+    require_vector(enabled, DType::I32, batch, op, "enabled");
+    require_vector(lanes, DType::I32, batch, op, "lanes");
+    require_matrix(counts, DType::I32, counts.ne[0], counts.ne[1], op, "counts");
+    const auto range = [](const Tensor& t) {
+        const auto* begin = static_cast<const std::byte*>(t.data);
+        return std::pair{begin, begin + t.bytes()};
+    };
+    const auto [counts_begin, counts_end] = range(counts);
+    for (const Tensor* input : {&tokens, &produced, &published, &enabled, &lanes}) {
+        const auto [begin, end] = range(*input);
+        if (begin < counts_end && counts_begin < end) {
+            throw std::invalid_argument(
+                "speculative_rollback_token_counts: counts overlap an input");
+        }
+    }
+    detail::speculative_rollback_token_counts_launch(tokens, produced, published, enabled, lanes,
+                                                     counts, stream);
 }
 
 void proposal_remap_token_ids(Tensor& proposal_tokens, const std::int32_t* id_map,

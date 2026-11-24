@@ -393,7 +393,8 @@ public:
     // folds only the convolution history there and defers the recurrent prefixes to State (its
     // class comment), copying their records into the pending bank on the fold stream. The
     // pinned commit ingress it uploads is rewritten only by the next commit, which a synchronized
-    // verify() or speculate() must precede.
+    // verify() or speculate() must precede. Eager verification counts no sampled tokens, so this
+    // commit undoes no token counts (resolve_speculative's commit does).
     void commit_verify(std::span<const std::int32_t> commit_counts);
     // Smallest committing batch whose GDN recurrent fold is deferred (gdn_fold_route.h). Only
     // qualification changes it, to 1 or kMaxLanes + 1, to compare both routes in one Program; it
@@ -416,6 +417,13 @@ public:
                                             std::int32_t k, std::span<const std::int32_t> extents,
                                             RoundLogprobs logprobs,
                                             std::span<const qwen3_6::OutputSession* const> outputs);
+    // Publishes each row's prefix of the pending speculate() round and commits it (commit_verify's
+    // contract). Graph B counted every produced token of a positive-temperature row with token
+    // counts, exactly once; a row published short of its produced count has the unpublished
+    // tokens' increments undone on the stream, from the round's device egress, before the next
+    // round's sampling reads the counts. Between that count and this undo only the round's own
+    // accept or sample kernel writes the lane's count column, so the undo leaves exactly the
+    // published tokens counted.
     void resolve_speculative(std::span<const std::int32_t> counts);
     // I32 [10,width*rows] routed ids for one layer of the latest unresolved verify frame.
     // Storage remains owned by Forward until the next forward. Throws std::logic_error unless
@@ -651,6 +659,8 @@ private:
         alignas(16) std::array<std::int32_t, kMaxLanes> selectors;
         alignas(16) std::array<std::int32_t, kMaxLanes> enabled;
         alignas(16) std::array<std::int32_t, kMaxLanes> counts;
+        // Nonzero for a speculative row whose unpublished tokens' counts the commit undoes.
+        alignas(16) std::array<std::int32_t, kMaxLanes> rollback;
     };
 
     struct SpecIngress {
@@ -672,7 +682,6 @@ private:
             16) std::array<std::int32_t, kReportedAlternatives * kDflashWidth * kMaxLanes> top_ids;
         alignas(
             16) std::array<float, kReportedAlternatives * kDflashWidth * kMaxLanes> top_logprobs;
-        alignas(16) std::array<std::int32_t, kDflashWidth * kMaxLanes> count_patch;
     };
 
     // Predictive staging (the class comment): the predictor's control, ids, weights and shared
@@ -714,7 +723,6 @@ private:
         Tensor selected_ple;
         Tensor selected_logits;
         Tensor spec_ingress, spec_egress, targets, selector_ids, selector_q, lengths, anchors;
-        Tensor count_snapshot;
         Tensor token_masks, mask_sampling, mask_nodes;
         Tensor context_key_backup, context_value_backup;
         Tensor expert_routes;
@@ -728,6 +736,9 @@ private:
     [[nodiscard]] GdnReplayRecords verify_records(std::int32_t width) const;
     // The pending bank at its capacity width; its conv plane is empty.
     [[nodiscard]] GdnReplayRecords pending_records() const;
+    // commit_verify with per-row count undo words (empty: none), which resolve_speculative sets.
+    void commit_prefix(std::span<const std::int32_t> commit_counts,
+                       std::span<const std::int32_t> rollback);
     // Copies the round's key/value/gate records of rows [0, rows) into the pending bank on
     // `stream` (same layout at the same width).
     void copy_pending_records(std::int32_t width, std::int32_t rows, cudaStream_t stream);

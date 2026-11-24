@@ -34,6 +34,11 @@ void speculative_accept_tree_drafts_launch(
     Tensor& accepted, Tensor& accepted_column, Tensor& fold_path, std::int32_t token_domain,
     const SamplingConfig* configs, DeviceSpan workspace, cudaStream_t stream);
 
+void speculative_rollback_token_counts_launch(const Tensor& tokens, const Tensor& produced,
+                                              const Tensor& published, const Tensor& enabled,
+                                              const Tensor& lanes, Tensor& counts,
+                                              cudaStream_t stream);
+
 void proposal_remap_token_ids_launch(Tensor& proposal_tokens, const std::int32_t* id_map,
                                      std::int32_t n, cudaStream_t stream);
 

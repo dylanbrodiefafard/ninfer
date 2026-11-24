@@ -1164,8 +1164,11 @@ live width, the fold reads `verify_records(width)`, and the `root_*` scratch (3,
 configured lane), its strided gate copy and the gate-record initialization that only served that
 copy are removed. The canonical GDN pools are read-only until the authoritative fold, so
 rejection and zero publication keep every canonical byte. The PLE history copy (184,320 bytes per
-lane) and the sampling-count snapshot (993,280 bytes per lane) remain: the first needs a
-read-only source seam in `ple_inject_snapshot`, the second restores truncated publication.
+lane) remains: it needs a read-only source seam in `ple_inject_snapshot`. The sampling-count
+snapshot (993,280 bytes per lane) that once restored truncated publication is gone: a truncated
+row's commit undoes the counts of its unpublished produced tokens from graph B's device egress
+(`speculative_rollback_token_counts`, exact integer decrements that trap on underflow), with no
+host round trip.
 
 Verification (RTX 5090 Gen5, CUDA 13.1, Release `sm_120a`, build `out/opus-k0`, matched base
 `out/opus-k0-base` = the same tree with the copy route restored; logs `out/opus-k0-logs`):
@@ -1215,6 +1218,10 @@ with 134 / 765 us GPU busy (fold 108 / 733 us, about 2.1 TB/s of state traffic);
 idle is the most a single captured commit graph could remove, about 0.2% / 0.1% of a round, below
 run-to-run spread. A device-metadata `gdn_replay_fold` form would have no measurable benefit and
 was not added. The fold itself is now the K0 root's main remaining cost over in-place decode.
+Since `round-gaps` (17bf0631b) removed the commit's stream synchronization, its 9-13 enqueue calls
+are serial host time between graph B and graph A rather than overlapped GPU idle, which reopens the
+question; `plans/flash-next-commit-graph.md` defers a captured commit until an nsys measurement at
+head shows at least 25 us of enqueue.
 
 ### Drafter column top-16 (2026-11-16)
 
