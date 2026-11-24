@@ -6,6 +6,7 @@
 #include "core/host_memory.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper_profile.h"
+#    include "runtime/expert_movement_cuda_hip.h"
 #endif
 
 #include <cuda_runtime.h>
@@ -569,16 +570,21 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                               .local             = placement.local_eligibility});
         if (adaptive) {
             residency_.set_refill_copy_delay(options.expert_movement.reader_delay_us);
+            auto movement_device =
+                std::make_unique<ExpertMovementCudaHip>(ExpertMovementCudaHip::Resources{
+                    .residency    = &residency_,
+                    .helper       = helper_.get(),
+                    .ram_chunks   = ram_chunks(records_),
+                    .release_ram  = [this] { records_.release_on_teardown(); },
+                    .route_counts = forward_.decode_route_counts(),
+                    .fill_stream  = forward_.fill_stream(),
+                    .copy_stream  = copy_stream_,
+                    .poison_freed = options.expert_movement.poison_freed});
             movement_ = std::make_unique<ExpertMovement>(
                 options.expert_movement, kExpertHelperCalibCounts,
-                ExpertMovement::Resources{.residency   = &residency_,
-                                          .helper      = helper_.get(),
-                                          .ram_chunks  = ram_chunks(records_),
-                                          .release_ram = [this] { records_.release_on_teardown(); },
-                                          .checksums   = std::move(records_.checksums),
-                                          .route_counts  = forward_.decode_route_counts(),
-                                          .fill_stream   = forward_.fill_stream(),
-                                          .copy_stream   = copy_stream_,
+                ExpertMovement::Resources{.directory     = residency_.mutable_directory(),
+                                          .device        = std::move(movement_device),
+                                          .checksums     = std::move(records_.checksums),
                                           .record_epochs = !expert_route_profile_path_.empty()});
         }
         const auto& graphs             = forward_.graph_memory();

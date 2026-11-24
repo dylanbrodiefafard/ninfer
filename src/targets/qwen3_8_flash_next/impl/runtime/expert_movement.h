@@ -3,24 +3,22 @@
 // Adaptive expert residency's executor (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md
 // §17.3-§17.5): runs exchanges of records between the RTX 5090's fixed slots (P), the R9700 bank
 // (H) and the pinned host pool (RAM) at settled boundaries, one primitive move at a time (reserve,
-// copy, complete, commit, fence, free), and drives the policy's epochs. Helper Programs with
-// adaptive residency only; compiled with the HIP expert helper.
+// copy, complete, commit, fence, free), and drives the policy's epochs. The executor is host
+// logic over the directory; every copy, fence, table commit and snapshot it needs goes through
+// ExpertMovementDevice (ExpertMovementCudaHip in a Program). Helper Programs with adaptive
+// residency only; compiled with the HIP expert helper.
 
-#include "runtime/cuda_event.h"
 #include "runtime/expert_directory.h"
 #include "runtime/expert_movement_policy.h"
 #include "runtime/expert_route_profile.h"
 #include "runtime/round_timing.h"
 
-#include "core/arena.h"
-#include "core/hip_device.h"
-#include "core/tensor.h"
+#include <cuda_runtime_api.h> // cudaStream_t
 
-#include <cuda_runtime.h>
-
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -28,8 +26,71 @@
 
 namespace ninfer::targets::qwen3_8_flash_next {
 
-class ExpertHelper;
-class ExpertResidency;
+// The copy edges of §17.3, in ExpertMovementStats order. No edge copies between the cards.
+enum class ExpertMoveEdge : std::uint8_t { PrimaryToRam, RamToPrimary, HelperToRam, RamToHelper };
+
+// The device work of the executor: record copies on the §17.3 edges, the commit of moved records
+// into the device tables, the fence of freed RAM slots and the epoch snapshots. Work is named by
+// tickets that the executor polls at boundaries and never waits on. Every call happens on the
+// executor's thread. Errors throw; a HIP error or an x4 copy past its deadline throws HipError and
+// poisons the helper.
+class ExpertMovementDevice {
+public:
+    // One queued copy, fence or snapshot, unique for the device's lifetime. A ticket is polled
+    // until done, may then be named by commit or write_bank_entry, and is retired once.
+    enum class Ticket : std::uint64_t {};
+
+    // Largest entry count of one commit call.
+    static constexpr std::size_t kMaxCommitEntries = 64;
+
+    ExpertMovementDevice()                                       = default;
+    virtual ~ExpertMovementDevice()                              = default;
+    ExpertMovementDevice(const ExpertMovementDevice&)            = delete;
+    ExpertMovementDevice& operator=(const ExpertMovementDevice&) = delete;
+    ExpertMovementDevice(ExpertMovementDevice&&)                 = delete;
+    ExpertMovementDevice& operator=(ExpertMovementDevice&&)      = delete;
+
+    // Queues the copy of `bytes` record bytes from slot `from` to slot `to` along `edge` (the
+    // slots of ExpertDirectory, of the edge's source and destination locations). Gen5 edges are
+    // FIFO on the CUDA movement stream, and a RamToPrimary copy first waits for every commit
+    // queued before it: the fence of the P slot it fills. x4 edges are FIFO on the R9700's x4
+    // stream with its other bulk copies, so a copy into a bank slot follows every earlier read
+    // of it. Never waits.
+    [[nodiscard]] virtual Ticket copy(ExpertMoveEdge edge, const ExpertSlot& from,
+                                      const ExpertSlot& to, std::size_t bytes) = 0;
+    // x4 copies queued and not yet retired, mirror readbacks included.
+    [[nodiscard]] virtual std::int32_t x4_copies_in_flight() const = 0;
+    // Whether the ticket's work has completed; polls, never waits.
+    [[nodiscard]] virtual bool done(Ticket ticket) = 0;
+    // Ends the executor's use of a ticket (std::logic_error for an unknown one). An x4 copy
+    // leaves the x4 count when done reports it complete (HelperToRam) or when write_bank_entry
+    // names it (RamToHelper), not at retire.
+    virtual void retire(Ticket ticket) = 0;
+
+    // On `stream`, ordered after every round that read the old table entries: waits for the
+    // copies `after` (done RamToPrimary copies), applies the entries
+    // (ops::moe_expert_residency_commit; at most kMaxCommitEntries) and reads the Op's error
+    // word synchronously. Throws ExpertMoveError when the device refused an entry.
+    virtual void commit(std::span<const ExpertCommitEntry> entries, std::span<const Ticket> after,
+                        cudaStream_t stream) = 0;
+    // Queues before the next round the R9700 bank-table entry of `code`: bank address | codec for
+    // a record committed into H, 0 for one committed out of it. With `after` (a done RamToHelper
+    // copy) the round that reads the entry observes that copy's bytes.
+    virtual void write_bank_entry(std::int32_t code, std::uint64_t entry,
+                                  std::optional<Ticket> after) = 0;
+    // A ticket done once every stream that reads mapped host records (`stream`, the demand fill
+    // stream and the refill copy stream) has passed the work queued on it so far: the fence of a
+    // RAM slot freed by a commit queued before it.
+    [[nodiscard]] virtual Ticket fence_host_readers(cudaStream_t stream) = 0;
+    // Queues on `stream` the copy of the lifetime decode/verification route counts and of the
+    // cache's slot_index (both [L * 512], layer-major). Once the ticket is done, snapshot_counts
+    // and snapshot_slots hold them until the next snapshot.
+    [[nodiscard]] virtual Ticket snapshot(cudaStream_t stream)                  = 0;
+    [[nodiscard]] virtual std::span<const std::int64_t> snapshot_counts() const = 0;
+    [[nodiscard]] virtual std::span<const std::int32_t> snapshot_slots() const  = 0;
+    // Waits for the Gen5 copies queued so far; teardown only (errors are not reported).
+    virtual void synchronize() noexcept = 0;
+};
 
 // What one service call found and did, cumulative since startup (telemetry).
 struct ExpertMovementStats {
@@ -39,36 +100,27 @@ struct ExpertMovementStats {
     std::int64_t commits = 0, dropped = 0;
     std::int64_t hysteresis_stops = 0, guarded = 0, claimed = 0;
     std::int64_t gate_closed_epochs = 0;
-    // Copies and bytes per edge: P->RAM, RAM->P, H->RAM, RAM->H (Gen5 for the first two).
+    // Copies and bytes per edge (ExpertMoveEdge order).
     std::array<std::int64_t, 4> copies{};
     std::array<std::int64_t, 4> bytes{};
 };
 
 class ExpertMovement {
 public:
-    // The Program-owned resources the executor uses. residency holds the directory (with the
-    // RAM pool's slack slots), helper the bank; both outlive every service call, and the
-    // executor's destructor touches neither. ram_chunks are every pinned chunk of the RAM pool,
-    // which the executor registers with HIP; release_ram leaks them (and their CUDA
-    // registrations) when a teardown drain fails. checksums holds every record's startup
-    // checksum (expert_record_checksum), layer-major. route_counts is the Forward's lifetime
-    // decode/verification lookup table (I64 [512,48]); fill_stream and copy_stream are the
-    // streams besides the service stream that copy from mapped host records.
+    // directory is the Program's durable placement, with the RAM pool's slack slots; it outlives
+    // the executor. device carries out the executor's device work; the executor owns it and
+    // destroys it after its own state. checksums holds every record's startup checksum
+    // (expert_record_checksum), layer-major.
     struct Resources {
-        ExpertResidency* residency = nullptr;
-        ExpertHelper* helper       = nullptr;
-        std::vector<std::span<std::byte>> ram_chunks;
-        std::function<void()> release_ram;
+        ExpertDirectory* directory = nullptr;
+        std::unique_ptr<ExpertMovementDevice> device;
         std::vector<std::uint64_t> checksums;
-        Tensor route_counts;
-        cudaStream_t fill_stream = nullptr;
-        cudaStream_t copy_stream = nullptr;
         // Whether epochs are kept for take_telemetry (a route profile is written).
         bool record_epochs = false;
     };
 
     // prior: the startup profile's counts (ExpertMovementPolicy). Throws std::invalid_argument for
-    // invalid parameters or resources; registration failures propagate.
+    // invalid parameters or resources.
     ExpertMovement(const ExpertMovementParams& params, std::span<const std::uint64_t> prior,
                    Resources resources);
     ~ExpertMovement();
@@ -83,8 +135,8 @@ public:
     // stream after the call): polls copies, commits completed moves, starts copies whose fences
     // passed, frees fenced slots, takes epoch snapshots and starts planned exchanges within the
     // rate limits. Returns whether work is outstanding (exchanges, fences or a snapshot), so the
-    // caller keeps polling an idle server. CUDA failures throw; HIP failures throw HipError and
-    // poison the helper; integrity failures throw ExpertMoveError.
+    // caller keeps polling an idle server. Device failures propagate (ExpertMovementDevice);
+    // a copy into RAM that fails its checksum throws ExpertMoveError, as does a refused commit.
     [[nodiscard]] bool service(cudaStream_t stream);
 
     // Queues an exchange as if the policy had planned it (scripted qualification). It starts at
@@ -107,12 +159,18 @@ public:
     void restore_epochs(std::vector<ExpertMovementEpoch> epochs);
 
     [[nodiscard]] bool idle() const noexcept;
-    // Waits for the CUDA movement copies queued so far; teardown only (errors are not reported).
+    // Waits for the Gen5 copies queued so far; teardown only (errors are not reported).
     void synchronize() noexcept;
 
 private:
     struct Exchange;
-    struct Fence;
+    using Ticket = ExpertMovementDevice::Ticket;
+
+    // A RAM slot freed by a commit, released once its fence ticket is done.
+    struct Fence {
+        ExpertSlotId slot;
+        Ticket ticket;
+    };
 
     // Whether `plan` can start now, must wait for slack that pending exchanges and fences will
     // free, or can never start as planned (its records moved, are busy or the slack will not
@@ -120,7 +178,6 @@ private:
     enum class StartCheck : std::uint8_t { Ready, AwaitSlack, Invalid };
     [[nodiscard]] StartCheck check_start(const ExpertExchange& plan) const;
     void start(const ExpertExchange& plan);
-    void advance(Exchange& exchange, cudaStream_t stream);
     void verify_ram_copy(std::int32_t code, ExpertSlotId slot) const;
     void fence_ram(ExpertSlotId slot, cudaStream_t stream);
     void poll_epoch(cudaStream_t stream);
@@ -128,24 +185,18 @@ private:
 
     ExpertMovementPolicy policy_;
     Resources resources_;
-    CudaStream movement_stream_;
-    std::vector<std::unique_ptr<HipHostRegistration>> registrations_;
     std::deque<ExpertExchange> gen5_queue_, x4_queue_;
     std::vector<std::unique_ptr<Exchange>> exchanges_;
-    std::vector<std::unique_ptr<Fence>> fences_;
-    // Epoch snapshots of route_counts and of the cache's slot_index (which records a flex slot
-    // holds) with the directory's locations at the same boundary, the previous counts, the
-    // rounds since, the snapshot epoch's rounds and the completed exchanges at its start, and the
-    // epochs completed since take_telemetry.
-    PinnedHostBuffer snapshot_;
-    PinnedHostBuffer slot_snapshot_;
+    std::vector<Fence> fences_;
+    // The pending epoch snapshot with the directory's locations at the same boundary, the
+    // previous counts, the rounds since, the snapshot epoch's rounds and the completed exchanges
+    // at its start, and the epochs completed since take_telemetry.
+    std::optional<Ticket> snapshot_;
     std::vector<ExpertLocation> snapshot_locations_;
     std::vector<std::int64_t> previous_;
     std::uint64_t snapshot_rounds_ = 0;
     std::array<std::int64_t, 3> completed_at_epoch_{};
     std::vector<ExpertMovementEpoch> recent_epochs_;
-    CudaEvent snapshot_done_{cudaEventDisableTiming};
-    bool snapshot_pending_     = false;
     std::int32_t epoch_rounds_ = 0;
     // Criticality gate sums over the epoch's valid helper rounds, and the gate in force.
     double busy_5090_us_ = 0.0, busy_r9700_us_ = 0.0;

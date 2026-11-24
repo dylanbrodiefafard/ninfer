@@ -929,10 +929,13 @@ time of day.
   - The slack chunk belongs to the RAM pool in `records_`, next to the store, so its CUDA lifetime
     keeps today's order: it is freed after `~Forward` and `~ExpertResidency` have synchronized
     every CUDA reader.
-  - `ExpertMovement` owns the CUDA movement stream, the HIP registrations of every RAM chunk and
-    the in-flight move set. It is declared between `records_` and `residency_`, so it is destroyed
-    after `residency_` and before `records_` and `helper_`.
-  - Its destructor synchronizes the movement stream, drains the x4 stream through
+  - `ExpertMovement` owns the in-flight move set and its device, `ExpertMovementCudaHip`, which
+    owns the CUDA movement stream and the HIP registrations of every RAM chunk. The executor is
+    host logic over the directory and reaches the devices only through the
+    `ExpertMovementDevice` interface, so test 2 drives it against a simulated device. It is
+    declared between `records_` and `residency_`, so it is destroyed after `residency_` and
+    before `records_` and `helper_`.
+  - The device's destructor synchronizes the movement stream, drains the x4 stream through
     `ExpertHelper::drain_bulk_copies` (each copy keeps its deadline), and then drops the HIP
     registrations.
   - If the drain fails (HIP error or expired deadline), it leaks the registrations and calls the
@@ -1082,9 +1085,15 @@ over round pairs that start from the same expert table. Test 9 covers teardown w
 flight, and `--helper-residency-fault-expiry` and `--helper-residency-fault-failure` inject a
 passed deadline or a failed completion into an H->RAM copy held in flight: the boundary fails
 with HipError, nothing commits, the next decode refuses to run, and the test captures teardown's
-stderr and requires the retention lines of the RAM pool, the host store and the helper. Open:
+stderr and requires the retention lines of the RAM pool, the host store and the helper. Test 2 is
+`ninfer_flash_next_expert_movement_test` (CPU, HIP builds), which also runs under
+AddressSanitizer and UBSan. It drives the real `ExpertMovement::service` against a simulated
+`ExpertMovementDevice`, whose streams complete in random order and whose rounds read records across
+boundaries. Its focused cases check each exchange kind's edges, commits and bank entries, the slack
+waits behind fences, the refusal of a busy or stale request, and the failure paths. Test 3's
+racecheck case runs the commit on one forked stream against a demand admission, fill commit and
+refill select on another, and compares the result exactly with the sequential order. Open:
 
-- test 2 (CPU executor model);
 - bank slots are not poisoned: no bank slot enters a free list, and the exchange that empties one
   rewrites it, so test 6 is the check that covers it;
 - mirror readbacks share the x4 stream with bank copies, and `bulk_copies_in_flight` counts a
