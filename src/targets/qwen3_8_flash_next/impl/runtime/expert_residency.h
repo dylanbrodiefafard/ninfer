@@ -10,6 +10,7 @@
 // and the initial state.
 
 #include "runtime/cuda_event.h"
+#include "runtime/expert_directory.h"
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -46,9 +47,11 @@ inline constexpr std::size_t kExpertHostChunkBytes = std::size_t{4} << 30;
  * failures propagate.
  *
  * The loader fills each kept record once with write_record before device work reads it;
- * concurrent write_record calls for distinct records are safe. Records are then immutable:
- * moe_experts reads them through device_addresses() while the store lives. Moving the store keeps
- * every address.
+ * concurrent write_record calls for distinct records are safe. record() and device_addresses()
+ * describe that startup placement. With static residency the records are then immutable. With
+ * adaptive residency the store's chunks are RAM slots of the ExpertDirectory, and a record changes
+ * only through writable_record while the directory holds its slot busy for a move. Moving the
+ * store keeps every address.
  */
 class ExpertHostStore {
 public:
@@ -74,10 +77,23 @@ public:
 
     // The kept record's bytes; std::out_of_range for a record that is not kept.
     [[nodiscard]] std::span<const std::byte> record(std::int32_t layer, std::int32_t expert) const;
+    // The kept record's host bytes for a writer that the record's readers are ordered against (the
+    // residency directory's RAM slots); std::out_of_range for a record that is not kept.
+    [[nodiscard]] std::span<std::byte> writable_record(std::int32_t layer, std::int32_t expert);
     [[nodiscard]] ops::MoeExpertCodec codec(std::int32_t layer, std::int32_t expert) const;
     [[nodiscard]] bool kept(std::int32_t layer, std::int32_t expert) const;
 
     [[nodiscard]] std::int32_t layers() const noexcept { return layers_; }
+
+    // Every record's codec, layer-major.
+    [[nodiscard]] std::span<const ops::MoeExpertCodec> codecs() const noexcept { return codecs_; }
+
+    // Each pinned chunk's host bytes, for a second runtime's registration.
+    [[nodiscard]] std::vector<std::span<std::byte>> chunk_spans() const;
+
+    // Teardown after a failed drain of another device's copies into or out of the chunks: keeps
+    // every chunk (pinned and registered) until process exit instead of freeing it.
+    void release_on_teardown() noexcept;
 
     [[nodiscard]] std::size_t chunk_count() const noexcept { return chunks_.size(); }
 
@@ -164,6 +180,13 @@ class ExpertHelper;
 //   helper            the immutable source bank and readback staging of live mirror refills,
 //                     null without a helper (then refill never places a mirror); it outlives
 //                     residency.
+//   bank_addresses    empty, or [L * 512] R9700 bank addresses of the helper's records (0 for
+//                     every other record, ExpertHelper::bank_addresses): with them residency
+//                     keeps the durable placement in an ExpertDirectory over P, the bank and the
+//                     store's kept records (helper Programs only).
+//   ram_slack         empty RAM slots the directory adds to the store's (adaptive residency).
+//   local             with bank_addresses, U32 [L,16] bitsets of the records the 5090 computes (P
+//                     and the tail); the directory's local bitset must equal it.
 struct ExpertTiers {
     std::span<const std::int32_t> primary_slots;
     std::span<const std::uint32_t> admit_eligibility;
@@ -172,6 +195,11 @@ struct ExpertTiers {
     std::span<const WarmFlexRecord> warm_flex{};
     ExpertHelper* helper   = nullptr;
     std::int32_t warm_rows = 1;
+    std::span<const std::uint64_t> bank_addresses{};
+    // Adaptive residency's empty RAM slots, by codec tag (ExpertSlot with address and host
+    // address, no record); empty for a static placement.
+    std::array<std::span<const ExpertSlot>, ops::kMoeCacheCodecTags> ram_slack{};
+    std::span<const std::uint32_t> local{};
 };
 
 // Live frequency count a nonresident mirror record needs before refill copies it: its second
@@ -273,7 +301,9 @@ public:
     // tiers must hold the full 48-layer eligibility and mirror domain. It throws std::logic_error
     // when called twice or with a mismatched placement.
     ExpertResidency(ExpertHelper& helper, std::span<const std::uint64_t> flex_addresses);
-    void populate_tiers(const ExpertHostStore& store, const ExpertSlotPlan& plan,
+    // The store is non-const: its kept records become the directory's RAM slots, which movement
+    // writes.
+    void populate_tiers(ExpertHostStore& store, const ExpertSlotPlan& plan,
                         std::span<const std::uint64_t> calib_counts, cudaStream_t stream,
                         const ExpertTiers& tiers);
 
@@ -309,6 +339,14 @@ public:
     // reselection; any HIP readback drains separately into its own staging.
     enum class RefillService : std::uint8_t { Idle, Pending, Draining };
     void request_refill();
+
+    // Qualification only (ExpertMovementParams::reader_delay_us): holds the copy stream for this
+    // many microseconds (0: none) in front of every refill copy, so the copy still reads its
+    // source slot at later boundaries.
+    void set_refill_copy_delay(std::uint32_t microseconds) noexcept {
+        refill_copy_delay_us_ = microseconds;
+    }
+
     [[nodiscard]] RefillService service_refill(cudaStream_t stream, cudaStream_t copy_stream,
                                                bool allow);
     void join_refill(cudaStream_t stream);
@@ -321,6 +359,33 @@ public:
     // The mirror state on the device: the domain, U32 [L,16], and the activity, I32 [3] (both null
     // without a mirror domain).
     [[nodiscard]] ops::MoeMirrorState mirror_state();
+
+    // Device bitsets I32 [16,L] holding U32 bits: the records the 5090 computes (P union the
+    // store's records; a helper Program's partition reads it) and the records its cache may admit,
+    // stage or refill (the tiers' admission eligibility). Null tensors where they do not exist:
+    // local without a helper, both without tiers. Fixed addresses for the object's lifetime.
+    [[nodiscard]] Tensor local_bits() const { return local_bits_; }
+
+    [[nodiscard]] Tensor admission_bits() const { return refill_eligible_; }
+
+    // The durable placement of a helper Program (null otherwise, and before populate_tiers).
+    [[nodiscard]] const ExpertDirectory* directory() const noexcept {
+        return directory_ ? &*directory_ : nullptr;
+    }
+
+    // The movement executor's access to the same directory (null where directory() is).
+    [[nodiscard]] ExpertDirectory* mutable_directory() noexcept {
+        return directory_ ? &*directory_ : nullptr;
+    }
+
+    // Commits moved records (§17.3) on `stream`, a stream ordered after every round that read the
+    // old table entries: ops::moe_expert_residency_commit over `entries` (ExpertDirectory::commit
+    // results, distinct records, at most kMaxCommits), then a synchronous read of its error word.
+    // Updates the host mirror shadow and requests a refill (a released flex slot). Throws
+    // ExpertMoveError when the Op skipped an entry, and std::invalid_argument for an empty or
+    // oversized batch. Requires a directory.
+    static constexpr std::size_t kMaxCommits = 64;
+    void commit_moves(std::span<const ExpertCommitEntry> entries, cudaStream_t stream);
 
     // Mirror records resident in flex slots now; synchronizes the stream. Diagnostics only.
     [[nodiscard]] std::int32_t resident_mirrors(cudaStream_t stream);
@@ -350,10 +415,14 @@ public:
 private:
     ExpertResidency(std::int32_t layers, const ExpertSlotPlan& cache_plan,
                     std::span<const std::uint64_t> flex_addresses, ExpertHelper* helper,
-                    std::size_t eligibility_bytes, std::size_t mirror_domain_bytes);
+                    std::size_t eligibility_bytes, std::size_t mirror_domain_bytes,
+                    std::size_t local_bytes);
     void populate(const ExpertHostStore& store, const ExpertSlotPlan& plan,
                   std::span<const std::uint64_t> calib_counts, cudaStream_t stream,
                   const ExpertTiers& tiers);
+    // The directory of the tiered placement over P (the adopted fixed pools), the helper's bank
+    // and the store's kept records; populate_tiers checks its bitsets against the tiers'.
+    void build_directory(ExpertHostStore& store, const ExpertTiers& tiers);
 
     // Selection feedback: the reserved record and its absolute F3 slot, or {-1,-1}.
     struct RefillResult {
@@ -401,8 +470,16 @@ private:
     DeviceBuffer refill_storage_;
     Tensor refill_state_;
     Tensor refill_source_;
+    std::uint32_t refill_copy_delay_us_ = 0;
     Tensor refill_destination_;
     Tensor refill_eligible_;
+    Tensor local_bits_;
+    std::optional<ExpertDirectory> directory_;
+    // Commit staging: entries and the error word on the host (pinned) and the device, and the
+    // event the host synchronizes on (allocated with the directory).
+    std::optional<PinnedHostBuffer> commit_host_;
+    DeviceBuffer commit_device_;
+    CudaEvent commit_done_{cudaEventDisableTiming};
     Tensor refill_mirrors_;
     Tensor mirror_activity_;
     ExpertHelper* helper_ = nullptr;

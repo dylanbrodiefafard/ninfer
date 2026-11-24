@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <string>
 
 namespace ninfer {
 namespace {
@@ -142,7 +143,11 @@ bool HipEvent::ready() const {
 }
 
 HipBuffer::HipBuffer(std::size_t bytes) : bytes_(bytes), device_(current_device()) {
-    if (bytes != 0) { check(hipMalloc(&data_, bytes), "allocate device buffer"); }
+    if (bytes != 0) {
+        const std::string operation =
+            "allocate a device buffer of " + std::to_string(bytes) + " bytes";
+        check(hipMalloc(&data_, bytes), operation.c_str());
+    }
 }
 
 HipBuffer::~HipBuffer() {

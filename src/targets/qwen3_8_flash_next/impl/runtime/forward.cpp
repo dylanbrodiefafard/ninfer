@@ -521,7 +521,8 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
       fill_table_(experts.fill_table()), cache_(experts.cache()),
       mirror_state_(experts.mirror_state()), options_(validated(options)), stream_(stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-      helper_(helper), helper_view_(helper ? helper->cuda_view() : ExpertHelperCudaView{}),
+      local_bits_(experts.local_bits()), admission_bits_(experts.admission_bits()), helper_(helper),
+      helper_view_(helper ? helper->cuda_view() : ExpertHelperCudaView{}),
 #endif
       activations_(plan_activation_bytes(options_) + plan_verify_bytes(options_, state.lanes()) +
                    plan_staging_bytes(options_, state.lanes())),
@@ -1921,20 +1922,14 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     // stages the next layer around this one's MoE.
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     const Tensor eligible =
-        helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.local_eligibility) +
-                             static_cast<std::size_t>(layer) * ops::kMoeExpertMaskWords,
-                         DType::I32, {ops::kMoeExpertMaskWords})
-                : Tensor{};
+        helper_ ? local_bits_.slice(1, layer, 1).view({ops::kMoeExpertMaskWords}) : Tensor{};
     // Admission covers only the F3 records of T: P is pinned (outside this domain and the CLOCK
     // ranges of cache_, ExpertResidency) and H is remote. The F3 records of H may be resident as
     // mirrors, which refill places: every admit protects the slots of the mirrors it routes, and
     // decode/verification rounds count their lookups for refill's ranking (ExpertResidency,
     // "Mirrors").
     const Tensor admit_eligible =
-        helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.admission_eligibility) +
-                             static_cast<std::size_t>(layer) * ops::kMoeExpertMaskWords,
-                         DType::I32, {ops::kMoeExpertMaskWords})
-                : Tensor{};
+        helper_ ? admission_bits_.slice(1, layer, 1).view({ops::kMoeExpertMaskWords}) : Tensor{};
     const bool helper_round = helper_ && chunk.lane < 0;
     // An unsplit round uses the primary ring's panels; a pipelined half its own ring's.
     const ExpertRoundPanels& panels =
@@ -2064,9 +2059,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         Tensor stage = staging_.stage.slice(1, parity(following), 1).view({ops::kMoeExperts});
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         const Tensor next_eligible =
-            helper_ ? Tensor(const_cast<std::uint32_t*>(helper_view_.admission_eligibility) +
-                                 static_cast<std::size_t>(following) * ops::kMoeExpertMaskWords,
-                             DType::I32, {ops::kMoeExpertMaskWords})
+            helper_ ? admission_bits_.slice(1, following, 1).view({ops::kMoeExpertMaskWords})
                     : Tensor{};
 #endif
         ops::moe_expert_cache_stage(columns(staging_.ids, ops::kMoeTopK, tokens),

@@ -968,6 +968,17 @@ start directories yourself. Idle time does not force a write until the next roun
 save the final partial interval. Neither `PATH` itself nor files from earlier starts are
 replaced. For offline placement, sum one snapshot per start with `merge-routes` below.
 
+With `--expert-residency adaptive` each file also holds a `movement` object: `mode`,
+`gate_open`, cumulative `epochs`, `commits`, `dropped`, `hysteresis_stops`, `guarded`,
+`claimed` and `gate_closed_epochs`, `started` and `completed` exchanges by kind (`P-RAM`,
+`H-RAM`, `P-H`), `copies` and `bytes` by edge (`P->RAM`, `RAM->P`, `H->RAM`, `RAM->H`),
+`recent_epochs` (the policy epochs completed since the previous file, each with its `rounds`, its
+`lookups` by where each record sat at the epoch's end, `P`, `mirror`, `tail-flex`, `H` and
+`mapped`, its completed `exchanges` and `gate_open`), and `locations[48][512]` (0 = 5090, 1 =
+helper, 2 = host RAM). `tools/parity/qwen3_8_flash_next/movement_replay.py --snapshots` replays the
+policy over such a series and sets the measured serving shares beside the static placement's on
+the same counts.
+
 `--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
 text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch
 counters are scoped by a JSONL `session` record (`version: 1`) at every open. Each settled
@@ -1136,7 +1147,9 @@ an OFF build are rejected. There is no request JSON field or per-request toggle;
 Anthropic schemas are unchanged. Omitting the flag keeps the ordinary CUDA path. The server environment needs
 `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` and `HIP_VISIBLE_DEVICES=0`: HIP also honors
 `CUDA_VISIBLE_DEVICES` as its device filter, which hides the R9700 when it selects the NVIDIA
-primary (see [CLI](cli.md#experimental-flash-next-expert-helper)).
+primary (see [CLI](cli.md#experimental-flash-next-expert-helper)). `--expert-residency adaptive`
+and its `--expert-residency-*` parameters (see [CLI](cli.md)) move records between the cards and
+host RAM while serving; the default `static` keeps the startup placement.
 
 One gfx1201 R9700 holds an immutable, compiled-profile-selected subset of routed experts for
 packed decode/verification. One RTX 5090 remains primary; prefill, shared experts, routing,

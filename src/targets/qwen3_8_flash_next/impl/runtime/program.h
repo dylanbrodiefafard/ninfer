@@ -7,6 +7,10 @@
 #include "config.h"
 #include "load/binder.h"
 #include "ngram_table.h"
+#include "runtime/expert_movement_policy.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_movement.h"
+#endif
 #include "runtime/expert_residency.h"
 #include "runtime/forward.h"
 #include "runtime/round_timing.h"
@@ -51,6 +55,15 @@ struct ExpertRecords {
     const ExpertHostStore* shared = nullptr;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> pinned_pools;
     std::vector<WarmFlexRecord> warm_flex;
+    // Adaptive residency only: the RAM pool's slack slots, kExpertRamSlackSlots of each codec in
+    // one pinned, CUDA-mapped chunk (F3 slots first), and every record's startup checksum
+    // (expert_record_checksum), layer-major.
+    std::optional<HostPinnedArena> slack;
+    std::vector<std::uint64_t> checksums;
+
+    // Keeps the store's and the slack's pinned chunks until process exit, after another device's
+    // copies into them failed to drain.
+    void release_on_teardown() noexcept;
 
     [[nodiscard]] ExpertHostStore& store() { return tail.value(); }
 
@@ -112,6 +125,11 @@ struct ProgramOptions {
     // on the 5090, per round shape class (expert_side_table.h): startup-fixed, Primary everywhere
     // by default. A table with any helper class requires expert_helper_pci.
     ExpertSideTable expert_sides;
+    // With a helper, whether records move between the 5090's fixed slots, the helper's bank and
+    // host RAM while serving (--expert-residency; Static keeps the startup placement), and the
+    // movement policy's startup parameters (Adaptive only).
+    ExpertResidencyMode expert_residency = ExpertResidencyMode::Static;
+    ExpertMovementParams expert_movement;
 #endif
     // Receives the startup record pass's "experts" phase (record bytes delivered so far, total)
     // from the constructing thread; empty for none.
@@ -342,6 +360,27 @@ public:
     // Settles an outstanding refill as a forced join does (ExpertResidency::join_refill), then
     // returns the number of exact comparisons; throws on mismatch.
     [[nodiscard]] std::int32_t verify_helper_mirrors();
+
+    // Adaptive residency's executor, null with static residency (scripted exchanges in
+    // qualification go through ExpertMovement::request).
+    [[nodiscard]] ExpertMovement* expert_movement() noexcept { return movement_.get(); }
+
+    // Qualification only: the helper, null without one (fault injection).
+    [[nodiscard]] ExpertHelper* expert_helper() noexcept { return helper_.get(); }
+
+    // Qualification only, adaptive residency, at a settled boundary with no exchange in flight:
+    // checks every record's device table entries (expert_table against its durable entry or its
+    // own flex slot, host_table exactly), the local, eligible and mirror bitsets and the helper's
+    // bank table against the directory, then the bytes of `records` (every record when empty) at
+    // their durable locations against the startup checksums (a record in the bank both by DMA
+    // readback and as a helper kernel reads it). Returns the number of records compared; throws
+    // ExpertMoveError naming the first mismatch.
+    [[nodiscard]] std::int32_t verify_expert_residency(std::span<const std::int32_t> records);
+    // Qualification only, adaptive residency, at any settled boundary: compares each of `records`
+    // that sits in the bank and belongs to no unfinished exchange, as a helper kernel reads it,
+    // against its startup checksum (test 6). Returns the number compared; ExpertMoveError on a
+    // mismatch.
+    [[nodiscard]] std::int32_t verify_bank_records(std::span<const std::int32_t> records);
 #endif
 
     [[nodiscard]] const KvExpertExtents& extents() const noexcept { return extents_; }
@@ -413,6 +452,11 @@ private:
     std::unique_ptr<ExpertHelper> helper_;
 #endif
     ExpertRecords records_;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Adaptive residency's executor: destroyed after residency_ (whose commits it drove) and
+    // before records_ and helper_, so it drains the x4 copies that touch the RAM pool first.
+    std::unique_ptr<ExpertMovement> movement_;
+#endif
     ExpertResidency residency_;
     FlexDemand flex_demand_;
     Forward forward_;

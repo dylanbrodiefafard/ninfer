@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -188,6 +189,81 @@ parse_expert_prefill_activation_flag(std::string_view raw) {
     throw std::invalid_argument("--expert-prefill-activation must be a8 or a16");
 }
 
+// qwen3.8-flash-next with an expert helper only: whether routed-expert records keep their startup
+// placement for the process lifetime (Static) or move between the RTX 5090, the helper and host
+// RAM while serving (Adaptive), and adaptive residency's startup parameters; an unset parameter
+// keeps the target's default (docs/cli.md).
+enum class ExpertResidency : std::uint8_t { Static, Adaptive };
+
+struct ExpertResidencyOptions {
+    ExpertResidency mode = ExpertResidency::Static;
+    std::optional<double> half_life_lookups;
+    std::optional<double> hysteresis;
+    std::optional<std::int32_t> gen5_starts;
+    std::optional<std::int32_t> x4_starts;
+    std::optional<bool> criticality_gate;
+
+    [[nodiscard]] bool tuned() const noexcept {
+        return half_life_lookups || hysteresis || gen5_starts || x4_starts || criticality_gate;
+    }
+};
+
+// Whether `flag` is one of the --expert-residency flags parse_expert_residency_flag applies.
+[[nodiscard]] inline bool is_expert_residency_flag(std::string_view flag) noexcept {
+    return flag == "--expert-residency" || flag == "--expert-residency-half-life" ||
+           flag == "--expert-residency-hysteresis" || flag == "--expert-residency-gen5-rate" ||
+           flag == "--expert-residency-x4-rate" || flag == "--expert-residency-gate";
+}
+
+// Applies one of the --expert-residency flags (--expert-residency static|adaptive,
+// --expert-residency-half-life LOOKUPS, --expert-residency-hysteresis RATIO,
+// --expert-residency-gen5-rate N, --expert-residency-x4-rate N, --expert-residency-gate on|off).
+// Callers select the flag with is_expert_residency_flag before taking its value, so any other
+// flag is a caller bug and throws std::logic_error; a malformed value throws
+// std::invalid_argument. The target checks the ranges.
+inline void parse_expert_residency_flag(ExpertResidencyOptions& options, std::string_view flag,
+                                        std::string_view raw) {
+    const auto number = [&](auto& out) {
+        using Value = std::remove_reference_t<decltype(out)>;
+        const std::string text(raw);
+        std::size_t used = 0;
+        try {
+            if constexpr (std::is_same_v<Value, double>) {
+                out = std::stod(text, &used);
+            } else {
+                out = static_cast<Value>(std::stoi(text, &used));
+            }
+        } catch (const std::exception&) { used = 0; }
+        if (used == 0 || used != text.size()) {
+            throw std::invalid_argument(std::string(flag) + " needs a number, got '" + text + "'");
+        }
+    };
+    if (flag == "--expert-residency") {
+        if (raw == "static") {
+            options.mode = ExpertResidency::Static;
+        } else if (raw == "adaptive") {
+            options.mode = ExpertResidency::Adaptive;
+        } else {
+            throw std::invalid_argument("--expert-residency must be static or adaptive");
+        }
+    } else if (flag == "--expert-residency-half-life") {
+        number(options.half_life_lookups.emplace());
+    } else if (flag == "--expert-residency-hysteresis") {
+        number(options.hysteresis.emplace());
+    } else if (flag == "--expert-residency-gen5-rate") {
+        number(options.gen5_starts.emplace());
+    } else if (flag == "--expert-residency-x4-rate") {
+        number(options.x4_starts.emplace());
+    } else if (flag == "--expert-residency-gate") {
+        if (raw != "on" && raw != "off") {
+            throw std::invalid_argument("--expert-residency-gate must be on or off");
+        }
+        options.criticality_gate = raw == "on";
+    } else {
+        throw std::logic_error(std::string(flag) + " is not an --expert-residency flag");
+    }
+}
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -253,6 +329,8 @@ struct EngineOptions {
     // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
     // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
     std::optional<std::string> expert_helper_pci;
+    // Flash-Next with expert_helper_pci only: static or adaptive expert residency.
+    ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.
     std::optional<QsaSelectBudget> qsa_select_budget;
     // qwen3.8-flash-next only; unset uses the Program default. Other targets reject a value.

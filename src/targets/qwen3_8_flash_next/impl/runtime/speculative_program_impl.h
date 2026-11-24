@@ -168,6 +168,9 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                        .replay_ms      = forward_.last_replay_ms(),
                        .sides          = forward_.last_round_sides()};
         round_timing_.add(last_round_.sides);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (movement_) { movement_->note_round(last_round_.sides); }
+#endif
     }
     for (std::size_t row = 0; row < counts.size(); ++row) {
         if (!dflash_ || counts[row] == 0) { continue; }
