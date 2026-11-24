@@ -278,6 +278,8 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         enqueue_layer_loop(enqueue_round_chunks(chunk, split), false, RowSource::Resident, {},
                            nullptr, kPleLayer, kLayers);
         head(0, chunk.tokens());
+        // The row cache's recency replay runs while the enqueued layers execute.
+        feeder_.settle();
         enqueue_round_cache_counts();
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         settle_round_prefixes(lanes, RoundOutcome::Completed);

@@ -59,6 +59,11 @@ struct ExpertRecords {
 
 struct ProgramOptions {
     std::filesystem::path ngram_table;
+    // Host RAM (records plus index) of the table's scale-ranked resident tier
+    // (NgramTable::load_resident), loaded at the end of construction once every other host region
+    // is allocated or planned; 0 for none. Construction throws StartupMemoryError unless this,
+    // the caller's later regions below and kHostMemoryHeadroomBytes fit the host memory budget.
+    std::uint64_t ngram_ram_capacity_bytes = 0;
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
     // Longest context one request may reach (prompt plus output), in [1,
@@ -207,7 +212,8 @@ struct ProgramMemory {
  * model must outlive the Program; construction synchronizes the device stream while warming the
  * cache and capturing the graphs. Invalid options throw std::invalid_argument. Insufficient graph
  * or fixed-cache capacity in helper startup, and a tail-store registration that takes more device
- * memory than planned, throw StartupMemoryError.
+ * memory than planned, throw StartupMemoryError, as does an n-gram resident tier that does not fit
+ * the host memory budget.
  */
 class Program {
 public:
@@ -376,6 +382,9 @@ private:
     // Every write adds a snapshot file to the start's directory. Forced writes serve startup and
     // destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
+    // Checks options.ngram_ram_capacity_bytes against the host memory budget and loads the
+    // n-gram resident tier (ProgramOptions::ngram_ram_capacity_bytes).
+    void load_ngram_residency(const ProgramOptions& options);
     void log_settled_round(std::span<const std::int32_t> counts,
                            std::span<const std::uint64_t> request_ids) noexcept;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

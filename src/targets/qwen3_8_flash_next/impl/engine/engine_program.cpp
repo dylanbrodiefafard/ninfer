@@ -8,6 +8,7 @@
 #include "targets/startup_options.h"
 
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "artifact/reader.h"
 #include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
@@ -22,7 +23,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -161,6 +161,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
 [[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
     out.ngram_table               = options.ngram_table_path;
+    out.ngram_ram_capacity_bytes  = options.ngram_ram_capacity_bytes;
     out.expert_route_profile_path = options.expert_route_profile_path;
     out.speculation_log_path      = options.speculation_log_path;
     out.expert_helper_pci         = options.expert_helper_pci;
@@ -228,27 +229,14 @@ public:
         const std::size_t image_bytes = program.state().continuation_bytes();
         const std::size_t slab_bytes =
             std::size_t{image_slots} * options.max_concurrency * image_bytes;
-        // Program-owned helper mailboxes are already resident here and therefore already
-        // deducted from MemAvailable; only future checkpoint/RAM allocations enter host_bytes.
-        const std::size_t host_bytes = slab_bytes + options.kv_ram_capacity_bytes;
-        std::ifstream meminfo("/proc/meminfo");
-        if (!meminfo) { throw std::runtime_error("cannot read available host RAM"); }
-        bool available_found = false;
-        std::string key;
-        std::size_t kib = 0;
-        while (meminfo >> key >> kib) {
-            if (key == "MemAvailable:") {
-                available_found = true;
-                if (host_bytes + (std::size_t{4} << 30) > kib * 1024U) {
-                    throw std::runtime_error(
-                        "Flash-Next checkpoint and RAM arenas must leave 4096 MiB available");
-                }
-                break;
-            }
-            meminfo.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-        }
-        if (!available_found) {
-            throw std::runtime_error("available host RAM is missing from /proc/meminfo");
+        // Program-owned host regions (helper mailboxes, the tail store and any n-gram resident
+        // tier) are already resident here and therefore already outside the budget; only future
+        // checkpoint/RAM allocations enter host_bytes.
+        const std::uint64_t host_bytes = slab_bytes + options.kv_ram_capacity_bytes;
+        if (host_bytes + kHostMemoryHeadroomBytes > host_memory_budget().bytes()) {
+            throw std::runtime_error(
+                "Flash-Next checkpoint and RAM arenas must leave 4096 MiB of host memory "
+                "available (MemAvailable and the cgroup limit)");
         }
         // The Program's expert cache plan left the mappings of both regions; the disk tier's page
         // staging and the tiers' streams come out of its runtime headroom.

@@ -63,6 +63,7 @@ struct ServeOptions {
     std::vector<std::uint32_t> context_checkpoint_marks;
     // qwen3.8-flash-next only.
     std::filesystem::path ngram_table_path;
+    std::uint64_t ngram_ram_capacity_bytes = 0;
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
     std::optional<std::string> expert_helper_pci;

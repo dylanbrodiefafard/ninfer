@@ -171,8 +171,18 @@ int main() {
 
     const ninfer::cli::Options flash_next =
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--ngram-table", "table.bin",
-               "--qsa-select-budget", "2048", "--expert-route-profile", "routes.json",
-               "--expert-prefill-activation", "a16"});
+               "--ngram-ram-capacity", "24576", "--qsa-select-budget", "2048",
+               "--expert-route-profile", "routes.json", "--expert-prefill-activation", "a16"});
+    failures += check(flash_next.ngram_ram_capacity_bytes == (std::uint64_t{24576} << 20U),
+                      "--ngram-ram-capacity 24576 was not parsed as 64-bit bytes");
+    for (const char* invalid : {"0", "-1", "17592186044416"}) {
+        bool rejected = false;
+        try {
+            (void)parse(
+                {"ninfer", "model.ninfer", "--prompt", "hi", "--ngram-ram-capacity", invalid});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --ngram-ram-capacity was accepted");
+    }
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks2048,
                       "--ngram-table / --qsa-select-budget were not parsed");

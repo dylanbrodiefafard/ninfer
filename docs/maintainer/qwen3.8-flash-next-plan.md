@@ -1497,6 +1497,21 @@ fixed K3 and C5 adaptive decode at offsets 0 and 5 stayed within spread (48 agai
 within ±0.1%, identical tokens), because decode gathers overlap the previous round. 64 was
 not taken: one of its C5 repetitions dropped 5%.
 
+The speculative draft-column gather sits between graph A's drafts and graph B's layer 1, with
+only layer 0 to hide it (`plans/flash-next-ngram-gather.md`, 2026-11-24). The SSD's burst floor
+(87 / 242 / 605 / 863 µs for 1 / 32 / 200 / 375 random pages, die collisions) bounds any reader,
+so the gather does as little as possible around the reads:
+
+- **Lookups.** They are prefetched.
+- **Recency replay.** For decode gathers it is deferred from table-owned copies until the
+  consuming graph is launched (`PleRowFeeder::settle`).
+- **The pool.** The calling thread reads alongside it, and the pool hands over each batch through
+  an atomic claim word.
+
+The opt-in `--ngram-ram-capacity` tier removes reads instead. It holds the rows with the largest
+FP16 scales per class, 30% of the slots bigram, which leaves 2.74 device row reads per token at
+24 GiB against 8.22 without a tier (and 3.52 for a trigram-only suffix).
+
 ## Expert residency design (step 9)
 
 - **Always resident.** Everything every token uses stays in VRAM for the life of the model and

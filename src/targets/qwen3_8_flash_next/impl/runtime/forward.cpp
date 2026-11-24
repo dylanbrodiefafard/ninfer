@@ -1525,6 +1525,8 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
         } else {
             enqueue_decode_b(batch, observer);
         }
+        // The row cache's recency replay runs while the second half executes.
+        feeder_.settle();
         for (std::size_t row = 0; row < rows; ++row) {
             const Tensor tail = state_.tail_logits(lanes[row]);
             const auto* source =

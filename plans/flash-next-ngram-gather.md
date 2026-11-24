@@ -240,7 +240,8 @@ the window wake, the relevant baseline is "after round-gaps" (osrt-inflated, an 
 4. **Fault cases.**
    - Truncation mid-gather (existing). Model unchanged afterwards; then a resident load from a
      truncated file throws.
-   - Run once with `TMPDIR` on ext4 (`/ai`), because O_DIRECT on ZFS completes synchronously.
+   - Run once on the host with `TMPDIR` on ext4 (the containers mount `/ai` read-only),
+     because O_DIRECT on ZFS completes inside the call.
 5. **Feeder (`test_ple_feeder.cpp`, existing cases).** Plus `gather_now` with 1 lane and then
    12 lanes (`proposal_rows_` growth), then `settle()`.
 6. **GPU (coordinator, after review).**

@@ -108,6 +108,8 @@ Options:
                       lanes-bench, which runs the Engine; lanes-check and pipeline-check take only
                       a table with one side for every class
   --kv-format F        QSA state format: nvfp4 (default) or bf16
+  --ngram-ram-capacity MIB
+                       host RAM for the scale-ranked resident n-gram tier (default 0: none)
   --lanes L,..         lanes-check and pipeline-check: batch sizes (default 2,4,12);
                        lanes-bench: concurrencies
   --kv-capacity N      bench/lanes-bench/dflash-acceptance: shared QSA pool tokens (default:
@@ -209,6 +211,7 @@ enum class BenchSampler { Greedy, PLess };
 struct Options {
     std::filesystem::path artifact;
     std::filesystem::path ngram_table;
+    std::uint64_t ngram_ram_capacity_bytes = 0;
     std::optional<std::string> expert_helper_pci;
     std::filesystem::path tokens;
     std::filesystem::path out;
@@ -304,6 +307,9 @@ Options parse(std::span<char*> args) {
             options.artifact = value();
         } else if (flag == "--ngram-table") {
             options.ngram_table = value();
+        } else if (flag == "--ngram-ram-capacity") {
+            options.ngram_ram_capacity_bytes = static_cast<std::uint64_t>(parse_int(value(), flag))
+                                               << 20U;
         } else if (flag == "--tokens") {
             options.tokens = value();
         } else if (flag == "--out") {
@@ -670,11 +676,12 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
                                        std::int32_t lanes                      = 1,
                                        std::optional<std::int64_t> kv_capacity = std::nullopt) {
     fn::ProgramOptions program_options{
-        .ngram_table        = options.ngram_table,
-        .context_tokens     = context,
-        .lanes              = lanes,
-        .kv_capacity_tokens = kv_capacity,
-        .kv_format          = options.kv_format,
+        .ngram_table              = options.ngram_table,
+        .ngram_ram_capacity_bytes = options.ngram_ram_capacity_bytes,
+        .context_tokens           = context,
+        .lanes                    = lanes,
+        .kv_capacity_tokens       = kv_capacity,
+        .kv_format                = options.kv_format,
         .forward =
             fn::ForwardOptions{
                 .max_chunk_tokens = options.chunk,

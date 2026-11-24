@@ -283,9 +283,15 @@ int main() {
     failures +=
         check(custom_marks.context_checkpoint_marks == std::vector<std::uint32_t>{8192u, 16384u},
               "--context-checkpoints custom list was not parsed");
-    const ServeOptions flash_next = parse(
-        {"ninfer-serve", "model.ninfer", "--ngram-table", "table.bin", "--qsa-select-budget",
-         "1024", "--expert-route-profile", "routes.json", "--expert-prefill-activation", "a8"});
+    const ServeOptions flash_next =
+        parse({"ninfer-serve", "model.ninfer", "--ngram-table", "table.bin", "--ngram-ram-capacity",
+               "off", "--qsa-select-budget", "1024", "--expert-route-profile", "routes.json",
+               "--expert-prefill-activation", "a8"});
+    const ServeOptions resident =
+        parse({"ninfer-serve", "model.ninfer", "--ngram-ram-capacity", "32768"});
+    failures += check(flash_next.ngram_ram_capacity_bytes == 0 &&
+                          resident.ngram_ram_capacity_bytes == (std::uint64_t{32768} << 20U),
+                      "--ngram-ram-capacity off|N was not parsed");
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks1024,
                       "--ngram-table / --qsa-select-budget were not parsed");

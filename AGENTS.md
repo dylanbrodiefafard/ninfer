@@ -82,7 +82,8 @@ companion is present; base artifacts run without speculation. MTP execution is d
 MTP tensors remain artifact-validation inputs only. NVFP4 KV is the recommended cache format. The
 second is `qwen3.8-flash-next/f3-fp8-nvfp4`, text only: its routed experts live in pinned host
 memory behind a VRAM expert cache, and it requires its external 8-bit n-gram table
-(`--ngram-table`); its KV pool is the shared NVFP4 (or BF16) QSA state, sized by `--kv-capacity`
+(`--ngram-table`), of which opt-in `--ngram-ram-capacity` keeps a startup-loaded, scale-ranked
+subset of rows in unlocked host RAM (default off); its KV pool is the shared NVFP4 (or BF16) QSA state, sized by `--kv-capacity`
 (`auto` reserves `max_concurrency × max_context`), with the expert cache taking the device memory
 left plus whole extents of pool pages no request reserves, which the pool takes back before mapping
 them. It serves one to twelve requests under the same Engine scheduling, interrupts prefill only

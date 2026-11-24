@@ -303,6 +303,8 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         last_gather_seconds_ =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - gather_start).count();
         spec_b_graphs_.at(2 * index + static_cast<std::size_t>(exchange_masks)).launch(stream_);
+        // The row cache's recency replay runs while graph B executes.
+        feeder_.settle();
         enqueue_round_cache_counts();
         CUDA_CHECK(cudaEventRecord(replay_stop_.get(), stream_));
         wait_after_warning(target_head_done_.value().get(), replay_stop_.get());

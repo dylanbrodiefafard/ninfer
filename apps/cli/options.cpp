@@ -83,6 +83,20 @@ std::size_t parse_kv_ram_capacity_bytes(const char* text) {
     return static_cast<std::size_t>(bytes);
 }
 
+// --ngram-ram-capacity off|N: N MiB as 64-bit bytes, overflow-checked.
+std::uint64_t parse_ngram_ram_capacity_bytes(const char* text) {
+    if (text == nullptr || std::string_view(text) == "off") { return 0; }
+    const std::uint64_t mib = parse_u64(text, "ngram-ram-capacity");
+    if (mib == 0) {
+        throw std::invalid_argument("--ngram-ram-capacity must be off or a positive MiB integer");
+    }
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    if (mib > std::numeric_limits<std::uint64_t>::max() / kMiB) {
+        throw std::invalid_argument("--ngram-ram-capacity overflows 64-bit bytes");
+    }
+    return mib * kMiB;
+}
+
 std::size_t parse_kv_disk_capacity_bytes(const char* text) {
     if (text == nullptr || std::string_view(text) == "off") { return 0; }
     const std::uint64_t mib = parse_u64(text, "kv-disk-capacity");
@@ -138,7 +152,8 @@ std::string usage_text(const char* argv0) {
            "       [--reasoning-effort low|medium|xhigh]\n"
            "       [--vision] [--no-cuda-graph] [--capture-context-checkpoint]\n"
            "       [--context-checkpoints off|on|a,b,c]\n"
-           "       [--ngram-table PATH] [--qsa-select-budget 512|1024|2048]\n"
+           "       [--ngram-table PATH] [--ngram-ram-capacity off|N]\n"
+           "       [--qsa-select-budget 512|1024|2048]\n"
            "       [--expert-prefill-activation a8|a16]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]\n"
@@ -177,6 +192,8 @@ std::string usage_text(const char* argv0) {
            "clean shutdown.\n"
            "--speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
            "qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and accepts\n"
+           "--ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked subset of\n"
+           "the table's rows, loaded at startup; default off),\n"
            "--qsa-select-budget (QSA blocks per query, default 512) and\n"
            "--expert-prefill-activation (routed-expert prefill activations: a8, the default, uses\n"
            "E4M3 rows with FP32 scales; a16 keeps BF16; decode is always BF16). A DFlash2 "
@@ -302,6 +319,8 @@ Options parse_options(int argc, char** argv) {
             if (options.ngram_table_path.empty()) {
                 throw std::invalid_argument("--ngram-table must not be empty");
             }
+        } else if (arg == "--ngram-ram-capacity") {
+            options.ngram_ram_capacity_bytes = parse_ngram_ram_capacity_bytes(value(arg));
         } else if (arg == "--qsa-select-budget") {
             options.qsa_select_budget = parse_qsa_select_budget_flag(value(arg));
         } else if (arg == "--expert-prefill-activation") {

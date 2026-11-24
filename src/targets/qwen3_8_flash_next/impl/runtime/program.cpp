@@ -3,6 +3,7 @@
 #include "runtime/graph_memory.h"
 
 #include "core/device.h"
+#include "core/host_memory.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper_profile.h"
 #endif
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -525,6 +527,41 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                          std::int64_t{extents_.extent_pages()} * ops::kQsaPageTokens);
     extents_.report_held(residency_);
     write_route_profile(true);
+    if (options.ngram_ram_capacity_bytes != 0) { load_ngram_residency(options); }
+}
+
+void Program::load_ngram_residency(const ProgramOptions& options) {
+    // Every Program host region is allocated by now; the caller's checkpoint slab and KV RAM tier
+    // follow construction, so they are planned here.
+    const std::uint64_t caller_bytes = std::uint64_t{options.checkpoint_images_per_lane} *
+                                           static_cast<std::uint64_t>(options.lanes) *
+                                           state_.continuation_bytes() +
+                                       options.kv_ram_tier_bytes;
+    const std::uint64_t capacity     = options.ngram_ram_capacity_bytes;
+    const HostMemoryBudget budget    = host_memory_budget();
+    constexpr std::uint64_t kMiB     = std::uint64_t{1} << 20;
+    if (capacity > budget.bytes() || caller_bytes > budget.bytes() - capacity ||
+        kHostMemoryHeadroomBytes > budget.bytes() - capacity - caller_bytes) {
+        throw StartupMemoryError(
+            "Flash-Next n-gram resident tier: " + std::to_string(capacity / kMiB) + " MiB plus " +
+            std::to_string(caller_bytes / kMiB) + " MiB of checkpoint images and KV RAM tier and " +
+            std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of headroom exceed the " +
+            std::to_string(budget.bytes() / kMiB) + " MiB of host memory available (MemAvailable " +
+            std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
+            (budget.cgroup_headroom_bytes
+                 ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
+                 : std::string("unlimited")) +
+            ")");
+    }
+    const auto start               = std::chrono::steady_clock::now();
+    const NgramResidency residency = table_.load_resident(capacity);
+    std::clog << "n-gram resident tier: " << residency.bigram_rows << " bigram and "
+              << residency.trigram_rows << " trigram rows of " << table_.rows() << " in "
+              << capacity / kMiB << " MiB, scale thresholds 0x" << std::hex
+              << residency.bigram_threshold << " / 0x" << residency.trigram_threshold << std::dec
+              << ", loaded in "
+              << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+              << " s\n";
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

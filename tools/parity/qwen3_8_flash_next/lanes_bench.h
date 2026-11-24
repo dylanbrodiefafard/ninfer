@@ -60,12 +60,13 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
             throw std::invalid_argument("lanes-bench context cannot hold the requested lifetime");
         }
         ninfer::EngineOptions engine_options;
-        engine_options.artifact_path     = options.artifact;
-        engine_options.ngram_table_path  = options.ngram_table;
-        engine_options.expert_helper_pci = options.expert_helper_pci;
-        engine_options.max_concurrency   = static_cast<std::uint32_t>(lanes);
-        engine_options.max_context       = static_cast<std::uint32_t>(context);
-        engine_options.prefill_chunk     = static_cast<std::uint32_t>(options.chunk);
+        engine_options.artifact_path            = options.artifact;
+        engine_options.ngram_table_path         = options.ngram_table;
+        engine_options.ngram_ram_capacity_bytes = options.ngram_ram_capacity_bytes;
+        engine_options.expert_helper_pci        = options.expert_helper_pci;
+        engine_options.max_concurrency          = static_cast<std::uint32_t>(lanes);
+        engine_options.max_context              = static_cast<std::uint32_t>(context);
+        engine_options.prefill_chunk            = static_cast<std::uint32_t>(options.chunk);
         engine_options.qsa_select_budget =
             ninfer::parse_qsa_select_budget_flag(std::to_string(options.budget));
         engine_options.expert_prefill_activation =

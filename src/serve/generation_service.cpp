@@ -340,6 +340,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.use_cuda_graph            = options_.use_cuda_graph;
     engine_options.speculative               = options_.speculative;
     engine_options.ngram_table_path          = options_.ngram_table_path;
+    engine_options.ngram_ram_capacity_bytes  = options_.ngram_ram_capacity_bytes;
     engine_options.expert_route_profile_path = options_.expert_route_profile_path;
     engine_options.speculation_log_path      = options_.speculation_log_path;
     engine_options.expert_helper_pci         = options_.expert_helper_pci;

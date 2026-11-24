@@ -244,6 +244,10 @@ struct EngineOptions {
     // qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file. Other
     // targets reject a non-empty path.
     std::filesystem::path ngram_table_path;
+    // qwen3.8-flash-next only: bytes of host RAM (records plus index) for a scale-ranked subset of
+    // the n-gram table's rows, loaded at startup; 0 keeps every row on the SSD. Other targets
+    // reject a nonzero value.
+    std::uint64_t ngram_ram_capacity_bytes = 0;
     // Flash-Next only: stem for a private timestamped per-start directory of cumulative
     // routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A snapshot
     // is added at startup, at settled five-minute boundaries and at clean shutdown.
