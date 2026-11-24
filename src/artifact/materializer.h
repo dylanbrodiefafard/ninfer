@@ -89,7 +89,7 @@ private:
     friend MaterializedArtifact materialize(const Reader&, const MaterializationPlan&,
                                             DeviceContext&, LoadProgress*);
     friend MaterializedArtifact start_materialization(const Reader&, const MaterializationPlan&,
-                                                      DeviceContext&, LoadProgress*);
+                                                      DeviceContext&, const LoadProgress*);
     static MaterializedArtifact prepare(const Reader&, const MaterializationPlan&, DeviceContext&,
                                         const LoadProgress*, std::launch);
     struct StreamTask;
@@ -115,6 +115,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
 // required before reading tensor contents. The Reader and device must outlive the task, which
 // joins on destruction. The progress callback is copied and invoked on the streaming thread.
 MaterializedArtifact start_materialization(const Reader& reader, const MaterializationPlan& plan,
-                                           DeviceContext& device, LoadProgress* progress = nullptr);
+                                           DeviceContext& device,
+                                           const LoadProgress* progress = nullptr);
 
 } // namespace ninfer::artifact

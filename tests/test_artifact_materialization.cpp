@@ -315,11 +315,15 @@ int main() {
             }
             large_handles.push_back(handle);
         }
-        auto large = ninfer::artifact::materialize(large_reader, large_binder.finish(), device);
+        auto large =
+            ninfer::artifact::start_materialization(large_reader, large_binder.finish(), device);
+        std::vector<const void*> addresses;
+        for (const auto handle : large_handles) { addresses.push_back(large.device_data(handle)); }
+        large.finish_streaming();
         std::vector<std::byte> readback(kLargeElements * 2);
         for (std::size_t i = 0; i < large_handles.size(); ++i) {
-            CUDA_CHECK(cudaMemcpy(readback.data(), large.device_data(large_handles[i]),
-                                  readback.size(), cudaMemcpyDefault));
+            CUDA_CHECK(
+                cudaMemcpy(readback.data(), addresses[i], readback.size(), cudaMemcpyDefault));
             for (std::size_t j = 0; j < readback.size(); ++j) {
                 require(readback[j] == large_pattern(kLargeOffsets[i] + j),
                         "large materialized tensor differs from the artifact");
@@ -328,6 +332,20 @@ int main() {
         require(large.stats().h2d_bytes == 5 * kLargeElements * 2 &&
                     large.stats().mapped_host_bytes == kLargeElements * 2,
                 "large materialization statistics are incomplete");
+
+        const ninfer::artifact::LoadProgress failure{
+            .callback = [](std::string_view, std::uint64_t, std::uint64_t) {
+                throw std::runtime_error("injected dense progress failure");
+            }};
+        auto failed     = ninfer::artifact::start_materialization(parallel_reader, parallel_plan,
+                                                                  device, &failure);
+        bool propagated = false;
+        try {
+            failed.finish_streaming();
+        } catch (const std::runtime_error& error) {
+            propagated = std::string_view(error.what()) == "injected dense progress failure";
+        }
+        require(propagated, "dense load did not propagate the worker's failure at join");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

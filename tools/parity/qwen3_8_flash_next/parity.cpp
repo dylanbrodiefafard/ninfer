@@ -1943,7 +1943,7 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
     const std::int64_t reserve = std::int64_t{prompt_tokens} + std::int64_t{rounds} * width + 1;
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(options.artifact);
-    const fn::LoadedModel model(reader, device);
+    const fn::LoadedModel model(reader, device, nullptr, fn::LoadedModel::DenseLoad::Overlapped);
     for (const std::int32_t lanes : options.lane_counts) {
         // Prompts of rows 0 .. C - 1, then each row's run of `rounds` anchors.
         const std::size_t continuation = static_cast<std::size_t>(lanes + options.prompt_offset) *
@@ -2085,7 +2085,7 @@ int run_decode_forced(const Options& options, std::span<const std::int32_t> all_
     std::filesystem::create_directories(options.out);
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(options.artifact);
-    const fn::LoadedModel model(reader, device);
+    const fn::LoadedModel model(reader, device, nullptr, fn::LoadedModel::DenseLoad::Overlapped);
     const std::vector<std::uint64_t> calib_counts = options.calib_counts.empty()
                                                         ? std::vector<std::uint64_t>{}
                                                         : read_counts(options.calib_counts);

@@ -339,7 +339,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
 }
 
 MaterializedArtifact start_materialization(const Reader& reader, const MaterializationPlan& plan,
-                                           DeviceContext& device, LoadProgress* progress) {
+                                           DeviceContext& device, const LoadProgress* progress) {
     return MaterializedArtifact::prepare(reader, plan, device, progress, std::launch::async);
 }
 
