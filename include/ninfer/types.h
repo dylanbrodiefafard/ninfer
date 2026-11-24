@@ -153,6 +153,8 @@ struct SpeculativeOptions {
     std::optional<float> dflash_p_less_draft_temperature;
 };
 
+// A target may invoke the callback from a startup worker thread rather than the thread that
+// constructs the Engine, so a renderer must not assume it is the only stderr writer.
 struct LoadProgress {
     std::function<void(std::string_view phase, std::uint64_t done, std::uint64_t total)> callback;
 };

@@ -13,6 +13,7 @@
 #include "ninfer/ops/qsa.h"
 
 #include <chrono>
+#include <optional>
 #include <cstdint>
 #include <exception>
 #include <future>
@@ -300,12 +301,21 @@ Qwen3_8FlashNextInstance::Qwen3_8FlashNextInstance(
         return timed_startup_phase("frontend",
                                    [&] { return Qwen3_8FlashNext::make_frontend(*stable_model); });
     });
-    auto built    = timed_startup_phase("flash-next-program", [&] {
+    std::optional<Qwen3_8FlashNext::Frontend> parsed;
+    // Surfaces a parse error as soon as the worker has finished, instead of after the Program.
+    const auto poll_frontend = [&] {
+        if (!parsed && frontend.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            parsed = frontend.get();
+        }
+    };
+    auto built           = timed_startup_phase("flash-next-program", [&] {
         return Qwen3_8FlashNext::create_program(*stable_model, options, device,
-                                                std::move(host_arenas));
+                                                std::move(host_arenas), poll_frontend);
     });
-    auto parsed   = timed_startup_phase("frontend-wait", [&] { return frontend.get(); });
-    loaded  = std::make_unique<LoadedQwen3_8FlashNext>(std::move(stable_model), std::move(parsed));
+    auto frontend_result = timed_startup_phase(
+        "frontend-wait", [&] { return parsed ? std::move(*parsed) : frontend.get(); });
+    loaded  = std::make_unique<LoadedQwen3_8FlashNext>(std::move(stable_model),
+                                                       std::move(frontend_result));
     program = std::move(built);
 }
 

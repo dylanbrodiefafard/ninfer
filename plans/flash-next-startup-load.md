@@ -424,7 +424,7 @@ uses a shared future to publish the tail store after registration, its measured-
 and `kept()` validation. S7 overlaps the dense pass with Program setup; capture does not read
 tensor contents, and the join precedes `ExpertHelper::place` and its `matrix_scales` read. The
 primary-only path joins before the routed-record pass. S8 joins the frontend parser before
-publishing the target. See the active [Flash-Next expert-helper reference][helper-overlap] for
+publishing the target and surfaces a finished parse error before the record pass. See the active [Flash-Next expert-helper reference][helper-overlap] for
 this startup order. End-to-end qualification of the follow-up is pending.
 
 [helper-overlap]: ../docs/maintainer/qwen3.8-flash-next-expert-helper.md#113-streaming-load

@@ -75,13 +75,20 @@ public:
     std::span<const std::byte> resource_bytes(ObjectHandle handle) const;
     std::vector<std::byte> take_resource_bytes(ObjectHandle handle);
 
+    // file_bytes and upload_seconds are complete only after finish_streaming() has succeeded; the
+    // other fields are final once the object is returned by prepare.
     const MaterializationStats& stats() const noexcept { return stats_; }
 
     DeviceArena& device_arena();
 
     // Waits for tensor contents and finalizes transfer statistics, or propagates the load error.
-    // Only the constructing thread may call this; it is a no-op after a successful join.
+    // Only the constructing thread may call this; it is a no-op after a successful join. A failed
+    // join is sticky: every later call rethrows the load error and streaming_pending() stays true.
     void finish_streaming() const;
+
+    // Joins if the stream has already ended (propagating its error) and returns whether
+    // streaming is still pending; never blocks.
+    [[nodiscard]] bool poll_streaming() const;
 
     [[nodiscard]] bool streaming_pending() const noexcept { return stream_task_ != nullptr; }
 
@@ -102,6 +109,8 @@ private:
     std::unique_ptr<DeviceArena> device_arena_;
     std::unique_ptr<PinnedHostBuffer> mapped_host_;
     std::vector<ObjectStorage> objects_;
+    // Mutable because the join completes the statistics through the const interface that
+    // const model objects expose.
     mutable MaterializationStats stats_;
     // Joins before the destination allocations above are destroyed.
     mutable std::unique_ptr<StreamTask> stream_task_;

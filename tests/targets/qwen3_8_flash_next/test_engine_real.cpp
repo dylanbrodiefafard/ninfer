@@ -1221,7 +1221,7 @@ void disk_close_before_drain(const Inputs& inputs, const ninfer::EngineOptions& 
     const fn::LoadedModel model(reader, device);
     auto frontend = fn::Package::make_frontend(model);
     fn::EngineProgram program(model, options, device,
-                              fn::EngineProgram::start_host_arenas(options, device));
+                              fn::EngineProgram::start_host_arenas(options, device), {});
 
     struct DiskClaim {
         fn::EngineProgram& owner;
@@ -1467,7 +1467,7 @@ void live_tier_suite(const Inputs& inputs) {
     auto options                  = engine_options(inputs, 2, 1024, 2048);
     options.kv_ram_capacity_bytes = std::size_t{1024} << 20;
     fn::EngineProgram program(model, options, device,
-                              fn::EngineProgram::start_host_arenas(options, device));
+                              fn::EngineProgram::start_host_arenas(options, device), {});
     constexpr std::uint64_t owner = 71;
     auto execute                  = [&](bool suspend, bool relocate = false, bool p_less = false) {
         ninfer::runtime::ResolvedExecutionOptions execution;

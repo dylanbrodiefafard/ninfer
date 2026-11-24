@@ -77,7 +77,8 @@ struct MaterializedArtifact::StreamTask {
     PinnedReadBuffers staging;
     // Joins before staging is freed. Keeping the registration through the join also ensures
     // CUDA free-memory measurements during streaming see a fixed staging footprint.
-    std::future<StreamStats> result;
+    // Shared so that a failed join rethrows on every later wait instead of reporting success.
+    std::shared_future<StreamStats> result;
 };
 
 MaterializedArtifact::MaterializedArtifact()                                = default;
@@ -96,11 +97,22 @@ MaterializedArtifact& MaterializedArtifact::operator=(MaterializedArtifact&& oth
 
 void MaterializedArtifact::finish_streaming() const {
     if (!stream_task_) { return; }
-    auto task                = std::move(stream_task_);
-    const StreamStats result = task->result.get();
+    // The task stays until the join succeeds: after a failure the arena holds partial contents,
+    // so every later call must rethrow the same error rather than report a completed load.
+    const StreamStats& result = stream_task_->result.get();
     stats_.file_bytes =
         checked_add(stats_.file_bytes, result.file_bytes, "artifact read bytes overflow u64");
     stats_.upload_seconds = result.upload_seconds;
+    stream_task_.reset();
+}
+
+bool MaterializedArtifact::poll_streaming() const {
+    if (!stream_task_) { return false; }
+    if (stream_task_->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return true;
+    }
+    finish_streaming();
+    return false;
 }
 
 void* MaterializedArtifact::device_data(ObjectHandle handle) const {
@@ -255,7 +267,7 @@ MaterializedArtifact MaterializedArtifact::prepare(const Reader& reader,
                 return timed_startup_phase("dense-weights-stream", stream);
             }
             return stream();
-        });
+        }).share();
     out.stream_task_ = std::move(task);
     return out;
 }

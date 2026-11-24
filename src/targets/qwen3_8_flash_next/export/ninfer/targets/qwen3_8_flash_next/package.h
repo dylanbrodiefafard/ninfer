@@ -53,6 +53,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -140,9 +141,10 @@ public:
     [[nodiscard]] static std::future<HostArenas> start_host_arenas(const EngineOptions& options,
                                                                    const DeviceContext& device);
 
-    // Joins `arenas` before the Program allocates any device state.
+    // Joins `arenas` before the Program allocates any device state. `startup_check` runs on the
+    // constructing thread before the multi-GB record pass and may throw to abort startup.
     EngineProgram(const LoadedModel& model, const EngineOptions& options, DeviceContext& device,
-                  std::future<HostArenas> arenas);
+                  std::future<HostArenas> arenas, std::function<void()> startup_check);
     ~EngineProgram();
 
     EngineProgram(const EngineProgram&)            = delete;
@@ -387,7 +389,8 @@ struct Package {
     // option.
     static void validate_options(const EngineOptions& options);
     // Reads the host resources and starts streaming dense tensors at stable addresses. The
-    // Reader and device must outlive Program construction, which joins before the first use.
+    // Reader and device must outlive the LoadedModel, whose destruction joins the stream whether
+    // or not a Program was built; Program construction joins it before the first dense read.
     [[nodiscard]] static std::unique_ptr<LoadedModel> start_load(const artifact::Reader& reader,
                                                                  DeviceContext& device,
                                                                  artifact::LoadProgress* progress);
@@ -397,7 +400,7 @@ struct Package {
     // from Program::start_host_arenas for the same options and device.
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device,
-                   std::future<Program::HostArenas> arenas);
+                   std::future<Program::HostArenas> arenas, std::function<void()> startup_check);
 };
 
 } // namespace targets::qwen3_8_flash_next

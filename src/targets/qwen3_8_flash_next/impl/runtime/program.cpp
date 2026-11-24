@@ -362,8 +362,8 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                                  static_cast<ops::MoeExpertCodec>(tag))));
         }
     }
-    // All device allocations except the tail/slack registrations are settled. Readers only
-    // copy into existing storage, so their work cannot skew the free-memory samples.
+    // All device allocations except the tail/slack registrations are settled; the readers' side of
+    // the free-memory invariant is stated at `deliver`.
     const auto tail_ready =
         std::async(std::launch::async, [&] {
             const StartupPhase phase("record-tail-registration");
@@ -396,7 +396,9 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
         mirror_written{0};
     // Chunks run concurrently on the reader's workers. P and mirror copies (CUDA, load stream) and
     // H uploads (HIP DMA) read straight from the chunk's slot, which stays borrowed until the
-    // returned completion has waited for both; a failing chunk settles both itself.
+    // returned completion has waited for both; a failing chunk settles both itself. Workers only
+    // copy into storage allocated before the tail registration started, and must not allocate
+    // device memory or load device code: the registration measures free device memory.
     const auto deliver = [&](std::span<const ExpertRecordView> chunk,
                              std::size_t slot) -> artifact::Reader::Completion {
         device.bind_to_current_thread();
@@ -447,7 +449,9 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                 }
                 case ExpertPlacementTier::Tail:
                     if (tail == nullptr) {
-                        tail_ready.get(); // Also rethrows registration failure on every waiter.
+                        // A copy per wait: concurrent get() calls on one shared_future object are
+                        // unsynchronized. Also rethrows a registration failure on every waiter.
+                        std::shared_future<void>(tail_ready).get();
                         tail = &records.store();
                     }
                     if (adaptive) {
@@ -505,6 +509,7 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
 ExpertRecords load_primary_expert_records(const LoadedModel& model, const ProgramOptions& options) {
     // Serialize the dense and routed reads and their progress callbacks.
     model.finish_dense_load();
+    if (options.startup_check) { options.startup_check(); }
     const artifact::LoadProgress progress{.callback = options.load_progress};
     return ExpertRecords{std::nullopt,
                          &model.full_expert_store(options.load_progress ? &progress : nullptr),
@@ -684,7 +689,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         // DFlash and the helper constructor read descriptors and initialize their own buffers.
         // Forward captures and uploads graphs without replaying them. Place is the first dense
         // reader (matrix_scales D2H); release the dense staging before sampling free memory.
+        // This join is correct only while no constructor above reads tensor contents (audited:
+        // the n-gram open, State, PleRowFeeder, Dflash, KvExtents, ExpertHelper, ExpertResidency
+        // and Forward touch addresses, descriptors and their own buffers); a constructor that
+        // starts reading dense bytes must move this join before it.
         model.finish_dense_load();
+        if (options.startup_check) { options.startup_check(); }
         // Forward owns the uploaded graphs. Planning now cannot displace any captured storage;
         // the pinned record pools enter the graphs only as contents of the expert address table.
         std::size_t free_bytes  = 0;
