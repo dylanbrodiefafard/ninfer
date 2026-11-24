@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -162,12 +163,65 @@ struct ExpertHelper::Impl {
         State state = State::Idle;
     };
 
+    // An adaptive-residency bank copy queued on the staging's copy stream.
+    struct BulkCopy {
+        std::uint64_t id = 0;
+        BankCopy direction{};
+        HipEvent done;
+        std::chrono::steady_clock::time_point deadline{};
+        bool finished = false;
+    };
+
     std::vector<BankSlot> bank_slots;
     std::unique_ptr<ExpertHelperUploader> uploader;
     std::unique_ptr<MirrorStaging> mirror_staging;
-    bool records_uploaded = false;
-    // A mirror readback failed or passed its deadline: the helper is poisoned for good.
+    // Queued bank copies in queue order; destroyed before mirror_staging and its stream.
+    std::deque<std::unique_ptr<BulkCopy>> bulk_copies;
+    std::uint64_t next_bulk_id = 1;
+    bool records_uploaded      = false;
+    // A mirror readback or bank copy failed or passed its deadline: the helper is poisoned for
+    // good.
     bool mirror_failed = false;
+
+    // The bank's byte offset of a record-sized span at bank_address; std::logic_error unless the
+    // span is 256-byte aligned and lies within the bank.
+    [[nodiscard]] std::size_t bank_offset(std::uint64_t bank_address, std::size_t bytes) const {
+        const auto& bank = records.value();
+        const auto base  = reinterpret_cast<std::uintptr_t>(bank.data());
+        if (bank_address < base || bank_address % ops::kMoeRecordAlignment != 0 ||
+            bank_address - base > bank.size() || bytes > bank.size() - (bank_address - base)) {
+            throw std::logic_error("expert helper bank address outside the bank");
+        }
+        return static_cast<std::size_t>(bank_address - base);
+    }
+
+    // Polls one bank copy as mirror_readback_finished polls a readback.
+    [[nodiscard]] bool bulk_copy_finished(BulkCopy& copy) {
+        if (copy.finished) { return true; }
+        try {
+            copy.finished = copy.done.ready();
+        } catch (...) {
+            mirror_failed = true;
+            throw;
+        }
+        if (!copy.finished && std::chrono::steady_clock::now() >= copy.deadline) {
+            mirror_failed = true;
+            throw HipError("expert helper bank copy exceeded its " +
+                           std::to_string(kMirrorReadbackDeadline.count()) + " s deadline");
+        }
+        return copy.finished;
+    }
+
+    [[nodiscard]] BulkCopy& bulk_copy(std::uint64_t id) {
+        for (const auto& copy : bulk_copies) {
+            if (copy->id == id) { return *copy; }
+        }
+        throw std::logic_error("expert helper bank copy " + std::to_string(id) + " is not queued");
+    }
+
+    void retire_bulk_copy(std::uint64_t id) {
+        std::erase_if(bulk_copies, [id](const auto& copy) { return copy->id == id; });
+    }
 
     // Poll the event before checking time: prefill may have delayed the poll, not the copy.
     // A failed query or a still-pending copy at expiry poisons the helper.
@@ -207,7 +261,19 @@ struct ExpertHelper::Impl {
     [[nodiscard]] bool mirror_staging_settled() noexcept {
         if (!mirror_staging) { return true; }
         try {
-            return finish_mirror_readback(MirrorReadback::Wait);
+            return finish_mirror_readback(MirrorReadback::Wait) && bulk_copies_settled();
+        } catch (...) { return false; }
+    }
+
+    // Waits for every queued bank copy until its deadline; false when one failed or expired.
+    [[nodiscard]] bool bulk_copies_settled() noexcept {
+        try {
+            for (const auto& copy : bulk_copies) {
+                while (!bulk_copy_finished(*copy)) {
+                    std::this_thread::sleep_for(kMirrorReadbackPoll);
+                }
+            }
+            return true;
         } catch (...) { return false; }
     }
 
@@ -247,14 +313,8 @@ struct ExpertHelper::Impl {
             cuda.round_weights = static_cast<float*>(allocate(max_t * (kExpertMetadataBytes / 2)));
             cuda.round_shared_scale = static_cast<float*>(allocate(max_t * sizeof(float)));
         }
-        const auto eligibility =
-            cuda_storage.alloc_bytes(kLayers * ops::kMoeExpertMaskWords * sizeof(std::uint32_t));
-        cuda.local_eligibility = static_cast<const std::uint32_t*>(eligibility.data);
-        const auto admission =
-            cuda_storage.alloc_bytes(kLayers * ops::kMoeExpertMaskWords * sizeof(std::uint32_t));
-        cuda.admission_eligibility = static_cast<const std::uint32_t*>(admission.data);
-        const auto side_words      = sides.words();
-        cuda.mirror_sides          = static_cast<const std::int32_t*>(
+        const auto side_words = sides.words();
+        cuda.mirror_sides     = static_cast<const std::int32_t*>(
             cuda_storage.alloc_bytes(side_words.size_bytes()).data);
         cuda.prefill_tokens = prefill_tokens;
         cuda.prefill_codes  = static_cast<std::uint8_t*>(
@@ -380,26 +440,16 @@ struct ExpertHelper::Impl {
     }
 
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
-               std::size_t primary_flex_slots) {
+               std::size_t primary_flex_slots, bool movement) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
         const auto max_t          = ExpertHelper::round_capacity(lanes, round_width);
         const auto prefill_tokens = cuda.prefill_tokens;
-        const auto cuda_stream    = static_cast<cudaStream_t>(cuda_queue);
         const auto codecs         = codec_map(model.expert_records());
         placement                 = plan(model, fixed);
         primary                   = fixed;
         HipBuffer& bank = records.emplace(placement.helper_bytes[0] + placement.helper_bytes[1]);
         const HipBuffer& table_buffer = table.value();
         const HipBuffer& scale_buffer = scales.value();
-        CUDA_CHECK(cudaMemcpyAsync(const_cast<std::uint32_t*>(cuda.local_eligibility),
-                                   placement.local_eligibility.data(),
-                                   placement.local_eligibility.size() * sizeof(std::uint32_t),
-                                   cudaMemcpyHostToDevice, cuda_stream));
-        CUDA_CHECK(cudaMemcpyAsync(const_cast<std::uint32_t*>(cuda.admission_eligibility),
-                                   placement.admission_mask.data(),
-                                   placement.admission_mask.size() * sizeof(std::uint32_t),
-                                   cudaMemcpyHostToDevice, cuda_stream));
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
 
         std::vector<std::uint64_t> addresses(codecs.size(), 0);
         bank_slots.resize(addresses.size());
@@ -448,7 +498,7 @@ struct ExpertHelper::Impl {
             } catch (...) { std::terminate(); }
             throw;
         }
-        if (primary_flex_slots != 0 && placement.mirror_count != 0) {
+        if (movement || (primary_flex_slots != 0 && placement.mirror_count != 0)) {
             mirror_staging = std::make_unique<MirrorStaging>();
             // One D2H on the readback's own stream, so the measurement below includes that
             // queue's first-copy allocations. The bank is not uploaded yet and the staging is
@@ -532,8 +582,8 @@ ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
 }
 
 void ExpertHelper::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                         std::size_t primary_flex_slots) {
-    impl_->place(model, fixed_primary, primary_flex_slots);
+                         std::size_t primary_flex_slots, bool movement) {
+    impl_->place(model, fixed_primary, primary_flex_slots, movement);
 }
 
 ExpertHelper::~ExpertHelper() {
@@ -584,7 +634,6 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint3
                         2 * aligned(std::size_t{max_tokens} * (kExpertMetadataBytes / 2)) +
                         aligned(std::size_t{max_tokens} * sizeof(float))
                   : 0) +
-           2 * aligned(48 * 16 * sizeof(std::uint32_t)) +
            aligned(kExpertSideClasses * sizeof(ops::MoeMirrorSide)) +
            aligned(prefill * (kExpertActivationBytes / 2)) +
            aligned(prefill * kExpertPrefillScaleBytes) +
@@ -599,6 +648,35 @@ const ExpertSlotPlan& ExpertHelper::primary_plan() const noexcept { return impl_
 const ExpertHelperPlacement& ExpertHelper::placement() const noexcept { return impl_->placement; }
 
 ExpertHelperCudaView ExpertHelper::cuda_view() const noexcept { return impl_->cuda; }
+
+std::unique_ptr<HipHostRegistration>
+ExpertHelper::register_host(std::span<std::byte> memory) const {
+    impl_->device.bind();
+    return std::make_unique<HipHostRegistration>(memory.data(), memory.size());
+}
+
+std::vector<std::uint64_t> ExpertHelper::bank_table() const {
+    impl_->require_records();
+    impl_->device.bind();
+    std::vector<std::uint64_t> table(impl_->table->size() / sizeof(std::uint64_t));
+    hip_copy_to_host(table.data(), impl_->table->data(), impl_->table->size(), impl_->stream);
+    impl_->stream.synchronize();
+    return table;
+}
+
+std::vector<std::uint64_t> ExpertHelper::bank_addresses() const {
+    if (!impl_->records) {
+        throw std::logic_error("expert helper bank addresses before placement");
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(impl_->records->data());
+    std::vector<std::uint64_t> addresses(impl_->bank_slots.size(), 0);
+    for (std::size_t code = 0; code < addresses.size(); ++code) {
+        if (impl_->bank_slots[code].ordinal >= 0) {
+            addresses[code] = base + impl_->bank_slots[code].offset;
+        }
+    }
+    return addresses;
+}
 
 ExpertHelperMemory ExpertHelper::memory() const noexcept { return impl_->memory; }
 
@@ -632,22 +710,20 @@ void ExpertHelper::finish_upload() {
                  upload.records, upload.bytes, upload.elapsed_seconds, impl_->serving_free_bytes);
 }
 
-bool ExpertHelper::begin_mirror_readback(std::int32_t index) {
+bool ExpertHelper::begin_mirror_readback(std::uint64_t bank_address) {
     impl_->require_records();
-    const auto code = static_cast<std::size_t>(index);
-    if (index < 0 || code >= impl_->bank_slots.size() || !impl_->mirror_staging ||
-        (impl_->placement.mirror_mask[code / 32] >> (code % 32) & 1U) == 0) {
-        throw std::logic_error("mirror readback needs an F3 record in the helper bank");
+    if (!impl_->mirror_staging) {
+        throw std::logic_error("mirror readback without a readback stream");
     }
+    const std::size_t offset = impl_->bank_offset(bank_address, ops::kMoeF3RecordBytes);
     if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
     auto& staging = *impl_->mirror_staging;
     if (staging.state == Impl::MirrorStaging::State::Pending) {
         throw std::logic_error("expert helper mirror readback has not been retired");
     }
     if (!settle_mirror_drain(MirrorReadback::Poll)) { return false; }
-    const auto* source =
-        static_cast<const std::byte*>(impl_->records->data()) + impl_->bank_slots[code].offset;
-    staging.deadline = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
+    const auto* source = static_cast<const std::byte*>(impl_->records->data()) + offset;
+    staging.deadline   = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
     try {
         hip_copy_to_host(staging.bytes.data(), source, staging.bytes.size(), staging.copy_stream);
         staging.done.record(staging.copy_stream);
@@ -672,6 +748,71 @@ void ExpertHelper::abandon_mirror_readback() noexcept {
     if (staging.state == Impl::MirrorStaging::State::Pending) {
         staging.state = Impl::MirrorStaging::State::Draining;
     }
+}
+
+std::uint64_t ExpertHelper::begin_bank_copy(BankCopy direction, std::uint64_t bank_address,
+                                            void* host, std::size_t bytes) {
+    impl_->require_records();
+    if (!impl_->mirror_staging || host == nullptr) {
+        throw std::logic_error("expert helper bank copy without a copy stream or host memory");
+    }
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by an x4 copy"); }
+    std::byte* const bank =
+        static_cast<std::byte*>(impl_->records->data()) + impl_->bank_offset(bank_address, bytes);
+    impl_->device.bind();
+    auto copy               = std::make_unique<Impl::BulkCopy>();
+    copy->id                = impl_->next_bulk_id++;
+    copy->direction         = direction;
+    copy->deadline          = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
+    const HipStream& stream = impl_->mirror_staging->copy_stream;
+    try {
+        if (direction == BankCopy::ToHost) {
+            hip_copy_to_host(host, bank, bytes, stream);
+        } else {
+            hip_copy_to_device(bank, host, bytes, stream);
+        }
+        copy->done.record(stream);
+    } catch (...) {
+        impl_->mirror_failed = true;
+        throw;
+    }
+    const std::uint64_t id = copy->id;
+    impl_->bulk_copies.push_back(std::move(copy));
+    return id;
+}
+
+bool ExpertHelper::bank_copy_done(std::uint64_t id) {
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by an x4 copy"); }
+    Impl::BulkCopy& copy = impl_->bulk_copy(id);
+    if (!impl_->bulk_copy_finished(copy)) { return false; }
+    if (copy.direction == BankCopy::ToHost) { impl_->retire_bulk_copy(id); }
+    return true;
+}
+
+void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t entry, std::uint64_t after) {
+    impl_->require_records();
+    impl_->device.bind();
+    if (after != 0) {
+        Impl::BulkCopy& copy = impl_->bulk_copy(after);
+        if (copy.direction != BankCopy::ToBank || !copy.finished) {
+            throw std::logic_error("a bank entry follows only a completed copy into the bank");
+        }
+        copy.done.wait(impl_->stream);
+    }
+    write_expert_bank_entry(static_cast<std::uint64_t*>(impl_->table->data()), code, entry,
+                            impl_->stream);
+    if (after != 0) { impl_->retire_bulk_copy(after); }
+}
+
+std::int32_t ExpertHelper::bulk_copies_in_flight() const noexcept {
+    const auto* staging = impl_->mirror_staging.get();
+    const bool readback = staging != nullptr && staging->state != Impl::MirrorStaging::State::Idle;
+    return static_cast<std::int32_t>(impl_->bulk_copies.size()) + (readback ? 1 : 0);
+}
+
+bool ExpertHelper::drain_bulk_copies() noexcept {
+    impl_->device.bind();
+    return impl_->bulk_copies_settled();
 }
 
 bool ExpertHelper::settle_mirror_drain(MirrorReadback mode) {

@@ -7,10 +7,32 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 std::string_view expert_helper_toolchain() noexcept { return __clang_version__; }
+
+namespace {
+
+__global__ void write_bank_entry(std::uint64_t* table, std::int32_t code, std::uint64_t entry) {
+    table[code] = entry;
+}
+
+} // namespace
+
+void write_expert_bank_entry(std::uint64_t* table, std::int32_t code, std::uint64_t entry,
+                             const HipStream& stream) {
+    if (table == nullptr || code < 0 || code >= 48 * 512) {
+        throw std::invalid_argument("bank entry write needs the table and a record code");
+    }
+    stream.bind();
+    write_bank_entry<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(table, code, entry);
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) {
+        throw HipError(std::string("expert helper bank entry launch: ") + hipGetErrorString(status));
+    }
+}
 
 struct ExpertHelperExecution::Impl {
     const HipStream& stream;

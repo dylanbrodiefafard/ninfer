@@ -15,7 +15,7 @@ Policy state: `lam` per record (decayed lookup count), the lookup `volume` V, an
 boundary pair (hi, lo) in the order (P, RAM), (H, RAM), (P, H) (the last only while the gate is
 open), the hottest lo records not moved within `guard` volume zip with the coldest hi records
 under the same filter; the zip stops at the first pair that fails
-`lam_lo >= hysteresis * lam_hi + margin`. All candidates of the epoch sort by
+`lam_lo > lam_hi` and `lam_lo >= hysteresis * lam_hi + margin`. All candidates of the epoch sort by
 (gain descending, lo record, hi record); each is accepted unless one of its records is already
 claimed this epoch or its queue (Gen5 for (P, RAM), x4 for the other two) holds `epoch_exchanges`
 accepted exchanges. An accepted exchange swaps the two records' locations and stamps both
@@ -172,7 +172,11 @@ class ResidencyState:
                 hi_list = sorted((r for r in movable if self.loc[r] == hi), key=self._cold_first)
                 weight = params.costs[lo] - params.costs[hi]
                 for up, down in zip(lo_list, hi_list, strict=False):
-                    if not self.lam[up] >= params.hysteresis * self.lam[down] + params.margin:
+                    up_rate, down_rate = self.lam[up], self.lam[down]
+                    if not (
+                        up_rate > down_rate
+                        and up_rate >= params.hysteresis * down_rate + params.margin
+                    ):
                         break
                     out.append(Exchange(kind, up, down, (self.lam[up] - self.lam[down]) * weight))
         return out

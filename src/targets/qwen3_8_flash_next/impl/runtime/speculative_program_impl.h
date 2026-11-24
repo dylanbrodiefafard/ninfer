@@ -148,6 +148,9 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
                        .replay_ms      = forward_.last_replay_ms(),
                        .sides          = forward_.last_round_sides()};
         round_timing_.add(last_round_.sides);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (movement_) { movement_->note_round(last_round_.sides); }
+#endif
         for (const auto lane : lanes) { clear_allowed_tokens(lane); }
     }
     pending_batch_ = true;

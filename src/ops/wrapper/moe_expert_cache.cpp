@@ -311,21 +311,31 @@ void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
 
 void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
                                      const MoeExpertCache& cache, Tensor& state,
-                                     cudaStream_t stream) {
+                                     const Tensor& source, cudaStream_t stream,
+                                     const MoeMirrorState* mirrors) {
     std::vector<ByteRange> ranges;
-    const auto pool = validate_refill(host_ptr, cache, state, ranges);
-    (void)validate_tables(expert_ptr, host_ptr, 0, "moe_expert_cache_refill", "expert_ptr",
-                          "host_ptr");
+    const auto pool           = validate_refill(host_ptr, cache, state, ranges);
+    const std::int32_t layers = validate_tables(expert_ptr, host_ptr, 0, "moe_expert_cache_refill",
+                                                "expert_ptr", "host_ptr");
+    validate_column(source, "moe_expert_cache_refill", "source");
     ranges.push_back(range_of(expert_ptr));
+    ranges.push_back(range_of(source));
+    detail::MoeMirrorStateArgs mirror_state;
+    if (mirrors != nullptr) {
+        mirror_state = validate_mirror_state(*mirrors, layers, "moe_expert_cache_refill", ranges);
+    }
     require_disjoint(ranges, "moe_expert_cache_refill: operands overlap");
     detail::moe_expert_cache_refill_publish_launch(
         static_cast<std::uint64_t*>(expert_ptr.data),
+        static_cast<const std::uint64_t*>(host_ptr.data),
         static_cast<std::int32_t*>(cache.slot_index.data), pool,
-        static_cast<std::int32_t*>(state.data), stream);
+        static_cast<std::int32_t*>(state.data), static_cast<const std::uint64_t*>(source.data),
+        mirror_state, stream);
 }
 
 void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor& state,
-                                            const MoeMirrorState& mirrors, cudaStream_t stream) {
+                                            const Tensor& source, const MoeMirrorState& mirrors,
+                                            cudaStream_t stream) {
     const std::string op = "moe_expert_cache_refill_release_mirror";
     // The slot index fixes L for the mirror domain; the Op reads no table.
     const std::int32_t layers = cache.slot_index.ne[1];
@@ -335,13 +345,15 @@ void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor&
         state.ne[1] != 1) {
         throw std::invalid_argument(op + ": state must be contiguous I32 [2]");
     }
-    std::vector<ByteRange> ranges{range_of(state)};
+    validate_column(source, op, "source");
+    std::vector<ByteRange> ranges{range_of(state), range_of(source)};
     for (const auto& pool : cache.pools) { append_pool_ranges(pool, ranges); }
     const auto pool = validate_pool(cache.pools[static_cast<int>(MoeExpertCodec::F3G32)], op);
     const auto mirror_state = validate_mirror_state(mirrors, layers, op, ranges);
     require_disjoint(ranges, "moe_expert_cache_refill_release_mirror: operands overlap");
     detail::moe_expert_cache_refill_release_mirror_launch(
-        pool, static_cast<std::int32_t*>(state.data), mirror_state, stream);
+        pool, static_cast<std::int32_t*>(state.data),
+        static_cast<const std::uint64_t*>(source.data), mirror_state, stream);
 }
 
 void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor& host_ptr,
@@ -619,6 +631,48 @@ void moe_expert_cache_commit(Tensor& expert_ptr, Tensor& fill_ptr, std::int32_t 
     detail::moe_expert_cache_commit_launch(static_cast<std::uint64_t*>(expert_ptr.data),
                                            static_cast<std::uint64_t*>(fill_ptr.data), layer,
                                            stream);
+}
+
+void moe_expert_residency_commit(Tensor& expert_ptr, Tensor& host_ptr, const MoeExpertCache& cache,
+                                 const MoeMirrorState& mirrors, Tensor& local, Tensor& eligible,
+                                 const Tensor& entries, Tensor& error, cudaStream_t stream) {
+    const std::string op = "moe_expert_residency_commit";
+    const std::int32_t layers =
+        validate_tables(expert_ptr, host_ptr, 0, op, "expert_ptr", "host_ptr");
+    std::int32_t* const slot_index = validate_slot_index(cache, layers, op);
+    std::vector<ByteRange> ranges{range_of(expert_ptr), range_of(host_ptr),
+                                  range_of(cache.slot_index)};
+    detail::MoeExpertSlotPoolArgs pools[kMoeCacheCodecTags];
+    for (std::size_t tag = 0; tag < kMoeCacheCodecTags; ++tag) {
+        pools[tag] = validate_pool(cache.pools[tag], op);
+        append_pool_ranges(cache.pools[tag], ranges);
+    }
+    const detail::MoeMirrorStateArgs mirror_state =
+        validate_mirror_state(mirrors, layers, op, ranges);
+    for (const Tensor* bits : {&local, &eligible}) {
+        if (!contiguous_2d(*bits, DType::I32, sizeof(std::int32_t)) ||
+            bits->ne[0] != kMoeExpertMaskWords || bits->ne[1] != layers) {
+            throw std::invalid_argument(op + ": local and eligible must be contiguous I32 [16,L]");
+        }
+        ranges.push_back(range_of(*bits));
+    }
+    if (!contiguous_2d(entries, DType::I64, sizeof(std::int64_t)) ||
+        entries.ne[0] != kMoeResidencyEntryWords || entries.ne[1] > kMoeResidencyMaxEntries) {
+        throw std::invalid_argument(op + ": entries must be contiguous I64 [8,n], n in [1, 4096]");
+    }
+    if (!contiguous_2d(error, DType::I32, sizeof(std::int32_t)) || error.ne[0] != 1 ||
+        error.ne[1] != 1) {
+        throw std::invalid_argument(op + ": error must be contiguous I32 [1]");
+    }
+    ranges.push_back(range_of(entries));
+    ranges.push_back(range_of(error));
+    require_disjoint(ranges, "moe_expert_residency_commit: operands overlap");
+    detail::moe_expert_residency_commit_launch(
+        static_cast<std::uint64_t*>(expert_ptr.data), static_cast<std::uint64_t*>(host_ptr.data),
+        slot_index, pools, static_cast<std::uint32_t*>(mirrors.domain.data), mirror_state.activity,
+        static_cast<std::uint32_t*>(local.data), static_cast<std::uint32_t*>(eligible.data),
+        static_cast<const std::int64_t*>(entries.data), entries.ne[1],
+        static_cast<std::int32_t*>(error.data), stream);
 }
 
 } // namespace ninfer::ops

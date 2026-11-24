@@ -170,14 +170,22 @@ __global__ void __launch_bounds__(kRefillThreads)
 
 // One thread publishes one completed reservation. Stream order excludes concurrent metadata
 // writers; the copy's event precedes this launch. No shared memory or synchronization is needed.
-__global__ void moe_expert_cache_refill_publish_kernel(std::uint64_t* expert_ptr,
-                                                       std::int32_t* slot_index,
-                                                       MoeExpertSlotPoolArgs pool,
-                                                       std::int32_t* state) {
+// A reservation publishes only while its record is still where select found it: a tail record
+// at the host address select copied from, a mirror in the domain.
+__global__ void
+moe_expert_cache_refill_publish_kernel(std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
+                                       std::int32_t* slot_index, MoeExpertSlotPoolArgs pool,
+                                       std::int32_t* state, const std::uint64_t* source,
+                                       MoeMirrorStateArgs mirrors) {
     const int code = state[0];
     const int slot = state[1];
     if (code < 0) { return; }
-    if (slot_index[code] == kMoeCacheNoSlot) {
+    const std::uint64_t selected = source[0];
+    const bool mirror            = mirrors.domain != nullptr && (selected & ~kCodecTagMask) == 0;
+    const bool placed  = mirror ? bit_set(mirrors.domain, code) : host_ptr[code] == selected;
+    const bool publish = placed && slot_index[code] == kMoeCacheNoSlot;
+    if (mirror && !publish) { --mirrors.activity[kMoeMirrorSlots]; }
+    if (publish) {
         pool.owner[slot]      = code;
         pool.referenced[slot] = 1;
         slot_index[code]      = slot;
@@ -194,9 +202,11 @@ __global__ void moe_expert_cache_refill_publish_kernel(std::uint64_t* expert_ptr
 // order after select excludes concurrent writers of the slot, the state and the activity count.
 __global__ void moe_expert_cache_refill_release_mirror_kernel(MoeExpertSlotPoolArgs pool,
                                                               std::int32_t* state,
+                                                              const std::uint64_t* source,
                                                               MoeMirrorStateArgs mirrors) {
     const int code = state[0];
-    if (code < 0 || !bit_set(mirrors.domain, code)) { return; }
+    // The select's source classifies the reservation; a commit may have changed the domain since.
+    if (code < 0 || (source[0] & ~kCodecTagMask) != 0) { return; }
     const int slot        = state[1];
     pool.owner[slot]      = kMoeCacheEmptySlot;
     pool.referenced[slot] = 0;
@@ -236,6 +246,60 @@ __device__ __forceinline__ std::uint64_t slot_address(const MoeExpertSlotPoolArg
     return slot < pool.fixed_count
                ? pool.base + static_cast<std::uint64_t>(slot) * pool.record_bytes
                : pool.flex_address[slot - pool.fixed_count];
+}
+
+constexpr int kResidencyThreads = 128;
+
+// One CTA; thread t commits entries t, t + 128, ... Codes are distinct, so each thread owns its
+// records' table, slot index and slot entries; bitset words and the mirror count are shared
+// between entries of nearby codes and change through atomics. The error word takes the first
+// failing entry's index plus one that reaches it.
+__global__ void __launch_bounds__(kResidencyThreads)
+    moe_expert_residency_commit_kernel(std::uint64_t* expert_ptr, std::uint64_t* host_ptr,
+                                       std::int32_t* slot_index, MoeExpertSlotPoolArgs nvfp4,
+                                       MoeExpertSlotPoolArgs f3, std::uint32_t* domain,
+                                       std::int32_t* activity, std::uint32_t* local,
+                                       std::uint32_t* eligible, const std::int64_t* entries,
+                                       int count, std::int32_t* error) {
+    for (int i = static_cast<int>(threadIdx.x); i < count; i += kResidencyThreads) {
+        const std::int64_t* entry =
+            entries + static_cast<std::ptrdiff_t>(i) * kMoeResidencyEntryWords;
+        const auto word = [entry](MoeResidencyEntryWord w) { return entry[static_cast<int>(w)]; };
+        const int code  = static_cast<int>(word(MoeResidencyEntryWord::Code));
+        const auto expected_host =
+            static_cast<std::uint64_t>(word(MoeResidencyEntryWord::ExpectedHost));
+        const std::uint64_t tag           = expected_host & kCodecTagMask;
+        const MoeExpertSlotPoolArgs& pool = tag == 0 ? nvfp4 : f3;
+        const int slot                    = slot_index[code];
+        const std::uint64_t expected_expert =
+            slot >= 0 ? (slot_address(pool, slot) | tag)
+                      : static_cast<std::uint64_t>(word(MoeResidencyEntryWord::ExpectedExpert));
+        if (host_ptr[code] != expected_host || expert_ptr[code] != expected_expert ||
+            (slot >= 0 && pool.owner[slot] != code)) {
+            atomicCAS(error, 0, i + 1);
+            continue;
+        }
+        const unsigned bit   = 1U << (code % 32);
+        const int word_index = code / 32;
+        if (slot >= 0) {
+            pool.owner[slot]      = kMoeCacheEmptySlot;
+            pool.referenced[slot] = 0;
+            slot_index[code]      = kMoeCacheNoSlot;
+        }
+        expert_ptr[code]         = static_cast<std::uint64_t>(word(MoeResidencyEntryWord::Expert));
+        host_ptr[code]           = static_cast<std::uint64_t>(word(MoeResidencyEntryWord::Host));
+        const std::int64_t flags = word(MoeResidencyEntryWord::Bits);
+        // Returns the word before the update: other entries' threads update the same words, so
+        // the pre-commit bit is read only through this atomic.
+        const auto assign = [&](std::uint32_t* bits, std::int64_t flag) {
+            return (flags & flag) != 0 ? atomicOr(bits + word_index, bit)
+                                       : atomicAnd(bits + word_index, ~bit);
+        };
+        assign(local, kMoeResidencyLocal);
+        assign(eligible, kMoeResidencyEligible);
+        const bool was_mirror = (assign(domain, kMoeResidencyMirror) & bit) != 0;
+        if (slot >= 0 && was_mirror) { atomicSub(activity + kMoeMirrorSlots, 1); }
+    }
 }
 
 __device__ __forceinline__ bool is_routed(const AdmitShared& shared, int expert) {
@@ -895,18 +959,22 @@ void moe_expert_cache_refill_select_launch(
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr, std::int32_t* slot_index,
+void moe_expert_cache_refill_publish_launch(std::uint64_t* expert_ptr,
+                                            const std::uint64_t* host_ptr, std::int32_t* slot_index,
                                             MoeExpertSlotPoolArgs pool, std::int32_t* state,
+                                            const std::uint64_t* source, MoeMirrorStateArgs mirrors,
                                             cudaStream_t stream) {
-    moe_expert_cache_refill_publish_kernel<<<1, 1, 0, stream>>>(expert_ptr, slot_index, pool,
-                                                                state);
+    moe_expert_cache_refill_publish_kernel<<<1, 1, 0, stream>>>(expert_ptr, host_ptr, slot_index,
+                                                                pool, state, source, mirrors);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_expert_cache_refill_release_mirror_launch(MoeExpertSlotPoolArgs pool, std::int32_t* state,
+                                                   const std::uint64_t* source,
                                                    MoeMirrorStateArgs mirrors,
                                                    cudaStream_t stream) {
-    moe_expert_cache_refill_release_mirror_kernel<<<1, 1, 0, stream>>>(pool, state, mirrors);
+    moe_expert_cache_refill_release_mirror_kernel<<<1, 1, 0, stream>>>(pool, state, source,
+                                                                       mirrors);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -929,6 +997,19 @@ void moe_expert_cache_defer_launch(const std::uint64_t* fill_ptr, const std::uin
 void moe_expert_cache_commit_launch(std::uint64_t* expert_ptr, std::uint64_t* fill_ptr,
                                     std::int32_t layer, cudaStream_t stream) {
     moe_expert_cache_commit_kernel<<<1, kCommitThreads, 0, stream>>>(expert_ptr, fill_ptr, layer);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_expert_residency_commit_launch(std::uint64_t* expert_ptr, std::uint64_t* host_ptr,
+                                        std::int32_t* slot_index,
+                                        const MoeExpertSlotPoolArgs (&pools)[2],
+                                        std::uint32_t* domain, std::int32_t* activity,
+                                        std::uint32_t* local, std::uint32_t* eligible,
+                                        const std::int64_t* entries, std::int32_t count,
+                                        std::int32_t* error, cudaStream_t stream) {
+    moe_expert_residency_commit_kernel<<<1, kResidencyThreads, 0, stream>>>(
+        expert_ptr, host_ptr, slot_index, pools[0], pools[1], domain, activity, local, eligible,
+        entries, count, error);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,0 +1,268 @@
+// The adaptive-residency policy (runtime/expert_movement_policy.h) against an independent naive
+// oracle and hand-computed cases: the prior's scale, volume decay (exact powers of two), the
+// startup fixed point (a placement ranked by the prior plans nothing), random placements and
+// rates whose plans must equal the oracle's exactly (queues, order and gains) with busy records,
+// guarded records and a closed gate, and parameter validation.
+
+#include "runtime/expert_movement_policy.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+using namespace ninfer;
+using namespace ninfer::targets::qwen3_8_flash_next;
+using ops::MoeExpertCodec;
+
+constexpr std::int32_t kRecords = 2 * ops::kMoeExperts;
+
+void check(bool ok, const std::string& message) {
+    if (!ok) { throw std::runtime_error(message); }
+}
+
+constexpr std::size_t at(ExpertLocation location) { return static_cast<std::size_t>(location); }
+
+// A directory placing record `code` at locations[code], with no slack.
+ExpertDirectory make_directory(const std::vector<MoeExpertCodec>& codecs,
+                               const std::vector<ExpertLocation>& locations) {
+    ExpertDirectory::Pools pools;
+    static std::vector<std::byte> host(kRecords);
+    for (std::int32_t code = 0; code < kRecords; ++code) {
+        const auto c = static_cast<std::size_t>(code);
+        auto& pool   = pools[at(locations[c])][static_cast<std::size_t>(codecs[c])];
+        ExpertSlot slot{.address = (c + 1) * 256, .record = code};
+        if (locations[c] == ExpertLocation::Ram) { slot.host = &host[c]; }
+        pool.push_back(slot);
+    }
+    return ExpertDirectory(codecs, std::move(pools));
+}
+
+// The oracle: for each codec and pair, repeatedly take the hottest remaining lo record and the
+// coldest remaining hi record by linear scans, stop at the first failing pair; then accept
+// candidates by repeated argmax of the (gain, -up, -down) key.
+ExpertMovementPlan oracle(const ExpertMovementParams& params, const std::vector<double>& rate,
+                          const std::vector<MoeExpertCodec>& codecs,
+                          const std::vector<ExpertLocation>& locations,
+                          const std::vector<bool>& excluded, bool gate_open) {
+    struct Pair {
+        ExpertLocation hi, lo;
+        ExpertExchangeKind kind;
+    };
+
+    const Pair pairs[] = {
+        {ExpertLocation::Primary, ExpertLocation::Ram, ExpertExchangeKind::PrimaryRam},
+        {ExpertLocation::Helper, ExpertLocation::Ram, ExpertExchangeKind::HelperRam},
+        {ExpertLocation::Primary, ExpertLocation::Helper, ExpertExchangeKind::PrimaryHelper}};
+    std::vector<ExpertExchange> candidates;
+    for (int codec = 0; codec < 2; ++codec) {
+        for (const Pair& pair : pairs) {
+            if (pair.kind == ExpertExchangeKind::PrimaryHelper && !gate_open) { continue; }
+            std::vector<bool> used(kRecords, false);
+            for (;;) {
+                int hot = -1, cold = -1;
+                for (int code = 0; code < kRecords; ++code) {
+                    const auto c = static_cast<std::size_t>(code);
+                    if (excluded[c] || used[c] || static_cast<int>(codecs[c]) != codec) {
+                        continue;
+                    }
+                    if (locations[c] == pair.lo &&
+                        (hot < 0 || rate[c] > rate[static_cast<std::size_t>(hot)])) {
+                        hot = code;
+                    }
+                    if (locations[c] == pair.hi &&
+                        (cold < 0 || rate[c] <= rate[static_cast<std::size_t>(cold)])) {
+                        cold = code;
+                    }
+                }
+                if (hot < 0 || cold < 0) { break; }
+                const double up   = rate[static_cast<std::size_t>(hot)];
+                const double down = rate[static_cast<std::size_t>(cold)];
+                if (!(up > down && up >= params.hysteresis * down + params.margin_lookups)) {
+                    break;
+                }
+                used[static_cast<std::size_t>(hot)]  = true;
+                used[static_cast<std::size_t>(cold)] = true;
+                candidates.push_back(
+                    {pair.kind, hot, cold,
+                     (up - down) * (params.cost_us[at(pair.lo)] - params.cost_us[at(pair.hi)])});
+            }
+        }
+    }
+    ExpertMovementPlan plan;
+    std::vector<bool> taken(kRecords, false), spent(candidates.size(), false);
+    for (std::size_t round = 0; round < candidates.size(); ++round) {
+        std::size_t best = candidates.size();
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (spent[i]) { continue; }
+            const auto key = [&](std::size_t j) {
+                return std::tuple(candidates[j].gain, -candidates[j].up, -candidates[j].down);
+            };
+            if (best == candidates.size() || key(i) > key(best)) { best = i; }
+        }
+        spent[best]                    = true;
+        const ExpertExchange& exchange = candidates[best];
+        auto& queue = exchange.kind == ExpertExchangeKind::PrimaryRam ? plan.gen5 : plan.x4;
+        if (taken[static_cast<std::size_t>(exchange.up)] ||
+            taken[static_cast<std::size_t>(exchange.down)] ||
+            queue.size() >= static_cast<std::size_t>(params.epoch_exchanges)) {
+            continue;
+        }
+        taken[static_cast<std::size_t>(exchange.up)]   = true;
+        taken[static_cast<std::size_t>(exchange.down)] = true;
+        queue.push_back(exchange);
+    }
+    return plan;
+}
+
+void check_prior_and_decay() {
+    ExpertMovementParams params;
+    params.half_life_lookups = 1024.0;
+    std::vector<std::uint64_t> prior(kRecords, 0);
+    prior[3] = 3;
+    prior[7] = 1;
+    ExpertMovementPolicy policy(params, prior);
+    check(policy.rate(3) == 768.0 && policy.rate(7) == 256.0 && policy.rate(0) == 0.0, "prior");
+    std::vector<std::int64_t> counts(kRecords, 0);
+    counts[0] = 1024; // one half-life of volume in total
+    policy.observe(counts);
+    check(policy.rate(3) == 384.0 && policy.rate(7) == 128.0 && policy.rate(0) == 1024.0, "decay");
+    check(policy.volume() == 1024.0, "volume");
+    counts.assign(kRecords, 0);
+    counts[1] = 2048;
+    policy.observe(counts);
+    check(policy.rate(3) == 96.0 && policy.rate(0) == 256.0 && policy.rate(1) == 2048.0,
+          "two half-lives");
+}
+
+void check_fixed_point(std::mt19937& rng) {
+    std::vector<std::uint64_t> prior(kRecords);
+    std::vector<MoeExpertCodec> codecs(kRecords);
+    for (std::int32_t code = 0; code < kRecords; ++code) {
+        prior[static_cast<std::size_t>(code)] = std::uniform_int_distribution<int>(0, 50)(rng);
+        codecs[static_cast<std::size_t>(code)] =
+            code % 9 == 0 ? MoeExpertCodec::Nvfp4G16 : MoeExpertCodec::F3G32;
+    }
+    // The planner's rule: per codec, ranked by count with ties to the lower code: P then H.
+    std::vector<ExpertLocation> locations(kRecords, ExpertLocation::Ram);
+    for (int codec = 0; codec < 2; ++codec) {
+        std::vector<std::int32_t> order;
+        for (std::int32_t code = 0; code < kRecords; ++code) {
+            if (static_cast<int>(codecs[static_cast<std::size_t>(code)]) == codec) {
+                order.push_back(code);
+            }
+        }
+        std::ranges::stable_sort(order, [&](std::int32_t a, std::int32_t b) {
+            return prior[static_cast<std::size_t>(a)] > prior[static_cast<std::size_t>(b)];
+        });
+        for (std::size_t rank = 0; rank < order.size(); ++rank) {
+            locations[static_cast<std::size_t>(order[rank])] =
+                rank < order.size() / 4   ? ExpertLocation::Primary
+                : rank < order.size() / 2 ? ExpertLocation::Helper
+                                          : ExpertLocation::Ram;
+        }
+    }
+    const ExpertDirectory directory = make_directory(codecs, locations);
+    const ExpertMovementPolicy policy(ExpertMovementParams{}, prior);
+    const ExpertMovementPlan plan = policy.plan(directory, true);
+    check(plan.gen5.empty() && plan.x4.empty(), "the startup placement must be a fixed point");
+}
+
+void check_random(std::mt19937& rng, int trial) {
+    ExpertMovementParams params;
+    params.half_life_lookups = 4096.0;
+    params.guard_lookups     = 1000.0;
+    params.margin_lookups    = static_cast<double>(trial % 3) * 4.0;
+    params.hysteresis        = 1.0 + 0.125 * (trial % 4);
+    params.epoch_exchanges   = trial % 5 == 0 ? 3 : 64;
+    std::vector<MoeExpertCodec> codecs(kRecords);
+    std::vector<ExpertLocation> locations(kRecords);
+    std::vector<std::uint64_t> prior(kRecords);
+    for (std::size_t c = 0; c < static_cast<std::size_t>(kRecords); ++c) {
+        codecs[c]    = std::uniform_int_distribution<int>(0, 7)(rng) == 0 ? MoeExpertCodec::Nvfp4G16
+                                                                          : MoeExpertCodec::F3G32;
+        locations[c] = static_cast<ExpertLocation>(std::uniform_int_distribution<int>(0, 2)(rng));
+        prior[c]     = std::uniform_int_distribution<int>(0, 200)(rng);
+    }
+    ExpertDirectory directory = make_directory(codecs, locations);
+    ExpertMovementPolicy policy(params, prior);
+    std::vector<std::int64_t> counts(kRecords);
+    for (auto& count : counts) {
+        count = std::uniform_int_distribution<int>(0, 3)(rng) == 0 ? 40 : 0;
+    }
+    policy.observe(counts);
+    // Guard a few records, then move the volume on by less than the guard for half of them.
+    std::vector<bool> excluded(kRecords, false);
+    for (int i = 0; i < 40; ++i) {
+        const auto code = std::uniform_int_distribution<std::int32_t>(0, kRecords - 1)(rng);
+        policy.note_moved(code);
+        excluded[static_cast<std::size_t>(code)] = true;
+    }
+    for (int i = 0; i < 30; ++i) {
+        const auto code = std::uniform_int_distribution<std::int32_t>(0, kRecords - 1)(rng);
+        directory.set_busy(code, true);
+        excluded[static_cast<std::size_t>(code)] = true;
+    }
+    std::vector<double> rate(kRecords);
+    for (std::int32_t code = 0; code < kRecords; ++code) {
+        rate[static_cast<std::size_t>(code)] = policy.rate(code);
+    }
+    for (const bool gate : {true, false}) {
+        const ExpertMovementPlan got  = policy.plan(directory, gate);
+        const ExpertMovementPlan want = oracle(params, rate, codecs, locations, excluded, gate);
+        check(got.gen5 == want.gen5 && got.x4 == want.x4, "trial " + std::to_string(trial) +
+                                                              (gate ? " open" : " closed") +
+                                                              ": the plan differs from the oracle");
+        check(gate || std::ranges::none_of(got.x4,
+                                           [](const ExpertExchange& x) {
+                                               return x.kind == ExpertExchangeKind::PrimaryHelper;
+                                           }),
+              "a closed gate must plan no P <-> H exchange");
+        check(got.gen5.size() + got.x4.size() > 0 || trial % 4 == 3, "a random plan is empty");
+    }
+}
+
+void check_validation() {
+    const auto refused = [](auto mutate) {
+        ExpertMovementParams params;
+        mutate(params);
+        try {
+            params.validate();
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(refused([](ExpertMovementParams& p) { p.half_life_lookups = 0; }), "half-life");
+    check(refused([](ExpertMovementParams& p) { p.hysteresis = 0.5; }), "hysteresis");
+    check(refused([](ExpertMovementParams& p) { p.x4_in_flight = 0; }), "in flight");
+    check(refused([](ExpertMovementParams& p) {
+              p.half_life_lookups = std::numeric_limits<double>::infinity();
+          }),
+          "infinite half-life");
+    check(refused([](ExpertMovementParams& p) { p.cost_us = {5, 4, 42}; }), "costs");
+    ExpertMovementParams{}.validate();
+}
+
+} // namespace
+
+int main() {
+    try {
+        std::mt19937 rng(17);
+        check_validation();
+        check_prior_and_decay();
+        for (int i = 0; i < 4; ++i) { check_fixed_point(rng); }
+        for (int trial = 0; trial < 24; ++trial) { check_random(rng, trial); }
+        std::cout << "expert movement policy: ok\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}

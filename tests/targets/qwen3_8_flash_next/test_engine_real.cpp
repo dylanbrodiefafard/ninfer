@@ -51,6 +51,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1837,6 +1838,172 @@ void engine_suite(const Inputs& inputs) {
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// --helper-residency / --helper-residency-policy -------------------------------------------------
+//
+// Adaptive residency (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md §17.6, tests 5 and
+// 7) on a two-lane helper Program with a real host tail. Freed slots are poisoned (0xFF bytes, a
+// non-finite value in every codec's scale), so a reader the fences missed produces non-finite
+// logits; every decode round's logits must stay finite. The scripted mode requests exchanges of
+// every kind for both codecs, including records held in flex slots as tail copies and mirrors and
+// a second request for a record already moving (refused), decodes until every accepted exchange
+// completed, and verifies the device tables against the directory and the moved records' bytes
+// at their new locations after every idle boundary; the policy mode lets aggressive parameters
+// plan exchanges from live counts. Both finish with a full sweep of every record's bytes.
+void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted) {
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::ProgramOptions options;
+    options.ngram_table        = inputs.ngram_table;
+    options.context_tokens     = 32768;
+    options.kv_capacity_tokens = 4 * 32768;
+    // Eight lanes (two run) size the helper's non-record reserve as in serving: with a 5 GiB
+    // primary cache the bank takes all the R9700 memory the reserve leaves, and the two-lane
+    // reserve is too small for the HIP runtime beside a full bank.
+    options.lanes                    = 8;
+    options.expert_helper_pci        = ninfer::normalize_helper_pci(pci);
+    options.expert_cache_bytes       = std::size_t{5} << 30;
+    options.expert_residency         = fn::ExpertResidencyMode::Adaptive;
+    fn::ExpertMovementParams& params = options.expert_movement;
+    params.poison_freed              = true;
+    params.gen5_starts               = 8;
+    params.gen5_in_flight            = 8;
+    params.x4_starts                 = 8;
+    params.x4_in_flight              = scripted ? 4 : 1;
+    if (scripted) {
+        params.epoch_rounds = 1 << 30; // the policy never plans: only scripted exchanges run
+    } else {
+        params.epoch_rounds      = 4;
+        params.half_life_lookups = 1 << 16;
+        params.guard_lookups     = 1 << 12;
+        params.hysteresis        = 1.0;
+        params.margin_lookups    = 1.0;
+        params.criticality_gate  = false;
+    }
+    fn::Program program(model, options, device);
+    fn::ExpertMovement& movement         = *program.expert_movement();
+    const fn::ExpertDirectory& directory = *program.experts().directory();
+    const auto swept                     = program.verify_expert_residency({});
+    require(swept == directory.records(), "the startup sweep must compare every record");
+
+    // Flex slots start with warm mirrors only; tail copies arrive by refill during decode, so the
+    // scripted exchanges are requested after kWarmRounds rounds, from the flex state then.
+    constexpr int kWarmRounds = 64;
+    std::vector<std::int32_t> slot_index(static_cast<std::size_t>(directory.records()));
+    // A record of `codec` at `location`, preferring one held in a flex slot when `held`.
+    std::vector<bool> taken(slot_index.size(), false);
+    // Picks of flex-held records: tail copies in RAM and mirrors in H (the N1 pre-state paths).
+    std::array<std::int32_t, 2> held_picks{};
+    const auto pick = [&](fn::ExpertLocation location, ninfer::ops::MoeExpertCodec codec,
+                          bool held) -> std::int32_t {
+        for (const bool want_held : {held, !held}) {
+            for (std::int32_t code = 0; code < directory.records(); ++code) {
+                const auto at = static_cast<std::size_t>(code);
+                if (!taken[at] && directory.location(code) == location &&
+                    directory.codec(code) == codec && (slot_index[at] >= 0) == want_held) {
+                    taken[at] = true;
+                    if (want_held && location != fn::ExpertLocation::Primary) {
+                        ++held_picks[location == fn::ExpertLocation::Ram ? 0 : 1];
+                    }
+                    return code;
+                }
+            }
+        }
+        return -1;
+    };
+    std::vector<std::int32_t> moved;
+    std::int64_t requested = 0;
+    const auto script      = [&] {
+        device.synchronize_all();
+        CUDA_CHECK(cudaMemcpy(slot_index.data(), program.experts().cache().slot_index.data,
+                              slot_index.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+        using Kind = fn::ExpertExchangeKind;
+        using fn::ExpertLocation;
+        for (const auto codec :
+             {ninfer::ops::MoeExpertCodec::F3G32, ninfer::ops::MoeExpertCodec::Nvfp4G16}) {
+            const bool f3 = codec == ninfer::ops::MoeExpertCodec::F3G32;
+            const std::array<std::tuple<Kind, ExpertLocation, ExpertLocation>, 3> kinds{
+                std::tuple{Kind::PrimaryRam, ExpertLocation::Ram, ExpertLocation::Primary},
+                std::tuple{Kind::HelperRam, ExpertLocation::Ram, ExpertLocation::Helper},
+                std::tuple{Kind::PrimaryHelper, ExpertLocation::Helper, ExpertLocation::Primary}};
+            for (const auto& [kind, up_at, down_at] : kinds) {
+                // F3 records held in flex slots: a tail copy moving up, a mirror moving down or up.
+                const std::int32_t up   = pick(up_at, codec, f3);
+                const std::int32_t down = pick(down_at, codec, f3 && kind == Kind::HelperRam);
+                if (up < 0 || down < 0) { continue; }
+                movement.request({.kind = kind, .up = up, .down = down});
+                moved.push_back(up);
+                moved.push_back(down);
+                ++requested;
+            }
+        }
+        // A second exchange of an already requested record must be refused when it comes up:
+        // the first exchange of `again` is ahead of it in the same FIFO queue and holds it busy
+        // or has already moved it out of RAM.
+        const std::int32_t again = moved.front();
+        const std::int32_t other = pick(fn::ExpertLocation::Primary, directory.codec(again), false);
+        require(directory.location(again) == fn::ExpertLocation::Ram && other >= 0,
+                "the repeated exchange needs a RAM record and a free P record");
+        movement.request({.kind = fn::ExpertExchangeKind::PrimaryRam, .up = again, .down = other});
+        require(requested == 6, "the placement lacks records for the scripted exchanges");
+        require(held_picks[0] > 0 && held_picks[1] > 0,
+                "the scripted exchanges must move a flex-held tail copy and a mirror");
+    };
+
+    const Tokens prompt = prompt_tokens(256, 17);
+    const auto first    = program.open_lane(4096, fn::LaneSampling{}).value();
+    const auto second   = program.open_lane(4096, fn::LaneSampling{}).value();
+    const auto a        = program.prefill_step(first, prompt);
+    const auto b        = program.prefill_step(second, prompt_tokens(300, 23));
+    require(a.complete && b.complete, "residency prefill did not settle");
+    std::array<ninfer::TokenId, 2> tokens{a.next_token, b.next_token};
+    const std::array lanes{first, second};
+    std::vector<std::uint16_t> logits(fn::kTokenDomain);
+    std::int32_t verified = 0;
+    const int rounds      = scripted ? 600 : 1500;
+    for (int step = 0; step < rounds; ++step) {
+        if (scripted && step == kWarmRounds) { script(); }
+        static_cast<void>(program.service_expert_refill(true));
+        if (movement.idle() && !moved.empty()) {
+            verified += program.verify_expert_residency(moved);
+        }
+        std::array<ninfer::TokenId, 2> next{};
+        program.decode(lanes, tokens, next);
+        tokens = next;
+        for (const auto lane : lanes) {
+            const auto tensor = program.state().tail_logits(lane);
+            CUDA_CHECK(cudaMemcpy(logits.data(), tensor.data, logits.size() * sizeof(std::uint16_t),
+                                  cudaMemcpyDeviceToHost));
+            require(std::ranges::none_of(logits,
+                                         [](std::uint16_t v) { return (v & 0x7F80U) == 0x7F80U; }),
+                    "a decode round after a move produced non-finite logits");
+        }
+        const auto& stats       = movement.stats();
+        const std::int64_t done = stats.completed[0] + stats.completed[1] + stats.completed[2];
+        if (scripted && step > kWarmRounds && done == requested && movement.idle()) { break; }
+    }
+    while (!movement.idle()) {
+        static_cast<void>(program.service_expert_refill(true));
+        device.synchronize_all();
+    }
+    const auto& stats       = movement.stats();
+    const std::int64_t done = stats.completed[0] + stats.completed[1] + stats.completed[2];
+    if (scripted) {
+        require(done == requested && stats.dropped == 1,
+                "every scripted exchange must complete and the repeated one be refused");
+    } else {
+        require(stats.epochs > 0 && done > 0, "the policy planned no exchange");
+    }
+    const auto final_sweep = program.verify_expert_residency({});
+    program.close_lane(first);
+    program.close_lane(second);
+    std::cout << "helper residency (" << (scripted ? "scripted" : "policy") << "): " << done
+              << " exchanges (P-RAM " << stats.completed[0] << ", H-RAM " << stats.completed[1]
+              << ", P-H " << stats.completed[2] << "), " << stats.commits << " commits, "
+              << stats.epochs << " epochs, " << verified << " boundary checks, " << final_sweep
+              << " records swept\n";
+}
+
 // A real startup and controlled refill: every warm mirror equals its bank record; then seed one
 // live frequency after KV has evicted every warm mirror, so copy timing cannot change the
 // identity of the selected bank record, and check the refilled bytes against the bank. Finally
@@ -2095,6 +2262,15 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (mode == "--helper-residency" || mode == "--helper-residency-policy") {
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_residency(inputs, pci, mode == "--helper-residency");
+            return 0;
+        }
         if (mode == "--helper-mirrors") {
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {

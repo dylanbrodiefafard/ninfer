@@ -343,6 +343,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.expert_route_profile_path = options_.expert_route_profile_path;
     engine_options.speculation_log_path      = options_.speculation_log_path;
     engine_options.expert_helper_pci         = options_.expert_helper_pci;
+    engine_options.expert_residency          = options_.expert_residency;
     engine_options.qsa_select_budget         = options_.qsa_select_budget;
     engine_options.expert_prefill_activation = options_.expert_prefill_activation;
     engine_options.load_progress             = std::move(load_progress);

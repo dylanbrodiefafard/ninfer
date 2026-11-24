@@ -123,6 +123,12 @@ void reject_flash_next_options(const EngineOptions& options, std::string_view ta
                                     "DFlash2, not to target '" +
                                     std::string(target_key) + "'");
     }
+    if (options.expert_residency.mode != ExpertResidency::Static ||
+        options.expert_residency.tuned()) {
+        throw std::invalid_argument("--expert-residency applies only to qwen3.8-flash-next, not "
+                                    "to target '" +
+                                    std::string(target_key) + "'");
+    }
     if (!options.ngram_table_path.empty() || options.qsa_select_budget.has_value() ||
         options.expert_prefill_activation.has_value()) {
         throw std::invalid_argument(

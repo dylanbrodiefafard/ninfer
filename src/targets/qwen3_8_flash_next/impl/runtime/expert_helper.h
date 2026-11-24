@@ -11,6 +11,11 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
+
+namespace ninfer {
+class HipHostRegistration;
+}
 
 namespace ninfer::targets::qwen3_8_flash_next {
 class LoadedModel;
@@ -70,12 +75,6 @@ struct ExpertHelperCudaView {
     std::int32_t* round_ids;
     float* round_weights;
     float* round_shared_scale;
-    // Layer-major U32[48,16] device bitsets. local_eligibility is P union T, the routes the 5090
-    // always computes; admission_eligibility is the F3 records of T, the only records its cache
-    // admits or stages (every P record is pinned, every NVFP4 record of T stays mapped). The
-    // mirror domain, the F3 records of H, belongs to the cache (ExpertResidency::mirror_state).
-    const std::uint32_t* local_eligibility;
-    const std::uint32_t* admission_eligibility;
     // I32 [kExpertSideClasses]: the startup side table's words (ExpertSideTable::words), written
     // once before any graph is captured; each round's partitions read the word of its class.
     const std::int32_t* mirror_sides;
@@ -130,8 +129,9 @@ public:
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
                                              const ExpertSlotPlan& fixed_primary) const;
     // Called once, after capture and before uploading any records.
+    // With movement the x4 copy stream exists even without mirrors (adaptive residency).
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-               std::size_t primary_flex_slots);
+               std::size_t primary_flex_slots, bool movement = false);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
@@ -141,8 +141,7 @@ public:
     // and second halves of pipelined rounds of up to split_tokens in [0, kExpertMailboxMaxTokens]
     // columns (0: no pipelined round, no split ring). Only the split ring needs the round-wide
     // routed-id panel of max_tokens columns the second half admits from. The total also includes
-    // the two layer-major eligibility masks, the side table and the prefill panels for requests of
-    // prefill_tokens.
+    // the side table and the prefill panels for requests of prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
                                                        std::uint32_t split_tokens,
                                                        std::uint32_t prefill_tokens);
@@ -155,6 +154,18 @@ public:
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
     [[nodiscard]] const ExpertSlotPlan& primary_plan() const noexcept;
     [[nodiscard]] const ExpertHelperPlacement& placement() const noexcept;
+    // The R9700 device address of every record's bank slot, layer-major [48 * 512], 0 for a record
+    // the startup placement does not give the helper: the H slots of the residency directory.
+    // Requires place.
+    [[nodiscard]] std::vector<std::uint64_t> bank_addresses() const;
+    // Qualification only: the bank table the rounds read (address | codec, or 0), layer-major
+    // [48 * 512], copied after the execution stream's queued work.
+    [[nodiscard]] std::vector<std::uint64_t> bank_table() const;
+    // Registers CUDA-owned pinned host memory with the helper's HIP device, so bank copies can
+    // read and write it by DMA. The registration must die before the memory and after the last
+    // bank copy touching it completed; HipError on failure.
+    [[nodiscard]] std::unique_ptr<HipHostRegistration>
+    register_host(std::span<std::byte> memory) const;
     [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;
     [[nodiscard]] ExpertHelperMemory memory() const noexcept;
     // The split this Program's policy selects for a round of `rows` rows of `width` columns.
@@ -167,22 +178,46 @@ public:
     // every helper-owned record was queued.
     void upload_record(std::int32_t index, std::span<const std::byte> bytes);
     void finish_upload();
-    // Mirror readback: begin queues the D2H of one immutable F3 bank record (index in the mirror
-    // domain, std::logic_error otherwise) on a HIP copy stream of its own into one
-    // 1,996,800-byte host buffer pinned by both runtimes. It never waits for the mailbox stream
+    // Mirror readback: begin queues the D2H of the F3 record in the bank slot at bank_address (an
+    // address bank_addresses or the residency directory names; std::logic_error for an address
+    // outside the bank) on the helper's x4 copy stream into one 1,996,800-byte host buffer pinned
+    // by both runtimes. It never waits for the mailbox stream
     // and the mailbox never waits for it. With no active readback or CUDA consumer of the
     // staging, begin polls any abandoned readback first. It returns false if that readback is
     // still draining, otherwise it queues a D2H with a fresh 30 s deadline and returns true.
     // mirror_readback retires the active copy and returns its staging on completion, or null
     // if a poll finds it unfinished. HIP errors and unfinished copies at expiry raise HipError
     // and poison the helper (check_failure throws from then on).
-    [[nodiscard]] bool begin_mirror_readback(std::int32_t index);
+    [[nodiscard]] bool begin_mirror_readback(std::uint64_t bank_address);
     [[nodiscard]] const void* mirror_readback(MirrorReadback mode);
     // Drop the active readback's consumer (after begin, before any CUDA H2D). The copy retains
     // the staging and its deadline until settle_mirror_drain observes completion. Returns from
     // abandon without a HIP call; settle returns false only if the abandoned copy is still busy.
     void abandon_mirror_readback() noexcept;
     [[nodiscard]] bool settle_mirror_drain(MirrorReadback mode);
+    // Adaptive residency's bank copies (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md
+    // §17.3), FIFO on the x4 copy stream with the mirror readbacks, so a copy into a bank slot
+    // follows every earlier read of it. begin_bank_copy queues one record copy of `bytes` between
+    // the bank slot at bank_address and `host` (memory the caller registered with HIP and keeps
+    // alive until the copy completes) and returns its id; it never waits. bank_copy_done polls
+    // the copy: a ToHost copy is retired when it reports done, a ToBank copy when
+    // write_bank_entry consumes it. HIP errors and copies unfinished at their 30 s deadline raise
+    // HipError and poison the helper. Requires place and a copy stream (placement with movement
+    // or mirrors); invalid ids or addresses throw std::logic_error.
+    enum class BankCopy : std::uint8_t { ToHost, ToBank };
+    [[nodiscard]] std::uint64_t begin_bank_copy(BankCopy direction, std::uint64_t bank_address,
+                                                void* host, std::size_t bytes);
+    [[nodiscard]] bool bank_copy_done(std::uint64_t id);
+    // Queues on the execution stream, before the next round, the bank-table entry of `code`:
+    // entry is bank address | codec for a record moved into the bank, 0 for one moved out. With
+    // a nonzero `after` (a completed ToBank copy) the stream first waits on that copy's event, so
+    // the round that reads the entry observes the copied bytes; the copy is then retired.
+    void write_bank_entry(std::int32_t code, std::uint64_t entry, std::uint64_t after);
+    // x4 copies not yet retired, a pending or draining mirror readback included.
+    [[nodiscard]] std::int32_t bulk_copies_in_flight() const noexcept;
+    // Teardown: waits for every queued x4 copy until its deadline. False when any failed or
+    // expired: the caller must then keep the host memory those copies use. Never throws.
+    [[nodiscard]] bool drain_bulk_copies() noexcept;
     // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
     // layer programs, or 96 for a pipelined round: each layer's first half, then its second)
     // before CUDA A; a Halves split must be one round_split selects. finish joins both streams and

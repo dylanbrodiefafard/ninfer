@@ -101,8 +101,8 @@ private:
     int device_ = -1;
 };
 
-// Explicit HIP registration of CUDA-owned mapped memory. Must die before its CUDA owner and
-// only after all HIP users have completed. Does not register the expert host store.
+// Explicit HIP registration of CUDA-owned mapped memory on the current HIP device. Must die before
+// its CUDA owner and only after all HIP users have completed.
 class HipHostRegistration {
 public:
     HipHostRegistration(void* host, std::size_t bytes);

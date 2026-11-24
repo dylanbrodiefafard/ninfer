@@ -4,6 +4,8 @@
 add_library(ninfer_qwen3_8_flash_next STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/ngram_table.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_residency.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_directory.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_movement_policy.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/binder.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/expert_record_source.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
@@ -33,7 +35,8 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_sources(ninfer_qwen3_8_flash_next PRIVATE
     impl/runtime/expert_helper.cpp
     impl/runtime/expert_helper_placement.cpp
-    impl/runtime/expert_helper_upload.cpp)
+    impl/runtime/expert_helper_upload.cpp
+    impl/runtime/expert_movement.cpp)
   # Every includer of Program/Forward must see the same optional member layout.
   target_compile_definitions(ninfer_qwen3_8_flash_next PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_link_libraries(ninfer_qwen3_8_flash_next PRIVATE ninfer_flash_next_helper_hip)
