@@ -13,6 +13,10 @@ inline constexpr std::size_t kHelperUploadStagingBytes = std::size_t{16} << 20;
 
 enum class ExpertPlacementTier : std::uint8_t { Primary, Helper, Tail };
 
+// The order in which the R9700 bank admits the complement of P: by count / record_bytes, or with
+// every NVFP4 record ahead of every F3 record (plan_expert_helper).
+enum class ExpertBankOrder : std::uint8_t { Ratio, Nvfp4First };
+
 struct ExpertHelperPlacement {
     // Layer-major U32[48,16] bitsets, bit e%32 of word e/32: primary_mask marks P and
     // local_eligibility marks P union T, that is everything outside H, and admission_mask marks the
@@ -35,7 +39,8 @@ struct ExpertHelperPlacement {
     std::array<std::array<std::int32_t, 2>, 48> layer_counts{};
     std::size_t budget_bytes    = 0;
     std::uint64_t helper_routes = 0, total_routes = 0;
-    bool full_coverage = false; // T is empty: P and H hold every record
+    bool full_coverage         = false;                  // T is empty: P and H hold every record
+    ExpertBankOrder bank_order = ExpertBankOrder::Ratio; // the order H was admitted in
     [[nodiscard]] ExpertPlacementTier tier(std::size_t index) const;
     [[nodiscard]] bool helper_owns(std::size_t index) const;
     // Checks the invariant every consumer of the tiers rests on, for the codec map the placement
@@ -48,17 +53,20 @@ struct ExpertHelperPlacement {
 
 // Exact three-tier static placement from fixed (never flex) capacity. Counts and codecs are
 // [48,512]. P: each codec's global hottest `fixed` pairs, including zeros, ties by lower
-// layer-major index. H: the complement of P, whole if it fits the budget, otherwise admitted by
-// decreasing count/record_bytes (ties lower index), skipping records that do not fit. T: every
-// other record; the F3 records of T form the admission mask and those of H the mirror mask. Ratios
-// use widened integer products.
+// layer-major index. H: the complement of P, whole if it fits the budget, otherwise admitted in
+// bank order, skipping records that do not fit. The bank order puts every NVFP4 record of the
+// complement ahead of every F3 record, each codec by decreasing count/record_bytes (ties lower
+// index), as long as the F3 records it leaves outside H number at most flex_f3_slots, the 5090's
+// F3 flex slots; otherwise it is decreasing count/record_bytes over both codecs. An NVFP4 record
+// of T is read from mapped host memory on every lookup, an F3 record of T is cached by the flex
+// slots. T: every other record; the F3 records of T form the admission mask and those of H the
+// mirror mask. Ratios use widened integer products.
 // free_bytes is the helper's free VRAM before non-record allocations; reserve_bytes covers those
 // allocations and headroom. Invalid shapes, codecs or capacities throw.
-[[nodiscard]] ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
-                                                       std::span<const std::uint64_t> counts,
-                                                       std::array<std::int32_t, 2> fixed,
-                                                       std::size_t free_bytes,
-                                                       std::size_t reserve_bytes);
+[[nodiscard]] ExpertHelperPlacement
+plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
+                   std::span<const std::uint64_t> counts, std::array<std::int32_t, 2> fixed,
+                   std::size_t free_bytes, std::size_t reserve_bytes, std::size_t flex_f3_slots);
 
 // Position-sensitive modular U64 checksum of an exact immutable record span, matching the raw
 // HIP checksum kernel. Host loads use memcpy, not potentially unaligned typed dereferences.

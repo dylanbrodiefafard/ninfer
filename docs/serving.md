@@ -978,7 +978,8 @@ With `--expert-residency adaptive` each file also holds a `movement` object: `mo
 `mapped`, its completed `exchanges` and `gate_open`), and `locations[48][512]` (0 = 5090, 1 =
 helper, 2 = host RAM). `tools/parity/qwen3_8_flash_next/movement_replay.py --snapshots` replays the
 policy over such a series and sets the measured serving shares beside the static placement's on
-the same counts.
+the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the server's
+`expert-helper tiers` line, which the startup placement's bank order depends on.
 
 `--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
 text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch

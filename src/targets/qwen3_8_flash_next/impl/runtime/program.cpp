@@ -253,12 +253,12 @@ std::size_t tail_store_mapping_bytes(const LoadedModel& model,
 // until that reserve covers its own plan's tail. The reserve strictly grows, in whole 2 MiB units,
 // so the passes end: with a covered plan, or with StartupMemoryError once the reserve no longer
 // fits free_bytes. An explicit budget keeps its plan and is checked against the covered reserve.
+// The helper plans with primary_flex_slots, the 5090's F3 flex slots, as place() later does.
 // Returns the plan and the tail mapping its reserve holds.
-std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel& model,
-                                                               const ProgramOptions& options,
-                                                               const ExpertHelper& helper,
-                                                               std::size_t free_bytes,
-                                                               std::size_t caller_mapping_bytes) {
+std::pair<ExpertSlotPlan, std::size_t>
+plan_helper_fixed_slots(const LoadedModel& model, const ProgramOptions& options,
+                        const ExpertHelper& helper, std::size_t free_bytes,
+                        std::size_t caller_mapping_bytes, std::size_t primary_flex_slots) {
     const auto codec_counts  = model.expert_records().codec_counts();
     std::size_t tail_mapping = 0;
     for (;;) {
@@ -266,8 +266,8 @@ std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel
             plan_expert_slots(helper_fixed_cache_budget(free_bytes, options.expert_cache_bytes,
                                                         caller_mapping_bytes + tail_mapping),
                               codec_counts);
-        const std::size_t needed =
-            tail_store_mapping_bytes(model, helper.plan(model, fixed), options.expert_residency);
+        const std::size_t needed = tail_store_mapping_bytes(
+            model, helper.plan(model, fixed, primary_flex_slots), options.expert_residency);
         if (needed <= tail_mapping) { return {fixed, tail_mapping}; }
         tail_mapping = needed;
     }
@@ -541,7 +541,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t caller_mapping_bytes = caller_host_mapping_bytes(options, state_);
         const auto [fixed, tail_mapping_bytes] =
-            plan_helper_fixed_slots(model, options, *helper_, free_bytes, caller_mapping_bytes);
+            plan_helper_fixed_slots(model, options, *helper_, free_bytes, caller_mapping_bytes,
+                                    extents_.flex_addresses().size());
         if (!options.expert_cache_bytes && fixed.bytes() == 0) {
             throw StartupMemoryError(
                 "Flash-Next helper: no fixed expert slot fits after CUDA Graph capture");
@@ -680,8 +681,9 @@ std::int32_t Program::verify_helper_mirrors() {
 void Program::report_helper_routes() {
     // Decode/verification lookups (unique per layer call) by placement tier, whether resident or
     // not; mirror hits are H lookups computed on the 5090 from a mirror; local misses are the
-    // admit counters' demand misses (P is pinned, so they are T records read from mapped host
-    // memory) since the last diagnostic clear.
+    // admit counters' demand misses (P is pinned, so they are F3 records of T read from mapped
+    // host memory) since the last diagnostic clear. The NVFP4 records of T are outside the
+    // admission domain, so each of their lookups is a mapped read (T-NVFP4-mapped).
     const ExpertRouteProfile profile    = forward_.expert_route_profile();
     const Forward::MirrorCounts mirrors = forward_.expert_mirror_counts();
     const ExpertCacheCounts cache       = forward_.expert_cache_counts();
@@ -715,8 +717,9 @@ void Program::report_helper_routes() {
               << " (" << share(mirrors.hits, tiers[1]) << "% of H, " << share(mirrors.hits, total)
               << "% of all moved H to P)"
               << " resident-mirrors=" << residency_.resident_mirrors(stream_)
-              << " T-F3=" << tail_f3_lookups << " tail-hits=" << tail_hits
-              << " local-misses=" << cache.misses[0] + cache.misses[1] << '\n';
+              << " T-F3=" << tail_f3_lookups << " T-NVFP4-mapped=" << tiers[2] - tail_f3_lookups
+              << " tail-hits=" << tail_hits << " local-misses=" << cache.misses[0] + cache.misses[1]
+              << '\n';
     if (movement_) {
         const ExpertMovementStats& stats = movement_->stats();
         std::cerr << "expert-movement epochs=" << stats.epochs

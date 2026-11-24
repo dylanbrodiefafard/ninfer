@@ -36,10 +36,15 @@ void require(bool condition) {
 // Use a non-aligned sample reserve so the subtraction precedes budget rounding.
 constexpr std::size_t kSampleReserveBytes = (std::size_t{820} << 20) + 192;
 
-void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t> counts,
-           std::array<std::int32_t, 2> fixed, std::size_t budget, bool expect_full) {
-    const auto actual = plan_expert_helper(codecs, counts, fixed,
-                                           budget + kSampleReserveBytes + 127, kSampleReserveBytes);
+// No flex bound: the NVFP4-first bank order always stands.
+constexpr std::size_t kUnboundedFlex = std::numeric_limits<std::size_t>::max();
+
+// Checks the planned placement against the independent model and returns the bank order used.
+ExpertBankOrder check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t> counts,
+                      std::array<std::int32_t, 2> fixed, std::size_t budget, bool expect_full,
+                      std::size_t flex = kUnboundedFlex) {
+    const auto actual = plan_expert_helper(
+        codecs, counts, fixed, budget + kSampleReserveBytes + 127, kSampleReserveBytes, flex);
     require(actual.budget_bytes == budget);
     std::vector<bool> protected_core(counts.size(), false), helper(counts.size(), false);
     for (std::size_t codec = 0; codec < 2; ++codec) {
@@ -58,16 +63,45 @@ void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t
     const auto bytes = [&](std::size_t i) {
         return static_cast<std::uint64_t>(codecs[i] == MoeExpertCodec::F3G32 ? 1996800 : 2764800);
     };
-    const auto ranking = [&](std::size_t a, std::size_t b) {
-        if (ratio_greater(counts[a], bytes(a), counts[b], bytes(b))) { return true; }
-        if (ratio_greater(counts[b], bytes(b), counts[a], bytes(a))) { return false; }
-        return a < b;
+    // The bank admits records in this order, each whole record that still fits: count / bytes
+    // descending, ties to the lower index, and with nvfp4_first every NVFP4 record first.
+    const auto fill = [&](bool nvfp4_first) {
+        const auto ranking = [&](std::size_t a, std::size_t b) {
+            if (nvfp4_first && codecs[a] != codecs[b]) {
+                return codecs[a] == MoeExpertCodec::Nvfp4G16;
+            }
+            if (ratio_greater(counts[a], bytes(a), counts[b], bytes(b))) { return true; }
+            if (ratio_greater(counts[b], bytes(b), counts[a], bytes(a))) { return false; }
+            return a < b;
+        };
+        std::set<std::size_t, decltype(ranking)> candidates(ranking);
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            if (!protected_core[i]) { candidates.insert(i); }
+        }
+        std::vector<bool> bank(counts.size(), false);
+        std::size_t available = budget / 256 * 256;
+        for (const auto i : candidates) {
+            if (bytes(i) <= available) {
+                bank[i] = true;
+                available -= bytes(i);
+            }
+        }
+        return bank;
     };
-    std::set<std::size_t, decltype(ranking)> candidates(ranking);
-    for (std::size_t i = 0; i < counts.size(); ++i) {
-        if (!protected_core[i]) { candidates.insert(i); }
-    }
-    std::size_t available = budget / 256 * 256, used = 0;
+    const auto outside = [&](const std::vector<bool>& bank, MoeExpertCodec codec) {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            n += !protected_core[i] && !bank[i] && codecs[i] == codec ? 1 : 0;
+        }
+        return n;
+    };
+    const std::vector<bool> by_ratio = fill(false), nvfp4_first = fill(true);
+    // Where the ratio order leaves no NVFP4 record outside P and H, both orders admit one set.
+    require(outside(by_ratio, MoeExpertCodec::Nvfp4G16) != 0 || by_ratio == nvfp4_first);
+    const bool first = outside(nvfp4_first, MoeExpertCodec::F3G32) <= flex;
+    require(actual.bank_order == (first ? ExpertBankOrder::Nvfp4First : ExpertBankOrder::Ratio));
+    helper           = first ? nvfp4_first : by_ratio;
+    std::size_t used = 0;
     std::array<std::int32_t, 2> helper_counts{}, local_counts{};
     std::array<std::size_t, 2> helper_bytes{};
     std::array<std::size_t, 48> layer_bytes{};
@@ -75,12 +109,6 @@ void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t
     std::array<std::int32_t, 2> primary_counts{}, tail_counts{};
     std::array<std::size_t, 2> primary_bytes{}, tail_bytes{};
     std::uint64_t helper_routes = 0, total_routes = 0, primary_routes = 0, tail_routes = 0;
-    for (const auto i : candidates) {
-        if (bytes(i) <= available) {
-            helper[i] = true;
-            available -= bytes(i);
-        }
-    }
     for (std::size_t i = 0; i < counts.size(); ++i) {
         require(actual.helper_owns(i) == helper[i]);
         require(!helper[i] || !protected_core[i]);
@@ -165,8 +193,11 @@ void check(std::span<const MoeExpertCodec> codecs, std::span<const std::uint64_t
         }
         require(rejected);
     }
-    std::printf("placement budget=%zu fixed=%d/%d helper=%d/%d bytes=%zu full=%d exact=ok\n",
-                budget, fixed[0], fixed[1], helper_counts[0], helper_counts[1], used, expect_full);
+    std::printf(
+        "placement budget=%zu fixed=%d/%d helper=%d/%d bytes=%zu full=%d order=%s exact=ok\n",
+        budget, fixed[0], fixed[1], helper_counts[0], helper_counts[1], used, expect_full,
+        first ? "nvfp4-first" : "ratio");
+    return actual.bank_order;
 }
 
 // Independent restatement of the documented slot split: 11% of the budget to NVFP4 slots, F3 slots
@@ -212,6 +243,29 @@ int main() {
             check(codecs, kExpertHelperCalibCounts, fixed_slots(budget), std::size_t{31} << 30,
                   false);
         }
+        // The NVFP4-first bank order holds while the F3 records it leaves in T fit the 5090's flex
+        // slots, and the ratio order stands one slot below that bound. At this 1M-KV-like fixed
+        // budget the ratio order leaves NVFP4 records in T, so the two placements differ.
+        {
+            const auto fixed       = fixed_slots(12'000'000'000);
+            const std::size_t bank = std::size_t{31} << 30;
+            const auto first =
+                plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed,
+                                   bank + kSampleReserveBytes, kSampleReserveBytes, kUnboundedFlex);
+            const auto f3_tail = static_cast<std::size_t>(first.tail_counts[1]);
+            require(first.tail_counts[0] == 0 && f3_tail > 0);
+            require(check(codecs, kExpertHelperCalibCounts, fixed, bank, false, f3_tail) ==
+                    ExpertBankOrder::Nvfp4First);
+            require(check(codecs, kExpertHelperCalibCounts, fixed, bank, false, f3_tail - 1) ==
+                    ExpertBankOrder::Ratio);
+            const auto ratio =
+                plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed,
+                                   bank + kSampleReserveBytes, kSampleReserveBytes, f3_tail - 1);
+            require(ratio.tail_counts[0] > 0 && ratio.tail_counts[1] < first.tail_counts[1]);
+            // A bank below the NVFP4 complement would leave most F3 records in T: ratio order.
+            require(check(codecs, kExpertHelperCalibCounts, fixed, std::size_t{2} << 30, false,
+                          5376) == ExpertBankOrder::Ratio);
+        }
         std::vector<std::uint64_t> zeros(codecs.size(), 0);
         // H budget edge: exactly every record fits; 256 bytes less leaves a nonempty T.
         constexpr std::size_t kAll = 1583 * std::size_t{2764800} + 22993 * std::size_t{1996800};
@@ -227,17 +281,17 @@ int main() {
         bool invalid = false;
         try {
             static_cast<void>(plan_expert_helper(codecs, zeros, {0, 0}, kSampleReserveBytes - 1,
-                                                 kSampleReserveBytes));
+                                                 kSampleReserveBytes, kUnboundedFlex));
         } catch (const std::invalid_argument&) { invalid = true; }
         require(invalid);
-        const auto zero =
-            plan_expert_helper(codecs, zeros, {0, 0}, kSampleReserveBytes, kSampleReserveBytes);
+        const auto zero = plan_expert_helper(codecs, zeros, {0, 0}, kSampleReserveBytes,
+                                             kSampleReserveBytes, kUnboundedFlex);
         require(zero.budget_bytes == 0 && zero.helper_counts == std::array<std::int32_t, 2>{});
         // With the same card and fixed pools, reclaiming one record of reserve moves it from T
         // to H. None can fit with the old reserve.
         constexpr std::size_t record = 1996800;
         const auto trimmed = plan_expert_helper(codecs, zeros, {0, 0}, kSampleReserveBytes,
-                                                kSampleReserveBytes - record);
+                                                kSampleReserveBytes - record, kUnboundedFlex);
         require(trimmed.budget_bytes == record && trimmed.helper_counts[1] == 1 &&
                 trimmed.tail_counts[1] + 1 == zero.tail_counts[1]);
         return 0;

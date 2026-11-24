@@ -207,12 +207,16 @@ def plan(
     counts: list[int],
     fixed: tuple[int, int],
     budget_bytes: int,
+    flex_f3_slots: int,
     record_bytes: tuple[int, int] = RECORD_BYTES,
 ) -> list[int]:
     """Location (P, H or RAM) per record.
 
-    P: each codec's `fixed` hottest records (ties by lower index); H: the complement by decreasing
-    count / record bytes under the byte budget, skipping what does not fit; RAM: the rest.
+    P: each codec's `fixed` hottest records (ties by lower index); H: the complement under the
+    byte budget, skipping what does not fit, in bank order: every NVFP4 record ahead of every F3
+    record, each codec by decreasing count / record bytes, while the F3 records this leaves in RAM
+    number at most `flex_f3_slots` (the 5090's F3 flex slots); otherwise decreasing count / record
+    bytes over both codecs. RAM: the rest.
     """
     if len(codecs) != len(counts):
         raise ValueError("codecs and counts differ in length")
@@ -232,17 +236,31 @@ def plan(
             loc[i] = P
         complement += order[fixed[tag] :]
 
-    # Exact ratio order by cross-multiplication (Python ints do not overflow).
-    def ratio(a: int, b: int) -> int:
-        lhs = counts[a] * record_bytes[codecs[b]]
-        rhs = counts[b] * record_bytes[codecs[a]]
-        return -1 if lhs > rhs else (1 if lhs < rhs else (a > b) - (a < b))
+    # Exact ratio order by cross-multiplication (Python ints do not overflow); NVFP4 (tag 0) first
+    # when asked.
+    def order(nvfp4_first: bool):
+        def compare(a: int, b: int) -> int:
+            if nvfp4_first and codecs[a] != codecs[b]:
+                return codecs[a] - codecs[b]
+            lhs = counts[a] * record_bytes[codecs[b]]
+            rhs = counts[b] * record_bytes[codecs[a]]
+            return -1 if lhs > rhs else (1 if lhs < rhs else (a > b) - (a < b))
 
-    left = budget_bytes
-    for i in sorted(complement, key=cmp_to_key(ratio)):
-        if record_bytes[codecs[i]] <= left:
-            left -= record_bytes[codecs[i]]
-            loc[i] = H
+        return sorted(complement, key=cmp_to_key(compare))
+
+    def bank(ranked: list[int]) -> set[int]:
+        left, admitted = budget_bytes, set()
+        for i in ranked:
+            if record_bytes[codecs[i]] <= left:
+                left -= record_bytes[codecs[i]]
+                admitted.add(i)
+        return admitted
+
+    helper = bank(order(True))
+    if sum(1 for i in complement if codecs[i] == 1 and i not in helper) > flex_f3_slots:
+        helper = bank(order(False))
+    for i in helper:
+        loc[i] = H
     return loc
 
 
@@ -352,6 +370,7 @@ def replay(
     snapshots: list[list[int]],
     fixed: tuple[int, int],
     budget_bytes: int,
+    startup_flex_slots: int,
     flex_slots: list[int],
     tail_weight: float,
     params: PolicyParams,
@@ -367,7 +386,7 @@ def replay(
     for before, after in pairwise(snapshots):
         if any(a < b for a, b in zip(after, before, strict=True)):
             raise ValueError("snapshots must be cumulative: a later snapshot has a smaller count")
-    static_loc = plan(codecs, profile, fixed, budget_bytes, record_bytes)
+    static_loc = plan(codecs, profile, fixed, budget_bytes, startup_flex_slots, record_bytes)
     state = ResidencyState.start(codecs, static_loc, profile, params)
     reports = []
     for index, (before, after) in enumerate(pairwise(snapshots)):
@@ -485,6 +504,12 @@ def main() -> None:
     )
     parser.add_argument("--fixed", required=True, help="P capacities NVFP4,F3")
     parser.add_argument("--helper-budget-bytes", type=int, required=True)
+    parser.add_argument(
+        "--startup-flex-slots",
+        type=int,
+        required=True,
+        help="the 5090's F3 flex slots at startup, which bound the NVFP4-first bank order",
+    )
     parser.add_argument("--flex-slots", default="0", help="comma-separated flex sizes")
     parser.add_argument("--tail-weight", type=float, default=1.0)
     parser.add_argument("--half-life", type=float, default=PolicyParams.half_life)
@@ -518,6 +543,7 @@ def main() -> None:
         [counts for counts, _, _ in snapshots],
         (fixed_values[0], fixed_values[1]),
         args.helper_budget_bytes,
+        args.startup_flex_slots,
         flex_slots,
         args.tail_weight,
         params,

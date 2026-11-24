@@ -130,13 +130,17 @@ public:
     ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
                  std::int32_t round_width, std::uint32_t prefill_tokens, HelperPipeline pipeline,
                  const ExpertSideTable& sides, ExpertResidencyMode residency, void* cuda_stream);
-    // The placement place() makes for fixed_primary, without allocating device storage. The
-    // Program sizes the fixed pools with the same measured helper budget before placing. The bank
+    // The placement place() makes for fixed_primary and primary_flex_slots (the 5090's F3 flex
+    // slots, which bound the F3 tail of the NVFP4-first bank order), without allocating device
+    // storage. The Program sizes the fixed pools with the same measured helper budget and the same
+    // primary_flex_slots it later passes to place(), so the sizing plans the placement that place()
+    // makes. The bank
     // budget is the free VRAM less the non-record reserve and, with adaptive residency, less the
     // registration of the RAM pool this placement implies (its tail plus the slack), and at most
     // the device's total VRAM less a fixed 768 MiB (one allocation larger fails on the R9700).
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
-                                             const ExpertSlotPlan& fixed_primary) const;
+                                             const ExpertSlotPlan& fixed_primary,
+                                             std::size_t primary_flex_slots) const;
     // Called once, after capture and before uploading any records. With adaptive residency the
     // x4 copy stream exists even without mirrors.
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,

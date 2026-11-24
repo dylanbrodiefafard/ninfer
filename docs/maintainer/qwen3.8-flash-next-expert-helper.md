@@ -159,8 +159,14 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    makes zero; the line marks growth beyond the headroom.
 4. If the complement of P fits H, put **all of that complement** on the helper; leave spare
    helper memory unused. Do not move extra primary-hot experts merely to fill the card.
-   Otherwise take pairs outside P in descending `count / record_bytes`, stable layer-major
-   ties, admitting each whole record that fits and continuing past a record that does not.
+   Otherwise take pairs outside P in bank order, stable layer-major ties, admitting each whole
+   record that fits and continuing past a record that does not. The bank order puts every
+   NVFP4 record ahead of every F3 record, each codec in descending `count / record_bytes`, as
+   long as the F3 records it leaves in the tail number at most the 5090's F3 flex slots at
+   startup; otherwise it is descending `count / record_bytes` over both codecs. An NVFP4 record
+   of the tail is read from mapped host memory on every lookup, because flex slots are F3-only,
+   while an F3 record of the tail is cached in a flex slot
+   ([adaptive residency §19](qwen3.8-flash-next-adaptive-residency.md#19-codec-aware-tail-nvfp4-records-stay-out-of-t)).
    Compare integer ratios without overflow. The remaining tail stays host-backed for the
    primary cache. This favors useful removed bytes without putting the hottest core on the
    slower card. No split record and no balanced-layer fiction.
@@ -789,14 +795,17 @@ served route-profile JSON.
 
 - **P, pinned on the 5090:** the highest-count records filling every fixed slot of both codec
   pools (the 11% NVFP4 split is unchanged). P is written once at startup and never evicted.
-- **H, on the R9700:** as in §3, taken outside P in descending `count / record_bytes` until its
-  measured record budget is full.
+- **H, on the R9700:** as in §3, taken outside P in bank order (NVFP4 first while the F3 tail
+  this leaves fits the flex slots, then descending `count / record_bytes`) until its measured
+  record budget is full.
 - **T, the tail:** everything else. It lives in a pinned, device-mapped **host residue** that
   holds only T. On the 5090, T uses flex slots, filled at startup, on demand and by the background
   refill, sharing the pool with mirrors of H by weighted value (§11.4). When a T
   record is not resident, `moe_experts` reads it
   through its mapped host address, as it does today. NVFP4 records of T are always read through
-  mapped memory, because flex slots are F3-only.
+  mapped memory, because flex slots are F3-only; the bank order keeps T free of them whenever
+  the bank holds the NVFP4 complement and the F3 tail fits the flex slots, and `expert-helper decode lookups` reports any that remain as
+  `T-NVFP4-mapped`.
 
 When P and H together cover all 24,576 records, T is empty: no host residue and no flex demand.
 Small KV configurations reach this (§3, capacity table). At `--kv-capacity 1000000` with 8

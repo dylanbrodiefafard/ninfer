@@ -95,7 +95,10 @@ def test_plan_fills_h_by_count_per_byte_and_skips_what_does_not_fit() -> None:
     # P: NVFP4 record 1; F3 record 3 (tie with 4 goes to the lower index).
     # Complement by count/bytes: 4 (8/1.9968M), 0 (5/2.7648M), 2 (2/1.9968M). Budget holds two F3
     # records, so 4 fits, the NVFP4 record 0 does not, and 2 fits.
-    assert plan(codecs, counts, (1, 1), 2 * 1_996_800) == [RAM, P, H, P, H]
+    assert plan(codecs, counts, (1, 1), 2 * 1_996_800, 1) == [RAM, P, H, P, H]
+    # NVFP4 first: record 0 fits and leaves 1.2304 MB, so F3 records 4 and 2 stay in RAM. That
+    # order stands while the flex slots hold both, and the ratio order one slot below.
+    assert plan(codecs, counts, (1, 1), 2 * 1_996_800, 2) == [H, P, RAM, P, RAM]
 
 
 def test_coverage_flex_weighting_shares_and_loads() -> None:
@@ -131,7 +134,8 @@ def test_startup_placement_is_a_fixed_point_for_proportional_counts() -> None:
     profile = [40, 40, 7, 90, 30, 30, 12, 1]
     fixed = (1, 2)
     budget = 2 * 1_996_800
-    loc = plan(codecs, profile, fixed, budget)
+    # No flex slot: the NVFP4-first order would leave F3 records in RAM, so the ratio order stands.
+    loc = plan(codecs, profile, fixed, budget, 0)
     assert {P, H, RAM} == set(loc)
     snapshots = [[0] * 8]
     for _ in range(4):
@@ -143,6 +147,7 @@ def test_startup_placement_is_a_fixed_point_for_proportional_counts() -> None:
             snapshots,
             fixed,
             budget,
+            0,
             [0, 2],
             1.0,
             PolicyParams(half_life=100.0, guard=0.0),
@@ -154,13 +159,13 @@ def test_startup_placement_is_a_fixed_point_for_proportional_counts() -> None:
 
 def test_replay_rejects_non_cumulative_snapshots() -> None:
     with pytest.raises(ValueError, match="cumulative"):
-        replay([0, 0], [1, 1], [[2, 2], [1, 3]], (1, 0), 0, [0], 1.0, PARAMS)
+        replay([0, 0], [1, 1], [[2, 2], [1, 3]], (1, 0), 0, 0, [0], 1.0, PARAMS)
 
 
 def test_replay_reports_exchanges_and_the_diverging_placements() -> None:
     codecs = [0, 0]
     # Startup profile puts record 0 in P; traffic then goes entirely to record 1.
-    reports = replay(codecs, [100, 1], [[0, 0], [0, 400], [0, 800]], (1, 0), 0, [0], 1.0, PARAMS)
+    reports = replay(codecs, [100, 1], [[0, 0], [0, 400], [0, 800]], (1, 0), 0, 0, [0], 1.0, PARAMS)
     assert reports[0]["exchanges"] == {"P-RAM": 1, "H-RAM": 0, "P-H": 0}
     assert reports[0]["placements"]["adaptive"]["locations"] == {"P": 0, "H": 0, "RAM": 400}
     # After the swap the adaptive placement serves interval 1 from P; the static one does not.
@@ -182,6 +187,7 @@ def test_replay_runs_the_measured_epochs_and_reports_the_measured_interval() -> 
         [[0, 0], [0, 400]],
         (1, 0),
         0,
+        0,
         [0],
         1.0,
         PARAMS,
@@ -199,3 +205,23 @@ def test_replay_runs_the_measured_epochs_and_reports_the_measured_interval() -> 
 def test_measured_interval_counts_disagreeing_locations() -> None:
     movement = {"locations": [P, H, RAM, RAM], "recent_epochs": []}
     assert measured_interval(movement, [P, H, H, RAM])["location_agreement"] == 75.0
+
+
+def test_nvfp4_first_startup_placement_is_a_fixed_point() -> None:
+    # Fixed P 1/1. The ratio order admits F3 records 3 and 4 and leaves NVFP4 record 1 in RAM; the
+    # NVFP4-first order admits record 1 and leaves F3 records 3, 4 and 5 in RAM, so a startup flex
+    # count of 3 selects it. The policy ranks each codec separately and plans no exchange from it.
+    codecs = [0, 0, 1, 1, 1, 1]
+    profile = [50, 10, 90, 40, 30, 1]
+    budget = 2 * 1_996_800
+    assert plan(codecs, profile, (1, 1), budget, 1) == [P, RAM, P, H, H, RAM]
+    loc = plan(codecs, profile, (1, 1), budget, 3)
+    assert loc == [P, H, P, RAM, RAM, RAM]
+    snapshots = [[0] * 6]
+    for _ in range(3):
+        snapshots.append([a + 2 * b for a, b in zip(snapshots[-1], profile, strict=True)])
+    reports = replay(
+        codecs, profile, snapshots, (1, 1), budget, 3, [0], 1.0, PolicyParams(half_life=100.0)
+    )
+    assert all(sum(r["exchanges"].values()) == 0 for r in reports)
+    assert all(r["placements"]["adaptive"] == r["placements"]["static"] for r in reports)
