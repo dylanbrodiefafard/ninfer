@@ -225,3 +225,28 @@ def test_nvfp4_first_startup_placement_is_a_fixed_point() -> None:
     )
     assert all(sum(r["exchanges"].values()) == 0 for r in reports)
     assert all(r["placements"]["adaptive"] == r["placements"]["static"] for r in reports)
+
+
+def test_flex_served_f3_ram_records_are_not_promoted_over_h_but_nvfp4_ones_are() -> None:
+    # Per codec: record 0/4 in P (hot), 1/5 in H (cold), 2/6 and 3/7 in RAM. The F3 RAM records sit
+    # in a flex slot, so a RAM lookup costs 1.7 + (1 - h) * 40.3 < 4.5 for F3 and 42 for NVFP4.
+    codecs = [0, 0, 0, 0, 1, 1, 1, 1]
+    loc = [P, H, RAM, RAM] * 2
+    s = ResidencyState(codecs, loc, [0.0] * 8)
+    params = PolicyParams(half_life=1024.0, guard=0.0)
+    counts = [100000, 0, 100, 1000, 100000, 0, 100, 1000]
+    applied = s.update(counts, params, frozenset({6, 7}))
+    assert s.cost(RAM, 0, params) == 42.0
+    assert s.cost(RAM, 1, params) == pytest.approx(1.7)  # every RAM lookup was a hit
+    assert [(e.kind, e.up, e.down) for e in applied] == [("H-RAM", 3, 1)]
+    assert applied[0].gain == pytest.approx((1000 - 0) * (42.0 - 4.5))
+    # With one lookup in ten missing, F3 RAM costs 1.7 + 0.1 * 40.3 = 5.73 > 4.5: only then the
+    # pair gains, at the reduced weight.
+    # With a tenth of the F3 RAM lookups mapped, F3 RAM costs 1.7 + 0.1 * 40.3 = 5.73 > 4.5, so
+    # the pair gains again, at the reduced weight.
+    s = ResidencyState(codecs, loc, [0.0] * 8)
+    counts = [100000, 0, 0, 0, 100000, 0, 900, 100]
+    applied = s.update(counts, params, frozenset({6}))
+    assert s.cost(RAM, 1, params) == pytest.approx(5.73)
+    assert [(e.kind, e.up, e.down) for e in applied] == [("H-RAM", 6, 5)]
+    assert applied[0].gain == pytest.approx(900 * (5.73 - 4.5))

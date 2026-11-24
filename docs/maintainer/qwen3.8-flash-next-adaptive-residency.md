@@ -863,7 +863,7 @@ reader that can still name it has passed.
     every epoch, so pairs not yet started are dropped.
   - Each exchange strictly raises Σ λ · value, with value monotone in the tier, and hysteresis
     bounds the sequence, so the placement converges to the target without cycles.
-- **RAM cost per codec.** A RAM record is read from mapped host memory only on a flex miss: a
+- **RAM cost per codec.** A RAM record is read from mapped host memory only on a flex miss: an
   F3 tail record that a flex slot holds is a local hit, at the P cost (the replay's model; about
   1.4 µs measured), so pricing every RAM lookup at 42 µs overstates a flex-served F3 record about
   30-fold and promotes cold F3 records into P and H, wasting x4 exchanges and displacing
@@ -1414,7 +1414,7 @@ time is spent.
 
 ### 18.7 P ↔ RAM and H ↔ RAM
 
-They take no per-layer weight. Their gain is set by the 42 µs mapped read, an order of magnitude
+They take no per-layer weight. Their gain is set by the RAM cost of §17.4 (42 µs for a mapped read), an order of magnitude
 above the per-layer differentials (`β` a few µs). A mapped read is 5090 work in every layer.
 LW keeps the RAM boundary as a pure rate rank: `P ∪ H` holds the hottest `P_c + H_c` records per
 codec, and LW moves only the P/H split.

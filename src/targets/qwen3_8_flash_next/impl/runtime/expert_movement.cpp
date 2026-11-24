@@ -196,7 +196,14 @@ void ExpertMovement::poll_epoch(cudaStream_t stream) {
             epoch[code] = counts[code] - previous_[code];
         }
         previous_.assign(counts.begin(), counts.end());
-        policy_.observe(epoch);
+        ExpertRamLookups ram;
+        for (std::size_t code = 0; code < epoch.size(); ++code) {
+            if (snapshot_locations_[code] != ExpertLocation::Ram) { continue; }
+            const auto codec = static_cast<std::size_t>(
+                resources_.directory->codec(static_cast<std::int32_t>(code)));
+            (slots[code] >= 0 ? ram.flex : ram.mapped)[codec] += epoch[code];
+        }
+        policy_.observe(epoch, ram);
         ExpertMovementEpoch record{.rounds = snapshot_rounds_};
         for (std::size_t code = 0; code < epoch.size(); ++code) {
             // P records are never flex-held in helper mode; a flex slot copies an H or RAM record.
