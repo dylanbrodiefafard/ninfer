@@ -2290,9 +2290,12 @@ their actual mappings are already outside the measured free VRAM; automatic fixe
 are therefore up to a few records larger than when those mappings were planned with their
 margins. The tail depends on P, since a smaller P leaves more records
 outside P and H, so the plan iterates: it plans with the previous pass's tail mapping until the
-reserve covers its own plan's tail. Each registration is measured: free VRAM before and after
-must differ by at most its planned bound, or startup fails with `StartupMemoryError` before any
-later CUDA allocation can abort. The headroom holds what remains: the KV disk tier's page staging
+reserve covers its own plan's tail. Dense streaming uses preallocated staging separate from the
+compute stream during capture and joins before this fixed-slot measurement and the helper's
+matrix-scale read. The tail and adaptive-slack registrations begin after the fixed pools and
+read slots exist, concurrently with streaming into those buffers. The free VRAM drop across
+registration must fit its planned bound or startup fails with `StartupMemoryError`; a tail write
+waits for that check and for validation of the registered store's placement. The headroom holds what remains: the KV disk tier's page staging
 (two pages by default), the tiers' streams and events, kernels outside the graphs that load on
 first launch (CUDA loads modules lazily, so only the kernels a run reaches outside its graphs) and
 allocation granularity. The helper graph-memory qualification measured 1.8 to 7.8 MiB of

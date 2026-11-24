@@ -318,6 +318,7 @@ int main() {
         auto large =
             ninfer::artifact::start_materialization(large_reader, large_binder.finish(), device);
         std::vector<const void*> addresses;
+        addresses.reserve(large_handles.size());
         for (const auto handle : large_handles) { addresses.push_back(large.device_data(handle)); }
         large.finish_streaming();
         std::vector<std::byte> readback(kLargeElements * 2);
