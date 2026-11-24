@@ -86,7 +86,8 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) 
         << (movement.gate_open ? "true" : "false") << ",\"epochs\":" << movement.epochs
         << ",\"commits\":" << movement.commits << ",\"dropped\":" << movement.dropped
         << ",\"hysteresis_stops\":" << movement.hysteresis_stops
-        << ",\"guarded\":" << movement.guarded << ",\"claimed\":" << movement.claimed
+        << ",\"cost_stops\":" << movement.cost_stops << ",\"guarded\":" << movement.guarded
+        << ",\"claimed\":" << movement.claimed
         << ",\"gate_closed_epochs\":" << movement.gate_closed_epochs << ",\"started\":";
     object(kKinds, movement.started);
     out << ",\"completed\":";
@@ -102,7 +103,10 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) 
         object(kClasses, epoch.lookups);
         out << ",\"exchanges\":";
         object(kKinds, epoch.exchanges);
-        out << ",\"gate_open\":" << (epoch.gate_open ? "true" : "false") << '}';
+        out << ",\"gate_open\":" << (epoch.gate_open ? "true" : "false")
+            << ",\"cost_stops\":" << epoch.cost_stops << ",\"ram_flex\":[" << epoch.ram_flex[0]
+            << ',' << epoch.ram_flex[1] << "],\"ram_mapped\":[" << epoch.ram_mapped[0] << ','
+            << epoch.ram_mapped[1] << "]}";
     }
     out << "],\"locations\":[";
     for (std::size_t layer = 0; layer < kLayers; ++layer) {

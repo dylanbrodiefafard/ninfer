@@ -15,7 +15,13 @@ Policy state: `lam` per record (decayed lookup count), the lookup `volume` V, an
 boundary pair (hi, lo) in the order (P, RAM), (H, RAM), (P, H) (the last only while the gate is
 open), the hottest lo records not moved within `guard` volume zip with the coldest hi records
 under the same filter; the zip stops at the first pair that fails
-`lam_lo > lam_hi` and `lam_lo >= hysteresis * lam_hi + margin`. All candidates of the epoch sort by
+`lam_lo > lam_hi` and `lam_lo >= hysteresis * lam_hi + margin`, or whose modelled gain
+`lam_up * (cost_lo - cost_hi) - lam_down * (enter_lo - cost_hi)` is not positive, and a pair of
+locations with `cost_lo <= cost_hi` plans nothing. `cost_lo` of RAM is `h * P + (1 - h) * RAM` per
+lookup with h the decayed fraction of the codec's RAM lookups that a flex slot served (modelled by
+the flex set at the epoch's start; the runtime reads it from the epoch's slot index), `enter_lo` of
+RAM is the mapped cost (the arriving record is not flex-held), and the other costs are the table's.
+All candidates of the epoch sort by
 (gain descending, lo record, hi record); each is accepted unless one of its records is already
 claimed this epoch or its queue (Gen5 for (P, RAM), x4 for the other two) holds `epoch_exchanges`
 accepted exchanges. An accepted exchange swaps the two records' locations and stamps both
@@ -122,6 +128,10 @@ class ResidencyState:
     lam: list[float]
     volume: float = 0.0
     last_move: list[float] = field(default_factory=list)
+    # Per codec, the decayed lookups of RAM records that a flex slot served and that a mapped
+    # host read served.
+    flex_ram: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    mapped_ram: list[float] = field(default_factory=lambda: [0.0, 0.0])
 
     def __post_init__(self) -> None:
         if not self.last_move:
@@ -139,12 +149,38 @@ class ResidencyState:
             raise ValueError("the startup profile has no lookups")
         return cls(codecs, list(loc), [v * params.half_life / total for v in profile])
 
-    def update(self, counts: list[int], params: PolicyParams) -> list[Exchange]:
-        """Apply one epoch of `counts` and return the exchanges it applied, in selection order."""
+    def cost(self, where: int, codec: int, params: PolicyParams) -> float:
+        """Per-lookup cost (microseconds) at `where` for `codec`: a RAM record costs
+        h * P + (1 - h) * RAM with h the decayed fraction of the codec's RAM lookups that a flex
+        slot served (0 before any)."""
+        total = self.flex_ram[codec] + self.mapped_ram[codec]
+        if where != RAM or not total > 0.0:
+            return params.costs[where]
+        hit = self.flex_ram[codec] / total
+        return hit * params.costs[P] + (1.0 - hit) * params.costs[RAM]
+
+    def update(
+        self, counts: list[int], params: PolicyParams, flex: frozenset[int] = frozenset()
+    ) -> list[Exchange]:
+        """Apply one epoch of `counts` and return the exchanges it applied, in selection order.
+
+        `flex` holds the records a flex slot held during the epoch; the epoch's lookups of RAM
+        records split by it into the per-codec flex and mapped totals."""
         if len(counts) != len(self.lam):
             raise ValueError("counts and records differ in length")
         total = sum(counts)
         decay = 2.0 ** (-total / params.half_life)
+        for codec in (0, 1):
+            self.flex_ram[codec] *= decay
+            self.mapped_ram[codec] *= decay
+        # Sum each codec's epoch lookups first and add once, as the runtime does.
+        flex_sum, mapped_sum = [0, 0], [0, 0]
+        for r, c in enumerate(counts):
+            if self.loc[r] == RAM:
+                (flex_sum if r in flex else mapped_sum)[self.codecs[r]] += c
+        for codec in (0, 1):
+            self.flex_ram[codec] += flex_sum[codec]
+            self.mapped_ram[codec] += mapped_sum[codec]
         self.lam = [v * decay + c for v, c in zip(self.lam, counts, strict=True)]
         self.volume += total
         candidates = self._candidates(params)
@@ -183,7 +219,14 @@ class ResidencyState:
                     continue
                 lo_list = sorted((r for r in movable if self.loc[r] == lo), key=self._hot_first)
                 hi_list = sorted((r for r in movable if self.loc[r] == hi), key=self._cold_first)
-                weight = params.costs[lo] - params.costs[hi]
+                cost_hi = self.cost(hi, codec, params)
+                leave_gap = self.cost(lo, codec, params) - cost_hi
+                # `up` leaves lo at lo's current cost; `down` enters it at the mapped cost (RAM) or
+                # lo's table cost (H).
+                enter_cost = params.costs[RAM] if lo == RAM else self.cost(lo, codec, params)
+                enter_gap = enter_cost - cost_hi
+                if not leave_gap > 0.0:
+                    continue
                 for up, down in zip(lo_list, hi_list, strict=False):
                     up_rate, down_rate = self.lam[up], self.lam[down]
                     if not (
@@ -191,7 +234,10 @@ class ResidencyState:
                         and up_rate >= params.hysteresis * down_rate + params.margin
                     ):
                         break
-                    out.append(Exchange(kind, up, down, (self.lam[up] - self.lam[down]) * weight))
+                    gain = up_rate * leave_gap - down_rate * enter_gap
+                    if not gain > 0.0:
+                        break
+                    out.append(Exchange(kind, up, down, gain))
         return out
 
     def _hot_first(self, r: int) -> tuple[float, int]:
@@ -414,7 +460,10 @@ def replay(
             epochs = max(1, len(movement["recent_epochs"]))
         exchanges = dict.fromkeys(PAIR_KINDS, 0)
         for part in split_epochs(counts, epochs):
-            for exchange in state.update(part, params):
+            flex = frozenset(
+                flex_set(codecs, state.loc, state.lam, startup_flex_slots, tail_weight)
+            )
+            for exchange in state.update(part, params, flex):
                 exchanges[exchange.kind] += 1
         report["exchanges"] = exchanges
         if movement is not None:

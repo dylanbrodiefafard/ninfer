@@ -390,6 +390,22 @@ public:
         drain(Lane::HipExec);
     }
 
+    // A scripted round: `lookups` routed lookups of `code`, with a flex copy of it when `flex`
+    // (whatever its admission set).
+    void script_lookups(std::int32_t code, std::int64_t lookups, bool flex) {
+        const auto r = static_cast<std::size_t>(code);
+        route_counts_[r] += lookups;
+        if (!flex) { return; }
+        const auto free = std::ranges::find(owner_, -1);
+        if (slot_index_[r] >= 0 || free == owner_.end()) {
+            throw std::logic_error("script_lookups: no free flex slot or already flex-held");
+        }
+        const auto slot = static_cast<std::int32_t>(free - owner_.begin());
+        *free           = code;
+        slot_index_[r]  = slot;
+        expert_[r]      = flex_address(slot) | 1U;
+    }
+
     // One round between boundaries: route counts for the policy, flex copies created and dropped,
     // reads of records through the tables (service stream), through host addresses (fill and copy
     // streams), an R9700 round and mirror readbacks.
@@ -725,9 +741,10 @@ struct Rig {
         device     = owned.get();
         movement   = std::make_unique<ExpertMovement>(
             params, prior,
-            ExpertMovement::Resources{.directory = directory.get(),
-                                      .device    = std::move(owned),
-                                      .checksums = world.checksums()});
+            ExpertMovement::Resources{.directory     = directory.get(),
+                                      .device        = std::move(owned),
+                                      .checksums     = world.checksums(),
+                                      .record_epochs = true});
     }
 
     // One boundary with every stream run to completion after it; returns service's result.
@@ -855,6 +872,43 @@ void focused_kinds(const World& world, std::span<const std::uint64_t> prior) {
             rig.check_quiescent(kFocusedCounts);
         }
     }
+}
+
+// The epoch's split of RAM lookups into flex-served and mapped, per codec, at the executor: a
+// flex-held RAM record counts as flex, an unheld one as mapped, and a mirror (an H record in a
+// flex slot) and a P record count for neither; the epoch record then carries the decayed totals.
+void focused_ram_split(const World& world, std::span<const std::uint64_t> prior) {
+    ExpertMovementParams params;
+    params.epoch_rounds = 1;
+    Rig rig(world, params, prior);
+    const ExpertDirectory& directory = *rig.directory;
+    const std::int32_t f3_held   = find(directory, ExpertLocation::Ram, MoeExpertCodec::F3G32, 0);
+    const std::int32_t f3_mapped = find(directory, ExpertLocation::Ram, MoeExpertCodec::F3G32, 1);
+    const std::int32_t nvfp4     = find(directory, ExpertLocation::Ram, MoeExpertCodec::Nvfp4G16);
+    const std::int32_t mirror    = find(directory, ExpertLocation::Helper, MoeExpertCodec::F3G32);
+    const std::int32_t primary   = find(directory, ExpertLocation::Primary, MoeExpertCodec::F3G32);
+    rig.device->script_lookups(f3_held, 600, true);
+    rig.device->script_lookups(f3_mapped, 200, false);
+    rig.device->script_lookups(nvfp4, 400, false);
+    rig.device->script_lookups(mirror, 300, true);
+    rig.device->script_lookups(primary, 500, false);
+    rig.movement->note_round({});
+    // The first boundary requests the epoch's snapshot, the second reads it and plans.
+    for (int boundary = 0; boundary < 2; ++boundary) {
+        rig.device->settle_rounds();
+        (void)rig.movement->service(nullptr);
+        rig.device->drain_all();
+    }
+    const ExpertMovementTelemetry telemetry = rig.movement->take_telemetry();
+    check(telemetry.epochs == 1 && telemetry.recent_epochs.size() == 1, "one epoch");
+    const ExpertMovementEpoch& epoch = telemetry.recent_epochs.front();
+    // Index 0 is NVFP4 and 1 is F3 (MoeExpertCodec order); the first epoch's totals are undecayed.
+    check(epoch.ram_flex[0] == 0.0 && epoch.ram_mapped[0] == 400.0 && epoch.ram_flex[1] == 600.0 &&
+              epoch.ram_mapped[1] == 200.0,
+          "the epoch's RAM lookups split by flex state and codec");
+    check(epoch.lookups[static_cast<std::size_t>(ExpertServedFrom::TailFlex)] == 600 &&
+              epoch.lookups[static_cast<std::size_t>(ExpertServedFrom::Mirror)] == 300,
+          "the served-from classes agree with the split");
 }
 
 // Slack held by fences: with the fill stream stopped no freed RAM slot passes its fence, so an
@@ -1063,6 +1117,7 @@ int main() {
         const std::vector<std::uint64_t> zero(kRecords, 0);
         focused_kinds(focused, zero);
         focused_queues(focused, zero);
+        focused_ram_split(focused, zero);
         focused_failures(focused, zero);
         for (std::uint32_t seed = 0; seed < 12; ++seed) {
             const Counts counts{{{{static_cast<std::int32_t>(100 + seed), 140}},

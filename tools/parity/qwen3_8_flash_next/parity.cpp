@@ -107,6 +107,14 @@ Options:
                       (runtime/expert_side_table.h; default: every class on the primary); not
                       lanes-bench, which runs the Engine; lanes-check and pipeline-check take only
                       a table with one side for every class
+  --expert-residency adaptive
+                      lanes-time with a helper: move expert records between the 5090, the R9700
+                      and host RAM while the rounds run (the policy of the product's adaptive
+                      mode, default parameters; the settled-boundary service runs after every
+                      round); static (default) keeps the startup placement
+  --expert-route-profile PATH
+                      lanes-time: write the Program's route-profile snapshots (with the movement
+                      telemetry of an adaptive run) under PATH, as the product does
   --kv-format F        QSA state format: nvfp4 (default) or bf16
   --ngram-ram-capacity MIB
                        host RAM for the scale-ranked resident n-gram tier (default 0: none)
@@ -261,7 +269,9 @@ struct Options {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     fn::HelperPipeline helper_pipeline = fn::HelperPipeline::Enabled;
     fn::ExpertSideTable expert_sides;
+    bool expert_adaptive = false;
 #endif
+    std::filesystem::path expert_route_profile;
     std::optional<BenchSampler> bench_sampler;
     std::optional<float> bench_temperature;
     std::optional<std::uint64_t> bench_seed;
@@ -381,6 +391,19 @@ Options parse(std::span<char*> args) {
             throw std::invalid_argument(
                 "--expert-side-table requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
+        } else if (flag == "--expert-residency") {
+            const std::string_view which = value();
+            if (which != "static" && which != "adaptive") {
+                throw std::invalid_argument("--expert-residency: static or adaptive");
+            }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            options.expert_adaptive = which == "adaptive";
+#else
+            throw std::invalid_argument(
+                "--expert-residency requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
+        } else if (flag == "--expert-route-profile") {
+            options.expert_route_profile = std::filesystem::path(value());
         } else if (flag == "--expert-helper-pci") {
             options.expert_helper_pci = ninfer::normalize_helper_pci(value());
         } else if (flag == "--profile-decode") {
@@ -490,6 +513,15 @@ Options parse(std::span<char*> args) {
         options.speculative.backend != ninfer::SpeculativeBackend::None) {
         throw std::invalid_argument("--spec applies only to lanes-bench, lanes-trace, lanes-time "
                                     "and pipeline-check; dflash-acceptance fixes K=3");
+    }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (options.expert_adaptive && (!options.lanes_time_mode || !options.expert_helper_pci)) {
+        throw std::invalid_argument("--expert-residency adaptive needs lanes-time mode and "
+                                    "--expert-helper-pci");
+    }
+#endif
+    if (!options.expert_route_profile.empty() && !options.lanes_time_mode) {
+        throw std::invalid_argument("--expert-route-profile applies only to lanes-time");
     }
     if (options.lanes_time_mode &&
         (options.speculative.backend == ninfer::SpeculativeBackend::None ||
@@ -702,10 +734,13 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
         .calib_counts         = calib_counts,
         .expert_helper_pci    = options.expert_helper_pci,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        .helper_pipeline = options.helper_pipeline,
-        .expert_sides    = options.expert_sides,
+        .helper_pipeline  = options.helper_pipeline,
+        .expert_sides     = options.expert_sides,
+        .expert_residency = options.expert_adaptive ? fn::ExpertResidencyMode::Adaptive
+                                                    : fn::ExpertResidencyMode::Static,
 #endif
     };
+    program_options.expert_route_profile_path = options.expert_route_profile;
     if (options.expert_cache_mib >= 0) {
         program_options.expert_cache_bytes = static_cast<std::size_t>(options.expert_cache_mib)
                                              << 20U;
@@ -1967,6 +2002,10 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
             round_ms.push_back(seconds_since(start) * 1e3);
             round_sides.push_back(program.last_round().sides);
             if (round >= options.warmup) { steady.add(round_sides.back()); }
+            // The Engine's settled boundary: movement and refill service between rounds.
+            if (options.expert_adaptive || !options.expert_route_profile.empty()) {
+                static_cast<void>(program.service_expert_refill(true));
+            }
             for (std::size_t row = 0; row < tokens.size(); ++row) {
                 tokens[row] = stream_tokens[continuation + row * static_cast<std::size_t>(rounds) +
                                             static_cast<std::size_t>(round)];

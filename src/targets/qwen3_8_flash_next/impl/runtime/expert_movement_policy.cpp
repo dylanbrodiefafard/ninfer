@@ -71,7 +71,8 @@ ExpertMovementPolicy::ExpertMovementPolicy(const ExpertMovementParams& params,
     }
 }
 
-void ExpertMovementPolicy::observe(std::span<const std::int64_t> counts) {
+void ExpertMovementPolicy::observe(std::span<const std::int64_t> counts,
+                                   const ExpertRamLookups& ram) {
     if (counts.size() != rate_.size()) {
         throw std::invalid_argument("expert movement: epoch counts must hold L * 512 entries");
     }
@@ -80,11 +81,28 @@ void ExpertMovementPolicy::observe(std::span<const std::int64_t> counts) {
         if (count < 0) { throw std::invalid_argument("expert movement: negative epoch count"); }
         total += static_cast<double>(count);
     }
+    for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+        if (ram.flex[codec] < 0 || ram.mapped[codec] < 0) {
+            throw std::invalid_argument("expert movement: negative RAM lookup count");
+        }
+    }
     const double decay = std::exp2(-total / params_.half_life_lookups);
+    for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+        flex_ram_[codec]   = flex_ram_[codec] * decay + static_cast<double>(ram.flex[codec]);
+        mapped_ram_[codec] = mapped_ram_[codec] * decay + static_cast<double>(ram.mapped[codec]);
+    }
     for (std::size_t code = 0; code < rate_.size(); ++code) {
         rate_[code] = rate_[code] * decay + static_cast<double>(counts[code]);
     }
     volume_ += total;
+}
+
+double ExpertMovementPolicy::cost_us(ExpertLocation location, std::size_t codec) const {
+    const double table = params_.cost_us[index_of(location)];
+    const double total = flex_ram_.at(codec) + mapped_ram_[codec];
+    if (location != ExpertLocation::Ram || !(total > 0.0)) { return table; }
+    const double hit = flex_ram_[codec] / total;
+    return hit * params_.cost_us[index_of(ExpertLocation::Primary)] + (1.0 - hit) * table;
 }
 
 double ExpertMovementPolicy::rate(std::int32_t code) const {
@@ -121,6 +139,18 @@ ExpertMovementPlan ExpertMovementPolicy::plan(const ExpertDirectory& directory,
     for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
         for (const Pair& pair : kPairs) {
             if (pair.kind == ExpertExchangeKind::PrimaryHelper && !gate_open) { continue; }
+            // `up` leaves lo at lo's current cost and takes hi's; `down` takes lo's cost on
+            // arrival, which for RAM is the mapped read.
+            const double cost_hi    = cost_us(pair.hi, codec);
+            const double leave_gap  = cost_us(pair.lo, codec) - cost_hi;
+            const double enter_cost = pair.lo == ExpertLocation::Ram
+                                          ? params_.cost_us[index_of(ExpertLocation::Ram)]
+                                          : cost_us(pair.lo, codec);
+            const double enter_gap  = enter_cost - cost_hi;
+            if (!(leave_gap > 0.0)) {
+                ++result.cost_stops;
+                continue;
+            }
             std::vector<std::int32_t> hot  = members[index_of(pair.lo)][codec];
             std::vector<std::int32_t> cold = members[index_of(pair.hi)][codec];
             std::ranges::sort(hot, [&](std::int32_t a, std::int32_t b) {
@@ -129,8 +159,6 @@ ExpertMovementPlan ExpertMovementPolicy::plan(const ExpertDirectory& directory,
             std::ranges::sort(cold, [&](std::int32_t a, std::int32_t b) {
                 return std::tuple(rate_of(a), -a) < std::tuple(rate_of(b), -b);
             });
-            const double cost_gap =
-                params_.cost_us[index_of(pair.lo)] - params_.cost_us[index_of(pair.hi)];
             const std::size_t pairs = std::min(hot.size(), cold.size());
             for (std::size_t i = 0; i < pairs; ++i) {
                 const double up   = rate_of(hot[i]);
@@ -140,10 +168,13 @@ ExpertMovementPlan ExpertMovementPolicy::plan(const ExpertDirectory& directory,
                     ++result.hysteresis_stops;
                     break;
                 }
-                candidates.push_back({.kind = pair.kind,
-                                      .up   = hot[i],
-                                      .down = cold[i],
-                                      .gain = (up - down) * cost_gap});
+                const double gain = up * leave_gap - down * enter_gap;
+                if (!(gain > 0.0)) {
+                    ++result.cost_stops;
+                    break;
+                }
+                candidates.push_back(
+                    {.kind = pair.kind, .up = hot[i], .down = cold[i], .gain = gain});
             }
         }
     }

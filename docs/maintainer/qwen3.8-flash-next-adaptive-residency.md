@@ -854,13 +854,55 @@ reader that can still name it has passed.
   - Zip the hottest non-busy records of lo with the coldest non-busy records of hi.
   - Accept a pair while `λ_r > λ_v` and `λ_r ≥ hysteresis · λ_v + margin` and neither record committed a move
     within the last `guard` lookups of volume.
-  - The gain is `(λ_r − λ_v) · (cost_lo − cost_hi)`, with per-lookup costs from §2's measured
-    proxies: P 1.7 µs, H 4.5 µs, RAM 42 µs.
+  - The gain is the modelled drop in lookup cost of the swap, `λ_r · (cost_lo − cost_hi) −
+    λ_v · (enter_lo − cost_hi)`: r leaves lo at lo's current cost, v arrives in lo at `enter_lo`.
+    Costs are per lookup, location and codec (below): P and H cost 1.7 and 4.5 µs, a RAM lookup
+    that the mapped read serves costs 42 µs (§2's measured proxies), and `enter_lo` of RAM is that
+    mapped cost, since a record that just arrived is not flex-held. The zip stops at the first
+    pair whose gain is not positive (gains fall along the zip), and a pair of locations with
+    `cost_lo ≤ cost_hi` plans nothing; both count as cost stops. For a fixed cost per location
+    this is `(λ_r − λ_v) · (cost_lo − cost_hi)`.
   - P ↔ RAM goes to the Gen5 queue, H ↔ RAM and P ↔ H to the x4 queue. Each queue is sorted by
     gain, with ties to the lower record code, holds at most `epoch_exchanges` entries, and is rebuilt
     every epoch, so pairs not yet started are dropped.
-  - Each exchange strictly raises Σ λ · value, with value monotone in the tier, and hysteresis
-    bounds the sequence, so the placement converges to the target without cycles.
+  - Termination: with the costs fixed, each exchange strictly lowers `Σ λ · cost(location,
+    codec)`, which bounds the sequence; the next section states what holds when they drift.
+- **RAM cost per codec.** A RAM record is read from mapped host memory only on a flex miss: an
+  F3 tail record that a flex slot holds is a local hit, at the P cost (the replay's model; about
+  1.4 µs measured), so pricing every RAM lookup at 42 µs overstates a flex-served F3 record about
+  30-fold and promotes cold F3 records into P and H, wasting x4 exchanges and displacing
+  better-placed records. NVFP4 RAM records are never flex-held and always pay the mapped read.
+  - Telemetry already at the settled boundary: the epoch snapshot's per-record counts and
+    `slot_index` (flex-held or not) and the directory's location and codec. With
+    `f_c` the epoch's lookups of codec-`c` RAM records that sat in a flex slot and `m_c` those that
+    did not, the policy keeps `F_c ← F_c · 2^(−Δ/half_life) + f_c` and `M_c` likewise (the rates'
+    decay), and the hit ratio `h_c = F_c / (F_c + M_c)` (0 while both are 0, so the cost starts at
+    the mapped read).
+  - `cost_RAM,c = h_c · cost_P + (1 − h_c) · cost_RAM`, the price of the record that leaves RAM.
+    It is a class ratio, not a per-record one: the snapshot shows only whether a record is held
+    now, and the flex set already ranks records by its own rule (§7). The arriving record is
+    priced at the mapped cost, which keeps a swap of a hot flex-held record for a cold one from
+    being planned at the class average. NVFP4 has `h = 0` by construction, so its cost stays the
+    mapped read and its gain is the former `(λ_r − λ_v) · (cost_lo − cost_hi)`.
+  - H costs are not hit-weighted: an F3 H record held as a mirror also serves at about the P cost,
+    which the model leaves at 4.5 µs. This biases H ↔ RAM for F3 toward promotion into H.
+    `h_c ≥ 0.93` turns it off (`1.7·h + 42·(1 − h) ≤ 4.5`).
+  - A record that moved P → RAM during an epoch has its P-era lookups counted as RAM lookups (the
+    location is the epoch's end); the bias of `h_c` is bounded by the exchange rate.
+  - Static mode plans nothing and is unaffected.
+  - Termination and hysteresis. Within an epoch the costs are one fixed vector, so each accepted
+    exchange strictly lowers `Σ λ · cost(location, codec)` (gain positive by the test above) and
+    the placement is a fixed point of the same rule. Across epochs the vector drifts with `h_c`,
+    which depends on the placement: promoting flex-held F3 records out of RAM lowers `h_c`, and
+    `h_c` crossing 0.93 switches F3 H ↔ RAM on or off. No descent claim holds across such a
+    change. What holds is the bound the rates already had: a pair needs `λ_up ≥ hysteresis ·
+    λ_down + margin`, and a record that moved cannot move again within `guard`, so a record
+    returns to a location only after its rate order reverses by the hysteresis factor and the
+    guard expires. Oscillation under drifting costs is bounded by hysteresis and the guard, as it
+    is under drifting rates, and `h_c` drifts at the rates' pace.
+  - Telemetry: each epoch record carries the policy's decayed RAM flex and mapped lookups per
+    codec (`ram_flex`, `ram_mapped`, so `h_c = flex / (flex + mapped)`) and the zips its plan
+    ended at the cost test (`cost_stops`; cumulative `cost_stops` in `movement`).
 - **Criticality gate on P ↔ H** (alternatives change 2).
   - A P ↔ H exchange moves expert work from the R9700 to the 5090. It helps only while the R9700
     is the card the round waits for.
@@ -898,7 +940,7 @@ reader that can still name it has passed.
 | `gen5_starts` / `gen5_in_flight` (exchanges) | 1 / 2 | `--expert-residency-gen5-rate` (starts) |
 | `x4_starts` / `x4_in_flight` (exchanges and copies) | 1 / 1 | `--expert-residency-x4-rate` (starts) |
 | `criticality_gate` / `criticality_margin` | on / 0.05 | `--expert-residency-gate on\|off` |
-| `cost_primary_us`, `cost_helper_us`, `cost_ram_us` | 1.7, 4.5, 42 | — |
+| `cost_primary_us`, `cost_helper_us`, `cost_ram_us` (mapped read; a flex hit costs the P cost) | 1.7, 4.5, 42 | — |
 | `verify_moves` (CPU checksum of copies into RAM) | on | — |
 
 Per-card round timing and link MB per round from stage 1 are the measured inputs for retuning. The
@@ -1386,8 +1428,8 @@ time is spent.
 
 ### 18.7 P ↔ RAM and H ↔ RAM
 
-They take no per-layer weight. Their gain is set by the 42 µs mapped read, an order of magnitude
-above the per-layer differentials (`β` a few µs). A mapped read is 5090 work in every layer.
+They take no per-layer weight. Their gain is set by the RAM cost of §17.4 (42 µs for a mapped read), an order of
+magnitude above the per-layer differentials (`β` a few µs). A mapped read is 5090 work in every layer.
 LW keeps the RAM boundary as a pure rate rank: `P ∪ H` holds the hottest `P_c + H_c` records per
 codec, and LW moves only the P/H split.
 

@@ -23,6 +23,11 @@ struct ExpertMovementEpoch {
     std::array<std::uint64_t, kExpertServedFromClasses> lookups{};
     std::array<std::int64_t, 3> exchanges{};
     bool gate_open = true;
+    // The policy's decayed RAM lookups per codec (NVFP4, F3) that a flex slot served and that a
+    // mapped read served after this epoch, so h = flex / (flex + mapped), and the zips the epoch's
+    // plan ended at a non-positive modelled gain.
+    std::array<double, 2> ram_flex{}, ram_mapped{};
+    std::int64_t cost_stops = 0;
 };
 
 // Adaptive residency's telemetry in a snapshot: cumulative counters since startup, the epochs
@@ -31,7 +36,8 @@ struct ExpertMovementEpoch {
 struct ExpertMovementTelemetry {
     bool gate_open      = true;
     std::int64_t epochs = 0, commits = 0, dropped = 0;
-    std::int64_t hysteresis_stops = 0, guarded = 0, claimed = 0, gate_closed_epochs = 0;
+    std::int64_t hysteresis_stops = 0, cost_stops = 0, guarded = 0, claimed = 0;
+    std::int64_t gate_closed_epochs = 0;
     std::array<std::int64_t, 3> started{}, completed{}; // P <-> RAM, H <-> RAM, P <-> H
     std::array<std::int64_t, 4> copies{}, bytes{};      // P->RAM, RAM->P, H->RAM, RAM->H
     std::vector<ExpertMovementEpoch> recent_epochs;
