@@ -262,6 +262,8 @@ void dflash_program_cases(const Inputs& inputs) {
                         "DFlash case did not exercise partial, pending and root-only transactions");
             }
             program.flush_context(owners);
+            // The legacy-stream reads below are not ordered after resolution's count restores.
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
             for (std::size_t row = 0; row < owners.size(); ++row) {
                 if (test.temperature > 0.0F) {
                     std::vector<std::int32_t> expected(fn::kVocabRows, 0), actual(fn::kVocabRows);

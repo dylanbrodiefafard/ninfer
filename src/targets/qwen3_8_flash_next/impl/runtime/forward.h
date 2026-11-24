@@ -382,14 +382,18 @@ public:
 
     // Commits each row's prefix of the most recent verify() call, before any other forward.
     // Counts in [0,valid_columns[b]] are authoritative Engine publication counts. Zero is a
-    // strict no-op on canonical model and raw-token state. The PLE, tail-logit and pending
-    // feature commits complete on the stream before the call returns; the GDN replay fold, which
-    // follows them on the fold stream, may still run. State::record_gdn_writes marks its end:
-    // every Forward call and State GDN copy orders its stream after it, and the next speculative
-    // round's drafter runs beside it (speculate()). A batch of at least the deferred-fold row
-    // count (set_deferred_gdn_fold_rows) folds only the convolution history there and defers
-    // the recurrent prefixes to State (its class comment), copying their records into the
-    // pending bank on the fold stream.
+    // strict no-op on canonical model and raw-token state. Returns without waiting: the PLE,
+    // tail-logit and pending-feature commits run on the stream, so every later reader of that
+    // state is stream-ordered after them (the State and Engine copies on other streams order
+    // after the compute stream first), and a device fault surfaces at the next host wait, before
+    // anything the committed state produces is published. The GDN replay fold follows them on
+    // the fold stream. State::record_gdn_writes marks its end: every Forward call and State GDN
+    // copy orders its stream after it, and the next speculative round's drafter runs beside it
+    // (speculate()). A batch of at least the deferred-fold row count (set_deferred_gdn_fold_rows)
+    // folds only the convolution history there and defers the recurrent prefixes to State (its
+    // class comment), copying their records into the pending bank on the fold stream. The
+    // pinned commit ingress it uploads is rewritten only by the next commit, which a synchronized
+    // verify() or speculate() must precede.
     void commit_verify(std::span<const std::int32_t> commit_counts);
     // Smallest committing batch whose GDN recurrent fold is deferred (gdn_fold_route.h). Only
     // qualification changes it, to 1 or kMaxLanes + 1, to compare both routes in one Program; it
@@ -430,8 +434,9 @@ public:
     [[nodiscard]] float last_replay_ms() const noexcept { return last_replay_ms_; }
 
     // Per-card timing of the last decode (graph or eager) or speculative round (round_timing.h):
-    // with a helper from both cards' device stamps, otherwise the 5090 replay span alone. Eager
-    // verification does not update it.
+    // with a helper from both cards' device stamps, otherwise the 5090 replay span alone. A
+    // speculative round's settles when it resolves (resolve_speculative). Eager verification does
+    // not update it.
     [[nodiscard]] const RoundSides& last_round_sides() const noexcept { return last_round_sides_; }
 
     /**
@@ -450,9 +455,9 @@ public:
     // than window_min_tokens) accumulates from construction on; synchronizes the stream.
     void clear_expert_cache_counts();
 
-    // Whether the latest completed decode/verification round had local demand misses, derived
-    // from admit's existing cumulative counters before that round's completion fence. No extra
-    // wait.
+    // Whether the latest settled decode/verification round had local demand misses, derived
+    // from admit's existing cumulative counters before that round's completion fence; a
+    // speculative round settles when it resolves. No extra wait.
     [[nodiscard]] bool last_round_had_demand_misses() const noexcept {
         return last_round_demand_misses_;
     }
@@ -894,6 +899,10 @@ private:
     std::optional<PinnedHostBuffer> spec_ingress_staging_, spec_egress_staging_;
     std::optional<PinnedHostBuffer> proposal_q_staging_;
     std::optional<CudaEvent> drafts_ready_;
+    // External nodes of the speculative graphs, recorded after graph A's drafter vocabulary
+    // projection and graph B's target head: the host blocks on them before polling drafts_ready_
+    // and replay_stop_ (kCompletionPollBound in forward.cpp).
+    std::optional<CudaEvent> draft_head_done_, target_head_done_;
     // Shared output-policy transport; bindings change only between synchronized rounds.
     std::unique_ptr<qwen3_6::TokenMaskExchange> token_masks_;
     CudaStream mask_stream_;

@@ -47,11 +47,13 @@ public:
 
     // width=K+1 in [2,chain_width()], anchors/frontiers/valid_columns/lanes [B], configs device
     // [B].
-    // Outputs drafts [K,B], selector_ids/selector_q [16,K,B]. Head padding is excluded.
+    // Outputs drafts [K,B], selector_ids/selector_q [16,K,B]. Head padding is excluded. Records
+    // `head_done` after the vocabulary projection, as an external node when captured, so that a
+    // host waiting for the drafts can wake ahead of the path selection that follows it.
     void propose(std::int32_t width, const Tensor& anchors, const Tensor& frontiers,
                  const Tensor& valid_columns, const Tensor& lanes,
                  const ops::SamplingConfig* configs, Tensor& drafts, Tensor& selector_ids,
-                 Tensor& selector_q);
+                 Tensor& selector_q, cudaEvent_t head_done);
 
     [[nodiscard]] std::int32_t chain_width() const noexcept { return chain_width_; }
 

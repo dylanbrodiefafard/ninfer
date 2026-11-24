@@ -392,6 +392,7 @@ public:
     // extent geometry. It is met when extents().lendable_extents() reaches flex_demand().extents.
     [[nodiscard]] const FlexDemand& flex_demand() const noexcept { return flex_demand_; }
 
+    // Timing of the latest decode() or resolved decode_round() round.
     [[nodiscard]] const RoundTiming& last_round() const noexcept { return last_round_; }
 
     // Per-shape-class sums of every decode and speculative round's RoundSides since

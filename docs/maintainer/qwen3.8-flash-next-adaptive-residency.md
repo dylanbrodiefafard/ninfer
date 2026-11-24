@@ -1088,8 +1088,10 @@ stderr and requires the retention lines of the RAM pool, the host store and the 
   readback in progress, so a readback holds one of the `x4_in_flight` places; a refill readback
   itself does not wait for a place and queues behind at most `x4_in_flight` bulk copies;
 - the commit's synchronous error read (N5) waits for the service stream, which is forked from the
-  compute stream at the boundary, so it also waits for work already queued there, such as a
-  deferred GDN fold. That costs host time only at boundaries that commit, and keeping the read
+  compute stream at the boundary, so it also waits for work already queued there, such as the
+  verification commit's PLE, tail-logit and pending-feature writes (`commit_verify` returns
+  without waiting for them) and a deferred GDN fold. The same fork orders the movement commit and
+  its fences after the verification commit on the device. That costs host time only at boundaries that commit, and keeping the read
   synchronous is what lets the next round rely on the committed residency.
 
 ### 17.8 Contract changes (AGENTS.md, expert-helper document, `docs/cli.md`, `docs/serving.md`)
