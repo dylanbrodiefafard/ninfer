@@ -6,7 +6,9 @@
 // compared bit for bit. Its local set is the static bitset united with the experts whose expert
 // table entry differs from their host record (mirrors); cases vary both, also between graph
 // replays, and pass the mirror slot count the cache would hold (the resident experts outside the
-// static set), so a count of zero takes the static path, or pass no mirrors at all. The
+// static set), so a count of zero takes the static path, or pass no mirrors at all. With mirrors,
+// the side word selects the primary (the union) or the helper (the static set alone), also
+// changed between graph replays. The
 // join is one FP32 addition followed by one BF16 round-to-nearest-even; the oracle performs that
 // host FP32 addition and rounds it with the test's own RNE, so the comparison is exact. Its inputs
 // include round-half ties in both directions and signed zeros.
@@ -27,6 +29,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -69,8 +72,33 @@ std::vector<bool> make_locality(Locality locality, std::mt19937& rng) {
     return local;
 }
 
-// The local set the partition uses: the static bitset or resident.
-std::vector<bool> routed_local(const std::vector<bool>& local, const std::vector<bool>& resident) {
+// Whether the partition receives the cache's mirror state (MoePartitionMirrors) or none, and with
+// it the side of the round's mirrored routes.
+enum class MirrorArgument : std::uint8_t { Absent, PrimarySide, HelperSide };
+
+const char* name(MirrorArgument argument) {
+    switch (argument) {
+    case MirrorArgument::Absent:
+        return "without mirrors";
+    case MirrorArgument::PrimarySide:
+        return "primary side";
+    case MirrorArgument::HelperSide:
+        return "helper side";
+    }
+    return "?";
+}
+
+std::vector<std::int32_t> side_word(MirrorArgument argument) {
+    return {static_cast<std::int32_t>(argument == MirrorArgument::HelperSide
+                                          ? ops::MoeMirrorSide::Helper0
+                                          : ops::MoeMirrorSide::Primary)};
+}
+
+// The local set the partition uses: the static bitset, united with the resident experts when the
+// mirrors are given and their side is the primary.
+std::vector<bool> routed_local(const std::vector<bool>& local, const std::vector<bool>& resident,
+                               MirrorArgument argument) {
+    if (argument != MirrorArgument::PrimarySide) { return local; }
     std::vector<bool> routed(kExperts);
     for (std::size_t e = 0; e < routed.size(); ++e) { routed[e] = local[e] || resident[e]; }
     return routed;
@@ -183,11 +211,8 @@ Partition oracle_partition(const RoundInputs& in, int tokens, const std::vector<
     return out;
 }
 
-// Whether the partition receives the cache's mirror state (MoePartitionMirrors) or none.
-enum class MirrorArgument : std::uint8_t { Absent, Present };
-
-// Device buffers of one round: inputs, the bitset, the table columns, the mirror activity and the
-// partition outputs at capacity 96.
+// Device buffers of one round: inputs, the bitset, the table columns, the mirror activity, the
+// side word and the partition outputs at capacity 96.
 class PartitionRun {
 public:
     PartitionRun(const RoundInputs& in, int tokens, const std::vector<bool>& local,
@@ -196,13 +221,22 @@ public:
           weights_(to_device(in.weights)), mask_(to_device(locality_words(local))),
           expert_ptr_(to_device(resident_column(resident))), host_ptr_(to_device(host_column())),
           activity_(to_device(activity_words(local, resident))),
-          routed_local_(ops::kMoeExpertMaskWords * 4), map_(static_cast<std::size_t>(tokens) * 4),
-          count_(4), compact_x_(std::size_t{kCapacity} * kHidden * 2),
+          side_(to_device(side_word(argument))), routed_local_(ops::kMoeExpertMaskWords * 4),
+          map_(static_cast<std::size_t>(tokens) * 4), count_(4),
+          compact_x_(std::size_t{kCapacity} * kHidden * 2),
           compact_ids_(std::size_t{kCapacity} * kRoutes * 4),
           compact_weights_(std::size_t{kCapacity} * kRoutes * 4) {}
 
+    // New contents for a replay of the captured call: `argument` may change the side word but not
+    // whether the mirrors are given, which capture fixed.
     void upload(const RoundInputs& in, const std::vector<bool>& local,
-                const std::vector<bool>& resident) {
+                const std::vector<bool>& resident, MirrorArgument argument) {
+        if ((argument == MirrorArgument::Absent) != (argument_ == MirrorArgument::Absent)) {
+            throw std::logic_error("a replay cannot add or remove the mirror argument");
+        }
+        argument_                            = argument;
+        const std::vector<std::int32_t> side = side_word(argument);
+        side_.copy_from_host(side.data(), side_.bytes);
         x_.copy_from_host(in.x.data(), x_.bytes);
         ids_.copy_from_host(in.ids.data(), ids_.bytes);
         weights_.copy_from_host(in.weights.data(), weights_.bytes);
@@ -231,7 +265,8 @@ public:
         const ops::MoePartitionMirrors mirrors{
             .expert_ptr = Tensor(expert_ptr_.p, DType::I64, {kExperts}),
             .host_ptr   = Tensor(host_ptr_.p, DType::I64, {kExperts}),
-            .activity   = Tensor(activity_.p, DType::I32, {ops::kMoeMirrorActivityEntries})};
+            .activity   = Tensor(activity_.p, DType::I32, {ops::kMoeMirrorActivityEntries}),
+            .side       = Tensor(side_.p, DType::I32, {1})};
         Tensor routed(routed_local_.data(), DType::I32, {ops::kMoeExpertMaskWords});
         Tensor map(map_.data(), DType::I32, {tokens_});
         Tensor count(count_.data(), DType::I32, {1});
@@ -239,7 +274,7 @@ public:
         Tensor cids(compact_ids_.data(), DType::I32, {kRoutes, kCapacity});
         Tensor cweights(compact_weights_.data(), DType::FP32, {kRoutes, kCapacity});
         ops::moe_expert_partition(x, ids, weights, mask,
-                                  argument_ == MirrorArgument::Present ? &mirrors : nullptr, routed,
+                                  argument_ != MirrorArgument::Absent ? &mirrors : nullptr, routed,
                                   map, count, cx, cids, cweights, stream);
     }
 
@@ -274,24 +309,23 @@ public:
 private:
     int tokens_;
     MirrorArgument argument_;
-    DeviceBuffer x_, ids_, weights_, mask_, expert_ptr_, host_ptr_, activity_;
+    DeviceBuffer x_, ids_, weights_, mask_, expert_ptr_, host_ptr_, activity_, side_;
     GuardedDeviceBuffer routed_local_, map_, count_, compact_x_, compact_ids_, compact_weights_;
 };
 
 // `mirrors` is the share of experts resident in a slot, drawn like a locality share over every
 // expert (Locality::None: no mirror; a resident static-local expert stays local). Without the
-// mirror argument nothing is resident to the Op, so its local set is the static one.
+// mirror argument nothing is resident to the Op, and with the helper's side the mirrored routes
+// stay remote, so in both cases its local set is the static one.
 int partition_case(int tokens, Locality locality, Locality mirrors, MirrorArgument argument,
                    std::uint32_t seed, cudaStream_t stream) {
     std::mt19937 rng(seed);
-    const std::string label       = "moe_expert_partition T=" + std::to_string(tokens) + " " +
-                                    name(locality) + " resident " + name(mirrors) +
-                                    (argument == MirrorArgument::Present ? "" : " without mirrors");
-    const RoundInputs in          = make_round(tokens, rng);
-    const std::vector<bool> local = make_locality(locality, rng);
+    const std::string label = "moe_expert_partition T=" + std::to_string(tokens) + " " +
+                              name(locality) + " resident " + name(mirrors) + " " + name(argument);
+    const RoundInputs in    = make_round(tokens, rng);
+    const std::vector<bool> local    = make_locality(locality, rng);
     const std::vector<bool> resident = make_locality(mirrors, rng);
-    const std::vector<bool> routed =
-        argument == MirrorArgument::Present ? routed_local(local, resident) : local;
+    const std::vector<bool> routed   = routed_local(local, resident, argument);
     PartitionRun run(in, tokens, local, resident, argument);
     run.poison();
     run.invoke(stream);
@@ -301,14 +335,15 @@ int partition_case(int tokens, Locality locality, Locality mirrors, MirrorArgume
 
 // One captured partition replayed with new inputs, a new bitset and a new residency with its
 // mirror slot count (the mirrors a refill or KV reclaim changes between rounds: none for three
-// replays, then some) uploaded before each replay.
+// replays, then some) and, alternately, the primary's and the helper's side word, uploaded before
+// each replay.
 int partition_graph_case(int tokens, std::uint32_t seed, cudaStream_t stream) {
     std::mt19937 rng(seed);
     const std::string label    = "moe_expert_partition graph T=" + std::to_string(tokens);
     RoundInputs in             = make_round(tokens, rng);
     std::vector<bool> local    = make_locality(Locality::Half, rng);
     std::vector<bool> resident = make_locality(Locality::Half, rng);
-    PartitionRun run(in, tokens, local, resident, MirrorArgument::Present);
+    PartitionRun run(in, tokens, local, resident, MirrorArgument::PrimarySide);
     cudaGraph_t graph = nullptr;
     cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
     run.invoke(stream);
@@ -319,16 +354,19 @@ int partition_graph_case(int tokens, std::uint32_t seed, cudaStream_t stream) {
     cuda_check(instantiated, "graph instantiate");
     int failures = 0;
     for (const Locality next : {Locality::Half, Locality::Most, Locality::All, Locality::None}) {
-        in       = make_round(tokens, rng);
-        local    = make_locality(next, rng);
-        resident = make_locality(next == Locality::None ? Locality::Half : Locality::None, rng);
-        const std::vector<bool> routed = routed_local(local, resident);
-        run.upload(in, local, resident);
-        run.poison();
-        cuda_check(cudaGraphLaunch(exec, stream), "graph launch");
-        cuda_synchronize(stream);
-        failures +=
-            run.verify(label + " " + name(next), oracle_partition(in, tokens, routed), routed);
+        for (const MirrorArgument side :
+             {MirrorArgument::HelperSide, MirrorArgument::PrimarySide}) {
+            in       = make_round(tokens, rng);
+            local    = make_locality(next, rng);
+            resident = make_locality(next == Locality::None ? Locality::Half : Locality::None, rng);
+            const std::vector<bool> routed = routed_local(local, resident, side);
+            run.upload(in, local, resident, side);
+            run.poison();
+            cuda_check(cudaGraphLaunch(exec, stream), "graph launch");
+            cuda_synchronize(stream);
+            failures += run.verify(label + " " + name(next) + " " + name(side),
+                                   oracle_partition(in, tokens, routed), routed);
+        }
     }
     cudaGraphExecDestroy(exec);
     return failures;
@@ -595,10 +633,12 @@ int main(int argc, char** argv) {
         cudaStream_t stream = context.stream;
         int failures        = 0;
         if (sanitizer_scope(argc, argv)) {
-            failures += partition_case(96, Locality::Half, Locality::Half, MirrorArgument::Present,
-                                       101U, stream);
-            failures += partition_case(5, Locality::All, Locality::None, MirrorArgument::Present,
-                                       103U, stream);
+            failures += partition_case(96, Locality::Half, Locality::Half,
+                                       MirrorArgument::PrimarySide, 101U, stream);
+            failures += partition_case(96, Locality::Half, Locality::Half,
+                                       MirrorArgument::HelperSide, 102U, stream);
+            failures += partition_case(5, Locality::All, Locality::None,
+                                       MirrorArgument::PrimarySide, 103U, stream);
             failures += join_case(96, 0.6, 105U, stream);
             failures += prefill_routes_case(517, Locality::Half, 107U, stream);
             failures += prefill_join_case(33, 109U, stream);
@@ -610,8 +650,11 @@ int main(int argc, char** argv) {
                 for (const Locality locality :
                      {Locality::All, Locality::None, Locality::Half, Locality::Most}) {
                     for (const Locality mirrors : {Locality::None, Locality::Half}) {
-                        failures += partition_case(tokens, locality, mirrors,
-                                                   MirrorArgument::Present, seed++, stream);
+                        for (const MirrorArgument side :
+                             {MirrorArgument::PrimarySide, MirrorArgument::HelperSide}) {
+                            failures +=
+                                partition_case(tokens, locality, mirrors, side, seed++, stream);
+                        }
                     }
                     failures += partition_case(tokens, locality, Locality::Half,
                                                MirrorArgument::Absent, seed++, stream);

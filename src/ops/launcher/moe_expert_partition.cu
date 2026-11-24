@@ -34,8 +34,9 @@ static_assert(kMoeExpertMaskWords == 2 * kPartitionWarps);
 
 // Grid 1, block 256. Thread t < T first loads its token's 10 route ids into registers, so their
 // latency overlaps phase 0. Phase 0: thread i decides locality of experts i and i + 256 (its
-// static bit, or, while mirror_slots names a nonzero count, resident: its table entry differs
-// from its host record; with no mirror slot the tables are not read); the ballot of warp w over
+// static bit, or, while mirror_side selects the primary and mirror_slots names a nonzero count,
+// resident: its table entry differs from its host record; with the helper's side or no mirror
+// slot the tables are not read); the ballot of warp w over
 // each half is word w, respectively w + 8, of the layer's local set, which lane 0 stores in
 // shared memory and in routed_local. Phase 1, after a block barrier: thread t < T decides whether
 // token t participates; the warp ballots of warps 0 .. kBallotWarps - 1, published in shared
@@ -47,10 +48,10 @@ __global__ void __launch_bounds__(kPartitionThreads) moe_expert_partition_kernel
     const std::uint16_t* __restrict__ x, const std::int32_t* __restrict__ expert_ids,
     const float* __restrict__ route_weights, const std::uint32_t* __restrict__ local_experts,
     const std::uint64_t* __restrict__ expert_ptr, const std::uint64_t* __restrict__ host_ptr,
-    const std::int32_t* __restrict__ mirror_slots, std::uint32_t* __restrict__ routed_local,
-    std::int32_t* __restrict__ compact_map, std::uint32_t* __restrict__ compact_count,
-    std::uint16_t* __restrict__ compact_x, std::int32_t* __restrict__ compact_ids,
-    float* __restrict__ compact_weights, int tokens) {
+    const std::int32_t* __restrict__ mirror_slots, const std::int32_t* __restrict__ mirror_side,
+    std::uint32_t* __restrict__ routed_local, std::int32_t* __restrict__ compact_map,
+    std::uint32_t* __restrict__ compact_count, std::uint16_t* __restrict__ compact_x,
+    std::int32_t* __restrict__ compact_ids, float* __restrict__ compact_weights, int tokens) {
     __shared__ unsigned ballots[kBallotWarps];
     __shared__ int source[kMoeHelperMaxTokens];
     __shared__ std::uint32_t local[kMoeExpertMaskWords];
@@ -63,8 +64,11 @@ __global__ void __launch_bounds__(kPartitionThreads) moe_expert_partition_kernel
     for (int j = 0; j < kRoutes; ++j) {
         routes[j] = thread < tokens ? clamped_expert(expert_ids[thread * kRoutes + j]) : 0;
     }
-    // Uniform across the block: residency can add an expert only while a slot holds a mirror.
-    const bool mirrors = mirror_slots != nullptr && *mirror_slots != 0;
+    // Uniform across the block: residency can add an expert only while the round's mirrored
+    // routes run on the primary and a slot holds a mirror.
+    const bool mirrors = mirror_slots != nullptr &&
+                         *mirror_side == static_cast<std::int32_t>(MoeMirrorSide::Primary) &&
+                         *mirror_slots != 0;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int expert      = thread + half * kPartitionThreads;
@@ -196,13 +200,15 @@ void moe_expert_prefill_join_launch(const float* partial, const std::uint16_t* h
 void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* expert_ids,
                                  const float* route_weights, const std::uint32_t* local_experts,
                                  const std::uint64_t* expert_ptr, const std::uint64_t* host_ptr,
-                                 const std::int32_t* mirror_slots, std::uint32_t* routed_local,
-                                 std::int32_t* compact_map, std::uint32_t* compact_count,
-                                 std::uint16_t* compact_x, std::int32_t* compact_ids,
-                                 float* compact_weights, std::int32_t tokens, cudaStream_t stream) {
+                                 const std::int32_t* mirror_slots, const std::int32_t* mirror_side,
+                                 std::uint32_t* routed_local, std::int32_t* compact_map,
+                                 std::uint32_t* compact_count, std::uint16_t* compact_x,
+                                 std::int32_t* compact_ids, float* compact_weights,
+                                 std::int32_t tokens, cudaStream_t stream) {
     moe_expert_partition_kernel<<<1, kPartitionThreads, 0, stream>>>(
         x, expert_ids, route_weights, local_experts, expert_ptr, host_ptr, mirror_slots,
-        routed_local, compact_map, compact_count, compact_x, compact_ids, compact_weights, tokens);
+        mirror_side, routed_local, compact_map, compact_count, compact_x, compact_ids,
+        compact_weights, tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -102,6 +102,11 @@ Options:
   --helper-pipeline on|off
                       with a helper, pipeline the rounds its policy admits as two lane halves
                       (default on); pipeline-check compares on against unsplit rounds itself
+  --expert-side-table PATH
+                      with a helper, the startup side table of mirrored routes per round class
+                      (runtime/expert_side_table.h; default: every class on the primary); not
+                      lanes-bench, which runs the Engine; lanes-check and pipeline-check take only
+                      a table with one side for every class
   --kv-format F        QSA state format: nvfp4 (default) or bf16
   --lanes L,..         lanes-check and pipeline-check: batch sizes (default 2,4,12);
                        lanes-bench: concurrencies
@@ -252,6 +257,7 @@ struct Options {
     std::int32_t prompt_offset = 0;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     fn::HelperPipeline helper_pipeline = fn::HelperPipeline::Enabled;
+    fn::ExpertSideTable expert_sides;
 #endif
     std::optional<BenchSampler> bench_sampler;
     std::optional<float> bench_temperature;
@@ -361,6 +367,13 @@ Options parse(std::span<char*> args) {
 #else
             throw std::invalid_argument(
                 "--helper-pipeline requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
+        } else if (flag == "--expert-side-table") {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            options.expert_sides = fn::read_expert_side_table(std::filesystem::path(value()));
+#else
+            throw std::invalid_argument(
+                "--expert-side-table requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
         } else if (flag == "--expert-helper-pci") {
             options.expert_helper_pci = ninfer::normalize_helper_pci(value());
@@ -683,6 +696,7 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
         .expert_helper_pci    = options.expert_helper_pci,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         .helper_pipeline = options.helper_pipeline,
+        .expert_sides    = options.expert_sides,
 #endif
     };
     if (options.expert_cache_mib >= 0) {
@@ -2069,12 +2083,34 @@ int run(const Options& options) {
     }
     if (options.decode_forced_mode) { return run_decode_forced(options, all_tokens, sequences); }
     if (options.bench_mode) { return run_bench(options, all_tokens); }
-    if (options.lanes_check_mode) { return run_lanes_check(options, all_tokens); }
+    if (options.lanes_check_mode) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        // Each batched lane is compared with its solo (one-row) run, so a table whose side
+        // depends on the row count would add a side change to the compared numerics.
+        const std::int32_t helper_classes = options.expert_sides.helper_classes();
+        if (helper_classes != 0 && helper_classes != fn::kExpertSideClasses) {
+            throw std::invalid_argument(
+                "lanes-check needs an expert side table with one side for every class");
+        }
+#endif
+        return run_lanes_check(options, all_tokens);
+    }
     if (options.lanes_bench_mode) { return run_lanes_bench(options, all_tokens); }
     if (options.dflash_acceptance_mode) { return run_dflash_acceptance(options, token_file); }
     if (options.lanes_trace_mode) { return run_lanes_trace(options, all_tokens); }
     if (options.lanes_time_mode) { return run_lanes_time(options, all_tokens); }
-    if (options.pipeline_check_mode) { return run_pipeline_check(options, all_tokens); }
+    if (options.pipeline_check_mode) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        // A pipelined half (class rows, W, Halves) is compared exactly with that half run alone
+        // (its own rows, W, Whole), so both must route mirrors to the same card.
+        const std::int32_t helper_classes = options.expert_sides.helper_classes();
+        if (helper_classes != 0 && helper_classes != fn::kExpertSideClasses) {
+            throw std::invalid_argument(
+                "pipeline-check needs an expert side table with one side for every class");
+        }
+#endif
+        return run_pipeline_check(options, all_tokens);
+    }
     if (options.trace_mode) { return run_trace(options, all_tokens); }
     const auto length =
         static_cast<std::int32_t>(all_tokens.size() / static_cast<std::size_t>(sequences));

@@ -1916,8 +1916,10 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         .primary_weight = flex_tail_weight(!helper_round     ? 1
                                            : chunk.half >= 0 ? chunk.round_rows
                                                              : chunk.rows)};
-    // The packet's local set, P union T union the resident mirrors, which the partition derives
-    // from the tables and the local partial then uses; prefill runs the static split.
+    // The packet's local set, P union T union the resident mirrors when the round's class runs
+    // mirrored routes on the primary (P union T when it runs them on the helper), which the
+    // partition derives from the tables and the side table and the local partial then uses;
+    // prefill runs the static split.
     Tensor routed_local(panels.routed_local, DType::I32, {ops::kMoeExpertMaskWords});
     if (helper_prefill) {
         // Every token of the sub-chunk goes to the helper with its helper-owned routes (nearly
@@ -1951,12 +1953,20 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         Tensor compact_ids(panels.compact_ids, DType::I32, {ops::kMoeTopK, tokens});
         Tensor compact_weights(panels.compact_weights, DType::FP32, {ops::kMoeTopK, tokens});
         // Both halves of a pipelined round read the layer's tables before its one admission (the
-        // first half admits nothing), so each half's local set is the one the unsplit round's
-        // partition would give its routes.
+        // first half admits nothing) and the side word of the round's class (rows of the whole
+        // round, so both halves read one word), so each half's local set is the one the unsplit
+        // round's partition would give its routes and the combined local call keeps one mask. The
+        // class, hence the word's address, is fixed when the round's graph is captured.
+        const HelperRoundSplit split =
+            chunk.half >= 0 ? HelperRoundSplit::Halves : HelperRoundSplit::Whole;
+        const std::int32_t side_class = expert_side_class(
+            split == HelperRoundSplit::Halves ? chunk.round_rows : chunk.rows, chunk.width, split);
         const ops::MoePartitionMirrors residency{
             .expert_ptr = expert_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
             .host_ptr   = host_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
-            .activity   = mirror_state_.activity};
+            .activity   = mirror_state_.activity,
+            .side       = Tensor(const_cast<std::int32_t*>(helper_view_.mirror_sides) + side_class,
+                                 DType::I32, {1})};
         ops::moe_expert_partition(x, s.expert_ids, s.route_weights, eligible,
                                   mirrored ? &residency : nullptr, routed_local, map, count,
                                   compact_x, compact_ids, compact_weights, stream_);

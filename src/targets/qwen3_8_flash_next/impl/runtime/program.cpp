@@ -78,6 +78,11 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
         throw std::invalid_argument(
             "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
     }
+#else
+    if (!options.expert_helper_pci && options.expert_sides.helper_classes() > 0) {
+        throw std::invalid_argument("an expert side table with helper classes requires an "
+                                    "expert helper");
+    }
 #endif
     const NgramHashConstants& stored          = table.constants();
     const NgramHashConstants& model_constants = model.ngram_constants();
@@ -444,7 +449,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       helper_(options.expert_helper_pci
                   ? std::make_unique<ExpertHelper>(
                         model, *options.expert_helper_pci, options.lanes, round_width(options),
-                        helper_prefill_tokens(options), options.helper_pipeline, device.stream)
+                        helper_prefill_tokens(options), options.helper_pipeline,
+                        options.expert_sides, device.stream)
                   : nullptr),
       records_(helper_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
       residency_(helper_ ? ExpertResidency(*helper_, extents_.flex_addresses())
