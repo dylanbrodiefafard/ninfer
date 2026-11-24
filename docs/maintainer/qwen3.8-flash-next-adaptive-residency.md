@@ -120,6 +120,9 @@ includes 1% or more (§4.2).
 
 ### 3.2 Order and dependency graph
 
+Stage RM (§17, user decisions D9–D12) supersedes this order and the gates of 2b, 3b and DC for
+movement between P, H and RAM; the graph below still orders the stages RM excludes.
+
 ```text
 2a  fixed per-class flex weight table           (B; buildable before or alongside 1; uses the
     + prefill empty-slot-only admission                existing fixed-work lanes-trace timing)
