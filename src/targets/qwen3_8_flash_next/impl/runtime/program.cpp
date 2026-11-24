@@ -556,14 +556,14 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         residency_.populate_tiers(records_.store(), fixed, kExpertHelperCalibCounts, device.stream,
                                   ExpertTiers{.primary_slots     = placement.primary_slot,
                                               .admit_eligibility = placement.admission_mask,
-                                              .local             = placement.local_eligibility,
                                               .pinned_pools      = &records_.pinned_pools,
                                               .mirror_domain     = placement.mirror_mask,
                                               .warm_flex         = records_.warm_flex,
                                               .helper            = helper_.get(),
                                               .warm_rows         = options.lanes,
                                               .bank_addresses    = bank_addresses,
-                                              .ram_slack = {slack_slots[0], slack_slots[1]}});
+                                              .ram_slack         = {slack_slots[0], slack_slots[1]},
+                                              .local             = placement.local_eligibility});
         if (adaptive) {
             residency_.set_refill_copy_delay(options.expert_movement.reader_delay_us);
             movement_ = std::make_unique<ExpertMovement>(
