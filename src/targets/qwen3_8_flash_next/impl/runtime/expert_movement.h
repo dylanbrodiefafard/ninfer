@@ -103,6 +103,8 @@ public:
     // The route-profile telemetry: cumulative counters, the epochs completed since the previous
     // call (which it hands over) and every record's location now.
     [[nodiscard]] ExpertMovementTelemetry take_telemetry();
+    // Puts back the epochs of a telemetry whose snapshot could not be written, ahead of newer ones.
+    void restore_epochs(std::vector<ExpertMovementEpoch> epochs);
 
     [[nodiscard]] bool idle() const noexcept;
     // Waits for the CUDA movement copies queued so far; teardown only (errors are not reported).
@@ -112,7 +114,11 @@ private:
     struct Exchange;
     struct Fence;
 
-    [[nodiscard]] bool can_start(const ExpertExchange& plan) const;
+    // Whether `plan` can start now, must wait for slack that pending exchanges and fences will
+    // free, or can never start as planned (its records moved, are busy or the slack will not
+    // return).
+    enum class StartCheck : std::uint8_t { Ready, AwaitSlack, Invalid };
+    [[nodiscard]] StartCheck check_start(const ExpertExchange& plan) const;
     void start(const ExpertExchange& plan);
     void advance(Exchange& exchange, cudaStream_t stream);
     void verify_ram_copy(std::int32_t code, ExpertSlotId slot) const;

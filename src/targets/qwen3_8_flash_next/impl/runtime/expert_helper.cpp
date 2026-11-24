@@ -13,11 +13,9 @@
 
 #include <algorithm>
 #include <chrono>
-#include <deque>
 #include <cstdio>
 #include <cstring>
-#include <utility>
-#include <tuple>
+#include <deque>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -25,6 +23,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
@@ -39,8 +39,12 @@ std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
 constexpr std::size_t kHelperUploadDeviceBytes =
     ExpertHelperUploader::device_bytes(static_cast<std::size_t>(kLayers) * 512);
-// The bank probe's resolution: the largest single allocation is found within this many bytes.
-constexpr std::size_t kBankProbeStepBytes = std::size_t{64} << 20;
+// The bank is one allocation of at most the device's total VRAM less this many bytes. On the R9700
+// (34,208,743,424 bytes, ROCm 7.1) one hipMalloc above about total - 700 MB fails although that
+// much is free: the largest that succeeded varied between runs from 33.48 to 33.52 GB, and 33.55 GB
+// failed with 340 MB more free. A fixed bound keeps the placement a function of the device and the
+// reserve alone, so a restart reproduces it.
+constexpr std::size_t kBankUnallocatableBytes = std::size_t{768} << 20;
 // One probe registration of host memory; the RAM pool's registration is charged per started unit
 // of this size, plus one unit per pinned chunk for each registration's fixed cost.
 constexpr std::size_t kRegistrationProbeBytes = std::size_t{256} << 20;
@@ -137,10 +141,8 @@ struct ExpertHelper::Impl {
     std::size_t sampled_free_bytes = initial.free_bytes;
     std::size_t prepared_bytes = 0, prepared_requested_bytes = 0;
     ExpertResidencyMode residency;
-    // The largest single allocation the bank can take (probed), and the probe's allocation, held
-    // until place() allocates the bank so nothing else takes or fragments that memory.
+    // The largest bank: total VRAM less kBankUnallocatableBytes.
     std::size_t bank_limit_bytes = 0;
-    std::unique_ptr<HipBuffer> bank_hold;
     // Helper VRAM one kRegistrationProbeBytes registration took (adaptive residency), the
     // registration reserve the placement implies, and what register_host has taken so far.
     std::size_t registration_unit_bytes    = 0;
@@ -183,7 +185,7 @@ struct ExpertHelper::Impl {
 
     // An adaptive-residency bank copy queued on the staging's copy stream.
     struct BulkCopy {
-        std::uint64_t id = 0;
+        ExpertHelper::BankCopyId id{};
         BankCopy direction{};
         HipEvent done;
         std::chrono::steady_clock::time_point deadline{};
@@ -200,6 +202,8 @@ struct ExpertHelper::Impl {
     // A mirror readback or bank copy failed or passed its deadline: the helper is poisoned for
     // good.
     bool mirror_failed = false;
+    // Qualification (inject_bulk_copy_fault): the next completion query of a copy fails.
+    bool injected_copy_failure = false;
 
     // The bank's byte offset of a record-sized span at bank_address; std::logic_error unless the
     // span is 256-byte aligned and lies within the bank.
@@ -216,6 +220,10 @@ struct ExpertHelper::Impl {
     // Polls one bank copy as mirror_readback_finished polls a readback.
     [[nodiscard]] bool bulk_copy_finished(BulkCopy& copy) {
         if (copy.finished) { return true; }
+        if (injected_copy_failure) {
+            mirror_failed = true;
+            throw HipError("expert helper bank copy failed (injected)");
+        }
         try {
             copy.finished = copy.done.ready();
         } catch (...) {
@@ -230,14 +238,15 @@ struct ExpertHelper::Impl {
         return copy.finished;
     }
 
-    [[nodiscard]] BulkCopy& bulk_copy(std::uint64_t id) {
+    [[nodiscard]] BulkCopy& bulk_copy(ExpertHelper::BankCopyId id) {
         for (const auto& copy : bulk_copies) {
             if (copy->id == id) { return *copy; }
         }
-        throw std::logic_error("expert helper bank copy " + std::to_string(id) + " is not queued");
+        throw std::logic_error("expert helper bank copy " +
+                               std::to_string(static_cast<std::uint64_t>(id)) + " is not queued");
     }
 
-    void retire_bulk_copy(std::uint64_t id) {
+    void retire_bulk_copy(ExpertHelper::BankCopyId id) {
         std::erase_if(bulk_copies, [id](const auto& copy) { return copy->id == id; });
     }
 
@@ -402,7 +411,9 @@ struct ExpertHelper::Impl {
         prepared_bytes           = measured_use_bytes(prepared_requested_bytes, "graph setup");
         memory.reserve_bytes     = prepared_bytes + kHelperUploadDeviceBytes + kHelperHeadroomBytes;
         if (residency == ExpertResidencyMode::Adaptive) { probe_registration(); }
-        probe_bank();
+        bank_limit_bytes = initial.total_bytes > kBankUnallocatableBytes
+                               ? (initial.total_bytes - kBankUnallocatableBytes) / 256 * 256
+                               : 0;
     }
 
     // Measures the helper VRAM that registering kRegistrationProbeBytes of CUDA-pinned host
@@ -417,34 +428,6 @@ struct ExpertHelper::Impl {
             return device.info().free_bytes;
         }();
         registration_unit_bytes = before > after ? before - after : 0;
-    }
-
-    // Finds the largest single allocation, within kBankProbeStepBytes, of at most the budget the
-    // reserve leaves, and holds it: one allocation of the whole free VRAM can fail although the
-    // memory is free.
-    void probe_bank() {
-        if (initial.free_bytes <= memory.reserve_bytes) { return; }
-        std::size_t good = 0, bad = (initial.free_bytes - memory.reserve_bytes) / 256 * 256;
-        device.bind();
-        if (auto whole = HipBuffer::try_allocate(bad)) {
-            bank_limit_bytes = bad;
-            bank_hold        = std::move(whole);
-            return;
-        }
-        while (bad - good > kBankProbeStepBytes) {
-            const std::size_t middle = (good + (bad - good) / 2) / 256 * 256;
-            if (HipBuffer::try_allocate(middle)) {
-                good = middle;
-            } else {
-                bad = middle;
-            }
-        }
-        // The probe freed its last success; take it again, stepping down should the space have
-        // fragmented since.
-        while (good != 0 && !(bank_hold = HipBuffer::try_allocate(good))) {
-            good = good > kBankProbeStepBytes ? good - kBankProbeStepBytes : 0;
-        }
-        bank_limit_bytes = good;
     }
 
     // Helper VRAM the registration of a RAM pool of `pool_bytes` takes: per started probe unit,
@@ -546,10 +529,16 @@ struct ExpertHelper::Impl {
         const auto codecs         = codec_map(model.expert_records());
         std::tie(placement, registration_reserve_bytes) = plan_with_registration(model, fixed);
         primary                                         = fixed;
-        // The probe's allocation is at least the bank; releasing it right before the bank
-        // allocation leaves the bank that memory.
-        bank_hold.reset();
-        HipBuffer& bank = records.emplace(placement.helper_bytes[0] + placement.helper_bytes[1]);
+        const std::size_t bank_bytes = placement.helper_bytes[0] + placement.helper_bytes[1];
+        try {
+            records.emplace(bank_bytes);
+        } catch (const HipError& error) {
+            throw HipError(
+                "expert helper " + initial.pci + ": the bank of " + std::to_string(bank_bytes) +
+                " bytes (at most total VRAM less " + std::to_string(kBankUnallocatableBytes) +
+                " bytes) did not fit; another process may hold helper memory: " + error.what());
+        }
+        HipBuffer& bank               = records.value();
         const HipBuffer& table_buffer = table.value();
         const HipBuffer& scale_buffer = scales.value();
 
@@ -642,7 +631,7 @@ struct ExpertHelper::Impl {
             max_t, split_tokens, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
             prefill_tokens);
         std::fprintf(stderr,
-                     "expert-helper memory-probe bank-limit=%zu registration-unit=%zu "
+                     "expert-helper memory bank-limit=%zu registration-unit=%zu "
                      "registration-reserve=%zu\n",
                      bank_limit_bytes, registration_unit_bytes, registration_reserve_bytes);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
@@ -880,8 +869,9 @@ void ExpertHelper::abandon_mirror_readback() noexcept {
     }
 }
 
-std::uint64_t ExpertHelper::begin_bank_copy(BankCopy direction, std::uint64_t bank_address,
-                                            void* host, std::size_t bytes) {
+ExpertHelper::BankCopyId ExpertHelper::begin_bank_copy(BankCopy direction,
+                                                       std::uint64_t bank_address, void* host,
+                                                       std::size_t bytes) {
     impl_->require_records();
     if (!impl_->mirror_staging || host == nullptr) {
         throw std::logic_error("expert helper bank copy without a copy stream or host memory");
@@ -891,7 +881,7 @@ std::uint64_t ExpertHelper::begin_bank_copy(BankCopy direction, std::uint64_t ba
         static_cast<std::byte*>(impl_->records->data()) + impl_->bank_offset(bank_address, bytes);
     impl_->device.bind();
     auto copy               = std::make_unique<Impl::BulkCopy>();
-    copy->id                = impl_->next_bulk_id++;
+    copy->id                = BankCopyId{impl_->next_bulk_id++};
     copy->direction         = direction;
     copy->deadline          = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
     const HipStream& stream = impl_->mirror_staging->copy_stream;
@@ -906,12 +896,12 @@ std::uint64_t ExpertHelper::begin_bank_copy(BankCopy direction, std::uint64_t ba
         impl_->mirror_failed = true;
         throw;
     }
-    const std::uint64_t id = copy->id;
+    const BankCopyId id = copy->id;
     impl_->bulk_copies.push_back(std::move(copy));
     return id;
 }
 
-bool ExpertHelper::bank_copy_done(std::uint64_t id) {
+bool ExpertHelper::bank_copy_done(BankCopyId id) {
     if (impl_->mirror_failed) { throw HipError("expert helper poisoned by an x4 copy"); }
     Impl::BulkCopy& copy = impl_->bulk_copy(id);
     if (!impl_->bulk_copy_finished(copy)) { return false; }
@@ -919,11 +909,12 @@ bool ExpertHelper::bank_copy_done(std::uint64_t id) {
     return true;
 }
 
-void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t entry, std::uint64_t after) {
+void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t entry,
+                                    std::optional<BankCopyId> after) {
     impl_->require_records();
     impl_->device.bind();
-    if (after != 0) {
-        Impl::BulkCopy& copy = impl_->bulk_copy(after);
+    if (after) {
+        Impl::BulkCopy& copy = impl_->bulk_copy(*after);
         if (copy.direction != BankCopy::ToBank || !copy.finished) {
             throw std::logic_error("a bank entry follows only a completed copy into the bank");
         }
@@ -931,13 +922,36 @@ void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t entry, std:
     }
     write_expert_bank_entry(static_cast<std::uint64_t*>(impl_->table->data()), code, entry,
                             impl_->stream);
-    if (after != 0) { impl_->retire_bulk_copy(after); }
+    if (after) { impl_->retire_bulk_copy(*after); }
 }
 
 std::int32_t ExpertHelper::bulk_copies_in_flight() const noexcept {
     const auto* staging = impl_->mirror_staging.get();
     const bool readback = staging != nullptr && staging->state != Impl::MirrorStaging::State::Idle;
     return static_cast<std::int32_t>(impl_->bulk_copies.size()) + (readback ? 1 : 0);
+}
+
+void ExpertHelper::inject_bulk_copy_fault(BulkCopyFault fault, std::chrono::microseconds hold) {
+    impl_->require_records();
+    switch (fault) {
+    case BulkCopyFault::Hold: {
+        if (!impl_->mirror_staging || hold.count() <= 0) {
+            throw std::logic_error("a copy-stream hold needs the copy stream and a duration");
+        }
+        const auto ticks = static_cast<std::uint64_t>(static_cast<double>(hold.count()) *
+                                                      impl_->wall_clock_ticks_per_us);
+        hold_stream(impl_->mirror_staging->copy_stream, ticks);
+        break;
+    }
+    case BulkCopyFault::Expiry:
+        for (const auto& copy : impl_->bulk_copies) {
+            copy->deadline = std::chrono::steady_clock::now();
+        }
+        break;
+    case BulkCopyFault::Failure:
+        impl_->injected_copy_failure = true;
+        break;
+    }
 }
 
 bool ExpertHelper::drain_bulk_copies() noexcept {
@@ -1066,7 +1080,9 @@ void ExpertHelper::seal_prefill_round() {
 }
 
 void ExpertHelper::check_failure() const {
-    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
+    if (impl_->mirror_failed) {
+        throw HipError("expert helper poisoned by a mirror readback or bank copy");
+    }
     const auto error = impl_->mailbox.failure();
     if (error.code != ExpertWireError::None) {
         throw HipError("expert helper poisoned sequence=" + std::to_string(error.sequence) +

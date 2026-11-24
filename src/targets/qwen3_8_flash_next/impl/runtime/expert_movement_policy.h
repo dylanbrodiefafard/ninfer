@@ -32,7 +32,9 @@ struct ExpertMovementParams {
     // Decode rounds per epoch, and the exchanges one epoch may plan per queue.
     std::int32_t epoch_rounds    = 64;
     std::int32_t epoch_exchanges = 64;
-    // Starts per settled boundary and exchanges (Gen5) or primitive copies (x4) in flight.
+    // Starts per settled boundary, and the exchanges in flight per queue: gen5_in_flight P <-> RAM
+    // exchanges; x4_in_flight H <-> RAM and P <-> H exchanges (through all their phases), which
+    // also bounds the x4 copies in flight, mirror readbacks included.
     std::int32_t gen5_starts    = 1;
     std::int32_t gen5_in_flight = 2;
     std::int32_t x4_starts      = 1;

@@ -8,10 +8,10 @@
 
 #include <algorithm>
 #include <bit>
-#include <cstring>
-#include <new>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -378,10 +378,11 @@ void ExpertResidency::populate_tiers(ExpertHostStore& store, const ExpertSlotPla
     std::vector<std::uint32_t> eligible(local.size());
     std::vector<std::uint32_t> mirror(local.size());
     directory_.value().write_bitsets(local, eligible, mirror);
-    if (!std::ranges::equal(eligible, tiers.admit_eligibility) ||
+    if (!std::ranges::equal(local, tiers.local) ||
+        !std::ranges::equal(eligible, tiers.admit_eligibility) ||
         !std::ranges::equal(mirror, tiers.mirror_domain)) {
-        throw std::logic_error("ExpertResidency: the directory disagrees with the tiers' admission "
-                               "or mirror bitsets");
+        throw std::logic_error("ExpertResidency: the directory disagrees with the tiers' local, "
+                               "admission or mirror bitsets");
     }
     check_cuda(cudaMemcpyAsync(local_bits_.data, local.data(), local_bits_.bytes(),
                                cudaMemcpyHostToDevice, stream),

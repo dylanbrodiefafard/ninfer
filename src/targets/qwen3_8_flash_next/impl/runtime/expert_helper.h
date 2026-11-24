@@ -8,8 +8,10 @@
 #include "runtime/round_timing.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -122,8 +124,7 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
-    // Construction measures the helper's non-record device memory and probes the largest single
-    // allocation the bank can take, which it holds until place(); with adaptive residency it also
+    // Construction measures the helper's non-record device memory; with adaptive residency it also
     // measures what registering host memory with HIP costs in helper VRAM (the RAM pool's
     // registration, register_host).
     ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
@@ -132,8 +133,8 @@ public:
     // The placement place() makes for fixed_primary, without allocating device storage. The
     // Program sizes the fixed pools with the same measured helper budget before placing. The bank
     // budget is the free VRAM less the non-record reserve and, with adaptive residency, less the
-    // registration of the RAM pool this placement implies (its tail plus the slack), at most the
-    // probed single allocation.
+    // registration of the RAM pool this placement implies (its tail plus the slack), and at most
+    // the device's total VRAM less a fixed 768 MiB (one allocation larger fails on the R9700).
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
                                              const ExpertSlotPlan& fixed_primary) const;
     // Called once, after capture and before uploading any records. With adaptive residency the
@@ -216,19 +217,28 @@ public:
     // HipError and poison the helper. Requires place and a copy stream (placement with movement
     // or mirrors); invalid ids or addresses throw std::logic_error.
     enum class BankCopy : std::uint8_t { ToHost, ToBank };
-    [[nodiscard]] std::uint64_t begin_bank_copy(BankCopy direction, std::uint64_t bank_address,
-                                                void* host, std::size_t bytes);
-    [[nodiscard]] bool bank_copy_done(std::uint64_t id);
+    // A queued bank copy, distinct from table entries and addresses.
+    enum class BankCopyId : std::uint64_t {};
+    [[nodiscard]] BankCopyId begin_bank_copy(BankCopy direction, std::uint64_t bank_address,
+                                             void* host, std::size_t bytes);
+    [[nodiscard]] bool bank_copy_done(BankCopyId id);
     // Queues on the execution stream, before the next round, the bank-table entry of `code`:
     // entry is bank address | codec for a record moved into the bank, 0 for one moved out. With
-    // a nonzero `after` (a completed ToBank copy) the stream first waits on that copy's event, so
-    // the round that reads the entry observes the copied bytes; the copy is then retired.
-    void write_bank_entry(std::int32_t code, std::uint64_t entry, std::uint64_t after);
+    // `after` (a completed ToBank copy) the stream first waits on that copy's event, so the round
+    // that reads the entry observes the copied bytes; the copy is then retired.
+    void write_bank_entry(std::int32_t code, std::uint64_t entry, std::optional<BankCopyId> after);
     // x4 copies not yet retired, a pending or draining mirror readback included.
     [[nodiscard]] std::int32_t bulk_copies_in_flight() const noexcept;
     // Teardown: waits for every queued x4 copy until its deadline. False when any failed or
     // expired: the caller must then keep the host memory those copies use. Never throws.
     [[nodiscard]] bool drain_bulk_copies() noexcept;
+    // Qualification only: faults of the x4 copies. Hold queues a kernel that keeps the copy stream
+    // busy for `hold` ahead of the copies queued later, so they stay in flight; Expiry moves the
+    // deadline of every queued copy to now; Failure makes the next completion query of any copy
+    // fail as a HIP error would. Expiry and Failure poison the helper at that query.
+    enum class BulkCopyFault : std::uint8_t { Hold, Expiry, Failure };
+    void inject_bulk_copy_fault(BulkCopyFault fault,
+                                std::chrono::microseconds hold = std::chrono::microseconds{0});
     // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
     // layer programs, or 96 for a pipelined round: each layer's first half, then its second)
     // before CUDA A; a Halves split must be one round_split selects. finish joins both streams and

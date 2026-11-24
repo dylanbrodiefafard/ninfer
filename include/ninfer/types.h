@@ -12,9 +12,9 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -207,6 +207,13 @@ struct ExpertResidencyOptions {
         return half_life_lookups || hysteresis || gen5_starts || x4_starts || criticality_gate;
     }
 };
+
+// Whether `flag` is one of the --expert-residency flags parse_expert_residency_flag applies.
+[[nodiscard]] inline bool is_expert_residency_flag(std::string_view flag) noexcept {
+    return flag == "--expert-residency" || flag == "--expert-residency-half-life" ||
+           flag == "--expert-residency-hysteresis" || flag == "--expert-residency-gen5-rate" ||
+           flag == "--expert-residency-x4-rate" || flag == "--expert-residency-gate";
+}
 
 // Applies one of the --expert-residency flags (--expert-residency static|adaptive,
 // --expert-residency-half-life LOOKUPS, --expert-residency-hysteresis RATIO,

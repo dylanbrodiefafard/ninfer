@@ -365,6 +365,9 @@ public:
     // qualification go through ExpertMovement::request).
     [[nodiscard]] ExpertMovement* expert_movement() noexcept { return movement_.get(); }
 
+    // Qualification only: the helper, null without one (fault injection).
+    [[nodiscard]] ExpertHelper* expert_helper() noexcept { return helper_.get(); }
+
     // Qualification only, adaptive residency, at a settled boundary with no exchange in flight:
     // checks every record's device table entries (expert_table against its durable entry or its
     // own flex slot, host_table exactly), the local, eligible and mirror bitsets and the helper's

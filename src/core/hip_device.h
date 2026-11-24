@@ -8,7 +8,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -76,9 +75,6 @@ private:
 class HipBuffer {
 public:
     explicit HipBuffer(std::size_t bytes = 0);
-    // The buffer, or null when the device cannot place a single allocation of `bytes` (out of
-    // memory); other failures throw HipError. A startup probe of the largest allocation.
-    [[nodiscard]] static std::unique_ptr<HipBuffer> try_allocate(std::size_t bytes);
     ~HipBuffer();
     HipBuffer(const HipBuffer&)            = delete;
     HipBuffer& operator=(const HipBuffer&) = delete;
@@ -87,9 +83,6 @@ public:
 
     [[nodiscard]] std::size_t size() const noexcept { return bytes_; }
 private:
-    HipBuffer(void* data, std::size_t bytes, int device) noexcept
-        : data_(data), bytes_(bytes), device_(device) {}
-
     void* data_        = nullptr;
     std::size_t bytes_ = 0;
     int device_        = -1;

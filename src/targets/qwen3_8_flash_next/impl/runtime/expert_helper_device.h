@@ -28,6 +28,10 @@ struct ExpertHelperBank {
 void write_expert_bank_entry(std::uint64_t* table, std::int32_t code, std::uint64_t entry,
                              const HipStream& stream);
 
+// Qualification only: keeps `stream` busy for `ticks` of the constant wall clock (wall_clock64)
+// with one thread, so work queued behind it starts later. Launch failures throw HipError.
+void hold_stream(const HipStream& stream, std::uint64_t ticks);
+
 // Qualification only: writes to *out, on `stream`, the expert_record_checksum of the `bytes`-byte
 // record the bank table names for `code` (0 for an empty entry), read by a helper kernel through
 // the R9700's caches as the expert kernels read it. Ordered after the stream's earlier bank-entry

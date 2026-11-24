@@ -21,6 +21,14 @@ __global__ void write_bank_entry(std::uint64_t* table, std::int32_t code, std::u
     table[code] = entry;
 }
 
+// One thread polls the constant wall clock until `ticks` have passed, sleeping between polls.
+__global__ void hold_kernel(std::uint64_t ticks) {
+    const auto start = static_cast<std::uint64_t>(wall_clock64());
+    while (static_cast<std::uint64_t>(wall_clock64()) - start < ticks) {
+        __builtin_amdgcn_s_sleep(64);
+    }
+}
+
 constexpr int kChecksumThreads = 256;
 
 // One block of kChecksumThreads threads: thread t mixes the record's U64 words t, t + 256, ...
@@ -51,6 +59,16 @@ __global__ void bank_record_checksum(const std::uint64_t* table, std::int32_t co
 }
 
 } // namespace
+
+void hold_stream(const HipStream& stream, std::uint64_t ticks) {
+    stream.bind();
+    hold_kernel<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(ticks);
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) {
+        throw HipError(std::string("expert helper stream hold launch: ") +
+                       hipGetErrorString(status));
+    }
+}
 
 void launch_bank_record_checksum(const std::uint64_t* table, std::int32_t code, std::size_t bytes,
                                  std::uint64_t* out, const HipStream& stream) {

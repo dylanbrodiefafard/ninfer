@@ -657,7 +657,8 @@ void moe_expert_residency_commit(Tensor& expert_ptr, Tensor& host_ptr, const Moe
         ranges.push_back(range_of(*bits));
     }
     if (!contiguous_2d(entries, DType::I64, sizeof(std::int64_t)) ||
-        entries.ne[0] != kMoeResidencyEntryWords || entries.ne[1] > kMoeResidencyMaxEntries) {
+        entries.ne[0] != kMoeResidencyEntryWords || entries.ne[1] < 1 ||
+        entries.ne[1] > kMoeResidencyMaxEntries) {
         throw std::invalid_argument(op + ": entries must be contiguous I64 [8,n], n in [1, 4096]");
     }
     if (!contiguous_2d(error, DType::I32, sizeof(std::int32_t)) || error.ne[0] != 1 ||

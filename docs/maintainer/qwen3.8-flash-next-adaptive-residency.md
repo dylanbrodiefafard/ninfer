@@ -656,12 +656,15 @@ slot set is fixed at startup.
   mapping does not lower reported free VRAM).
 - **Bank allocation limit (both modes).** One `hipMalloc` of the whole bank budget can fail with
   free VRAM to spare. On the R9700, 33.55 GB failed with about 340 MB more free, and the largest
-  allocation that succeeded varied between runs from 33.48 GB to 33.52 GB. Helper construction
-  probes the largest single allocation within the budget (64 MiB resolution) and holds it until
-  `place` allocates the bank, which caps the budget at the probed limit. Before this, a startup
-  whose bank filled the budget (a host tail beside the bank) could fail with "allocate device
-  buffer: out of memory", for example `--with-helper --flex-refill` at two lanes on base 5d02b5ce6
-  (3 of 3 runs). Static placements whose bank fits under the limit are unchanged.
+  allocation that succeeded varied between runs from 33.48 GB to 33.52 GB (about total VRAM
+  less 690 to 730 MB). The bank budget is therefore at most the device's total VRAM less a fixed
+  768 MiB, a bound that depends only on the device, so a restart reproduces the placement; a bank
+  allocation that still fails stops startup with an error naming that bound. Before this, a
+  startup whose bank filled the budget (a host tail beside the bank) failed intermittently with
+  "allocate device buffer: out of memory", for example `--with-helper --flex-refill` at two lanes
+  on base 5d02b5ce6 (3 of 3 runs), and 8 lanes with a 5 GiB primary cache (1 of 3). Placements whose
+  bank is within the bound (33.40 GB on the R9700), every full-coverage placement among them, are
+  those of the base; a capped placement holds less than the base attempted.
 
 **Invariant (C′).** After every commit, each record has exactly one durable location, and its slot
 is named only by that location's tables. Flex slots hold clean duplicates of RAM records (tail
@@ -863,7 +866,11 @@ reader that can still name it has passed.
   and no speculative round. Starts do not depend on Engine ingress, an active prefill lane, or KV
   `copy_hold_` / `live_transfer_`. Commits obey the same rule.
   - Each queue starts at most its per-boundary limit.
-  - At most `x4_in_flight` x4 copies are in flight, mirror readbacks included.
+  - `x4_in_flight` bounds both the x4 exchanges in flight (H↔RAM and P↔H, through all their
+    phases, CUDA-only ones included) and the x4 copies in flight, mirror readbacks included.
+  - A planned exchange whose RAM slack is still held by unfinished exchanges or fences waits at
+    the head of its queue; one whose records moved or are busy, or whose slack nothing pending
+    will free, is dropped.
   - The service returns a poll delay while any move, fence, epoch copy or x4 copy is outstanding,
     so an idle server finishes its exchanges and returns its slack.
   - Copies may overlap prefill rounds; the small prefill cost is accepted (decode first).
@@ -878,7 +885,7 @@ reader that can still name it has passed.
 | `epoch_rounds` | 64 | — |
 | `epoch_exchanges` (per queue) | 64 | — |
 | `gen5_starts` / `gen5_in_flight` (exchanges) | 1 / 2 | `--expert-residency-gen5-rate` (starts) |
-| `x4_starts` / `x4_in_flight` (copies) | 1 / 1 | `--expert-residency-x4-rate` (starts) |
+| `x4_starts` / `x4_in_flight` (exchanges and copies) | 1 / 1 | `--expert-residency-x4-rate` (starts) |
 | `criticality_gate` / `criticality_margin` | on / 0.05 | `--expert-residency-gate on\|off` |
 | `cost_primary_us`, `cost_helper_us`, `cost_ram_us` | 1.7, 4.5, 42 | — |
 | `verify_moves` (CPU checksum of copies into RAM) | on | — |
@@ -1048,14 +1055,19 @@ The CPU policy, its oracle and the replay tool are built alongside steps 1–2.
 **Status.** Steps 1–3 are implemented. Test 5 runs as the engine-test modes
 `--helper-residency` (scripted exchanges of every kind), `--helper-residency-policy` and
 `--helper-residency-schedule` (DFlash K3 at eight lanes, a 40,000-token prefill interleaved with
-rounds, KV reclaims with exchanges in flight), all with poisoned slots and 2 ms reader delays
-(`reader_delay_us`) on the refill-copy, fill and compute streams at every boundary. Test 6 is
+rounds, KV reclaims with exchanges in flight), all with poisoned slots, and the scripted and
+schedule modes with a 20 ms delay (`reader_delay_us`) in front of each refill copy on the refill
+copy stream, the one reader of host records whose work spans boundaries; the fill stream, refill
+select and graph A get no delay, since their reads of freed slots settle within the round. Test 6 is
 `verify_expert_residency`: it reads every bank record both by DMA and with a helper kernel
 (`bank_record_checksum`), after the scripted mode has read the slots' previous occupants through
-the R9700's caches. Test 9 covers teardown with exchanges in flight. Open:
+the R9700's caches. Test 8 compares graph and eager decode bit for bit after the scripted moves,
+over round pairs that start from the same expert table. Test 9 covers teardown with exchanges in
+flight, and `--helper-residency-fault-expiry` and `--helper-residency-fault-failure` inject a
+passed deadline or a failed completion into an H->RAM copy held in flight: the boundary fails
+with HipError, nothing commits, the next decode refuses to run and teardown keeps the pool. Open:
 
-- tests 2 (CPU executor model) and 8 (graph against eager), and injected HIP copy failures and
-  deadline expiry;
+- test 2 (CPU executor model);
 - bank slots are not poisoned: no bank slot enters a free list, and the exchange that empties one
   rewrites it, so test 6 is the check that covers it;
 - mirror readbacks share the x4 stream with bank copies, and `bulk_copies_in_flight` counts a

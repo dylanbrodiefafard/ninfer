@@ -47,9 +47,11 @@ inline constexpr std::size_t kExpertHostChunkBytes = std::size_t{4} << 30;
  * failures propagate.
  *
  * The loader fills each kept record once with write_record before device work reads it;
- * concurrent write_record calls for distinct records are safe. Records are then immutable:
- * moe_experts reads them through device_addresses() while the store lives. Moving the store keeps
- * every address.
+ * concurrent write_record calls for distinct records are safe. record() and device_addresses()
+ * describe that startup placement. With static residency the records are then immutable. With
+ * adaptive residency the store's chunks are RAM slots of the ExpertDirectory, and a record changes
+ * only through writable_record while the directory holds its slot busy for a move. Moving the
+ * store keeps every address.
  */
 class ExpertHostStore {
 public:
@@ -167,6 +169,8 @@ class ExpertHelper;
 //   admit_eligibility U32 [L,16] bitsets (bit e % 32 of word e / 32 of layer l's row): the records
 //                     the cache may admit, which are F3 records outside P and outside the helper's
 //                     bank (the tail). Only flex slots hold them.
+//   local             U32 [L,16] bitsets: the records the 5090 computes (P and the tail), with the
+//                     helper; the directory's local bitset must equal it.
 //   pinned_pools      each codec's fixed-slot memory, already holding P at its primary slots
 //                     (slots * record bytes, nothing for a codec without fixed slots). Residency
 //                     adopts it; it is null exactly when the tiers are empty.
@@ -186,6 +190,7 @@ class ExpertHelper;
 struct ExpertTiers {
     std::span<const std::int32_t> primary_slots;
     std::span<const std::uint32_t> admit_eligibility;
+    std::span<const std::uint32_t> local{};
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags>* pinned_pools = nullptr;
     std::span<const std::uint32_t> mirror_domain{};
     std::span<const WarmFlexRecord> warm_flex{};

@@ -23,6 +23,10 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "core/hip_device.h"
+#    include "runtime/expert_helper.h"
+#endif
 #include "load/binder.h"
 #include "runtime/program.h"
 #include "ninfer/ops/hyper_connection.h"
@@ -1904,6 +1908,74 @@ void helper_residency_startup(const Inputs& inputs, std::string_view pci) {
     std::cout << "helper residency startup: C12, 1000000 KV tokens, two requests completed\n";
 }
 
+// Injected x4 faults (--helper-residency-fault-expiry, --helper-residency-fault-failure, one per
+// process: a poisoned helper keeps its bank until exit): with a copy into RAM held in flight on
+// the x4 stream, a passed deadline or a failed completion query must fail the next boundary with
+// HipError, commit nothing, poison the helper so the next decode round refuses to run (no round
+// with weights the move left half-copied), and leave a teardown that keeps the pool without
+// crashing.
+void helper_residency_fault(const Inputs& inputs, std::string_view pci,
+                            fn::ExpertHelper::BulkCopyFault fault) {
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    const char* name = fault == fn::ExpertHelper::BulkCopyFault::Expiry ? "expiry" : "failure";
+    {
+        fn::ProgramOptions options;
+        options.ngram_table                  = inputs.ngram_table;
+        options.context_tokens               = 32768;
+        options.kv_capacity_tokens           = 4 * 32768;
+        options.lanes                        = 8;
+        options.expert_helper_pci            = ninfer::normalize_helper_pci(pci);
+        options.expert_cache_bytes           = std::size_t{5} << 30;
+        options.expert_residency             = fn::ExpertResidencyMode::Adaptive;
+        options.expert_movement.epoch_rounds = 1 << 30; // only the requested exchange runs
+        fn::Program program(model, options, device);
+        fn::ExpertMovement& movement         = *program.expert_movement();
+        const fn::ExpertDirectory& directory = *program.experts().directory();
+        const fn::Lane lane                  = program.open_lane(4096, fn::LaneSampling{}).value();
+        const auto first                     = program.prefill_step(lane, prompt_tokens(200, 77));
+        std::array<std::int32_t, 1> token{first.next_token};
+        std::int32_t up = -1, down = -1;
+        for (std::int32_t code = 0; code < directory.records() && (up < 0 || down < 0); ++code) {
+            if (directory.codec(code) != ninfer::ops::MoeExpertCodec::F3G32) { continue; }
+            if (up < 0 && directory.location(code) == fn::ExpertLocation::Ram) { up = code; }
+            if (down < 0 && directory.location(code) == fn::ExpertLocation::Helper) { down = code; }
+        }
+        require(up >= 0 && down >= 0, "no records for the fault case");
+        // The hold keeps the copy unfinished, which an expiry needs to fire at all.
+        program.expert_helper()->inject_bulk_copy_fault(fn::ExpertHelper::BulkCopyFault::Hold,
+                                                        std::chrono::seconds(10));
+        movement.request({.kind = fn::ExpertExchangeKind::HelperRam, .up = up, .down = down});
+        // The first boundary starts the exchange, the second queues its H->RAM copy.
+        static_cast<void>(program.service_expert_refill(true));
+        static_cast<void>(program.service_expert_refill(true));
+        require(movement.stats().copies[2] == 1 &&
+                    program.expert_helper()->bulk_copies_in_flight() == 1,
+                "the fault case has no x4 copy in flight");
+        program.expert_helper()->inject_bulk_copy_fault(fault);
+        bool failed = false;
+        try {
+            static_cast<void>(program.service_expert_refill(true));
+        } catch (const ninfer::HipError& error) {
+            failed = true;
+            std::cout << "helper residency " << name << ": boundary failed: " << error.what()
+                      << '\n';
+        }
+        require(failed, std::string("the ") + name + " did not fail the boundary");
+        require(movement.stats().commits == 0, "a faulted exchange committed");
+        bool refused = false;
+        try {
+            std::array<std::int32_t, 1> next{};
+            program.decode(std::array{lane}, token, next);
+        } catch (const ninfer::HipError&) { refused = true; }
+        require(refused, std::string("a decode round ran on a helper poisoned by the ") + name);
+    } // ~Program keeps the pool behind the held copy
+    std::cout << "helper residency fault " << name
+              << ": the helper is poisoned, nothing committed, "
+              << "teardown completed\n";
+}
+
 // Test 5's schedule (--helper-residency-schedule): adaptive residency under aggressive policy
 // parameters, poisoned freed slots and 2 ms reader delays at every boundary, across DFlash K3
 // verification rounds of up to eight lanes (pipelined helper halves), a 40,000-token prefill whose
@@ -2222,6 +2294,63 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
     const auto final_sweep = program.verify_expert_residency({});
     program.close_lane(first);
     program.close_lane(second);
+    // Test 8: graph and eager decode from the same residency are bit-identical after the moves.
+    // A warm lane decodes each token first, so the graph lane and the eager lane after it route
+    // the same records and find them where the warm round left them; a round pair counts only
+    // when the expert table is the same before both, and most pairs must.
+    if (scripted) {
+        const Tokens probe   = prompt_tokens(300, 31);
+        const fn::Lane warm  = program.open_lane(1024, fn::LaneSampling{}).value();
+        const fn::Lane graph = program.open_lane(1024, fn::LaneSampling{}).value();
+        const fn::Lane eager = program.open_lane(1024, fn::LaneSampling{}).value();
+        std::int32_t token   = program.prefill_step(warm, probe).next_token;
+        require(program.prefill_step(graph, probe).next_token == token &&
+                    program.prefill_step(eager, probe).next_token == token,
+                "graph/eager lanes disagree after identical prefills");
+        const std::vector<ninfer::ops::SamplingConfig> configs(1);
+        const auto table = [&] {
+            // Admits and refills publish on the Program's non-blocking streams.
+            device.synchronize_all();
+            std::vector<std::uint64_t> entries(static_cast<std::size_t>(directory.records()));
+            CUDA_CHECK(cudaMemcpy(entries.data(), program.experts().expert_table().data,
+                                  entries.size() * sizeof(std::uint64_t), cudaMemcpyDeviceToHost));
+            return entries;
+        };
+        const auto round_logits = [&] {
+            const ninfer::Tensor tensor = program.forward().logits(1);
+            std::vector<std::uint16_t> values(fn::kTokenDomain);
+            CUDA_CHECK(cudaMemcpy(values.data(), tensor.data, values.size() * sizeof(std::uint16_t),
+                                  cudaMemcpyDeviceToHost));
+            return values;
+        };
+        const auto step = [&](fn::Lane lane, fn::DecodeExecution execution) {
+            const std::array lanes_one{lane};
+            return program.forward()
+                .decode(lanes_one, std::span<const std::int32_t>(&token, 1), configs,
+                        fn::RoundLogprobs::Skip, execution)
+                .tokens[0];
+        };
+        std::int32_t compared = 0;
+        constexpr int kPairs  = 8;
+        for (int pair = 0; pair < kPairs; ++pair) {
+            static_cast<void>(step(warm, fn::DecodeExecution::Graph));
+            const auto before_graph = table();
+            const std::int32_t next = step(graph, fn::DecodeExecution::Graph);
+            const auto graph_logits = round_logits();
+            const auto before_eager = table();
+            const std::int32_t also = step(eager, fn::DecodeExecution::Eager);
+            if (before_graph == before_eager) {
+                require(graph_logits == round_logits() && next == also,
+                        "graph and eager decode differ from the same residency");
+                ++compared;
+            }
+            token = next;
+        }
+        require(compared * 4 >= kPairs * 3, "too few graph/eager pairs shared their residency");
+        for (const fn::Lane lane : {warm, graph, eager}) { program.close_lane(lane); }
+        std::cout << "graph vs eager after moves: " << compared << " of " << kPairs
+                  << " round pairs bit-identical from the same residency\n";
+    }
     // Test 9 (teardown): leave one exchange of each queue mid-copy; ~Program must drain the
     // movement and x4 streams before the pools and registrations go.
     if (scripted) {
@@ -2516,6 +2645,19 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (mode == "--helper-residency-fault-expiry" ||
+            mode == "--helper-residency-fault-failure") {
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_residency_fault(inputs, pci,
+                                   mode == "--helper-residency-fault-expiry"
+                                       ? fn::ExpertHelper::BulkCopyFault::Expiry
+                                       : fn::ExpertHelper::BulkCopyFault::Failure);
+            return 0;
+        }
         if (mode == "--helper-residency-schedule") {
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {

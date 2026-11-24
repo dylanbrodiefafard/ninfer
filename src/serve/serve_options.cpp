@@ -383,9 +383,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.allow_prefix_reuse = false;
         } else if (arg == "--expert-helper-pci") {
             options.expert_helper_pci = normalize_helper_pci(require_value("--expert-helper-pci"));
-        } else if (arg.starts_with("--expert-residency") &&
-                   parse_expert_residency_flag(options.expert_residency, arg,
-                                               require_value(arg.c_str()))) {
+        } else if (is_expert_residency_flag(arg)) {
+            static_cast<void>(parse_expert_residency_flag(options.expert_residency, arg,
+                                                          require_value(arg.c_str())));
         } else if (arg == "--speculation-log") {
             options.speculation_log_path = require_value("--speculation-log");
             if (options.speculation_log_path.empty()) {

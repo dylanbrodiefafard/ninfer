@@ -556,6 +556,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         residency_.populate_tiers(records_.store(), fixed, kExpertHelperCalibCounts, device.stream,
                                   ExpertTiers{.primary_slots     = placement.primary_slot,
                                               .admit_eligibility = placement.admission_mask,
+                                              .local             = placement.local_eligibility,
                                               .pinned_pools      = &records_.pinned_pools,
                                               .mirror_domain     = placement.mirror_mask,
                                               .warm_flex         = records_.warm_flex,
@@ -801,8 +802,8 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
                                   cudaMemcpyDeviceToHost));
             data = {static_cast<const std::byte*>(buffer.data()), bytes};
         } else {
-            const std::uint64_t copy = helper_->begin_bank_copy(ExpertHelper::BankCopy::ToHost,
-                                                                slot.address, buffer.data(), bytes);
+            const auto copy = helper_->begin_bank_copy(ExpertHelper::BankCopy::ToHost, slot.address,
+                                                       buffer.data(), bytes);
             while (!helper_->bank_copy_done(copy)) { std::this_thread::yield(); }
             data = {static_cast<const std::byte*>(buffer.data()), bytes};
             // The R9700's compute path reads the bank through its caches, which the DMA readback
@@ -890,9 +891,17 @@ void Program::write_route_profile(bool force) {
     ExpertRouteProfile profile = forward_.expert_route_profile();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (movement_) { profile.movement = movement_->take_telemetry(); }
+    try {
 #endif
-    write_expert_route_profile(expert_route_profile_path_, route_profile_sequence_, profile,
-                               std::chrono::duration<double>(now - profile_started_).count());
+        write_expert_route_profile(expert_route_profile_path_, route_profile_sequence_, profile,
+                                   std::chrono::duration<double>(now - profile_started_).count());
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    } catch (...) {
+        // The next snapshot carries the epochs this one could not.
+        if (movement_) { movement_->restore_epochs(std::move(profile.movement->recent_epochs)); }
+        throw;
+    }
+#endif
     ++route_profile_sequence_;
     profile_written_ = now;
 }

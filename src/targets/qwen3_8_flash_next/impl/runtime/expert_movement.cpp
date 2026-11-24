@@ -56,11 +56,12 @@ struct ExpertMovement::Exchange {
     // The CUDA copy of the current phase (queued when cuda_queued) and its completion.
     CudaEvent cuda_done{cudaEventDisableTiming};
     bool cuda_queued = false;
-    // The x4 copy of the current phase (0: not queued) and, for PrimaryHelper, the staging copy.
-    std::uint64_t hip_copy   = 0;
-    std::uint64_t stage_copy = 0;
-    bool staged              = false;
-    bool down_committed      = false;
+    // The x4 copy of the current phase (empty: not queued) and, for PrimaryHelper, the staging
+    // copy.
+    std::optional<ExpertHelper::BankCopyId> hip_copy;
+    std::optional<ExpertHelper::BankCopyId> stage_copy;
+    bool staged         = false;
+    bool down_committed = false;
     // Recorded on the service stream after a commit freed a P slot; the copy into it waits on it.
     CudaEvent primary_free{cudaEventDisableTiming};
 };
@@ -130,6 +131,11 @@ ExpertMovementTelemetry ExpertMovement::take_telemetry() {
     return out;
 }
 
+void ExpertMovement::restore_epochs(std::vector<ExpertMovementEpoch> epochs) {
+    epochs.insert(epochs.end(), recent_epochs_.begin(), recent_epochs_.end());
+    recent_epochs_ = std::move(epochs);
+}
+
 void ExpertMovement::synchronize() noexcept {
     static_cast<void>(cudaStreamSynchronize(movement_stream_.get()));
 }
@@ -150,12 +156,12 @@ void ExpertMovement::request(const ExpertExchange& exchange) {
     (exchange.kind == ExpertExchangeKind::PrimaryRam ? gen5_queue_ : x4_queue_).push_back(exchange);
 }
 
-bool ExpertMovement::can_start(const ExpertExchange& plan) const {
+ExpertMovement::StartCheck ExpertMovement::check_start(const ExpertExchange& plan) const {
     const ExpertDirectory& directory = *resources_.residency->directory();
     if (plan.up < 0 || plan.down < 0 || plan.up >= directory.records() ||
         plan.down >= directory.records() || plan.up == plan.down || directory.busy(plan.up) ||
         directory.busy(plan.down) || directory.codec(plan.up) != directory.codec(plan.down)) {
-        return false;
+        return StartCheck::Invalid;
     }
     ExpertLocation up = ExpertLocation::Ram, down = ExpertLocation::Primary;
     int slack = 1;
@@ -171,12 +177,14 @@ bool ExpertMovement::can_start(const ExpertExchange& plan) const {
         break;
     }
     if (directory.location(plan.up) != up || directory.location(plan.down) != down) {
-        return false;
+        return StartCheck::Invalid;
     }
     const auto free =
         std::ranges::count_if(directory.pool(ExpertLocation::Ram, directory.codec(plan.up)),
                               [](const ExpertSlot& slot) { return slot.record < 0 && !slot.busy; });
-    return free >= slack;
+    if (free >= slack) { return StartCheck::Ready; }
+    // Slack returns only as exchanges finish and fences pass; with neither pending it never will.
+    return exchanges_.empty() && fences_.empty() ? StartCheck::Invalid : StartCheck::AwaitSlack;
 }
 
 void ExpertMovement::start(const ExpertExchange& plan) {
@@ -313,7 +321,13 @@ void ExpertMovement::start_planned() {
         while (starts > 0 && !queue.empty() && in_flight(gen5) < limit) {
             const ExpertExchange plan = queue.front();
             queue.pop_front();
-            if (!can_start(plan)) {
+            const StartCheck check = check_start(plan);
+            if (check == StartCheck::AwaitSlack) {
+                // Slack waiting for its fences frees up within boundaries: keep the queue.
+                queue.push_front(plan);
+                break;
+            }
+            if (check == StartCheck::Invalid) {
                 ++stats_.dropped;
                 continue;
             }
@@ -346,8 +360,8 @@ bool ExpertMovement::service(cudaStream_t stream) {
         Exchange* exchange;
         std::int32_t code;
         ExpertSlotId from, to;
-        cudaEvent_t wait         = nullptr; // a CUDA copy the commit follows (H3)
-        std::uint64_t bank_after = 0;       // a ToBank copy the bank entry follows (H3)
+        cudaEvent_t wait = nullptr;                         // a CUDA copy the commit follows (H3)
+        std::optional<ExpertHelper::BankCopyId> bank_after; // a ToBank copy the entry follows (H3)
         std::function<void()> then;
     };
 
@@ -399,46 +413,48 @@ bool ExpertMovement::service(cudaStream_t stream) {
                               cudaMemcpyDeviceToHost, Edge::PrimaryToRam);
                 } else if (cuda_finished(x)) {
                     verify_ram_copy(x.plan.down, x.down_ram);
-                    commits.push_back(
-                        {&x, x.plan.down, x.down_from, x.down_ram, nullptr, 0, [&, ptr = &x] {
-                             CUDA_CHECK(cudaEventRecord(ptr->primary_free.get(), stream));
-                             copy_into_primary(*ptr, directory.slot(ptr->up_from));
-                             ptr->phase = Exchange::Phase::CopyUp;
-                         }});
+                    commits.push_back({&x, x.plan.down, x.down_from, x.down_ram, nullptr,
+                                       std::nullopt, [&, ptr = &x] {
+                                           CUDA_CHECK(
+                                               cudaEventRecord(ptr->primary_free.get(), stream));
+                                           copy_into_primary(*ptr, directory.slot(ptr->up_from));
+                                           ptr->phase = Exchange::Phase::CopyUp;
+                                       }});
                 }
             } else if (x.phase == Exchange::Phase::CopyUp && cuda_finished(x)) {
-                commits.push_back(
-                    {&x, x.plan.up, x.up_from, x.down_from, x.cuda_done.get(), 0, [&, ptr = &x] {
-                         fence_ram(ptr->up_from, stream);
-                         directory.release(ptr->down_from);
-                         directory.release(ptr->down_ram);
-                         finish(*ptr);
-                     }});
+                commits.push_back({&x, x.plan.up, x.up_from, x.down_from, x.cuda_done.get(),
+                                   std::nullopt, [&, ptr = &x] {
+                                       fence_ram(ptr->up_from, stream);
+                                       directory.release(ptr->down_from);
+                                       directory.release(ptr->down_ram);
+                                       finish(*ptr);
+                                   }});
             }
             break;
         case ExpertExchangeKind::HelperRam:
             if (x.phase == Exchange::Phase::CopyDown) {
-                if (x.hip_copy == 0) {
+                if (!x.hip_copy) {
                     if (x4_room()) {
                         x.hip_copy = bank_copy(
                             ExpertHelper::BankCopy::ToHost, directory.slot(x.down_from).address,
                             directory.slot(x.down_ram).host, x.bytes, Edge::HelperToRam);
                     }
-                } else if (helper.bank_copy_done(x.hip_copy)) {
-                    x.hip_copy = 0;
+                } else if (helper.bank_copy_done(*x.hip_copy)) {
+                    x.hip_copy.reset();
                     verify_ram_copy(x.plan.down, x.down_ram);
-                    commits.push_back({&x, x.plan.down, x.down_from, x.down_ram, nullptr, 0,
+                    commits.push_back({&x, x.plan.down, x.down_from, x.down_ram, nullptr,
+                                       std::nullopt,
                                        [ptr = &x] { ptr->phase = Exchange::Phase::CopyUp; }});
                 }
             } else if (x.phase == Exchange::Phase::CopyUp) {
-                if (x.hip_copy == 0) {
+                if (!x.hip_copy) {
                     if (x4_room()) {
                         x.hip_copy = bank_copy(
                             ExpertHelper::BankCopy::ToBank, directory.slot(x.down_from).address,
                             directory.slot(x.up_from).host, x.bytes, Edge::RamToHelper);
                     }
-                } else if (helper.bank_copy_done(x.hip_copy)) {
-                    const std::uint64_t copy = std::exchange(x.hip_copy, 0);
+                } else if (helper.bank_copy_done(*x.hip_copy)) {
+                    const auto copy = std::exchange(x.hip_copy, std::nullopt);
                     commits.push_back(
                         {&x, x.plan.up, x.up_from, x.down_from, nullptr, copy, [&, ptr = &x] {
                              fence_ram(ptr->up_from, stream);
@@ -459,21 +475,22 @@ bool ExpertMovement::service(cudaStream_t stream) {
                     } else if (cuda_finished(x)) {
                         verify_ram_copy(x.plan.down, x.down_ram);
                         commits.push_back(
-                            {&x, x.plan.down, x.down_from, x.down_ram, nullptr, 0, [&, ptr = &x] {
+                            {&x, x.plan.down, x.down_from, x.down_ram, nullptr, std::nullopt,
+                             [&, ptr = &x] {
                                  CUDA_CHECK(cudaEventRecord(ptr->primary_free.get(), stream));
                                  ptr->down_committed = true;
                              }});
                     }
                 }
                 if (!x.staged) {
-                    if (x.stage_copy == 0) {
+                    if (!x.stage_copy) {
                         if (x4_room()) {
                             x.stage_copy = bank_copy(
                                 ExpertHelper::BankCopy::ToHost, directory.slot(x.up_from).address,
                                 directory.slot(x.staging).host, x.bytes, Edge::HelperToRam);
                         }
-                    } else if (helper.bank_copy_done(x.stage_copy)) {
-                        x.stage_copy = 0;
+                    } else if (helper.bank_copy_done(*x.stage_copy)) {
+                        x.stage_copy.reset();
                         verify_ram_copy(x.plan.up, x.staging);
                         x.staged = true;
                     }
@@ -483,21 +500,21 @@ bool ExpertMovement::service(cudaStream_t stream) {
                     x.phase = Exchange::Phase::CopyUp;
                 }
             } else if (x.phase == Exchange::Phase::CopyUp && cuda_finished(x)) {
-                commits.push_back(
-                    {&x, x.plan.up, x.up_from, x.down_from, x.cuda_done.get(), 0, [&, ptr = &x] {
-                         // Only the exchange's own completed copy read the staging.
-                         directory.release(ptr->staging);
-                         ptr->phase = Exchange::Phase::CopyDownToBank;
-                     }});
+                commits.push_back({&x, x.plan.up, x.up_from, x.down_from, x.cuda_done.get(),
+                                   std::nullopt, [&, ptr = &x] {
+                                       // Only the exchange's own completed copy read the staging.
+                                       directory.release(ptr->staging);
+                                       ptr->phase = Exchange::Phase::CopyDownToBank;
+                                   }});
             } else if (x.phase == Exchange::Phase::CopyDownToBank) {
-                if (x.hip_copy == 0) {
+                if (!x.hip_copy) {
                     if (x4_room()) {
                         x.hip_copy = bank_copy(
                             ExpertHelper::BankCopy::ToBank, directory.slot(x.up_from).address,
                             directory.slot(x.down_ram).host, x.bytes, Edge::RamToHelper);
                     }
-                } else if (helper.bank_copy_done(x.hip_copy)) {
-                    const std::uint64_t copy = std::exchange(x.hip_copy, 0);
+                } else if (helper.bank_copy_done(*x.hip_copy)) {
+                    const auto copy = std::exchange(x.hip_copy, std::nullopt);
                     commits.push_back(
                         {&x, x.plan.down, x.down_ram, x.up_from, nullptr, copy, [&, ptr = &x] {
                              fence_ram(ptr->down_ram, stream);
@@ -525,7 +542,7 @@ bool ExpertMovement::service(cudaStream_t stream) {
         for (std::size_t i = first; i < last; ++i) {
             Commit& commit = commits[i];
             if (commit.from.location == ExpertLocation::Helper) {
-                helper.write_bank_entry(commit.code, 0, 0);
+                helper.write_bank_entry(commit.code, 0, std::nullopt);
             }
             if (commit.to.location == ExpertLocation::Helper) {
                 helper.write_bank_entry(

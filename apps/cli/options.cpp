@@ -293,8 +293,9 @@ Options parse_options(int argc, char** argv) {
             options.context_checkpoint_marks = parse_context_checkpoint_marks_flag(value(arg));
         } else if (arg == "--expert-helper-pci") {
             options.expert_helper_pci = normalize_helper_pci(value(arg));
-        } else if (arg.starts_with("--expert-residency") &&
-                   parse_expert_residency_flag(options.expert_residency, arg, value(arg))) {
+        } else if (is_expert_residency_flag(arg)) {
+            static_cast<void>(
+                parse_expert_residency_flag(options.expert_residency, arg, value(arg)));
         } else if (arg == "--speculation-log") {
             options.speculation_log_path = value(arg);
             if (options.speculation_log_path.empty()) {
