@@ -585,7 +585,8 @@ The expert-helper document, `paged-kv-cache.md` §5 and `docs/cli.md` change wit
 
 ## 17. Stage RM: runtime movement between the 5090, the R9700 and host RAM
 
-Reviews: `out/sol/gpu-train/adaptive-residency/review-rm-correctness.md` (B1, H1–H4, M1–M6, L1–L7)
+Reviews: `out/sol/gpu-train/adaptive-residency/review-rm-correctness.md` (B1, H1–H4, M1–M6, L1–L7,
+and the re-check's N1–N8)
 and `review-rm-alternatives.md` (changes 2–4 adopted; change 1, the snapshot history, is built
 separately on `flash-next-route-history`).
 
@@ -678,7 +679,8 @@ Complete → Commit → Fence → Free:
 2. **Copy** the exact bytes on the edge's stream and record a copy event in that runtime.
 3. **Complete.** At a boundary, the host polls the copy event; it never blocks. A copy into RAM
    is then checksummed on the CPU against the record's startup checksum while the source is still
-   durable (M3). On a mismatch the copy is redone once, and a second mismatch fails the Program
+   durable (M3). In adaptive mode the startup record pass computes the checksum table (U64 per
+   record, 196 KB) for all 24,576 records as it streams them (N8). On a mismatch the copy is redone once, and a second mismatch fails the Program
    with `ExpertMoveError`.
 4. **Commit** at a later settled boundary (§17.3, commit).
 5. **Fence**, then **Free** s, which clears its busy mark.
@@ -708,9 +710,14 @@ Complete → Commit → Fence → Free:
   slot is freed.
 - Before each commit, the host checks that the record's directory location and slot equal the
   move's recorded pre-state, and throws `std::logic_error` otherwise.
-- The commit Op also compares `expert_table[r]` and `host_table[r]` with the pre-state values the
-  host passes. A mismatch skips that entry and sets a device error word. The host reads the word
-  with the next boundary's feedback and fails the Program with `ExpertMoveError`.
+- The commit Op also checks the pre-state on the device. `host_table[r]` must equal the value the
+  host passes. `expert_table[r]` must equal either the durable value the host passes, or the
+  address of r's own flex slot (`slot_index[r] = s ≥ 0` with `owner[s] = r`). That second case
+  covers the tail copies and mirrors that device Ops create and evict without the host knowing (N1).
+  A mismatch skips that entry and sets a device error word.
+- The host reads the error word synchronously after the commit kernel (a few µs; commits are rare),
+  before it advances any fence or frees any slot of that boundary. A nonzero word fails the Program
+  with `ExpertMoveError` before the next round runs (N5).
 
 **Exchanges** are the policy's units. Each exchange commits its moves one at a time, so (C′) holds
 between steps. It starts only when its slack slots are free and its records and destination slots
@@ -732,12 +739,22 @@ are not busy. It runs to completion and is never preempted.
 
 1. Move commits run on the service stream (the forked priority stream that
    `service_expert_refill` uses), before refill service.
-2. When the outstanding refill reservation's record is a moving record, `join_refill` runs first
-   (M1).
-3. In the `Selection` phase the reservation's record is not yet known, so the commit waits one
-   boundary instead of releasing the reservation.
+2. Commits never join, defer or release an outstanding refill reservation (M1, N2, N3). Instead,
+   the reservation validates itself on the device when it publishes:
+   - `moe_expert_cache_refill_publish` receives the select's source column and the mirror state.
+   - A tail reservation (a nonzero source address) publishes only while `host_table[code]` still
+     equals the source it was selected from. A mirror reservation (a tag-only source) publishes
+     only while `code` is still in the mirror domain.
+   - Otherwise publish returns the slot empty. A mirror reservation also subtracts its count.
+   - So a reservation whose record moved, in whatever phase the host saw it, never names the
+     record's old copy.
+3. On the host, a mirror reservation whose record has left H before its readback began (the
+   directory's mirror shadow, updated at commit) queues no readback. It goes straight to publish,
+   which releases it. A readback already queued reads the old bank slot ahead of any later write,
+   because both are FIFO on the x4 stream.
 4. Refill reservations never name a slot the commit frees, because those are fixed slots, bank
-   slots or RAM slots. Abandoned readbacks and deferrals are counted in telemetry.
+   slots or RAM slots. A mapped tail fill queued on `copy_stream_` before the commit is covered by
+   the RAM fence below.
 
 `ops::moe_expert_residency_commit` is one CTA over the boundary's entries. For each entry it checks
 the pre-state (above), then sets the destination's tables. `expert_table[r]` and `host_table[r]`
@@ -880,20 +897,20 @@ time of day.
 - **Failures.** CUDA failures throw as Program failures. A HIP copy error or deadline expiry (30 s,
   as for mirror readback) poisons the helper, with no fallback. A checksum mismatch, a failed
   pre-state check or a set commit error word fails the Program with `ExpertMoveError`.
-- **Teardown ownership (H1).** `ExpertMovement` (Program-owned) owns:
-  - the CUDA movement stream;
-  - the slack chunk;
-  - the HIP registrations of every RAM chunk;
-  - the in-flight move set.
-
-  It is declared after `records_` and `helper_`, so it is destroyed before both. Its destructor:
-  1. synchronizes the movement stream;
-  2. drains the x4 stream through `ExpertHelper::drain_bulk_copies(deadline)`;
-  3. releases the HIP registrations, then lets the CUDA-registered store and the slack chunk go.
-
-  If the x4 drain fails (HIP error or expired deadline), it releases (leaks) the RAM chunks, the
-  slack chunk and their registrations instead of freeing them, as `~ExpertHelper` does, and logs
-  that. The R9700 can then never DMA into freed memory.
+- **Teardown ownership (H1, N4).**
+  - The slack chunk belongs to the RAM pool in `records_`, next to the store, so its CUDA lifetime
+    keeps today's order: it is freed after `~Forward` and `~ExpertResidency` have synchronized
+    every CUDA reader.
+  - `ExpertMovement` owns the CUDA movement stream, the HIP registrations of every RAM chunk and
+    the in-flight move set. It is declared between `records_` and `residency_`, so it is destroyed
+    after `residency_` and before `records_` and `helper_`.
+  - Its destructor synchronizes the movement stream, drains the x4 stream through
+    `ExpertHelper::drain_bulk_copies` (each copy keeps its deadline), and then drops the HIP
+    registrations.
+  - If the drain fails (HIP error or expired deadline), it leaks the registrations and calls the
+    pool's `release_on_teardown()`, which leaks every RAM chunk, store and slack, instead of
+    freeing it. It logs this, as `~ExpertHelper` does. The R9700 can then never DMA into freed
+    memory.
 - **Numerics.** §11 applies, with the residency snapshot being the directory at the round's start.
   Moving a record between cards changes the side that computes it, so helper-on output depends on
   the movement history, as it already does on the mirror history. `static` is the reproducible
@@ -930,7 +947,11 @@ time of day.
      RAM → H;
    - multi-entry lists;
    - every destination;
-   - a pre-state mismatch, which must set the error word and skip the entry.
+   - commits of records holding a flex tail copy or a mirror, which must succeed (N1);
+   - a pre-state mismatch, which must set the error word and skip the entry;
+   - refill publish self-release: a tail reservation whose `host_table` entry changed and a mirror
+     reservation whose record left the domain both return their slot empty, the second with its
+     count (N2).
 
    It runs under compute-sanitizer memcheck, and under racecheck together with a concurrent admit
    and refill select on forked streams (H4).
@@ -939,9 +960,10 @@ time of day.
 
 4. **Static identity** (H2), in three parts:
    - The startup placement lines (`expert-helper tiers …`, fixed and flex slots) are identical to
-     base `805dc7df5` at the test's KV configurations.
+     base `5d02b5ce6` (the step-1 merge base, stage 4a with the default all-Primary side table) at
+     the test's KV configurations (N6).
    - `parity decode-forced` with the helper, which never refills after startup, gives bit-exact
-     teacher-forced logits against base `805dc7df5` built with the same flags.
+     teacher-forced logits against base `5d02b5ce6` built with the same flags.
    - The helper-on Engine suite with its existing `HistoryReplay` criteria passes.
 5. **Scripted exchanges.** The executor accepts exchanges from the policy or from a test. The test
    schedule covers:
@@ -950,7 +972,8 @@ time of day.
    - a destination freed at the same boundary;
    - both queues active, with the same record requested by both, where the second request must be
      refused (B1);
-   - commits deferred by a refill in `Selection`;
+   - commits at boundaries with a refill reservation outstanding in every phase, each landing at
+     the boundary it was ready (no deferral, N3);
    - KV reclaim of flex slots at a commit boundary;
    - boundaries under `copy_hold_` / `live_transfer_` (M5).
 
@@ -965,9 +988,12 @@ time of day.
    written by x4 DMA. The helper's BF16 partial for the new occupant is then compared exactly with
    that of a Program whose startup placement holds it in H.
 7. **Poison-on-free stress** (H4, test-only option `ProgramOptions::expert_movement_poison`).
-   - When a slot passes its fence, it is filled with a NaN pattern: P by a device memset on the
-     movement stream, RAM by a host memset, bank by a HIP memset on the x4 stream.
-   - A delay kernel runs on the compute, priority and fill streams before each boundary.
+   - When a slot passes its fence, it is filled with 0xFF bytes: P by a device memset on the
+     movement stream, RAM by a host memset, bank by a HIP memset on the x4 stream. The test checks
+     once that each codec's scales decode that pattern to a non-finite value on both cards.
+   - Delay kernels run in front of the readers that host polling can race (N7): the start of
+     graph A and of refill select on the priority stream, the refill fill on `copy_stream_`, and
+     the demand fill stream.
    - Test 5's schedule runs under this with speculation and pipelined halves. Every logit must be
      finite.
 8. **Graph against eager** (L5). For one round from one Program state after moves, with refill
