@@ -41,12 +41,13 @@ void ExpertMovementParams::validate() const {
     if (!finite || !(half_life_lookups > 0.0) || !(hysteresis >= 1.0) || !(margin_lookups >= 0.0) ||
         !(guard_lookups >= 0.0) || epoch_rounds < 1 || epoch_exchanges < 0 || gen5_starts < 0 ||
         x4_starts < 0 || gen5_in_flight < 1 || x4_in_flight < 1 || !(criticality_margin >= 0.0) ||
-        !costs_rising) {
-        throw std::invalid_argument("expert movement: parameters must be finite, half-life and "
-                                    "epoch positive, hysteresis at "
-                                    "least 1, margin, guard, gate margin and limits nonnegative, "
-                                    "in-flight limits positive, and costs "
-                                    "increasing from P to H to RAM");
+        reader_delay_us > 1000000 || !costs_rising) {
+        throw std::invalid_argument(
+            "expert movement: parameters must be finite, half-life and "
+            "epoch positive, hysteresis at "
+            "least 1, margin, guard, gate margin and limits nonnegative, "
+            "in-flight limits positive, the reader delay at most 1 s, and costs "
+            "increasing from P to H to RAM");
     }
 }
 

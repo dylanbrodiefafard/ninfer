@@ -369,9 +369,15 @@ public:
     // checks every record's device table entries (expert_table against its durable entry or its
     // own flex slot, host_table exactly), the local, eligible and mirror bitsets and the helper's
     // bank table against the directory, then the bytes of `records` (every record when empty) at
-    // their durable locations against the startup checksums. Returns the number of byte
-    // comparisons; throws ExpertMoveError naming the first mismatch.
+    // their durable locations against the startup checksums (a record in the bank both by DMA
+    // readback and as a helper kernel reads it). Returns the number of records compared; throws
+    // ExpertMoveError naming the first mismatch.
     [[nodiscard]] std::int32_t verify_expert_residency(std::span<const std::int32_t> records);
+    // Qualification only, adaptive residency, at any settled boundary: compares each of `records`
+    // that sits in the bank and belongs to no unfinished exchange, as a helper kernel reads it,
+    // against its startup checksum (test 6). Returns the number compared; ExpertMoveError on a
+    // mismatch.
+    [[nodiscard]] std::int32_t verify_bank_records(std::span<const std::int32_t> records);
 #endif
 
     [[nodiscard]] const KvExpertExtents& extents() const noexcept { return extents_; }

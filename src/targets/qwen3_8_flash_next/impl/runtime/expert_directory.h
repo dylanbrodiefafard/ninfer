@@ -37,8 +37,12 @@ enum class ExpertResidencyMode : std::uint8_t { Static, Adaptive };
 // Empty RAM slots per codec that adaptive residency adds to the host pool (one pinned chunk):
 // each exchange in flight holds at most two, and freed slots wait for their fences.
 inline constexpr std::int32_t kExpertRamSlackSlots = 8;
-inline constexpr std::size_t kExpertLocations      = 3;
-inline constexpr std::size_t kExpertCodecs         = ops::kMoeCacheCodecTags;
+// Bytes of that chunk: kExpertRamSlackSlots records of each codec, F3 slots first.
+inline constexpr std::size_t kExpertRamSlackBytes =
+    static_cast<std::size_t>(kExpertRamSlackSlots) *
+    static_cast<std::size_t>(ops::kMoeF3RecordBytes + ops::kMoeNvfp4RecordBytes);
+inline constexpr std::size_t kExpertLocations = 3;
+inline constexpr std::size_t kExpertCodecs    = ops::kMoeCacheCodecTags;
 
 // One durable slot: record bytes of its pool's codec at `address` (untagged, 256-byte aligned): a
 // CUDA device address in P, an R9700 device address in H, the CUDA-mapped address of pinned host

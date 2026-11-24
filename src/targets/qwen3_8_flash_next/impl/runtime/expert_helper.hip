@@ -2,6 +2,8 @@
 
 #include "ninfer/ops/moe_helper_experts.h"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <exception>
 #include <map>
@@ -19,7 +21,52 @@ __global__ void write_bank_entry(std::uint64_t* table, std::int32_t code, std::u
     table[code] = entry;
 }
 
+constexpr int kChecksumThreads = 256;
+
+// One block of kChecksumThreads threads: thread t mixes the record's U64 words t, t + 256, ...
+// exactly as expert_record_checksum does and keeps a wrapping sum; a shared-memory tree adds the
+// 256 partial sums (one __syncthreads per level). The record is found through the bank table and
+// read with non-temporal loads, as the expert kernels stream it. An empty entry yields 0.
+__global__ void bank_record_checksum(const std::uint64_t* table, std::int32_t code,
+                                     std::uint64_t words, std::uint64_t* out) {
+    __shared__ std::uint64_t partial[kChecksumThreads];
+    const std::uint64_t entry = table[code];
+    const auto* record = reinterpret_cast<const std::uint64_t*>(entry & ~std::uint64_t{255});
+    std::uint64_t sum  = 0;
+    if (entry != 0) {
+        for (std::uint64_t i = threadIdx.x; i < words; i += kChecksumThreads) {
+            std::uint64_t value = __builtin_nontemporal_load(record + i) ^ i;
+            value               = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            value               = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+            sum += value ^ (value >> 31);
+        }
+    }
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (int half = kChecksumThreads / 2; half > 0; half /= 2) {
+        if (static_cast<int>(threadIdx.x) < half) { partial[threadIdx.x] += partial[threadIdx.x + half]; }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) { *out = partial[0]; }
+}
+
 } // namespace
+
+void launch_bank_record_checksum(const std::uint64_t* table, std::int32_t code, std::size_t bytes,
+                                 std::uint64_t* out, const HipStream& stream) {
+    if (table == nullptr || out == nullptr || code < 0 || code >= 48 * 512 || bytes == 0 ||
+        bytes % 8 != 0) {
+        throw std::invalid_argument("bank record checksum needs the table, a code and U64 bytes");
+    }
+    stream.bind();
+    bank_record_checksum<<<1, kChecksumThreads, 0, static_cast<hipStream_t>(stream.get())>>>(
+        table, code, bytes / 8, out);
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) {
+        throw HipError(std::string("expert helper bank checksum launch: ") +
+                       hipGetErrorString(status));
+    }
+}
 
 void write_expert_bank_entry(std::uint64_t* table, std::int32_t code, std::uint64_t entry,
                              const HipStream& stream) {

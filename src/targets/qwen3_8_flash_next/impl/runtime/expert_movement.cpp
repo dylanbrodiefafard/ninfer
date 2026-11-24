@@ -77,7 +77,9 @@ struct ExpertMovement::Fence {
 ExpertMovement::ExpertMovement(const ExpertMovementParams& params,
                                std::span<const std::uint64_t> prior, Resources resources)
     : policy_(params, prior), resources_(std::move(resources)),
-      snapshot_(prior.size() * sizeof(std::int64_t)), previous_(prior.size(), 0) {
+      snapshot_(prior.size() * sizeof(std::int64_t)),
+      slot_snapshot_(prior.size() * sizeof(std::int32_t)),
+      snapshot_locations_(prior.size(), ExpertLocation::Primary), previous_(prior.size(), 0) {
     if (resources_.residency == nullptr || resources_.helper == nullptr ||
         resources_.residency->mutable_directory() == nullptr ||
         resources_.checksums.size() != prior.size() ||
@@ -103,6 +105,29 @@ ExpertMovement::~ExpertMovement() {
         resources_.release_ram();
         std::fprintf(stderr, "expert movement retaining the RAM pool after a failed x4 drain\n");
     }
+}
+
+ExpertMovementTelemetry ExpertMovement::take_telemetry() {
+    const ExpertDirectory& directory = *resources_.residency->directory();
+    ExpertMovementTelemetry out{.gate_open          = gate_open_,
+                                .epochs             = stats_.epochs,
+                                .commits            = stats_.commits,
+                                .dropped            = stats_.dropped,
+                                .hysteresis_stops   = stats_.hysteresis_stops,
+                                .guarded            = stats_.guarded,
+                                .claimed            = stats_.claimed,
+                                .gate_closed_epochs = stats_.gate_closed_epochs,
+                                .started            = stats_.started,
+                                .completed          = stats_.completed,
+                                .copies             = stats_.copies,
+                                .bytes              = stats_.bytes,
+                                .recent_epochs      = std::exchange(recent_epochs_, {}),
+                                .locations          = {}};
+    out.locations.reserve(static_cast<std::size_t>(directory.records()));
+    for (std::int32_t code = 0; code < directory.records(); ++code) {
+        out.locations.push_back(static_cast<std::uint8_t>(directory.location(code)));
+    }
+    return out;
 }
 
 void ExpertMovement::synchronize() noexcept {
@@ -213,6 +238,29 @@ void ExpertMovement::poll_epoch(cudaStream_t stream) {
         }
         previous_ = std::move(counts);
         policy_.observe(epoch);
+        ExpertMovementEpoch record{.rounds = snapshot_rounds_};
+        const auto* slots = static_cast<const std::int32_t*>(slot_snapshot_.data());
+        for (std::size_t code = 0; code < epoch.size(); ++code) {
+            // P records are never flex-held in helper mode; a flex slot copies an H or RAM record.
+            const bool flex         = slots[code] >= 0;
+            ExpertServedFrom served = ExpertServedFrom::Primary;
+            switch (snapshot_locations_[code]) {
+            case ExpertLocation::Primary:
+                break;
+            case ExpertLocation::Helper:
+                served = flex ? ExpertServedFrom::Mirror : ExpertServedFrom::Helper;
+                break;
+            case ExpertLocation::Ram:
+                served = flex ? ExpertServedFrom::TailFlex : ExpertServedFrom::Mapped;
+                break;
+            }
+            record.lookups[static_cast<std::size_t>(served)] +=
+                static_cast<std::uint64_t>(epoch[code]);
+        }
+        for (std::size_t kind = 0; kind < record.exchanges.size(); ++kind) {
+            record.exchanges[kind] = stats_.completed[kind] - completed_at_epoch_[kind];
+        }
+        completed_at_epoch_ = stats_.completed;
         if (params.criticality_gate && busy_5090_us_ > 0.0) {
             gate_open_ = busy_r9700_us_ > busy_5090_us_ * (1.0 + params.criticality_margin);
         }
@@ -226,10 +274,25 @@ void ExpertMovement::poll_epoch(cudaStream_t stream) {
         stats_.guarded += plan.guarded;
         stats_.claimed += plan.claimed;
         if (plan.gate_closed) { ++stats_.gate_closed_epochs; }
+        record.gate_open = !plan.gate_closed;
+        if (resources_.record_epochs) { recent_epochs_.push_back(record); }
         return;
     }
     if (epoch_rounds_ < params.epoch_rounds) { return; }
-    epoch_rounds_ = 0;
+    snapshot_rounds_ = static_cast<std::uint64_t>(epoch_rounds_);
+    epoch_rounds_    = 0;
+    // This service's commits come after these copies on the stream, so slot_index and the
+    // directory both describe the boundary before them.
+    const ExpertDirectory& directory = *resources_.residency->directory();
+    for (std::int32_t code = 0; code < directory.records(); ++code) {
+        snapshot_locations_[static_cast<std::size_t>(code)] = directory.location(code);
+    }
+    const Tensor& slot_index = resources_.residency->cache().slot_index;
+    if (slot_index.bytes() != slot_snapshot_.size()) {
+        throw std::logic_error("ExpertMovement: slot_index does not hold one entry per record");
+    }
+    CUDA_CHECK(cudaMemcpyAsync(slot_snapshot_.data(), slot_index.data, slot_index.bytes(),
+                               cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(snapshot_.data(), resources_.route_counts.data,
                                resources_.route_counts.bytes(), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaEventRecord(snapshot_done_.get(), stream));

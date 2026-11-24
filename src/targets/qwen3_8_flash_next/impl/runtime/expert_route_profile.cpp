@@ -1,5 +1,6 @@
 #include "runtime/expert_route_profile.h"
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <ostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -18,6 +20,9 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 
 namespace {
+
+constexpr std::size_t kLayers  = 48;
+constexpr std::size_t kExperts = 512;
 
 // Writes `bytes` to a new file at `path` and fsyncs it, so a rename that publishes the file
 // cannot survive a power loss with truncated contents.
@@ -57,10 +62,64 @@ std::filesystem::path reserve_expert_route_profile(const std::filesystem::path& 
     return directory;
 }
 
+namespace {
+
+// The "movement" member of a snapshot (ExpertMovementTelemetry; docs/maintainer/
+// qwen3.8-flash-next-adaptive-residency.md §17.4). Exchange kinds and served-from classes are
+// named objects; locations is [48][512] of 0 (P), 1 (H), 2 (RAM).
+void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) {
+    constexpr std::array<const char*, 3> kKinds{"P-RAM", "H-RAM", "P-H"};
+    constexpr std::array<const char*, 4> kEdges{"P->RAM", "RAM->P", "H->RAM", "RAM->H"};
+    constexpr std::array<const char*, kExpertServedFromClasses> kClasses{"P", "mirror", "tail-flex",
+                                                                         "H", "mapped"};
+    if (movement.locations.size() != kLayers * kExperts) {
+        throw std::invalid_argument("movement locations must hold 48 * 512 records");
+    }
+    const auto object = [&out](const auto& names, const auto& values) {
+        out << '{';
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            out << (i == 0 ? "" : ",") << '"' << names[i] << "\":" << values[i];
+        }
+        out << '}';
+    };
+    out << ",\"movement\":{\"mode\":\"adaptive\",\"gate_open\":"
+        << (movement.gate_open ? "true" : "false") << ",\"epochs\":" << movement.epochs
+        << ",\"commits\":" << movement.commits << ",\"dropped\":" << movement.dropped
+        << ",\"hysteresis_stops\":" << movement.hysteresis_stops
+        << ",\"guarded\":" << movement.guarded << ",\"claimed\":" << movement.claimed
+        << ",\"gate_closed_epochs\":" << movement.gate_closed_epochs << ",\"started\":";
+    object(kKinds, movement.started);
+    out << ",\"completed\":";
+    object(kKinds, movement.completed);
+    out << ",\"copies\":";
+    object(kEdges, movement.copies);
+    out << ",\"bytes\":";
+    object(kEdges, movement.bytes);
+    out << ",\"recent_epochs\":[";
+    for (std::size_t i = 0; i < movement.recent_epochs.size(); ++i) {
+        const ExpertMovementEpoch& epoch = movement.recent_epochs[i];
+        out << (i == 0 ? "" : ",") << "{\"rounds\":" << epoch.rounds << ",\"lookups\":";
+        object(kClasses, epoch.lookups);
+        out << ",\"exchanges\":";
+        object(kKinds, epoch.exchanges);
+        out << ",\"gate_open\":" << (epoch.gate_open ? "true" : "false") << '}';
+    }
+    out << "],\"locations\":[";
+    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        out << (layer == 0 ? "[" : ",[");
+        for (std::size_t expert = 0; expert < kExperts; ++expert) {
+            out << (expert == 0 ? "" : ",")
+                << static_cast<int>(movement.locations[layer * kExperts + expert]);
+        }
+        out << ']';
+    }
+    out << "]}";
+}
+
+} // namespace
+
 void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
                                 const ExpertRouteProfile& profile, double uptime_s) {
-    constexpr std::size_t kLayers  = 48;
-    constexpr std::size_t kExperts = 512;
     if (profile.decode_lookups.size() != kLayers * kExperts) {
         throw std::invalid_argument("expert route profile requires [48,512] counts");
     }
@@ -103,7 +162,9 @@ void write_expert_route_profile(const std::filesystem::path& directory, std::uin
             }
             out << ']';
         }
-        out << "]}\n";
+        out << ']';
+        if (profile.movement) { write_movement(out, *profile.movement); }
+        out << "}\n";
         write_durably(temporary, out.str());
         std::filesystem::rename(temporary, path);
     } catch (const std::exception& error) {

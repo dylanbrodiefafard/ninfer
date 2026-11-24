@@ -2,6 +2,7 @@
 
 #include "core/expert_mailbox.h"
 #include "runtime/expert_helper_placement.h"
+#include "runtime/expert_directory.h"
 #include "runtime/expert_side_table.h"
 #include "runtime/helper_round_split.h"
 #include "runtime/round_timing.h"
@@ -121,17 +122,24 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
+    // Construction measures the helper's non-record device memory and probes the largest single
+    // allocation the bank can take, which it holds until place(); with adaptive residency it also
+    // measures what registering host memory with HIP costs in helper VRAM (the RAM pool's
+    // registration, register_host).
     ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
                  std::int32_t round_width, std::uint32_t prefill_tokens, HelperPipeline pipeline,
-                 const ExpertSideTable& sides, void* cuda_stream);
+                 const ExpertSideTable& sides, ExpertResidencyMode residency, void* cuda_stream);
     // The placement place() makes for fixed_primary, without allocating device storage. The
-    // Program sizes the fixed pools with the same measured helper budget before placing.
+    // Program sizes the fixed pools with the same measured helper budget before placing. The bank
+    // budget is the free VRAM less the non-record reserve and, with adaptive residency, less the
+    // registration of the RAM pool this placement implies (its tail plus the slack), at most the
+    // probed single allocation.
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
                                              const ExpertSlotPlan& fixed_primary) const;
-    // Called once, after capture and before uploading any records.
-    // With movement the x4 copy stream exists even without mirrors (adaptive residency).
+    // Called once, after capture and before uploading any records. With adaptive residency the
+    // x4 copy stream exists even without mirrors.
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-               std::size_t primary_flex_slots, bool movement = false);
+               std::size_t primary_flex_slots);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
@@ -161,11 +169,14 @@ public:
     // Qualification only: the bank table the rounds read (address | codec, or 0), layer-major
     // [48 * 512], copied after the execution stream's queued work.
     [[nodiscard]] std::vector<std::uint64_t> bank_table() const;
+    // Qualification only: the checksum of `code`'s bank record of `bytes` bytes as a helper kernel
+    // reads it on the execution stream after its queued work (launch_bank_record_checksum).
+    [[nodiscard]] std::uint64_t bank_record_checksum(std::int32_t code, std::size_t bytes) const;
     // Registers CUDA-owned pinned host memory with the helper's HIP device, so bank copies can
     // read and write it by DMA. The registration must die before the memory and after the last
-    // bank copy touching it completed; HipError on failure.
-    [[nodiscard]] std::unique_ptr<HipHostRegistration>
-    register_host(std::span<std::byte> memory) const;
+    // bank copy touching it completed. HipError on failure, or when the registrations so far took
+    // more helper VRAM than place() reserved for the RAM pool's.
+    [[nodiscard]] std::unique_ptr<HipHostRegistration> register_host(std::span<std::byte> memory);
     [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;
     [[nodiscard]] ExpertHelperMemory memory() const noexcept;
     // The split this Program's policy selects for a round of `rows` rows of `width` columns.

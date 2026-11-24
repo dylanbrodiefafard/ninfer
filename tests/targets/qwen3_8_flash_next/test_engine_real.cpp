@@ -13,7 +13,10 @@
 // trajectories, and selected-token logprobs/top-1 on each public Engine request's published
 // history. The latter also checks post-prefill request/state routing. With --with-helper, decode
 // routes follow the mirror set that prior traffic left, so a repeated request is held to its
-// solo run's exact first token and to that history replay instead (RepeatedRequests).
+// solo run's exact first token and to that history replay instead (RepeatedRequests). With
+// --with-helper --adaptive, residency moves between the two runs change the prefill split too, so
+// only the history replay holds (RepeatCriterion::ReplayOnly, and the C=4 first tokens are
+// reported rather than required).
 
 #include "ninfer/engine.h"
 
@@ -66,7 +69,28 @@ struct Inputs {
     const char* ngram_table = nullptr;
     ninfer::SpeculativeOptions speculative;
     std::optional<std::string> expert_helper_pci;
+    // --with-helper --adaptive: every Engine and Program of the run uses adaptive residency.
+    ninfer::ExpertResidency expert_residency = ninfer::ExpertResidency::Static;
 };
+
+// The residency `inputs` selects, on Program options (helper builds only).
+void apply_residency(fn::ProgramOptions& options, const Inputs& inputs) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (inputs.expert_residency == ninfer::ExpertResidency::Adaptive) {
+        // §17.6 test 10: parameters that move records within a suite's traffic.
+        options.expert_residency                  = fn::ExpertResidencyMode::Adaptive;
+        options.expert_movement.half_life_lookups = 1 << 20;
+        options.expert_movement.guard_lookups     = 1 << 18;
+        options.expert_movement.hysteresis        = 1.0;
+        options.expert_movement.criticality_gate  = false;
+    }
+#else
+    static_cast<void>(options);
+    if (inputs.expert_residency != ninfer::ExpertResidency::Static) {
+        throw std::invalid_argument("adaptive residency needs a helper build");
+    }
+#endif
+}
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -95,13 +119,20 @@ ninfer::RequestOptions greedy(std::uint32_t outputs) {
 ninfer::EngineOptions engine_options(const Inputs& inputs, std::uint32_t lanes,
                                      std::uint32_t context, std::uint32_t kv_tokens) {
     ninfer::EngineOptions options;
-    options.artifact_path     = inputs.artifact;
-    options.ngram_table_path  = inputs.ngram_table;
-    options.speculative       = inputs.speculative;
-    options.expert_helper_pci = inputs.expert_helper_pci;
-    options.max_concurrency   = lanes;
-    options.max_context       = context;
-    options.kv_capacity       = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
+    options.artifact_path         = inputs.artifact;
+    options.ngram_table_path      = inputs.ngram_table;
+    options.speculative           = inputs.speculative;
+    options.expert_helper_pci     = inputs.expert_helper_pci;
+    options.expert_residency.mode = inputs.expert_residency;
+    if (inputs.expert_residency == ninfer::ExpertResidency::Adaptive) {
+        // §17.6 test 10: parameters that move records within a suite's traffic.
+        options.expert_residency.half_life_lookups = 1 << 20;
+        options.expert_residency.hysteresis        = 1.0;
+        options.expert_residency.criticality_gate  = false;
+    }
+    options.max_concurrency = lanes;
+    options.max_context     = context;
+    options.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
     return options;
 }
 
@@ -186,6 +217,7 @@ void flex_refill_parity(const Inputs& inputs) {
     options.kv_capacity_tokens = (40 + 2 * 244) * 64;
     options.lanes              = 2;
     options.expert_helper_pci  = inputs.expert_helper_pci;
+    apply_residency(options, inputs);
     // With a helper, leave a real admitted tail even at this small KV capacity. After reclaim only
     // one extent returns, so the fixture still produces tail misses with weighted mirrors.
     if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
@@ -1649,6 +1681,10 @@ enum class RepeatCriterion : std::uint8_t {
     // to an independent B1 Program evaluation of the same history, which a lane or state that the
     // event corrupted moves away from.
     HistoryReplay,
+    // With adaptive residency, records move between the cards between the two runs, and prefill
+    // splits by the residency at its round's start, so even the first token can differ through
+    // expert arithmetic alone. The history replay is the whole criterion.
+    ReplayOnly,
 };
 
 class RepeatedRequests {
@@ -1661,7 +1697,8 @@ public:
             return;
         }
         require(!repeated.tokens.empty() && !solo.empty() &&
-                    repeated.tokens.front() == solo.front(),
+                    (criterion_ == RepeatCriterion::ReplayOnly ||
+                     repeated.tokens.front() == solo.front()),
                 label + ": the prefill token differs from the solo run");
         const auto parted = std::ranges::mismatch(repeated.tokens, solo).in1;
         std::cout << label << ": "
@@ -1682,7 +1719,9 @@ private:
 
 #include "teacher_forced_cases.h"
 
-EngineBatch concurrent_observations(ninfer::Engine& engine) {
+// exact_first: whether each concurrent request's first token must equal its solo run's (false
+// with adaptive residency, whose moves between the runs can change the prefill split).
+EngineBatch concurrent_observations(ninfer::Engine& engine, bool exact_first) {
     std::vector<Tokens> prompts;
     std::vector<ninfer::TokenId> first;
     const auto request = observed(kShortOutputs);
@@ -1704,13 +1743,17 @@ EngineBatch concurrent_observations(ninfer::Engine& engine) {
     for (std::size_t row = 0; row < handles.size(); ++row) {
         const std::string label = "C=4 request " + std::to_string(row);
         observations[row] = observation_of(prompts[row], handles[row].wait(), kShortOutputs, label);
-        require(observations[row].tokens.front() == first[row], label + ": first tokens differ");
+        if (observations[row].tokens.front() != first[row]) {
+            require(!exact_first, label + ": first tokens differ");
+            std::cout << label << ": first token differs from its solo run after residency moves\n";
+        }
     }
     const ninfer::RuntimeStats after = engine.runtime_stats();
     const std::uint64_t rounds       = after.decode_rounds - before.decode_rounds;
     const std::uint64_t rows         = after.decode_row_rounds - before.decode_row_rounds;
     require(rows > rounds, "concurrent requests never shared a decode round");
-    std::cout << "C=4: first tokens equal; " << rows << " rows in " << rounds << " decode rounds\n";
+    std::cout << "C=4: first tokens checked; " << rows << " rows in " << rounds
+              << " decode rounds\n";
     return observations;
 }
 
@@ -1823,13 +1866,15 @@ void cancellation(ninfer::Engine& engine, RepeatedRequests& repeated) {
 
 void engine_suite(const Inputs& inputs) {
     EngineBatch observations;
-    RepeatedRequests repeated(inputs.expert_helper_pci ? RepeatCriterion::HistoryReplay
-                                                       : RepeatCriterion::ExactTokens);
+    const bool adaptive = inputs.expert_residency == ninfer::ExpertResidency::Adaptive;
+    RepeatedRequests repeated(adaptive                   ? RepeatCriterion::ReplayOnly
+                              : inputs.expert_helper_pci ? RepeatCriterion::HistoryReplay
+                                                         : RepeatCriterion::ExactTokens);
     {
         ninfer::Engine engine(engine_options(inputs, kLanes, kEngineContext, kEngineKvTokens));
         const ninfer::MemorySummary memory = engine.memory_summary();
         require(memory.kv_capacity >= kEngineKvTokens, "Engine resolved a smaller KV capacity");
-        observations = concurrent_observations(engine);
+        observations = concurrent_observations(engine, !adaptive);
         capacity_waits(engine, repeated);
         prefill_interruption(engine, repeated);
         cancellation(engine, repeated);
@@ -1838,6 +1883,173 @@ void engine_suite(const Inputs& inputs) {
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// The production serving shape with adaptive residency: twelve lanes over a 1,000,000-token KV
+// pool, so the helper bank takes the whole budget beside a host tail. Startup must fit the bank and
+// the RAM pool's HIP registration; two short requests then run through the Engine.
+void helper_residency_startup(const Inputs& inputs, std::string_view pci) {
+    Inputs adaptive            = inputs;
+    adaptive.expert_helper_pci = ninfer::normalize_helper_pci(pci);
+    adaptive.expert_residency  = ninfer::ExpertResidency::Adaptive;
+    ninfer::Engine engine(engine_options(adaptive, 12, 262144, 1000000));
+    std::vector<ninfer::GenerationHandle> handles;
+    handles.reserve(2);
+    for (std::uint32_t row = 0; row < 2; ++row) {
+        handles.push_back(engine.submit(
+            engine.prepare_tokens(prompt_tokens(256, 7300 + row), false), greedy(32)));
+    }
+    for (auto& handle : handles) {
+        require(handle.wait().finish_reason == ninfer::FinishReason::OutputLimit,
+                "an adaptive startup request did not complete");
+    }
+    std::cout << "helper residency startup: C12, 1000000 KV tokens, two requests completed\n";
+}
+
+// Test 5's schedule (--helper-residency-schedule): adaptive residency under aggressive policy
+// parameters, poisoned freed slots and 2 ms reader delays at every boundary, across DFlash K3
+// verification rounds of up to eight lanes (pipelined helper halves), a 40,000-token prefill whose
+// super-chunks have movement boundaries and verification rounds between them, and KV reclaims of
+// the lent extents while exchanges are in flight. Every round's tail logits must stay finite; the
+// device tables and every record's bytes are verified at the end, the bank both by DMA readback
+// and by helper kernels.
+void helper_residency_schedule(const Inputs& inputs, std::string_view pci) {
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    require(model.view().dflash.has_value(), "the schedule needs the DFlash companion");
+    // Eight decoding lanes, plus one for the reclaim churn.
+    constexpr std::int32_t kScheduleLanes = 8;
+    constexpr std::int32_t kContext       = 49152;
+    fn::ProgramOptions options;
+    options.ngram_table    = inputs.ngram_table;
+    options.context_tokens = kContext;
+    // The short lanes, the long lane and one more context: a churn lane of up to kContext tokens
+    // needs the lent extents back once the long lane holds its reserve.
+    options.kv_capacity_tokens       = (kScheduleLanes - 1) * 4096 + 2 * kContext;
+    options.lanes                    = kScheduleLanes + 1;
+    options.expert_helper_pci        = ninfer::normalize_helper_pci(pci);
+    options.expert_cache_bytes       = std::size_t{5} << 30;
+    options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+    options.speculative.draft_tokens = 3;
+    options.expert_residency         = fn::ExpertResidencyMode::Adaptive;
+    fn::ExpertMovementParams& params = options.expert_movement;
+    params.poison_freed              = true;
+    params.reader_delay_us           = 20000;
+    params.epoch_rounds              = 2;
+    params.half_life_lookups         = 1 << 16;
+    params.guard_lookups             = 1 << 10;
+    params.hysteresis                = 1.0;
+    params.margin_lookups            = 1.0;
+    params.criticality_gate          = false;
+    params.gen5_starts               = 4;
+    params.gen5_in_flight            = 4;
+    params.x4_starts                 = 2;
+    params.x4_in_flight              = 2;
+    fn::Program program(model, options, device);
+    fn::ExpertMovement& movement = *program.expert_movement();
+    std::vector<std::uint16_t> logits(fn::kTokenDomain);
+    const auto require_finite = [&](fn::Lane lane, const char* where) {
+        // The verification commit writes the tail logits on the Program's non-blocking stream.
+        device.synchronize_all();
+        const auto tensor = program.state().tail_logits(lane);
+        CUDA_CHECK(cudaMemcpy(logits.data(), tensor.data, logits.size() * sizeof(std::uint16_t),
+                              cudaMemcpyDeviceToHost));
+        require(
+            std::ranges::none_of(logits, [](std::uint16_t v) { return (v & 0x7F80U) == 0x7F80U; }),
+            std::string("non-finite logits after ") + where);
+    };
+    const auto boundary = [&] { static_cast<void>(program.service_expert_refill(true)); };
+
+    // Decoding lanes and their anchors; the long prompt's lane joins once its prefill completes.
+    std::vector<fn::Lane> lanes;
+    std::vector<std::int32_t> anchors;
+    for (std::int32_t row = 0; row < kScheduleLanes - 1; ++row) {
+        lanes.push_back(program.open_lane(4096, fn::LaneSampling{}).value());
+        boundary();
+        const auto step = program.prefill_step(lanes.back(), prompt_tokens(200 + row, 900 + row));
+        require(step.complete, "a short schedule prefill did not complete");
+        anchors.push_back(step.next_token);
+    }
+    std::int64_t rounds = 0, reclaims = 0, reclaims_in_flight = 0, prefill_boundaries = 0;
+    std::int64_t churns = 0, churn_opens = 0;
+    const auto speculative_round = [&] {
+        boundary();
+        const std::vector<std::uint32_t> limits(lanes.size(), 1U << 20);
+        const fn::SpeculativeRows rows =
+            program.decode_round(lanes, anchors, limits, fn::RoundLogprobs::Skip);
+        program.resolve_round(rows.counts);
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            const auto count = rows.counts[row];
+            require(count >= 1, "a verification row published no token");
+            anchors[row] = rows.tokens[row * static_cast<std::size_t>(rows.width) +
+                                       static_cast<std::size_t>(count) - 1];
+            require_finite(lanes[row], "a verification round");
+        }
+        ++rounds;
+        // A KV reclaim at a boundary: a lane reserves as much as it may, which takes extents the
+        // expert cache holds (and their flex copies) back into KV, and closes again. Only a rise
+        // in the extents lent to KV counts, separately when an exchange is in flight.
+        if (rounds % 4 == 0) {
+            ++churns;
+            const bool moving = !movement.idle();
+            const auto lent   = program.extents().lent_extents();
+            const auto churn  = program.open_lane(
+                std::min<std::int64_t>(program.kv_free_tokens(), kContext), fn::LaneSampling{});
+            if (churn) {
+                ++churn_opens;
+                if (program.extents().lent_extents() > lent) {
+                    ++reclaims;
+                    if (moving) { ++reclaims_in_flight; }
+                }
+                program.close_lane(*churn);
+            }
+        }
+    };
+    for (int round = 0; round < 96; ++round) { speculative_round(); }
+
+    // A 40,000-token prompt: three super-chunks, each followed by a boundary and verification
+    // rounds of the other lanes before the next, as the Engine interleaves them.
+    const Tokens long_prompt = prompt_tokens(40000, 4242);
+    const fn::Lane long_lane = program.open_lane(kContext, fn::LaneSampling{}).value();
+    std::size_t consumed     = 0;
+    for (;;) {
+        boundary();
+        const std::int64_t commits = movement.stats().commits;
+        const auto step = program.prefill_step(long_lane, std::span(long_prompt).subspan(consumed));
+        consumed += static_cast<std::size_t>(step.consumed);
+        if (step.complete) {
+            lanes.push_back(long_lane);
+            anchors.push_back(step.next_token);
+            require_finite(long_lane, "the long prefill");
+            break;
+        }
+        for (int round = 0; round < 4; ++round) { speculative_round(); }
+        if (movement.stats().commits > commits) { ++prefill_boundaries; }
+    }
+    for (int round = 0; round < 96; ++round) { speculative_round(); }
+    while (!movement.idle()) {
+        boundary();
+        device.synchronize_all();
+    }
+    const auto& stats       = movement.stats();
+    const std::int64_t done = stats.completed[0] + stats.completed[1] + stats.completed[2];
+    require(done > 0 && stats.epochs > 0, "the schedule moved nothing");
+    require(reclaims_in_flight > 0,
+            "the schedule never reclaimed KV with an exchange in flight (" +
+                std::to_string(churns) + " churns, " + std::to_string(churn_opens) + " opened, " +
+                std::to_string(reclaims) + " reclaims, " +
+                std::to_string(program.extents().lent_extents()) + " extents lent now)");
+    require(prefill_boundaries > 0,
+            "no movement committed between two super-chunks of the long prefill");
+    const auto swept = program.verify_expert_residency({});
+    for (const auto lane : lanes) { program.close_lane(lane); }
+    std::cout << "helper residency schedule: " << rounds << " K3 rounds of up to " << kScheduleLanes
+              << " lanes, " << done << " exchanges (P-RAM " << stats.completed[0] << ", H-RAM "
+              << stats.completed[1] << ", P-H " << stats.completed[2] << "), " << stats.commits
+              << " commits, " << reclaims << " reclaims (" << reclaims_in_flight << " in flight), "
+              << prefill_boundaries << " prefill boundaries with commits, " << swept
+              << " records swept\n";
+}
+
 // --helper-residency / --helper-residency-policy -------------------------------------------------
 //
 // Adaptive residency (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md §17.6, tests 5 and
@@ -1866,6 +2078,7 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
     options.expert_residency         = fn::ExpertResidencyMode::Adaptive;
     fn::ExpertMovementParams& params = options.expert_movement;
     params.poison_freed              = true;
+    params.reader_delay_us           = 20000;
     params.gen5_starts               = 8;
     params.gen5_in_flight            = 8;
     params.x4_starts                 = 8;
@@ -1879,6 +2092,11 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
         params.hysteresis        = 1.0;
         params.margin_lookups    = 1.0;
         params.criticality_gate  = false;
+        // The movement telemetry goes into this start's route-profile snapshots; the gate script
+        // checks the final one.
+        const char* directory = std::getenv("TMPDIR");
+        options.expert_route_profile_path =
+            std::filesystem::path(directory != nullptr ? directory : "/tmp") / "residency-routes";
     }
     fn::Program program(model, options, device);
     fn::ExpertMovement& movement         = *program.expert_movement();
@@ -1912,8 +2130,10 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
         return -1;
     };
     std::vector<std::int32_t> moved;
-    std::int64_t requested = 0;
-    const auto script      = [&] {
+    std::int64_t requested   = 0;
+    std::int32_t verified    = 0;
+    std::int64_t bank_checks = 0;
+    const auto script        = [&] {
         device.synchronize_all();
         CUDA_CHECK(cudaMemcpy(slot_index.data(), program.experts().cache().slot_index.data,
                               slot_index.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
@@ -1948,6 +2168,9 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
         require(requested == 6, "the placement lacks records for the scripted exchanges");
         require(held_picks[0] > 0 && held_picks[1] > 0,
                 "the scripted exchanges must move a flex-held tail copy and a mirror");
+        // Test 6: helper kernels read every chosen record now, so the bank slots the exchanges
+        // reuse hold their previous occupants in the R9700's caches when the new bytes arrive.
+        verified += program.verify_expert_residency(moved);
     };
 
     const Tokens prompt = prompt_tokens(256, 17);
@@ -1959,11 +2182,13 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
     std::array<ninfer::TokenId, 2> tokens{a.next_token, b.next_token};
     const std::array lanes{first, second};
     std::vector<std::uint16_t> logits(fn::kTokenDomain);
-    std::int32_t verified = 0;
-    const int rounds      = scripted ? 600 : 1500;
+    const int rounds = scripted ? 600 : 1500;
     for (int step = 0; step < rounds; ++step) {
         if (scripted && step == kWarmRounds) { script(); }
         static_cast<void>(program.service_expert_refill(true));
+        // Test 6 at every boundary: a record committed into the bank is read by a helper
+        // kernel at the first boundary after its commit, before rounds evict the slot's old lines.
+        bank_checks += program.verify_bank_records(moved);
         if (movement.idle() && !moved.empty()) {
             verified += program.verify_expert_residency(moved);
         }
@@ -1997,11 +2222,35 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
     const auto final_sweep = program.verify_expert_residency({});
     program.close_lane(first);
     program.close_lane(second);
+    // Test 9 (teardown): leave one exchange of each queue mid-copy; ~Program must drain the
+    // movement and x4 streams before the pools and registrations go.
+    if (scripted) {
+        const std::int32_t up =
+            pick(fn::ExpertLocation::Ram, ninfer::ops::MoeExpertCodec::F3G32, false);
+        const std::int32_t down =
+            pick(fn::ExpertLocation::Primary, ninfer::ops::MoeExpertCodec::F3G32, false);
+        const std::int32_t bank =
+            pick(fn::ExpertLocation::Helper, ninfer::ops::MoeExpertCodec::F3G32, false);
+        const std::int32_t tail =
+            pick(fn::ExpertLocation::Ram, ninfer::ops::MoeExpertCodec::F3G32, false);
+        require(up >= 0 && down >= 0 && bank >= 0 && tail >= 0, "no records for the teardown case");
+        const auto started = movement.stats().started;
+        const auto copies  = movement.stats().copies;
+        movement.request({.kind = fn::ExpertExchangeKind::PrimaryRam, .up = up, .down = down});
+        movement.request({.kind = fn::ExpertExchangeKind::HelperRam, .up = tail, .down = bank});
+        // The first boundary starts both exchanges, the second queues their first copies.
+        static_cast<void>(program.service_expert_refill(true));
+        static_cast<void>(program.service_expert_refill(true));
+        const auto& now = movement.stats();
+        require(now.started[0] == started[0] + 1 && now.started[1] == started[1] + 1 &&
+                    now.copies[0] == copies[0] + 1 && now.copies[2] == copies[2] + 1,
+                "the teardown case does not leave both first copies in flight");
+    }
     std::cout << "helper residency (" << (scripted ? "scripted" : "policy") << "): " << done
               << " exchanges (P-RAM " << stats.completed[0] << ", H-RAM " << stats.completed[1]
               << ", P-H " << stats.completed[2] << "), " << stats.commits << " commits, "
-              << stats.epochs << " epochs, " << verified << " boundary checks, " << final_sweep
-              << " records swept\n";
+              << stats.epochs << " epochs, " << verified << " boundary checks, " << bank_checks
+              << " boundary bank reads, " << final_sweep << " records swept\n";
 }
 
 // A real startup and controlled refill: every warm mirror equals its bank record; then seed one
@@ -2252,6 +2501,11 @@ int main(int argc, char** argv) {
         inputs.expert_helper_pci = ninfer::normalize_helper_pci(pci);
         --argc;
         ++argv;
+        if (argc >= 2 && std::string_view(argv[1]) == "--adaptive") {
+            inputs.expert_residency = ninfer::ExpertResidency::Adaptive;
+            --argc;
+            ++argv;
+        }
     }
     if (inputs.artifact == nullptr || *inputs.artifact == '\0' || inputs.ngram_table == nullptr ||
         *inputs.ngram_table == '\0') {
@@ -2262,6 +2516,24 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (mode == "--helper-residency-schedule") {
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_residency_schedule(inputs, pci);
+            return 0;
+        }
+        if (mode == "--helper-residency-startup") {
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_residency_startup(inputs, pci);
+            return 0;
+        }
         if (mode == "--helper-residency" || mode == "--helper-residency-policy") {
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {

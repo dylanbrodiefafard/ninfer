@@ -16,6 +16,8 @@
 #include <deque>
 #include <cstdio>
 #include <cstring>
+#include <utility>
+#include <tuple>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -37,6 +39,13 @@ std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
 constexpr std::size_t kHelperUploadDeviceBytes =
     ExpertHelperUploader::device_bytes(static_cast<std::size_t>(kLayers) * 512);
+// The bank probe's resolution: the largest single allocation is found within this many bytes.
+constexpr std::size_t kBankProbeStepBytes = std::size_t{64} << 20;
+// One probe registration of host memory; the RAM pool's registration is charged per started unit
+// of this size, plus one unit per pinned chunk for each registration's fixed cost.
+constexpr std::size_t kRegistrationProbeBytes = std::size_t{256} << 20;
+
+std::size_t units(std::size_t bytes, std::size_t unit) { return (bytes + unit - 1) / unit; }
 
 // Each mirror readback has its own deadline, as long as the mailbox's decode-round deadline
 // (ExpertMailbox::begin). Discarding a reservation does not change that deadline.
@@ -127,6 +136,15 @@ struct ExpertHelper::Impl {
     // device bytes before the record bank.
     std::size_t sampled_free_bytes = initial.free_bytes;
     std::size_t prepared_bytes = 0, prepared_requested_bytes = 0;
+    ExpertResidencyMode residency;
+    // The largest single allocation the bank can take (probed), and the probe's allocation, held
+    // until place() allocates the bank so nothing else takes or fragments that memory.
+    std::size_t bank_limit_bytes = 0;
+    std::unique_ptr<HipBuffer> bank_hold;
+    // Helper VRAM one kRegistrationProbeBytes registration took (adaptive residency), the
+    // registration reserve the placement implies, and what register_host has taken so far.
+    std::size_t registration_unit_bytes    = 0;
+    std::size_t registration_reserve_bytes = 0, registered_bytes = 0;
     // Free VRAM once the upload released its checksums, and the widest decode packet and
     // whether a prefill round completed since then, for report_service_memory.
     std::size_t serving_free_bytes       = 0;
@@ -285,14 +303,15 @@ struct ExpertHelper::Impl {
 
     Impl(const LoadedModel& model, std::string_view pci, std::int32_t lane_count,
          std::int32_t width, std::uint32_t prefill_tokens, HelperPipeline round_pipeline,
-         const ExpertSideTable& sides, void* cuda_stream)
+         const ExpertSideTable& sides, ExpertResidencyMode residency_mode, void* cuda_stream)
         : device(pci), initial(device.info()), cuda_queue(cuda_stream), pipeline(round_pipeline),
           split_tokens(ExpertHelper::split_capacity(round_pipeline, lane_count, width)),
           lanes(lane_count), round_width(width),
           cuda_storage(ExpertHelper::cuda_device_bytes(
               ExpertHelper::round_capacity(lanes, round_width), split_tokens,
               checked_prefill_tokens(prefill_tokens))),
-          mailbox(ExpertHelper::round_capacity(lanes, round_width), split_tokens, prefill_tokens) {
+          mailbox(ExpertHelper::round_capacity(lanes, round_width), split_tokens, prefill_tokens),
+          residency(residency_mode) {
         if (initial.wall_clock_khz <= 0) {
             throw HipError("expert helper " + initial.pci + " has no constant wall clock");
         }
@@ -382,6 +401,87 @@ struct ExpertHelper::Impl {
         prepared_requested_bytes = execution->device_bytes() + table->size() + scales->size();
         prepared_bytes           = measured_use_bytes(prepared_requested_bytes, "graph setup");
         memory.reserve_bytes     = prepared_bytes + kHelperUploadDeviceBytes + kHelperHeadroomBytes;
+        if (residency == ExpertResidencyMode::Adaptive) { probe_registration(); }
+        probe_bank();
+    }
+
+    // Measures the helper VRAM that registering kRegistrationProbeBytes of CUDA-pinned host
+    // memory, as the RAM pool's chunks are, takes (GPU page tables of the mapping), then releases
+    // it, so free VRAM returns to its sample.
+    void probe_registration() {
+        PinnedHostBuffer host(kRegistrationProbeBytes, 4096);
+        device.bind();
+        const auto before = device.info().free_bytes;
+        const auto after  = [&] {
+            const HipHostRegistration registration(host.data(), kRegistrationProbeBytes);
+            return device.info().free_bytes;
+        }();
+        registration_unit_bytes = before > after ? before - after : 0;
+    }
+
+    // Finds the largest single allocation, within kBankProbeStepBytes, of at most the budget the
+    // reserve leaves, and holds it: one allocation of the whole free VRAM can fail although the
+    // memory is free.
+    void probe_bank() {
+        if (initial.free_bytes <= memory.reserve_bytes) { return; }
+        std::size_t good = 0, bad = (initial.free_bytes - memory.reserve_bytes) / 256 * 256;
+        device.bind();
+        if (auto whole = HipBuffer::try_allocate(bad)) {
+            bank_limit_bytes = bad;
+            bank_hold        = std::move(whole);
+            return;
+        }
+        while (bad - good > kBankProbeStepBytes) {
+            const std::size_t middle = (good + (bad - good) / 2) / 256 * 256;
+            if (HipBuffer::try_allocate(middle)) {
+                good = middle;
+            } else {
+                bad = middle;
+            }
+        }
+        // The probe freed its last success; take it again, stepping down should the space have
+        // fragmented since.
+        while (good != 0 && !(bank_hold = HipBuffer::try_allocate(good))) {
+            good = good > kBankProbeStepBytes ? good - kBankProbeStepBytes : 0;
+        }
+        bank_limit_bytes = good;
+    }
+
+    // Helper VRAM the registration of a RAM pool of `pool_bytes` takes: per started probe unit,
+    // plus one unit per chunk for each registration's fixed cost. The store packs records into
+    // chunks of at most kExpertHostChunkBytes, so it has at most one chunk per started span of
+    // that size less the largest record; the slack is one more chunk.
+    [[nodiscard]] std::size_t registration_bytes(std::size_t pool_bytes) const {
+        const std::size_t chunks =
+            units(pool_bytes,
+                  kExpertHostChunkBytes - static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes)) +
+            1;
+        return (units(pool_bytes + kExpertRamSlackBytes, kRegistrationProbeBytes) + chunks) *
+               registration_unit_bytes;
+    }
+
+    // The placement for `fixed` and the registration reserve it implies: a fixed point, since a
+    // smaller bank leaves a larger tail to register. The reserve only grows, by a fraction of
+    // the bank it takes, so the iteration ends quickly.
+    [[nodiscard]] std::pair<ExpertHelperPlacement, std::size_t>
+    plan_with_registration(const LoadedModel& model, const ExpertSlotPlan& fixed) const {
+        const auto codecs        = codec_map(model.expert_records());
+        std::size_t registration = 0;
+        for (int iteration = 0; iteration < 32; ++iteration) {
+            if (initial.free_bytes < registration + memory.reserve_bytes) { break; }
+            const std::size_t free          = std::min(initial.free_bytes - registration,
+                                                       bank_limit_bytes + memory.reserve_bytes);
+            ExpertHelperPlacement candidate = plan_expert_helper(
+                codecs, kExpertHelperCalibCounts, fixed.slots, free, memory.reserve_bytes);
+            if (residency != ExpertResidencyMode::Adaptive) { return {std::move(candidate), 0}; }
+            const std::size_t needed =
+                registration_bytes(candidate.tail_bytes[0] + candidate.tail_bytes[1]);
+            if (needed <= registration) { return {std::move(candidate), registration}; }
+            registration = needed;
+        }
+        throw HipError("expert helper " + initial.pci +
+                       " cannot reserve the RAM pool's "
+                       "registration beside its bank");
     }
 
     // Device memory this helper has taken since construction began: the drop in HIP free VRAM.
@@ -435,18 +535,20 @@ struct ExpertHelper::Impl {
 
     [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
                                              const ExpertSlotPlan& fixed) const {
-        return plan_expert_helper(codec_map(model.expert_records()), kExpertHelperCalibCounts,
-                                  fixed.slots, initial.free_bytes, memory.reserve_bytes);
+        return plan_with_registration(model, fixed).first;
     }
 
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
-               std::size_t primary_flex_slots, bool movement) {
+               std::size_t primary_flex_slots) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
         const auto max_t          = ExpertHelper::round_capacity(lanes, round_width);
         const auto prefill_tokens = cuda.prefill_tokens;
         const auto codecs         = codec_map(model.expert_records());
-        placement                 = plan(model, fixed);
-        primary                   = fixed;
+        std::tie(placement, registration_reserve_bytes) = plan_with_registration(model, fixed);
+        primary                                         = fixed;
+        // The probe's allocation is at least the bank; releasing it right before the bank
+        // allocation leaves the bank that memory.
+        bank_hold.reset();
         HipBuffer& bank = records.emplace(placement.helper_bytes[0] + placement.helper_bytes[1]);
         const HipBuffer& table_buffer = table.value();
         const HipBuffer& scale_buffer = scales.value();
@@ -498,7 +600,8 @@ struct ExpertHelper::Impl {
             } catch (...) { std::terminate(); }
             throw;
         }
-        if (movement || (primary_flex_slots != 0 && placement.mirror_count != 0)) {
+        if (residency == ExpertResidencyMode::Adaptive ||
+            (primary_flex_slots != 0 && placement.mirror_count != 0)) {
             mirror_staging = std::make_unique<MirrorStaging>();
             // One D2H on the readback's own stream, so the measurement below includes that
             // queue's first-copy allocations. The bank is not uploaded yet and the staging is
@@ -538,6 +641,10 @@ struct ExpertHelper::Impl {
             memory.cuda_device_bytes, mailbox.bytes(), prepared_bytes, prepared_requested_bytes,
             max_t, split_tokens, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
             prefill_tokens);
+        std::fprintf(stderr,
+                     "expert-helper memory-probe bank-limit=%zu registration-unit=%zu "
+                     "registration-reserve=%zu\n",
+                     bank_limit_bytes, registration_unit_bytes, registration_reserve_bytes);
         // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
         // slots; the F3 records of T are admitted into the flex slots, and the F3 records of H
         // (the mirror domain) can compete with the tail for cache-held flex slots.
@@ -572,9 +679,10 @@ struct ExpertHelper::Impl {
 
 ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
                            std::int32_t round_width, std::uint32_t prefill_tokens,
-                           HelperPipeline pipeline, const ExpertSideTable& sides, void* cuda_stream)
+                           HelperPipeline pipeline, const ExpertSideTable& sides,
+                           ExpertResidencyMode residency, void* cuda_stream)
     : impl_(std::make_unique<Impl>(model, pci, lanes, round_width, prefill_tokens, pipeline, sides,
-                                   cuda_stream)) {}
+                                   residency, cuda_stream)) {}
 
 ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
                                          const ExpertSlotPlan& fixed_primary) const {
@@ -582,8 +690,8 @@ ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
 }
 
 void ExpertHelper::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                         std::size_t primary_flex_slots, bool movement) {
-    impl_->place(model, fixed_primary, primary_flex_slots, movement);
+                         std::size_t primary_flex_slots) {
+    impl_->place(model, fixed_primary, primary_flex_slots);
 }
 
 ExpertHelper::~ExpertHelper() {
@@ -649,10 +757,32 @@ const ExpertHelperPlacement& ExpertHelper::placement() const noexcept { return i
 
 ExpertHelperCudaView ExpertHelper::cuda_view() const noexcept { return impl_->cuda; }
 
-std::unique_ptr<HipHostRegistration>
-ExpertHelper::register_host(std::span<std::byte> memory) const {
+std::unique_ptr<HipHostRegistration> ExpertHelper::register_host(std::span<std::byte> memory) {
     impl_->device.bind();
-    return std::make_unique<HipHostRegistration>(memory.data(), memory.size());
+    const std::size_t before = impl_->device.info().free_bytes;
+    auto registration        = std::make_unique<HipHostRegistration>(memory.data(), memory.size());
+    const std::size_t after  = impl_->device.info().free_bytes;
+    impl_->registered_bytes += before > after ? before - after : 0;
+    // The probe measures one CUDA-pinned registration, so a chunk's cost can differ by page-table
+    // rounding; the reserve's allocator headroom absorbs that, and more is a planning error.
+    if (impl_->registered_bytes > impl_->registration_reserve_bytes + kHelperHeadroomBytes) {
+        throw HipError("expert helper " + impl_->initial.pci + ": registering the RAM pool took " +
+                       std::to_string(impl_->registered_bytes) + " bytes of VRAM, more than the " +
+                       std::to_string(impl_->registration_reserve_bytes) + " reserved");
+    }
+    return registration;
+}
+
+std::uint64_t ExpertHelper::bank_record_checksum(std::int32_t code, std::size_t bytes) const {
+    impl_->require_records();
+    impl_->device.bind();
+    const HipBuffer out(sizeof(std::uint64_t));
+    launch_bank_record_checksum(static_cast<const std::uint64_t*>(impl_->table->data()), code,
+                                bytes, static_cast<std::uint64_t*>(out.data()), impl_->stream);
+    std::uint64_t value = 0;
+    hip_copy_to_host(&value, out.data(), sizeof(value), impl_->stream);
+    impl_->stream.synchronize();
+    return value;
 }
 
 std::vector<std::uint64_t> ExpertHelper::bank_table() const {

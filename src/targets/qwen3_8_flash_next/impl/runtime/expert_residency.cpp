@@ -1,5 +1,7 @@
 #include "runtime/expert_residency.h"
 
+#include "core/stream_delay.h"
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper.h"
 #endif
@@ -890,6 +892,7 @@ ExpertResidency::service_refill(cudaStream_t stream, cudaStream_t copy_stream, b
         CUDA_CHECK(cudaEventRecord(refill_selected_.get(), stream));
         refill_copy_stream_ = copy_stream;
         CUDA_CHECK(cudaStreamWaitEvent(copy_stream, refill_selected_.get(), 0));
+        if (refill_copy_delay_us_ != 0) { delay_stream(copy_stream, refill_copy_delay_us_); }
         ops::moe_expert_cache_fill(refill_source_, refill_destination_, 0, copy_stream,
                                    ops::kMoeStagingFillBlocks);
         CUDA_CHECK(cudaMemcpyAsync(refill_result_.data(), refill_state_.data, sizeof(RefillResult),

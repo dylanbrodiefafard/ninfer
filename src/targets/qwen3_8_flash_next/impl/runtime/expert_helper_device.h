@@ -28,6 +28,14 @@ struct ExpertHelperBank {
 void write_expert_bank_entry(std::uint64_t* table, std::int32_t code, std::uint64_t entry,
                              const HipStream& stream);
 
+// Qualification only: writes to *out, on `stream`, the expert_record_checksum of the `bytes`-byte
+// record the bank table names for `code` (0 for an empty entry), read by a helper kernel through
+// the R9700's caches as the expert kernels read it. Ordered after the stream's earlier bank-entry
+// writes and rounds. std::invalid_argument for a null pointer, a code outside 48 * 512 or a size
+// that is not a positive multiple of 8; launch failures throw HipError.
+void launch_bank_record_checksum(const std::uint64_t* table, std::int32_t code, std::size_t bytes,
+                                 std::uint64_t* out, const HipStream& stream);
+
 class ExpertHelperExecution {
 public:
     // Instantiates one 48-layer decode graph per round width T = batch * width, batch in

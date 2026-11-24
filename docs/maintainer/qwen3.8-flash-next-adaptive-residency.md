@@ -647,12 +647,21 @@ slot set is fixed at startup.
   Only slack slots are in use transiently. The admittable F3 count that `FlexDemand` uses stays
   `T_F3`.
 - **R9700 mapping of the RAM pool (adaptive only).** Each RAM chunk is registered with HIP. Its
-  R9700 page-table cost comes out of the helper's VRAM. Helper construction measures that cost per
-  byte by registering a 256 MiB probe and sampling free VRAM, as `measured_use_bytes` does. In
-  adaptive mode `plan_helper_fixed_slots` adds the pool's estimated HIP mapping to the helper
-  reserve, in the same fixed-point loop as the CUDA tail mapping: each pass plans H with the
-  previous pass's estimate until the reserve covers its own plan (M2). Startup checks the measured
-  registration against that reserve, as `check_host_registration` does for CUDA.
+  R9700 page-table cost comes out of the helper's VRAM. Helper construction measures it by
+  registering a 256 MiB CUDA-pinned probe and sampling free VRAM. `ExpertHelper::plan` charges
+  each started 256 MiB of the pool plus one unit per chunk at that cost and finds the fixed point:
+  a smaller bank leaves a larger tail to register, so it replans until the reserve covers its own
+  plan (M2). `register_host` checks the measured registrations against that reserve plus the
+  helper's 32 MiB allocator headroom. On the R9700 with ROCm 7.1 the probe measures 0 bytes (the
+  mapping does not lower reported free VRAM).
+- **Bank allocation limit (both modes).** One `hipMalloc` of the whole bank budget can fail with
+  free VRAM to spare. On the R9700, 33.55 GB failed with about 340 MB more free, and the largest
+  allocation that succeeded varied between runs from 33.48 GB to 33.52 GB. Helper construction
+  probes the largest single allocation within the budget (64 MiB resolution) and holds it until
+  `place` allocates the bank, which caps the budget at the probed limit. Before this, a startup
+  whose bank filled the budget (a host tail beside the bank) could fail with "allocate device
+  buffer: out of memory", for example `--with-helper --flex-refill` at two lanes on base 5d02b5ce6
+  (3 of 3 runs). Static placements whose bank fits under the limit are unchanged.
 
 **Invariant (C′).** After every commit, each record has exactly one durable location, and its slot
 is named only by that location's tables. Flex slots hold clean duplicates of RAM records (tail
@@ -1036,14 +1045,26 @@ The CPU policy, its oracle and the replay tool are built alongside steps 1–2.
 3. **Policy:** the criticality gate, the flag and parameters, the service hook and the telemetry.
    Gates: tests 1 and 10, and the replay tool.
 
-**Status.** Steps 1–3 are implemented with these items open:
+**Status.** Steps 1–3 are implemented. Test 5 runs as the engine-test modes
+`--helper-residency` (scripted exchanges of every kind), `--helper-residency-policy` and
+`--helper-residency-schedule` (DFlash K3 at eight lanes, a 40,000-token prefill interleaved with
+rounds, KV reclaims with exchanges in flight), all with poisoned slots and 2 ms reader delays
+(`reader_delay_us`) on the refill-copy, fill and compute streams at every boundary. Test 6 is
+`verify_expert_residency`: it reads every bank record both by DMA and with a helper kernel
+(`bank_record_checksum`), after the scripted mode has read the slots' previous occupants through
+the R9700's caches. Test 9 covers teardown with exchanges in flight. Open:
 
-- test 6 (R9700 coherence of a reused bank slot) and the N7 delay kernels of test 5;
-- tests 2 (CPU executor model), 8 (graph against eager) and 9 (lifecycle and injected failures);
-- the R9700 reserve for the HIP registration of the RAM pool (§17.2);
-- the route-profile `movement` telemetry (§17.4); `ExpertMovementStats` holds its counters;
-- the bank slot is not poisoned: no bank slot enters a free list, and the exchange that empties
-  one rewrites it, so test 6 is the check that covers it.
+- tests 2 (CPU executor model) and 8 (graph against eager), and injected HIP copy failures and
+  deadline expiry;
+- bank slots are not poisoned: no bank slot enters a free list, and the exchange that empties one
+  rewrites it, so test 6 is the check that covers it;
+- mirror readbacks share the x4 stream with bank copies, and `bulk_copies_in_flight` counts a
+  readback in progress, so a readback holds one of the `x4_in_flight` places; a refill readback
+  itself does not wait for a place and queues behind at most `x4_in_flight` bulk copies;
+- the commit's synchronous error read (N5) waits for the service stream, which is forked from the
+  compute stream at the boundary, so it also waits for work already queued there, such as a
+  deferred GDN fold. That costs host time only at boundaries that commit, and keeping the read
+  synchronous is what lets the next round rely on the committed residency.
 
 ### 17.8 Contract changes (AGENTS.md, expert-helper document, `docs/cli.md`, `docs/serving.md`)
 

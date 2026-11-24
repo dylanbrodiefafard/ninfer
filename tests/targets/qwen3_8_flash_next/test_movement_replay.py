@@ -11,6 +11,7 @@ from tools.parity.qwen3_8_flash_next.movement_replay import (
     PolicyParams,
     ResidencyState,
     coverage,
+    measured_interval,
     plan,
     replay,
     split_epochs,
@@ -19,6 +20,7 @@ from tools.parity.qwen3_8_flash_next.movement_replay import (
 ZERO = [0] * 6
 # P cost 1.7, RAM cost 42: the (P, RAM) gain weight is 40.3; H cost 4.5 gives 37.5 for (H, RAM).
 PARAMS = PolicyParams(half_life=8.0, guard=10.0)
+ZERO_KINDS = {"P-RAM": 0, "H-RAM": 0, "P-H": 0}
 
 
 def state(loc, lam, codecs=None, volume=0.0, last_move=None) -> ResidencyState:
@@ -165,3 +167,35 @@ def test_replay_reports_exchanges_and_the_diverging_placements() -> None:
     assert reports[1]["placements"]["adaptive"]["locations"] == {"P": 400, "H": 0, "RAM": 0}
     assert reports[1]["placements"]["static"]["locations"] == {"P": 0, "H": 0, "RAM": 400}
     assert reports[1]["exchanges"] == {"P-RAM": 0, "H-RAM": 0, "P-H": 0}
+
+
+def test_replay_runs_the_measured_epochs_and_reports_the_measured_interval() -> None:
+    codecs = [0, 0]
+    lookups = {"P": 0, "mirror": 0, "tail-flex": 0, "H": 0, "mapped": 200}
+    exchanges = {"P-RAM": 1, "H-RAM": 0, "P-H": 0}
+    epoch = {"rounds": 64, "lookups": lookups, "exchanges": exchanges, "gate_open": True}
+    # Two measured epochs of 200 lookups each: the swap lands in the first, as on the server.
+    movement = {"locations": [RAM, P], "recent_epochs": [epoch, dict(epoch, exchanges=ZERO_KINDS)]}
+    reports = replay(
+        codecs,
+        [100, 1],
+        [[0, 0], [0, 400]],
+        (1, 0),
+        0,
+        [0],
+        1.0,
+        PARAMS,
+        movements=[None, movement],
+    )
+    measured = reports[0]["measured"]
+    assert reports[0]["exchanges"] == {"P-RAM": 1, "H-RAM": 0, "P-H": 0}
+    assert measured["epochs"] == 2
+    assert measured["lookups"] == 400
+    assert measured["shares"]["tail-mapped"] == 100.0
+    assert measured["exchanges"] == {"P-RAM": 1, "H-RAM": 0, "P-H": 0}
+    assert measured["location_agreement"] == 100.0
+
+
+def test_measured_interval_counts_disagreeing_locations() -> None:
+    movement = {"locations": [P, H, RAM, RAM], "recent_epochs": []}
+    assert measured_interval(movement, [P, H, H, RAM])["location_agreement"] == 75.0

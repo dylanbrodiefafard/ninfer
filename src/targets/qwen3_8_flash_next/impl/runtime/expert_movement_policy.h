@@ -48,6 +48,12 @@ struct ExpertMovementParams {
     // before the copy that reuses it (P), so a reader the fences missed computes non-finite
     // values.
     bool poison_freed = false;
+    // Qualification only, 0 for none: the refill copy stream waits this many microseconds
+    // (core/stream_delay.h) in front of every refill copy, so with a delay longer than a round
+    // the copy still reads its source slot when later boundaries commit, and a read of a freed
+    // slot that a fence missed lands after its poisoning. The other readers of mapped host records
+    // (rounds and their staging) settle within their round.
+    std::uint32_t reader_delay_us = 0;
 
     // Throws std::invalid_argument for a nonpositive half-life or epoch, hysteresis below 1, a
     // negative margin or guard, a negative limit, a nonpositive in-flight limit, or costs that are

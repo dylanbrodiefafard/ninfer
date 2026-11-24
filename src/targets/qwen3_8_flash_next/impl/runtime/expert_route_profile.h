@@ -2,19 +2,52 @@
 
 #include <array>
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 
+// Where a lookup's record sat at the end of its movement epoch (adaptive residency): a 5090 fixed
+// slot, a flex-slot copy of a helper record, a flex-slot copy of a host record, the helper bank,
+// or host memory read through its mapping.
+enum class ExpertServedFrom : std::uint8_t { Primary, Mirror, TailFlex, Helper, Mapped };
+inline constexpr std::size_t kExpertServedFromClasses = 5;
+
+// One movement epoch of adaptive residency: its decode/verify rounds, its lookups by where each
+// record sat at the epoch's end (ExpertServedFrom order), the exchanges completed during it
+// (P <-> RAM, H <-> RAM, P <-> H) and whether the criticality gate was open for its plan.
+struct ExpertMovementEpoch {
+    std::uint64_t rounds = 0;
+    std::array<std::uint64_t, kExpertServedFromClasses> lookups{};
+    std::array<std::int64_t, 3> exchanges{};
+    bool gate_open = true;
+};
+
+// Adaptive residency's telemetry in a snapshot: cumulative counters since startup, the epochs
+// completed since the previous snapshot and every record's location now (0 P, 1 H, 2 RAM,
+// layer-major).
+struct ExpertMovementTelemetry {
+    bool gate_open      = true;
+    std::int64_t epochs = 0, commits = 0, dropped = 0;
+    std::int64_t hysteresis_stops = 0, guarded = 0, claimed = 0, gate_closed_epochs = 0;
+    std::array<std::int64_t, 3> started{}, completed{}; // P <-> RAM, H <-> RAM, P <-> H
+    std::array<std::int64_t, 4> copies{}, bytes{};      // P->RAM, RAM->P, H->RAM, RAM->H
+    std::vector<ExpertMovementEpoch> recent_epochs;
+    std::vector<std::uint8_t> locations;
+};
+
 // Owning lifetime decode/verify routed-set totals, layer-major [48,512]. Codec order is
-// NVFP4, F3G32. Prefill is excluded; rejected verification proposals are included.
+// NVFP4, F3G32. Prefill is excluded; rejected verification proposals are included. `movement` is
+// present with adaptive residency only.
 struct ExpertRouteProfile {
     std::vector<std::uint64_t> decode_lookups;
     std::array<std::uint64_t, 2> lookups{};
     std::array<std::uint64_t, 2> misses{};
     std::uint64_t miss_bytes = 0;
     std::uint64_t rounds     = 0;
+    std::optional<ExpertMovementTelemetry> movement;
 };
 
 // Reserve a private timestamped per-start directory beside the stem and return it (empty when

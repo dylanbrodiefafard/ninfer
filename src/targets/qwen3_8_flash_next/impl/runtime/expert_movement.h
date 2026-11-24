@@ -9,6 +9,7 @@
 #include "runtime/cuda_event.h"
 #include "runtime/expert_directory.h"
 #include "runtime/expert_movement_policy.h"
+#include "runtime/expert_route_profile.h"
 #include "runtime/round_timing.h"
 
 #include "core/arena.h"
@@ -62,6 +63,8 @@ public:
         Tensor route_counts;
         cudaStream_t fill_stream = nullptr;
         cudaStream_t copy_stream = nullptr;
+        // Whether epochs are kept for take_telemetry (a route profile is written).
+        bool record_epochs = false;
     };
 
     // prior: the startup profile's counts (ExpertMovementPolicy). Throws std::invalid_argument for
@@ -97,6 +100,10 @@ public:
 
     [[nodiscard]] const ExpertMovementPolicy& policy() const noexcept { return policy_; }
 
+    // The route-profile telemetry: cumulative counters, the epochs completed since the previous
+    // call (which it hands over) and every record's location now.
+    [[nodiscard]] ExpertMovementTelemetry take_telemetry();
+
     [[nodiscard]] bool idle() const noexcept;
     // Waits for the CUDA movement copies queued so far; teardown only (errors are not reported).
     void synchronize() noexcept;
@@ -120,10 +127,17 @@ private:
     std::deque<ExpertExchange> gen5_queue_, x4_queue_;
     std::vector<std::unique_ptr<Exchange>> exchanges_;
     std::vector<std::unique_ptr<Fence>> fences_;
-    // Epoch snapshots of route_counts: the pending copy, the previous snapshot and the rounds
-    // since.
+    // Epoch snapshots of route_counts and of the cache's slot_index (which records a flex slot
+    // holds) with the directory's locations at the same boundary, the previous counts, the
+    // rounds since, the snapshot epoch's rounds and the completed exchanges at its start, and the
+    // epochs completed since take_telemetry.
     PinnedHostBuffer snapshot_;
+    PinnedHostBuffer slot_snapshot_;
+    std::vector<ExpertLocation> snapshot_locations_;
     std::vector<std::int64_t> previous_;
+    std::uint64_t snapshot_rounds_ = 0;
+    std::array<std::int64_t, 3> completed_at_epoch_{};
+    std::vector<ExpertMovementEpoch> recent_epochs_;
     CudaEvent snapshot_done_{cudaEventDisableTiming};
     bool snapshot_pending_     = false;
     std::int32_t epoch_rounds_ = 0;

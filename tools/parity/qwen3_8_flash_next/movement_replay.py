@@ -31,6 +31,17 @@ in a flex slot), helper (H record served by the R9700) and tail-mapped (RAM reco
 mapped host memory); local is pinned + mirror + tail-flex. The modelled load of a card is the sum
 of lookups times the per-lookup cost of the location: the 5090 serves P, flex hits (at the P cost)
 and mapped RAM; the R9700 serves H records that are not mirrored.
+
+Snapshots of an adaptive run carry a `movement` object (§17.4). For an interval whose later
+snapshot has one, the replay runs one policy epoch per measured epoch of the interval (its
+`recent_epochs`) instead of `--epochs-per-snapshot`, and adds `measured`: the interval's lookups
+by where each record sat at its epoch's end (shares, in the coverage classes), the exchanges the
+server completed per kind, and `location_agreement`, the percentage of records whose location
+after the replayed epochs equals the server's. The static placement on the same counts is the
+interval's counterfactual of the measured run. The alignment is approximate: the replay splits an
+interval's counts evenly over its epochs, server epochs need not end at snapshot writes, and the
+server's locations leave out exchanges still queued or in flight, so `location_agreement` below
+100% also measures that misalignment.
 """
 
 from __future__ import annotations
@@ -63,6 +74,8 @@ PAIR_KINDS = ("P-RAM", "H-RAM", "P-H")
 GEN5_QUEUE, X4_QUEUE = 0, 1
 PAIR_QUEUES = (GEN5_QUEUE, X4_QUEUE, X4_QUEUE)
 SHARE_NAMES = ("pinned", "mirror", "tail-flex", "helper", "tail-mapped")
+# The server's served-from classes (movement.recent_epochs[].lookups), in SHARE_NAMES order.
+MEASURED_CLASSES = ("P", "mirror", "tail-flex", "H", "mapped")
 
 _NPY_CODES = {
     "|u1": "B",
@@ -286,6 +299,53 @@ def split_epochs(counts: list[int], epochs: int) -> list[list[int]]:
     return [base] * (epochs - 1) + [last]
 
 
+def read_movement(profile: dict) -> dict | None:
+    """The `movement` object of a server snapshot, checked, or None for a static run."""
+    movement = profile.get("movement")
+    if movement is None:
+        return None
+    locations = movement["locations"]
+    if len(locations) != 48 or any(len(row) != 512 for row in locations):
+        raise ValueError("movement locations must have shape [48,512]")
+    flat = [v for row in locations for v in row]
+    if any(v not in (P, H, RAM) for v in flat):
+        raise ValueError("movement locations must be 0 (P), 1 (H) or 2 (RAM)")
+    epochs = movement["recent_epochs"]
+    for epoch in epochs:
+        if set(epoch["lookups"]) != set(MEASURED_CLASSES) or set(epoch["exchanges"]) != set(
+            PAIR_KINDS
+        ):
+            raise ValueError("movement epochs need every served-from class and exchange kind")
+        values = [*epoch["lookups"].values(), *epoch["exchanges"].values(), epoch["rounds"]]
+        if any(type(v) is not int or v < 0 for v in values):
+            raise ValueError("movement epoch counters must be nonnegative integers")
+        if type(epoch["gate_open"]) is not bool:
+            raise ValueError("movement epoch gate_open must be a boolean")
+    return {"locations": flat, "recent_epochs": epochs}
+
+
+def measured_interval(movement: dict, loc: list[int]) -> dict:
+    """The `measured` report of an interval from its later snapshot's movement object."""
+    epochs = movement["recent_epochs"]
+    parts = [sum(epoch["lookups"][name] for epoch in epochs) for name in MEASURED_CLASSES]
+    total = sum(parts)
+    shares = {
+        name: (100.0 * part / total if total else 0.0)
+        for name, part in zip(SHARE_NAMES, parts, strict=True)
+    }
+    shares["local"] = shares["pinned"] + shares["mirror"] + shares["tail-flex"]
+    agree = sum(a == b for a, b in zip(loc, movement["locations"], strict=True))
+    return {
+        "epochs": len(epochs),
+        "lookups": total,
+        "shares": shares,
+        "exchanges": {
+            kind: sum(epoch["exchanges"][kind] for epoch in epochs) for kind in PAIR_KINDS
+        },
+        "location_agreement": 100.0 * agree / len(loc),
+    }
+
+
 def replay(
     codecs: list[int],
     profile: list[int],
@@ -297,10 +357,13 @@ def replay(
     params: PolicyParams,
     epochs_per_snapshot: int = 1,
     record_bytes: tuple[int, int] = RECORD_BYTES,
+    movements: list[dict | None] | None = None,
 ) -> list[dict]:
     """One report per snapshot interval; see the module docstring."""
     if len(snapshots) < 2:
         raise ValueError("at least two snapshots are required")
+    if movements is not None and len(movements) != len(snapshots):
+        raise ValueError("movements must hold one entry per snapshot")
     for before, after in pairwise(snapshots):
         if any(a < b for a, b in zip(after, before, strict=True)):
             raise ValueError("snapshots must be cumulative: a later snapshot has a smaller count")
@@ -326,11 +389,17 @@ def replay(
                     for slots in flex_slots
                 },
             }
+        movement = movements[index + 1] if movements is not None else None
+        epochs = epochs_per_snapshot
+        if movement is not None:
+            epochs = max(1, len(movement["recent_epochs"]))
         exchanges = dict.fromkeys(PAIR_KINDS, 0)
-        for part in split_epochs(counts, epochs_per_snapshot):
+        for part in split_epochs(counts, epochs):
             for exchange in state.update(part, params):
                 exchanges[exchange.kind] += 1
         report["exchanges"] = exchanges
+        if movement is not None:
+            report["measured"] = measured_interval(movement, state.loc)
         reports.append(report)
     return reports
 
@@ -375,6 +444,14 @@ def format_table(reports: list[dict], flex_slots: list[int]) -> str:
             f"interval {report['interval']}: lookups={report['lookups']} "
             + " ".join(f"{k}={v}" for k, v in report["exchanges"].items())
         )
+        if "measured" in report:
+            measured = report["measured"]
+            shares = " ".join(f"{k}={measured['shares'][k]:6.2f}" for k in (*SHARE_NAMES, "local"))
+            lines.append(
+                f"  measured epochs={measured['epochs']} {shares} "
+                + " ".join(f"{k}={v}" for k, v in measured["exchanges"].items())
+                + f" location-agreement={measured['location_agreement']:.2f}%"
+            )
         for slots in flex_slots:
             for name, placement in report["placements"].items():
                 row = placement["by_flex"][str(slots)]
@@ -434,16 +511,18 @@ def main() -> None:
         epoch_exchanges=args.epoch_exchanges,
         gate_open=args.gate == "open",
     )
+    snapshots = [read_server_profile(path) for path in args.snapshots]
     reports = replay(
         read_codecs(args.codecs),
         read_profile(args.profile),
-        [read_server_profile(path)[0] for path in args.snapshots],
+        [counts for counts, _, _ in snapshots],
         (fixed_values[0], fixed_values[1]),
         args.helper_budget_bytes,
         flex_slots,
         args.tail_weight,
         params,
         args.epochs_per_snapshot,
+        movements=[read_movement(profile) for _, profile, _ in snapshots],
     )
     print(format_table(reports, flex_slots))
     if args.json is not None:

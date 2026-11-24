@@ -334,6 +334,14 @@ public:
     // reselection; any HIP readback drains separately into its own staging.
     enum class RefillService : std::uint8_t { Idle, Pending, Draining };
     void request_refill();
+
+    // Qualification only (ExpertMovementParams::reader_delay_us): holds the copy stream for this
+    // many microseconds (0: none) in front of every refill copy, so the copy still reads its
+    // source slot at later boundaries.
+    void set_refill_copy_delay(std::uint32_t microseconds) noexcept {
+        refill_copy_delay_us_ = microseconds;
+    }
+
     [[nodiscard]] RefillService service_refill(cudaStream_t stream, cudaStream_t copy_stream,
                                                bool allow);
     void join_refill(cudaStream_t stream);
@@ -457,6 +465,7 @@ private:
     DeviceBuffer refill_storage_;
     Tensor refill_state_;
     Tensor refill_source_;
+    std::uint32_t refill_copy_delay_us_ = 0;
     Tensor refill_destination_;
     Tensor refill_eligible_;
     Tensor local_bits_;

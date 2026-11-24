@@ -229,18 +229,13 @@ std::vector<std::uint32_t> tail_records(const ExpertHelperPlacement& placement) 
     return tail;
 }
 
-// Bytes of the adaptive RAM pool's slack chunk: kExpertRamSlackSlots records of each codec.
-constexpr std::size_t kSlackChunkBytes =
-    static_cast<std::size_t>(kExpertRamSlackSlots) *
-    static_cast<std::size_t>(ops::kMoeF3RecordBytes + ops::kMoeNvfp4RecordBytes);
-
 // The planned device mapping of the tail store `placement` gives: host_registration_device_bytes
 // of each of its pinned chunks, and of the slack chunk with adaptive residency.
 std::size_t tail_store_mapping_bytes(const LoadedModel& model,
                                      const ExpertHelperPlacement& placement,
                                      ExpertResidencyMode residency) {
     std::size_t bytes = residency == ExpertResidencyMode::Adaptive
-                            ? host_registration_device_bytes(kSlackChunkBytes)
+                            ? host_registration_device_bytes(kExpertRamSlackBytes)
                             : 0;
     for (const std::size_t chunk : ExpertHostStore::chunk_sizes(
              model.expert_records().codecs(), kExpertHostChunkBytes, tail_records(placement))) {
@@ -325,10 +320,10 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
     const bool adaptive = options.expert_residency == ExpertResidencyMode::Adaptive;
     ExpertHostStore tail(source.codecs(), kExpertHostChunkBytes, tail_records(placement));
     std::optional<HostPinnedArena> slack;
-    if (adaptive) { slack.emplace(kSlackChunkBytes); }
+    if (adaptive) { slack.emplace(kExpertRamSlackBytes); }
     CUDA_CHECK(cudaMemGetInfo(&free_after_bytes, &total_bytes));
     check_host_registration("the expert tail store",
-                            tail.kept_bytes() + (adaptive ? kSlackChunkBytes : 0),
+                            tail.kept_bytes() + (adaptive ? kExpertRamSlackBytes : 0),
                             free_before_bytes, free_after_bytes, planned_tail_mapping_bytes);
     ExpertRecords records{std::move(tail),
                           nullptr,
@@ -508,7 +503,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                   ? std::make_unique<ExpertHelper>(
                         model, *options.expert_helper_pci, options.lanes, round_width(options),
                         helper_prefill_tokens(options), options.helper_pipeline,
-                        options.expert_sides, device.stream)
+                        options.expert_sides, options.expert_residency, device.stream)
                   : nullptr),
       records_(helper_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
       residency_(helper_ ? ExpertResidency(*helper_, extents_.flex_addresses())
@@ -550,7 +545,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                 "Flash-Next helper: no fixed expert slot fits after CUDA Graph capture");
         }
         const bool adaptive = options.expert_residency == ExpertResidencyMode::Adaptive;
-        helper_->place(model, fixed, extents_.flex_addresses().size(), adaptive);
+        helper_->place(model, fixed, extents_.flex_addresses().size());
         records_ = load_helper_expert_records(model, options, device, *helper_,
                                               extents_.flex_addresses(), tail_mapping_bytes);
         const auto& placement                           = helper_->placement();
@@ -569,6 +564,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                               .bank_addresses    = bank_addresses,
                                               .ram_slack = {slack_slots[0], slack_slots[1]}});
         if (adaptive) {
+            residency_.set_refill_copy_delay(options.expert_movement.reader_delay_us);
             movement_ = std::make_unique<ExpertMovement>(
                 options.expert_movement, kExpertHelperCalibCounts,
                 ExpertMovement::Resources{.residency   = &residency_,
@@ -576,9 +572,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                           .ram_chunks  = ram_chunks(records_),
                                           .release_ram = [this] { records_.release_on_teardown(); },
                                           .checksums   = std::move(records_.checksums),
-                                          .route_counts = forward_.decode_route_counts(),
-                                          .fill_stream  = forward_.fill_stream(),
-                                          .copy_stream  = copy_stream_});
+                                          .route_counts  = forward_.decode_route_counts(),
+                                          .fill_stream   = forward_.fill_stream(),
+                                          .copy_stream   = copy_stream_,
+                                          .record_epochs = !expert_route_profile_path_.empty()});
         }
         const auto& graphs             = forward_.graph_memory();
         std::size_t settled_free_bytes = 0;
@@ -682,6 +679,35 @@ void Program::report_helper_routes() {
               << " resident-mirrors=" << residency_.resident_mirrors(stream_)
               << " T-F3=" << tail_f3_lookups << " tail-hits=" << tail_hits
               << " local-misses=" << cache.misses[0] + cache.misses[1] << '\n';
+    if (movement_) {
+        const ExpertMovementStats& stats = movement_->stats();
+        std::cerr << "expert-movement epochs=" << stats.epochs
+                  << " completed P-RAM=" << stats.completed[0] << " H-RAM=" << stats.completed[1]
+                  << " P-H=" << stats.completed[2] << " commits=" << stats.commits
+                  << " dropped=" << stats.dropped
+                  << " gate-closed-epochs=" << stats.gate_closed_epochs << '\n';
+    }
+}
+
+std::int32_t Program::verify_bank_records(std::span<const std::int32_t> records) {
+    if (!movement_ || pending_batch_ || pending_speculative_) {
+        throw std::logic_error("bank verification requires a settled adaptive Program");
+    }
+    const ExpertDirectory& directory = *residency_.directory();
+    std::int32_t compared            = 0;
+    for (const std::int32_t record : records) {
+        if (directory.location(record) != ExpertLocation::Helper || directory.busy(record)) {
+            continue;
+        }
+        const auto bytes =
+            static_cast<std::size_t>(ops::moe_expert_record_bytes(directory.codec(record)));
+        if (helper_->bank_record_checksum(record, bytes) != movement_->checksum(record)) {
+            throw ExpertMoveError("expert residency: record " + std::to_string(record) +
+                                  " reads stale or wrong bytes in a helper kernel");
+        }
+        ++compared;
+    }
+    return compared;
 }
 
 std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> records) {
@@ -779,6 +805,12 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
                                                                 slot.address, buffer.data(), bytes);
             while (!helper_->bank_copy_done(copy)) { std::this_thread::yield(); }
             data = {static_cast<const std::byte*>(buffer.data()), bytes};
+            // The R9700's compute path reads the bank through its caches, which the DMA readback
+            // bypasses: a reused slot's previous occupant must not be visible to a kernel.
+            if (helper_->bank_record_checksum(record, bytes) != movement_->checksum(record)) {
+                throw ExpertMoveError("expert residency: record " + std::to_string(record) +
+                                      " reads stale or wrong bytes in a helper kernel");
+            }
         }
         if (expert_record_checksum(data) != movement_->checksum(record)) {
             throw ExpertMoveError("expert residency: record " + std::to_string(record) +
@@ -855,8 +887,11 @@ void Program::write_route_profile(bool force) {
     if (pending_batch_ || pending_speculative_) {
         throw std::logic_error("expert route profile requires a settled round");
     }
-    write_expert_route_profile(expert_route_profile_path_, route_profile_sequence_,
-                               forward_.expert_route_profile(),
+    ExpertRouteProfile profile = forward_.expert_route_profile();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (movement_) { profile.movement = movement_->take_telemetry(); }
+#endif
+    write_expert_route_profile(expert_route_profile_path_, route_profile_sequence_, profile,
                                std::chrono::duration<double>(now - profile_started_).count());
     ++route_profile_sequence_;
     profile_written_ = now;

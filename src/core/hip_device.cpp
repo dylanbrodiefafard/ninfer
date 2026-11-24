@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <string>
 
 namespace ninfer {
 namespace {
@@ -142,7 +143,28 @@ bool HipEvent::ready() const {
 }
 
 HipBuffer::HipBuffer(std::size_t bytes) : bytes_(bytes), device_(current_device()) {
-    if (bytes != 0) { check(hipMalloc(&data_, bytes), "allocate device buffer"); }
+    if (bytes != 0) {
+        const std::string operation =
+            "allocate a device buffer of " + std::to_string(bytes) + " bytes";
+        check(hipMalloc(&data_, bytes), operation.c_str());
+    }
+}
+
+std::unique_ptr<HipBuffer> HipBuffer::try_allocate(std::size_t bytes) {
+    const int device        = current_device();
+    void* data              = nullptr;
+    const hipError_t status = hipMalloc(&data, bytes);
+    if (status == hipErrorOutOfMemory) {
+        static_cast<void>(hipGetLastError()); // clears the recorded error; it is reported here
+        return nullptr;
+    }
+    check(status, "allocate a probe device buffer");
+    try {
+        return std::unique_ptr<HipBuffer>(new HipBuffer(data, bytes, device));
+    } catch (...) {
+        static_cast<void>(hipFree(data));
+        throw;
+    }
 }
 
 HipBuffer::~HipBuffer() {
