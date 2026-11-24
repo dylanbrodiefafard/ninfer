@@ -1,7 +1,9 @@
 # Flash-Next R9700 decode import: register-staged copy and overlap with the other half's Op
 
-Branch `flash-next-import-overlap` from `flash-next-mailbox-word` `119b7db95`; that branch merges
-first. Inputs, all under `out/sol/gpu-train/import-overlap/`:
+Step A lands on branch `flash-next-import-copy` (from `119b7db95`, the merged
+`flash-next-mailbox-word`). Step B, the forked import branch, was implemented on
+`flash-next-import-overlap` (`8239463a3`, `0d0ae7165`) and is parked (§0). Inputs, all under
+`out/sol/gpu-train/import-overlap/`:
 
 - `design.md`: the first design, with the feasibility probe in `probe/` and ISA dumps in `isa/`;
 - `review-correctness.md` (H1-H2, M1-M6, L1-L8) and `review-alternatives.md`, both resolved
@@ -10,6 +12,46 @@ first. Inputs, all under `out/sol/gpu-train/import-overlap/`:
 This plan is temporary. Once the change merges, its stable content moves into
 `docs/maintainer/qwen3.8-flash-next-expert-helper.md` (§12, pipelined rounds; § round timing),
 and this file is removed.
+
+## 0. Outcome
+
+- **Step A lands.** It is exact and faster in every measured cell (§3): C1 K5 −0.9%, C4 K5 and
+  C12 K2 −0.2%.
+- **Step B is parked, not merged.** It passed every correctness gate:
+  - the mailbox suite and a forked-capture unwind test;
+  - the helper-graph test, including a stalled split ring;
+  - `pipeline-check` at lanes 5, 8 and 12, and the helper Engine suites;
+  - bit-identity against `119b7db95`.
+
+  It hid the imports as designed (68-78 of 95 per round), but every split cell got slower. The
+  fixed-work `lanes-time` A/B (base/cand/cand/base, means of two runs,
+  `out/sol/gpu-train/import-overlap/ab-b`) measured:
+
+  | cell | replay | 5090 wait | R9700 busy |
+  |---|---|---|---|
+  | C12 K2 | 28.604 → 29.168 ms (+2.0%) | 2.24 → 2.95 ms | 20.99 → 22.38 ms |
+  | C12 K3 | 33.730 → 34.289 ms (+1.7%) | 3.73 → 4.43 ms | — |
+  | C8 K3 | 20.631 → 21.312 ms (+3.3%) | 0.46 → 1.23 ms | 13.32 → 16.39 ms |
+
+  A co-resident import slows the persistent Op by more than the ~30 µs it takes off the R9700's
+  chain. Per program:
+
+  | Op | its overlapping import | slowdown, C12 K2 | slowdown, C8 K3 |
+  |---|---|---|---|
+  | split ring | primary ring's next import, polling for a request that lands about 135 µs later | 20 µs | 47 µs |
+  | primary ring | an already-landed split-ring import | 10 µs | 19 µs |
+
+  The probe had measured only copying imports beside a compute-bound stand-in, never a long
+  poll beside the real Op.
+- **What would reopen Step B.** Evidence that an import variant can run beside the real Op at
+  under about 5 µs of Op slowdown per program, for example:
+  - a single-wave poller with the copy CTAs launched only once the request has landed;
+  - mapped polling confined to CTA 0;
+  - forking only the already-landed split-ring import.
+
+  The test is the per-program Op time measured with the end stamp of `8239463a3`. The
+  correctness work on that branch (capture unwind, topology check, round-timing chain
+  segments, the split cancel and stall tests) carries over.
 
 ## 1. Decision
 
