@@ -970,12 +970,13 @@ save the final partial interval. Neither `PATH` itself nor files from earlier st
 replaced. For offline placement, sum one snapshot per start with `merge-routes` below.
 
 With `--expert-residency adaptive` each file also holds a `movement` object: `mode`,
-`gate_open`, cumulative `epochs`, `commits`, `dropped`, `hysteresis_stops`, `guarded`,
-`claimed` and `gate_closed_epochs`, `started` and `completed` exchanges by kind (`P-RAM`,
+`gate_open`, cumulative `epochs`, `commits`, `dropped`, `hysteresis_stops`, `cost_stops`,
+`guarded`, `claimed` and `gate_closed_epochs`, `started` and `completed` exchanges by kind (`P-RAM`,
 `H-RAM`, `P-H`), `copies` and `bytes` by edge (`P->RAM`, `RAM->P`, `H->RAM`, `RAM->H`),
 `recent_epochs` (the policy epochs completed since the previous file, each with its `rounds`, its
 `lookups` by where each record sat at the epoch's end, `P`, `mirror`, `tail-flex`, `H` and
-`mapped`, its completed `exchanges` and `gate_open`), and `locations[48][512]` (0 = 5090, 1 =
+`mapped`, its completed `exchanges`, `gate_open`, `cost_stops` and the policy's decayed `ram_flex` and
+`ram_mapped` lookups per codec (NVFP4, F3), whose ratio prices an F3 RAM record), and `locations[48][512]` (0 = 5090, 1 =
 helper, 2 = host RAM). `tools/parity/qwen3_8_flash_next/movement_replay.py --snapshots` replays the
 policy over such a series and sets the measured serving shares beside the static placement's on
 the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the server's

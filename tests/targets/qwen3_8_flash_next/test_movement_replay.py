@@ -250,3 +250,16 @@ def test_flex_served_f3_ram_records_are_not_promoted_over_h_but_nvfp4_ones_are()
     assert s.cost(RAM, 1, params) == pytest.approx(5.73)
     assert [(e.kind, e.up, e.down) for e in applied] == [("H-RAM", 6, 5)]
     assert applied[0].gain == pytest.approx(900 * (5.73 - 4.5))
+
+
+def test_a_swap_whose_arriving_record_costs_more_than_the_leaving_one_saves_is_not_planned() -> (
+    None
+):
+    # F3 RAM costs 1.7 + 0.1 * 40.3 = 5.73 in flex-weighted terms against 1.7 in P, but the record
+    # that lands in RAM pays 42: 900 * 4.03 - 300 * 40.3 < 0, while NVFP4 (all mapped) gains.
+    codecs = [0, 0, 1, 1, 1]
+    s = ResidencyState(codecs, [P, RAM, P, RAM, RAM], [0.0] * 5)
+    params = PolicyParams(half_life=1024.0, guard=0.0)
+    applied = s.update([300, 1000, 300, 900, 100], params, frozenset({3}))
+    assert [(e.kind, e.up, e.down) for e in applied] == [("P-RAM", 1, 0)]
+    assert applied[0].gain == pytest.approx(1000 * 40.3 - 300 * 40.3)

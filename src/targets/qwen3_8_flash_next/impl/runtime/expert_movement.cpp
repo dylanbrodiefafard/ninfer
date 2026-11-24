@@ -12,6 +12,8 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 
+static_assert(kExpertCodecs == 2, "ExpertMovementEpoch holds the RAM lookups of two codecs");
+
 using ops::MoeExpertCodec;
 
 std::size_t record_bytes(MoeExpertCodec codec) {
@@ -69,6 +71,7 @@ ExpertMovementTelemetry ExpertMovement::take_telemetry() {
                                 .commits            = stats_.commits,
                                 .dropped            = stats_.dropped,
                                 .hysteresis_stops   = stats_.hysteresis_stops,
+                                .cost_stops         = stats_.cost_stops,
                                 .guarded            = stats_.guarded,
                                 .claimed            = stats_.claimed,
                                 .gate_closed_epochs = stats_.gate_closed_epochs,
@@ -236,10 +239,16 @@ void ExpertMovement::poll_epoch(cudaStream_t stream) {
         x4_queue_.assign(plan.x4.begin(), plan.x4.end());
         ++stats_.epochs;
         stats_.hysteresis_stops += plan.hysteresis_stops;
+        stats_.cost_stops += plan.cost_stops;
         stats_.guarded += plan.guarded;
         stats_.claimed += plan.claimed;
         if (plan.gate_closed) { ++stats_.gate_closed_epochs; }
-        record.gate_open = !plan.gate_closed;
+        record.gate_open  = !plan.gate_closed;
+        record.cost_stops = plan.cost_stops;
+        for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+            record.ram_flex[codec]   = policy_.ram_flex_lookups(codec);
+            record.ram_mapped[codec] = policy_.ram_mapped_lookups(codec);
+        }
         if (resources_.record_epochs) { recent_epochs_.push_back(record); }
         return;
     }

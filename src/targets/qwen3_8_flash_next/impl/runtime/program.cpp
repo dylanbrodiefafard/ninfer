@@ -861,7 +861,7 @@ void Program::report_helper_routes() {
         std::cerr << "expert-movement epochs=" << stats.epochs
                   << " completed P-RAM=" << stats.completed[0] << " H-RAM=" << stats.completed[1]
                   << " P-H=" << stats.completed[2] << " commits=" << stats.commits
-                  << " dropped=" << stats.dropped
+                  << " dropped=" << stats.dropped << " cost-stops=" << stats.cost_stops
                   << " gate-closed-epochs=" << stats.gate_closed_epochs << '\n';
     }
 }

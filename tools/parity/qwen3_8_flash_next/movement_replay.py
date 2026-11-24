@@ -14,11 +14,14 @@ Policy state: `lam` per record (decayed lookup count), the lookup `volume` V, an
 `lam = profile * half_life / sum(profile)` with V = 0 and no record moved. Then, per codec and per
 boundary pair (hi, lo) in the order (P, RAM), (H, RAM), (P, H) (the last only while the gate is
 open), the hottest lo records not moved within `guard` volume zip with the coldest hi records
-under the same filter; a pair of locations whose cost gap is not positive for the codec plans
-nothing (a RAM record costs `h * P + (1 - h) * RAM` per lookup, with h the decayed fraction of the
-codec's RAM lookups that a flex slot served, modelled by the flex set at the epoch's start; the
-runtime reads it from the epoch's slot index); the zip stops at the first pair that fails
-`lam_lo > lam_hi` and `lam_lo >= hysteresis * lam_hi + margin`. All candidates of the epoch sort by
+under the same filter; the zip stops at the first pair that fails
+`lam_lo > lam_hi` and `lam_lo >= hysteresis * lam_hi + margin`, or whose modelled gain
+`lam_up * (cost_lo - cost_hi) - lam_down * (enter_lo - cost_hi)` is not positive, and a pair of
+locations with `cost_lo <= cost_hi` plans nothing. `cost_lo` of RAM is `h * P + (1 - h) * RAM` per
+lookup with h the decayed fraction of the codec's RAM lookups that a flex slot served (modelled by
+the flex set at the epoch's start; the runtime reads it from the epoch's slot index), `enter_lo` of
+RAM is the mapped cost (the arriving record is not flex-held), and the other costs are the table's.
+All candidates of the epoch sort by
 (gain descending, lo record, hi record); each is accepted unless one of its records is already
 claimed this epoch or its queue (Gen5 for (P, RAM), x4 for the other two) holds `epoch_exchanges`
 accepted exchanges. An accepted exchange swaps the two records' locations and stamps both
@@ -170,9 +173,14 @@ class ResidencyState:
         for codec in (0, 1):
             self.flex_ram[codec] *= decay
             self.mapped_ram[codec] *= decay
+        # Sum each codec's epoch lookups first and add once, as the runtime does.
+        flex_sum, mapped_sum = [0, 0], [0, 0]
         for r, c in enumerate(counts):
             if self.loc[r] == RAM:
-                (self.flex_ram if r in flex else self.mapped_ram)[self.codecs[r]] += c
+                (flex_sum if r in flex else mapped_sum)[self.codecs[r]] += c
+        for codec in (0, 1):
+            self.flex_ram[codec] += flex_sum[codec]
+            self.mapped_ram[codec] += mapped_sum[codec]
         self.lam = [v * decay + c for v, c in zip(self.lam, counts, strict=True)]
         self.volume += total
         candidates = self._candidates(params)
@@ -211,8 +219,13 @@ class ResidencyState:
                     continue
                 lo_list = sorted((r for r in movable if self.loc[r] == lo), key=self._hot_first)
                 hi_list = sorted((r for r in movable if self.loc[r] == hi), key=self._cold_first)
-                weight = self.cost(lo, codec, params) - self.cost(hi, codec, params)
-                if not weight > 0.0:
+                cost_hi = self.cost(hi, codec, params)
+                leave_gap = self.cost(lo, codec, params) - cost_hi
+                # `up` leaves lo at lo's current cost; `down` enters it at the mapped cost (RAM) or
+                # lo's table cost (H).
+                enter_cost = params.costs[RAM] if lo == RAM else self.cost(lo, codec, params)
+                enter_gap = enter_cost - cost_hi
+                if not leave_gap > 0.0:
                     continue
                 for up, down in zip(lo_list, hi_list, strict=False):
                     up_rate, down_rate = self.lam[up], self.lam[down]
@@ -221,7 +234,10 @@ class ResidencyState:
                         and up_rate >= params.hysteresis * down_rate + params.margin
                     ):
                         break
-                    out.append(Exchange(kind, up, down, (self.lam[up] - self.lam[down]) * weight))
+                    gain = up_rate * leave_gap - down_rate * enter_gap
+                    if not gain > 0.0:
+                        break
+                    out.append(Exchange(kind, up, down, gain))
         return out
 
     def _hot_first(self, r: int) -> tuple[float, int]:

@@ -3,8 +3,8 @@
 // startup fixed point (a placement ranked by the prior plans nothing), random placements and
 // rates and RAM flex-hit ratios whose plans must equal the oracle's exactly (queues, order and
 // gains) with busy records, guarded records and a closed gate, the per-codec RAM cost (a codec
-// whose RAM lookups a flex slot serves is not promoted over H, NVFP4 is), and parameter
-// validation.
+// whose RAM lookups a flex slot serves is not promoted over H, a swap that loses is not planned,
+// NVFP4 is), the decay of the flex/mapped totals, and parameter validation.
 
 #include "runtime/expert_movement_policy.h"
 
@@ -97,16 +97,23 @@ ExpertMovementPlan oracle(const ExpertMovementParams& params, const std::vector<
                                          params.cost_us[at(ExpertLocation::Ram)]
                                : params.cost_us[at(location)];
                 };
-                if (!(cost(pair.lo) - cost(pair.hi) > 0.0)) { break; }
                 const double up   = rate[static_cast<std::size_t>(hot)];
                 const double down = rate[static_cast<std::size_t>(cold)];
                 if (!(up > down && up >= params.hysteresis * down + params.margin_lookups)) {
                     break;
                 }
+                // The swap's modelled saving: `up` leaves lo at lo's cost, `down` enters it at the
+                // mapped cost (RAM) or lo's table cost (H).
+                const double leave = cost(pair.lo) - cost(pair.hi);
+                const double enter =
+                    (pair.lo == ExpertLocation::Ram ? params.cost_us[at(ExpertLocation::Ram)]
+                                                    : cost(pair.lo)) -
+                    cost(pair.hi);
+                const double gain = up * leave - down * enter;
+                if (!(leave > 0.0) || !(gain > 0.0)) { break; }
                 used[static_cast<std::size_t>(hot)]  = true;
                 used[static_cast<std::size_t>(cold)] = true;
-                candidates.push_back(
-                    {pair.kind, hot, cold, (up - down) * (cost(pair.lo) - cost(pair.hi))});
+                candidates.push_back({pair.kind, hot, cold, gain});
             }
         }
     }
@@ -304,14 +311,49 @@ void check_ram_cost_per_codec() {
     check(of_codec(to_p.gen5, 0) == 1 && of_codec(to_p.gen5, 1) == 1 && to_p.x4.empty(),
           "P <-> RAM stays positive for both codecs");
     for (const ExpertExchange& x : to_p.gen5) {
-        const bool f3  = codecs[static_cast<std::size_t>(x.up)] == MoeExpertCodec::F3G32;
-        const double w = f3 ? f3_ram - 1.7 : 42.0 - 1.7;
-        check(std::abs(x.gain - (over_p.rate(x.up) - over_p.rate(x.down)) * w) < 1e-6,
-              "an exchange's gain uses its codec's RAM cost");
+        // `up` leaves RAM at the codec's current cost and `down` enters it at the mapped cost.
+        const bool f3     = codecs[static_cast<std::size_t>(x.up)] == MoeExpertCodec::F3G32;
+        const double ram  = f3 ? f3_ram : 42.0;
+        const double want = over_p.rate(x.up) * (ram - 1.7) - over_p.rate(x.down) * (42.0 - 1.7);
+        check(std::abs(x.gain - want) < 1e-6, "an exchange's gain prices its two ends");
     }
+    // A warm P record (300 against 1000) makes the F3 swap lose: the arriving record is not
+    // flex-held, so it costs 42 us per lookup while the leaving one saves only 0.4 us. NVFP4
+    // still gains. The zip stops at the cost test, which the plan counts.
+    const ExpertMovementPlan warm = run(300, 100000).plan(directory, false);
+    check(of_codec(warm.gen5, 0) == 1 && of_codec(warm.gen5, 1) == 0 && warm.cost_stops >= 1,
+          "a swap of negative modelled gain is not planned");
     const ExpertMovementPlan to_h = run(100000, 0).plan(directory, true);
     check(to_h.gen5.empty() && of_codec(to_h.x4, 0) == 1 && of_codec(to_h.x4, 1) == 0,
           "an F3 record whose RAM lookups are flex hits is not promoted over H; NVFP4 is");
+}
+
+// F and M decay with the rates: after one half-life of volume they halve before the next epoch's
+// lookups are added, and an epoch without lookups keeps them.
+void check_ram_ratio_decay() {
+    ExpertMovementParams params;
+    params.half_life_lookups = 1024.0;
+    ExpertMovementPolicy policy(params, std::vector<std::uint64_t>(kRecords, 0));
+    std::vector<std::int64_t> counts(kRecords, 0);
+    counts[0] = 1024; // one half-life of volume
+    ExpertRamLookups ram;
+    ram.flex[1]   = 300;
+    ram.mapped[1] = 100;
+    policy.observe(counts, ram);
+    check(policy.ram_flex_lookups(1) == 300.0 && policy.ram_mapped_lookups(1) == 100.0 &&
+              policy.ram_flex_lookups(0) == 0.0 && policy.cost_us(ExpertLocation::Ram, 0) == 42.0,
+          "first epoch");
+    ram.flex[1]   = 0;
+    ram.mapped[1] = 100;
+    policy.observe(counts, ram);
+    check(policy.ram_flex_lookups(1) == 150.0 && policy.ram_mapped_lookups(1) == 150.0,
+          "decay by half a half-life of volume");
+    check(std::abs(policy.cost_us(ExpertLocation::Ram, 1) - (0.5 * 1.7 + 0.5 * 42.0)) < 1e-12,
+          "cost at h = 0.5");
+    counts.assign(kRecords, 0);
+    policy.observe(counts, {});
+    check(policy.ram_flex_lookups(1) == 150.0 && policy.ram_mapped_lookups(1) == 150.0,
+          "an epoch without lookups keeps the ratio's mass");
 }
 
 void check_validation() {
@@ -342,6 +384,7 @@ int main() {
         check_validation();
         check_prior_and_decay();
         check_ram_cost_per_codec();
+        check_ram_ratio_decay();
         for (int i = 0; i < 4; ++i) { check_fixed_point(rng); }
         for (int trial = 0; trial < 24; ++trial) { check_random(rng, trial); }
         std::cout << "expert movement policy: ok\n";

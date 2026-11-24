@@ -98,7 +98,7 @@ struct ExpertMovementStats {
     std::array<std::int64_t, 3> started{};   // by ExpertExchangeKind
     std::array<std::int64_t, 3> completed{}; // by ExpertExchangeKind
     std::int64_t commits = 0, dropped = 0;
-    std::int64_t hysteresis_stops = 0, guarded = 0, claimed = 0;
+    std::int64_t hysteresis_stops = 0, cost_stops = 0, guarded = 0, claimed = 0;
     std::int64_t gate_closed_epochs = 0;
     // Copies and bytes per edge (ExpertMoveEdge order).
     std::array<std::int64_t, 4> copies{};
