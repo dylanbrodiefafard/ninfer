@@ -1954,6 +1954,12 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
         std::vector<fn::RoundSides> round_sides;
         round_sides.reserve(static_cast<std::size_t>(rounds));
         fn::RoundTimingLedger steady;
+        // N-gram row sources of the decode rounds (prefill excluded).
+        const fn::NgramTable& table           = program.ngram_table();
+        const std::uint64_t accesses_before   = table.row_accesses();
+        const std::uint64_t resident_before   = table.resident_row_accesses();
+        const std::uint64_t cached_before     = table.cached_row_accesses();
+        const std::uint64_t pages_read_before = table.pages_read();
         for (std::int32_t round = 0; round < rounds; ++round) {
             const auto start = std::chrono::steady_clock::now();
             static_cast<void>(program.decode_round(open, tokens, limits, fn::RoundLogprobs::Skip));
@@ -1970,7 +1976,12 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
         report << "{\"prompt_tokens\":" << prompt_tokens << ",\"lanes\":" << lanes
                << ",\"width\":" << width
                << ",\"kv_capacity_tokens\":" << program.kv_capacity_tokens()
-               << ",\"warmup\":" << options.warmup << ",\"round_ms\":[";
+               << ",\"warmup\":" << options.warmup
+               << ",\"ngram_row_accesses\":" << table.row_accesses() - accesses_before
+               << ",\"ngram_resident_rows\":" << table.resident_row_accesses() - resident_before
+               << ",\"ngram_cached_rows\":" << table.cached_row_accesses() - cached_before
+               << ",\"ngram_pages_read\":" << table.pages_read() - pages_read_before
+               << ",\"round_ms\":[";
         for (std::size_t i = 0; i < round_ms.size(); ++i) {
             report << (i ? "," : "") << round_ms[i];
         }

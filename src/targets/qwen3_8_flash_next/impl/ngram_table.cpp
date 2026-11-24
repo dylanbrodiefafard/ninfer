@@ -660,9 +660,12 @@ void NgramTable::fetch(std::span<std::uint8_t> out, NgramReplay replay) {
         }
     }
     misses_.clear();
+    std::uint64_t resident_hits = 0;
+    std::uint64_t cache_hits    = 0;
     for (std::size_t i = 0; i < accesses_.size(); ++i) {
         const Access& access = accesses_[i];
         if (sources_[i] != nullptr) {
+            ++(access.resident ? resident_hits : cache_hits);
             std::memcpy(out.data() + access.offset, sources_[i], kNgramRecordBytes);
         } else {
             misses_.push_back({access.row / kNgramRowsPerPage,
@@ -680,6 +683,9 @@ void NgramTable::fetch(std::span<std::uint8_t> out, NgramReplay replay) {
         page_starts_.push_back(misses_.size());
         read_pages(out.data());
     }
+    row_accesses_ += accesses_.size();
+    resident_row_accesses_ += resident_hits;
+    cached_row_accesses_ += cache_hits;
     if (replay == NgramReplay::Immediate) {
         for (const Access& access : accesses_) {
             if (!access.resident) { cache_touch(access.row, out.data() + access.offset); }
