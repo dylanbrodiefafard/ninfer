@@ -4,6 +4,13 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <chrono>
+#include <string>
+#include <vector>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
 #include <array>
 #include <cerrno>
 #include <cstdlib>
@@ -612,66 +619,176 @@ std::uint64_t Reader::read_bytes(std::uint64_t absolute_offset,
     return physical_bytes;
 }
 
-std::uint64_t Reader::stream(FileRange range, const StreamBuffers& buffers, const Consumer& consume,
-                             std::size_t unit_bytes) const {
-    const std::size_t buffer_bytes = buffers[0].size();
-    if (!consume || unit_bytes == 0 || buffer_bytes % direct_io_alignment != 0 ||
-        buffer_bytes < 2 * direct_io_alignment || unit_bytes > buffer_bytes - direct_io_alignment ||
-        range.bytes % unit_bytes != 0 || range.offset > file_bytes() ||
-        range.bytes > file_bytes() - range.offset) {
-        throw ArtifactError("invalid direct stream range at " + std::to_string(range.offset) +
-                            " for " + std::to_string(range.bytes) + " bytes");
+namespace {
+
+// The chunk geometry of one StreamRange (Reader::stream): chunk i is a pure function of the range
+// and the slot size, so workers claim chunks by index from one shared counter.
+struct ChunkedRange {
+    std::uint64_t begin = 0, end = 0;
+    std::uint64_t unit_bytes = 1;
+    // Unit 1: the absolute file block of the first chunk; chunk boundaries lie on multiples of
+    // span_bytes (the slot size). Otherwise: whole units per chunk, span_bytes apart.
+    std::uint64_t first_block = 0;
+    std::uint64_t span_bytes  = 0;
+    std::uint64_t chunks      = 0;
+    std::uint64_t first_chunk = 0; // global index of this range's chunk 0
+
+    [[nodiscard]] FileRange chunk(std::uint64_t i) const noexcept {
+        if (unit_bytes == 1) {
+            const std::uint64_t lower = (first_block + i) * span_bytes;
+            const std::uint64_t from  = std::max(begin, lower);
+            return {from, std::min(end, lower + span_bytes) - from};
+        }
+        const std::uint64_t from = begin + i * span_bytes;
+        return {from, std::min(end, from + span_bytes) - from};
     }
-    for (std::size_t i = 0; i < buffers.size(); ++i) {
-        const auto begin = reinterpret_cast<std::uintptr_t>(buffers[i].data());
-        if (begin % direct_io_alignment != 0 || buffers[i].size() != buffer_bytes) {
-            throw ArtifactError("direct stream buffer " + std::to_string(i) +
-                                " must be 4096-aligned and equal in size to buffer 0");
+};
+
+} // namespace
+
+std::uint64_t Reader::stream(std::span<const StreamRange> ranges, StreamSlots slots,
+                             const Consumer& consume, const Heartbeat& heartbeat) const {
+    constexpr std::uint64_t alignment = direct_io_alignment;
+    if (!consume || slots.empty() || slots.size() % 2 != 0) {
+        throw ArtifactError("direct stream needs a consumer and a nonzero even number of slots");
+    }
+    const std::size_t slot_bytes = slots[0].size();
+    if (slot_bytes % alignment != 0 || slot_bytes < 2 * alignment) {
+        throw ArtifactError("direct stream slots must be whole 4096-byte blocks, at least two");
+    }
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(slots[i].data());
+        if (begin % alignment != 0 || slots[i].size() != slot_bytes) {
+            throw ArtifactError("direct stream slot " + std::to_string(i) +
+                                " must be 4096-aligned and equal in size to slot 0");
         }
         for (std::size_t j = 0; j < i; ++j) {
-            const auto other = reinterpret_cast<std::uintptr_t>(buffers[j].data());
-            if (begin < other + buffer_bytes && other < begin + buffer_bytes) {
-                throw ArtifactError("direct stream buffers overlap");
+            const auto other = reinterpret_cast<std::uintptr_t>(slots[j].data());
+            if (begin < other + slot_bytes && other < begin + slot_bytes) {
+                throw ArtifactError("direct stream slots overlap");
             }
         }
     }
-    std::array<Completion, stream_buffer_count> pending;
+    std::vector<ChunkedRange> chunked;
+    chunked.reserve(ranges.size());
+    std::uint64_t total_chunks = 0;
+    for (const StreamRange& entry : ranges) {
+        const FileRange range    = entry.range;
+        const std::uint64_t unit = entry.unit_bytes;
+        if (unit == 0 || unit > slot_bytes - alignment || range.bytes % unit != 0 ||
+            range.offset > file_bytes() || range.bytes > file_bytes() - range.offset) {
+            throw ArtifactError("invalid direct stream range at " + std::to_string(range.offset) +
+                                " for " + std::to_string(range.bytes) + " bytes of unit " +
+                                std::to_string(unit));
+        }
+        ChunkedRange current{.begin       = range.offset,
+                             .end         = range.offset + range.bytes,
+                             .unit_bytes  = unit,
+                             .first_chunk = total_chunks};
+        if (unit == 1) {
+            current.span_bytes  = slot_bytes;
+            current.first_block = range.offset / slot_bytes;
+            current.chunks =
+                range.bytes == 0 ? 0 : (current.end - 1) / slot_bytes - current.first_block + 1;
+        } else {
+            // The prefix before a chunk's first byte is at most 4095 bytes, so whole units of at
+            // most slot - 4095 bytes keep its aligned request inside one slot.
+            current.span_bytes = (slot_bytes - (alignment - 1)) / unit * unit;
+            current.chunks     = (range.bytes + current.span_bytes - 1) / current.span_bytes;
+        }
+        total_chunks += current.chunks;
+        chunked.push_back(current);
+    }
+
+    std::atomic<std::uint64_t> next_chunk{0};
+    std::atomic<std::uint64_t> physical_bytes{0};
+    std::atomic<bool> stopped{false};
+    std::mutex mutex;
+    std::condition_variable finished_changed;
+    std::size_t finished = 0;
     std::exception_ptr failure;
-    std::uint64_t physical_bytes = 0;
-    try {
-        std::size_t next = 0;
-        const auto end   = range.offset + range.bytes;
-        while (range.offset < end) {
-            const auto slot = next++ % buffers.size();
-            if (pending[slot]) { std::exchange(pending[slot], {})(); }
-            const auto source   = range.offset / direct_io_alignment * direct_io_alignment;
-            const auto prefix   = static_cast<std::size_t>(range.offset - source);
-            const auto capacity = (buffer_bytes - prefix) / unit_bytes * unit_bytes;
-            const auto bytes =
-                static_cast<std::size_t>(std::min<std::uint64_t>(end - range.offset, capacity));
-            const auto request = static_cast<std::size_t>(
-                align_up(prefix + bytes, direct_io_alignment, "direct stream request"));
-            const auto read = read_direct(source, buffers[slot].first(request));
-            if (read < prefix + bytes) {
-                throw ArtifactError("short direct stream read at " + std::to_string(source) +
-                                    ": required " + std::to_string(prefix + bytes) + ", got " +
-                                    std::to_string(read));
-            }
-            physical_bytes = checked_add(physical_bytes, read, "direct stream read bytes");
-            pending[slot]  = consume({range.offset, buffers[slot].subspan(prefix, bytes)}, slot);
-            range.offset += bytes;
-        }
-    } catch (...) { failure = std::current_exception(); }
-    for (auto& completion : pending) {
-        if (!completion) { continue; }
+    const auto fail = [&](std::exception_ptr error) {
+        const std::lock_guard lock(mutex);
+        if (!failure) { failure = std::move(error); }
+        stopped.store(true, std::memory_order_relaxed);
+    };
+
+    const auto work = [&](std::size_t worker) {
+        std::array<Completion, 2> pending;
         try {
-            completion();
+            for (std::size_t turn = 0; !stopped.load(std::memory_order_relaxed); ++turn) {
+                const std::uint64_t index = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (index >= total_chunks) { break; }
+                // The last range whose chunk 0 is at or before index owns it: a range without
+                // chunks shares its first_chunk with the following range, which sorts after it.
+                const auto range = std::upper_bound(chunked.begin(), chunked.end(), index,
+                                                    [](std::uint64_t value, const ChunkedRange& r) {
+                                                        return value < r.first_chunk;
+                                                    }) -
+                                   1;
+                const FileRange piece  = range->chunk(index - range->first_chunk);
+                const std::size_t slot = 2 * worker + turn % 2;
+                if (auto& completion = pending.at(turn % 2)) { std::exchange(completion, {})(); }
+                const std::uint64_t source = piece.offset / alignment * alignment;
+                const auto prefix          = static_cast<std::size_t>(piece.offset - source);
+                const auto bytes           = static_cast<std::size_t>(piece.bytes);
+                const auto request         = static_cast<std::size_t>(
+                    align_up(prefix + bytes, alignment, "direct stream request"));
+                const std::size_t read = read_direct(source, slots[slot].first(request));
+                if (read < prefix + bytes) {
+                    throw ArtifactError("short direct stream read at " + std::to_string(source) +
+                                        ": required " + std::to_string(prefix + bytes) + ", got " +
+                                        std::to_string(read));
+                }
+                physical_bytes.fetch_add(read, std::memory_order_relaxed);
+                pending.at(turn % 2) = consume(
+                    StreamChunk{.range   = static_cast<std::size_t>(range - chunked.begin()),
+                                .payload = {piece.offset, slots[slot].subspan(prefix, bytes)}},
+                    slot);
+            }
+        } catch (...) { fail(std::current_exception()); }
+        for (auto& completion : pending) {
+            if (!completion) { continue; }
+            try {
+                std::exchange(completion, {})();
+            } catch (...) { fail(std::current_exception()); }
+        }
+        {
+            const std::lock_guard lock(mutex);
+            ++finished;
+        }
+        finished_changed.notify_all();
+    };
+
+    const std::size_t workers = slots.size() / 2;
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve(workers);
+        try {
+            for (std::size_t worker = 0; worker < workers; ++worker) {
+                threads.emplace_back(work, worker);
+            }
         } catch (...) {
-            if (!failure) { failure = std::current_exception(); }
+            // The started workers stop at their next claim and are joined below.
+            fail(std::current_exception());
+        }
+        std::unique_lock lock(mutex);
+        while (finished != threads.size()) {
+            if (finished_changed.wait_for(lock, stream_heartbeat_period,
+                                          [&] { return finished == threads.size(); })) {
+                break;
+            }
+            if (!heartbeat || stopped.load(std::memory_order_relaxed)) { continue; }
+            lock.unlock();
+            try {
+                heartbeat();
+            } catch (...) { fail(std::current_exception()); }
+            lock.lock();
         }
     }
+    if (!failure && heartbeat) { heartbeat(); }
     if (failure) { std::rethrow_exception(failure); }
-    return physical_bytes;
+    return physical_bytes.load(std::memory_order_relaxed);
 }
 
 } // namespace ninfer::artifact

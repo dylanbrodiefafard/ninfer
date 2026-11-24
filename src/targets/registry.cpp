@@ -6,6 +6,7 @@
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/startup_phase.h"
 #include "runtime/engine/kv_capacity.h"
 
 #include "load/binder.h"
@@ -236,13 +237,24 @@ ConstructedTarget construct_flash_next(const EngineOptions& options, DeviceConte
     }
     const ModelSamplingDefaults sampling_defaults =
         Qwen3_8FlashNext::sampling_defaults(identity.model_id);
-    auto progress = artifact_progress(options.load_progress);
-    auto model    = Qwen3_8FlashNext::load(reader, device, progress.callback ? &progress : nullptr);
+    // The Engine's pinned host regions are allocated while the model loads; the Program joins them
+    // before it measures device memory.
+    auto host_arenas = Qwen3_8FlashNext::Program::start_host_arenas(options, device);
+    auto progress    = artifact_progress(options.load_progress);
+    auto model       = timed_startup_phase("dense-weights", [&] {
+        return Qwen3_8FlashNext::load(reader, device, progress.callback ? &progress : nullptr);
+    });
     device.synchronize();
+    // Reported only: the host arenas may still be registering, so this can include part of their
+    // mappings (about 2 MiB per GiB).
     const std::size_t available_after_weights  = current_free_device_bytes();
     const artifact::MaterializationStats stats = model->materialization_stats();
-    auto loaded   = std::make_unique<LoadedQwen3_8FlashNext>(std::move(model));
-    auto instance = std::make_unique<Qwen3_8FlashNextInstance>(std::move(loaded), options, device);
+    auto loaded                                = timed_startup_phase(
+        "frontend", [&] { return std::make_unique<LoadedQwen3_8FlashNext>(std::move(model)); });
+    auto instance = timed_startup_phase("flash-next-program", [&] {
+        return std::make_unique<Qwen3_8FlashNextInstance>(std::move(loaded), options, device,
+                                                          std::move(host_arenas));
+    });
     device.synchronize();
 
     const MemorySummary memory = instance->program->memory_summary();
@@ -285,9 +297,10 @@ LoadedQwen3_8FlashNext::~LoadedQwen3_8FlashNext() = default;
 
 Qwen3_8FlashNextInstance::Qwen3_8FlashNextInstance(
     std::unique_ptr<LoadedQwen3_8FlashNext> stable_loaded, const EngineOptions& options,
-    DeviceContext& device)
+    DeviceContext& device, std::future<Qwen3_8FlashNext::Program::HostArenas> host_arenas)
     : loaded(std::move(stable_loaded)), request_memory(device, 0), capacity(options.max_context),
-      program(Qwen3_8FlashNext::create_program(*loaded->model, options, device)) {}
+      program(Qwen3_8FlashNext::create_program(*loaded->model, options, device,
+                                               std::move(host_arenas))) {}
 
 Qwen3_8FlashNextInstance::~Qwen3_8FlashNextInstance() = default;
 
@@ -313,7 +326,8 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     validate_options(options);
     const auto load_start = Clock::now();
 
-    artifact::Reader reader(options.artifact_path);
+    artifact::Reader reader = timed_startup_phase(
+        "artifact-open", [&] { return artifact::Reader(options.artifact_path); });
     const auto& identity = reader.identity();
     if (identity.model_id == Qwen3_6_27B::model_id) {
         return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(

@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cstdint>
@@ -33,11 +34,13 @@ struct PinnedReadBuffers::EventDestroyer {
     void operator()(cudaEvent_t event) const noexcept { (void)cudaEventDestroy(event); }
 };
 
-PinnedReadBuffers::PinnedReadBuffers() {
-    buffers_.reserve(Reader::stream_buffer_count);
-    events_.reserve(Reader::stream_buffer_count);
-    for (std::size_t i = 0; i < Reader::stream_buffer_count; ++i) {
-        buffers_.emplace_back(Reader::stream_buffer_bytes, Reader::direct_io_alignment);
+PinnedReadBuffers::PinnedReadBuffers()
+    : block_(Reader::stream_slot_count * Reader::stream_slot_bytes, Reader::direct_io_alignment) {
+    slots_.reserve(Reader::stream_slot_count);
+    events_.reserve(Reader::stream_slot_count);
+    for (std::size_t i = 0; i < Reader::stream_slot_count; ++i) {
+        slots_.emplace_back(static_cast<std::byte*>(block_.data()) + i * Reader::stream_slot_bytes,
+                            Reader::stream_slot_bytes);
         cudaEvent_t event = nullptr;
         CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
         events_.emplace_back(event);
@@ -46,12 +49,8 @@ PinnedReadBuffers::PinnedReadBuffers() {
 
 PinnedReadBuffers::~PinnedReadBuffers() = default;
 
-Reader::StreamBuffers PinnedReadBuffers::views() const {
-    Reader::StreamBuffers result;
-    for (std::size_t i = 0; i < result.size(); ++i) {
-        result[i] = std::span(static_cast<std::byte*>(buffers_[i].data()), buffers_[i].size());
-    }
-    return result;
+std::span<std::byte> PinnedReadBuffers::block() const noexcept {
+    return {static_cast<std::byte*>(block_.data()), block_.size()};
 }
 
 Reader::Completion PinnedReadBuffers::release_after_copies(std::size_t slot, cudaStream_t stream) {
@@ -177,75 +176,86 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
     }
 
     // Ranges closer than one direct-I/O block share a streamed span; larger gaps are skipped.
-    PinnedReadBuffers staging;
-    out.stats_.peak_staging_bytes = Reader::stream_buffer_count * Reader::stream_buffer_bytes;
-    std::uint64_t copied          = 0;
-    std::uint64_t last_published  = 0;
-    const auto start              = std::chrono::steady_clock::now();
-    if (progress != nullptr && progress->callback) { progress->callback("weights", 0, total); }
+    // spans[k] covers ranges[span_first[k], span_first[k + 1]).
+    std::vector<StreamRange> spans;
+    std::vector<std::size_t> span_first;
     for (std::size_t first = 0; first < ranges.size();) {
         std::size_t last = first + 1;
         while (last < ranges.size() && ranges[last].source_begin - ranges[last - 1].source_end <
                                            Reader::direct_io_alignment) {
             ++last;
         }
-        const auto span_begin = ranges[first].source_begin;
-        const auto span_end   = ranges[last - 1].source_end;
-        std::size_t next      = first;
-        const auto consume    = [&](PayloadSpan chunk, std::size_t slot) -> Reader::Completion {
-            const auto chunk_end = chunk.absolute_offset + chunk.data.size();
-            bool device_copies   = false;
-            try {
-                while (next < last && ranges[next].source_end <= chunk.absolute_offset) { ++next; }
-                for (std::size_t i = next; i < last && ranges[i].source_begin < chunk_end; ++i) {
-                    const CopyRange& range = ranges[i];
-                    const auto begin       = std::max(chunk.absolute_offset, range.source_begin);
-                    const auto end         = std::min(chunk_end, range.source_end);
-                    const auto amount      = static_cast<std::size_t>(end - begin);
-                    std::byte* destination =
-                        range.destination + static_cast<std::size_t>(begin - range.source_begin);
-                    const std::byte* source =
-                        chunk.data.data() + static_cast<std::size_t>(begin - chunk.absolute_offset);
-                    if (range.host) {
-                        std::memcpy(destination, source, amount);
-                    } else {
-                        CUDA_CHECK(cudaMemcpyAsync(destination, source, amount,
-                                                   cudaMemcpyHostToDevice, device.load_stream));
-                        device_copies = true;
-                    }
-                    copied =
-                        checked_add(copied, amount, "artifact copied byte count overflows u64");
-                }
-                Reader::Completion completion;
-                if (device_copies) {
-                    completion = staging.release_after_copies(slot, device.load_stream);
-                }
-                if (progress != nullptr && progress->callback && copied != last_published &&
-                    copied < total) {
-                    last_published = copied;
-                    progress->callback("weights", copied, total);
-                }
-                return completion;
-            } catch (...) {
-                // A consumer that throws has no completion: it must settle its own copies.
-                (void)cudaStreamSynchronize(device.load_stream);
-                throw;
-            }
-        };
-        out.stats_.file_bytes = checked_add(
-            out.stats_.file_bytes,
-            reader.stream({span_begin, span_end - span_begin}, staging.views(), consume),
-            "artifact read bytes overflow u64");
+        spans.push_back({.range = {ranges[first].source_begin,
+                                   ranges[last - 1].source_end - ranges[first].source_begin}});
+        span_first.push_back(first);
         first = last;
     }
+    span_first.push_back(ranges.size());
+
+    PinnedReadBuffers staging;
+    out.stats_.peak_staging_bytes = Reader::stream_slot_count * Reader::stream_slot_bytes;
+    std::atomic<std::uint64_t> copied{0};
+    std::uint64_t last_published = 0;
+    const auto start             = std::chrono::steady_clock::now();
+    if (progress != nullptr && progress->callback) { progress->callback("weights", 0, total); }
+    // Runs on the reader's workers, concurrently and in no particular chunk order.
+    const auto consume = [&](StreamChunk chunk, std::size_t slot) -> Reader::Completion {
+        device.bind_to_current_thread();
+        const auto chunk_begin = chunk.payload.absolute_offset;
+        const auto chunk_end   = chunk_begin + chunk.payload.data.size();
+        const auto first = ranges.begin() + static_cast<std::ptrdiff_t>(span_first[chunk.range]);
+        const auto last = ranges.begin() + static_cast<std::ptrdiff_t>(span_first[chunk.range + 1]);
+        bool device_copies = false;
+        try {
+            std::uint64_t amount_copied = 0;
+            for (auto range = std::upper_bound(first, last, chunk_begin,
+                                               [](std::uint64_t offset, const CopyRange& r) {
+                                                   return offset < r.source_end;
+                                               });
+                 range != last && range->source_begin < chunk_end; ++range) {
+                const auto begin  = std::max(chunk_begin, range->source_begin);
+                const auto end    = std::min(chunk_end, range->source_end);
+                const auto amount = static_cast<std::size_t>(end - begin);
+                std::byte* destination =
+                    range->destination + static_cast<std::size_t>(begin - range->source_begin);
+                const std::byte* source =
+                    chunk.payload.data.data() + static_cast<std::size_t>(begin - chunk_begin);
+                if (range->host) {
+                    std::memcpy(destination, source, amount);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(destination, source, amount, cudaMemcpyHostToDevice,
+                                               device.load_stream));
+                    device_copies = true;
+                }
+                amount_copied += amount;
+            }
+            copied.fetch_add(amount_copied, std::memory_order_relaxed);
+            return device_copies ? staging.release_after_copies(slot, device.load_stream)
+                                 : Reader::Completion{};
+        } catch (...) {
+            // A consumer that throws has no completion: it must settle its own copies.
+            (void)cudaStreamSynchronize(device.load_stream);
+            throw;
+        }
+    };
+    const auto heartbeat = [&] {
+        const std::uint64_t now = copied.load(std::memory_order_relaxed);
+        if (progress != nullptr && progress->callback && now != last_published && now < total) {
+            last_published = now;
+            progress->callback("weights", now, total);
+        }
+    };
+    out.stats_.file_bytes = checked_add(out.stats_.file_bytes,
+                                        reader.stream(spans, staging.slots(), consume, heartbeat),
+                                        "artifact read bytes overflow u64");
     CUDA_CHECK(cudaStreamSynchronize(device.load_stream));
-    if (copied != total) {
+    if (copied.load() != total) {
         throw ArtifactError("direct materialization did not cover every tensor byte");
     }
-    out.stats_.h2d_bytes = copied - out.stats_.mapped_host_bytes;
+    out.stats_.h2d_bytes = total - out.stats_.mapped_host_bytes;
     out.stats_.upload_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    if (progress != nullptr && progress->callback) { progress->callback("weights", copied, total); }
+    if (progress != nullptr && progress->callback) { progress->callback("weights", total, total); }
     return out;
 }
 

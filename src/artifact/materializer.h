@@ -15,9 +15,11 @@
 
 namespace ninfer::artifact {
 
-// Four pinned, 4096-aligned stream_buffer_bytes bounce buffers for Reader::stream, each with a
-// CUDA event that releases it after device copies read from it. One instance serves one load
-// phase at a time. Construction throws on a pinned allocation or CUDA event failure.
+// The production slots of Reader::stream: one pinned, 4096-aligned allocation of
+// Reader::stream_slot_count slots of Reader::stream_slot_bytes, each with a CUDA event that
+// releases it after the device copies read from it. One contiguous block lets another runtime
+// register all slots at once (block()). One instance serves one load phase at a time.
+// Construction throws on a pinned allocation or CUDA event failure.
 class PinnedReadBuffers {
 public:
     PinnedReadBuffers();
@@ -25,16 +27,21 @@ public:
     PinnedReadBuffers(const PinnedReadBuffers&)            = delete;
     PinnedReadBuffers& operator=(const PinnedReadBuffers&) = delete;
 
-    [[nodiscard]] Reader::StreamBuffers views() const;
+    [[nodiscard]] Reader::StreamSlots slots() const noexcept { return slots_; }
 
-    // Records an event on stream after the copies just enqueued from buffer slot and returns the
-    // completion that blocks the host until they finish. This object must outlive the completion.
+    // Every slot, in slot order, as one span.
+    [[nodiscard]] std::span<std::byte> block() const noexcept;
+
+    // Records the slot's event on stream after the copies just enqueued from that slot and
+    // returns the completion that blocks the host until they finish. This object must outlive
+    // the completion.
     [[nodiscard]] Reader::Completion release_after_copies(std::size_t slot, cudaStream_t stream);
 
 private:
     struct EventDestroyer;
 
-    std::vector<PinnedHostBuffer> buffers_;
+    PinnedHostBuffer block_;
+    std::vector<std::span<std::byte>> slots_;
     std::vector<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventDestroyer>> events_;
 };
 

@@ -9,8 +9,6 @@
 #include <vector>
 
 namespace ninfer::targets::qwen3_8_flash_next {
-inline constexpr std::size_t kHelperUploadStagingBytes = std::size_t{16} << 20;
-
 enum class ExpertPlacementTier : std::uint8_t { Primary, Helper, Tail };
 
 // The order in which the R9700 bank admits the complement of P: by count / record_bytes, or with

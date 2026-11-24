@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
@@ -97,8 +98,9 @@ Package::Frontend Package::make_frontend(const LoadedModel& model) {
 
 std::unique_ptr<Package::Program> Package::create_program(const LoadedModel& model,
                                                           const EngineOptions& options,
-                                                          DeviceContext& device) {
-    return std::make_unique<Program>(model, options, device);
+                                                          DeviceContext& device,
+                                                          std::future<Program::HostArenas> arenas) {
+    return std::make_unique<Program>(model, options, device, std::move(arenas));
 }
 
 } // namespace ninfer::targets::qwen3_8_flash_next

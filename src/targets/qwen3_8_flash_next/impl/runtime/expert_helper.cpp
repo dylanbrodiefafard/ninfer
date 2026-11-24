@@ -34,7 +34,8 @@ std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 // The reserve for the helper's non-record device memory is the use measured after graph setup,
 // kernel warm-up and the mapped prefill-response warm-up (Impl::measured_use_bytes), plus the
 // upload checksums of the largest possible bank, plus 32 MiB of headroom for allocator rounding
-// and what no startup step exercises. Upload staging and mirror staging are pinned host memory.
+// and what no startup step exercises. The upload source (the record pass's read slots, registered
+// in place() before the measurement) and the mirror staging are pinned host memory.
 // The first service rounds report any further device use (Impl::report_service_memory).
 constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
 constexpr std::size_t kHelperUploadDeviceBytes =
@@ -532,7 +533,8 @@ struct ExpertHelper::Impl {
     }
 
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
-               std::size_t primary_flex_slots) {
+               std::size_t primary_flex_slots, std::span<std::byte> upload_source,
+               std::size_t upload_fences) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
         const auto max_t          = ExpertHelper::round_capacity(lanes, round_width);
         const auto prefill_tokens = cuda.prefill_tokens;
@@ -572,8 +574,8 @@ struct ExpertHelper::Impl {
                                              static_cast<std::size_t>(placement.helper_counts[1])) {
             throw HipError("expert helper record inventory mismatch");
         }
-        uploader =
-            std::make_unique<ExpertHelperUploader>(bank, stream, static_cast<std::size_t>(owned));
+        uploader = std::make_unique<ExpertHelperUploader>(
+            bank, stream, static_cast<std::size_t>(owned), upload_source, upload_fences);
         std::vector<float> matrix_scales(48 * 512 * 3);
         for (std::size_t l = 0; l < kLayers; ++l) {
             const auto& source = model.view().layers[l].experts;
@@ -692,8 +694,9 @@ ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
 }
 
 void ExpertHelper::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                         std::size_t primary_flex_slots) {
-    impl_->place(model, fixed_primary, primary_flex_slots);
+                         std::size_t primary_flex_slots, std::span<std::byte> upload_source,
+                         std::size_t upload_fences) {
+    impl_->place(model, fixed_primary, primary_flex_slots, upload_source, upload_fences);
 }
 
 ExpertHelper::~ExpertHelper() {
@@ -817,20 +820,34 @@ HelperRoundSplit ExpertHelper::round_split(std::int32_t rows, std::int32_t width
                                                                 : HelperRoundSplit::Whole;
 }
 
-void ExpertHelper::upload_record(std::int32_t index, std::span<const std::byte> bytes) {
+std::uint64_t ExpertHelper::upload_record(std::int32_t index, std::span<const std::byte> bytes) {
     const auto at = static_cast<std::size_t>(index);
     if (index < 0 || at >= impl_->bank_slots.size() || impl_->bank_slots[at].ordinal < 0 ||
-        impl_->records_uploaded) {
+        !impl_->uploader) {
         throw std::logic_error("expert helper upload of a record the helper does not own");
     }
     const Impl::BankSlot& slot = impl_->bank_slots[at];
     // The loader's worker threads each bind the helper device before their first HIP call.
     impl_->device.bind();
-    impl_->uploader->add(static_cast<std::size_t>(slot.ordinal), bytes, slot.offset);
+    return impl_->uploader->add(static_cast<std::size_t>(slot.ordinal), bytes, slot.offset);
+}
+
+std::function<void()> ExpertHelper::upload_fence(std::size_t key) {
+    if (!impl_->uploader) {
+        throw std::logic_error("expert helper upload fence without an upload");
+    }
+    impl_->uploader->fence(key);
+    return [uploader = impl_->uploader.get(), key] { uploader->wait_fence(key); };
+}
+
+void ExpertHelper::settle_upload() noexcept {
+    if (impl_->uploader) { impl_->uploader->settle(); }
 }
 
 void ExpertHelper::finish_upload() {
-    if (impl_->records_uploaded) { throw std::logic_error("expert helper records uploaded twice"); }
+    if (impl_->records_uploaded || !impl_->uploader) {
+        throw std::logic_error("expert helper records uploaded twice");
+    }
     impl_->device.bind();
     const ExpertHelperUploadStats upload = impl_->uploader->finish();
     impl_->uploader.reset();
@@ -840,6 +857,12 @@ void ExpertHelper::finish_upload() {
                  "expert-helper upload records=%zu bytes=%zu record-pass-seconds=%.3f checksum=ok "
                  "free=%zu\n",
                  upload.records, upload.bytes, upload.elapsed_seconds, impl_->serving_free_bytes);
+}
+
+void ExpertHelper::release_upload() noexcept {
+    // The uploader's destructor joins its stream before the source's registration ends; HIP
+    // owners rebind their device for both.
+    impl_->uploader.reset();
 }
 
 bool ExpertHelper::begin_mirror_readback(std::uint64_t bank_address) {

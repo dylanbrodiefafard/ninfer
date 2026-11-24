@@ -6,6 +6,7 @@
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <variant>
 
@@ -72,8 +73,10 @@ struct Qwen3_8FlashNextInstance {
     const std::uint32_t capacity;
     std::unique_ptr<Qwen3_8FlashNext::Program> program;
 
+    // host_arenas: Qwen3_8FlashNext::Program::start_host_arenas for the same options and device.
     Qwen3_8FlashNextInstance(std::unique_ptr<LoadedQwen3_8FlashNext> stable_loaded,
-                             const EngineOptions& options, DeviceContext& device);
+                             const EngineOptions& options, DeviceContext& device,
+                             std::future<Qwen3_8FlashNext::Program::HostArenas> host_arenas);
     ~Qwen3_8FlashNextInstance();
 
     Qwen3_8FlashNextInstance(const Qwen3_8FlashNextInstance&)            = delete;

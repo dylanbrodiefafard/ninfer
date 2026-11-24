@@ -921,7 +921,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
-| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a sequential scan of the whole table at the end of startup; resident rows are never read from the SSD. Startup fails when N plus the checkpoint images, `--kv-ram-capacity` and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
+| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
 | `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
@@ -1158,7 +1158,7 @@ packed decode/verification. One RTX 5090 remains primary; prefill, shared expert
 n-gram state and drafting stay local. Upload checksum and startup nonce validation precede
 readiness. Missing/unsupported devices or failed initialization/exchange fail startup, never
 silently fall back. A failed helper round is drained and cannot publish output or cache state.
-This adds 32 MiB transient upload staging and up to about 34 MiB of pinned exchange storage,
+This adds 192 MiB of transient startup read slots and up to about 34 MiB of pinned exchange storage,
 not another host copy of the expert arena. Startup logs and Engine memory summaries separate
 helper VRAM from primary fixed/KV-lendable cache and CUDA panels (included in workspace).
 

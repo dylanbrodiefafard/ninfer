@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -27,6 +30,7 @@ using ninfer::artifact::ObjectDescriptor;
 using ninfer::artifact::Reader;
 using ninfer::artifact::ResourceDescriptor;
 using ninfer::artifact::StorageLayout;
+using ninfer::artifact::StreamRange;
 using ninfer::artifact::TensorDescriptor;
 using Json = nlohmann::json;
 using ninfer::test::artifact_fixture::write_fixture;
@@ -437,10 +441,12 @@ void test_tensor_content_identity() {
     }
 }
 
-// Direct-stream tests. The streamed object is 300,000 bytes of position-dependent data read
-// through four 16 KiB buffers, so every range crosses many buffer recycles and unaligned edges.
-constexpr std::size_t kStreamBuffer = 16384;
-constexpr std::size_t kStreamBytes  = 300000;
+// Direct-stream tests. The streamed object is 300,000 bytes of position-dependent data read by
+// two workers through four 16 KiB slots, so every range crosses many slot recycles and unaligned
+// edges, and chunks arrive concurrently and out of order.
+constexpr std::size_t kStreamSlot  = 16384;
+constexpr std::size_t kStreamSlots = 4;
+constexpr std::size_t kStreamBytes = 300000;
 
 std::uint8_t pattern(std::uint64_t index) { return static_cast<std::uint8_t>(index * 131 + 7); }
 
@@ -471,87 +477,120 @@ struct StreamFixture {
         };
         return write_fixture(directory, "stream");
     }
+
+    [[nodiscard]] StreamRange range(std::uint64_t offset, std::uint64_t bytes,
+                                    std::size_t unit = 1) const {
+        return {.range = {base + offset, bytes}, .unit_bytes = unit};
+    }
 };
 
 struct FreeDeleter {
     void operator()(std::byte* pointer) const noexcept { std::free(pointer); }
 };
 
-struct AlignedBuffers {
-    std::array<std::unique_ptr<std::byte, FreeDeleter>, Reader::stream_buffer_count> owners;
-    Reader::StreamBuffers views;
+struct AlignedSlots {
+    std::vector<std::unique_ptr<std::byte, FreeDeleter>> owners;
+    std::vector<std::span<std::byte>> views;
 
-    explicit AlignedBuffers(std::size_t bytes = kStreamBuffer, std::size_t misalign = 0) {
-        for (std::size_t i = 0; i < owners.size(); ++i) {
-            owners[i].reset(static_cast<std::byte*>(std::aligned_alloc(
+    explicit AlignedSlots(std::size_t count = kStreamSlots, std::size_t bytes = kStreamSlot,
+                          std::size_t misalign = 0) {
+        for (std::size_t i = 0; i < count; ++i) {
+            owners.emplace_back(static_cast<std::byte*>(std::aligned_alloc(
                 Reader::direct_io_alignment, bytes + Reader::direct_io_alignment)));
-            views[i] = std::span(owners[i].get() + misalign, bytes);
+            views.emplace_back(owners.back().get() + misalign, bytes);
         }
     }
 };
 
-// Streams [offset, offset + bytes) of the object and checks the delivered bytes, their order and
-// that a buffer is never handed to the reader before its previous completion ran.
-void check_stream(const StreamFixture& fixture, std::uint64_t offset, std::uint64_t bytes,
-                  std::size_t unit) {
-    AlignedBuffers buffers;
-    std::array<bool, Reader::stream_buffer_count> busy{};
-    std::uint64_t expected = fixture.base + offset;
-    std::size_t chunks = 0, completions = 0;
+// Streams the ranges and checks that every byte arrives exactly once with the file's value, in
+// chunks of whole units of their range that fit one slot, that a slot is never read again before
+// its completion ran, and that every completion runs.
+void check_stream(const StreamFixture& fixture, const std::vector<StreamRange>& ranges) {
+    AlignedSlots slots;
+    std::mutex mutex;
+    std::vector<int> seen(kStreamBytes, 0);
+    std::array<std::atomic<bool>, kStreamSlots> busy{};
+    std::atomic<std::size_t> chunks{0}, completions{0};
+    std::atomic<bool> wrong{false};
+    std::size_t beats   = 0;
     const auto physical = fixture.reader->stream(
-        {fixture.base + offset, bytes}, buffers.views,
-        [&](ninfer::artifact::PayloadSpan chunk, std::size_t slot) -> Reader::Completion {
-            if (busy.at(slot) || chunk.absolute_offset != expected || chunk.data.empty() ||
-                chunk.data.size() % unit != 0 || chunk.data.size() > kStreamBuffer) {
-                throw std::runtime_error("stream chunk order, size or buffer reuse is wrong");
+        ranges, slots.views,
+        [&](ninfer::artifact::StreamChunk chunk, std::size_t slot) -> Reader::Completion {
+            const StreamRange& range = ranges.at(chunk.range);
+            const auto offset        = chunk.payload.absolute_offset;
+            const auto bytes         = chunk.payload.data.size();
+            if (busy.at(slot).exchange(true) || bytes == 0 || bytes % range.unit_bytes != 0 ||
+                (offset - range.range.offset) % range.unit_bytes != 0 ||
+                offset < range.range.offset ||
+                offset + bytes > range.range.offset + range.range.bytes) {
+                wrong = true;
             }
-            for (std::size_t i = 0; i < chunk.data.size(); ++i) {
-                if (std::to_integer<std::uint8_t>(chunk.data[i]) !=
-                    pattern(expected - fixture.base + i)) {
-                    throw std::runtime_error("stream chunk bytes differ from the file");
+            for (std::size_t i = 0; i < bytes; ++i) {
+                if (std::to_integer<std::uint8_t>(chunk.payload.data[i]) !=
+                    pattern(offset - fixture.base + i)) {
+                    wrong = true;
                 }
             }
-            expected += chunk.data.size();
-            busy.at(slot) = true;
+            {
+                const std::lock_guard lock(mutex);
+                for (std::size_t i = 0; i < bytes; ++i) { ++seen[offset - fixture.base + i]; }
+            }
             ++chunks;
             return [&, slot] {
                 busy.at(slot) = false;
                 ++completions;
             };
         },
-        unit);
-    if (expected != fixture.base + offset + bytes || completions != chunks ||
-        std::ranges::any_of(busy, [](bool b) { return b; }) || (bytes != 0 && chunks < 2) ||
-        physical < bytes) {
-        throw std::runtime_error("stream did not deliver the whole range and join every buffer");
+        [&] { ++beats; });
+    std::uint64_t requested = 0;
+    std::vector<int> expected(kStreamBytes, 0);
+    for (const StreamRange& range : ranges) {
+        requested += range.range.bytes;
+        for (std::uint64_t i = 0; i < range.range.bytes; ++i) {
+            ++expected[range.range.offset - fixture.base + i];
+        }
+    }
+    if (wrong || seen != expected || completions != chunks ||
+        std::ranges::any_of(busy, [](const std::atomic<bool>& b) { return b.load(); }) ||
+        (requested > 4 * kStreamSlot && chunks < 4) || physical < requested || beats == 0) {
+        throw std::runtime_error("stream did not deliver every byte once and join every slot");
     }
 }
 
 void test_direct_stream() {
     const StreamFixture fixture;
-    check_stream(fixture, 0, kStreamBytes, 1);
-    check_stream(fixture, 13, kStreamBytes - 13 - 37, 1);
-    check_stream(fixture, 4096 - 1, 70000, 1);
-    check_stream(fixture, 4096 + 5, 60 * 1000, 1000);
-    check_stream(fixture, 777, 100 * 1500, 1500);
-    check_stream(fixture, 100, 0, 1);
+    check_stream(fixture, {fixture.range(0, kStreamBytes)});
+    check_stream(fixture, {fixture.range(13, kStreamBytes - 13 - 37)});
+    check_stream(fixture, {fixture.range(4096 - 1, 70000)});
+    check_stream(fixture, {fixture.range(4096 + 5, 60 * 1000, 1000)});
+    check_stream(fixture, {fixture.range(777, 100 * 1500, 1500)});
+    check_stream(fixture, {fixture.range(100, 0)});
+    // Several ranges of different units, one empty, out of file order.
+    check_stream(fixture, {fixture.range(200000, 30 * 3000, 3000), fixture.range(5, 0, 7),
+                           fixture.range(3, 40 * 2500, 2500), fixture.range(150000, 12345)});
+    // The largest unit a 16 KiB slot admits, from every unaligned start class.
+    check_stream(fixture, {fixture.range(4095, 10 * (kStreamSlot - 4096), kStreamSlot - 4096)});
+    // A last chunk whose aligned request crosses the end of the file.
+    check_stream(fixture, {fixture.range(kStreamBytes - 5000, 5000)});
 
     // A consumer that throws, and a completion that throws, still join every earlier completion.
     for (const bool throw_in_completion : {false, true}) {
-        AlignedBuffers buffers;
-        std::size_t consumed = 0, joined = 0;
+        AlignedSlots slots;
+        std::atomic<std::size_t> consumed{0}, joined{0};
+        std::atomic<bool> thrown{false};
         expect_artifact_error(
             [&] {
                 try {
                     (void)fixture.reader->stream(
-                        {fixture.base, kStreamBytes}, buffers.views,
-                        [&](ninfer::artifact::PayloadSpan, std::size_t) -> Reader::Completion {
+                        std::vector{fixture.range(0, kStreamBytes)}, slots.views,
+                        [&](ninfer::artifact::StreamChunk, std::size_t) -> Reader::Completion {
                             if (++consumed == 6 && !throw_in_completion) {
+                                thrown = true;
                                 throw ninfer::artifact::ArtifactError("consumer failed");
                             }
-                            return [&, index = consumed] {
+                            return [&] {
                                 ++joined;
-                                if (throw_in_completion && index == 3) {
+                                if (throw_in_completion && !thrown.exchange(true)) {
                                     throw ninfer::artifact::ArtifactError("completion failed");
                                 }
                             };
@@ -566,59 +605,104 @@ void test_direct_stream() {
             "consumer or completion failure");
     }
 
-    // The consumer contract for asynchronous work: a consumer that throws after starting work
-    // for its own chunk settles that work itself and returns no completion, so the stream never
-    // calls a completion for that slot, and no work is still running when stream() unwinds.
+    // The consumer contract for asynchronous work: a consumer that throws after starting work for
+    // its own chunk settles that work itself and returns no completion, so the stream never calls
+    // a completion for that chunk, and no work is still running when stream() unwinds.
     {
-        AlignedBuffers buffers;
-        std::vector<std::future<void>> running;
-        std::size_t consumed = 0, completions_run = 0;
+        AlignedSlots slots;
+        std::mutex mutex;
+        std::vector<std::shared_ptr<std::future<void>>> running;
+        std::atomic<std::size_t> consumed{0}, completions_run{0};
         bool threw = false;
         try {
             (void)fixture.reader->stream(
-                {fixture.base, kStreamBytes}, buffers.views,
-                [&](ninfer::artifact::PayloadSpan, std::size_t) -> Reader::Completion {
-                    running.push_back(std::async(std::launch::async, [] {}));
+                std::vector{fixture.range(0, kStreamBytes)}, slots.views,
+                [&](ninfer::artifact::StreamChunk, std::size_t) -> Reader::Completion {
+                    auto work =
+                        std::make_shared<std::future<void>>(std::async(std::launch::async, [] {}));
+                    {
+                        const std::lock_guard lock(mutex);
+                        running.push_back(work);
+                    }
                     if (++consumed == 7) {
-                        running.back().get(); // settles its own work before throwing
+                        work->get(); // settles its own work before throwing
                         throw ninfer::artifact::ArtifactError("consumer failed after enqueue");
                     }
-                    return [&, index = running.size() - 1] {
-                        running[index].get();
+                    return [&, work] {
+                        work->get();
                         ++completions_run;
                     };
                 });
         } catch (const ninfer::artifact::ArtifactError&) { threw = true; }
-        const bool all_settled =
-            std::ranges::none_of(running, [](const std::future<void>& f) { return f.valid(); });
+        const bool all_settled = std::ranges::none_of(
+            running, [](const std::shared_ptr<std::future<void>>& f) { return f->valid(); });
         if (!threw || !all_settled || completions_run != consumed - 1) {
             throw std::runtime_error("failed consumer left asynchronous work or ran a completion");
         }
     }
 
-    // Invalid buffers, ranges and units.
-    const auto noop = [](ninfer::artifact::PayloadSpan, std::size_t) {
+    // A throwing heartbeat ends the stream after every worker settled.
+    {
+        AlignedSlots slots;
+        std::atomic<std::size_t> consumed{0}, joined{0};
+        expect_artifact_error(
+            [&] {
+                (void)fixture.reader->stream(
+                    std::vector{fixture.range(0, kStreamBytes)}, slots.views,
+                    [&](ninfer::artifact::StreamChunk, std::size_t) -> Reader::Completion {
+                        ++consumed;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                        return [&] { ++joined; };
+                    },
+                    [] { throw ninfer::artifact::ArtifactError("heartbeat failed"); });
+            },
+            "heartbeat failure");
+        // 19 chunks of the 300,000-byte range: a heartbeat that failed only after the last one
+        // would have consumed them all.
+        if (joined != consumed || consumed >= 19) {
+            throw std::runtime_error("heartbeat failure did not stop the stream or left work");
+        }
+    }
+
+    // Invalid slots, ranges and units.
+    const auto noop = [](ninfer::artifact::StreamChunk, std::size_t) {
         return Reader::Completion{};
     };
-    AlignedBuffers good;
-    AlignedBuffers misaligned(kStreamBuffer, 1);
-    expect_artifact_error(
-        [&] { (void)fixture.reader->stream({fixture.base, 100}, misaligned.views, noop); },
-        "misaligned buffer");
+    const std::vector one{fixture.range(0, 100)};
+    AlignedSlots good;
+    AlignedSlots misaligned(kStreamSlots, kStreamSlot, 1);
+    AlignedSlots odd(3);
+    AlignedSlots small(kStreamSlots, 4096);
+    expect_artifact_error([&] { (void)fixture.reader->stream(one, misaligned.views, noop); },
+                          "misaligned slot");
+    expect_artifact_error([&] { (void)fixture.reader->stream(one, odd.views, noop); },
+                          "odd slot count");
+    expect_artifact_error([&] { (void)fixture.reader->stream(one, small.views, noop); },
+                          "slot below two blocks");
     auto overlapping = good.views;
     overlapping[1]   = overlapping[0];
-    expect_artifact_error(
-        [&] { (void)fixture.reader->stream({fixture.base, 100}, overlapping, noop); },
-        "overlapping buffers");
-    expect_artifact_error(
-        [&] { (void)fixture.reader->stream({fixture.base, 1000}, good.views, noop, 300); },
-        "range not a whole number of units");
-    expect_artifact_error(
-        [&] { (void)fixture.reader->stream({fixture.base, 100}, good.views, nullptr); },
-        "missing consumer");
+    expect_artifact_error([&] { (void)fixture.reader->stream(one, overlapping, noop); },
+                          "overlapping slots");
     expect_artifact_error(
         [&] {
-            (void)fixture.reader->stream({fixture.reader->file_bytes() - 10, 11}, good.views, noop);
+            (void)fixture.reader->stream(std::vector{fixture.range(0, 1000, 300)}, good.views,
+                                         noop);
+        },
+        "range not a whole number of units");
+    expect_artifact_error(
+        [&] {
+            (void)fixture.reader->stream(
+                std::vector{fixture.range(0, 2 * (kStreamSlot - 4095), kStreamSlot - 4095)},
+                good.views, noop);
+        },
+        "unit larger than a slot admits");
+    expect_artifact_error([&] { (void)fixture.reader->stream(one, good.views, nullptr); },
+                          "missing consumer");
+    expect_artifact_error(
+        [&] {
+            (void)fixture.reader->stream(
+                std::vector{StreamRange{.range = {fixture.reader->file_bytes() - 10, 11}}},
+                good.views, noop);
         },
         "range past the end of the file");
 
@@ -638,13 +722,13 @@ void test_direct_stream() {
 // The file shrinks after the Reader recorded its size: the direct read ends early.
 void test_direct_stream_short_read() {
     const StreamFixture fixture;
-    AlignedBuffers buffers;
+    AlignedSlots slots;
     std::filesystem::resize_file(fixture.artifact.path, fixture.base + 100000);
     expect_artifact_error(
         [&] {
             (void)fixture.reader->stream(
-                {fixture.base, kStreamBytes}, buffers.views,
-                [](ninfer::artifact::PayloadSpan, std::size_t) { return Reader::Completion{}; });
+                std::vector{fixture.range(0, kStreamBytes)}, slots.views,
+                [](ninfer::artifact::StreamChunk, std::size_t) { return Reader::Completion{}; });
         },
         "short direct read");
 }

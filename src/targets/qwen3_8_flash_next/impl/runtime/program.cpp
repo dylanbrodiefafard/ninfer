@@ -2,8 +2,10 @@
 
 #include "runtime/graph_memory.h"
 
+#include "artifact/materializer.h"
 #include "core/device.h"
 #include "core/host_memory.h"
+#include "core/startup_phase.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper_profile.h"
 #    include "runtime/expert_movement_cuda_hip.h"
@@ -20,6 +22,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <string_view>
+#include <stop_token>
+#include <optional>
+#include <functional>
+#include <exception>
 #include <iostream>
 #include <new>
 #include <numeric>
@@ -188,18 +195,9 @@ std::int32_t feeder_tokens(const LoadedModel& model, const ProgramOptions& optio
     return options.forward.super_chunk_tokens;
 }
 
-// The device memory the mappings of the caller's later host regions take
-// (ProgramOptions::checkpoint_images_per_lane and kv_ram_tier_bytes), one registration each.
-std::size_t caller_host_mapping_bytes(const ProgramOptions& options, const State& state) {
-    const std::size_t slab_bytes = std::size_t{options.checkpoint_images_per_lane} *
-                                   static_cast<std::size_t>(options.lanes) *
-                                   state.continuation_bytes();
-    return host_registration_device_bytes(slab_bytes) +
-           host_registration_device_bytes(options.kv_ram_tier_bytes);
-}
-
 // The primary-only path still budgets for a Forward that has yet to be allocated. Its host store
-// is registered before this measurement, so only the caller's later regions are planned.
+// and the caller's host regions are registered before this measurement, so their mappings are
+// already outside the free bytes.
 ExpertSlotPlan primary_only_slot_plan(const LoadedModel& model, const ProgramOptions& options,
                                       const State& state) {
     std::size_t budget = 0;
@@ -211,7 +209,7 @@ ExpertSlotPlan primary_only_slot_plan(const LoadedModel& model, const ProgramOpt
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t needed =
             Forward::device_bytes(model.view(), forward_options(model, options), state) +
-            Program::kDeviceReserveBytes + caller_host_mapping_bytes(options, state);
+            Program::kDeviceReserveBytes;
         if (free_bytes <= needed) {
             throw std::runtime_error("qwen3_8_flash_next Program: " + std::to_string(free_bytes) +
                                      " free device bytes leave no expert cache");
@@ -248,25 +246,25 @@ std::size_t tail_store_mapping_bytes(const LoadedModel& model,
 }
 
 // The helper's fixed pools from the free bytes after graph upload. Besides the runtime headroom
-// they leave the mappings of every host region registered after this measurement: the caller's
-// (caller_mapping_bytes) and the tail store's, whose chunks depend on the plan, since a smaller P
-// leaves more records outside P and H. Each pass plans with the tail mapping of the previous plan
-// until that reserve covers its own plan's tail. The reserve strictly grows, in whole 2 MiB units,
-// so the passes end: with a covered plan, or with StartupMemoryError once the reserve no longer
-// fits free_bytes. An explicit budget keeps its plan and is checked against the covered reserve.
-// The helper plans with primary_flex_slots, the 5090's F3 flex slots, as place() later does.
-// Returns the plan and the tail mapping its reserve holds.
-std::pair<ExpertSlotPlan, std::size_t>
-plan_helper_fixed_slots(const LoadedModel& model, const ProgramOptions& options,
-                        const ExpertHelper& helper, std::size_t free_bytes,
-                        std::size_t caller_mapping_bytes, std::size_t primary_flex_slots) {
+// they leave the mapping of the one host region registered after this measurement, the tail
+// store's, whose chunks depend on the plan, since a smaller P leaves more records outside P and H
+// (the caller's host regions are registered before the Program). Each pass plans with the tail
+// mapping of the previous plan until that reserve covers its own plan's tail. The reserve strictly
+// grows, in whole 2 MiB units, so the passes end: with a covered plan, or with StartupMemoryError
+// once the reserve no longer fits free_bytes. An explicit budget keeps its plan and is checked
+// against the covered reserve. The helper plans with primary_flex_slots, the 5090's F3 flex slots,
+// as place() later does. Returns the plan and the tail mapping its reserve holds.
+std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel& model,
+                                                               const ProgramOptions& options,
+                                                               const ExpertHelper& helper,
+                                                               std::size_t free_bytes,
+                                                               std::size_t primary_flex_slots) {
     const auto codec_counts  = model.expert_records().codec_counts();
     std::size_t tail_mapping = 0;
     for (;;) {
-        const auto fixed =
-            plan_expert_slots(helper_fixed_cache_budget(free_bytes, options.expert_cache_bytes,
-                                                        caller_mapping_bytes + tail_mapping),
-                              codec_counts);
+        const auto fixed = plan_expert_slots(
+            helper_fixed_cache_budget(free_bytes, options.expert_cache_bytes, tail_mapping),
+            codec_counts);
         const std::size_t needed = tail_store_mapping_bytes(
             model, helper.plan(model, fixed, primary_flex_slots), options.expert_residency);
         if (needed <= tail_mapping) { return {fixed, tail_mapping}; }
@@ -302,19 +300,46 @@ std::vector<std::span<std::byte>> ram_chunks(const ExpertRecords& records) {
     return chunks;
 }
 
-// The helper variant of load_expert_records: stream the artifact once to P, H and T. The tail
+// Ends the helper's record upload when the record pass's scope ends (ExpertHelper::release_upload):
+// nothing after finish_upload; otherwise it joins the upload and ends the registration of the read
+// slots, which must outlive this guard.
+class UploadRelease {
+public:
+    explicit UploadRelease(ExpertHelper& helper) noexcept : helper_(helper) {}
+
+    UploadRelease(const UploadRelease&)            = delete;
+    UploadRelease& operator=(const UploadRelease&) = delete;
+
+    ~UploadRelease() { helper_.release_upload(); }
+
+private:
+    ExpertHelper& helper_;
+};
+
+// The tail store's host bytes for `placement`: the records outside P and H.
+std::size_t tail_store_bytes(const LoadedModel& model, const ExpertHelperPlacement& placement) {
+    const std::vector<std::size_t> chunks = ExpertHostStore::chunk_sizes(
+        model.expert_records().codecs(), kExpertHostChunkBytes, tail_records(placement));
+    return std::accumulate(chunks.begin(), chunks.end(), std::size_t{0});
+}
+
+// The helper variant of load_expert_records: stream the artifact once to P, H and T through the
+// slots of `staging`, which place() registered with the helper as its upload source. The tail
 // store's registration may take at most planned_tail_mapping_bytes of device memory
 // (StartupMemoryError otherwise), the part of the reserve plan_helper_fixed_slots left for it.
 ExpertRecords load_helper_expert_records(const LoadedModel& model, const ProgramOptions& options,
                                          const DeviceContext& device, ExpertHelper& helper,
                                          std::span<const std::uint64_t> flex_addresses,
-                                         std::size_t planned_tail_mapping_bytes) {
+                                         std::size_t planned_tail_mapping_bytes,
+                                         artifact::PinnedReadBuffers& staging) {
     const artifact::LoadProgress progress{.callback = options.load_progress};
     const artifact::LoadProgress* const report = options.load_progress ? &progress : nullptr;
     const ExpertRecordSource& source           = model.expert_records();
     const ExpertHelperPlacement& placement     = helper.placement();
     const ExpertSlotPlan& fixed                = helper.primary_plan();
     placement.validate(source.codecs());
+    // The allocations before the first read: the tail store, the slack and the fixed pools.
+    const auto setup_start = std::chrono::steady_clock::now();
 
     std::size_t free_before_bytes = 0;
     std::size_t free_after_bytes  = 0;
@@ -363,65 +388,88 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                                  static_cast<ops::MoeExpertCodec>(tag))));
         }
     }
+    report_startup_phase("record-pass-setup", setup_start);
     std::atomic<std::size_t> pinned_written{0}, helper_written{0}, tail_written{0},
         mirror_written{0};
-    // Chunks run on worker threads. Both primary and mirror copies borrow the read buffer;
-    // synchronize before it is reused, including on failure. The HIP uploader stages its own bytes.
-    const auto deliver = [&](std::span<const ExpertRecordView> chunk) {
+    // Chunks run concurrently on the reader's workers. P and mirror copies (CUDA, load stream) and
+    // H uploads (HIP DMA) read straight from the chunk's slot, which stays borrowed until the
+    // returned completion has waited for both; a failing chunk settles both itself.
+    const auto deliver = [&](std::span<const ExpertRecordView> chunk,
+                             std::size_t slot) -> artifact::Reader::Completion {
         device.bind_to_current_thread();
-        bool copied = false;
+        bool copied   = false;
+        bool uploaded = false;
         try {
             for (const ExpertRecordView& record : chunk) {
                 const auto index = static_cast<std::size_t>(record.index);
                 // Workers write distinct entries; the table is read only after the pass.
-                if (adaptive) { records.checksums[index] = expert_record_checksum(record.bytes); }
                 switch (placement.tier(index)) {
                 case ExpertPlacementTier::Primary: {
-                    const auto tag          = static_cast<std::size_t>(source.codecs()[index]);
-                    const std::int32_t slot = placement.primary_slot[index];
-                    if (slot < 0 || slot >= fixed.slots[tag]) {
+                    const auto tag = static_cast<std::size_t>(source.codecs()[index]);
+                    const std::int32_t slot_index = placement.primary_slot[index];
+                    if (slot_index < 0 || slot_index >= fixed.slots[tag]) {
                         throw std::logic_error("pinned record " + std::to_string(index) +
-                                               " has fixed slot " + std::to_string(slot) +
+                                               " has fixed slot " + std::to_string(slot_index) +
                                                " outside its pool of " +
                                                std::to_string(fixed.slots[tag]));
                     }
+                    if (adaptive) {
+                        records.checksums[index] = expert_record_checksum(record.bytes);
+                    }
                     auto* destination = static_cast<std::byte*>(records.pinned_pools[tag].p) +
-                                        static_cast<std::size_t>(slot) * record.bytes.size();
+                                        static_cast<std::size_t>(slot_index) * record.bytes.size();
                     CUDA_CHECK(cudaMemcpyAsync(destination, record.bytes.data(),
                                                record.bytes.size(), cudaMemcpyHostToDevice,
-                                               device.stream));
+                                               device.load_stream));
                     copied = true;
                     pinned_written.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
-                case ExpertPlacementTier::Helper:
-                    helper.upload_record(record.index, record.bytes);
+                case ExpertPlacementTier::Helper: {
+                    uploaded                     = true;
+                    const std::uint64_t checksum = helper.upload_record(record.index, record.bytes);
+                    if (adaptive) { records.checksums[index] = checksum; }
                     helper_written.fetch_add(1, std::memory_order_relaxed);
                     if (mirror_destination[index] != 0) {
                         // NOLINTNEXTLINE(performance-no-int-to-ptr): a slot device address.
                         auto* destination = reinterpret_cast<void*>(mirror_destination[index]);
                         CUDA_CHECK(cudaMemcpyAsync(destination, record.bytes.data(),
                                                    record.bytes.size(), cudaMemcpyHostToDevice,
-                                                   device.stream));
+                                                   device.load_stream));
                         copied = true;
                         mirror_written.fetch_add(1, std::memory_order_relaxed);
                     }
                     break;
+                }
                 case ExpertPlacementTier::Tail:
+                    if (adaptive) {
+                        records.checksums[index] = expert_record_checksum(record.bytes);
+                    }
                     records.store().write_record(record.index / kRoutedExperts,
                                                  record.index % kRoutedExperts, record.bytes);
                     tail_written.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
             }
+            artifact::Reader::Completion cuda =
+                copied ? staging.release_after_copies(slot, device.load_stream)
+                       : artifact::Reader::Completion{};
+            std::function<void()> hip =
+                uploaded ? helper.upload_fence(slot) : std::function<void()>{};
+            if (!cuda && !hip) { return {}; }
+            return [cuda = std::move(cuda), hip = std::move(hip)] {
+                // A CUDA failure aborts the process (CUDA_CHECK), so the HIP wait always runs.
+                if (cuda) { cuda(); }
+                if (hip) { hip(); }
+            };
         } catch (...) {
-            // The failing call's error wins; the copies still read the bounce buffer.
-            if (copied) { static_cast<void>(cudaStreamSynchronize(device.stream)); }
+            // The failing call's error wins; both runtimes may still read the slot.
+            if (copied) { static_cast<void>(cudaStreamSynchronize(device.load_stream)); }
+            if (uploaded) { helper.settle_upload(); }
             throw;
         }
-        if (copied) { CUDA_CHECK(cudaStreamSynchronize(device.stream)); }
     };
-    source.stream(deliver, report);
+    source.stream(deliver, report, staging.slots());
     const auto expect = [](const char* tier, std::size_t written, std::int32_t first,
                            std::int32_t second) {
         if (written != static_cast<std::size_t>(first) + static_cast<std::size_t>(second)) {
@@ -479,6 +527,73 @@ void validate_sampling(const LaneSampling& sampling) {
     }
 }
 
+// Throws std::runtime_error unless the host memory budget covers `pending_bytes` more of `what`
+// plus kHostMemoryHeadroomBytes.
+void check_host_headroom(std::string_view what, std::uint64_t pending_bytes) {
+    const HostMemoryBudget budget = host_memory_budget();
+    if (pending_bytes <= budget.bytes() &&
+        kHostMemoryHeadroomBytes <= budget.bytes() - pending_bytes) {
+        return;
+    }
+    constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
+    throw std::runtime_error(
+        std::string(what) + ": " + std::to_string(pending_bytes / kMiB) + " MiB more and " +
+        std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of headroom exceed the " +
+        std::to_string(budget.bytes() / kMiB) + " MiB of host memory available (MemAvailable " +
+        std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
+        (budget.cgroup_headroom_bytes
+             ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
+             : std::string("unlimited")) +
+        ")");
+}
+
+// The n-gram resident tier's scan (NgramTable::load_resident) on its own thread. start() checks,
+// on the calling thread, that the host budget covers the tier plus the pending_bytes of other
+// host regions the Program allocates while it runs, then starts the scan; finish() joins it,
+// rethrows its failure and logs the tier. Destroying a started scan without finish() (an unwind)
+// stops and joins it, and no tier is loaded. The table must outlive the object, and nothing else
+// may use it until finish() returns.
+class NgramScan {
+public:
+    NgramScan()                            = default;
+    NgramScan(const NgramScan&)            = delete;
+    NgramScan& operator=(const NgramScan&) = delete;
+    ~NgramScan()                           = default;
+
+    void start(NgramTable& table, std::uint64_t capacity_bytes, std::uint64_t pending_bytes) {
+        check_host_headroom(
+            "the Flash-Next n-gram resident tier and the Program's later host regions",
+            capacity_bytes + pending_bytes);
+        thread_ = std::jthread([this, &table, capacity_bytes](const std::stop_token& stop) {
+            const auto begin = std::chrono::steady_clock::now();
+            try {
+                residency_ = table.load_resident(capacity_bytes, stop);
+            } catch (...) { failure_ = std::current_exception(); }
+            seconds_ =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        });
+    }
+
+    void finish(const NgramTable& table, std::uint64_t capacity_bytes) {
+        thread_.join();
+        if (failure_) { std::rethrow_exception(failure_); }
+        const NgramResidency& residency = residency_.value();
+        constexpr std::uint64_t kMiB    = std::uint64_t{1} << 20;
+        std::clog << "n-gram resident tier: " << residency.bigram_rows << " bigram and "
+                  << residency.trigram_rows << " trigram rows of " << table.rows() << " in "
+                  << capacity_bytes / kMiB << " MiB, scale thresholds 0x" << std::hex
+                  << residency.bigram_threshold << " / 0x" << residency.trigram_threshold
+                  << std::dec << ", loaded in " << seconds_ << " s\n";
+    }
+
+private:
+    std::optional<NgramResidency> residency_;
+    std::exception_ptr failure_;
+    double seconds_ = 0.0;
+    // Last, so destruction stops and joins the scan before the results it writes go away.
+    std::jthread thread_;
+};
+
 } // namespace
 
 void ExpertRecords::release_on_teardown() noexcept {
@@ -491,10 +606,18 @@ void ExpertRecords::release_on_teardown() noexcept {
 }
 
 Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
-    : table_(NgramTable::Options{.path = options.ngram_table}),
-      state_(checked_lanes(table_, model, options), options.context_tokens, pool_tokens(options),
-             options.kv_format,
-             speculative_enabled(options) ? DflashExecution::Enabled : DflashExecution::Disabled),
+    : table_(timed_startup_phase(
+          "ngram-open",
+          [&] { return NgramTable(NgramTable::Options{.path = options.ngram_table}); })),
+      state_(timed_startup_phase("state",
+                                 [&] {
+                                     return State(checked_lanes(table_, model, options),
+                                                  options.context_tokens, pool_tokens(options),
+                                                  options.kv_format,
+                                                  speculative_enabled(options)
+                                                      ? DflashExecution::Enabled
+                                                      : DflashExecution::Disabled);
+                                 })),
       feeder_(table_, feeder_tokens(model, options), options.lanes),
       dflash_(
           speculative_enabled(options)
@@ -503,10 +626,15 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       extents_(state_.pool(), options.kv_format, device.stream, device.copy_stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
       helper_(options.expert_helper_pci
-                  ? std::make_unique<ExpertHelper>(
-                        model, *options.expert_helper_pci, options.lanes, round_width(options),
-                        helper_prefill_tokens(options), options.helper_pipeline,
-                        options.expert_sides, options.expert_residency, device.stream)
+                  ? timed_startup_phase("expert-helper-ctor",
+                                        [&] {
+                                            return std::make_unique<ExpertHelper>(
+                                                model, *options.expert_helper_pci, options.lanes,
+                                                round_width(options),
+                                                helper_prefill_tokens(options),
+                                                options.helper_pipeline, options.expert_sides,
+                                                options.expert_residency, device.stream);
+                                        })
                   : nullptr),
       records_(helper_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
       residency_(helper_ ? ExpertResidency(*helper_, extents_.flex_addresses())
@@ -518,13 +646,17 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       residency_(records_.host(), primary_only_slot_plan(model, options, state_),
                  extents_.flex_addresses(), options.calib_counts, device.stream),
 #endif
-      forward_(model.view(), state_, feeder_, residency_, forward_options(model, options),
-               device.stream, dflash_.get()
+      forward_(timed_startup_phase("forward-ctor",
+                                   [&] {
+                                       return Forward(model.view(), state_, feeder_, residency_,
+                                                      forward_options(model, options),
+                                                      device.stream, dflash_.get()
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-                                  ,
-               helper_.get()
+                                                                         ,
+                                                      helper_.get()
 #endif
-                   ),
+                                       );
+                                   })),
       stream_(device.stream), copy_stream_(device.copy_stream),
       mask_staging_(static_cast<std::size_t>(options.lanes) * State::kAllowedTokenWordStride *
                     sizeof(std::uint32_t)),
@@ -533,6 +665,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       speculation_log_(options.speculation_log_path.empty()
                            ? nullptr
                            : std::make_unique<SpeculationLog>(options.speculation_log_path)) {
+    bool ngram_loaded = false;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
         // Forward owns the uploaded graphs. Planning now cannot displace any captured storage;
@@ -540,18 +673,43 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         std::size_t free_bytes  = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const std::size_t caller_mapping_bytes = caller_host_mapping_bytes(options, state_);
         const auto [fixed, tail_mapping_bytes] =
-            plan_helper_fixed_slots(model, options, *helper_, free_bytes, caller_mapping_bytes,
-                                    extents_.flex_addresses().size());
+            timed_startup_phase("helper-plan-fixed-slots", [&] {
+                return plan_helper_fixed_slots(model, options, *helper_, free_bytes,
+                                               extents_.flex_addresses().size());
+            });
         if (!options.expert_cache_bytes && fixed.bytes() == 0) {
             throw StartupMemoryError(
                 "Flash-Next helper: no fixed expert slot fits after CUDA Graph capture");
         }
         const bool adaptive = options.expert_residency == ExpertResidencyMode::Adaptive;
-        helper_->place(model, fixed, extents_.flex_addresses().size());
-        records_ = load_helper_expert_records(model, options, device, *helper_,
-                                              extents_.flex_addresses(), tail_mapping_bytes);
+        // The record pass's read slots are the helper's upload source: place() registers them
+        // with HIP, and the guard ends that registration (after joining the upload) before the
+        // slots are freed, including on unwinds.
+        artifact::PinnedReadBuffers staging;
+        const UploadRelease release_upload{*helper_};
+        timed_startup_phase("helper-place", [&] {
+            helper_->place(model, fixed, extents_.flex_addresses().size(), staging.block(),
+                           staging.slots().size());
+        });
+        // The n-gram resident scan reads its own SSD while the record pass reads the artifact;
+        // nothing else touches the table until construction ends. Declared after the guard, so an
+        // unwind stops and joins the scan first.
+        NgramScan scan;
+        if (options.ngram_ram_capacity_bytes != 0) {
+            const std::uint64_t pending_bytes = tail_store_bytes(model, helper_->placement()) +
+                                                (adaptive ? kExpertRamSlackBytes : 0);
+            scan.start(table_, options.ngram_ram_capacity_bytes, pending_bytes);
+        }
+        records_ = timed_startup_phase("expert-record-pass", [&] {
+            return load_helper_expert_records(model, options, device, *helper_,
+                                              extents_.flex_addresses(), tail_mapping_bytes,
+                                              staging);
+        });
+        if (options.ngram_ram_capacity_bytes != 0) {
+            scan.finish(table_, options.ngram_ram_capacity_bytes);
+            ngram_loaded = true;
+        }
         const auto& placement                           = helper_->placement();
         const std::vector<std::uint64_t> bank_addresses = helper_->bank_addresses();
         const auto slack_slots = records_.slack
@@ -596,7 +754,6 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                   << " free-after-capture-bytes=" << graphs.free_after_bytes
                   << " fixed-expert-bytes=" << fixed.bytes()
                   << " tail-mapping-bytes=" << tail_mapping_bytes
-                  << " caller-mapping-bytes=" << caller_mapping_bytes
                   << " free-after-cache-bytes=" << settled_free_bytes << '\n';
         std::cerr << "expert-helper mirrors domain-F3=" << helper_->placement().mirror_count
                   << " warm=" << residency_.warm_mirrors() << " flex-F3=" << residency_.flex_slots()
@@ -609,41 +766,14 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                          std::int64_t{extents_.extent_pages()} * ops::kQsaPageTokens);
     extents_.report_held(residency_);
     write_route_profile(true);
-    if (options.ngram_ram_capacity_bytes != 0) { load_ngram_residency(options); }
-}
-
-void Program::load_ngram_residency(const ProgramOptions& options) {
-    // Every Program host region is allocated by now; the caller's checkpoint slab and KV RAM tier
-    // follow construction, so they are planned here.
-    const std::uint64_t caller_bytes = std::uint64_t{options.checkpoint_images_per_lane} *
-                                           static_cast<std::uint64_t>(options.lanes) *
-                                           state_.continuation_bytes() +
-                                       options.kv_ram_tier_bytes;
-    const std::uint64_t capacity     = options.ngram_ram_capacity_bytes;
-    const HostMemoryBudget budget    = host_memory_budget();
-    constexpr std::uint64_t kMiB     = std::uint64_t{1} << 20;
-    if (capacity > budget.bytes() || caller_bytes > budget.bytes() - capacity ||
-        kHostMemoryHeadroomBytes > budget.bytes() - capacity - caller_bytes) {
-        throw std::runtime_error(
-            "Flash-Next n-gram resident tier: " + std::to_string(capacity / kMiB) + " MiB plus " +
-            std::to_string(caller_bytes / kMiB) + " MiB of checkpoint images and KV RAM tier and " +
-            std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of headroom exceed the " +
-            std::to_string(budget.bytes() / kMiB) + " MiB of host memory available (MemAvailable " +
-            std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
-            (budget.cgroup_headroom_bytes
-                 ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
-                 : std::string("unlimited")) +
-            ")");
+    if (options.ngram_ram_capacity_bytes != 0 && !ngram_loaded) {
+        NgramScan scan;
+        scan.start(table_, options.ngram_ram_capacity_bytes, 0);
+        scan.finish(table_, options.ngram_ram_capacity_bytes);
     }
-    const auto start               = std::chrono::steady_clock::now();
-    const NgramResidency residency = table_.load_resident(capacity);
-    std::clog << "n-gram resident tier: " << residency.bigram_rows << " bigram and "
-              << residency.trigram_rows << " trigram rows of " << table_.rows() << " in "
-              << capacity / kMiB << " MiB, scale thresholds 0x" << std::hex
-              << residency.bigram_threshold << " / 0x" << residency.trigram_threshold << std::dec
-              << ", loaded in "
-              << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
-              << " s\n";
+    // Every Program host region exists now, and the caller's were registered before the Program:
+    // what is left must still cover the headroom.
+    check_host_headroom("the Flash-Next Program's host regions", 0);
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

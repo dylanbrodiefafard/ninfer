@@ -1,8 +1,9 @@
 // ExpertRecordSource::stream on a synthetic artifact (no GPU): records of both codecs are written
-// into two raw payload objects of a temporary .ninfer file and streamed through buffers smaller
-// than the tensors, so a record is delivered with the right layer-major index, codec and bytes,
-// each exactly once, in ascending order within a chunk, with the progress callback ending at the
-// total. A throwing sink ends the pass with its exception, and a codec map that disagrees with the
+// into two raw payload objects of a temporary .ninfer file and streamed by three workers through
+// slots smaller than the tensors, so a record is delivered with the right layer-major index, codec
+// and bytes, each exactly once, in ascending order within a chunk, with its slot borrowed until the
+// sink's completion ran and the progress callback ending at the total. A throwing sink ends the
+// pass with its exception after the other chunks settled, and a codec map that disagrees with the
 // tensor sizes is rejected.
 
 #include "artifact_fixture.h"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -111,13 +113,14 @@ int main() {
             if (!file) { throw std::runtime_error("cannot write the record payloads"); }
         }
 
-        std::array<std::unique_ptr<std::byte, FreeDeleter>, Reader::stream_buffer_count> owners;
-        Reader::StreamBuffers buffers;
-        for (std::size_t i = 0; i < buffers.size(); ++i) {
+        constexpr std::size_t kSlots = 6;
+        std::array<std::unique_ptr<std::byte, FreeDeleter>, kSlots> owners;
+        std::array<std::span<std::byte>, kSlots> slots;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
             owners[i].reset(static_cast<std::byte*>(
                 std::aligned_alloc(Reader::direct_io_alignment, kBufferBytes)));
             if (!owners[i]) { throw std::bad_alloc(); }
-            buffers[i] = {owners[i].get(), kBufferBytes};
+            slots[i] = {owners[i].get(), kBufferBytes};
         }
 
         const fn::ExpertRecordSource source(artifact.path, codecs, ranges[0], ranges[1]);
@@ -136,8 +139,11 @@ int main() {
                 last_done  = done;
                 last_total = total;
             }};
+        std::array<std::atomic<bool>, kSlots> borrowed{};
         source.stream(
-            [&](std::span<const fn::ExpertRecordView> chunk) {
+            [&](std::span<const fn::ExpertRecordView> chunk,
+                std::size_t slot) -> Reader::Completion {
+                expect(!borrowed.at(slot).exchange(true), "a slot is not reused while borrowed");
                 chunks.fetch_add(1);
                 expect(!chunk.empty(), "chunks are not empty");
                 for (std::size_t k = 0; k < chunk.size(); ++k) {
@@ -162,8 +168,11 @@ int main() {
                     const std::lock_guard lock(mutex);
                     ++seen[index];
                 }
+                return [&borrowed, slot] { borrowed.at(slot) = false; };
             },
-            &progress, buffers);
+            &progress, slots);
+        expect(std::ranges::none_of(borrowed, [](const std::atomic<bool>& b) { return b.load(); }),
+               "every completion ran");
         expect(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }),
                "every record arrives exactly once");
         expect(chunks.load() > 2, "the tensors span several chunks");
@@ -174,10 +183,11 @@ int main() {
         std::atomic<int> calls{0};
         try {
             source.stream(
-                [&](std::span<const fn::ExpertRecordView>) {
+                [&](std::span<const fn::ExpertRecordView>, std::size_t) {
                     if (calls.fetch_add(1) == 1) { throw std::runtime_error("sink failure"); }
+                    return Reader::Completion{};
                 },
-                nullptr, buffers);
+                nullptr, slots);
         } catch (const std::runtime_error& error) {
             propagated = std::string(error.what()) == "sink failure";
         }
@@ -188,7 +198,9 @@ int main() {
         bool rejected                     = false;
         try {
             const fn::ExpertRecordSource mismatched(artifact.path, wrong, ranges[0], ranges[1]);
-            mismatched.stream([](std::span<const fn::ExpertRecordView>) {}, nullptr, buffers);
+            mismatched.stream([](std::span<const fn::ExpertRecordView>,
+                                 std::size_t) { return Reader::Completion{}; },
+                              nullptr, slots);
         } catch (const ninfer::artifact::ArtifactError&) { rejected = true; }
         expect(rejected, "a codec map that disagrees with the tensors is rejected");
     } catch (const std::exception& error) {

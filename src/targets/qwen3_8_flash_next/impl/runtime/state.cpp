@@ -179,6 +179,20 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
         dflash_pending_features_ = layout.dflash_pending_features.bind(span);
     }
     lane_states_.resize(static_cast<std::size_t>(lanes));
+    // The static image size sizes host slabs before any State exists; it must equal the image
+    // pack_continuation writes from the bound objects.
+    const ImageRange logits = continuation_tail_logits();
+    const std::size_t bound =
+        logits.offset + logits.bytes +
+        (dflash_cache_ == nullptr
+             ? 0
+             : dflash_cache_->lane_host_bytes() + dflash_pending_features_.slice(2, 0, 1).bytes() +
+                   dflash_metadata::kBytes);
+    if (bound != continuation_bytes()) {
+        throw std::logic_error("qwen3_8_flash_next State: the continuation image is " +
+                               std::to_string(bound) + " bytes, not the static " +
+                               std::to_string(continuation_bytes()));
+    }
 
     // Every lane starts closed: zero state and every block-table entry unmapped (-1).
     backing_.fill(0);
@@ -318,14 +332,27 @@ State::ImageRange State::continuation_tail_logits() const noexcept {
             .bytes  = static_cast<std::size_t>(kVocabRows) * sizeof(std::uint16_t)};
 }
 
+std::size_t State::continuation_bytes(DflashExecution dflash) noexcept {
+    constexpr auto bf16 = sizeof(std::uint16_t);
+    constexpr std::size_t gdn =
+        static_cast<std::size_t>(kGdnLayers) *
+        (static_cast<std::size_t>(kGdnConvChannels) * kGdnConvState * bf16 +
+         static_cast<std::size_t>(kGdnHeadDim) * kGdnHeadDim * kGdnValueHeads * sizeof(float));
+    constexpr std::size_t lane =
+        gdn + static_cast<std::size_t>(ops::kPleConvHistory) * ops::kPleChannels * bf16 +
+        static_cast<std::size_t>(kVocabRows) * bf16;
+    if (dflash == DflashExecution::Disabled) { return lane; }
+    // The drafter's cyclic K and V (plan_state: 8 heads of 128, window padded to 128 slots).
+    constexpr std::size_t padded_window =
+        (static_cast<std::size_t>(kDflashWindow) + 127) / 128 * 128;
+    constexpr std::size_t cyclic =
+        static_cast<std::size_t>(kDflashLayers) * 2 * 128 * padded_window * 8 * bf16;
+    return lane + cyclic + static_cast<std::size_t>(kDflashFeatures) * kDflashWidth * bf16 +
+           dflash_metadata::kBytes;
+}
+
 std::size_t State::continuation_bytes() const noexcept {
-    const ImageRange logits = continuation_tail_logits();
-    return logits.offset + logits.bytes +
-           (dflash_cache_ == nullptr ? 0
-                                     : dflash_cache_->lane_host_bytes() +
-                                           static_cast<std::size_t>(kDflashFeatures) *
-                                               kDflashWidth * sizeof(std::uint16_t) +
-                                           dflash_metadata::kBytes);
+    return continuation_bytes(dflash_cache_ ? DflashExecution::Enabled : DflashExecution::Disabled);
 }
 
 Tensor State::tail_logits(std::int32_t lane) const {

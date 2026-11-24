@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -166,14 +167,36 @@ struct FileRange {
     std::uint64_t bytes  = 0;
 };
 
+// One range of a parallel direct stream (Reader::stream). unit_bytes is the size of the
+// range's logical records: every delivered chunk holds whole units, and the range holds a whole
+// number of them.
+struct StreamRange {
+    FileRange range;
+    std::size_t unit_bytes = 1;
+};
+
+// One delivered chunk: the ordinal of its StreamRange in the caller's list and its exact bytes,
+// which lie in one read slot.
+struct StreamChunk {
+    std::size_t range = 0;
+    PayloadSpan payload;
+};
+
 class Reader {
 public:
     static constexpr std::size_t direct_io_alignment = 4096;
-    static constexpr std::size_t stream_buffer_bytes = std::size_t{64} << 20;
-    static constexpr std::size_t stream_buffer_count = 4;
-    using StreamBuffers = std::array<std::span<std::byte>, stream_buffer_count>;
-    using Completion    = std::function<void()>;
-    using Consumer      = std::function<Completion(PayloadSpan, std::size_t)>;
+    // Production stream() geometry: six workers, each alternating between two 16 MiB slots. ZFS
+    // splits every direct read into 128K record reads; six concurrent 16 MiB requests keep both
+    // mirror children's sync-read queues full, which one sequential request cannot do between
+    // two requests (plans/flash-next-startup-load.md, section 2).
+    static constexpr std::size_t stream_slot_bytes = std::size_t{16} << 20;
+    static constexpr std::size_t stream_slot_count = 12;
+    // The calling thread's heartbeat period while stream() workers run.
+    static constexpr std::chrono::milliseconds stream_heartbeat_period{100};
+    using StreamSlots = std::span<const std::span<std::byte>>;
+    using Completion  = std::function<void()>;
+    using Consumer    = std::function<Completion(StreamChunk, std::size_t)>;
+    using Heartbeat   = std::function<void()>;
 
     explicit Reader(const std::filesystem::path& path);
     ~Reader();
@@ -205,17 +228,35 @@ public:
     // page-cache reads. Returns the physical bytes read, including edge padding.
     [[nodiscard]] std::uint64_t read_bytes(std::uint64_t absolute_offset,
                                            std::span<std::byte> destination) const;
-    // Sequential O_DIRECT reads through four caller-owned, disjoint, 4096-aligned buffers of one
-    // equal size, a multiple of 4096 (stream_buffer_bytes in production; pinned for device
-    // copies). The consumer sees only the requested bytes, in order.
-    // Its optional completion must settle all accesses even when it throws. Before reuse and
-    // on every exit, completions are joined; a throwing consumer must itself settle accesses
-    // it has not returned a completion for. Buffers and captured completion owners must outlive
-    // this call. unit_bytes keeps each delivered chunk a whole number of logical records;
-    // the range must contain whole units. Returns physical bytes read, including edge padding.
-    // Read, range, alignment and short-read failures throw ArtifactError.
-    [[nodiscard]] std::uint64_t stream(FileRange range, const StreamBuffers& buffers,
-                                       const Consumer& consume, std::size_t unit_bytes = 1) const;
+    /**
+     * Reads every range with O_DIRECT on slots.size() / 2 worker threads and passes each chunk to
+     * consume(chunk, slot) on the worker that read it. Chunks arrive in no particular order and
+     * may be consumed concurrently; each holds whole units of its range, and every requested
+     * byte is delivered exactly once (adjacent chunks may both read a shared edge block).
+     *
+     * A chunk is a pure function of its range and the slot size. In a range of unit 1, chunk
+     * boundaries lie on absolute file offsets that are multiples of the slot size; otherwise a
+     * chunk holds floor((slot - 4095) / unit) units, so its 4096-aligned request (the alignment
+     * prefix plus the bytes) always fits one slot.
+     *
+     * Slots are caller-owned, disjoint, 4096-aligned spans of one equal size, a multiple of 4096
+     * and at least 8192 bytes, and their count is even and nonzero; worker w owns slots 2w and
+     * 2w + 1 and alternates between them (stream_slot_count slots of stream_slot_bytes in
+     * production, pinned for device copies). A unit is at most the slot size less 4096.
+     *
+     * The consumer's optional completion must settle every access to the chunk's slot, also when
+     * it throws; it runs on the same worker before the slot is read again and on every exit. A
+     * throwing consumer must itself settle the accesses it returns no completion for. The first
+     * failure stops further reads, every worker settles its pending completions and joins, and
+     * the failure is rethrown. heartbeat, when set, runs on the calling thread about every
+     * stream_heartbeat_period while workers run and once after they finish successfully; a
+     * throwing heartbeat ends the stream like a failing worker. Slots and everything captured by
+     * completions must outlive the call. Returns the physical bytes read, including edge
+     * padding. Read, range, alignment and short-read failures throw ArtifactError.
+     */
+    [[nodiscard]] std::uint64_t stream(std::span<const StreamRange> ranges, StreamSlots slots,
+                                       const Consumer& consume,
+                                       const Heartbeat& heartbeat = {}) const;
 
 private:
     struct Impl;
