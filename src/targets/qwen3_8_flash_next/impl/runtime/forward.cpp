@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <immintrin.h>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -386,6 +387,9 @@ void wait_after_warning(cudaEvent_t warning, cudaEvent_t done) {
             CUDA_CHECK(status);
             return;
         }
+        // Yields the core to a sibling hyperthread between queries; each query already costs
+        // about a microsecond, so the pause adds no measurable wake latency.
+        _mm_pause();
     } while (std::chrono::steady_clock::now() < deadline);
     CUDA_CHECK(cudaEventSynchronize(done));
 }

@@ -466,7 +466,8 @@ void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
     // start, so this host work overlaps them instead of delaying the commit; both are read only
     // at a resolved boundary (last_round_sides, take_round_demand). The pinned counter copy they
     // read completed with the round, and only the next round rewrites it. Timing reads the
-    // admit-counter deltas, so it settles before their baseline advances.
+    // admit-counter deltas, so it settles before their baseline advances. A resolution that
+    // throws records neither; it leaves the Program unusable, so no later round reads them.
     settle_round_sides(rows, width, round_split(rows, width));
     settle_round_cache_counts(rows);
 }
