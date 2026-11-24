@@ -1035,8 +1035,8 @@ the only transient host memory besides the residue.
   fixed-slot capacity or calling helper placement, which reads the dense matrix scales. Without
   a helper the Program joins before opening the full routed-record pass. A failed join is
   sticky: every later join rethrows the load error. The Engine parses the tokenizer and template
-  on another thread from the retained resources, polls it for a finished parse error after the
-  dense join and before the record pass, and joins it before publishing the target.
+  on another thread from the retained resources and joins it before publishing the target, so a
+  parse error surfaces only after the Program is built.
   Tail and adaptive-slack registration also overlaps streaming, after
   fixed pools and read slots exist. Only registration can change free device memory between its
   budget samples. Each chunk waits on the registration result before writing its first tail record;

@@ -145,10 +145,8 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     return options.kv_ram_capacity_bytes == 0 ? 2U : 3U;
 }
 
-[[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options,
-                                                  std::function<void()> startup_check) {
+[[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
-    out.startup_check                               = std::move(startup_check);
     out.ngram_table                                 = options.ngram_table_path;
     out.ngram_ram_capacity_bytes                    = options.ngram_ram_capacity_bytes;
     out.expert_route_profile_path                   = options.expert_route_profile_path;
@@ -207,10 +205,10 @@ public:
     };
 
     Impl(const LoadedModel& model, const EngineOptions& options, DeviceContext& context,
-         std::future<EngineProgram::HostArenas> arenas, std::function<void()> startup_check)
+         std::future<EngineProgram::HostArenas> arenas)
         : device(context), capacity(options.max_context), kv_cache(options.kv_cache),
           weights_bytes(model.materialization_stats().device_capacity_bytes),
-          program_options(make_program_options(options, std::move(startup_check))),
+          program_options(make_program_options(options)),
           image_slots(checkpoint_images_per_lane(options)),
           host(timed_startup_phase("host-arenas-wait", [&] { return arenas.get(); })),
           program(model, program_options, context),
@@ -1001,10 +999,8 @@ EngineProgram::start_host_arenas(const EngineOptions& options, const DeviceConte
 }
 
 EngineProgram::EngineProgram(const LoadedModel& model, const EngineOptions& options,
-                             DeviceContext& device, std::future<HostArenas> arenas,
-                             std::function<void()> startup_check)
-    : impl_(std::make_unique<Impl>(model, options, device, std::move(arenas),
-                                   std::move(startup_check))) {}
+                             DeviceContext& device, std::future<HostArenas> arenas)
+    : impl_(std::make_unique<Impl>(model, options, device, std::move(arenas))) {}
 
 EngineProgram::~EngineProgram() = default;
 

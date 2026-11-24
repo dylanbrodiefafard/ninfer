@@ -509,7 +509,6 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
 ExpertRecords load_primary_expert_records(const LoadedModel& model, const ProgramOptions& options) {
     // Serialize the dense and routed reads and their progress callbacks.
     model.finish_dense_load();
-    if (options.startup_check) { options.startup_check(); }
     const artifact::LoadProgress progress{.callback = options.load_progress};
     return ExpertRecords{std::nullopt,
                          &model.full_expert_store(options.load_progress ? &progress : nullptr),
@@ -694,7 +693,6 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         // and Forward touch addresses, descriptors and their own buffers); a constructor that
         // starts reading dense bytes must move this join before it.
         model.finish_dense_load();
-        if (options.startup_check) { options.startup_check(); }
         // Forward owns the uploaded graphs. Planning now cannot displace any captured storage;
         // the pinned record pools enter the graphs only as contents of the expert address table.
         std::size_t free_bytes  = 0;

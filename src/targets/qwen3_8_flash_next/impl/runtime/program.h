@@ -135,9 +135,6 @@ struct ProgramOptions {
     // Receives the startup record pass's "experts" phase (record bytes delivered so far, total)
     // from the constructing thread; empty for none.
     std::function<void(std::string_view, std::uint64_t, std::uint64_t)> load_progress;
-    // Called on the constructing thread once the dense load has joined and before the record
-    // pass; throws to abort startup. Empty for none.
-    std::function<void()> startup_check;
 };
 
 // Throws std::invalid_argument for unsupported backend, chain or proposal-head options.
