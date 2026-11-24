@@ -1131,6 +1131,26 @@ stderr and requires the retention lines of the RAM pool, the host store and the 
 
 ## 18. Stage LW: per-layer criticality for P ↔ H exchanges
 
+**Status: parked (2026-11-24).** Nothing in §18 is built. It is rebuilt only if at least
+0.5 ms per round of per-layer imbalance remains at C12 K2 after §19 and import-overlap Step B,
+re-measured with per-layer lookups split by location and codec. The reviews
+(`out/sol/gpu-train/layer-balance/review-correctness.md`, `review-alternatives.md`) found:
+
+- **Cause.** The late-layer 5090 excess is most likely mapped reads of NVFP4 tail records:
+  - every NVFP4 T lookup is a mapped read with a helper, and round timing counts only the F3
+    tail;
+  - the C12 K2 bench has about 70 NVFP4 T lookups per round, 2.9–4.1 ms;
+  - §18 never moves those records (§18.7 leaves the RAM boundary to rate).
+- **Costs.** The measured resident marginal costs are about 1.4 µs per lookup on the 5090 and
+  3.9 µs on the R9700 (the stage-4a A/B), the reverse of §18.8's provisional 7.0 and 2.6. The
+  C8 lever is contradicted by the same A/B: moving about 1,000 lookups per round to the R9700
+  cost 1.8% at C8 K3.
+- **B1.** In split rounds `WR[0]` is the host gap between the two round graphs, not slack.
+- **H1.** The no-cycle argument fails: the up term uses the record's own flex share and the down
+  term the layer's mirror share. The `Φ2` potential exists only if `g_down = −g_up`.
+- **H2.** Lookups saturate at one per round, so routes, not lookups, are the unit of moved work.
+- **H3.** The budgets admit moves through the 11–16 µs wait floor.
+
 Evidence: `out/sol/gpu-train/layer-balance/report.md` (nsys per-layer windows and `lanes-time`
 per-layer sides at C12 K2 and C8 K3, base 4a build, helper and pipeline on). LW changes only the
 P ↔ H part of §17.4's policy in `adaptive` mode. `static` keeps its placement, kernels and outputs.
@@ -1509,3 +1529,184 @@ Contract changes:
 - **Prefill.** Prefill keeps splitting by the residency at its round's start. LW's moves change
   prefill's per-layer split without a prefill signal, and decode comes first. The prefill effect
   is reported from G3's runs, not gated.
+
+## 19. Codec-aware tail: NVFP4 records stay out of T
+
+With a helper, flex slots are F3-only, so every lookup of an NVFP4 record in T is a mapped read of
+2,764,800 bytes inside the expert kernel (42–58 µs). An F3 record in T is a flex hit almost
+always: the bench measures 0.53 misses in 481 lookups per round, and production's hit rate is
+0.99908. §19 changes the startup planner so that the bank takes the NVFP4 records that today fall
+into T, and counts mapped NVFP4 reads where round timing and telemetry can see them. Both modes
+use the planner. Helper-off execution is unchanged.
+
+### 19.1 Measurements (host only)
+
+The planner is restated in Python (`plan_expert_helper`: per-codec P by count, H by
+`count / bytes` under the bank budget) and reproduces the logged tiers exactly at both shapes:
+
+- bench C12 K2: P 513/5749, H 975/15378, T 95/1866 (NVFP4/F3), bank budget at the 33.40 GB bound;
+- production 1M KV: P 475/5324, H 983/15293, T 125/2376, budget 33,254,860,800 bytes.
+
+Inputs are the compiled CALIB counts, the artifact codec map and the production route profile
+`residency-3a/inputs/route-profile-prod-20261123-full.json` (441,282 rounds). Lookups per round:
+
+| | NVFP4 T records | NVFP4 T lookups / round | F3 T lookups / round |
+|---|---|---|---|
+| bench placement, bench traffic (`base-K2-C12.log`: T − T-F3 = 8,411 over 120 rounds) | 95 | **≈ 70** | ≈ 481 |
+| production placement, production traffic (serve log: T − T-F3 = 1,320,502) | 125 | **2.99** | 15.6 |
+| production placement, production profile (emulated) | 125 | 2.99 | 15.6 |
+| bench placement, production profile (emulated) | 95 | 1.85 | 10.3 |
+
+- **Where they are.** At the bench placement there are 3.8 NVFP4 T records per layer in layers
+  37–46, against 1.6 in layers 2–36. At the production placement the figures are 4.4 against
+  2.2.
+- **What production traffic does with them.** Production traffic routes only 0.74 of its 2.99
+  NVFP4 T lookups per round to layers 37–46, so the late concentration of mapped reads is a
+  bench-traffic effect. A per-record bench profile, from the confirmation run (§19.4), settles
+  the per-layer split of the bench.
+- **Cause: drift from CALIB.** The NVFP4 T records are cold under CALIB. At the bench placement
+  the hottest has 1,802 counts and the median 812, against 63,824 for the coldest F3 P record and
+  1,314 for the coldest F3 H record. The bench routes to them heavily. The NVFP4 records are the
+  study's 1,583 most-routed experts, so they are hot in general, and the production CALIB
+  undercounts some of them.
+- **Consequence for the rule.** A count-based rule, "no NVFP4 record in T while a colder F3
+  record holds a P slot", is already satisfied by every current placement and would change
+  nothing. The same holds for a `count / bytes` comparison with H. The rule therefore has to be
+  by codec.
+
+### 19.2 Note A: the placement rule
+
+**Rule.** In `plan_expert_helper`, the bank admits the complement's NVFP4 records before any F3
+record. Within each codec, the existing order and ties (`count / record_bytes` descending, lower
+index first) and the skip-what-does-not-fit loop are unchanged. P is unchanged: same fixed slots,
+the 11% NVFP4 split, per-codec count top.
+
+- **When T can hold an NVFP4 record.** Only when the bank budget is smaller than the complement's
+  NVFP4 bytes, at most 4.38 GB. Every shape whose bank fits the NVFP4 complement therefore has an
+  F3-only T.
+- **Bench C12 K2.** 95 NVFP4 T → H, and the 132 coldest F3 H records go to T (CALIB 1,314–1,426).
+  The tiers become P 513/5749, H 1070/15246, T 0/1998.
+- **Production 1M KV.** 125 NVFP4 T → H, and 174 F3 H → T (CALIB 1,773–1,920). The tiers become
+  P 475/5324, H 1108/15119, T 0/2550. Under production traffic the displaced F3 records carry
+  1.77 lookups per round, all flex-cacheable, while 2.99 mapped NVFP4 reads per round disappear.
+
+**Why the bank, and not P.**
+
+- P's codec split is the tuned 11% rule. Converting F3 P slots to NVFP4 would remove hot F3 local
+  hits, and the displaced F3 records would land on the R9700 or in mapped memory.
+- The bank takes the NVFP4 records within its unchanged byte budget. The records it gives up are
+  its coldest F3 records, which the flex slots cache in T.
+- Per lookup, an F3 T record costs the 5090 about 1.4 µs (a flex hit). An NVFP4 T record costs
+  42–58 µs on the 5090; in H it costs the R9700 about 3.9 µs. That is a ratio of at least 10 in
+  every case. The CALIB counts that decide today's order differ by less than 1.4×, so no count
+  ranking can justify an NVFP4 record in T. An NVFP4 T record whose traffic drifts up also has no
+  cache path at all.
+
+**Neutrality.**
+
+- **5090 VRAM:** P and its fixed slots are unchanged.
+- **R9700 VRAM:** the same bank byte budget.
+- **Host:** the pinned tail changes by +0.9 MB (bench) and +1.8 MB (production); the tail-mapping
+  fixed point of §3 covers it.
+- **Masks:** the admission mask (F3 ∧ T) grows, and the mirror domain (F3 ∧ H) shrinks, by the
+  displaced records.
+
+**Expected effect.**
+
+- **Bench C12 K2.** 70 mapped reads per round leave the 5090, 2.9–4.1 ms of its time. The R9700
+  gains about 0.27 ms: 70 lookups at 3.9 µs.
+- **Production.** About 0.13–0.17 ms per round of 5090 time.
+- **C8 K3** (≈ 9 NVFP4 T lookups per round): 0.4–0.5 ms.
+- **C1 and C4** (fewer than 3 per round): small.
+
+**Outputs.** Record bytes, kernels and arithmetic are unchanged. The rule changes which card
+computes about 230–300 records' routes:
+
+- NVFP4 records that the 5090 read from mapped memory now run on the R9700, which returns its
+  FP32 partial rounded to BF16;
+- the displaced F3 records now run on the 5090 (flex hits or mapped reads) instead of the
+  R9700.
+
+Helper-on greedy output can therefore change against base `119b7db95`, within the existing helper
+rounding contract (the BF16 helper partial added to the unrounded local partial). Helper-off
+output is unchanged.
+
+- **Full-coverage placements** (T empty) are unchanged, so §17.6 test 4's static identity still
+  holds.
+- **Capped and partial placements** (every 1M-KV production shape) differ from the base. D11's
+  "static equals base" holds only at full coverage.
+
+**Adaptive mode keeps the rule.**
+
+- Every exchange stays within a codec and conserves each location's per-codec count (§17.2). So
+  NVFP4's durable RAM count stays at its startup value, zero, and no P ↔ RAM or H ↔ RAM pair can
+  form for NVFP4: RAM has no NVFP4 member.
+- **The startup fixed point (§17.4) holds.**
+  - For NVFP4, the per-codec rank target puts the count top in P and every other record in H,
+    which is exactly the planned placement.
+  - For F3, H is still a count prefix of the complement, with its coldest records displaced.
+- The only NVFP4 records in RAM are P ↔ H exchanges' transients in the slack chunk between their
+  commits, which §17.3 already accepts. Note B's counter shows them.
+- `movement_replay.py` and the tools that restate the planner (`placement_census.py` on
+  `flash-next-residency-3a`) change in step.
+
+### 19.3 Note B: counting mapped NVFP4 reads
+
+**Device.** The decode admit Op gains an optional U32 [L,16] `mapped` bitset and a U64 counter
+`decode_mapped_nvfp4`. In phase 2, the thread of a routed record whose `mapped` bit is set adds
+one to the counter. That record is never admitted: flex slots are F3-only.
+
+- In helper mode the bitset is NVFP4 ∧ T. Under the rule that set is empty at startup.
+- In adaptive mode it is NVFP4 ∧ RAM, a derived bitset that the directory owns and the commit
+  updates like the admission and mirror-domain bits (§17.2).
+- The per-codec admission counters, and with them the server profile's `codecs` counters and the
+  generator's consistency checks, keep their meaning.
+- Without a helper the pointer is null, and the admit kernel's work and outputs are those of
+  today.
+
+**Host.**
+
+- `TailDemand` gains `mapped_nvfp4` per round. `link_5090_bytes` adds 2,764,800 bytes for each
+  of them.
+- The `round-timing` line prints `mapped-nvfp4` per round.
+- `report_helper_routes` prints `T-NVFP4` (lifetime lookups of NVFP4 records outside P and H) and
+  `mapped-nvfp4`.
+- The route profile and the movement epochs gain `decode_mapped_nvfp4`.
+
+`TailDemand`'s comment and the expert-helper document's read-path text state the new domain: the
+F3 records of T in the admission counters, plus NVFP4 mapped reads counted apart.
+
+### 19.4 Checks and GPU plan
+
+**CPU.**
+
+- **The placement unit test.** Its independent planner gains the codec-first bank and covers:
+  - a budget below the NVFP4 complement;
+  - a full-coverage placement, which must not change;
+  - the two logged shapes, emulated from the CALIB counts at their fixed slots and budgets.
+- **The policy oracle's startup fixed point**, which must plan zero exchanges on the
+  rule's placement.
+- **`test_round_timing.cpp`**, for the link bytes with `mapped_nvfp4`.
+- **The admit Op test** gains the counter against a CPU oracle (exact). It runs under
+  compute-sanitizer memcheck and racecheck, because the kernel changed.
+- **`movement_replay.py`**, with the rule in its planner, against the C++ planner's mask dump.
+
+**GPU (≤ 1 h, after review).** Each step holds both GPU locks and runs after the host checks.
+
+1. **C12 K2 confirmation, about 10 minutes.**
+   - **Run.** `lanes-time` at the report's shape, static mode, on a build with Note B's counter
+     and the base placement.
+   - **Expect.** `mapped-nvfp4` of about 70 per round. The end-of-run route profile gives the
+     per-layer split by location and codec.
+2. **Tail-rule A/B, `lanes-time`, static mode.**
+   - **Arms.** Base placement against the rule (two builds of the same branch, the rule commit
+     off and on).
+   - **Cells.** C12 K2, C8 K3, C4 K5 and C1 K5, two alternating pairs per cell.
+   - **Judged by:**
+     - round time;
+     - 5090 and R9700 busy time;
+     - `mapped-nvfp4`, which must be 0 with the rule;
+     - the per-layer 5090 wait and R9700 idle.
+   - **Pass.** C12 K2 and C8 K3 faster by more than the pairs' spread, and C4 K5 and C1 K5 no
+     worse than 0.3%.
+3. **The helper Engine suite, in static and in adaptive mode**, before the merge.
