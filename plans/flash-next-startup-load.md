@@ -30,6 +30,11 @@ n-gram section of `qwen3.8-flash-next-plan.md`, and this file is removed.
      the 12 GiB KV RAM tier (§1).
 - **Projected ready time.** It falls from 26.2 s to about 15 s after S0–S5, and to about 13 s
   after S6–S8. With `--ngram-ram-capacity`, the tier adds about 3 s instead of 8.7 s (§4).
+- **The real cap is ZFS's sync-read queue** (alternatives review): `zfs_vdev_sync_read_max_active`
+  is 10 per drive, and at 8×16 MiB each 128K zio waits 8 ms in the sync queue but 0.36 ms on the
+  drive. Six concurrent requests fill that queue; raising the cap (a host setting, §3 host
+  options) would move the record pass's bound to the R9700 link (5.1 s), which makes S3
+  required rather than optional.
 - **Exactness is preserved.** Every record lands in the same place with the same bytes, and the
   helper's CPU-against-GPU per-record checksums are still verified. There is no new artifact
   format, no repacking and no host copy of a record bound for elsewhere.
@@ -304,6 +309,13 @@ no-compatibility policy allows. It is a separate task.
 
 ### Host-side options (no code; the user's choice)
 
+- **Sync-read queue depth (best seconds per risk; put to the user).** Raise
+  `zfs_vdev_sync_read_max_active` from 10 to 32 (`/sys/module/zfs/parameters`, then
+  `/etc/modprobe.d/zfs.conf`), test first with one 4 GB `dioread.py` probe. It is global to every
+  pool, including the HDD pools. Estimated −2.5 to −3.5 s on top of S1–S3: the pass becomes
+  R9700-bound (about 5.3–5.8 s) and the dense weights about 0.5 s. Note the userland/kmod
+  mismatch (tools 2.2.2, module 2.4.1): `zfs get direct` fails here for that reason, not because
+  Direct I/O is unsupported.
 - **Larger recordsize (recommended to test).** A dataset with recordsize 1M and compression off
   for the artifact may raise the per-drive rate above 3.3 GB/s at 25k IOPS. The bytes stay
   identical. It is unmeasured, because measuring needs a 56 GB write.
@@ -347,7 +359,72 @@ Implementation order:
 5. Measure.
 6. S6–S8 only where S0 still shows exposed time.
 
-## 5. Test plan
+## 5. Review resolutions (2026-11-24)
+
+Reviews: `out/sol/gpu-train/startup/review-load-correctness.md` (no blocking finding) and
+`review-load-alternatives.md`. Every finding is resolved in the design and the implementation:
+
+- **H1, one unit per range.** `artifact::StreamRange{FileRange, unit_bytes}`; each chunk carries
+  its range ordinal (`StreamChunk::range`), and the record source maps the ordinal to its codec.
+  A unit-1 range chunks on absolute multiples of the slot size (1 MiB-aligned file offsets for
+  the dense weights, so no ZFS record is read twice); a record range holds
+  floor((slot − 4095) / unit) units per chunk (M5), so the request always fits its slot. The
+  4096-byte alignment check stays on every request: with `zfs_dio_strict=0` a misaligned direct
+  read would silently go through the ARC.
+- **H2, HIP-borrowed slots on failure.** A throwing sink synchronizes the load stream and calls
+  `ExpertHelper::settle_upload()` (poisons the uploader and waits for its stream). The slot
+  completion waits for the CUDA event, then the HIP fence. The HIP registration of the slot block
+  lives in the uploader, which `place()` builds; a guard in the Program (`UploadRelease`) ends it
+  (joining the stream first) before the slots are freed, on success and on unwinds. A failed HIP
+  wait there terminates, as `~ExpertHelperUploader` already did. `src/artifact` stays CUDA-only.
+- **H3, S6 latch.** S6 is deferred (below), so no latch exists; the `kept()` validation stays
+  before the pass on the constructed store.
+- **M1, host coverage.** The Program ends construction with a host check that the headroom
+  remains once every Program region exists, and the n-gram scan's check counts the tail store
+  and slack it has yet to allocate.
+- **M2, join point.** `EngineProgram` joins the arenas before the Program (before `State`), so the
+  graph-memory measurement, the plans and `available_after_weights` see a settled device. The task
+  binds the device. `State::continuation_bytes(DflashExecution)` is static, and `State` checks
+  that it equals the image the bound objects pack.
+- **M3, placement policy.** Automatic fixed-slot counts may grow by a few records (the unused
+  registration margins of the two regions, about 8 MiB). This is placement policy, documented in
+  `qwen3.8-flash-next-plan.md`; the identity run and the timing A/B use explicit
+  `--expert-cache-bytes`.
+- **M4, 27B path.** `artifact::materialize` is shared: the 27B build compiles, the materialization
+  unit test now checks large multi-slot tensors (device and mapped host) byte for byte, and the
+  GPU plan adds a 27B real smoke.
+- **M5, worker binding.** Every consumer binds its device on the worker before CUDA calls.
+- **M6, oracle through the record source.** `test_artifact_direct_stream_real` streams through
+  `ExpertRecordSource::stream` and checks each record's SHA-256 against a sequential direct read
+  of its tensor, with indices from the codec map by rank.
+- **M7, S5.** S5 is helper-only (the primary-only path still scans at the end); the budget check
+  runs on the constructor thread before the scan starts; `load_resident` takes a stop token in both
+  phases and returns `std::nullopt` with no tier and its memory freed; the scan object is a
+  constructor local whose destruction stops and joins the thread before `table_` dies.
+- **L1, L2.** One contiguous 192 MiB pinned block (`PinnedReadBuffers::block()`), registered with
+  HIP once inside `place()` before its measurement. `upload_record` returns the CPU checksum, which
+  adaptive residency reuses.
+- **L3.** Consumes run on the reading worker; raise the worker count if the measured pass stays
+  above the disk bound.
+- **L5, L6.** S0 is ported by hand with an end offset per phase; the base is re-measured at
+  `e9e3baef5`.
+- **L8.** No TSan build exists in this tree; the race claims rest on the unit tests and review.
+
+**Implementation review** (`out/sol/gpu-train/startup/load-impl/review-impl.md`, no blocking
+finding): the helper upload test scoped its uploaders so one HIP registration of the source
+region exists at a time (H1); the end-of-construction host headroom check is kept on every
+Program by design (M1, the coverage the arena check at load start no longer gives); an arena
+failure surfaces at the join and an earlier error waits for the arena thread (M2, accepted); the
+helper's fence count follows the slot count (L3); the heartbeat test requires the stream to stop
+early (L4). An n-gram scan failure surfaces after the record pass (L1) and the static image size
+is checked for the constructed DFlash mode (L2); both accepted.
+
+**Deferred:** S6 (tail-store registration overlap; needs the H3 future and a moved `kept()` check,
+about 0.5 s), S7 (dense streaming during Program setup; needs the join before
+`ExpertHelper::place`, which copies `matrix_scales` from the dense arena, about 1 s) and S8
+(frontend overlap, about 0.3 s). They are measured with S0 on the implemented package first.
+
+## 6. Test plan
 
 **Review before GPU.** Run a read-only subagent correctness review of each package's diff, then
 fix its findings.
@@ -366,9 +443,9 @@ fix its findings.
 - `test_ngram_table`: the resident load gives the same admissions when started on a thread, and
   a stop request ends it.
 
-**Exact content (host-only, real artifact).** Extend `test_artifact_direct_stream_real`. The
-SHA-256 of the record bytes in index order, from the parallel reader, must equal the same digest
-computed by sequential `read_bytes`. This is an independent exact oracle.
+**Exact content (host-only, real artifact).** `test_artifact_direct_stream_real`: each record's
+SHA-256 from `ExpertRecordSource::stream` must equal the SHA-256 of the same record read
+sequentially with `read_bytes`, its index derived from the codec map by rank (M6).
 
 **Startup identity (real artifact, dual container, both GPU locks).** Base `e9e3baef5` against the
 candidate, with the production command plus explicit `--expert-cache-bytes`. That pins the
@@ -385,11 +462,13 @@ fixed-slot plan against S4's measured mapping. Both use the same route-profile i
 - `./scripts/run-unit-tests.sh --fast`.
 - `--real` helper-on: feeder, with-helper, dflash-program, dflash-engine and dflash-masks.
 - The helper-off suite as well, because the materializer and the primary-only record pass change.
+- A 27B real smoke (load plus a short greedy request), because the materializer is shared (M4).
 
 **Startup timing A/B.** Use `measure-startup.sh`, with the base `/build/serve-e9e3` against the
 candidate:
 
-- run 3+3 interleaved on port 8012, then 3+3 with `--ngram-ram-capacity 24576`;
+- run 3+3 interleaved on port 8012, then 3+3 with `--ngram-ram-capacity 24576`, both with the
+  same explicit `--expert-cache-bytes`, so placement is comparable (M3);
 - take both locks and check `free -g` and an idle GPU first;
 - budget about 30 min.
 
