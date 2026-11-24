@@ -455,15 +455,17 @@ struct ExpertHelper::Impl {
     // smaller bank leaves a larger tail to register. The reserve only grows, by a fraction of
     // the bank it takes, so the iteration ends quickly.
     [[nodiscard]] std::pair<ExpertHelperPlacement, std::size_t>
-    plan_with_registration(const LoadedModel& model, const ExpertSlotPlan& fixed) const {
+    plan_with_registration(const LoadedModel& model, const ExpertSlotPlan& fixed,
+                           std::size_t primary_flex_slots) const {
         const auto codecs        = codec_map(model.expert_records());
         std::size_t registration = 0;
         for (int iteration = 0; iteration < 32; ++iteration) {
             if (initial.free_bytes < registration + memory.reserve_bytes) { break; }
-            const std::size_t free          = std::min(initial.free_bytes - registration,
-                                                       bank_limit_bytes + memory.reserve_bytes);
-            ExpertHelperPlacement candidate = plan_expert_helper(
-                codecs, kExpertHelperCalibCounts, fixed.slots, free, memory.reserve_bytes);
+            const std::size_t free = std::min(initial.free_bytes - registration,
+                                              bank_limit_bytes + memory.reserve_bytes);
+            ExpertHelperPlacement candidate =
+                plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed.slots, free,
+                                   memory.reserve_bytes, primary_flex_slots);
             if (residency != ExpertResidencyMode::Adaptive) { return {std::move(candidate), 0}; }
             const std::size_t needed =
                 registration_bytes(candidate.tail_bytes[0] + candidate.tail_bytes[1]);
@@ -524,9 +526,9 @@ struct ExpertHelper::Impl {
                          : "");
     }
 
-    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
-                                             const ExpertSlotPlan& fixed) const {
-        return plan_with_registration(model, fixed).first;
+    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model, const ExpertSlotPlan& fixed,
+                                             std::size_t primary_flex_slots) const {
+        return plan_with_registration(model, fixed, primary_flex_slots).first;
     }
 
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
@@ -535,8 +537,9 @@ struct ExpertHelper::Impl {
         const auto max_t          = ExpertHelper::round_capacity(lanes, round_width);
         const auto prefill_tokens = cuda.prefill_tokens;
         const auto codecs         = codec_map(model.expert_records());
-        std::tie(placement, registration_reserve_bytes) = plan_with_registration(model, fixed);
-        primary                                         = fixed;
+        std::tie(placement, registration_reserve_bytes) =
+            plan_with_registration(model, fixed, primary_flex_slots);
+        primary                      = fixed;
         const std::size_t bank_bytes = placement.helper_bytes[0] + placement.helper_bytes[1];
         try {
             records.emplace(bank_bytes);
@@ -649,7 +652,7 @@ struct ExpertHelper::Impl {
             stderr,
             "expert-helper tiers P=%d/%d (%zu/%zu B, %llu routes) H=%d/%d (%zu/%zu B, %llu) "
             "T=%d/%d (%zu/%zu B, %llu) of %llu routes; fixed-slots=%d/%d flex-slots-F3=%zu "
-            "admit-F3=%d mirror-domain-F3=%d full-coverage=%d\n",
+            "admit-F3=%d mirror-domain-F3=%d full-coverage=%d bank-order=%s\n",
             placement.primary_counts[0], placement.primary_counts[1], placement.primary_bytes[0],
             placement.primary_bytes[1], static_cast<unsigned long long>(placement.primary_routes),
             placement.helper_counts[0], placement.helper_counts[1], placement.helper_bytes[0],
@@ -658,7 +661,8 @@ struct ExpertHelper::Impl {
             placement.tail_bytes[1], static_cast<unsigned long long>(placement.tail_routes),
             static_cast<unsigned long long>(placement.total_routes), primary.slots[0],
             primary.slots[1], primary_flex_slots, placement.admission_count, placement.mirror_count,
-            placement.full_coverage);
+            placement.full_coverage,
+            placement.bank_order == ExpertBankOrder::Nvfp4First ? "nvfp4-first" : "ratio");
         const auto toolchain = expert_helper_toolchain();
         std::fprintf(stderr,
                      "expert-helper HIP-clang=%.*s primary-flex-F3=%zu remaining-codecs=%d/%d\n",
@@ -682,8 +686,9 @@ ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, std::
                                    residency, cuda_stream)) {}
 
 ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
-                                         const ExpertSlotPlan& fixed_primary) const {
-    return impl_->plan(model, fixed_primary);
+                                         const ExpertSlotPlan& fixed_primary,
+                                         std::size_t primary_flex_slots) const {
+    return impl_->plan(model, fixed_primary, primary_flex_slots);
 }
 
 void ExpertHelper::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,

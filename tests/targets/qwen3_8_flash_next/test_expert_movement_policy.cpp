@@ -151,7 +151,8 @@ void check_fixed_point(std::mt19937& rng) {
         codecs[static_cast<std::size_t>(code)] =
             code % 9 == 0 ? MoeExpertCodec::Nvfp4G16 : MoeExpertCodec::F3G32;
     }
-    // The planner's rule: per codec, ranked by count with ties to the lower code: P then H.
+    // The planner's rule: per codec, ranked by count with ties to the lower code: P then H then
+    // RAM, except that the NVFP4-first bank order leaves no NVFP4 record in RAM.
     std::vector<ExpertLocation> locations(kRecords, ExpertLocation::Ram);
     for (int codec = 0; codec < 2; ++codec) {
         std::vector<std::int32_t> order;
@@ -164,10 +165,11 @@ void check_fixed_point(std::mt19937& rng) {
             return prior[static_cast<std::size_t>(a)] > prior[static_cast<std::size_t>(b)];
         });
         for (std::size_t rank = 0; rank < order.size(); ++rank) {
+            const std::size_t helper_end = codec == 0 ? order.size() : order.size() / 2;
             locations[static_cast<std::size_t>(order[rank])] =
-                rank < order.size() / 4   ? ExpertLocation::Primary
-                : rank < order.size() / 2 ? ExpertLocation::Helper
-                                          : ExpertLocation::Ram;
+                rank < order.size() / 4 ? ExpertLocation::Primary
+                : rank < helper_end     ? ExpertLocation::Helper
+                                        : ExpertLocation::Ram;
         }
     }
     const ExpertDirectory directory = make_directory(codecs, locations);

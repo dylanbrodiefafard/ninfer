@@ -86,7 +86,7 @@ void ExpertHelperPlacement::validate(std::span<const ops::MoeExpertCodec> codecs
 ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
                                          std::span<const std::uint64_t> counts,
                                          std::array<std::int32_t, 2> fixed, std::size_t free_bytes,
-                                         std::size_t reserve_bytes) {
+                                         std::size_t reserve_bytes, std::size_t flex_f3_slots) {
     if (codecs.size() != kEntries || counts.size() != kEntries || fixed[0] < 0 || fixed[1] < 0) {
         throw std::invalid_argument("expert helper placement requires [48,512] and nonnegative "
                                     "fixed capacity");
@@ -137,16 +137,54 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
             result.primary_slot[i] = next_slot[static_cast<std::size_t>(codecs[i])]++;
         }
     }
-    std::sort(complement.begin(), complement.end(), [&](std::size_t a, std::size_t b) {
-        const auto lhs = static_cast<unsigned __int128>(counts[a]) * record_bytes(codecs[b]);
-        const auto rhs = static_cast<unsigned __int128>(counts[b]) * record_bytes(codecs[a]);
-        return lhs != rhs ? lhs > rhs : a < b;
+    // The bank's admission order over the complement: count / record_bytes descending, ties to the
+    // lower index, and with Nvfp4First every NVFP4 record ahead of every F3 record.
+    const auto ordered = [&](ExpertBankOrder order) {
+        std::vector<std::size_t> sorted = complement;
+        std::sort(sorted.begin(), sorted.end(), [&](std::size_t a, std::size_t b) {
+            if (order == ExpertBankOrder::Nvfp4First && codecs[a] != codecs[b]) {
+                return codecs[a] == ops::MoeExpertCodec::Nvfp4G16;
+            }
+            const auto lhs = static_cast<unsigned __int128>(counts[a]) * record_bytes(codecs[b]);
+            const auto rhs = static_cast<unsigned __int128>(counts[b]) * record_bytes(codecs[a]);
+            return lhs != rhs ? lhs > rhs : a < b;
+        });
+        return sorted;
+    };
+    // The records the bank admits in `sorted` order: each whole record that still fits, continuing
+    // past one that does not.
+    const auto admitted = [&](const std::vector<std::size_t>& sorted) {
+        std::vector<bool> bank(kEntries, false);
+        std::size_t left = result.budget_bytes;
+        for (const auto i : sorted) {
+            const auto bytes = record_bytes(codecs[i]);
+            if (bytes <= left) {
+                left -= bytes;
+                bank[i] = true;
+            }
+        }
+        return bank;
+    };
+    // An NVFP4 record of T is read from mapped host memory on every lookup (flex slots are
+    // F3-only), while an F3 record of T is served from a flex slot once admitted. Nvfp4First trades
+    // the bank's coldest F3 records for the NVFP4 records the ratio order leaves in T, which pays
+    // only while the F3 tail it leaves fits the flex slots; otherwise the ratio order stands. When
+    // the ratio order leaves no NVFP4 record in T, both orders admit the same set.
+    std::vector<std::size_t> sorted = ordered(ExpertBankOrder::Nvfp4First);
+    std::vector<bool> bank          = admitted(sorted);
+    const auto f3_tail              = std::ranges::count_if(complement, [&](std::size_t i) {
+        return codecs[i] == ops::MoeExpertCodec::F3G32 && !bank[i];
     });
-    std::size_t left = result.budget_bytes;
-    for (const auto i : complement) {
+    result.bank_order               = ExpertBankOrder::Nvfp4First;
+    if (static_cast<std::size_t>(f3_tail) > flex_f3_slots) {
+        result.bank_order = ExpertBankOrder::Ratio;
+        sorted            = ordered(ExpertBankOrder::Ratio);
+        bank              = admitted(sorted);
+    }
+    for (const auto i : sorted) {
         const auto bytes = record_bytes(codecs[i]);
         const auto tag   = static_cast<std::size_t>(codecs[i]);
-        if (bytes > left) {
+        if (!bank[i]) {
             ++result.tail_counts[tag];
             result.tail_bytes[tag] += bytes;
             result.tail_routes += counts[i];
@@ -156,7 +194,6 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
             }
             continue;
         }
-        left -= bytes;
         result.local_eligibility[i / 32] &= ~(std::uint32_t{1} << (i % 32));
         if (codecs[i] == ops::MoeExpertCodec::F3G32) {
             result.mirror_mask[i / 32] |= std::uint32_t{1} << (i % 32);

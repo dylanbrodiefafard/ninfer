@@ -609,7 +609,10 @@ User decisions of 2026-11-23, which take precedence over §3, §7.6, §9 and §1
   decode-max 12 at small KV with a 620–633 MB reserve (33.48–33.51 GB banks), move about 36 of the
   coldest F3 records from the bank to the host tail, so their H, tail, mirror domain and warm set
   differ from the base and greedy helper output changes against base `9cb766cb0`; the placement
-  is still reproducible across restarts.
+  is still reproducible across restarts. These identities refer to a base with §19's
+  NVFP4-first bank order. Against an earlier base, a placement is identical exactly when that
+  base's tail held no NVFP4 record (every full-coverage placement). The production 1M-token KV
+  shape, whose earlier tail held 125 NVFP4 records, is not.
 - **D12.** Policy rates, thresholds, gates and costs are startup parameters
   (`ProgramOptions::expert_movement`; the main ones have CLI and serve flags), so serving evidence
   can retune them without a rebuild.
@@ -1128,3 +1131,643 @@ stderr and requires the retention lines of the RAM pool, the host store and the 
 - **Flex copies are not credited.** At full flex the hot H records are mostly mirrored already, but
   that changes when fill rises and the lent extents disappear. Blind durable moves are the robust
   choice when the x4 volume is not binding.
+
+## 18. Stage LW: per-layer criticality for P ↔ H exchanges
+
+**Status: parked (2026-11-24).** Nothing in §18 is built. It is rebuilt only if at least
+0.5 ms per round of per-layer imbalance remains at C12 K2 after §19 and import-overlap Step B,
+re-measured with per-layer lookups split by location and codec. The reviews
+(`out/sol/gpu-train/layer-balance/review-correctness.md`, `review-alternatives.md`) found:
+
+- **Cause.** The late-layer 5090 excess is most likely mapped reads of NVFP4 tail records:
+  - every NVFP4 T lookup is a mapped read with a helper, and round timing counts only the F3
+    tail;
+  - the C12 K2 bench has about 70 NVFP4 T lookups per round, 2.9–4.1 ms;
+  - §18 never moves those records (§18.7 leaves the RAM boundary to rate).
+- **Costs.** The measured resident marginal costs are about 1.4 µs per lookup on the 5090 and
+  3.9 µs on the R9700 (the stage-4a A/B), the reverse of §18.8's provisional 7.0 and 2.6. The
+  C8 lever is contradicted by the same A/B: moving about 1,000 lookups per round to the R9700
+  cost 1.8% at C8 K3.
+- **B1.** In split rounds `WR[0]` is the host gap between the two round graphs, not slack.
+- **H1.** The no-cycle argument fails: the up term uses the record's own flex share and the down
+  term the layer's mirror share. The `Φ2` potential exists only if `g_down = −g_up`.
+- **H2.** Lookups saturate at one per round, so routes, not lookups, are the unit of moved work.
+- **H3.** The budgets admit moves through the 11–16 µs wait floor.
+
+Evidence: `out/sol/gpu-train/layer-balance/report.md` (nsys per-layer windows and `lanes-time`
+per-layer sides at C12 K2 and C8 K3, base 4a build, helper and pipeline on). LW changes only the
+P ↔ H part of §17.4's policy in `adaptive` mode. `static` keeps its placement, kernels and outputs.
+
+### 18.1 Evidence and scope
+
+- At C12 K2 the round is R9700-bound in layers 2–36 (the 5090 waits 2.26 ms per round on the
+  R9700; R9700 idle 1.22 ms) and 5090-bound in layers 37–46 (local expert phase 377 µs against
+  137 µs; R9700 idle 2.64 ms; helper share of routes 0.68 against 0.84). The realistic gain of a
+  VRAM-neutral rebalance is 0.5–1.0 ms per round (2–3.5%).
+- At C8 K3 the 5090 is critical in almost every layer and the R9700 has 87–120 µs of idle per
+  layer. There is no early/late structure, but a VRAM-neutral shift of work to the R9700 is
+  available.
+- The global criticality gate (§17.4) is closed at C12 K2: the R9700's busy sum (21.4 ms) is below
+  the 5090's (27.2 ms), so no P ↔ H exchange runs where the per-layer imbalance is largest. The
+  per-layer structure cancels in the sums.
+- LW replaces that gate with a per-layer one and gives each P ↔ H pair a gain from per-layer
+  critical-path values. P ↔ RAM and H ↔ RAM keep §17.4 unchanged (§18.7).
+- Out of scope: mirrors and tail-flex copies. The device refill keeps its one scalar
+  `primary_weight`. LW credits flex copies only where it estimates where load lands (§18.4).
+  A per-layer mirror weight is a follow-up that G1 decides (§18.10).
+- LW is not stage 4b (§10). 4b balances routes of dual-resident records in every round; LW moves
+  sole durable copies at epoch boundaries and keeps `D_max = 0`.
+
+### 18.2 Exchange geometry and the capacity constraint
+
+- **Within a codec, across layers.** A record's code is `layer · 512 + expert`. §17.4 ranks each
+  codec over all 48 layers, and the zip pairs the hottest H record with the coldest P record of
+  the same codec, wherever their layers are. A P ↔ H exchange therefore moves `r` (H, layer `a`)
+  into `v`'s P slot and `v` (P, layer `b`) into `r`'s bank slot, with `a = b` or `a ≠ b`.
+- **What capacity allows.** P and H slots are record-sized addresses of one codec with no layer
+  (§17.2). The commit Op writes the record's own table entry, and the bank table is per record.
+  The invariants are therefore per codec: `|P_c|` and `|H_c|` stay constant through every exchange.
+  The count of P records in any one layer is not constrained and drifts; no per-layer floor
+  exists or is needed. A swap of a late P record with an early H record is exactly the report's
+  VRAM-neutral rebalance: layer `b` gains `v`'s work on the R9700, layer `a` gains `r`'s on the
+  5090, and the bank and the fixed pools keep their sizes.
+- **NVFP4 and F3.** The 1,583 NVFP4 records are the most-routed ones and are spread over the
+  layers, so both codecs can rebalance across layers. NVFP4 is mostly in P and pairs only with
+  NVFP4.
+- **The binding constraints** are per-codec pairing (one up for one down), the per-layer slack
+  budgets of §18.5 and the x4 queue's rate (§17.4). VRAM is never one of them.
+
+### 18.3 Signal: per-layer slack from `RoundSides`
+
+Each settled, valid helper round (`RoundSides`, both decode and verification) gives two
+per-layer quantities in microseconds. Each is a duration on one card's clock; no instants are
+compared across cards.
+
+- **5090 slack at layer l (the R9700 is critical):**
+  `W5[l] = cuda_wait[0][l] + cuda_wait[1][l]`, the 5090's acquire wait for layer l's helper
+  partials (ring 1 is zero in unsplit rounds). Moving helper work of layer l to the 5090 consumes
+  it.
+- **R9700 slack at layer l (the 5090 is critical):** `WR[l]`, the R9700's idle that the 5090's
+  work after layer l's helper programs causes. The program waiting for it is the next layer's
+  first program, `hip_wait[0][l+1]`. The report's tables show the lag-1 attribution: R9700 idle
+  at programs 38, 43, 44, 45 and 47 (479, 640, 473, 449, 561 µs) follows the expert phases of
+  layers 37, 42, 43, 44 and 46 (529, 631, 521, 503, 572 µs), and not those of the same layer.
+  - **Split rounds** (rows ≥ 5, width ≥ 3; C12 K2 and C8 K3): `WR[l] = hip_wait[0][l+1]`. The
+    R9700 runs B(l) while the 5090 finishes its local experts, joins A(l) and runs A's mixer,
+    router and publication of l+1. B(l) may run on until A(l+1)'s request arrives without
+    delaying anything, so the whole wait is usable slack for layer l's helper work.
+  - **Unsplit rounds** (C4 K5 and every round below the pipeline bounds):
+    `WR[l] = max(0, hip_wait[0][l+1] − post5[l])`. Here the 5090 joins program l before its mixer
+    chain, so the R9700 also idles through that chain (`post5[l]`), which no helper work of layer l
+    can overlap. `post5[l]` is a new per-layer `RoundSides` field, the 5090's duration from
+    `acquire_end[0][l]` to `publish_end[0][l+1]`, both of which are already stamped.
+  - **Layer 47:** `WR[47] = 0`. The R9700's idle after layer 47 runs into the round tail and the
+    next round's lead (drafter, LM head, host gap), and no layer can claim it. Layer 47 can show
+    only R9700 criticality.
+- **Classification per round:** layer l is R9700-critical if `W5[l] > ε` and `W5[l] ≥ WR[l]`,
+  5090-critical if `WR[l] > ε` and `WR[l] > W5[l]`, and balanced otherwise. The default
+  `ε = 25 µs` sits above the measured A+B poll floor of 11–15 µs ("both (no wait)" layers).
+- **Both `hip_busy` definitions.** The signal uses only waits. Base `hip_wait` is the import's wait
+  for its request (the chain is serial). On `flash-next-import-overlap` it is the part of that wait
+  after the previous program's chain segment ended, and zero for a hidden import. Both measure the
+  same thing: the time the R9700's chain idles for the 5090 at that program. Overlap's extra
+  R9700 headroom appears directly as more `hip_wait`. `hip_busy` changes meaning on that branch
+  (the serial chain, not import-to-import), and LW does not read it. Unsplit rounds are the same
+  on both branches, so `post5` is too. The global gate's busy sums are the only consumer whose
+  meaning shifts, and LW retires them (§18.5).
+
+### 18.4 Per-layer values and the pair gain
+
+**Model.** At each layer the window is set by the longer of the two chains. Moving one lookup of a
+record between the cards changes a chain by a marginal cost: `β_P` per lookup on the 5090 and
+`β_H` per lookup on the R9700 (µs per lookup on that card's chain, rate-dependent part only). The
+R9700's ~210 µs per-layer floor does not move with routes and is not in `β_H`. Within the slack
+of the receiving card:
+
+| Layer state | Move H → P (record goes to the 5090) | Move P → H (record goes to the R9700) |
+|---|---|---|
+| R9700-critical | saves `β_H` | costs `β_H` |
+| 5090-critical | costs `β_P` | saves `β_P` |
+| balanced | costs `β_P` | costs `β_H` |
+
+**Per-layer values.** Let `pR[l]` and `p5[l]` be the lookup-weighted fractions of recent rounds
+in which layer l is R9700-critical or 5090-critical (§18.6). The expected value per lookup is
+
+- `g_up[l]   = β_H · pR[l] − β_P · (1 − pR[l])` for a move into P at layer l;
+- `g_down[l] = β_P · p5[l] − β_H · (1 − p5[l])` for a move into H at layer l.
+
+These two values are LW's per-layer "weight". They are signed: in a 5090-critical layer, P is
+worth less than H for every record. A positive factor on the rate (`λ · w[l]` inside `rate_of`,
+the report's first sketch) cannot express that. With a positive factor, the hottest late P records
+stay in P however idle the R9700 is, and at C8 K3 no swap would shift work to the idle R9700.
+The values average over the round-shape mix, so one placement serves C12 and C8 rounds at their
+traffic shares.
+
+**Rates in lookups per round.** A lookup is one record's routed-set admission in one layer call.
+The second half of a split round admits the whole round, so a record has at most one lookup per
+layer per round. The policy converts its decayed count to a per-round rate:
+`ρ_r = λ_r · ln 2 · v̄ / half_life`, where `v̄` is the volume per decode round over recent epochs
+(the steady state of §17.4's decay is `λ ≈ c · half_life / (D · ln 2)` for an epoch count `c` and
+volume `D`).
+
+**Flex credit (the one departure from §17.9's "flex copies are not credited").** LW needs to
+know where load lands. §17.9's choice stays for the rank target.
+
+- An H record served from a mirror already runs on the 5090. A new device counter
+  `decode_flex_hits` (I64 [512,48], adaptive only) is incremented in the same admit kernel and the
+  same thread as `decode_route_counts`, when the routed record holds a flex slot. Its epoch
+  snapshot rides the existing D2H. Two fast-decayed arrays (half-life `h_c`, §18.6) give each
+  record's flex share `f_r = φ_r / λ'_r`.
+- With the default all-Primary side table, an H record's helper-served rate is
+  `ρ_r^H = ρ_r · (1 − f_r)`. A side table that runs mirrored routes on the R9700 counts flex hits
+  as helper-served.
+- A demoted P record may be mirrored back. Its expected R9700 load is `ρ_v^H = ρ_v · (1 − m[b])`,
+  where `m[b]` is layer b's mirror share of H lookups, `Σφ / Σλ'` over the layer's H records.
+
+**Pair gain.** For `r` (H, layer a) up and `v` (P, layer b) down:
+
+    U_r = ρ_r^H · g_up[a],   D_v = ρ_v^H · g_down[b],   G(r, v) = U_r + D_v   (µs per round).
+
+The zip sorts H by `U` descending and P by `D` descending, both per codec, without busy or
+guarded records. A flex-held H record (`ρ_r^H` = 0) is not an up candidate: promoting it moves no
+time and costs an x4 exchange. Pairs i are taken while
+
+    G ≥ (hysteresis − 1) · (ρ_r^H · β_P + ρ_v^H · β_H) + g_min
+
+The left side falls with i and the zip stops at the first failure, as in §17.4. The band
+requires a swap to save at least a quarter (default hysteresis 1.25) of the work it adds to the
+receiving cards, plus `g_min = 1 µs` per round, so that it pays for its x4 copies. In this mode
+`g_min` takes the place of `margin_lookups` for P ↔ H. Same-layer pairs
+in an R9700-critical layer reduce to §17.4's rate order (`G = β_H(ρ_r^H − ρ_v^H)`). In a
+5090-critical layer they reverse it (`G = β_P(ρ_v^H − ρ_r^H)`): a hot P record yields to a cold
+H record. This is the C8 lever.
+
+Candidates enter the x4 queue with gain `G`, beside H ↔ RAM's `(λ_r − λ_v)(cost_RAM − cost_H)`.
+Both are microseconds of modelled time, the former per round and the latter per lookup volume.
+LW therefore orders the x4 queue by kind first (H ↔ RAM, then P ↔ H), each by its own gain. Mapped
+reads remain the larger cost, and the two gains are not commensurable.
+
+### 18.5 Per-layer gate and slack budgets
+
+The global gate opened all P ↔ H pairs or none. LW's gate is per pair and per layer, and it
+replaces the global gate in this mode:
+
+- **Value gate.** A pair is a candidate only if `G` passes the band above. A move into a layer
+  where the receiving card is critical has a negative value term. It passes only when the other
+  layer's term outweighs it by the band.
+- **Slack budget.** A move that adds `x` lookups per round to a card at layer l shrinks that
+  layer's slack by `x · (β_P + β_H)`: one chain grows and the other shrinks. Per layer, the
+  budgets are
+
+      B5[l] = α · S5[l] − pend5[l] − infl5[l],   BR[l] = α · SR[l] − pendR[l] − inflR[l]
+
+  - `S5` and `SR` are fast EMAs of `W5` and `WR` (§18.6), and `α = 0.5`.
+  - `infl` holds the charges of P ↔ H exchanges that have started and not committed.
+  - `pend` holds the charges of committed exchanges that the slack EMA has not yet seen.
+
+  At commit a charge moves from `infl` to `pend`, and `pend` decays with the slack EMA's factor
+  every settled helper round. A committed step `L` shows up in the EMA as `S_old − L` blended in
+  at rate `1 − d^n`, so `S_ema − pend` equals the current slack under the linear model.
+- **Charging.** In gain order, a candidate charges `ρ_r^H (β_P + β_H)` to `B5[a]` and
+  `ρ_v^H (β_P + β_H)` to `BR[b]`. When `a = b`, only the net load per card is charged. The
+  candidate is accepted only if no budget it lowers goes negative. Otherwise it is skipped
+  (`budget_limited`) and the next candidate is tried. Claims and `epoch_exchanges` apply as in
+  §17.4.
+- **Start re-check.** A P ↔ H exchange whose budgets no longer admit its charge at its start
+  boundary (the slack EMA moved) is dropped, like a busy one. At its start its charge enters
+  `infl`.
+- **Global gate.** In LW mode it is not consulted. `note_round` stops summing busy time, so the
+  `hip_busy` redefinition on the overlap branch has no consumer left.
+
+### 18.6 Half-lives, hysteresis and oscillation
+
+Moving routes changes the signal that moved them. Four mechanisms keep the loop stable:
+
+1. **Values are slow and decay by volume.** `pR`, `p5`, `m` and the flex-share arrays decay by
+   lookup volume with half-life `h_c = guard_lookups` (default `half_life / 4` = 2^23 lookups,
+   about 1,500 rounds at C12 K2's ~5,500 lookups per round). Each round's indicator weighs its
+   lookup volume. The reasons:
+   - A moved record stays at least `guard` volume, so its value accrues over that horizon, and
+     the expectation should average the shape mix over the same horizon.
+   - `h_c` is 4× shorter than the count half-life, so the values follow a load-mix change before
+     the rates drift.
+   - Volume decay keeps an idle server's values, as for the counts.
+2. **Budgets are fast and corrected for lag.** `S5` and `SR` are per-round EMAs with half-life
+   32 rounds (half an epoch), with `pend` and `infl` (§18.5) removing what has not yet been seen.
+   The budget stops moves into a layer before its receiving card becomes critical, whatever the
+   slow values still say.
+3. **Built-in deadband.** Balanced rounds count against both directions. A move into P needs
+   `pR > β_P/(β_P + β_H)`, about 0.73 with the provisional βs, and a move into H needs
+   `p5 > β_H/(β_P + β_H)`, about 0.27. A layer brought to balance therefore stops attracting moves
+   in either direction. A layer near `ε` that flickers between classes averages into the band.
+4. **No cycles under fixed values.** `g_up[l] + g_down[l] = (β_P + β_H)(pR[l] + p5[l] − 1) ≤ 0`,
+   so a record's round trip never gains. In any sequence of exchanges that restores a placement,
+   each record makes whole round trips, and the gains sum to at most zero. Not every exchange in
+   it can pass the strictly positive band, so with fixed values and rates the plans cannot cycle.
+   When the values move, the guard stops a record from returning within `guard` volume, and the
+   band demands a real gain.
+
+The guard, the band and the budgets bound the residual loop: an overshoot flips a layer to the
+other class and drives reverse moves. G2's closed-loop replay (§18.9) measures it before any GPU
+time is spent.
+
+### 18.7 P ↔ RAM and H ↔ RAM
+
+They take no per-layer weight. Their gain is set by the 42 µs mapped read, an order of magnitude
+above the per-layer differentials (`β` a few µs). A mapped read is 5090 work in every layer.
+LW keeps the RAM boundary as a pure rate rank: `P ∪ H` holds the hottest `P_c + H_c` records per
+codec, and LW moves only the P/H split.
+
+Termination uses the lexicographic potential `(Φ1, Φ2)`, where `Φ1 = Σ_{P∪H} λ` and `Φ2` is
+minus the modelled P/H time. Every RAM exchange strictly raises `Φ1`, and P ↔ H leaves `Φ1`
+unchanged and strictly raises `Φ2`. A record that a RAM exchange places in the "wrong" card for
+its layer is corrected by a later P ↔ H pair.
+
+### 18.8 Parameters, code and telemetry
+
+| Parameter (`ProgramOptions::expert_movement`) | Default | Flag |
+|---|---|---|
+| `gate` (replaces `criticality_gate`): `off`, `global`, `layer` | `global` until G3 decides | `--expert-residency-gate off\|on\|layer` (`on` = `global`) |
+| `beta_primary_us`, `beta_helper_us` (per lookup) | 7.0, 2.6 (provisional, set by G2) | — |
+| `critical_wait_us` (ε) | 25 | — |
+| `slack_fraction` (α) | 0.5 | — |
+| `slack_half_life_rounds` | 32 | — |
+| `criticality_half_life_lookups` (`h_c`) | `guard_lookups` | — |
+| `gain_floor_us` (`g_min`) | 1.0 | — |
+
+The provisional βs are the report's per-route slopes (2.84 and 1.04 µs per route) times its ~2.5
+routes per lookup at C12 K2 (288 routes and ~114 lookups per layer-round). The unit mismatch
+between routes and lookups is one reason for G1.
+
+Code (all host code except one counter):
+
+- `round_timing.{h,cpp}`: `LayerTimes post5`, unsplit rounds only. Port it onto the overlap branch
+  at merge; its rules are unchanged there.
+- `expert_movement_policy.{h,cpp}`:
+  - a pure `LayerCriticality` (accumulates `RoundSides`; holds `pR`, `p5`, `S5`, `SR`, `pend`
+    and `infl`; `note_start`/`note_commit`);
+  - flex-share arrays in `observe`;
+  - `plan(directory, const LayerCriticality&)` with the signed zip, the band and the budgets.
+
+  `plan` stays pure; `off` and `global` produce exactly today's plans.
+- `expert_movement.cpp`: feed `LayerCriticality` from `note_round`; start re-check and charges in
+  `check_start`; charge transfer at the final commit (`v` into H) of a P ↔ H exchange.
+- `moe_expert_cache.cu` admit: optional `flex_hits` pointer (null outside adaptive mode, so
+  `static` runs the same kernel arguments as today).
+- Telemetry, per epoch in the `movement` object:
+  - per-layer `pR`, `p5`, `S5`, `SR`, `B5`, `BR` and `m`;
+  - P ↔ H exchanges in and out per layer;
+  - the epoch's lookups by served class per layer (from `decode_flex_hits`, exact);
+  - `budget_limited` and start drops.
+
+  The route profile gains `decode_flex_hits` per record.
+
+### 18.9 CPU checks and the replay
+
+1. **Policy oracle** (`test_expert_movement_policy.cpp`, exact). The independent naive planner
+   gains the `layer` gate: `U`, `D`, the zip and band, budgets with net same-layer charges, the
+   flex-held skip, claims and the queue order. Cases:
+   - all layers balanced, which plans no P ↔ H;
+   - C12-like (late 5090-critical, early R9700-critical), which plans only early-up/late-down
+     pairs with charges within budget;
+   - C8-like (5090-critical everywhere), with hot-P-down/cold-H-up pairs bounded by `BR`;
+   - `off` and `global`, which must equal the existing oracle;
+   - a property test: random fixed values, plan and apply repeatedly with the guard off; the
+     loop must terminate without revisiting a placement (§18.6, item 4).
+2. **`LayerCriticality` oracle** (exact). A naive recomputation over random `RoundSides`
+   sequences covers:
+   - the split and unsplit `WR` rules and layer 47;
+   - classification ties at `ε`;
+   - volume-weighted decay;
+   - the round EMA and the `pend`/`infl` transfer and decay;
+   - invalid and non-helper rounds, which are ignored.
+
+   `test_round_timing.cpp` gains `post5` for unsplit and split rounds, on both branches.
+3. **`movement_replay.py`:**
+   - `--gate layer` replays the planner exactly from the per-epoch layer telemetry of an adaptive
+     run (P ↔ H location agreement).
+   - `--layer-model FILE` runs a closed loop. The model is fitted from a `lanes-time`
+     `timing.json` and G1's per-layer served-class lookups, per layer
+     `5090 = c5[l] + β_P · local`, `R9700 = cR[l] + β_H · helper`, and the waits follow from the
+     model's windows. Each epoch applies the planned swaps to the per-layer loads and recomputes
+     the signal. Outputs per epoch:
+     - modelled Σ max;
+     - exchanges per layer;
+     - layer class flips;
+     - records moved back.
+
+     It chooses α, ε and the half-lives and checks for oscillation. It is a tuning aid, not a
+     prediction (D9): the speed claim comes from G3.
+
+### 18.10 GPU plan
+
+Before each GPU session: a read-only correctness review of the diff, its fixes, and the fast unit
+tests. Each session holds both GPU locks (`run-step.sh`) per step, checks host RAM and the
+host-side `nvidia-smi` first, states its estimate and stays within its budget.
+
+- **G1. Diagnostic, C12 K2, ~25 min including the HIP build.** Settles the report's open item.
+  - **Setup.** The report's `lanes-time` shape (4K prompts, 1M NVFP4 KV, helper and pipeline on,
+    teacher-forced). `--expert-residency adaptive` with `--expert-residency-gen5-rate 0
+    --expert-residency-x4-rate 0`, so the startup placement stays (the static placement within
+    the bank bound) while the counter and epochs run.
+  - **`lanes-time` changes.** The parity tool's `lanes-time` gains the residency flags and writes
+    the movement epochs.
+  - **Outputs.** Per layer, the decode lookups split into P, mirror, tail-flex, H and mapped; per
+    layer `W5`, `WR` and `post5`; β fitted per lookup (expert phase against local lookups,
+    R9700 busy against helper lookups).
+  - **Decision, if the late-layer local lookups are mostly P.** LW's lever applies.
+  - **Decision, if mostly mirror or tail-flex.** A demoted P record is likely mirrored back:
+    - LW still relieves the early R9700-bound layers (the P slots move there), but not the late
+      layers;
+    - the late-layer lever is a per-layer mirror value in the refill kernel (48 entries beside
+      `primary_weight`), which is then planned separately;
+    - G3 still runs, with that expectation stated.
+- **G2. Offline (CPU).** Fit β, then run the closed-loop replay at the C12 K2 and C8 K3 models to
+  set α, ε and the half-lives. Done when there is no layer class oscillation over 50 epochs and
+  the exchanges settle.
+- **G3. A/B, `lanes-time`, ~75 min.** Cut to one pair per cell if the first cell runs over.
+  - **Arms.** Movement on in both: `adaptive`, default movement parameters, `--expert-residency-gate
+    on` (global) against `layer`.
+  - **Cells.** C12 K2, C8 K3 and C4 K5 (C4 K5 is unsplit, which exercises the `post5` rule), two
+    alternating pairs per cell.
+  - **Rounds.** `--rounds 4000 --warmup 2500`. The warmup covers convergence: about 150–300 x4
+    exchanges at ≥ 3 boundaries each, inside the guard of ~1,500 rounds. A run is valid if its
+    measured window commits at most 5% of its warmup's P ↔ H exchanges.
+  - **Judged by** steady round time and the per-layer steady means from `timing.json`: `W5[l]`,
+    R9700 idle and the imbalance `Σ_{l=2..46} (W5[l] + WR[l])`, with layers 37–46 and 2–36
+    reported apart.
+  - **Decision:**
+    - **Pass:** `layer` becomes the default, and the global gate and its busy sums are removed.
+      Requires C12 K2 round time better by ≥ 0.3 ms (~1%) in both pairs, with the imbalance
+      lower, and C8 K3 and C4 K5 no worse than 0.3%.
+    - **Imbalance falls without a round-time gain:** the linear critical-path model is wrong.
+      Park with the data.
+    - **One cell regresses beyond 0.3%:** one retune of α and ε through G2, then one rerun of that
+      cell.
+- **G4. Helper Engine suite, ~30 min.** `./scripts/run-unit-tests.sh --real --with-helper` in
+  `adaptive` mode with `--expert-residency-gate layer` and §17.6 test 10's aggressive parameters,
+  plus `α = 1` and `ε = 0`, so cross-layer P ↔ H exchanges run throughout. The suite's
+  `HistoryReplay` criteria must hold. The executor's exchange kinds and fences are unchanged, so
+  §17.6 tests 3–9 are not rerun. The admit counter's new pointer runs under compute-sanitizer
+  memcheck in the commit-Op test's admit case.
+
+### 18.11 Build order and contract changes
+
+Each step is a set of commits on `flash-next-layer-weight`, from `qwen3.8-flash-next`.
+
+1. **Counter and telemetry.** `post5`, `decode_flex_hits`, the per-layer epoch telemetry and the
+   `lanes-time` residency flags. Then G1.
+2. **Policy.** `LayerCriticality`, the signed planner, the budgets, the start re-check and the
+   oracles; the replay extensions. Then G2.
+3. **G3, then G4.** After a pass, the follow-up commits remove `global`, the busy sums and
+   `criticality_margin`, and make `layer` the default. Merge once, with the decision recorded
+   here.
+
+Contract changes:
+
+- **The §17.8 sentence on adaptive exchanges** gains: "; 5090 ↔ helper exchanges also follow
+  per-layer critical-path waits of recent helper rounds and pair records across layers within a
+  codec".
+- **`docs/cli.md` and `docs/serving.md`** document the gate values.
+- **Prefill.** Prefill keeps splitting by the residency at its round's start. LW's moves change
+  prefill's per-layer split without a prefill signal, and decode comes first. The prefill effect
+  is reported from G3's runs, not gated.
+
+## 19. Codec-aware tail: NVFP4 records stay out of T
+
+With a helper, flex slots are F3-only, so every lookup of an NVFP4 record in T is a mapped read of
+2,764,800 bytes inside the expert kernel (42–58 µs). An F3 record in T is a flex hit almost
+always: the bench measures 0.53 misses in 481 lookups per round, and production's hit rate is
+0.99908. §19 changes the startup planner so that the bank takes the NVFP4 records that the ratio
+order leaves in T, and reports their mapped reads. Both modes use the planner. Helper-off
+execution is unchanged. Reviews: `out/sol/gpu-train/layer-balance/review-tail-correctness.md` and
+`review-tail-alternatives.md`.
+
+### 19.1 Measurements (host only)
+
+The planner is restated in Python (`plan_expert_helper`: per-codec P by count, H by
+`count / bytes` under the bank budget) and reproduces the logged tiers exactly at both shapes:
+
+- bench C12 K2: P 513/5749, H 975/15378, T 95/1866 (NVFP4/F3), bank budget at the 33.40 GB bound;
+- production 1M KV: P 475/5324, H 983/15293, T 125/2376, budget 33,254,860,800 bytes.
+
+Inputs are the compiled CALIB counts, the artifact codec map and the production route profile
+`residency-3a/inputs/route-profile-prod-20261123-full.json` (441,282 rounds). Lookups per round:
+
+| | NVFP4 T records | NVFP4 T lookups / round | F3 T lookups / round |
+|---|---|---|---|
+| bench placement, bench traffic (`base-K2-C12.log`: T − T-F3 = 8,411 over 120 rounds) | 95 | **≈ 70** | ≈ 481 |
+| production placement, production traffic (serve log: T − T-F3 = 1,320,502) | 125 | **2.99** | 15.6 |
+| production placement, production profile (emulated) | 125 | 2.99 | 15.6 |
+| bench placement, production profile (emulated) | 95 | 1.85 | 10.3 |
+
+- **Where they are.** At the bench placement there are 3.8 NVFP4 T records per layer in layers
+  37–46, against 1.6 in layers 2–36. At the production placement the figures are 4.4 against
+  2.2.
+- **What production traffic does with them.** Production traffic routes only 0.74 of its 2.99
+  NVFP4 T lookups per round to layers 37–46, so the late concentration of mapped reads is a
+  bench-traffic effect. A per-record bench profile, from the confirmation run (§19.4), settles
+  the per-layer split of the bench.
+- **Cause: drift from CALIB.** The NVFP4 T records are cold under CALIB. At the bench placement
+  the hottest has 1,802 counts and the median 812, against 63,824 for the coldest F3 P record and
+  1,314 for the coldest F3 H record. The bench routes to them heavily. The NVFP4 records are the
+  study's 1,583 most-routed experts, so they are hot in general, and the production CALIB
+  undercounts some of them.
+- **Consequence for the rule.** A count-based rule, "no NVFP4 record in T while a colder F3
+  record holds a P slot", is already satisfied by every current placement and would change
+  nothing. The same holds for a `count / bytes` comparison with H. The rule therefore has to be
+  by codec.
+
+### 19.2 The placement rule (implemented)
+
+**Rule.** `plan_expert_helper` admits the complement of P into the bank in the NVFP4-first order:
+
+- every NVFP4 record ahead of every F3 record;
+- within a codec, the existing `count / record_bytes` order, ties to the lower index;
+- each whole record that still fits, continuing past one that does not.
+
+That order stands while the F3 records it leaves in T number at most the 5090's F3 flex slots at
+startup (`primary_flex_slots`, the same count `place` reports). Otherwise the bank keeps the
+ratio order over both codecs. The `expert-helper tiers` line names the order (`bank-order=`).
+
+P is unchanged: the same fixed slots, the same 11% NVFP4 split, the per-codec count top.
+
+**Why the flex bound (review L2).** A bank smaller than the NVFP4 complement (at most 4.38 GB at
+the production P) would fill with NVFP4 records of CALIB count 800–1,800. It would leave F3
+records with up to about 60k counts in a T far larger than the flex pool, where most of them
+would be mapped reads. The rule's premise is that an F3 record of T is a flex hit, and that
+holds only while the F3 tail fits the flex slots, so the planner applies the rule only then.
+
+- **The bound is the startup flex count.** KV can later borrow flex extents, but the same is true
+  of today's tail. Both production and bench shapes have 5,376 F3 flex slots, against an F3 tail
+  of 1,998 (bench) or 2,550 (production) under the rule.
+- **The test case at the boundary.** The placement test covers an F3 tail exactly at the bound
+  (NVFP4-first) and one slot below it (ratio). It also covers a 2 GiB bank, which takes the
+  ratio order.
+
+**Exact identity condition (review L1).** The NVFP4-first order admits exactly the ratio order's
+set whenever the ratio order leaves no NVFP4 record in T. In that case every NVFP4 record of the
+complement fits under either order. Every later F3 record also fits or fails in the same
+sequence, because an F3 failure ends all later F3 fits.
+
+- **Placements that are unchanged:** every placement whose pre-§19 tail held no NVFP4 record,
+  full coverage included. §17.6 test 4 is therefore unaffected.
+- **Placements that change:**
+  - **Bench C12 K2:** 95 NVFP4 records go T → H, and the 132 coldest F3 H records go to T (CALIB
+    1,314–1,426). The tiers become P 513/5749, H 1070/15246, T 0/1998.
+  - **Production 1M KV:** 125 NVFP4 records go T → H and 174 F3 records go H → T (CALIB
+    1,773–1,920). The tiers become P 475/5324, H 1108/15119, T 0/2550.
+
+**Why the bank, not P.**
+
+- P's split is the tuned 11% rule. Converting F3 P slots would remove hot F3 local hits.
+- The bank keeps its byte budget and gives up its coldest F3 records, which the flex slots cache
+  in T.
+- Per lookup:
+
+  | Record | Card | Cost |
+  |---|---|---|
+  | NVFP4 in T | 5090, mapped read | 42–58 µs |
+  | NVFP4 in H | R9700 | about 5 µs |
+  | F3 in T, flex hit | 5090 | about 1.4 µs |
+
+  The NVFP4 R9700 cost is 1.385 × the bytes of an F3 record at the stage-4a F3 marginal of 3.9
+  µs, and is unmeasured (review M3). The ratio is at least 8 in every case, while the CALIB counts
+  that decide the ratio order differ by less than 1.4×.
+- An NVFP4 record left in T whose traffic drifts up has no cache path at all. The bench shows the
+  price: 2.9–4.1 ms per round.
+
+**What else changes (review M2).**
+
+- **Flex demand and idle-KV eviction.** The admission domain (F3 ∧ T) grows by the displaced
+  records: 132 (bench), 174 (production).
+  - Flex demand, the admittable F3 records beyond the fixed F3 slots, drives idle-KV eviction. It
+    grows by about 264 MB (bench) and 347 MB (production).
+  - Idle retention at the production 1M-KV shape is therefore evicted to RAM somewhat sooner.
+- **Mirror displacement.** The mirror domain (F3 ∧ H) shrinks by the same records.
+  - The displaced records compete for flex slots as tail records. A tail record's weight is 10 at
+    one active request, falling to 1 at eight or more; a mirror always weighs 1.
+  - At C1–C4 they can displace mirrors up to 10× hotter by count. At C12 the bench flex pool holds
+    the whole F3 tail and about 3,200 mirrors, so they displace about 132 mirrors.
+- **Host tail.** It grows by 0.9 MB (bench) and 1.8 MB (production); the tail-mapping fixed point
+  covers it.
+- **VRAM.** No change on either card: the 5090's P and the R9700 bank byte budget are the same.
+
+**Expected effect.**
+
+- **Bench C12 K2:** 70 mapped reads per round leave the 5090, 2.9–4.1 ms of 5090 busy time. The
+  R9700 gains about 0.35 ms (70 lookups at about 5 µs).
+  - The added NVFP4 H records concentrate in layers 37–46: 3.8 per layer against 1.6 elsewhere.
+  - The per-layer join is synchronous, so in a layer where the R9700 becomes the critical side the
+    increment adds to round time directly.
+  - The A/B therefore reports the per-layer 5090 wait for layers 37–46.
+- **Production:** 2.99 mapped reads per round, about 0.13–0.17 ms of 5090 busy time.
+  - The R9700 takes about +4 µs per round net: +2.99 NVFP4 lookups and −1.77 F3 lookups.
+  - Mirror effects come on top.
+  - Round time gains less at C1–C4, where the R9700 is critical.
+- **The main value is robustness.** A traffic regime that moves onto these records costs 3–4 ms
+  per round today, and about 0.1–0.35 ms on the R9700 with the rule.
+
+**Outputs.** Record bytes, kernels and arithmetic are unchanged. The rule changes which card
+computes the moved records' routes:
+
+- NVFP4 records that the 5090 read from mapped memory now run on the R9700, which returns its
+  FP32 partial rounded to BF16;
+- the displaced F3 records now run on the 5090 (flex hits or mapped reads).
+
+Helper-on greedy output can therefore change against base `119b7db95` wherever the placement
+changes, within the existing helper rounding contract. Helper-on reference outputs at those
+placements need re-baselining. Helper-off output is unchanged. D11 states the identity condition.
+
+**Adaptive mode keeps the rule.**
+
+- Every exchange stays within a codec and conserves each location's per-codec count (§17.2).
+  Under the rule NVFP4's durable RAM count is zero and stays zero, and no NVFP4 P ↔ RAM or H ↔ RAM
+  pair can form.
+- The only NVFP4 records in RAM are P ↔ H exchanges' transients in the slack chunk between commits
+  (§17.3). There are 8 NVFP4 slack slots, an exchange needs 2, and `x4_in_flight = 1`.
+- **The startup fixed point (§17.4) holds.**
+  - For NVFP4, the per-codec rank target puts the count top in P and the rest in H, which is the
+    planned placement.
+  - For F3, H remains a count prefix of the complement.
+  - The policy oracle's fixed-point case and the replay's fixed-point case cover the shape.
+- `movement_replay.py` restates the rule (its `plan` takes `--startup-flex-slots`).
+  `placement_census.py` on `flash-next-residency-3a` must take the same change before its next use.
+
+### 19.3 Telemetry of mapped NVFP4 reads (host only)
+
+There is no device change. `decode_route_counts` already counts every routed record whatever its
+location, so the host derives the mapped NVFP4 reads.
+
+- **The report.** `report_helper_routes` prints `T-NVFP4-mapped`, the lifetime decode lookups of
+  NVFP4 records in RAM (T). Each of them is a mapped read. They are the `T − T-F3` that the line
+  already implied.
+- **Epochs.** Each movement epoch's `Mapped` class (§17.4) includes these reads, and the route
+  profile's per-record `decode_lookups` gives their per-layer split.
+- **Per-round round timing.** It still counts only the F3 admission domain (`TailDemand`), so its
+  `5090-link-MB` excludes mapped NVFP4 reads.
+  - Under the rule that count is zero at startup and transient in adaptive mode.
+  - A per-round device counter (taken from the full routed set before eligibility filtering,
+    with a single writer) is not worth an admit-kernel change.
+
+### 19.4 Checks and GPU plan
+
+**CPU** (done with the implementation):
+
+- `ninfer_flash_next_helper_placement_test`. Its independent model gains both bank orders and
+  the flex bound, and covers:
+  - the L1 property on every case;
+  - the boundary at and one below the NVFP4-first F3 tail;
+  - a 2 GiB bank.
+- `ninfer_flash_next_expert_movement_policy_test`, whose fixed-point case now has no NVFP4 RAM
+  record.
+- `test_movement_replay.py`: planner cases for both orders and a fixed-point case of the
+  NVFP4-first placement.
+
+**GPU** (≤ 1 h, after the code review; both GPU locks; host checks first). The confirmation run
+needs no new build: the base log already gives 8,411 NVFP4 T lookups, and a per-record route
+profile from the run gives the per-layer split.
+
+1. **Static-mode `lanes-time` A/B.**
+   - **Arms.** Base `119b7db95` against this branch.
+   - **Cells.** C12 K2, C8 K3, C4 K5 and C1 K5, two alternating pairs per cell.
+   - **Reported per cell:**
+     - round time;
+     - 5090 and R9700 busy time;
+     - the per-layer 5090 wait for layers 37–46 and the R9700 idle;
+     - `T-NVFP4-mapped`, `mirror-hits` and `resident-mirrors`;
+     - with the route profile, the per-layer lookups by location and codec.
+   - **Pass.** C12 K2 and C8 K3 faster by more than the spread of their pairs, and C4 K5 and C1 K5
+     no worse than 0.3%.
+2. **One prefill cell** (review L3): a 16K-token prefill, base against the rule, reporting prefill
+   time. Prefill also moves NVFP4 work to the R9700 and F3 work to the 5090.
+3. **The helper Engine suite**, in static and in adaptive mode, before the merge.
+
+**Results (2026-11-24, both GPUs).**
+
+- **Setup.** Static-mode `lanes-time`, 4K prompts, 1M-token NVFP4 KV, helper and pipeline on,
+  120 rounds with 20 warmup. Base `119b7db95` against `239a70872`, two alternating pairs per
+  cell.
+- **Reading the table.** Round times are steady means. Mapped NVFP4 reads are per round, from
+  `T − T-F3`.
+
+| Cell | Round ms, base → rule | Mapped NVFP4 reads / round | 5090 busy ms | R9700 busy ms | Mirror hits / round (resident) |
+|---|---|---|---|---|---|
+| C12 K2 | 28.75 → 25.70 (**−10.6%**) | 70.1 → 0 | 26.37 → 20.86 | 21.01 → 21.77 | 827 → 787 (3211 → 3078) |
+| C8 K3 | 20.55 → 20.12 (**−2.1%**) | 9.1 → 0 | 20.01 → 19.51 | 13.09 → 13.25 | 999 → 965 (3675 → 3568) |
+| C4 K5 | 19.44 → 19.35 (−0.5%) | 18.4 → 0 | 15.42 → 14.20 | 9.21 → 9.29 | 850 → 840 (4252 → 4171) |
+| C1 K5 | 10.41 → 10.40 (0.0%) | 0.7 → 0 | 9.66 → 9.63 | 2.92 → 2.93 | 357 → 361 (4851 → 4813) |
+
+- **Each pair agrees within 0.04 ms.**
+- **Layers 37–46 at C12 K2.**
+  - R9700 idle following those layers falls from 2.88 to 0.05 ms per round.
+  - The 5090's wait in them rises from 0.11 to 0.76 ms; the R9700 becomes critical there, as
+    review M3 expected.
+  - The 5090's wait in layers 2–36 rises from 2.05 to 3.67 ms.
+  - The net is still −3.06 ms per round.
+- **A 16,384-token prefill** (bench mode, one lane, two pairs): 8,305/8,325 against 8,310/8,338
+  tokens per second, neutral.
+- **The helper Engine suite** (`--with-helper`, and `--with-helper --adaptive`) passes.
+
+With the 5090's mapped NVFP4 reads gone, the C12 K2 per-layer balance that §18 started from no
+longer exists in that form: the late layers are now R9700-bound as well. §18 stays parked.
