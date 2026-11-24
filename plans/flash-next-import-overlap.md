@@ -87,6 +87,21 @@ is unchanged; no version bump.
   - `import_packet` and `store_partial` have `.private_segment_fixed_size: 0`;
   - the import's batch issues every `global_load_b128` before its first `s_wait_loadcnt`.
 
+**Result** (`out/sol/gpu-train/import-overlap/ab-a`, fixed-work `lanes-time`, greedy, 4K
+prompts, helper on, base `119b7db95`, order base/256/128/128/256/base, means of two runs):
+
+| cell | base replay | 256 threads | 128 threads |
+|---|---|---|---|
+| C1 K5 | 10.367 ms | 10.273 ms (−0.9%; 5090 wait −0.10 ms) | 10.289 ms |
+| C4 K5 | 19.411 ms | 19.378 ms (−0.17%) | 19.384 ms |
+| C12 K2 | 28.594 ms | 28.545 ms (−0.17%) | 28.582 ms |
+
+The 256-thread shape is no slower anywhere and fastest everywhere, so Step A keeps it
+(22 VGPRs, no private segment). The C4 gain is smaller than estimated: the link, not the
+dependent loads, bounds the payload there. Whether the fork needs 128-thread CTAs for
+co-residency is decided in Step B by `import_hidden`; a 128-thread instantiation would then serve
+the split graphs only.
+
 ## 4. Step B: the forked import branch
 
 ### 4.1 Topology

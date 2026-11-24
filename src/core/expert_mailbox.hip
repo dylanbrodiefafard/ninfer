@@ -76,39 +76,57 @@ __device__ bool aborted(const ExpertWireLines& view, std::uint64_t sequence) {
     return (host_abort == sequence) | own_fatal | peer_fatal;
 }
 
-constexpr std::uint32_t kCopyThreads = 256;
+// A native vector of one 16-byte copy unit. HIP's uint4 is a union-based struct that the
+// compiler does not promote out of a local array, so a batch of them lives in scratch, and each
+// mapped load then waits for itself before its scratch store; a batch of native vectors stays in
+// VGPRs and its loads are in flight together.
+using CopyUnit = std::uint32_t __attribute__((ext_vector_type(4)));
 
-// One CTA of kCopyThreads copies `units` uint4 units: thread i owns units i + k * kCopyThreads.
-// Every batch issues its kBatch loads before any of their stores, so a latency-bound mapped
-// source keeps kBatch x 4 KiB in flight per CTA instead of the 4 KiB of a load-store loop.
-template <std::uint32_t kBatch>
-__device__ void copy_units(uint4* __restrict__ destination, const uint4* __restrict__ source,
-                           std::uint32_t units) {
-    for (std::uint32_t base = threadIdx.x; base < units; base += kBatch * kCopyThreads) {
-        uint4 staged[kBatch]{};
+// One CTA of kThreads threads, launched with exactly kThreads, copies `units` 16-byte units:
+// thread i owns units i + k * kThreads. Every batch issues its kBatch loads before any of its
+// stores, so a latency-bound mapped source keeps kBatch x 16 x kThreads bytes in flight per CTA.
+// Loads past the end read the last unit (units > 0 inside the loop), and their stores are
+// predicated off. Bases are 16-byte aligned.
+template <std::uint32_t kThreads, std::uint32_t kBatch>
+__device__ void copy_units(CopyUnit* __restrict__ destination,
+                           const CopyUnit* __restrict__ source, std::uint32_t units) {
+    for (std::uint32_t base = threadIdx.x; base < units; base += kBatch * kThreads) {
+        CopyUnit staged[kBatch];
 #pragma unroll
         for (std::uint32_t k = 0; k < kBatch; ++k) {
-            const auto i = base + k * kCopyThreads;
-            if (i < units) { staged[k] = source[i]; }
+            const auto i = base + k * kThreads;
+            staged[k]    = source[i < units ? i : units - 1];
         }
 #pragma unroll
         for (std::uint32_t k = 0; k < kBatch; ++k) {
-            const auto i = base + k * kCopyThreads;
+            const auto i = base + k * kThreads;
             if (i < units) { destination[i] = staged[k]; }
         }
     }
 }
 
-// Copies whole 5120-byte activation or response rows: bases are 16-byte aligned, `bytes` is a
-// multiple of 16 and at most 96 * 5120.
+// Copies whole 5120-byte activation or response rows with a CTA of kThreads threads: bases are
+// 16-byte aligned, `bytes` is a multiple of 16 and at most 96 * 5120, so 32-bit unit indices
+// cannot overflow.
+template <std::uint32_t kThreads, std::uint32_t kBatch>
 __device__ void copy_rows(void* destination, const void* source, std::uint32_t bytes) {
     static_assert(kExpertActivationBytes % 16 == 0 && kExpertDecodeResultBytes % 16 == 0);
-    copy_units<16>(static_cast<uint4*>(destination), static_cast<const uint4*>(source), bytes / 16);
+    copy_units<kThreads, kBatch>(static_cast<CopyUnit*>(destination),
+                                 static_cast<const CopyUnit*>(source), bytes / 16);
 }
 
-// Compact tokens whose activation rows one import CTA copies below kExpertMailboxDmaTokens:
-// 4 x 5120 bytes are 1280 uint4 units, five per thread, all in flight together.
-constexpr std::uint32_t kImportTokens = 4;
+// Compact tokens whose activation rows one import CTA copies below kExpertMailboxDmaTokens, and
+// the CTA's threads: 4 x 5120 bytes are 1280 units, all loaded in one batch of kImportBatch per
+// thread.
+constexpr std::uint32_t kImportTokens  = 4;
+constexpr std::uint32_t kImportThreads = 256;
+constexpr std::uint32_t kImportBatch =
+    kImportTokens * kExpertActivationBytes / 16 / kImportThreads;
+static_assert(kImportBatch * kImportThreads * 16 == kImportTokens * kExpertActivationBytes);
+
+// store_partial's single CTA: up to 96 response rows in batches of 16 units per thread.
+constexpr std::uint32_t kStoreThreads = 256;
+constexpr std::uint32_t kStoreBatch   = 16;
 
 // Import CTAs of a T-token graph: one from kExpertMailboxDmaTokens on (request DMA of all T rows
 // follows the kernel), otherwise one per kImportTokens compact-token columns of capacity T plus
@@ -122,7 +140,7 @@ constexpr std::uint32_t kRoutePlaneBytes = kExpertMetadataBytes / 2;
 static_assert(kRoutePlaneBytes == 40 && kRoutePlaneBytes % 8 == 0);
 // The mapped import's widest plane, (kExpertMailboxDmaTokens - 1) x 40 bytes, is at most one
 // uint4 unit per thread of the route-plane CTA.
-static_assert((kExpertMailboxDmaTokens - 1) * kRoutePlaneBytes / 16 <= kCopyThreads);
+static_assert((kExpertMailboxDmaTokens - 1) * kRoutePlaneBytes / 16 <= kImportThreads);
 
 // The route-plane CTA's copy of compact tokens [0, n), n < kExpertMailboxDmaTokens: thread i
 // loads unit i of both planes before storing either, so the two planes cost one mapped round
@@ -281,14 +299,14 @@ __device__ std::uint32_t observe_request(const ExpertMailboxView& view, std::uin
     }
 }
 
-// Grid import_blocks(tokens), block kCopyThreads. The leader of CTA b acquires request `layer`
+// Grid import_blocks(tokens), block kImportThreads. The leader of CTA b acquires request `layer`
 // itself (CTA 0 as the failure writer and response stager, the others as observers), and a
 // shared count and barrier transfer that acquisition to the CTA's payload readers. Below
 // kExpertMailboxDmaTokens, CTA b of the first ceil(T / 4) copies the activation rows of compact
 // tokens [4 b, min(4 b + 4, N)), and the last CTA copies the ID and weight planes, so neither
 // plane waits behind a CTA's activation rows; from there on the request DMA follows the kernel.
 // No mapped payload access on SKIP/error.
-__global__ void __launch_bounds__(kCopyThreads)
+__global__ void __launch_bounds__(kImportThreads)
     import_packet(ExpertMailboxView view, std::uint32_t layer, std::byte* x, void* ids,
                   void* weights, std::uint32_t* count, std::uint64_t* publication,
                   std::uint32_t tokens, std::uint64_t deadline_ticks) {
@@ -304,22 +322,24 @@ __global__ void __launch_bounds__(kCopyThreads)
     if (first < n) {
         const auto offset = static_cast<std::size_t>(first) * kExpertActivationBytes;
         const std::uint32_t rows = n - first < kImportTokens ? n - first : kImportTokens;
-        copy_rows(x + offset, static_cast<const std::byte*>(view.slots[layer].activations) + offset,
-                  rows * kExpertActivationBytes);
+        copy_rows<kImportThreads, kImportBatch>(
+            x + offset, static_cast<const std::byte*>(view.slots[layer].activations) + offset,
+            rows * kExpertActivationBytes);
     }
     if (blockIdx.x == gridDim.x - 1) {
         copy_route_planes(ids, weights, view.slots[layer].ids, view.slots[layer].weights, n);
     }
 }
 
-// One 256-thread CTA writes rows [0, *count) of a VRAM partial into the slot's response payload
-// through the HIP alias with plain stores and then publishes the response as the helper Op's
-// completion signal does (startup qualification): the barrier orders every thread's stores before
-// the leader's system-scope release store of *publication into the response word.
-__global__ void __launch_bounds__(kCopyThreads)
+// One CTA of kStoreThreads writes rows [0, *count) of a VRAM partial into the slot's response
+// payload through the HIP alias with plain stores and then publishes the response as the helper
+// Op's completion signal does (startup qualification): the barrier orders every thread's stores
+// before the leader's system-scope release store of *publication into the response word.
+__global__ void __launch_bounds__(kStoreThreads)
     store_partial(ExpertMailboxView view, std::uint32_t layer, const void* partial,
                   const std::uint32_t* count, const std::uint64_t* publication) {
-    copy_rows(view.slots[layer].partial, partial, *count * kExpertDecodeResultBytes);
+    copy_rows<kStoreThreads, kStoreBatch>(view.slots[layer].partial, partial,
+                                          *count * kExpertDecodeResultBytes);
     __syncthreads();
     if (threadIdx.x == 0) {
         __hip_atomic_store(&view.slots[layer].response->word, *publication, __ATOMIC_RELEASE,
@@ -467,7 +487,7 @@ void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void
     check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device), "wall clock rate");
     if (khz <= 0) { throw HipError("expert helper has no constant wall clock"); }
     const auto ticks = static_cast<std::uint64_t>(khz) * (kExpertLayerDeadlineNs / 1'000'000);
-    import_packet<<<import_blocks(tokens), kCopyThreads, 0,
+    import_packet<<<import_blocks(tokens), kImportThreads, 0,
                     static_cast<hipStream_t>(stream.get())>>>(view, layer, static_cast<std::byte*>(x),
                                                               ids, weights, count, publication,
                                                               tokens, ticks);
@@ -503,7 +523,7 @@ void expert_mailbox_hip_store_partial(ExpertMailboxView view, std::uint32_t laye
                                       const HipStream& stream) {
     stream.bind();
     validate(layer, tokens, view);
-    store_partial<<<1, kCopyThreads, 0, static_cast<hipStream_t>(stream.get())>>>(
+    store_partial<<<1, kStoreThreads, 0, static_cast<hipStream_t>(stream.get())>>>(
         view, layer, partial, count, publication);
     check(hipGetLastError(), "partial store launch");
 }

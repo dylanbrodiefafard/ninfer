@@ -357,7 +357,10 @@ Rounds above 48 columns (K ≥ 4 ceilings) run the Op's grouped route with the B
 takes no completion signal; a one-thread publish kernel queued after it writes back the device L2
 and release-stores the same sequence. For a packet of fewer than 48 columns, the import kernel
 copies populated request prefixes through the mapped aliases with one CTA per four columns,
-each copying up to four compact tokens' activation rows, plus one CTA that copies the ID and
+each copying up to four compact tokens' activation rows in one batch of loads held in vector
+registers (a native 16-byte vector type: HIP's union-based `uint4` array was placed in scratch,
+which made every mapped load wait for itself; fixed-work `lanes-time`, two alternating runs:
+C1 K5 −0.9%, C4 K5 −0.2%, C12 K2 −0.2%), plus one CTA that copies the ID and
 weight planes with both planes' loads issued together, so the planes cost one mapped round trip
 in parallel with the activation rows instead of two serialized round trips after one CTA's rows
 (fixed-work `lanes-time`, two alternating pairs: R9700 busy −0.17 to −0.42 ms/round; rounds
