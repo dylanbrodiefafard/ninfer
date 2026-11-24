@@ -1742,3 +1742,32 @@ profile from the run gives the per-layer split.
 2. **One prefill cell** (review L3): a 16K-token prefill, base against the rule, reporting prefill
    time. Prefill also moves NVFP4 work to the R9700 and F3 work to the 5090.
 3. **The helper Engine suite**, in static and in adaptive mode, before the merge.
+
+**Results (2026-11-24, both GPUs).**
+
+- **Setup.** Static-mode `lanes-time`, 4K prompts, 1M-token NVFP4 KV, helper and pipeline on,
+  120 rounds with 20 warmup. Base `119b7db95` against `239a70872`, two alternating pairs per
+  cell.
+- **Reading the table.** Round times are steady means. Mapped NVFP4 reads are per round, from
+  `T − T-F3`.
+
+| Cell | Round ms, base → rule | Mapped NVFP4 reads / round | 5090 busy ms | R9700 busy ms | Mirror hits / round (resident) |
+|---|---|---|---|---|---|
+| C12 K2 | 28.75 → 25.70 (**−10.6%**) | 70.1 → 0 | 26.37 → 20.86 | 21.01 → 21.77 | 827 → 787 (3211 → 3078) |
+| C8 K3 | 20.55 → 20.12 (**−2.1%**) | 9.1 → 0 | 20.01 → 19.51 | 13.09 → 13.25 | 999 → 965 (3675 → 3568) |
+| C4 K5 | 19.44 → 19.35 (−0.5%) | 18.4 → 0 | 15.42 → 14.20 | 9.21 → 9.29 | 850 → 840 (4252 → 4171) |
+| C1 K5 | 10.41 → 10.40 (0.0%) | 0.7 → 0 | 9.66 → 9.63 | 2.92 → 2.93 | 357 → 361 (4851 → 4813) |
+
+- **Each pair agrees within 0.04 ms.**
+- **Layers 37–46 at C12 K2.**
+  - R9700 idle following those layers falls from 2.88 to 0.05 ms per round.
+  - The 5090's wait in them rises from 0.11 to 0.76 ms; the R9700 becomes critical there, as
+    review M3 expected.
+  - The 5090's wait in layers 2–36 rises from 2.05 to 3.67 ms.
+  - The net is still −3.06 ms per round.
+- **A 16,384-token prefill** (bench mode, one lane, two pairs): 8,305/8,325 against 8,310/8,338
+  tokens per second, neutral.
+- **The helper Engine suite** (`--with-helper`, and `--with-helper --adaptive`) passes.
+
+With the 5090's mapped NVFP4 reads gone, the C12 K2 per-layer balance that §18 started from no
+longer exists in that form: the late layers are now R9700-bound as well. §18 stays parked.
