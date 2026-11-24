@@ -9,6 +9,7 @@
 
 #include "core/device.h"
 #include "core/host_memory.h"
+#include "core/startup_phase.h"
 #include "artifact/reader.h"
 #include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
@@ -24,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -143,21 +145,6 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     return options.kv_ram_capacity_bytes == 0 ? 2U : 3U;
 }
 
-// Registers `bytes` of pinned host memory for `region`, whose GPU mapping the Program's expert
-// cache plan left host_registration_device_bytes(bytes) of device memory for. Throws
-// StartupMemoryError when the registration took more, before any later CUDA allocation can fail.
-[[nodiscard]] HostPinnedArena register_planned_host(std::size_t bytes, std::string_view region) {
-    std::size_t free_before_bytes = 0;
-    std::size_t free_after_bytes  = 0;
-    std::size_t total_bytes       = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_before_bytes, &total_bytes));
-    HostPinnedArena arena(bytes);
-    CUDA_CHECK(cudaMemGetInfo(&free_after_bytes, &total_bytes));
-    check_host_registration(region, bytes, free_before_bytes, free_after_bytes,
-                            host_registration_device_bytes(bytes));
-    return arena;
-}
-
 [[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
     out.ngram_table                                 = options.ngram_table_path;
@@ -195,12 +182,10 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
         out.kv_capacity_tokens = options.kv_capacity.explicit_tokens;
     }
-    out.checkpoint_images_per_lane = checkpoint_images_per_lane(options);
-    out.kv_ram_tier_bytes          = options.kv_ram_capacity_bytes;
-    out.speculative                = options.speculative;
-    out.kv_format                  = qsa_kv_format(options.kv_cache);
-    out.forward.max_chunk_tokens   = static_cast<std::int32_t>(options.prefill_chunk);
-    out.forward.select_budget      = qsa_select_budget(options.qsa_select_budget);
+    out.speculative              = options.speculative;
+    out.kv_format                = qsa_kv_format(options.kv_cache);
+    out.forward.max_chunk_tokens = static_cast<std::int32_t>(options.prefill_chunk);
+    out.forward.select_budget    = qsa_select_budget(options.qsa_select_budget);
     if (options.expert_prefill_activation) {
         out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
     }
@@ -219,11 +204,13 @@ public:
         CudaEvent event{cudaEventDisableTiming};
     };
 
-    Impl(const LoadedModel& model, const EngineOptions& options, DeviceContext& context)
+    Impl(const LoadedModel& model, const EngineOptions& options, DeviceContext& context,
+         std::future<EngineProgram::HostArenas> arenas)
         : device(context), capacity(options.max_context), kv_cache(options.kv_cache),
           weights_bytes(model.materialization_stats().device_capacity_bytes),
           program_options(make_program_options(options)),
-          image_slots(program_options.checkpoint_images_per_lane),
+          image_slots(checkpoint_images_per_lane(options)),
+          host(timed_startup_phase("host-arenas-wait", [&] { return arenas.get(); })),
           program(model, program_options, context),
           idle_lanes(std::chrono::seconds(resolve_kv_idle_timeout(
               options.kv_idle_timeout, options.kv_ram_capacity_bytes, Package::model_id))),
@@ -251,39 +238,21 @@ public:
                       << " tokens, flex region " << program.extents().extents() << " extents\n";
         }
         const std::size_t image_bytes = program.state().continuation_bytes();
-        const std::size_t slab_bytes =
-            std::size_t{image_slots} * options.max_concurrency * image_bytes;
-        // Program-owned host regions (helper mailboxes, the tail store and any n-gram resident
-        // tier) are already resident here and therefore already outside the budget; only future
-        // checkpoint/RAM allocations enter host_bytes.
-        const std::uint64_t host_bytes = slab_bytes + options.kv_ram_capacity_bytes;
-        if (const HostMemoryBudget budget = host_memory_budget();
-            host_bytes + kHostMemoryHeadroomBytes > budget.bytes()) {
-            constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
-            throw std::runtime_error(
-                "Flash-Next checkpoint and RAM arenas of " + std::to_string(host_bytes / kMiB) +
-                " MiB must leave " + std::to_string(kHostMemoryHeadroomBytes / kMiB) +
-                " MiB of the " + std::to_string(budget.bytes() / kMiB) +
-                " MiB of host memory available (MemAvailable " +
-                std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
-                (budget.cgroup_headroom_bytes
-                     ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
-                     : std::string("unlimited")) +
-                ")");
+        // start_host_arenas sized the slab from the static image size before the State existed.
+        if (host.checkpoint_slab == nullptr ||
+            host.checkpoint_slab->capacity() !=
+                std::size_t{image_slots} * options.max_concurrency * image_bytes ||
+            (host.kv_ram != nullptr) != (options.kv_ram_capacity_bytes != 0)) {
+            throw std::logic_error("Flash-Next host arenas differ from the Program's state");
         }
-        // The Program's expert cache plan left the mappings of both regions; the disk tier's page
-        // staging and the tiers' streams come out of its runtime headroom.
-        checkpoint_slab = std::make_unique<HostPinnedArena>(
-            register_planned_host(slab_bytes, "the checkpoint slab"));
         for (std::uint32_t lane = 0; lane < options.max_concurrency; ++lane) {
             bind_images(records.at(lane), lane);
         }
         suspended.reserve(kMaximumConcurrency);
         system_prompt_limit = options.kv_ram_system_prompts;
-        if (options.kv_ram_capacity_bytes != 0) {
-            ram = std::make_unique<tier::KVRamCache>(
-                register_planned_host(options.kv_ram_capacity_bytes, "the KV RAM tier"),
-                system_prompt_limit);
+        if (host.kv_ram) {
+            ram = std::make_unique<tier::KVRamCache>(std::move(*host.kv_ram), system_prompt_limit);
+            host.kv_ram.reset();
         }
         if (options.kv_disk_capacity_bytes != 0) {
             const artifact::Reader reader(options.artifact_path);
@@ -411,7 +380,7 @@ public:
 
     void bind_images(LaneRecord& entry, std::uint32_t lane) {
         const auto count     = program.state().continuation_bytes();
-        auto* base           = static_cast<std::byte*>(checkpoint_slab->base()) +
+        auto* base           = static_cast<std::byte*>(host.checkpoint_slab->base()) +
                                std::size_t{image_slots} * lane * count;
         entry.rewrite_image  = base;
         entry.rollback_image = base + count;
@@ -947,7 +916,8 @@ public:
     const ProgramOptions program_options;
     const std::uint32_t image_slots;
     // Outlives Program, whose Forward destructor drains any copy queued before a request failed.
-    std::unique_ptr<HostPinnedArena> checkpoint_slab;
+    // The KV RAM arena moves into ram once the Program exists.
+    EngineProgram::HostArenas host;
     Program program;
     std::unique_ptr<tier::KVRamCache> ram;
     std::unique_ptr<tier::KVDiskCache> disk;
@@ -997,9 +967,40 @@ static_assert(static_cast<std::uint32_t>(kTopLogprobs) == kMaximumTopLogprobs);
 static_assert(static_cast<std::uint32_t>(kMaxLanes) == kMaximumConcurrency);
 static_assert(static_cast<std::size_t>(kTokenDomain) == qwen3_6::kTokenDomain);
 
+std::future<EngineProgram::HostArenas>
+EngineProgram::start_host_arenas(const EngineOptions& options, const DeviceContext& device) {
+    const DflashExecution dflash   = options.speculative.backend == SpeculativeBackend::DFlash
+                                         ? DflashExecution::Enabled
+                                         : DflashExecution::Disabled;
+    const std::size_t slab_bytes   = std::size_t{checkpoint_images_per_lane(options)} *
+                                     options.max_concurrency * State::continuation_bytes(dflash);
+    const std::size_t ram_bytes    = options.kv_ram_capacity_bytes;
+    const std::uint64_t host_bytes = std::uint64_t{slab_bytes} + ram_bytes;
+    if (const HostMemoryBudget budget = host_memory_budget();
+        host_bytes > budget.bytes() || kHostMemoryHeadroomBytes > budget.bytes() - host_bytes) {
+        constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
+        throw std::runtime_error(
+            "Flash-Next checkpoint and RAM arenas of " + std::to_string(host_bytes / kMiB) +
+            " MiB must leave " + std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of the " +
+            std::to_string(budget.bytes() / kMiB) + " MiB of host memory available (MemAvailable " +
+            std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
+            (budget.cgroup_headroom_bytes
+                 ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
+                 : std::string("unlimited")) +
+            ")");
+    }
+    return std::async(std::launch::async, [&device, slab_bytes, ram_bytes] {
+        device.bind_to_current_thread();
+        HostArenas arenas;
+        arenas.checkpoint_slab = std::make_unique<HostPinnedArena>(slab_bytes);
+        if (ram_bytes != 0) { arenas.kv_ram = std::make_unique<HostPinnedArena>(ram_bytes); }
+        return arenas;
+    });
+}
+
 EngineProgram::EngineProgram(const LoadedModel& model, const EngineOptions& options,
-                             DeviceContext& device)
-    : impl_(std::make_unique<Impl>(model, options, device)) {}
+                             DeviceContext& device, std::future<HostArenas> arenas)
+    : impl_(std::make_unique<Impl>(model, options, device, std::move(arenas))) {}
 
 EngineProgram::~EngineProgram() = default;
 
@@ -1916,7 +1917,7 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
         };
     }
 #endif
-    out.checkpoint_image_host_bytes = impl_->checkpoint_slab->capacity();
+    out.checkpoint_image_host_bytes = impl_->host.checkpoint_slab->capacity();
     return out;
 }
 

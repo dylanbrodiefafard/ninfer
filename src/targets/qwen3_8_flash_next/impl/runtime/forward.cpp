@@ -3,6 +3,7 @@
 
 #include "core/device.h"
 #include "core/layout.h"
+#include "core/startup_phase.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/bf16_projection.h"
@@ -628,8 +629,12 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         graph_memory_.free_after_bytes = graph_memory_.free_before_bytes;
     }
 #endif
-    if (options_.logits == LogitColumns::Last) { capture_decode_graphs(); }
-    if (drafter_ != nullptr) { capture_spec_graphs(); }
+    if (options_.logits == LogitColumns::Last) {
+        timed_startup_phase("decode-graph-capture", [&] { capture_decode_graphs(); });
+    }
+    if (drafter_ != nullptr) {
+        timed_startup_phase("speculative-graph-capture", [&] { capture_spec_graphs(); });
+    }
     feature_columns_ = 0;
     // Bound last, once nothing in the constructor can throw: the destructor, which unbinds, runs
     // only for a constructed Forward.

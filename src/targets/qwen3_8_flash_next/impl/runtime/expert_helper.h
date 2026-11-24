@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -142,9 +143,13 @@ public:
                                              const ExpertSlotPlan& fixed_primary,
                                              std::size_t primary_flex_slots) const;
     // Called once, after capture and before uploading any records. With adaptive residency the
-    // x4 copy stream exists even without mirrors.
+    // x4 copy stream exists even without mirrors. upload_source is the host region every
+    // upload_record span lies in (the record pass's read slots, upload_fences of them): it is
+    // registered with HIP here, before the helper's memory is measured, and stays registered until
+    // finish_upload or release_upload, so it must outlive both.
     void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-               std::size_t primary_flex_slots);
+               std::size_t primary_flex_slots, std::span<std::byte> upload_source,
+               std::size_t upload_fences);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
@@ -187,13 +192,23 @@ public:
     // The split this Program's policy selects for a round of `rows` rows of `width` columns.
     [[nodiscard]] HelperRoundSplit round_split(std::int32_t rows,
                                                std::int32_t width) const noexcept;
-    // Startup record upload. upload_record queues the record with layer-major index
-    // `layer * 512 + expert` of the helper's bank (std::logic_error unless the placement gives it
-    // to the helper); the span is copied before the call returns, and calls are thread-safe.
-    // finish_upload joins the transfers and verifies every record against its CPU checksum, once
-    // every helper-owned record was queued.
-    void upload_record(std::int32_t index, std::span<const std::byte> bytes);
+    // Startup record upload (ExpertHelperUploader). upload_record queues the DMA of the record with
+    // layer-major index `layer * 512 + expert` into the helper's bank (std::logic_error unless the
+    // placement gives it to the helper) straight from `bytes`, which must lie in place()'s
+    // upload_source, and returns its CPU checksum; calls are thread-safe. The span stays borrowed
+    // until a fence recorded after the call has completed: upload_fence(key) records fence `key`
+    // (< upload_fences) after every queued copy and returns the wait for it. settle_upload, for a
+    // failure path, poisons the upload and waits until no borrowed span is read. finish_upload
+    // joins the transfers, verifies every record against its CPU checksum once every helper-owned
+    // record was queued, and ends the source's registration. release_upload ends an unfinished
+    // upload: it waits for the transfers and ends the registration. A failed wait in settle_upload
+    // or release_upload terminates, since the borrowed memory could otherwise be freed under the
+    // DMA.
+    std::uint64_t upload_record(std::int32_t index, std::span<const std::byte> bytes);
+    [[nodiscard]] std::function<void()> upload_fence(std::size_t key);
+    void settle_upload() noexcept;
     void finish_upload();
+    void release_upload() noexcept;
     // Mirror readback: begin queues the D2H of the F3 record in the bank slot at bank_address (an
     // address bank_addresses or the residency directory names; std::logic_error for an address
     // outside the bank) on the helper's x4 copy stream into one 1,996,800-byte host buffer pinned

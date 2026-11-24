@@ -315,7 +315,8 @@ const std::uint8_t* NgramTable::resident_record(std::int64_t row) const noexcept
     return resident_records_.data() + slot * kNgramRecordBytes;
 }
 
-NgramResidency NgramTable::load_resident(std::uint64_t capacity_bytes) {
+std::optional<NgramResidency> NgramTable::load_resident(std::uint64_t capacity_bytes,
+                                                        const std::stop_token& stop) {
     if (!resident_bits_.empty()) {
         throw std::logic_error("ngram table: the resident tier is already loaded");
     }
@@ -379,7 +380,7 @@ NgramResidency NgramTable::load_resident(std::uint64_t capacity_bytes) {
     };
     run_threads([&](std::size_t t) {
         std::uint8_t* page = buffers[t].get();
-        for (auto k = static_cast<std::int64_t>(t); k < sample_pages;
+        for (auto k = static_cast<std::int64_t>(t); k < sample_pages && !stop.stop_requested();
              k += static_cast<std::int64_t>(kScanThreads)) {
             const std::int64_t body_page = k * kSampleStridePages;
             read_page(file_.get(), page, kNgramPageBytes + body_page * kNgramPageBytes);
@@ -390,6 +391,7 @@ NgramResidency NgramTable::load_resident(std::uint64_t capacity_bytes) {
             }
         }
     });
+    if (stop.stop_requested()) { return std::nullopt; }
     std::array<std::uint32_t, 2> thresholds{};
     const std::array<std::int64_t, 2> quotas{bigram_quota, trigram_quota};
     const std::array<std::int64_t, 2> class_rows{bigram_rows, trigram_rows};
@@ -436,7 +438,8 @@ NgramResidency NgramTable::load_resident(std::uint64_t capacity_bytes) {
                        (row - first_row) % kNgramRowsPerPage * kNgramRecordBytes;
             };
             std::array<std::int64_t, 2> candidates{};
-            bool readable = !failed.load(std::memory_order_relaxed);
+            // A stop request reads nothing more; each chunk still takes its turn.
+            bool readable = !failed.load(std::memory_order_relaxed) && !stop.stop_requested();
             if (readable) {
                 try {
                     read_exact(file_.get(), buffer,
@@ -487,13 +490,14 @@ NgramResidency NgramTable::load_resident(std::uint64_t capacity_bytes) {
         }
         if (error) { std::rethrow_exception(error); }
     });
+    if (stop.stop_requested()) { return std::nullopt; }
     resident_bits_    = std::move(bits);
     resident_ranks_   = std::move(ranks);
     resident_records_ = std::move(records);
-    return {.bigram_rows       = bigram_quota - remaining[0],
-            .trigram_rows      = trigram_quota - remaining[1],
-            .bigram_threshold  = thresholds[0],
-            .trigram_threshold = thresholds[1]};
+    return NgramResidency{.bigram_rows       = bigram_quota - remaining[0],
+                          .trigram_rows      = trigram_quota - remaining[1],
+                          .bigram_threshold  = thresholds[0],
+                          .trigram_threshold = thresholds[1]};
 }
 
 const std::uint8_t* NgramTable::cache_lookup(std::int64_t row) const {

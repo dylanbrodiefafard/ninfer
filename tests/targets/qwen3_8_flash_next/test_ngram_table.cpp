@@ -25,6 +25,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -521,7 +522,7 @@ int check_resident(const SyntheticTable& synthetic) {
         // The full capacity makes every row resident: correct bytes and no page read.
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
         const std::uint64_t limit          = table.resident_capacity_limit();
-        const fn::NgramResidency residency = table.load_resident(limit);
+        const fn::NgramResidency residency = table.load_resident(limit).value();
         failures += check_admission(table, synthetic, limit, residency, "full tier");
         if (residency.bigram_threshold != 0 || residency.trigram_threshold != 0) {
             std::cerr << "full tier: thresholds are not 0\n";
@@ -550,7 +551,7 @@ int check_resident(const SyntheticTable& synthetic) {
         const std::uint64_t capacity       = index + static_cast<std::uint64_t>(synthetic.rows) *
                                                          percent / 100 * fn::kNgramRecordBytes;
         const std::string label            = "tier " + std::to_string(percent) + "%";
-        const fn::NgramResidency residency = table.load_resident(capacity);
+        const fn::NgramResidency residency = table.load_resident(capacity).value();
         failures += check_admission(table, synthetic, capacity, residency, label, 0.1);
         // Selection is a function of the file and the capacity alone.
         fn::NgramTable again({.path = synthetic.path, .cache_rows = 64, .io_threads = 2});
@@ -576,13 +577,32 @@ int check_resident(const SyntheticTable& synthetic) {
         // One slot: the bigram share rounds to nothing (threshold 0x8000), one trigram row.
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
         const std::uint64_t capacity       = table.resident_index_bytes() + fn::kNgramRecordBytes;
-        const fn::NgramResidency residency = table.load_resident(capacity);
+        const fn::NgramResidency residency = table.load_resident(capacity).value();
         failures += check_admission(table, synthetic, capacity, residency, "one slot");
         if (residency.bigram_threshold != 0x8000 || residency.bigram_rows != 0 ||
             residency.trigram_rows != 1) {
             std::cerr << "one slot: expected no bigram and one trigram row\n";
             ++failures;
         }
+    }
+    {
+        // A stop request ends the load with no tier and leaves the table usable; a later load
+        // selects the same rows as an uninterrupted one.
+        fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
+        std::stop_source stop;
+        stop.request_stop();
+        if (table.load_resident(table.resident_capacity_limit(), stop.get_token()) ||
+            table.resident(0)) {
+            std::cerr << "a stopped resident load loaded a tier\n";
+            ++failures;
+        }
+        LruModel model(64, table);
+        failures += gather_round(table, tokens, synthetic.constants, model,
+                                 fn::NgramReplay::Immediate, "after stopped resident load");
+        const fn::NgramResidency residency =
+            table.load_resident(table.resident_capacity_limit()).value();
+        failures += check_admission(table, synthetic, table.resident_capacity_limit(), residency,
+                                    "after stop");
     }
     {
         // Sizes outside [index + one record, limit] are rejected without loading a tier.

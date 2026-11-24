@@ -73,9 +73,11 @@ struct ExpertRecords {
 struct ProgramOptions {
     std::filesystem::path ngram_table;
     // Host RAM (records plus index) of the table's scale-ranked resident tier
-    // (NgramTable::load_resident), loaded at the end of construction once every other host region
-    // is allocated or planned; 0 for none. Construction throws std::runtime_error unless this,
-    // the caller's later regions below and kHostMemoryHeadroomBytes fit the host memory budget.
+    // (NgramTable::load_resident); 0 for none. With an expert helper the tier is scanned on its own
+    // thread during the routed-record pass, otherwise at the end of construction. Construction
+    // throws std::runtime_error unless the tier, the Program's host regions not yet allocated when
+    // the scan starts and kHostMemoryHeadroomBytes fit the host memory budget. The caller's host
+    // regions are allocated before the Program.
     std::uint64_t ngram_ram_capacity_bytes = 0;
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
@@ -103,18 +105,12 @@ struct ProgramOptions {
     // records (rounded down to 256 bytes); 0 disables streaming. In [0, 1].
     double expert_window_layers = 1.0;
     // Expert-cache fixed slot bytes. Auto subtracts kDeviceReserveBytes after planning the
-    // primary-only Forward, or kHelperCudaHeadroomBytes after uploading the helper Forward's
-    // graphs, and in both cases the planned mappings of the host memory registered after the
-    // pools (the caller's below and, with the helper, the tail store's). An explicit helper budget
-    // must fit beside the same reserve. Flex slots over idle QSA extents come on top.
+    // primary-only Forward, or kHelperCudaHeadroomBytes and the planned mapping of the tail store
+    // (registered after the pools) after uploading the helper Forward's graphs. Host memory the
+    // caller registers must be registered before construction, so its mappings are already
+    // outside the measured free bytes. An explicit helper budget must fit beside the same
+    // reserve. Flex slots over idle QSA extents come on top.
     std::optional<std::size_t> expert_cache_bytes;
-    // Pinned host memory the caller registers with CUDA after construction and keeps registered
-    // while the Program runs, one HostPinnedArena per region: EngineProgram's checkpoint slab of
-    // checkpoint_images_per_lane continuation images per lane (State::continuation_bytes() each)
-    // and its KV RAM tier of kv_ram_tier_bytes (0: none). The expert cache leaves the device
-    // memory their GPU mappings take (host_registration_device_bytes of each region).
-    std::uint32_t checkpoint_images_per_lane = 0;
-    std::size_t kv_ram_tier_bytes            = 0;
     // Optional calibration routing count per expert, layer-major [48,512], for the cache's warm
     // start (ExpertResidency).
     std::span<const std::uint64_t> calib_counts;
@@ -421,9 +417,6 @@ private:
     // Every write adds a snapshot file to the start's directory. Forced writes serve startup and
     // destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
-    // Checks options.ngram_ram_capacity_bytes against the host memory budget and loads the
-    // n-gram resident tier (ProgramOptions::ngram_ram_capacity_bytes).
-    void load_ngram_residency(const ProgramOptions& options);
     void log_settled_round(std::span<const std::int32_t> counts,
                            std::span<const std::uint64_t> request_ids) noexcept;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

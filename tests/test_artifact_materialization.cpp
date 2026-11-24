@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -83,6 +84,52 @@ ninfer::test::artifact_fixture::TemporaryArtifact write_parallel_fixture() {
             {"objects", std::move(objects)},
         },
         "parallel-materialization");
+}
+
+// Tensors larger than one read slot, at 256-aligned but not 4096-aligned offsets, packed with
+// gaps below one block so they share streamed spans, plus one far tensor in its own span. Their
+// bytes are position-dependent, so a chunk delivered to the wrong place cannot match.
+constexpr std::array<std::uint64_t, 6> kLargeOffsets = {256,      11534592, 23069696,
+                                                        34604800, 46139904, 80000000};
+constexpr std::uint64_t kLargeElements               = 5767168; // 11 MiB of BF16
+
+std::byte large_pattern(std::uint64_t payload_offset) {
+    return static_cast<std::byte>((payload_offset * 2654435761U) >> 13);
+}
+
+ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture() {
+    using Json   = ninfer::test::artifact_fixture::Json;
+    Json objects = Json::array();
+    for (std::size_t i = 0; i < kLargeOffsets.size(); ++i) {
+        objects.push_back({
+            {"name", "weights/large-" + std::to_string(i)},
+            {"kind", "tensor"},
+            {"shape", {kLargeElements}},
+            {"format", "BF16"},
+            {"layout", "contiguous-le-v1"},
+            {"offset", kLargeOffsets[i]},
+            {"bytes", kLargeElements * 2},
+        });
+    }
+    auto fixture = ninfer::test::artifact_fixture::write_fixture(
+        {
+            {"identity", {{"model_id", "fixture-model"}, {"weights_id", "fixture-weights"}}},
+            {"objects", std::move(objects)},
+        },
+        "large-materialization");
+    const ninfer::artifact::Reader reader(fixture.path);
+    const std::uint64_t base = reader.payload("weights/large-0").absolute_offset - kLargeOffsets[0];
+    std::fstream file(fixture.path, std::ios::in | std::ios::out | std::ios::binary);
+    std::vector<char> bytes(kLargeElements * 2);
+    for (const std::uint64_t offset : kLargeOffsets) {
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<char>(large_pattern(offset + i));
+        }
+        file.seekp(static_cast<std::streamoff>(base + offset));
+        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    if (!file) { throw std::runtime_error("failed to fill the large materialization fixture"); }
+    return fixture;
 }
 
 bool cuda_unavailable(cudaError_t error) {
@@ -246,9 +293,41 @@ int main() {
         require(parallel.stats().tensor_count == parallel_handles.size() &&
                     parallel.stats().h2d_bytes == parallel_handles.size() * 2 &&
                     parallel.stats().peak_staging_bytes ==
-                        ninfer::artifact::Reader::stream_buffer_count *
-                            ninfer::artifact::Reader::stream_buffer_bytes,
-                "multi-span materialization did not stream through the four bounce buffers");
+                        ninfer::artifact::Reader::stream_slot_count *
+                            ninfer::artifact::Reader::stream_slot_bytes,
+                "multi-span materialization did not stream through the production read slots");
+
+        // Large tensors across many read slots and workers, one of them mapped host memory: every
+        // byte lands at its tensor's own position.
+        auto large_fixture = write_large_fixture();
+        ninfer::artifact::Reader large_reader(large_fixture.path);
+        ninfer::artifact::Binder large_binder(large_reader);
+        std::vector<ninfer::artifact::ObjectHandle> large_handles;
+        constexpr std::array<std::uint64_t, 1> large_shape = {kLargeElements};
+        for (std::size_t i = 0; i < kLargeOffsets.size(); ++i) {
+            const auto handle = large_binder.require_tensor(
+                "weights/large-" + std::to_string(i), ninfer::artifact::NumericFormat::BF16,
+                ninfer::artifact::StorageLayout::ContiguousLeV1, large_shape);
+            if (i == 2) {
+                large_binder.materialize_on_mapped_host(handle);
+            } else {
+                large_binder.materialize_on_device(handle);
+            }
+            large_handles.push_back(handle);
+        }
+        auto large = ninfer::artifact::materialize(large_reader, large_binder.finish(), device);
+        std::vector<std::byte> readback(kLargeElements * 2);
+        for (std::size_t i = 0; i < large_handles.size(); ++i) {
+            CUDA_CHECK(cudaMemcpy(readback.data(), large.device_data(large_handles[i]),
+                                  readback.size(), cudaMemcpyDefault));
+            for (std::size_t j = 0; j < readback.size(); ++j) {
+                require(readback[j] == large_pattern(kLargeOffsets[i] + j),
+                        "large materialized tensor differs from the artifact");
+            }
+        }
+        require(large.stats().h2d_bytes == 5 * kLargeElements * 2 &&
+                    large.stats().mapped_host_bytes == kLargeElements * 2,
+                "large materialization statistics are incomplete");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

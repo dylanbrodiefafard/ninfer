@@ -37,9 +37,11 @@ struct ExpertRecordView {
  */
 class ExpertRecordSource {
 public:
-    // One chunk of records: whole records of one codec, ascending by index, valid only during
-    // the call.
-    using Sink = std::function<void(std::span<const ExpertRecordView>)>;
+    // One chunk of records, whole records of one codec in ascending index order, and the read slot
+    // that holds their bytes. The bytes stay valid until the returned completion has run (an
+    // empty completion: until the call returns).
+    using Sink =
+        std::function<artifact::Reader::Completion(std::span<const ExpertRecordView>, std::size_t)>;
 
     // codecs holds layers * 512 entries; the tensors' record counts must equal the codec counts
     // and their ranges lie inside the artifact (checked by stream()).
@@ -58,23 +60,22 @@ public:
     }
 
     /**
-     * Reads every record once, sequentially with direct I/O through the four caller-owned
-     * buffers (Reader::StreamBuffers: 4096-aligned, equal size, at least one record plus 4096
-     * bytes), and passes each chunk to sink on a worker thread while the next chunk is read.
-     * Chunks may run concurrently with each other, so the sink must be safe to call
-     * concurrently; each call must finish every access to the chunk's bytes before it returns,
-     * also when it throws, because the buffer is refilled afterwards. A sink exception ends the
-     * pass and propagates after the running chunks finish. Chunks arrive in file order within a
-     * codec; the NVFP4 tensor precedes the F3 tensor.
+     * Reads every record once with the parallel direct reader (artifact::Reader::stream) through
+     * the caller-owned slots (at least one record plus 4096 bytes each) and passes each chunk to
+     * sink on the reader worker that read it. Chunks arrive in no particular order and run
+     * concurrently, so the sink must be safe to call concurrently. A sink keeps borrowing the
+     * slot until its returned completion has run; a throwing sink must first settle every access
+     * to the chunk's bytes itself. A sink exception ends the pass and propagates after every
+     * running chunk has settled.
      *
      * A non-null progress callback receives phase "experts" with the record bytes delivered so
      * far and the total, from the calling thread. Throws artifact::ArtifactError when a tensor's
      * size differs from its codec count or the file cannot be read.
      */
     void stream(const Sink& sink, const artifact::LoadProgress* progress,
-                const artifact::Reader::StreamBuffers& buffers) const;
+                artifact::Reader::StreamSlots slots) const;
 
-    // stream() through the production bounce buffers: four pinned 64 MiB buffers.
+    // stream() through the production slots (artifact::PinnedReadBuffers).
     void stream(const Sink& sink, const artifact::LoadProgress* progress) const;
 
 private:

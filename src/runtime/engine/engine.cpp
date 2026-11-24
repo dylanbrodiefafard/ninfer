@@ -1,6 +1,7 @@
 #include "ninfer/engine.h"
 
 #include "core/device.h"
+#include "core/startup_phase.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/types.h"
 #include "runtime/engine/concurrent_executor.h"
@@ -163,7 +164,8 @@ public:
     static_assert(std::variant_size_v<ActiveRuntime> == 2);
 
     explicit Impl(EngineOptions engine_options)
-        : options(checked_startup_options(std::move(engine_options))), device(options.device),
+        : options(checked_startup_options(std::move(engine_options))),
+          device(timed_startup_phase("device-init", [&] { return DeviceContext(options.device); })),
           active(start(targets::construct_target(options, device))) {}
 
     ~Impl() noexcept {

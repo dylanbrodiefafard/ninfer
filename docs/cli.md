@@ -183,7 +183,7 @@ The RTX 5090 tree investigation is in
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
-| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a sequential scan of the whole table at the end of startup; resident rows are never read from the SSD. Startup fails when N plus the checkpoint images, `--kv-ram-capacity` and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
+| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
 | `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
 | `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
@@ -327,7 +327,7 @@ otherwise idle R9700. The first prefill and each wider decode round log `expert-
 service-vram` with the R9700's free memory. Helper errors after launch poison the round/Engine
 rather than licensing results or retrying on CUDA.
 
-Host overhead includes 32 MiB pinned upload staging (released after upload), the prefill mailbox ring
+Host overhead includes the record pass's 192 MiB of read slots (released after startup), the prefill mailbox ring
 (about 81 MiB for 4,096 columns), and decode mailboxes sized to the configured round and split
 capacities. Helper memory is reported separately; its CUDA panels are already included in
 workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
@@ -377,7 +377,7 @@ weights, that pool and the Program's activations and workspace. Primary-only sta
 1 GiB reserve for graphs and runtime (prefill streaming windows borrow cache slots). With the
 helper, the RTX 5090 uploads the configured graphs first and leaves 32 MiB of runtime slack
 before sizing its pinned expert pool, so more lanes or wider draft arms leave less expert cache;
-the R9700 separately measures its non-record VRAM and adds 32 MiB for upload staging and 32 MiB
+the R9700 separately measures its non-record VRAM and adds its upload checksums and 32 MiB
 of headroom. Both modes also leave the VRAM that mapping pinned host memory takes, about 2 MiB per GiB of `--kv-ram-capacity` and of the per-lane checkpoint images
 (and, with the helper, of the host-resident expert tail). `--kv-capacity-headroom` does not apply. On top of that,
 the pool lends the cache its unreserved pages in extents of 244 NVFP4 pages (15,616 tokens, 84 expert records) or 122 BF16 pages, and takes an extent back before a

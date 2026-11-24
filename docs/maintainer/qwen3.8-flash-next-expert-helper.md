@@ -120,10 +120,11 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    speculative graphs before allocating the fixed expert pools. Pinned records are not part of
    the captured cache descriptor: kernels read their addresses through the expert table, which
    is populated before any replay. From the 5090's free VRAM after upload, subtract 32 MiB of
-   runtime and allocation slack and the planned device mappings of the pinned host memory
-   registered later (2 MiB per GiB of each region, in 2 MiB units, plus 4 MiB): the Engine's
-   checkpoint slab and RAM tier, and the tail store of the resulting plan, iterated until the
-   reserve covers that plan's tail. Round to whole records as before. Let F be the resulting
+   runtime and allocation slack and the planned device mapping of the pinned host memory
+   registered later (2 MiB per GiB, in 2 MiB units, plus 4 MiB): the tail store of the resulting
+   plan, iterated until the reserve covers that plan's tail. The Engine's checkpoint slab and RAM
+   tier are registered before the Program allocates `State`, so their mappings are already
+   outside the measured free VRAM. Round to whole records as before. Let F be the resulting
    two **fixed** pool capacities. An explicit fixed budget must also fit beside that reserve. A
    graph allocation failure, an impossible fixed-cache budget or a registration that takes more
    VRAM than its planned mapping raises `StartupMemoryError`.
@@ -144,8 +145,9 @@ execution. Keep the profile out of OFF builds and do not change the flag-off cac
    objects lazily, so without this warm-up the first C12 or 4,096-token round would allocate
    after the bank filled the card and poison the Engine. The reserve is the measured drop in HIP
    free VRAM through that warm-up, plus the device checksums of the largest possible upload
-   (192 KiB; both upload staging buffers and the mirror staging are pinned host memory; the
-   mirror readback stream copies once before the post-placement measurement) and
+   (192 KiB; the upload source, the record pass's read slots that placement registers with HIP
+   before the post-placement measurement, and the mirror staging are pinned host memory; the
+   mirror readback stream copies once before that measurement) and
    **32 MiB** of headroom for allocator granularity and runtime growth no startup step
    exercises. Its record budget H is initial free VRAM minus that reserve, rounded down to 256
    bytes. After the bank and remaining startup resources are allocated, remeasure non-record use
@@ -552,7 +554,7 @@ holds only T: 50.289 GB minus the P pool and the helper bank, which is 6.1 GB at
 `--kv-capacity 800000` placement (P 13.7 GB, H 30.5 GB) and larger as KV capacity grows
 (P shrinks), plus the embedding, checkpoint slabs, RAM tier, OS and table page cache. Mirror
 refills add one reusable 2 MB pinned buffer, not a copy of the domain. Startup temporarily adds
-32 MiB of HIP-pinned upload staging and four 64 MiB read buffers. The pinned exchange contains the decode
+the record pass's 192 MiB of read slots (twelve of 16 MiB, registered with both runtimes). The pinned exchange contains the decode
 rings (sized to their packet capacities) and the two-entry prefill ring (§11.2). Preserve `EngineProgram::Impl`'s available-RAM check and
 4 GiB floor, accounting for enabled-only allocations and configured RAM capacity. At C12 with
 DFlash, three continuation slots alone are ~5.69 GB. Do not infer safety from physical RAM
@@ -981,23 +983,30 @@ capacity `max(--prefill-chunk, 49)`; a larger chunk is rejected) goes through th
 
 ### 11.3 Streaming load
 
-No artifact page cache and no 50 GB temporary. `artifact::Reader::stream` reads a file range
-sequentially with `O_DIRECT` through four reusable pinned bounce buffers of 64 MiB
-(`PinnedReadBuffers`), one stream at a time (the host's single-stream `O_DIRECT` rate is 5.3 GB/s).
-Unaligned range edges are read as whole 4096-byte blocks and trimmed, so a consumer sees exactly
-the requested bytes, in order, in chunks that are a whole number of records. A buffer is refilled
-only after the consumer future completes. The consumer settles its CUDA copies into P slots and
-warm mirror slots before returning, including when the chunk throws. It passes each H record to
-the HIP uploader, which first copies the bytes into one of its two private staging buffers and
-waits for that lane's last upload before reusing it. It copies only T records into the host
-store. The read buffers add up to 256 MiB of transient host memory, in addition to the uploader's
-staging and the residue.
+No artifact page cache and no 50 GB temporary. `artifact::Reader::stream` reads a list of file
+ranges with `O_DIRECT` on six worker threads, each alternating between two 16 MiB slots of one
+pinned 192 MiB block (`PinnedReadBuffers`). ZFS splits every direct read into 128K record reads
+under a per-drive cap of 10 active sync reads; one request at a time leaves the drives idle
+between requests (1.5–4.7 GB/s by file region), while six concurrent 16 MiB requests keep both
+mirror children busy (5.9–6.7 GB/s on this host, 8.47 s for the 50.2 GB of records;
+`plans/flash-next-startup-load.md`). A chunk is a pure function of its range and the slot size:
+whole units (records) of one range, with the 4096-byte alignment prefix inside the slot, and
+chunk boundaries of unit-1 ranges on multiples of the slot size. Chunks arrive in no particular
+order and run concurrently; each record's destination is keyed by its index, so the order cannot
+change a byte or a placement. A slot is read again only after the completion its consumer
+returned has run. The consumer queues CUDA copies into P slots and warm mirror slots on the load
+stream and passes each H record to the HIP uploader, which DMAs it straight from the slot (place()
+registered the slot block with HIP before the helper's memory measurement); the completion waits
+for the slot's CUDA event and then its HIP fence. A failing chunk synchronizes the load stream and
+settles the upload stream before it throws, and the Program's guard ends the HIP registration
+before the slots are freed. T records are copied into the host store on the worker. The slots are
+the only transient host memory besides the residue.
 
 - Non-expert tensors (`artifact::materialize`) use the same reader for device tensors, the mapped
   host embedding and retained resources; only the small directory is read through the mapping.
 - Both configurations use one loader, `ExpertRecordSource::stream`, which the Program calls after
-  its placement is final (`load_expert_records`): each chunk's records go to a worker thread
-  while the reader fills the next buffer. The CUDA-only configuration copies every record into
+  its placement is final (`load_expert_records`): each chunk's records go to the sink on the
+  reader worker that read them. The CUDA-only configuration copies every record into
   its 50.3 GB store, which removes the page-cache copy of 55 GB. The helper configuration plans
   warm mirrors from placement, the routing profile and startup flex capacity before reading any
   expert records; selected H records are copied directly from the read buffers to both devices.
@@ -1008,15 +1017,18 @@ staging and the residue.
   pinned once. A helper Program streams per Program, because its placement (fixed slots, helper
   bank, tail) is its own.
 - Verification: H records are checked by the uploader (GPU per-record U64 checksum against the CPU
-  checksum of the bytes it staged, before readiness). P, T and the CUDA mirror payloads are not
+  checksum of the slot bytes it transferred, before readiness). P, T and the CUDA mirror payloads are not
   read back at startup. The Program checks that every placement tier and the warm mirror set
   received exactly their record counts; before the pass it checks that the store keeps exactly T
-  and that P, H and T partition the 24,576 records. The reader is checked bytewise against a buffered `pread` of both record
-  tensors (`ninfer_artifact_direct_stream_real_test`) and the chunk-to-record mapping by
+  and that P, H and T partition the 24,576 records. Every record's SHA-256 from `ExpertRecordSource::stream` is checked
+  against a sequential direct read of its tensor, with the index derived from the codec map
+  (`ninfer_artifact_direct_stream_real_test`), and the chunk-to-record mapping by
   `ninfer_flash_next_expert_record_source_test`. The startup line reports the whole record pass
   as `record-pass-seconds`.
-- Load time: measure the host's native sequential read rate of the artifact. The VM's 2-minute
-  read is a virtio `cache=none` figure, not a host one.
+- Overlap: the n-gram resident tier's scan runs on its own thread during the pass (it reads its
+  own SSD; both share the chipset uplink), and the Engine's checkpoint slab and KV RAM tier are
+  allocated and registered on another thread while the dense weights load, before the Program
+  measures device memory.
 
 ### 11.4 Mirrors of helper records in flex slots
 

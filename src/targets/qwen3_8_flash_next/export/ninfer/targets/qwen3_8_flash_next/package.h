@@ -40,6 +40,7 @@
 //                                              head; complete context and request-stat transport
 //   context checkpoints                        absent (rejected at startup)
 
+#include "core/arena.h"
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
@@ -52,6 +53,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -124,7 +126,23 @@ public:
     using PreparedPrompt = qwen3_6::PreparedPrompt;
     using OutputSession  = qwen3_6::OutputSession;
 
-    EngineProgram(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
+    // The Engine's pinned host regions: the continuation-image slab (two images per lane, three
+    // with a KV RAM tier) and the KV RAM tier's arena (null without one).
+    struct HostArenas {
+        std::unique_ptr<HostPinnedArena> checkpoint_slab;
+        std::unique_ptr<HostPinnedArena> kv_ram;
+    };
+
+    // Checks the host memory budget for the regions now (std::runtime_error) and allocates and
+    // registers them on another thread bound to `device`, so the work overlaps the model load.
+    // They are registered before the Program measures device memory, so their mappings never
+    // enter its plans. `device` must outlive the future.
+    [[nodiscard]] static std::future<HostArenas> start_host_arenas(const EngineOptions& options,
+                                                                   const DeviceContext& device);
+
+    // Joins `arenas` before the Program allocates any device state.
+    EngineProgram(const LoadedModel& model, const EngineOptions& options, DeviceContext& device,
+                  std::future<HostArenas> arenas);
     ~EngineProgram();
 
     EngineProgram(const EngineProgram&)            = delete;
@@ -373,9 +391,11 @@ struct Package {
     load(const artifact::Reader& reader, DeviceContext& device, artifact::LoadProgress* progress);
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);
     // Builds the Program over all free device memory after the model: QSA state for the Engine's
-    // KV capacity (Automatic: max_concurrency * max_context), then the expert cache.
+    // KV capacity (Automatic: max_concurrency * max_context), then the expert cache. `arenas` comes
+    // from Program::start_host_arenas for the same options and device.
     [[nodiscard]] static std::unique_ptr<Program>
-    create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
+    create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device,
+                   std::future<Program::HostArenas> arenas);
 };
 
 } // namespace targets::qwen3_8_flash_next

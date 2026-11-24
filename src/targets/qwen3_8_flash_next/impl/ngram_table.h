@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <stop_token>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -159,8 +161,12 @@ public:
      * resident_capacity_limit() (no silent clamp to the whole table), std::logic_error when a tier
      * is already loaded, and std::runtime_error on an I/O failure or a failed mapping (no tier is
      * then loaded). The host memory budget is the caller's to check.
+     *
+     * A stop request (another thread may make it while the call runs) ends the call early with
+     * std::nullopt: no tier is loaded and its memory is released. Otherwise the result is set.
      */
-    NgramResidency load_resident(std::uint64_t capacity_bytes);
+    [[nodiscard]] std::optional<NgramResidency> load_resident(std::uint64_t capacity_bytes,
+                                                              const std::stop_token& stop = {});
 
     // Whether the resident tier holds `row` (in [0, rows())).
     [[nodiscard]] bool resident(std::int64_t row) const noexcept;

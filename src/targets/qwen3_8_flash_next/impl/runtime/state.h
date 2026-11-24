@@ -149,6 +149,9 @@ public:
     // Host buffers must be pinned, at least continuation_bytes(), and live through stream
     // completion.
     [[nodiscard]] std::size_t continuation_bytes() const noexcept;
+    // The same size before any State exists, for a State built with `dflash`; it depends on no
+    // other constructor argument.
+    [[nodiscard]] static std::size_t continuation_bytes(DflashExecution dflash) noexcept;
 
     // The byte range [offset, offset + bytes) of the tail logits within a continuation image. They
     // are the head's output for the lane's last committed column; every other byte of the image is

@@ -170,11 +170,12 @@ endforeach()
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
-# Streams both routed-record tensors of the real Flash-Next artifact (about 50 GB) with O_DIRECT
-# and compares them with a buffered read; needs no GPU.
+# Streams every routed record of the real Flash-Next artifact (about 50 GB) through
+# ExpertRecordSource and compares each record's SHA-256 with a sequential direct read of the same
+# tensor (about 100 GB read in all); needs no GPU.
 ninfer_add_test(ninfer_artifact_direct_stream_real_test
   SOURCES test_artifact_direct_stream_real.cpp
-  LIBRARIES ninfer_artifact)
+  LIBRARIES ninfer_qwen3_8_flash_next OpenSSL::Crypto)
 set_tests_properties(ninfer_artifact_direct_stream_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_cache_tensor_identity_test

@@ -562,12 +562,14 @@ LoadedModel::full_expert_store(const artifact::LoadProgress* progress) const {
         auto store = std::make_unique<ExpertHostStore>(experts_->codecs(), kExpertHostChunkBytes);
         std::atomic<std::size_t> written{0};
         experts_->stream(
-            [&](std::span<const ExpertRecordView> chunk) {
+            [&](std::span<const ExpertRecordView> chunk, std::size_t) {
+                // Host copies finish before the call returns, so the slot is free at once.
                 for (const ExpertRecordView& record : chunk) {
                     store->write_record(record.index / ops::kMoeExperts,
                                         record.index % ops::kMoeExperts, record.bytes);
                 }
                 written.fetch_add(chunk.size(), std::memory_order_relaxed);
+                return artifact::Reader::Completion{};
             },
             progress);
         if (written.load() != experts_->codecs().size()) {
