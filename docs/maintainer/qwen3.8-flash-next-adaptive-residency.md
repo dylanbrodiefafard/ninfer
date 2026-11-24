@@ -579,3 +579,318 @@ The expert-helper document, `paged-kv-cache.md` §5 and `docs/cli.md` change wit
 1. `D_max` after 4b: keep 0, or allow about 256 durable copies on both cards (about 0.5 GB of RAM)?
 2. Should the per-lane VRAM term in §7.5 be measured at C1/C12 before 2b?
 3. Should X include an H = 2 GPU harness now, or only CPU shape tests?
+
+## 17. Stage RM: runtime movement between the 5090, the R9700 and host RAM
+
+### 17.1 Direction and scope
+
+User decisions of 2026-11-23, which take precedence over §3, §7.6, §9 and §13 where they conflict:
+
+- **D9.** Movement is built now. The prerequisites on stage 1b's model and decision point M are
+  lifted for RM. Stage 1b's replay model failed validation (3 of 8 gating cases;
+  `out/sol/gpu-train/residency-1b/summary.txt`), so nothing in RM is sized or predicted from it.
+- **D10.** Intermediate steps are gated on correctness and the absence of bugs only. There are no
+  speed A/Bs and no fixed-work timing gates. The finished feature is measured on real serving
+  (per-card round timing and route-profile telemetry), on against off.
+- **D11.** `--expert-residency static|adaptive` (CLI and serve, helper mode only; default `static`)
+  selects movement. `static` is today's behaviour: the startup placement stays fixed for the
+  process lifetime and outputs are bit-identical to the base for the same inputs and history.
+- **D12.** Policy rates, thresholds and costs are startup parameters (`ProgramOptions::
+  expert_movement`, with CLI and serve flags), so serving evidence can retune them without a
+  rebuild.
+
+**Evidence for the lever.** A placement compiled from 10:28–14:30 production traffic served 76.4% of
+the 14:30–20:10 routes (751M) of the same server locally, against 82.4% for an older placement, and
+the pinned share fell from 67.9% to 54.7%
+(`tools/parity/qwen3_8_flash_next/placement_census.py`, branch `flash-next-residency-3a`). About
+85% of routes go through P or H, which are fixed today. Only flex slots adapt.
+
+**RM** is the smallest end-to-end slice of the 2b → 3b → DC stack that moves records between P, H
+and RAM while serving. It contains §7's directory, durable moves, reuse fences and RAM pool, but
+gives every location a fixed per-codec capacity. It contains §9's adaptive bank membership, with
+direct RAM ↔ R9700 DMA (D5) as the only x4 path. It adds one slow policy (§17.4).
+
+RM excludes:
+
+- the unified fast layer over dedicated slots (§7.6, first item; see §17.9);
+- every lendable-slot change, including stage 2a's weight table and `EmptyOnly` admission (§17.9);
+- DC: H → RAM moves read the bank over x4, like today's mirror readback, and no record is read from
+  disk after startup;
+- 4a/4b, `D_max > 0` and H = 2.
+
+### 17.2 Locations and capacities
+
+Each of the three durable locations is a pair of slot pools, one per codec. Their capacities are
+fixed at startup from the initial placement:
+
+| Location | Storage | Capacity of codec c |
+|---|---|---|
+| `P` | 5090 fixed slots (today's pinned pools) | `P_c` from the startup plan |
+| `H` | R9700 bank, laid out as two codec slot pools (the same bytes as today's packed bank) | `H_c`, the initial H count |
+| `RAM` | pinned host pool: per-codec slot arrays in chunks of at most 4 GiB, CUDA-mapped, and HIP-registered in `adaptive` mode only | `T_c + K_c`, with `K_F3 = K_NVFP4 = 8` (38 MB) |
+
+- Every move stays within one codec, so each location's occupied count per codec stays constant.
+  Only slack RAM slots are in use transiently. The F3 count that `FlexDemand` uses stays `T_F3`.
+- `ExpertHostStore`'s packed kept-record layout is replaced by this pool type in both modes. Helper-off
+  uses one pool holding every record with no slack; nothing else changes in helper-off (D6).
+- Startup sizing is today's tail-store reserve loop plus the 38 MB of slack. RM adds no other host
+  or VRAM term, so the §7.5 fixed point reduces to the existing loop.
+
+**Invariant (C′).** After every commit, each record has exactly one durable location, and its slot
+is named only by that location's tables. Flex slots hold clean duplicates of RAM records (tail
+copies) or H records (mirrors) only. `D_max = 0`.
+
+### 17.3 Primitive moves, exchanges and fences
+
+A **primitive move** carries record r from its current slot to a free slot d of another location,
+in five steps:
+
+1. **Reserve** d from the destination's free list.
+2. **Copy** the exact bytes on the edge's stream (table below).
+3. **Complete.** At a boundary, the host polls the copy's event. It never waits on it.
+4. **Commit** at the next settled boundary. All ready commits are batched, after one
+   `join_refill`: one CUDA kernel runs on the compute stream, and the bank-table edits are queued on
+   the HIP execution stream before the next `begin_round`.
+5. **Fence**, then return the source slot to its free list.
+
+| Edge | Stream | Source | Destination |
+|---|---|---|---|
+| P → RAM | CUDA movement stream (new), D2H | P slot (concurrent readers only read) | free RAM slot |
+| RAM → P | CUDA movement stream, H2D, after a device-side wait on the P slot's fence event | RAM slot | free P slot |
+| H → RAM | HIP x4 copy stream (today's mirror-readback stream), D2H | bank slot | free RAM slot |
+| RAM → H | HIP x4 copy stream, H2D | RAM slot | free bank slot |
+
+No edge copies directly between the cards. A host-observed event completion orders every
+cross-runtime handoff, so neither runtime waits on the other's event (M-1). All x4 bulk copies,
+mirror readbacks included, are FIFO on one HIP stream.
+
+**Exchanges** are the policy's units. Each is a fixed sequence of primitive moves, and each move
+commits on its own, so (C′) holds between steps. An exchange starts only when its slack RAM slots
+are free, runs to completion and is never preempted.
+
+| Exchange | Moves | Slack RAM |
+|---|---|---|
+| P ↔ RAM (r up, v down) | v P→RAM; then r RAM→P into v's slot | 1 |
+| H ↔ RAM | v H→RAM; then r RAM→H into v's bank slot | 1 |
+| P ↔ H (r ∈ H up, v ∈ P down) | v P→RAM and r H→RAM; then r RAM→P into v's slot and v RAM→H into r's bank slot | 2 |
+
+**Commit effects.** A new Op, `ops::moe_expert_residency_commit`, is one CTA over the list of ready
+entries (at most the moves in flight). For each record r it:
+
+- sets `expert_table[r]` and `host_table[r]` for the destination:
+
+  | Destination | `expert_table[r]` | `host_table[r]` |
+  |---|---|---|
+  | P | P slot and tag | tag only |
+  | RAM | RAM address and tag | RAM address and tag |
+  | H | tag only | tag only |
+
+- sets the local bit (P ∪ RAM), the admission bit (F3 ∧ RAM) and the mirror-domain bit (F3 ∧ H);
+- releases any flex copy of r (`slot_index[r] ≥ 0`): the slot becomes empty, its reference bit is
+  cleared, and the mirror count drops by one when the copy was a mirror. The host then requests a
+  refill.
+
+The HIP bank-table entry of r is written when r commits into H and cleared when it commits out
+of H.
+
+**Ownership.** The device bitsets (local, admission, mirror domain) and their host shadows (including
+`mirror_bits_`) move from `ExpertHelper` and `ExpertResidency`'s copies into one owner: the
+residency directory, inside `ExpertResidency`. `ExpertHelper` keeps the bank, the HIP tables and
+the x4 stream. It also gains bank slot read, write and table-entry calls, and mirror readback
+resolves bank slots through the directory. `ExpertHelperPlacement` becomes the initial placement
+only. Every host consumer of its masks (`Program` tail and mirror reports, `plan_warm_flex` at
+startup) reads the directory instead.
+
+**Fences**
+
+- **Freed P slot.** Event `F_P` is recorded on the compute stream after the commit. The RAM → P copy
+  into that slot waits on `F_P` on the movement stream (device side).
+- **Freed RAM slot.** Events are recorded after the commit on every CUDA stream that copies from
+  `host_table` addresses: compute, fill, refill copy and movement. The slot returns to its free list
+  when all of them have completed (polled at boundaries). The RAM → H copy that read it completed
+  before its commit.
+- **Freed bank slot.** Every HIP round that could read the slot was joined before the commit. Later
+  readbacks and writes are FIFO on the x4 stream, and the cleared table entry is queued on the
+  execution stream before the next round. The slot is free as soon as the commit is queued.
+- **Refill.** `join_refill` before every commit means that no refill reservation or abandoned-readback
+  consumer can name a moving record. An abandoned readback's HIP copy still precedes any later bank
+  write on the FIFO x4 stream.
+
+### 17.4 Policy
+
+- **Signal.** Each record's decode/verification routed-set lookups, read from the existing
+  `decode_route_counts` (I64 [512,48]). Every decode/verification admit already increments it for
+  every routed record, whatever its tier. Prefill is not counted.
+- **Epoch.** At the first settled decode boundary after `epoch_rounds` decode rounds, the host
+  queues an asynchronous D2H of the counts (196 KB) into pinned memory. At a later boundary,
+  once that copy is complete, the epoch's count per record is `c_r` (the snapshot difference).
+- **Decay by volume, not by wall time,** so an idle server keeps its placement:
+  `λ_r ← λ_r · 2^(−Δ/half_life) + c_r`, where `Δ = Σ c_r`.
+  - The default `half_life` is 2^25 ≈ 33.5M lookups, about 15 minutes of the 14:30–20:10
+    production average (751M lookups in 5.7 h ≈ 37K/s).
+- **Prior.** `λ_r = profile_r · half_life / Σ profile`, from the compiled counts that made the
+  startup placement. Within a codec, `plan_expert_helper`'s H is a prefix of the count order: a
+  record that does not fit means no later record of that codec fits. The startup placement is
+  therefore the policy's fixed point, and startup plans no exchange.
+- **Target.** Per codec, records are ranked by λ, ties to the lower layer-major index. The top `P_c`
+  belong in P, the next `H_c` in H, and the rest in RAM. This is the offline planner's rule, applied
+  to live counts at the startup capacities. The policy does not credit flex copies (§17.9).
+- **Candidates,** once per epoch, per codec and per boundary pair (hi, lo) ∈ {(P, RAM), (H, RAM),
+  (P, H)}:
+  - Zip the hottest records of lo with the coldest of hi.
+  - Accept a pair while `λ_r ≥ hysteresis · λ_v + margin` and neither record has committed a move
+    within the last `guard` lookups of volume.
+  - The gain is `(λ_r − λ_v) · (cost_lo − cost_hi)`, with per-lookup costs from §2's measured proxies:
+    P 1.7 µs, H 4.5 µs, RAM 42 µs.
+  - P ↔ RAM goes to the Gen5 queue, H ↔ RAM and P ↔ H to the x4 queue. Each queue is sorted by gain,
+    holds at most `epoch_exchanges` entries, and is rebuilt every epoch, so candidates not yet
+    started are dropped.
+  - Each exchange strictly raises Σ λ · value, with value monotone in the tier, and hysteresis bounds
+    the sequence, so the placement converges to the target without cycles.
+  - Selection uses `nth_element`, O(N + k log k), so a boundary never sorts all 24,576 records.
+- **Rates.**
+  - Starts happen at settled decode boundaries and at idle service polls.
+  - Each queue starts at most its per-round limit at a boundary.
+  - At most `x4_in_flight` x4 copies are in flight, mirror readbacks included.
+  - Commits happen at any settled boundary, never inside a round, so every round, prefill included,
+    sees one fixed residency.
+  - Copies may overlap prefill rounds. The small prefill cost is accepted (decode first).
+
+| Parameter (`ProgramOptions::expert_movement`) | Default | CLI/serve flag |
+|---|---|---|
+| `mode` | `static` | `--expert-residency` |
+| `half_life_lookups` | 2^25 | `--expert-residency-half-life` |
+| `hysteresis` | 1.25 | `--expert-residency-hysteresis` |
+| `margin_lookups` | 16 | — |
+| `guard_lookups` | `half_life / 4` | — |
+| `epoch_rounds` | 64 | — |
+| `epoch_exchanges` (per queue) | 64 | — |
+| `gen5_starts_per_round` / `gen5_in_flight` (exchanges) | 1 / 2 | `--expert-residency-gen5-rate` (starts) |
+| `x4_starts_per_round` / `x4_in_flight` (copies) | 1 / 1 | `--expert-residency-x4-rate` (starts) |
+| `cost_primary_us`, `cost_helper_us`, `cost_ram_us` | 1.7, 4.5, 42 | — |
+
+Per-card round timing and the link MB per round from stage 1 are the measured inputs for retuning.
+The 1b model is not used (D9).
+
+### 17.5 Failures, teardown and numerics
+
+- **Failures.** CUDA failures throw as Program failures. A HIP copy error or deadline expiry (30 s,
+  as for mirror readback) poisons the helper, with no fallback.
+- **Teardown** drains the movement stream, and the x4 stream with its deadline, before any pool,
+  bank or fence event is freed.
+- **Numerics.** §11 applies, with the residency snapshot being the directory at the round's start.
+  Moving a record between cards changes the side that computes it, so helper-on output depends on
+  the movement history, as it already does on the mirror history. `static` is the reproducible
+  configuration; there is no Frozen mode. Copies are exact. Destination checksums are verified by
+  qualification (§17.6), not per move in production.
+
+### 17.6 Correctness plan (no speed gate)
+
+**CPU, no GPU:**
+
+1. **Policy oracle** (exact). Covers:
+   - decay and prior;
+   - target ranking;
+   - zip, hysteresis, margin and guard;
+   - gain order, queue split and rate limits;
+   - the startup fixed point, which plans zero exchanges on the compiled profile.
+2. **Directory model** (exact; AddressSanitizer). Randomized exchange sequences with simulated copy
+   completions and fence events. After every step it checks:
+   - (C′);
+   - each pool's slot ↔ record bijection;
+   - free lists and slack (never negative);
+   - that no slot is reused before its fence;
+   - that the derived local, admission and mirror bitsets equal the directory.
+
+**GPU, CUDA only:**
+
+3. **Commit Op** against a CPU oracle (exact) on random cache states, covering:
+   - flex tail copies and mirrors;
+   - the mirror count;
+   - multi-entry lists;
+   - every destination.
+
+   Run under compute-sanitizer memcheck and racecheck.
+
+**GPU, both cards (HIP build; both GPU locks):**
+
+4. **Static bit-identity.** With `--expert-residency static`, the helper-on Engine tests are
+   token-exact against base `805dc7df5` (greedy). This covers the pool, bank-layout and ownership
+   refactor.
+5. **Scripted exchanges.** The executor accepts exchanges from the policy or from a test. A test
+   schedule covers every exchange kind for both codecs, including:
+   - a source that is a resident mirror or a flex tail copy;
+   - a destination freed at the same boundary;
+   - KV reclaim of flex slots at a commit boundary.
+
+   It decodes real prompts at C1 and at C8 with pipelined split rounds. After every boundary,
+   `verify_expert_residency` (extending `verify_helper_mirrors`) checks, exactly:
+   - device tables, bitsets and the HIP bank table against the directory;
+   - every record's bytes at its location against its startup checksum.
+
+   Output stays within the decode-forced KL panel of expert-helper §8's valid-route envelope against
+   CUDA-only.
+6. **Graph against eager.** Bit-identical at a fixed snapshot after moves.
+7. **Lifecycle:**
+   - teardown with a Gen5 and an x4 copy in flight;
+   - an injected HIP copy failure during a move, which poisons, gives no fallback and destroys
+     cleanly;
+   - cancellation, idle-timeout RAM eviction and continuation restore with movement on.
+8. **Engine suite** `--real --with-helper`, with `adaptive` and aggressive parameters (half-life
+   2^20, hysteresis 1.0), once at the end.
+
+**Tuning aid, not a gate:** a CPU replay of the policy over the server's cumulative route-profile
+snapshots (extending `placement_census.py`) reports held-out local coverage against `static` for the
+chosen defaults.
+
+The total GPU budget is at most 2 h.
+
+### 17.7 Build order
+
+Each step is a set of commits on `flash-next-residency-move`. The merge comes once, after step 3,
+with no interim merge.
+
+1. **Pools and directory, `static` only.**
+   - The RAM pool type replaces `ExpertHostStore`.
+   - The bank is laid out as codec slot pools.
+   - The directory owns the bitsets.
+   - The commit Op and its test.
+
+   Gate: tests 3 and 4.
+2. **Executor:** moves, fences, exchanges, the x4 stream shared with readback, and HIP registration
+   of the RAM pool. Gate: tests 2, 5, 6 and 7.
+3. **Policy:** the flag, parameters and telemetry. Telemetry is a `movement` object in the
+   route-profile JSON (exchanges and copies per edge, bytes per link, candidates rejected by
+   hysteresis or guard, final tier per record) and the destruction line of §12. Gate: tests 1 and
+   8, and the replay aid.
+
+### 17.8 Contract changes (AGENTS.md, expert-helper document, `docs/cli.md`, `docs/serving.md`)
+
+- "In helper mode the primary's fixed expert slots hold a pinned hot set." → "In helper mode each
+  routed record has exactly one durable copy, in a primary fixed slot, a helper bank slot or a
+  startup-pinned host pool sized from the configured maximum KV. With `--expert-residency adaptive`,
+  same-codec exchanges between these locations at settled boundaries follow volume-decayed
+  decode/verification lookup counts; `static` keeps the startup placement."
+- "the helper keeps every master copy" → "a mirror copies the helper's durable copy".
+- "for static expert ownership in decode, verification and prefill" → "for expert ownership in
+  decode, verification and prefill, static or adaptive".
+- "The store pins only the tail" → "The host pool pins the tail plus a fixed slack, registered with
+  HIP when residency is adaptive".
+- "Compiled routing counts are placement policy, …" → append "; they set the initial placement and
+  the adaptive policy's prior".
+- "Mirrors follow earlier traffic, so helper greedy output can depend on prior requests" → "Mirrors
+  and adaptive residency follow earlier traffic, …".
+
+### 17.9 Decisions against the larger design
+
+- **Stage 2a is not folded in.** Its table values lendable copies (tail against mirror), which is
+  orthogonal to P/H/RAM membership. Folding it in would change two policies under one flag and
+  confound the on/off serving comparison. It stays parked as its own stage.
+- **No unified fast layer over dedicated slots.** With sole copies in P, every demand eviction from a
+  dedicated slot would be a durable write-back. The slow policy owns P, H and RAM, and flex slots
+  keep absorbing conversation-scale locality.
+- **Bank reads over x4, not DC.** Today's readback already reads the bank over x4 during decode at
+  one record in flight. RM uses the same stream and budget. DC returns only if serving shows x4
+  movement costs decode.
+- **No cross-codec moves.** Codec counts per location are fixed at startup. NVFP4 is 6% of the
+  records, and fixed counts keep every slot pool fixed-size.
