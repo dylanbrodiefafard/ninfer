@@ -15,6 +15,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -98,7 +99,7 @@ std::byte large_pattern(std::uint64_t payload_offset) {
     return static_cast<std::byte>((payload_offset * 2654435761U) >> 13);
 }
 
-ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture() {
+ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture(std::string_view suffix) {
     using Json   = ninfer::test::artifact_fixture::Json;
     Json objects = Json::array();
     for (std::size_t i = 0; i < kLargeOffsets.size(); ++i) {
@@ -117,7 +118,7 @@ ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture() {
             {"identity", {{"model_id", "fixture-model"}, {"weights_id", "fixture-weights"}}},
             {"objects", std::move(objects)},
         },
-        "large-materialization");
+        suffix);
     const ninfer::artifact::Reader reader(fixture.path);
     const std::uint64_t base = reader.payload("weights/large-0").absolute_offset - kLargeOffsets[0];
     std::fstream file(fixture.path, std::ios::in | std::ios::out | std::ios::binary);
@@ -326,7 +327,7 @@ int main() {
 
         // Large tensors across many read slots and workers, one of them mapped host memory: every
         // byte lands at its tensor's own position.
-        auto large_fixture = write_large_fixture();
+        auto large_fixture = write_large_fixture("large-materialization");
         ninfer::artifact::Reader large_reader(large_fixture.path);
         auto [large_handles, large_plan] = bind_large(large_reader);
         auto large = ninfer::artifact::start_materialization(large_reader, large_plan, device);
@@ -367,9 +368,9 @@ int main() {
         require(sticky && failed.streaming_pending(),
                 "a failed dense load reported success on a later join");
 
-        // A short read in a reader worker while the other workers hold slots: the error reaches
-        // the join, stays sticky, and the remaining workers settle before the object is destroyed.
-        auto truncated_fixture = write_large_fixture();
+        // Bind before truncating so the short read happens in a streaming worker. Use a separate
+        // artifact so the intact fixture can still exercise abandonment and reload.
+        auto truncated_fixture = write_large_fixture("truncated-large-materialization");
         ninfer::artifact::Reader truncated_reader(truncated_fixture.path);
         const auto truncated_plan = bind_large(truncated_reader).plan;
         std::filesystem::resize_file(truncated_fixture.path,
@@ -380,7 +381,10 @@ int main() {
             bool read_failed = false;
             try {
                 truncated.finish_streaming();
-            } catch (const ninfer::artifact::ArtifactError&) { read_failed = true; }
+            } catch (const ninfer::artifact::ArtifactError& error) {
+                read_failed =
+                    std::string_view(error.what()).starts_with("short direct stream read");
+            }
             require(read_failed && truncated.streaming_pending(),
                     "a short artifact read did not fail the join every time");
         }
