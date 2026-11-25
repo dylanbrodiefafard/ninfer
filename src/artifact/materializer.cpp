@@ -1,5 +1,7 @@
 #include "artifact/materializer.h"
 
+#include "core/startup_phase.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -27,6 +30,17 @@ struct CopyRange {
     std::byte* destination     = nullptr;
     bool host                  = false;
 };
+
+struct StreamStats {
+    std::uint64_t file_bytes;
+    double upload_seconds;
+};
+
+StreamStats stream_tensors(const Reader& reader, const DeviceContext& device,
+                           const LoadProgress& progress, PinnedReadBuffers& staging,
+                           const std::vector<CopyRange>& ranges,
+                           const std::vector<StreamRange>& spans,
+                           const std::vector<std::size_t>& span_first, std::uint64_t total);
 
 } // namespace
 
@@ -59,6 +73,39 @@ Reader::Completion PinnedReadBuffers::release_after_copies(std::size_t slot, cud
     return [event] { CUDA_CHECK(cudaEventSynchronize(event)); };
 }
 
+struct MaterializedArtifact::StreamTask {
+    PinnedReadBuffers staging;
+    // Joins before staging is freed. Keeping the registration through the join also ensures
+    // CUDA free-memory measurements during streaming see a fixed staging footprint.
+    // Shared so that a failed join rethrows on every later wait instead of reporting success.
+    std::shared_future<StreamStats> result;
+};
+
+MaterializedArtifact::MaterializedArtifact()                                = default;
+MaterializedArtifact::~MaterializedArtifact()                               = default;
+MaterializedArtifact::MaterializedArtifact(MaterializedArtifact&&) noexcept = default;
+
+MaterializedArtifact& MaterializedArtifact::operator=(MaterializedArtifact&& other) noexcept {
+    MaterializedArtifact incoming(std::move(other));
+    device_arena_.swap(incoming.device_arena_);
+    mapped_host_.swap(incoming.mapped_host_);
+    objects_.swap(incoming.objects_);
+    std::swap(stats_, incoming.stats_);
+    stream_task_.swap(incoming.stream_task_);
+    return *this;
+}
+
+void MaterializedArtifact::finish_streaming() const {
+    if (!stream_task_) { return; }
+    // The task stays until the join succeeds: after a failure the arena holds partial contents,
+    // so every later call must rethrow the same error rather than report a completed load.
+    const StreamStats& result = stream_task_->result.get();
+    stats_.file_bytes =
+        checked_add(stats_.file_bytes, result.file_bytes, "artifact read bytes overflow u64");
+    stats_.upload_seconds = result.upload_seconds;
+    stream_task_.reset();
+}
+
 void* MaterializedArtifact::device_data(ObjectHandle handle) const {
     if (handle.index >= objects_.size() || objects_[handle.index].device == nullptr) {
         throw ArtifactError("object handle does not name a materialized tensor");
@@ -87,8 +134,11 @@ DeviceArena& MaterializedArtifact::device_arena() {
     return *device_arena_;
 }
 
-MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan& plan,
-                                 DeviceContext& device, LoadProgress* progress) {
+MaterializedArtifact MaterializedArtifact::prepare(const Reader& reader,
+                                                   const MaterializationPlan& plan,
+                                                   DeviceContext& device,
+                                                   const LoadProgress* progress,
+                                                   std::launch launch) {
     MaterializedArtifact out;
     out.objects_.resize(plan.object_count);
     const std::uint64_t capacity = plan.device_capacity_bytes;
@@ -192,12 +242,38 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
     }
     span_first.push_back(ranges.size());
 
-    PinnedReadBuffers staging;
-    out.stats_.peak_staging_bytes = Reader::stream_slot_count * Reader::stream_slot_bytes;
+    auto task                     = std::make_unique<StreamTask>();
+    out.stats_.peak_staging_bytes = task->staging.block().size();
+    out.stats_.h2d_bytes          = total - out.stats_.mapped_host_bytes;
+    task->result =
+        std::async(launch, [&reader, &device, &staging = task->staging, ranges = std::move(ranges),
+                            spans = std::move(spans), span_first = std::move(span_first), total,
+                            launch, report = progress == nullptr ? LoadProgress{} : *progress] {
+            const auto stream = [&] {
+                return stream_tensors(reader, device, report, staging, ranges, spans, span_first,
+                                      total);
+            };
+            if (launch == std::launch::async) {
+                device.bind_to_current_thread();
+                return timed_startup_phase("dense-weights-stream", stream);
+            }
+            return stream();
+        }).share();
+    out.stream_task_ = std::move(task);
+    return out;
+}
+
+namespace {
+
+StreamStats stream_tensors(const Reader& reader, const DeviceContext& device,
+                           const LoadProgress& progress, PinnedReadBuffers& staging,
+                           const std::vector<CopyRange>& ranges,
+                           const std::vector<StreamRange>& spans,
+                           const std::vector<std::size_t>& span_first, std::uint64_t total) {
     std::atomic<std::uint64_t> copied{0};
     std::uint64_t last_published = 0;
     const auto start             = std::chrono::steady_clock::now();
-    if (progress != nullptr && progress->callback) { progress->callback("weights", 0, total); }
+    if (progress.callback) { progress.callback("weights", 0, total); }
     // Runs on the reader's workers, concurrently and in no particular chunk order.
     const auto consume = [&](StreamChunk chunk, std::size_t slot) -> Reader::Completion {
         device.bind_to_current_thread();
@@ -240,23 +316,34 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
     };
     const auto heartbeat = [&] {
         const std::uint64_t now = copied.load(std::memory_order_relaxed);
-        if (progress != nullptr && progress->callback && now != last_published && now < total) {
+        if (progress.callback && now != last_published && now < total) {
             last_published = now;
-            progress->callback("weights", now, total);
+            progress.callback("weights", now, total);
         }
     };
-    out.stats_.file_bytes = checked_add(out.stats_.file_bytes,
-                                        reader.stream(spans, staging.slots(), consume, heartbeat),
-                                        "artifact read bytes overflow u64");
+    const auto file_bytes = reader.stream(spans, staging.slots(), consume, heartbeat);
     CUDA_CHECK(cudaStreamSynchronize(device.load_stream));
     if (copied.load() != total) {
         throw ArtifactError("direct materialization did not cover every tensor byte");
     }
-    out.stats_.h2d_bytes = total - out.stats_.mapped_host_bytes;
-    out.stats_.upload_seconds =
+    const auto seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    if (progress != nullptr && progress->callback) { progress->callback("weights", total, total); }
+    if (progress.callback) { progress.callback("weights", total, total); }
+    return {.file_bytes = file_bytes, .upload_seconds = seconds};
+}
+
+} // namespace
+
+MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan& plan,
+                                 DeviceContext& device, LoadProgress* progress) {
+    auto out = MaterializedArtifact::prepare(reader, plan, device, progress, std::launch::deferred);
+    out.finish_streaming();
     return out;
+}
+
+MaterializedArtifact start_materialization(const Reader& reader, const MaterializationPlan& plan,
+                                           DeviceContext& device, const LoadProgress* progress) {
+    return MaterializedArtifact::prepare(reader, plan, device, progress, std::launch::async);
 }
 
 } // namespace ninfer::artifact

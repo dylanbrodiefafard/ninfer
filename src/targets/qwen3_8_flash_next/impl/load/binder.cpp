@@ -5,6 +5,7 @@
 #include "artifact/reader.h"
 #include "artifact/typed_binding.h"
 #include "core/device.h"
+#include "core/startup_phase.h"
 
 #include <algorithm>
 #include <array>
@@ -582,8 +583,14 @@ LoadedModel::full_expert_store(const artifact::LoadProgress* progress) const {
     return *full_store_;
 }
 
+void LoadedModel::finish_dense_load() const {
+    if (dense_.streaming_pending()) {
+        timed_startup_phase("dense-weights-wait", [&] { dense_.finish_streaming(); });
+    }
+}
+
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress) {
+                         artifact::LoadProgress* progress, DenseLoad load) {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
         throw artifact::ArtifactError("artifact is " + identity.model_id + "/" +
@@ -591,9 +598,11 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                                       std::string(kWeightsId));
     }
     artifact::Binder binder(reader);
-    const ModelPlan plan     = bind_model(binder);
-    ngram_                   = plan.ngram;
-    dense_                   = artifact::materialize(reader, binder.finish(), device, progress);
+    const ModelPlan plan = bind_model(binder);
+    ngram_               = plan.ngram;
+    dense_ = load == DenseLoad::Overlapped
+                 ? artifact::start_materialization(reader, binder.finish(), device, progress)
+                 : artifact::materialize(reader, binder.finish(), device, progress);
     const auto take_resource = [&](std::size_t index) {
         const std::vector<std::byte> bytes = dense_.take_resource_bytes(plan.frontend.at(index));
         return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());

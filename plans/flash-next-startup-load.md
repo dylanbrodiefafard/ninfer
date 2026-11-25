@@ -419,10 +419,17 @@ helper's fence count follows the slot count (L3); the heartbeat test requires th
 early (L4). An n-gram scan failure surfaces after the record pass (L1) and the static image size
 is checked for the constructed DFlash mode (L2); both accepted.
 
-**Deferred:** S6 (tail-store registration overlap; needs the H3 future and a moved `kept()` check,
-about 0.5 s), S7 (dense streaming during Program setup; needs the join before
-`ExpertHelper::place`, which copies `matrix_scales` from the dense arena, about 1 s) and S8
-(frontend overlap, about 0.3 s). They are measured with S0 on the implemented package first.
+**S6–S8 follow-up:** S0 on S0–S5 still showed exposed dense streaming and tail setup. S6
+uses a shared future to publish the tail store after registration, its measured-memory check
+and `kept()` validation. S7 overlaps the dense pass with Program setup; capture does not read
+tensor contents, and the join precedes `ExpertHelper::place` and its `matrix_scales` read. The
+primary-only path joins before the routed-record pass. S8 joins the frontend parser before
+publishing the target; a parse error therefore surfaces only after the Program is built, which
+wastes startup time on that rare failure but cannot hang. See the active
+[Flash-Next expert-helper reference][helper-overlap] for this startup order. End-to-end
+qualification of the follow-up is pending.
+
+[helper-overlap]: ../docs/maintainer/qwen3.8-flash-next-expert-helper.md#113-streaming-load
 
 ## 6. Test plan
 

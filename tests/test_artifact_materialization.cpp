@@ -10,10 +10,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -97,7 +99,7 @@ std::byte large_pattern(std::uint64_t payload_offset) {
     return static_cast<std::byte>((payload_offset * 2654435761U) >> 13);
 }
 
-ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture() {
+ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture(std::string_view suffix) {
     using Json   = ninfer::test::artifact_fixture::Json;
     Json objects = Json::array();
     for (std::size_t i = 0; i < kLargeOffsets.size(); ++i) {
@@ -116,7 +118,7 @@ ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture() {
             {"identity", {{"model_id", "fixture-model"}, {"weights_id", "fixture-weights"}}},
             {"objects", std::move(objects)},
         },
-        "large-materialization");
+        suffix);
     const ninfer::artifact::Reader reader(fixture.path);
     const std::uint64_t base = reader.payload("weights/large-0").absolute_offset - kLargeOffsets[0];
     std::fstream file(fixture.path, std::ios::in | std::ios::out | std::ios::binary);
@@ -130,6 +132,32 @@ ninfer::test::artifact_fixture::TemporaryArtifact write_large_fixture() {
     }
     if (!file) { throw std::runtime_error("failed to fill the large materialization fixture"); }
     return fixture;
+}
+
+struct LargePlan {
+    std::vector<ninfer::artifact::ObjectHandle> handles;
+    ninfer::artifact::MaterializationPlan plan;
+};
+
+// Binds the large fixture's tensors: device-resident except the third, which is mapped host
+// memory.
+LargePlan bind_large(const ninfer::artifact::Reader& reader) {
+    ninfer::artifact::Binder binder(reader);
+    LargePlan out;
+    constexpr std::array<std::uint64_t, 1> shape = {kLargeElements};
+    for (std::size_t i = 0; i < kLargeOffsets.size(); ++i) {
+        const auto handle = binder.require_tensor(
+            "weights/large-" + std::to_string(i), ninfer::artifact::NumericFormat::BF16,
+            ninfer::artifact::StorageLayout::ContiguousLeV1, shape);
+        if (i == 2) {
+            binder.materialize_on_mapped_host(handle);
+        } else {
+            binder.materialize_on_device(handle);
+        }
+        out.handles.push_back(handle);
+    }
+    out.plan = binder.finish();
+    return out;
 }
 
 bool cuda_unavailable(cudaError_t error) {
@@ -299,27 +327,18 @@ int main() {
 
         // Large tensors across many read slots and workers, one of them mapped host memory: every
         // byte lands at its tensor's own position.
-        auto large_fixture = write_large_fixture();
+        auto large_fixture = write_large_fixture("large-materialization");
         ninfer::artifact::Reader large_reader(large_fixture.path);
-        ninfer::artifact::Binder large_binder(large_reader);
-        std::vector<ninfer::artifact::ObjectHandle> large_handles;
-        constexpr std::array<std::uint64_t, 1> large_shape = {kLargeElements};
-        for (std::size_t i = 0; i < kLargeOffsets.size(); ++i) {
-            const auto handle = large_binder.require_tensor(
-                "weights/large-" + std::to_string(i), ninfer::artifact::NumericFormat::BF16,
-                ninfer::artifact::StorageLayout::ContiguousLeV1, large_shape);
-            if (i == 2) {
-                large_binder.materialize_on_mapped_host(handle);
-            } else {
-                large_binder.materialize_on_device(handle);
-            }
-            large_handles.push_back(handle);
-        }
-        auto large = ninfer::artifact::materialize(large_reader, large_binder.finish(), device);
+        auto [large_handles, large_plan] = bind_large(large_reader);
+        auto large = ninfer::artifact::start_materialization(large_reader, large_plan, device);
+        std::vector<const void*> addresses;
+        addresses.reserve(large_handles.size());
+        for (const auto handle : large_handles) { addresses.push_back(large.device_data(handle)); }
+        large.finish_streaming();
         std::vector<std::byte> readback(kLargeElements * 2);
         for (std::size_t i = 0; i < large_handles.size(); ++i) {
-            CUDA_CHECK(cudaMemcpy(readback.data(), large.device_data(large_handles[i]),
-                                  readback.size(), cudaMemcpyDefault));
+            CUDA_CHECK(
+                cudaMemcpy(readback.data(), addresses[i], readback.size(), cudaMemcpyDefault));
             for (std::size_t j = 0; j < readback.size(); ++j) {
                 require(readback[j] == large_pattern(kLargeOffsets[i] + j),
                         "large materialized tensor differs from the artifact");
@@ -328,6 +347,58 @@ int main() {
         require(large.stats().h2d_bytes == 5 * kLargeElements * 2 &&
                     large.stats().mapped_host_bytes == kLargeElements * 2,
                 "large materialization statistics are incomplete");
+
+        const ninfer::artifact::LoadProgress failure{
+            .callback = [](std::string_view, std::uint64_t, std::uint64_t) {
+                throw std::runtime_error("injected dense progress failure");
+            }};
+        auto failed     = ninfer::artifact::start_materialization(parallel_reader, parallel_plan,
+                                                                  device, &failure);
+        bool propagated = false;
+        try {
+            failed.finish_streaming();
+        } catch (const std::runtime_error& error) {
+            propagated = std::string_view(error.what()) == "injected dense progress failure";
+        }
+        require(propagated, "dense load did not propagate the worker's failure at join");
+        bool sticky = false;
+        try {
+            failed.finish_streaming();
+        } catch (const std::runtime_error&) { sticky = true; }
+        require(sticky && failed.streaming_pending(),
+                "a failed dense load reported success on a later join");
+
+        // Bind before truncating so the short read happens in a streaming worker. Use a separate
+        // artifact so the intact fixture can still exercise abandonment and reload.
+        auto truncated_fixture = write_large_fixture("truncated-large-materialization");
+        ninfer::artifact::Reader truncated_reader(truncated_fixture.path);
+        const auto truncated_plan = bind_large(truncated_reader).plan;
+        std::filesystem::resize_file(truncated_fixture.path,
+                                     std::filesystem::file_size(truncated_fixture.path) / 2);
+        auto truncated =
+            ninfer::artifact::start_materialization(truncated_reader, truncated_plan, device);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool read_failed = false;
+            try {
+                truncated.finish_streaming();
+            } catch (const ninfer::artifact::ArtifactError& error) {
+                read_failed =
+                    std::string_view(error.what()).starts_with("short direct stream read");
+            }
+            require(read_failed && truncated.streaming_pending(),
+                    "a short artifact read did not fail the join every time");
+        }
+
+        // A started task that is never joined waits for its workers on destruction, leaving the
+        // device usable for the next load.
+        {
+            auto abandoned =
+                ninfer::artifact::start_materialization(large_reader, large_plan, device);
+            require(abandoned.streaming_pending(), "a started materialization has no stream");
+        }
+        auto after = ninfer::artifact::start_materialization(large_reader, large_plan, device);
+        after.finish_streaming();
+        require(!after.streaming_pending(), "a successful join left streaming pending");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -33,17 +33,24 @@ namespace ninfer::targets::qwen3_8_flash_next {
  * shared Qwen3.6 frontend.
  *
  * Construction reads from an opened artifact (the caller owns identity dispatch and the Reader,
- * which only needs to live through construction), accepts only qwen3.8-flash-next/f3-fp8-nvfp4,
+ * which must live through the dense load), accepts only qwen3.8-flash-next/f3-fp8-nvfp4,
  * binds every artifact object by its documented name, format, layout and shape (each fixed by the
  * profile), throws artifact::ArtifactError for another identity or a missing, extra or mismatched
  * object and propagates I/O, allocation and CUDA failures. A non-null `progress` receives the
- * materializer's "weights" phase from the constructing thread. The views stay valid while the
- * object lives; it is not movable because ModelView points into its storage.
+ * materializer's "weights" phase from the constructing thread in Synchronous mode and from the
+ * streaming thread in Overlapped mode. In Overlapped mode, only tensor metadata and host resources
+ * are usable until finish_dense_load(); destruction waits for streaming. The views stay valid
+ * while the object lives; it is not movable because ModelView points into its storage.
  */
 class LoadedModel {
 public:
+    enum class DenseLoad { Synchronous, Overlapped };
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                artifact::LoadProgress* progress = nullptr);
+                artifact::LoadProgress* progress = nullptr,
+                DenseLoad load                   = DenseLoad::Synchronous);
+
+    // Required before reading the dense tensor contents when using Overlapped.
+    void finish_dense_load() const;
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;

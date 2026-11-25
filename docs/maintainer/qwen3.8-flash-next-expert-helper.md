@@ -1019,8 +1019,9 @@ the only transient host memory besides the residue.
 - Verification: H records are checked by the uploader (GPU per-record U64 checksum against the CPU
   checksum of the slot bytes it transferred, before readiness). P, T and the CUDA mirror payloads are not
   read back at startup. The Program checks that every placement tier and the warm mirror set
-  received exactly their record counts; before the pass it checks that the store keeps exactly T
-  and that P, H and T partition the 24,576 records. Every record's SHA-256 from `ExpertRecordSource::stream` is checked
+  received exactly their record counts. Placement partitions the 24,576 records before the pass;
+  before the first tail write the store is checked to keep exactly T. Every record's SHA-256 from
+  `ExpertRecordSource::stream` is checked
   against a sequential direct read of its tensor, with the index derived from the codec map
   (`ninfer_artifact_direct_stream_real_test`), and the chunk-to-record mapping by
   `ninfer_flash_next_expert_record_source_test`. The startup line reports the whole record pass
@@ -1028,7 +1029,18 @@ the only transient host memory besides the residue.
 - Overlap: the n-gram resident tier's scan runs on its own thread during the pass (it reads its
   own SSD; both share the chipset uplink), and the Engine's checkpoint slab and KV RAM tier are
   allocated and registered on another thread while the dense weights load, before the Program
-  measures device memory.
+  measures device memory. The dense load allocates backing and slots before streaming, so
+  State, DFlash, helper setup and graph capture can run against stable addresses. Graph capture
+  does not replay the graphs or read dense values. The Program joins the load before measuring
+  fixed-slot capacity or calling helper placement, which reads the dense matrix scales. Without
+  a helper the Program joins before opening the full routed-record pass. A failed join is
+  sticky: every later join rethrows the load error. The Engine parses the tokenizer and template
+  on another thread from the retained resources and joins it before publishing the target, so a
+  parse error surfaces only after the Program is built.
+  Tail and adaptive-slack registration also overlaps streaming, after
+  fixed pools and read slots exist. Only registration can change free device memory between its
+  budget samples. Each chunk waits on the registration result before writing its first tail record;
+  a registration failure propagates to the reader and aborts startup.
 
 ### 11.4 Mirrors of helper records in flex slots
 

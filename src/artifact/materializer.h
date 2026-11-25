@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -63,24 +64,38 @@ struct MaterializationStats {
 
 class MaterializedArtifact {
 public:
-    MaterializedArtifact()                                           = default;
-    ~MaterializedArtifact()                                          = default;
-    MaterializedArtifact(MaterializedArtifact&&) noexcept            = default;
-    MaterializedArtifact& operator=(MaterializedArtifact&&) noexcept = default;
-    MaterializedArtifact(const MaterializedArtifact&)                = delete;
-    MaterializedArtifact& operator=(const MaterializedArtifact&)     = delete;
+    MaterializedArtifact();
+    ~MaterializedArtifact();
+    MaterializedArtifact(MaterializedArtifact&&) noexcept;
+    MaterializedArtifact& operator=(MaterializedArtifact&&) noexcept;
+    MaterializedArtifact(const MaterializedArtifact&)            = delete;
+    MaterializedArtifact& operator=(const MaterializedArtifact&) = delete;
 
     void* device_data(ObjectHandle handle) const;
     std::span<const std::byte> resource_bytes(ObjectHandle handle) const;
     std::vector<std::byte> take_resource_bytes(ObjectHandle handle);
 
+    // file_bytes and upload_seconds are complete only after finish_streaming() has succeeded; the
+    // other fields are final once the object is returned by prepare.
     const MaterializationStats& stats() const noexcept { return stats_; }
 
     DeviceArena& device_arena();
 
+    // Waits for tensor contents and finalizes transfer statistics, or propagates the load error.
+    // Only the constructing thread may call this; it is a no-op after a successful join. A failed
+    // join is sticky: every later call rethrows the load error and streaming_pending() stays true.
+    void finish_streaming() const;
+
+    [[nodiscard]] bool streaming_pending() const noexcept { return stream_task_ != nullptr; }
+
 private:
     friend MaterializedArtifact materialize(const Reader&, const MaterializationPlan&,
                                             DeviceContext&, LoadProgress*);
+    friend MaterializedArtifact start_materialization(const Reader&, const MaterializationPlan&,
+                                                      DeviceContext&, const LoadProgress*);
+    static MaterializedArtifact prepare(const Reader&, const MaterializationPlan&, DeviceContext&,
+                                        const LoadProgress*, std::launch);
+    struct StreamTask;
 
     struct ObjectStorage {
         void* device = nullptr;
@@ -90,10 +105,22 @@ private:
     std::unique_ptr<DeviceArena> device_arena_;
     std::unique_ptr<PinnedHostBuffer> mapped_host_;
     std::vector<ObjectStorage> objects_;
-    MaterializationStats stats_;
+    // Mutable because the join completes the statistics through the const interface that
+    // const model objects expose.
+    mutable MaterializationStats stats_;
+    // Joins before the destination allocations above are destroyed.
+    mutable std::unique_ptr<StreamTask> stream_task_;
 };
 
 MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan& plan,
                                  DeviceContext& device, LoadProgress* progress = nullptr);
+
+// Allocates tensor backing and read slots and reads the host resources before returning. Tensor
+// addresses (not contents) and host resources are available immediately; finish_streaming() is
+// required before reading tensor contents. The Reader and device must outlive the task, which
+// joins on destruction. The progress callback is copied and invoked on the streaming thread.
+MaterializedArtifact start_materialization(const Reader& reader, const MaterializationPlan& plan,
+                                           DeviceContext& device,
+                                           const LoadProgress* progress = nullptr);
 
 } // namespace ninfer::artifact

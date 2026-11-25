@@ -27,6 +27,7 @@
 #include <optional>
 #include <functional>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <new>
 #include <numeric>
@@ -338,29 +339,12 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
     const ExpertHelperPlacement& placement     = helper.placement();
     const ExpertSlotPlan& fixed                = helper.primary_plan();
     placement.validate(source.codecs());
-    // The allocations before the first read: the tail store, the slack and the fixed pools.
     const auto setup_start = std::chrono::steady_clock::now();
-
-    std::size_t free_before_bytes = 0;
-    std::size_t free_after_bytes  = 0;
-    std::size_t total_bytes       = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_before_bytes, &total_bytes));
-    const bool adaptive = options.expert_residency == ExpertResidencyMode::Adaptive;
-    ExpertHostStore tail(source.codecs(), kExpertHostChunkBytes, tail_records(placement));
-    std::optional<HostPinnedArena> slack;
-    if (adaptive) { slack.emplace(kExpertRamSlackBytes); }
-    CUDA_CHECK(cudaMemGetInfo(&free_after_bytes, &total_bytes));
-    check_host_registration("the expert tail store",
-                            tail.kept_bytes() + (adaptive ? kExpertRamSlackBytes : 0),
-                            free_before_bytes, free_after_bytes, planned_tail_mapping_bytes);
-    ExpertRecords records{std::move(tail),
-                          nullptr,
-                          {},
-                          plan_warm_flex(placement.admission_mask, placement.mirror_mask,
-                                         kExpertHelperCalibCounts, flex_addresses.size(),
-                                         options.lanes),
-                          std::move(slack),
-                          {}};
+    const bool adaptive    = options.expert_residency == ExpertResidencyMode::Adaptive;
+    ExpertRecords records;
+    records.warm_flex =
+        plan_warm_flex(placement.admission_mask, placement.mirror_mask, kExpertHelperCalibCounts,
+                       flex_addresses.size(), options.lanes);
     if (adaptive) { records.checksums.assign(source.codecs().size(), 0); }
     std::vector<std::uint64_t> mirror_destination(source.codecs().size(), 0);
     std::size_t warm_mirrors = 0;
@@ -370,16 +354,6 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
             flex_addresses[record.flex_slot];
         ++warm_mirrors;
     }
-    // Every record a 5090 path can read from the host (tail records through mapped memory, the
-    // admission-eligible ones also by copy) is kept, and no pinned or helper record is.
-    for (std::size_t index = 0; index < source.codecs().size(); ++index) {
-        const bool kept = records.store().kept(static_cast<std::int32_t>(index / kRoutedExperts),
-                                               static_cast<std::int32_t>(index % kRoutedExperts));
-        if (kept != (placement.tier(index) == ExpertPlacementTier::Tail)) {
-            throw std::logic_error("expert helper host store keeps the wrong records at record " +
-                                   std::to_string(index));
-        }
-    }
     for (std::size_t tag = 0; tag < records.pinned_pools.size(); ++tag) {
         if (fixed.slots[tag] > 0) {
             records.pinned_pools[tag] =
@@ -388,17 +362,49 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                                  static_cast<ops::MoeExpertCodec>(tag))));
         }
     }
+    // All device allocations except the tail/slack registrations are settled; the readers' side of
+    // the free-memory invariant is stated at `deliver`.
+    const auto tail_ready =
+        std::async(std::launch::async, [&] {
+            const StartupPhase phase("record-tail-registration");
+            device.bind_to_current_thread();
+            std::size_t free_before_bytes = 0;
+            std::size_t free_after_bytes  = 0;
+            std::size_t total_bytes       = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_before_bytes, &total_bytes));
+            records.tail.emplace(source.codecs(), kExpertHostChunkBytes, tail_records(placement));
+            if (adaptive) { records.slack.emplace(kExpertRamSlackBytes); }
+            CUDA_CHECK(cudaMemGetInfo(&free_after_bytes, &total_bytes));
+            check_host_registration(
+                "the expert tail store",
+                records.store().kept_bytes() + (adaptive ? kExpertRamSlackBytes : 0),
+                free_before_bytes, free_after_bytes, planned_tail_mapping_bytes);
+            // Only tail records have a host copy: mapped reads and cache admission both rely on it.
+            for (std::size_t index = 0; index < source.codecs().size(); ++index) {
+                const bool kept =
+                    records.store().kept(static_cast<std::int32_t>(index / kRoutedExperts),
+                                         static_cast<std::int32_t>(index % kRoutedExperts));
+                if (kept != (placement.tier(index) == ExpertPlacementTier::Tail)) {
+                    throw std::logic_error(
+                        "expert helper host store keeps the wrong records at record " +
+                        std::to_string(index));
+                }
+            }
+        }).share();
     report_startup_phase("record-pass-setup", setup_start);
     std::atomic<std::size_t> pinned_written{0}, helper_written{0}, tail_written{0},
         mirror_written{0};
     // Chunks run concurrently on the reader's workers. P and mirror copies (CUDA, load stream) and
     // H uploads (HIP DMA) read straight from the chunk's slot, which stays borrowed until the
-    // returned completion has waited for both; a failing chunk settles both itself.
+    // returned completion has waited for both; a failing chunk settles both itself. Workers only
+    // copy into storage allocated before the tail registration started, and must not allocate
+    // device memory or load device code: the registration measures free device memory.
     const auto deliver = [&](std::span<const ExpertRecordView> chunk,
                              std::size_t slot) -> artifact::Reader::Completion {
         device.bind_to_current_thread();
-        bool copied   = false;
-        bool uploaded = false;
+        bool copied           = false;
+        bool uploaded         = false;
+        ExpertHostStore* tail = nullptr;
         try {
             for (const ExpertRecordView& record : chunk) {
                 const auto index = static_cast<std::size_t>(record.index);
@@ -442,11 +448,17 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                     break;
                 }
                 case ExpertPlacementTier::Tail:
+                    if (tail == nullptr) {
+                        // A copy per wait: concurrent get() calls on one shared_future object are
+                        // unsynchronized. Also rethrows a registration failure on every waiter.
+                        std::shared_future<void>(tail_ready).get();
+                        tail = &records.store();
+                    }
                     if (adaptive) {
                         records.checksums[index] = expert_record_checksum(record.bytes);
                     }
-                    records.store().write_record(record.index / kRoutedExperts,
-                                                 record.index % kRoutedExperts, record.bytes);
+                    tail->write_record(record.index / kRoutedExperts, record.index % kRoutedExperts,
+                                       record.bytes);
                     tail_written.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
@@ -469,7 +481,10 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
             throw;
         }
     };
-    source.stream(deliver, report, staging.slots());
+    timed_startup_phase("record-pass-stream",
+                        [&] { source.stream(deliver, report, staging.slots()); });
+    const StartupPhase finish("record-pass-finish");
+    tail_ready.get(); // Surface failure even if no chunk needed the tail store.
     const auto expect = [](const char* tier, std::size_t written, std::int32_t first,
                            std::int32_t second) {
         if (written != static_cast<std::size_t>(first) + static_cast<std::size_t>(second)) {
@@ -492,6 +507,8 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
 
 // A primary-only Program shares the model's complete host store.
 ExpertRecords load_primary_expert_records(const LoadedModel& model, const ProgramOptions& options) {
+    // Serialize the dense and routed reads and their progress callbacks.
+    model.finish_dense_load();
     const artifact::LoadProgress progress{.callback = options.load_progress};
     return ExpertRecords{std::nullopt,
                          &model.full_expert_store(options.load_progress ? &progress : nullptr),
@@ -668,6 +685,14 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     bool ngram_loaded = false;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {
+        // DFlash and the helper constructor read descriptors and initialize their own buffers.
+        // Forward captures and uploads graphs without replaying them. Place is the first dense
+        // reader (matrix_scales D2H); release the dense staging before sampling free memory.
+        // This join is correct only while no constructor above reads tensor contents (audited:
+        // the n-gram open, State, PleRowFeeder, Dflash, KvExtents, ExpertHelper, ExpertResidency
+        // and Forward touch addresses, descriptors and their own buffers); a constructor that
+        // starts reading dense bytes must move this join before it.
+        model.finish_dense_load();
         // Forward owns the uploaded graphs. Planning now cannot displace any captured storage;
         // the pinned record pools enter the graphs only as contents of the expert address table.
         std::size_t free_bytes  = 0;
