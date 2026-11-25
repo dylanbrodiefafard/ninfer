@@ -1144,6 +1144,27 @@ __global__ void speculative_select_accepted_hidden_kernel(const __nv_bfloat16* h
         hidden[(static_cast<std::int64_t>(batch) * cols + col) * rows + row];
 }
 
+// speculative_rollback_token_counts. Grid [B], block 32: thread j of block b undoes column j of
+// row b when published[b] <= j < produced[b]. No shared memory; the decrements are atomic, so rows
+// that share a lane or columns that repeat a token need no ordering.
+__global__ void speculative_rollback_token_counts_kernel(
+    const std::int32_t* tokens, const std::int32_t* produced, const std::int32_t* published,
+    const std::int32_t* enabled, const std::int32_t* lanes, std::int32_t* counts,
+    std::int32_t width, std::int32_t vocab, std::int32_t lane_count) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (enabled[row] == 0) { return; }
+    const int first = published[row];
+    const int last  = produced[row];
+    const int lane  = lanes[row];
+    if (first < 0 || first > last || last > width || lane < 0 || lane >= lane_count) { __trap(); }
+    const int column = static_cast<int>(threadIdx.x);
+    if (column < first || column >= last) { return; }
+    const int token = tokens[row * width + column];
+    if (token < 0 || token >= vocab) { __trap(); }
+    const int previous = atomicSub(counts + static_cast<std::int64_t>(lane) * vocab + token, 1);
+    if (previous < 1) { __trap(); }
+}
+
 __global__ void proposal_remap_token_ids_kernel(std::int32_t* proposal_tokens,
                                                 std::int32_t proposal_count,
                                                 const std::int32_t* id_map, std::int32_t n) {

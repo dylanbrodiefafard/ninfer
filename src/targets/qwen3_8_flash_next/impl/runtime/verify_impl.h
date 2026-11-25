@@ -50,9 +50,8 @@ Forward::VerifyStorage Forward::allocate_verify(Allocator& allocator, const Forw
             storage.selector_ids = allocator.alloc(DType::I32, {16, width - 1, lanes});
             storage.selector_q   = allocator.alloc(DType::FP32, {16, width - 1, lanes});
         }
-        storage.lengths        = allocator.alloc(DType::I32, {lanes});
-        storage.anchors        = allocator.alloc(DType::I32, {lanes});
-        storage.count_snapshot = allocator.alloc(DType::I32, {kVocabRows, lanes});
+        storage.lengths     = allocator.alloc(DType::I32, {lanes});
+        storage.anchors     = allocator.alloc(DType::I32, {lanes});
         storage.token_masks = allocator.alloc(DType::I32, {(kTokenDomain + 31) / 32, width, lanes});
         storage.mask_sampling = allocator.alloc(
             DType::U8, {static_cast<std::int32_t>(sizeof(ops::SamplingConfig)), lanes});
@@ -316,10 +315,16 @@ void Forward::set_deferred_gdn_fold_rows(std::int32_t rows) {
 }
 
 void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
+    commit_prefix(commit_counts, {});
+}
+
+void Forward::commit_prefix(std::span<const std::int32_t> commit_counts,
+                            std::span<const std::int32_t> rollback) {
     require_resolved();
     const std::int32_t width = pending_verify_width_;
     const std::int32_t rows  = pending_verify_rows_;
-    if (width == 0 || commit_counts.size() != static_cast<std::size_t>(rows)) {
+    if (width == 0 || commit_counts.size() != static_cast<std::size_t>(rows) ||
+        (!rollback.empty() && rollback.size() != commit_counts.size())) {
         throw std::logic_error("Flash-Next commit requires the latest unresolved verify frame");
     }
     const auto& ingress =
@@ -348,7 +353,10 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
         commit.selectors[index] = std::max(0, count - 1);
         commit.enabled[index]   = count == 0 ? 0 : 1;
         commit.counts[index]    = count;
+        commit.rollback[index]  = rollback.empty() ? 0 : rollback[index];
     }
+    const bool undo_counts =
+        std::any_of(rollback.begin(), rollback.end(), [](std::int32_t word) { return word != 0; });
     pending_verify_width_ = 0;
     CUDA_CHECK(cudaMemcpyAsync(verify_.commit_ingress.data, &commit, sizeof(commit),
                                cudaMemcpyHostToDevice, stream_));
@@ -356,7 +364,22 @@ void Forward::commit_verify(std::span<const std::int32_t> commit_counts) {
         at(verify_.commit_ingress, offsetof(VerifyCommitIngress, selectors), DType::I32, {rows});
     const Tensor enabled =
         at(verify_.commit_ingress, offsetof(VerifyCommitIngress, enabled), DType::I32, {rows});
-    const SubChunk batch            = verify_batch(width, rows);
+    const SubChunk batch = verify_batch(width, rows);
+    if (undo_counts) {
+        // Graph B's egress holds the round's produced tokens and counts; the published counts and
+        // undo words were just uploaded with the commit ingress.
+        const Tensor produced_tokens =
+            at(verify_.spec_egress, offsetof(SpecEgress, tokens), DType::I32, {width, rows});
+        const Tensor produced =
+            at(verify_.spec_egress, offsetof(SpecEgress, counts), DType::I32, {rows});
+        const Tensor published =
+            at(verify_.commit_ingress, offsetof(VerifyCommitIngress, counts), DType::I32, {rows});
+        const Tensor undo =
+            at(verify_.commit_ingress, offsetof(VerifyCommitIngress, rollback), DType::I32, {rows});
+        Tensor counts = state_.sampling_counts_pool();
+        ops::speculative_rollback_token_counts(produced_tokens, produced, published, undo,
+                                               batch.lanes, counts, stream_);
+    }
     constexpr std::int32_t ple_rows = 9 * kPleKeyRows;
     const std::size_t canonical_bytes =
         static_cast<std::size_t>(state_.lanes()) * ple_rows * sizeof(std::uint16_t);

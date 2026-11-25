@@ -615,6 +615,9 @@ ninfer_add_op_test(ninfer_mtp_round_test
 ninfer_add_op_test(ninfer_speculative_round_test
   SOURCES ops/test_speculative_round.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_speculative_rollback_token_counts_test
+  SOURCES ops/test_speculative_rollback_token_counts.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_linear_test(ninfer_linear_q4_a16_test ops/linear/test_q4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q5_a16_test ops/linear/test_q5_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q6_a16_test ops/linear/test_q6_a16.cpp)
@@ -692,6 +695,7 @@ endforeach()
 # quick under racecheck, which tracks every shared-memory access; the GEMM-heavy linear and
 # projection sweeps take 5 to 50 minutes each under it and stay outside that label.
 ninfer_add_sanitizer_cases(ninfer_sampling_test)
+ninfer_add_sanitizer_cases(ninfer_argmax_test)
 ninfer_add_sanitizer_cases(ninfer_token_logprobs_test)
 ninfer_add_sanitizer_cases(ninfer_speculative_round_test)
 ninfer_add_sanitizer_cases(ninfer_gqa_attention_test)
@@ -712,7 +716,6 @@ set(ninfer_sanitizer_racecheck_tests
   ninfer_position_test
   ninfer_scalar_test
   ninfer_scatter_test
-  ninfer_argmax_test
   ninfer_sigmoid_mul_test
   ninfer_silu_mul_test
   ninfer_residual_add_test

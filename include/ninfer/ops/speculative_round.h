@@ -202,6 +202,37 @@ void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& sele
                                         cudaStream_t stream);
 
 /**
+ * Op: speculative_rollback_token_counts
+ *
+ * Math / indexing:
+ *   For each row b with enabled[b] != 0 and each published[b] <= j < produced[b]:
+ *     counts[tokens[j,b], lanes[b]] -= 1.
+ *   It undoes the token-count increments a speculative round made for tokens it produced but its
+ *   caller did not publish. A row with enabled[b] == 0 reads nothing past enabled[b] and writes
+ *   nothing.
+ *
+ * Logical shapes:
+ *   tokens is I32 [W,B] with W in [1,32], produced/published/enabled/lanes are I32 [B] with
+ *   B >= 1, and counts is I32 [V,L]; all are contiguous. counts does not overlap the inputs.
+ *
+ * Preconditions (device data, checked on the device for enabled rows):
+ *   0 <= published[b] <= produced[b] <= W, 0 <= lanes[b] < L, every undone token is in [0,V),
+ *   and no count falls below zero. A violation traps the kernel, which poisons the CUDA context
+ *   rather than let a lane's counts diverge from its published history. Enabled rows may share a
+ *   lane; the decrements are atomic.
+ *
+ * Effects:
+ *   Exact integer decrements of the selected counts only; every input is unchanged. All
+ *   per-round values are device data, so a captured launch replays with new rounds.
+ *
+ * Workspace:
+ *   None.
+ */
+void speculative_rollback_token_counts(const Tensor& tokens, const Tensor& produced,
+                                       const Tensor& published, const Tensor& enabled,
+                                       const Tensor& lanes, Tensor& counts, cudaStream_t stream);
+
+/**
  * Op: proposal_remap_token_ids
  *
  * Math / indexing:
