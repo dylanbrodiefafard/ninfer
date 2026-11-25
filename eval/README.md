@@ -291,25 +291,46 @@ performance windows. It is also written to `<job>/report/report.md` and `report.
 To compare p-less with the production sampler, and to spend a long unattended session well, use
 a per-model campaign configuration: [`configs/ladder-qwen3_8_27b.yaml`](configs/ladder-qwen3_8_27b.yaml)
 pins the levels a placement found and defines a `pless` suite (the temperature sweep, with
-greedy decoding as one arm) and a `preset` suite (the registered preset's truncation at several
-temperatures). The sampler mode is a server flag, so the two suites run against separate server
-processes. They share the seed, levels, item count, and round size, so they issue the same
-items in the same order and the report pairs them item by item. A family the configuration
-leaves without levels is placed by the `pless` suite, and the `preset` suite then runs from a
-copy of the configuration pinned to those levels.
-[`run_ladder_campaign.sh`](run_ladder_campaign.sh) runs both and writes the joined report:
+greedy decoding as one arm), a `preset` suite (the registered preset's truncation at the model
+card's temperature), and a `reference` suite (the same items on llama.cpp with the model card's
+sampler). The sampler mode is a server flag and llama.cpp is another server, so the suites run
+against separate server processes. They share the seed, levels, item count, and round size, so
+they issue the same items in the same order and the report pairs them item by item. A family
+the configuration leaves without levels is placed by the `pless` suite, and the other suites
+then run from copies of the configuration pinned to those levels.
+[`run_ladder_campaign.sh`](run_ladder_campaign.sh) runs them and writes the joined report:
 
 ```bash
 NINFER_ARTIFACT=models/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   eval/run_ladder_campaign.sh --config eval/configs/ladder-qwen3_8_27b.yaml --hours 9
 ```
 
-It starts the server for each phase, ends the phase by SIGINT at its share of the time (60% to
-the p-less sweep unless `--pless-share` says otherwise), and leaves both jobs resumable. A
-cancelled job keeps its trial log and its performance windows; `resume` continues it against a
-server in the same sampler mode. `NINFER_SERVE` replaces the server command, for example with a
-`docker run` wrapper, and `NINFER_SERVE_FLAGS` the flags both phases share. The manual
-equivalent is a `run` of the `pless` suite, then:
+It starts the server for each phase and ends the phase when its suite has run all its items or,
+by SIGINT, at its share of the time (60% of `--hours` to the p-less sweep unless `--pless-share`
+says otherwise). Every job stays resumable: a cancelled job keeps its trial log and its
+performance windows, and `resume` continues it against a server in the same mode.
+`NINFER_SERVE` replaces the server command, for example with a `docker run` wrapper, and
+`NINFER_SERVE_FLAGS` the flags both NInfer phases share.
+
+`--reference-hours H` adds the `reference` phase after the two NInfer phases, for at most that
+long. `REFERENCE_SERVE` is the complete command of the other server, which must serve OpenAI
+Chat Completions and `/health` on port 18080 and stay in the foreground:
+
+```bash
+REFERENCE_SERVE="llama-server -m Qwen3.8-27B-NVFP4-MTP-Q8attn.gguf --port 18080 --jinja \
+  --reasoning-format deepseek -ngl 999 --parallel 12 --ctx-size 98304 \
+  --spec-type draft-mtp --spec-draft-n-max 3" \
+NINFER_ARTIFACT=models/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
+  eval/run_ladder_campaign.sh --config eval/configs/ladder-qwen3_8_27b.yaml \
+    --hours 3.5 --pless-share 0.75 --reference-hours 1.75
+```
+
+A llama.cpp job caps reasoning with `reasoning_budget_tokens`, its counterpart of
+`thinking_token_budget`. The report takes a request's decode rate and draft acceptance from
+llama.cpp's `timings` block; llama.cpp does not count reasoning tokens, so those columns are
+empty for it, and its performance windows hold the client-side rate only.
+
+The manual equivalent of the NInfer phases is a `run` of the `pless` suite, then:
 
 ```bash
 eval/.venv/bin/python -m ninfer_eval ladder-pin --config eval/configs/ladder-qwen3_8_27b.yaml \

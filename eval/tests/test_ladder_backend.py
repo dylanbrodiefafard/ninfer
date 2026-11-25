@@ -348,6 +348,25 @@ class LadderBackendTest(unittest.TestCase):
             with self.assertRaises(ReportError):
                 build_report(jobs)
 
+    def test_llama_cpp_statistics_reach_the_report(self):
+        # llama-server has no `/metrics.json`, reports a request's decode rate and draft counts
+        # in a `timings` block, and does not count reasoning tokens.
+        body = """
+          families: {mult: {levels: [4, 5]}}
+          items_per_family: 20
+          arms: [{id: only, temperature: 1.0}]
+"""
+        model = FakeModel(llama_cpp=True)
+        with tempfile.TemporaryDirectory() as tmp, FakeServer(model) as server:
+            run_dir, _ = run_suite(write_config(Path(tmp), server.base_url, body))
+            job = load_job("llama", find_job_dir(run_dir, None))
+            self.assertEqual(job.server, {"metrics": False})
+            (arm,) = build_report([job], replicates=50)["arms"]
+            self.assertEqual(arm["request_decode_tokens_per_second"], 60.0)
+            self.assertAlmostEqual(arm["draft_acceptance"], 60 / 90)
+            self.assertIsNone(arm["mean_reasoning_tokens"])
+            self.assertIsNone(arm["reasoning_cap_rate"])
+
     def test_pinned_suite_runs_the_levels_another_job_placed(self):
         config_text = """
 schema_version: 1

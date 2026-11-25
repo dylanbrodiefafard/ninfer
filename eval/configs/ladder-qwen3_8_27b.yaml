@@ -1,14 +1,16 @@
 schema_version: 1
 
-# Ladder campaign for qwen3.8-27b/nvfp4 with DFlash2: a p-less temperature sweep and the
-# production sampler on the same items. `eval/run_ladder_campaign.sh` runs the two suites against
-# their own server processes (`preset` needs --no-p-less-sampling) and joins them in one report.
+# Ladder campaign for qwen3.8-27b/nvfp4 with DFlash2: a p-less temperature sweep, the model
+# card's sampler on the same items, and the same items on llama.cpp with the model card's
+# sampler. `eval/run_ladder_campaign.sh` runs the three suites against their own server
+# processes (`preset` needs --no-p-less-sampling, `reference` is another engine) and joins them
+# in one report.
 #
-# The two suites share the seed, the families, the item count, and the round size, so they
-# issue the same items in the same order and any completed part of one overlaps the other. A
-# family without levels is placed by the `pless` suite's reference arm, and the campaign script
-# pins the `preset` suite to the levels that suite ran. Neither suite has a time budget of its
-# own: the campaign script ends each one, and `resume` continues it.
+# The suites share the seed, the families, the item count, and the round size, so they issue
+# the same items in the same order and any completed part of one overlaps the others. A family
+# without levels is placed by the `pless` suite's reference arm, and the campaign script pins
+# the other suites to the levels that suite ran. No suite has a time budget of its own: each
+# ends with its items or at the campaign script's limit, and `resume` continues it.
 
 targets:
   ninfer:
@@ -19,6 +21,16 @@ targets:
     request:
       # A trial is at most 5,120 output tokens; a request this slow is a stuck lane.
       timeout_seconds: 600
+      retries: 2
+      retry_interval_seconds: 10
+  # llama-server on the same port, started by the campaign script after NInfer has stopped.
+  llamacpp:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18080/v1
+    model: llamacpp
+    max_concurrency: 12
+    request:
+      timeout_seconds: 1800
       retries: 2
       retry_interval_seconds: 10
 
@@ -35,19 +47,20 @@ suites:
             thinking_token_budget: 4096
         backend_args:
           # A seed selects the items. A campaign that should add evidence to the measured
-          # results takes a seed none of them used: 20261123 is taken.
-          seed: &seed 20261130
+          # results takes a seed none of them used: 20261123 and 20261130 are taken.
+          seed: &seed 20261207
           # Levels placed on this model at T=1.5 under the 4,096-token reasoning cap; see
-          # docs/maintainer/ladder-benchmark.md#measured-results. `mult` has no measured
-          # placement on this model and is placed at the start of the `pless` suite.
+          # docs/maintainer/ladder-benchmark.md#measured-results. `mult` is placed at the start
+          # of the `pless` suite: the levels it was given on 2026-11-24 (8, 9, 11, 12) were
+          # solved about 70% of the time, which is too easy to pin.
           families: &families
             trace: {levels: [15, 18, 21, 24]}
             mult: {}
             hampath: {levels: [12, 15, 18, 21]}
             subset: {levels: [7, 8]}
             sat: {levels: [4, 5, 6, 7]}
-          # More items than a night can use, so the supply never ends before the time does.
-          items_per_family: &items 1200
+          # 600 items in all. Raise it for a campaign that should run until its time limit.
+          items_per_family: &items 120
           reference_arm: t15
           # Accuracy is level from greedy decoding to T=1.5 and lower at T=2.0, so the arm at
           # 1.75 locates the fall.
@@ -69,10 +82,9 @@ suites:
             window_seconds: 90
             settle_seconds: 20
 
-  # Against a server started with --no-p-less-sampling. The arms keep the registered preset's
-  # truncation (top-p 0.95, top-k 20) and set the temperature: the upstream model card's
-  # thinking temperature of 0.6, one arm on each side of it. The preset's own T=2.0 and T=1.5
-  # are measured and solve almost nothing, so they are not repeated.
+  # Against a server started with --no-p-less-sampling. The arm keeps the registered preset's
+  # truncation (top-p 0.95, top-k 20) and sets the temperature of 1.0 that the Qwen3.8-27B model
+  # card recommends for thinking mode, which makes it the model card's sampler on NInfer.
   preset:
     jobs:
       - id: preset
@@ -84,13 +96,43 @@ suites:
           seed: *seed
           families: *families
           items_per_family: *items
-          reference_arm: prod_t06
+          reference_arm: published
           arms:
-            - {id: prod_t03, temperature: 0.3}
-            - {id: prod_t06, temperature: 0.6}
-            - {id: prod_t10, temperature: 1.0}
+            - {id: published, temperature: 1.0}
           racing: *racing
           performance: *performance
+
+  # The same items on llama.cpp with the model card's thinking-mode sampler, spelled out so
+  # that no server default takes part. `reasoning_budget_tokens` is llama.cpp's counterpart of
+  # NInfer's `thinking_token_budget`.
+  reference:
+    jobs:
+      - id: reference
+        backend: ladder
+        dataset: core
+        target: llamacpp
+        generation:
+          max_tokens: 5120
+          extra_body:
+            reasoning_budget_tokens: 4096
+        backend_args:
+          seed: *seed
+          families: *families
+          items_per_family: *items
+          reference_arm: published
+          arms:
+            - id: published
+              temperature: 1.0
+              top_p: 0.95
+              top_k: 20
+              presence_penalty: 0.0
+              extra_body: {min_p: 0.0, repeat_penalty: 1.0}
+          racing: *racing
+          # No lower concurrency steps: the job's twelve slots are measured over the whole run.
+          # llama.cpp's fastest single-request setting is another server configuration (one
+          # slot, another drafter), so a single-request step here would not measure it.
+          performance:
+            concurrency: []
 
 runtime:
   max_parallel_jobs: 1

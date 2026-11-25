@@ -37,6 +37,8 @@ class ChatResult:
     reasoning: str
     finish_reason: str
     usage: dict[str, Any]
+    # llama.cpp's per-request `timings` block; empty for a server that sends none.
+    timings: dict[str, Any]
     elapsed_seconds: float
 
 
@@ -165,10 +167,12 @@ def _parse_chat(raw: bytes, elapsed_seconds: float) -> ChatResult:
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise RequestError(f"malformed chat completion response: {exc}") from exc
     usage = data.get("usage")
+    timings = data.get("timings")
     return ChatResult(
         content=message.get("content") or "",
         reasoning=message.get("reasoning_content") or "",
         finish_reason=str(choice.get("finish_reason") or ""),
         usage=usage if isinstance(usage, dict) else {},
+        timings=timings if isinstance(timings, dict) else {},
         elapsed_seconds=elapsed_seconds,
     )

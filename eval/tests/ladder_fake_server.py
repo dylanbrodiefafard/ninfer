@@ -3,7 +3,9 @@
 It answers the `mult` family, whose reference answer is computable from the prompt alone, and
 solves each item with a probability that falls with the level and depends on the request
 temperature. That gives the tests a known ladder position and a known best temperature to
-recover. It also serves a `/metrics.json` with NInfer's counter names.
+recover. It also serves a `/metrics.json` with NInfer's counter names. With `llama_cpp` it
+reports its statistics the way llama-server does: no `/metrics.json`, and a `timings` block
+beside a plain usage block.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ class FakeModel:
         latency_seconds: float = 0.0,
         max_concurrency: int = 12,
         reject: bool = False,
+        llama_cpp: bool = False,
     ):
         self.level_50 = level_50
         self.slope = slope
@@ -41,6 +44,7 @@ class FakeModel:
         self.latency_seconds = latency_seconds
         self.max_concurrency = max_concurrency
         self.reject = reject
+        self.llama_cpp = llama_cpp
         self.lock = threading.Lock()
         self.requests: list[dict] = []
         self.in_flight = 0
@@ -88,7 +92,7 @@ def _handler(model: FakeModel) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True
 
         def do_GET(self) -> None:
-            if self.path != "/metrics.json":
+            if self.path != "/metrics.json" or model.llama_cpp:
                 self._send(404, {"error": "not found"})
                 return
             with model.lock:
@@ -130,29 +134,39 @@ def _handler(model: FakeModel) -> type[BaseHTTPRequestHandler]:
                 with model.lock:
                     model.in_flight -= 1
                     model.decode_tokens += 100
-            self._send(
-                200,
-                {
-                    "choices": [
-                        {
-                            "message": {"content": content, "reasoning_content": "thinking"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": 40,
-                        "completion_tokens": 100,
-                        "completion_tokens_details": {
-                            "reasoning_tokens": 80,
-                            "accepted_prediction_tokens": 60,
-                            "rejected_prediction_tokens": 20,
-                        },
-                        "prompt_tokens_details": {
-                            "ninfer": {"ttft_ms": 5.0, "decode": {"tok_s": 150.0}}
-                        },
+            response = {
+                "choices": [
+                    {
+                        "message": {"content": content, "reasoning_content": "thinking"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 100,
+                    "completion_tokens_details": {
+                        "reasoning_tokens": 80,
+                        "accepted_prediction_tokens": 60,
+                        "rejected_prediction_tokens": 20,
+                    },
+                    "prompt_tokens_details": {
+                        "ninfer": {"ttft_ms": 5.0, "decode": {"tok_s": 150.0}}
                     },
                 },
-            )
+            }
+            if model.llama_cpp:
+                response["usage"] = {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 100,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                }
+                response["timings"] = {
+                    "predicted_n": 100,
+                    "predicted_per_second": 60.0,
+                    "draft_n": 90,
+                    "draft_n_accepted": 60,
+                }
+            self._send(200, response)
 
     return Handler
 

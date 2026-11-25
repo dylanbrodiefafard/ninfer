@@ -709,7 +709,12 @@ def _number(value: Any) -> float | None:
 
 
 def _usage_fields(result: ChatResult) -> dict[str, Any]:
-    """Flatten the OpenAI usage block and NInfer's per-request statistics, where present."""
+    """Flatten the OpenAI usage block and the server's own per-request statistics.
+
+    NInfer reports them inside the usage block, llama.cpp in a `timings` block beside it. The
+    decode rate and the draft counts mean the same in both; time to first token and the
+    reasoning token count have no llama.cpp counterpart and stay absent for it.
+    """
     usage = result.usage
     completion = usage.get("completion_tokens_details")
     completion = completion if isinstance(completion, dict) else {}
@@ -717,15 +722,25 @@ def _usage_fields(result: ChatResult) -> dict[str, Any]:
     ninfer = prompt.get("ninfer") if isinstance(prompt, dict) else None
     ninfer = ninfer if isinstance(ninfer, dict) else {}
     decode = ninfer.get("decode") if isinstance(ninfer.get("decode"), dict) else {}
+    timings = result.timings
+    accepted = _number(completion.get("accepted_prediction_tokens"))
+    rejected = _number(completion.get("rejected_prediction_tokens"))
+    drafted = _number(timings.get("draft_n"))
+    if accepted is None and drafted is not None:
+        accepted = _number(timings.get("draft_n_accepted"))
+        rejected = drafted - accepted if accepted is not None else None
+    decode_rate = _number(decode.get("tok_s"))
     return {
         "finish_reason": result.finish_reason,
         "elapsed_seconds": result.elapsed_seconds,
         "prompt_tokens": _number(usage.get("prompt_tokens")),
         "completion_tokens": _number(usage.get("completion_tokens")),
         "reasoning_tokens": _number(completion.get("reasoning_tokens")),
-        "accepted_prediction_tokens": _number(completion.get("accepted_prediction_tokens")),
-        "rejected_prediction_tokens": _number(completion.get("rejected_prediction_tokens")),
+        "accepted_prediction_tokens": accepted,
+        "rejected_prediction_tokens": rejected,
         "ttft_ms": _number(ninfer.get("ttft_ms")),
-        "decode_tok_s": _number(decode.get("tok_s")),
+        "decode_tok_s": decode_rate
+        if decode_rate is not None
+        else _number(timings.get("predicted_per_second")),
         "recovery": ninfer.get("recovery") if isinstance(ninfer.get("recovery"), dict) else None,
     }

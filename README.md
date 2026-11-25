@@ -106,6 +106,39 @@ Separate exact-answer needle-retrieval tests passed both standard and multikey c
 260K with NVFP4 KV. Test conditions, limitations, accuracy reproduction and historical results
 are in [docs/performance.md](docs/performance.md).
 
+### Compared with llama.cpp
+
+Measured **2026-11-24 on the same RTX 5090**: 600 reasoning tasks from NInfer's ladder benchmark,
+the same tasks on both engines, each with a 4,096-token reasoning budget. NInfer ran p-less
+sampling at its default temperature of 1.5. llama.cpp (master `33aeb17`) ran the sampler the
+Qwen3.8-27B model card recommends for thinking mode (temperature 1.0, top-p 0.95, top-k 20) on
+an NVFP4 GGUF of the same model, with the speculative-decoding setting that measured fastest
+for each row.
+
+| | NInfer | llama.cpp | Difference |
+|---|---:|---:|---:|
+| Tasks solved | 55.5% | 50.2% | +5.3 points |
+| Output tokens/s, twelve concurrent requests | 1,403 | 832 | 1.69× |
+| Output tokens/s, one request | 339 | 238 | 1.42× |
+
+- **Accuracy.** The 5.3 points have a 95% interval of 0.7 to 9.8, at the same number of output
+  tokens per task. The gain is the sampler's: with the model card's sampler NInfer solves 48.5%,
+  level with llama.cpp (−1.7 points, interval −6.5 to +3.0), and at 1,359 tokens/s it is still
+  1.63× as fast.
+- **Throughput.** llama.cpp gains from more slots than NInfer has lanes: 907 tokens/s at sixteen
+  and 970 at twenty, which fills the card's memory. NInfer's twelve lanes produce 1.45× that.
+- **One request.** llama.cpp's fastest single-request setting uses a DFlash2 drafter and its
+  fastest twelve-slot setting uses MTP drafts, so its two rows come from different server
+  configurations. NInfer's come from one twelve-lane server.
+
+The two engines do not hold identical weights. The GGUF
+([`utautako/Qwen3.8-27B-NVFP4-MTP-Q8attn-GGUF`](https://huggingface.co/utautako/Qwen3.8-27B-NVFP4-MTP-Q8attn-GGUF))
+keeps NVFP4 MLP matrices and 8-bit attention; NInfer's artifact is NVFP4 throughout, with an
+NVFP4 KV cache. These rates are whole reasoning trials of about 3,800 output tokens, prompt
+processing included, so they are not comparable with the generation table above. Settings, the
+llama.cpp tuning runs and the limits of the comparison are in the
+[ladder benchmark reference](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-p-less-temperature-and-llamacpp-2026-11-24).
+
 ## Build
 
 Requires 64-bit Linux, an RTX 5090, a CUDA 13.1-compatible NVIDIA driver, CUDA Toolkit 13.1 or
@@ -169,34 +202,48 @@ presence/frequency penalties. The default temperature is **1.5**.
 Use `--temperature` to tune sampling, `--greedy` for argmax, or `--no-p-less-sampling` for
 conventional filters and penalties. The [CLI guide](docs/cli.md) and `--help` list the controls.
 
-**Measured on Qwen3.8-27B NVFP4 with DFlash2, 2026-11-23, twelve concurrent requests:**
+**Measured on Qwen3.8-27B NVFP4 with DFlash2, twelve concurrent requests, in two campaigns on
+separate sets of tasks (2026-11-23 and 2026-11-24):**
 
-| Sampler | Temperature | Items | Accuracy | Draft acceptance | Tokens/s per request |
+| Sampler | Temperature | Accuracy 2026-11-23 (items) | Accuracy 2026-11-24 (items) | Draft acceptance | Tokens/s per request |
 |---|---:|---:|---:|---:|---:|
-| p-less | greedy | 2,058 | 56.8% | 79.9% | 123.0 |
-| p-less | 1.0 | 2,058 | 56.1% | 79.4% | 122.7 |
-| p-less (default) | 1.5 | 2,059 | 56.0% | 78.8% | 122.1 |
-| p-less | 2.0 | 303 | 44.2% | 74.3% | 118.2 |
-| top-p 0.95, top-k 20 | 0.6 | 2,725 | 52.6% | 78.9% | 121.9 |
-| top-p 0.95, top-k 20 | 1.0 | 1,105 | 47.7% | 76.2% | 119.5 |
-| top-p 0.95, top-k 20 | 1.5 | 304 | 24.1% | 67.7% | 111.8 |
-| top-p 0.95, top-k 20 | 2.0 | 305 | 1.7% | 46.3% | 87.9 |
+| p-less | greedy | 56.8% (2,058) | 57.5% (600) | 79.6% | 123.0 |
+| p-less | 1.0 | 56.1% (2,058) | 55.2% (600) | 79.2% | 122.6 |
+| p-less (default) | 1.5 | 56.0% (2,059) | 55.5% (600) | 78.7% | 122.1 |
+| p-less | 1.75 | — | 52.2% (600) | 77.1% | 121.0 |
+| p-less | 2.0 | 44.2% (303) | 48.5% (303) | 73.9% | 118.6 |
+| top-p 0.95, top-k 20 | 0.6 | 52.6% (2,725) | — | 78.9% | 121.9 |
+| top-p 0.95, top-k 20 (model card) | 1.0 | 47.7% (1,105) | 48.5% (600) | 75.1% | 119.0 |
+| top-p 0.95, top-k 20 | 1.5 | 24.1% (304) | — | 67.7% | 111.8 |
+| top-p 0.95, top-k 20 | 2.0 | 1.7% (305) | — | 46.3% | 87.9 |
 
-On the same 2,059 items, p-less at its default temperature is **3.7 points more accurate** than
-the best conventional setting (95% interval 1.2 to 6.1), at the same output-token cost and the
-same speed. P-less accuracy is flat from greedy decoding to temperature 1.5 and falls by 2.0.
-The conventional filters lose accuracy and DFlash2 draft acceptance with every step up in
-temperature; p-less keeps both through 1.5.
+P-less at its default temperature is more accurate than the conventional sampler in both
+campaigns, at the same output-token cost and the same speed. It is **3.7 points** above the best
+conventional setting tested, temperature 0.6 (95% interval 1.2 to 6.1, on 2,059 shared items),
+and **7.0 points** above the setting the Qwen3.8-27B model card recommends for thinking mode,
+temperature 1.0 (2.5 to 11.7, on 600 shared items). The conventional filters lose accuracy and
+DFlash2 draft acceptance with every step up in temperature; p-less keeps both through 1.5.
+
+P-less has no single best temperature on these tasks. Over the 2,658 items of both campaigns,
+greedy decoding, 1.0 and 1.5 lie within 1.4 points of each other, which the measurement does not
+separate (95% intervals of ±2.6 points). Temperature 1.75 is 3.3 points below 1.5 and 5.3 below
+greedy decoding, and 2.0 is 10 points below 1.5, so **the default of 1.5 is the highest
+temperature that costs no measured accuracy**.
 
 The workload is NInfer's ladder benchmark: generated reasoning tasks in five families (program
 tracing, exact multiplication, route finding, subset sum and constraint satisfaction), placed at
-the difficulty the model solves about half the time with a 4,096-token reasoning budget. Settings
+the difficulty the model solves about half the time with a 4,096-token reasoning budget. The
+campaigns used different tasks, and the multiplication family was redefined between them, so
+compare accuracies within a column. Draft acceptance and tokens/s cover both campaigns. Settings
 with fewer items were eliminated early and ran only the first items, so compare them through the
 paired differences in the full results. Three limits apply: about three trials in four reach the
 reasoning budget, so the differences are mostly in the answer given after reasoning is closed;
 the best conventional setting was the lowest temperature tested, so a lower one may narrow the
 gap; and this is one model on synthetic tasks. Full results, intervals and method are in the
-[ladder benchmark reference](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-with-dflash2-p-less-against-the-conventional-sampler-2026-11-23).
+ladder benchmark reference, for
+[2026-11-23](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-with-dflash2-p-less-against-the-conventional-sampler-2026-11-23)
+and
+[2026-11-24](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-p-less-temperature-and-llamacpp-2026-11-24).
 
 Papers:
 

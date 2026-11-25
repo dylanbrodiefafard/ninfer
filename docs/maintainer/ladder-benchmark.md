@@ -209,6 +209,14 @@ in rounds whose order depends only on the seed, the levels, and the round size, 
 jobs work through the same items in the same order and whatever each completes overlaps.
 `eval/run_ladder_campaign.sh` runs the pair unattended, one server process per phase.
 
+Another engine is one more job of the same kind. The runner needs only OpenAI Chat Completions,
+so a job against llama.cpp's `llama-server` with the same seed and levels issues the same items,
+and the report pairs it with the NInfer jobs item by item. Two request fields differ: the
+reasoning cap is `reasoning_budget_tokens` there, which closes the reasoning block at the limit
+as `thinking_token_budget` does, and the model card's sampler is spelled out in the arm because
+no server preset supplies it. The campaign script runs such a job as its optional `reference`
+phase.
+
 With racing enabled, items are issued in rounds. When a round completes, each unprotected arm is
 compared with the current leader on the items both ran, and an arm whose bootstrap probability
 of beating the leader is below 2% receives no further trials. Dispatch never waits for the
@@ -241,6 +249,12 @@ comparable with them number for number. The steps are client concurrency against
 started with its maximum lane count; a server started with fewer lanes holds fewer graphs and a
 different KV split, which the README measurement covers. `ninfer-serve` admits at most 12
 requests, so there is no C16 step.
+
+A server without `/metrics.json` has no counters to difference. For llama.cpp the window holds
+the client-side rate alone, the output tokens of the requests that finished inside it over its
+length, which is accurate for the long final window and coarse for a short one. Its
+per-request decode rate and draft counts come from the `timings` block of each response. It
+does not count reasoning tokens, so the reasoning columns of the report are empty for it.
 
 A batch mixes arms, so a window's aggregate rate is not attributable to one temperature. The
 per-arm speed figures are the draft acceptance and the per-request decode rate of that arm's own
@@ -372,16 +386,23 @@ requests; the campaign measures each step for 90 s.
 ### Campaign design for one night
 
 [`eval/configs/ladder-qwen3_8_27b.yaml`](../../eval/configs/ladder-qwen3_8_27b.yaml) pins those
-levels for `eval/run_ladder_campaign.sh`, except for `mult`, which has no measured placement
-under its current definition: the p-less phase places it with its reference arm, and the script
-runs the production phase from a copy of the configuration that `ninfer-eval ladder-pin` pins
-to the levels the p-less phase ran, so both phases issue the same items. The p-less phase takes
-60% of the time with five arms: greedy decoding and T = 1.0, 1.5, 1.75, 2.0. The
-production-sampler phase takes 40% with three: the registered preset's truncation (top-p 0.95,
-top-k 20) at T = 0.3, 0.6, 1.0. Nine hours give about 7,000 p-less and 4,800 production trials,
-which resolves accuracy differences of about four points between arms that run the whole night
-and token ratios within a few percent. The campaign of 2026-11-23 ran this design with
-T = 0.7 in place of 1.75 and with the registered preset's T = 2.0 and T = 1.5 in place of 0.3.
+levels for `eval/run_ladder_campaign.sh`, except for `mult`, which the p-less phase places with
+its reference arm. The script runs the later phases from copies of the configuration that
+`ninfer-eval ladder-pin` pins to the levels the p-less phase ran, so every phase issues the same
+items. The configuration holds 120 items per family, 600 in all, and three suites:
+
+- `pless`, five arms: greedy decoding and T = 1.0, 1.5, 1.75, 2.0;
+- `preset`, one arm on a `--no-p-less-sampling` server: the registered preset's truncation
+  (top-p 0.95, top-k 20) at T = 1.0, which is the sampler the Qwen3.8-27B model card recommends
+  for thinking mode;
+- `reference`, one arm on llama.cpp: the same sampler, with every field of the model card's
+  recommendation in the request.
+
+The three phases took 2 h 10 min, 32 min, and 46 min on 2026-11-24, and 600 shared items put
+a 95% interval of about ±4.5 points on a paired accuracy difference. A campaign meant
+to fill a night raises `items_per_family` and lets the time limits end the phases. The campaign
+of 2026-11-23 ran nine hours with 1,200 items per family, T = 0.7 in place of 1.75, and
+production-sampler arms at T = 0.6, 1.0, 1.5 and 2.0.
 
 ### Qwen3.8-27B NVFP4 with DFlash2, p-less against the conventional sampler (2026-11-23)
 
@@ -466,9 +487,170 @@ The capped share is not a setting to reduce. A search trial that ends before the
 so at a level solved half the time about half the trials are capped by construction, and on
 `mult` and `trace` the model keeps checking a finished computation until the cap closes it. Of
 the 3.7 points between p-less T=1.5 and the best production arm, 3.0 are trials solved at the
-cap and 0.7 trials solved before it. The next campaign on this model adds a p-less arm near
-T=1.75 and production-sampler arms below T=0.6; a second cap with re-placed levels would show
-whether the ranking depends on the budget.
+cap and 0.7 trials solved before it. Production-sampler arms below T=0.6 would close the open
+end of that sweep, and a second cap with re-placed levels would show whether the ranking depends
+on the budget.
+
+### Qwen3.8-27B NVFP4, p-less temperature and llama.cpp (2026-11-24)
+
+One campaign on 600 items (120 per family, seed 20261130), run by
+`eval/run_ladder_campaign.sh --hours 3.5 --pless-share 0.75 --reference-hours 1.75` with
+[`eval/configs/ladder-qwen3_8_27b.yaml`](../../eval/configs/ladder-qwen3_8_27b.yaml). Every arm
+ran the same items at the levels of the 2026-11-22 placement, except `mult`, whose current
+definition the p-less phase placed at levels 8, 9, 11 and 12. The cap is the 4,096-token
+reasoning budget inside 5,120 output tokens. The three phases completed 2,775, 600 and 600
+trials with no failed trial.
+
+| Phase | Server | Sampler |
+|---|---|---|
+| `pless` | NInfer, the artifact and flags of the results above: twelve lanes, adaptive DFlash2 K7, NVFP4 KV | p-less at greedy, T = 1.0, 1.5, 1.75, 2.0 |
+| `preset` | the same with `--no-p-less-sampling` | top-p 0.95, top-k 20, T = 1.0 |
+| `reference` | llama.cpp `33aeb17` (master of 2026-11-24), twelve slots, MTP drafts of three tokens | top-p 0.95, top-k 20, T = 1.0, min-p 0, no penalties |
+
+T = 1.0 with top-p 0.95 and top-k 20 is the sampler the Qwen3.8-27B model card gives for
+thinking mode. The llama.cpp request states every field of it and a
+`reasoning_budget_tokens` of 4,096, which forces the reasoning close as NInfer's
+`thinking_token_budget` does.
+
+llama.cpp ran `Qwen3.8-27B-NVFP4-MTP-Q8attn.gguf` from
+`utautako/Qwen3.8-27B-NVFP4-MTP-Q8attn-GGUF` (17.8 GiB: NVFP4 MLP matrices, Q8_0 attention, and
+the MTP head), built with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a-real` in Release mode
+and started with `--parallel 12 --ctx-size 98304 --n-gpu-layers 999 --flash-attn on --jinja
+--chat-template-file` (the model's own template) `--spec-type draft-mtp --spec-draft-n-max 3`.
+It is the same checkpoint in the same size class as the NInfer artifact and a different
+quantization of it: its attention matrices are 8-bit where NInfer's are NVFP4, and its KV cache
+is not NVFP4. The two servers tokenized all 600 prompts to the same length.
+
+| Engine | Sampler | T | Items | Accuracy (95% interval) | No answer | Output tokens | Draft acceptance | Request tokens/s | Solved per hour |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| NInfer | p-less | greedy | 600 | 57.5% [53.8%, 61.3%] | 2.7% | 3,790 | 78.7% | 122.8 | 805 |
+| NInfer | p-less | 1.0 | 600 | 55.2% [51.3%, 58.7%] | 2.8% | 3,789 | 78.5% | 122.4 | 770 |
+| NInfer | p-less | 1.5 | 600 | 55.5% [51.5%, 59.0%] | 3.8% | 3,800 | 78.1% | 122.0 | 770 |
+| NInfer | p-less | 1.75 | 600 | 52.2% [48.2%, 56.2%] | 8.3% | 3,863 | 77.1% | 121.0 | 706 |
+| NInfer | p-less | 2.0 | 303 | 48.5% [43.2%, 54.1%] | 19.5% | 3,979 | 73.4% | 118.9 | 626 |
+| NInfer | top-p 0.95, top-k 20 | 1.0 | 600 | 48.5% [44.5%, 52.3%] | 5.5% | 3,883 | 73.1% | 118.1 | 637 |
+| llama.cpp | top-p 0.95, top-k 20 | 1.0 | 600 | 50.2% [46.2%, 54.3%] | 0.3% | 3,764 | 67.8% | 70.9 | 408 |
+
+Racing eliminated p-less T=2.0 after 303 items; its accuracy is comparable with the others only
+through the paired differences. Draft acceptance counts DFlash2 drafts on NInfer and MTP drafts
+on llama.cpp, so the two are not the same quantity.
+
+Paired differences on shared items (percentage points, 95% interval):
+
+| Arm | Against | Shared items | Accuracy difference | Output-token ratio |
+|---|---|---:|---:|---:|
+| NInfer p-less greedy | llama.cpp | 600 | +7.3 [+2.7, +12.0] | 1.007 [0.992, 1.024] |
+| NInfer p-less T=1.0 | llama.cpp | 600 | +5.0 [-0.2, +9.7] | 1.007 [0.991, 1.023] |
+| NInfer p-less T=1.5 | llama.cpp | 600 | +5.3 [+0.7, +9.8] | 1.010 [0.995, 1.026] |
+| NInfer p-less T=1.75 | llama.cpp | 600 | +2.0 [-2.8, +6.7] | 1.026 [1.010, 1.044] |
+| NInfer top-p/top-k T=1.0 | llama.cpp | 600 | -1.7 [-6.5, +3.0] | 1.032 [1.016, 1.048] |
+| NInfer top-p/top-k T=1.0 | NInfer p-less T=1.5 | 600 | -7.0 [-11.7, -2.5] | 1.022 [1.005, 1.040] |
+| NInfer p-less greedy | NInfer p-less T=1.5 | 600 | +2.0 [-2.2, +6.3] | 0.997 [0.980, 1.014] |
+| NInfer p-less T=1.0 | NInfer p-less T=1.5 | 600 | -0.3 [-4.8, +4.5] | 0.997 [0.981, 1.012] |
+| NInfer p-less T=1.75 | NInfer p-less T=1.5 | 600 | -3.3 [-8.0, +1.5] | 1.017 [1.000, 1.034] |
+| NInfer p-less T=1.75 | NInfer p-less greedy | 600 | -5.3 [-10.0, -0.3] | 1.019 [1.002, 1.038] |
+| NInfer p-less T=2.0 | NInfer p-less T=1.5 | 303 | -9.5 [-16.1, -2.8] | 1.052 [1.026, 1.076] |
+
+Accuracy by family:
+
+| Engine and sampler | `hampath` | `mult` | `sat` | `subset` | `trace` |
+|---|---:|---:|---:|---:|---:|
+| NInfer p-less greedy | 55.0% | 76.7% | 53.3% | 52.5% | 50.0% |
+| NInfer p-less T=1.0 | 55.0% | 66.7% | 57.5% | 52.5% | 44.2% |
+| NInfer p-less T=1.5 | 52.5% | 70.8% | 55.0% | 50.0% | 49.2% |
+| NInfer p-less T=1.75 | 50.8% | 59.2% | 55.0% | 51.7% | 44.2% |
+| NInfer top-p/top-k T=1.0 | 39.2% | 59.2% | 55.0% | 51.7% | 37.5% |
+| llama.cpp top-p/top-k T=1.0 | 40.8% | 60.0% | 52.5% | 55.0% | 42.5% |
+
+The p-less temperature, with the 2026-11-23 campaign pooled in. The two campaigns share no
+item, so the pooled difference is the mean of their two family-mean paired differences, with
+items resampled inside each family of each campaign:
+
+| Arm | Against | Items | 2026-11-23 | 2026-11-24 | Pooled (95% interval) |
+|---|---|---:|---:|---:|---:|
+| greedy | T=1.5 | 2,658 | +0.8 | +2.0 | +1.4 [-1.2, +3.9] |
+| T=1.0 | T=1.5 | 2,658 | +0.1 | -0.3 | -0.1 [-2.7, +2.4] |
+| T=2.0 | T=1.5 | 606 | -11.2 | -9.5 | -10.3 [-15.1, -5.6] |
+
+Speed, in output tokens per second summed over the concurrent requests:
+
+| Concurrent requests | NInfer, p-less | NInfer, top-p/top-k | llama.cpp | llama.cpp setting | Device memory, NInfer / llama.cpp |
+|---:|---:|---:|---:|---|---:|
+| 1 | 339 | - | 238 | one slot, DFlash2 drafter, probabilistic drafts of up to seven tokens | 26.1 / 22.4 GB |
+| 12 | 1,403 | 1,359 | 832 | twelve slots, MTP drafts of three tokens | 26.1 / 27.5 GB |
+| 16 | - | - | 907 | sixteen slots, MTP drafts of three tokens | - / 30.7 GB |
+| 20 | - | - | 970 | twenty slots of 6,400 tokens, MTP drafts of three tokens | - / 31.2 GB |
+
+The rows at twelve are the campaign's three phases: output tokens over the time in which all
+twelve workers held a request, 7,098 s, 1,416 s and 2,688 s. The p-less figure is the sweep's
+mix of arms; the per-request rates of its arms from greedy decoding to T=1.75 lie within 1.5%
+of each other. The other rows are separate runs of the first items of each family at the
+campaign's levels, full-length trials with the same caps: 40 items for one request, where the
+rate is output tokens over request time and includes the prompt, and 160 items for sixteen and
+twenty slots. NInfer served its single request from the twelve-lane server of the campaign; a
+server started with one lane measured 349 tokens/s in 19.4 GB. `ninfer-serve` has at most twelve
+lanes, and twenty llama.cpp slots fill the card.
+
+llama.cpp's settings were chosen by short closed-loop probes on ladder prompts with the model
+card's sampler, 768 to 1,024 output tokens per request (tokens/s summed over the requests):
+
+| llama.cpp speculation | One slot | Twelve slots |
+|---|---:|---:|
+| none | 74 | 460 to 477 |
+| MTP, two draft tokens | 154 | 636 |
+| MTP, three draft tokens | 169 to 173 | 649 |
+| MTP, four draft tokens | 182 | 539 |
+| MTP, six draft tokens | 183 | - |
+| DFlash2 drafter (`z-lab/Qwen3.8-27B-DFlash2-GGUF`, Q8_0), greedy drafts of up to seven | 227 | 500 |
+| DFlash2 drafter, probabilistic drafts | 253 | 547 |
+
+A minimum draft probability (`--spec-draft-p-min`) lowered both drafters' single-slot rates.
+
+What the campaign establishes:
+
+- The p-less temperature has a plateau, not an optimum. Greedy decoding, T=1.0 and T=1.5 are
+  not separated in either campaign or in 2,658 pooled items, where the intervals are ±2.6
+  points wide. Greedy decoding is ahead in both campaigns, by 1.4 points pooled, which those
+  intervals do not resolve; the lead comes from `mult` in both.
+- The plateau ends between 1.5 and 1.75. T=1.75 is 3.3 points below T=1.5 and 5.3 [0.3, 10.0]
+  below greedy decoding, and its share of trials without an answer is twice that of T=1.5.
+  T=2.0 is 10 points below. The default of 1.5 is therefore the highest temperature not
+  measured below the best arm, with no margin above it.
+- NInfer with p-less at T=1.5 is 5.3 points [0.7, 9.8] more accurate than llama.cpp with the
+  model card's sampler, at the same output-token cost, and with greedy decoding 7.3 points
+  [2.7, 12.0].
+- The accuracy difference is the sampler's, not the engine's. NInfer with the model card's
+  sampler is level with llama.cpp with it (-1.7 [-6.5, +3.0]) and 7.0 points [2.5, 11.7] below
+  NInfer with p-less at T=1.5. As on 2026-11-23, the p-less gain is in `hampath`, `mult` and
+  `trace`.
+- At twelve concurrent requests NInfer produces 1.69 times llama.cpp's output tokens per
+  second, and 1.63 times with the same sampler on both. llama.cpp gains from more slots than
+  NInfer has lanes, up to 970 tokens/s at the twenty that fit the card; NInfer's twelve lanes
+  produce 1.45 times that, at 122 tokens/s per request against 50.
+- A single request runs 1.42 times as fast on NInfer. llama.cpp reaches its single-request and
+  its twelve-slot rates with different drafters, so one server process does not deliver both;
+  NInfer's figures are from one.
+
+What it does not establish:
+
+- The engines do not hold the same weights. llama.cpp's file keeps attention at 8 bits and
+  NInfer verifies DFlash2 drafts where llama.cpp verifies MTP drafts, so the level result with
+  the same sampler covers the two quantizations together with the two engines, to ±5 points.
+- About three trials in four reach the reasoning cap on both engines (445 of 600 for p-less
+  T=1.5, 454 for llama.cpp), and trials that end before it are solved 97% to 100% of the time
+  by every arm. The differences are in the answer given after the forced close: p-less T=1.5
+  solves 41% of its capped trials, and the model card's sampler 35% on either engine.
+- After the forced close, NInfer more often continues the analysis in the answer until the
+  output limit: 8.0% of trials with the model card's sampler end at 5,120 tokens on NInfer and
+  1.3% on llama.cpp, and 5.5% against 0.3% give no answer. Both servers force the close without
+  an added message. The cause is not established; it costs NInfer answers in every arm.
+- The llama.cpp settings were chosen from short probes of 768 to 1,024 output tokens, in which
+  the twelve-slot rate was 649 tokens/s where the campaign measured 831. The order of the
+  settings is assumed to hold at full length.
+- `mult` was placed low. Its levels were solved 59% to 77% of the time by the arms that ran
+  every item, and most arms have no ladder position inside them (≥12). A probe at T=1.5 before
+  the campaign put the half-solved level at 12.7.
+- The production sampler below T=0.6 remains unmeasured, as does a second reasoning cap.
 
 ## Verification
 
