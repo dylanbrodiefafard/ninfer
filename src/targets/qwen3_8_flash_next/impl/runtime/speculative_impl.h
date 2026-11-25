@@ -95,9 +95,6 @@ void Forward::enqueue_spec_b(std::int32_t width, std::int32_t rows, bool exchang
     }
     const Tensor logits_flat   = logits(columns_count);
     const Tensor packed_logits = logits_flat.view({kVocabRows, width, rows});
-    const Tensor counts_pool   = state_.sampling_counts_pool();
-    CUDA_CHECK(cudaMemcpyAsync(verify_.count_snapshot.data, counts_pool.data, counts_pool.bytes(),
-                               cudaMemcpyDeviceToDevice, stream_));
     Tensor licensed =
         at(verify_.spec_egress, offsetof(SpecEgress, tokens), DType::I32, {width, rows});
     Tensor counts   = at(verify_.spec_egress, offsetof(SpecEgress, counts), DType::I32, {rows});
@@ -389,51 +386,21 @@ void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
         throw std::logic_error("Flash-Next has no matching speculative candidate to resolve");
     }
     const auto& ingress = *static_cast<const SpecIngress*>(spec_ingress_staging_.value().data());
-    auto& output        = *static_cast<SpecEgress*>(spec_egress_staging_.value().data());
+    const auto& output  = *static_cast<const SpecEgress*>(spec_egress_staging_.value().data());
     for (std::size_t row = 0; row < counts.size(); ++row) {
         if (counts[row] < 0 || counts[row] > output.counts[row]) {
             throw std::invalid_argument("Flash-Next licensed prefix resolution is invalid");
         }
     }
-    // Full publication needs no count correction. A truncated/cancelled packet restores the
-    // immutable pre-accept count column and adds only its published IDs; duplicate IDs coalesce.
-    std::array<std::int32_t, kDflashWidth * kMaxLanes> ids{}, increments{}, destinations{};
-    std::size_t patches = 0;
+    // A row published short of its produced tokens has their counts undone in the commit
+    // (resolve_speculative's contract); greedy rows and rows without counts counted nothing.
+    std::array<std::int32_t, kMaxLanes> rollback{};
     for (std::size_t row = 0; row < counts.size(); ++row) {
-        if (counts[row] == output.counts[row] || ingress.configs[row].temperature <= 0.0F ||
-            ingress.configs[row].token_counts == nullptr) {
-            continue;
-        }
-        const auto lane    = ingress.lanes[row];
-        const auto* source = static_cast<const std::int32_t*>(verify_.count_snapshot.data) +
-                             static_cast<std::size_t>(lane) * kVocabRows;
-        CUDA_CHECK(cudaMemcpyAsync(state_.token_counts(lane), source,
-                                   static_cast<std::size_t>(kVocabRows) * sizeof(std::int32_t),
-                                   cudaMemcpyDeviceToDevice, stream_));
-        const auto first = patches;
-        for (std::int32_t column = 0; column < counts[row]; ++column) {
-            const auto token = output.tokens[row * static_cast<std::size_t>(pending_verify_width_) +
-                                             static_cast<std::size_t>(column)];
-            auto match       = first;
-            while (match < patches && ids[match] != token) { ++match; }
-            if (match == patches) {
-                ids[patches]          = token;
-                destinations[patches] = lane;
-                CUDA_CHECK(cudaMemcpyAsync(&output.count_patch[patches], source + token,
-                                           sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream_));
-                ++patches;
-            }
-            ++increments[match];
-        }
-    }
-    if (patches != 0) {
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
-        for (std::size_t patch = 0; patch < patches; ++patch) {
-            output.count_patch[patch] += increments[patch];
-            CUDA_CHECK(cudaMemcpyAsync(state_.token_counts(destinations[patch]) + ids[patch],
-                                       &output.count_patch[patch], sizeof(std::int32_t),
-                                       cudaMemcpyHostToDevice, stream_));
-        }
+        rollback[row] = counts[row] != output.counts[row] &&
+                                ingress.configs[row].temperature > 0.0F &&
+                                ingress.configs[row].token_counts != nullptr
+                            ? 1
+                            : 0;
     }
     const auto rows           = static_cast<std::int32_t>(counts.size());
     const Tensor backup_slots = at(verify_.spec_ingress, offsetof(SpecIngress, backup_slots),
@@ -447,7 +414,7 @@ void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
     }
     const auto width     = pending_verify_width_;
     speculative_pending_ = false;
-    commit_verify(counts);
+    commit_prefix(counts, std::span<const std::int32_t>(rollback).first(counts.size()));
     // Only the publication prefix determines the next input. The last published output is not
     // among the inputs just committed, so fetch it after the authoritative raw history advances.
     // Snapshots keep this read independent of subsequent compaction, suspension or rejection.

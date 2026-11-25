@@ -151,6 +151,21 @@ void speculative_select_accepted_hidden_launch(const Tensor& hidden, const Tenso
     CUDA_CHECK(cudaGetLastError());
 }
 
+void speculative_rollback_token_counts_launch(const Tensor& tokens, const Tensor& produced,
+                                              const Tensor& published, const Tensor& enabled,
+                                              const Tensor& lanes, Tensor& counts,
+                                              cudaStream_t stream) {
+    speculative_rollback_token_counts_kernel<<<static_cast<unsigned int>(tokens.ne[1]), 32, 0,
+                                               stream>>>(
+        static_cast<const std::int32_t*>(tokens.data),
+        static_cast<const std::int32_t*>(produced.data),
+        static_cast<const std::int32_t*>(published.data),
+        static_cast<const std::int32_t*>(enabled.data),
+        static_cast<const std::int32_t*>(lanes.data), static_cast<std::int32_t*>(counts.data),
+        tokens.ne[0], counts.ne[0], counts.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void proposal_remap_token_ids_launch(Tensor& proposal_tokens, const std::int32_t* id_map,
                                      std::int32_t n, cudaStream_t stream) {
     constexpr int kBlock = 256;
