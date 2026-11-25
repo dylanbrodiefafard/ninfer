@@ -454,6 +454,8 @@ void verify_parity(const Inputs& inputs) {
     options.lanes                    = 11;
     options.kv_capacity_tokens       = 11 * 8192;
     options.forward.max_verify_width = fn::kDflashWidth;
+    // Exact continuation parity requires ordinary prefill to match packed verify's A16 precision.
+    options.forward.prefill_activation = ninfer::ops::MoeActivationProfile::A16;
     fn::Program program(model, options, device);
     // Chains of every width 2..kDflashWidth start at offsets spaced by the widest chain.
     constexpr std::int32_t steps  = 256;
