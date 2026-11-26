@@ -2917,6 +2917,18 @@ int test_constrained_output() {
     auto prompt              = frontend.prepare(input);
     auto output              = frontend.make_output_session(prompt, {});
     failures += check(output.has_token_grammar(), "response constraint has no token grammar");
+    // With thinking off, both whitespace and EOS must be unavailable before the
+    // root starts. Check the sampling mask, not just whether a document can finish.
+    std::vector<std::uint32_t> initial_mask(fi::TokenGrammarState::mask_words);
+    output.fill_token_masks(std::array<ninfer::TokenId, 1>{0}, std::array<std::int32_t, 1>{-1},
+                            initial_mask);
+    const auto initial_allows = [&](ninfer::TokenId id) {
+        return (initial_mask[id / 32] & (1u << (id % 32))) != 0;
+    };
+    failures += check(initial_allows(byte_tokens['{']) && !initial_allows(6) &&
+                          !initial_allows(byte_tokens[' ']) && !initial_allows(byte_tokens['\t']) &&
+                          !initial_allows(byte_tokens['\r']) && !initial_allows(byte_tokens['\n']),
+                      "initial JSON mask did not require the document to start immediately");
     const auto& grammar = FrontendFactory::inspect(prompt).token_grammar;
     // Independent schema oracle for this finite set: one string property and no other keys.
     for (const auto& [text, valid] :

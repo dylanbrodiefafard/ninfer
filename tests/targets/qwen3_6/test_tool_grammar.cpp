@@ -352,7 +352,9 @@ int main(int argc, char** argv) {
                                           "Synthetic",
                                           " text for the grammar test.",
                                           "{\"summary\":",
-                                          "\"}"};
+                                          "\"}",
+                                          std::string(64, ' '),
+                                          "  \""};
     auto added = Json::array();
     for (std::size_t i = 0; i < pieces.size(); ++i) {
         added.push_back(Json{{"id", i + 1},
@@ -404,14 +406,22 @@ int main(int argc, char** argv) {
                         : ""});
             const std::string close  = reasoning ? "Reasoning about a call.</think>" : "";
             const std::string prefix = reasoning ? close + "\n\n" : close;
-            const auto document      = Json::parse(
+            auto document            = Json::parse(
                 R"({"summary":"Synthetic text with \"quotes\" — 你好.\nNext.","details":{"items":[{"n":3}]}})");
-            const auto accepts = [&](const std::string& text) {
+            auto nested = document.at("details").at("items");
+            for (int depth = 0; depth < 12; ++depth) {
+                auto outer = Json::array();
+                outer.push_back(std::move(nested));
+                nested = std::move(outer);
+            }
+            document["details"]["items"] = std::move(nested);
+            const auto accepts           = [&](const std::string& text) {
                 xgrammar::GrammarMatcher matcher(response->compiled);
                 return matcher.AcceptString(text) && matcher.IsCompleted();
             };
             check(accepts(close + document.dump()), "response JSON rejected compact JSON");
-            check(accepts(prefix + document.dump(2)), "response JSON rejected nested pretty JSON");
+            check(accepts(prefix + document.dump(4)),
+                  "response JSON rejected four-space indentation beyond nine levels");
             xgrammar::GrammarMatcher leading(response->compiled);
             check(!leading.AcceptString(prefix + "\n{"), "response JSON admitted a leading LF");
             xgrammar::GrammarMatcher empty(response->compiled);
@@ -447,17 +457,25 @@ int main(int argc, char** argv) {
             committed.push_back(piece_id("{\"summary\":"));
             state.preview(committed);
             state.commit_preview();
-            const std::array<ninfer::TokenId, 5> tree{0, piece_id(" \""), piece_id("Synthetic"),
-                                                      piece_id(" text for the grammar test."),
-                                                      piece_id("\"}")};
-            const std::array<std::int32_t, 5> parents{-1, 0, 1, 2, 3};
+            // The same space-plus-quote token must work on both branches, including the
+            // branch where it consumes the last whitespace byte of the gap.
+            const std::array tree{ninfer::TokenId{0},    piece_id(" \""),
+                                  piece_id("Synthetic"), piece_id(" text for the grammar test."),
+                                  piece_id("\"}"),       piece_id(std::string(64, ' ')),
+                                  piece_id(" \"")};
+            const std::array<std::int32_t, tree.size()> parents{-1, 0, 1, 2, 3, 0, 5};
             std::vector<std::uint32_t> words(tree.size() * fi::TokenGrammarState::mask_words);
             state.fill_masks(tree, parents, words);
+            const auto allowed = [&](std::size_t row, ninfer::TokenId id) {
+                return (words[row * fi::TokenGrammarState::mask_words + id / 32] &
+                        (1u << (id % 32))) != 0;
+            };
             for (std::size_t node = 1; node < tree.size(); ++node) {
-                check((words[parents[node] * fi::TokenGrammarState::mask_words + tree[node] / 32] &
-                       (1u << (tree[node] % 32))) != 0,
+                check(allowed(parents[node], tree[node]),
                       "response JSON masked a valid speculative prose continuation");
             }
+            check(allowed(0, piece_id("  \"")) && !allowed(5, piece_id("  \"")),
+                  "the speculative mask did not track the remaining gap across tokens");
         }
     }
     auto schema_grammar = [&](const Json& schema) {
