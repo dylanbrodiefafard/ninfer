@@ -153,9 +153,12 @@ Type-specific assertions require an explicit `type`; count bounds are nonnegativ
 Regex `pattern` assertions, anchor references, assertion siblings of `$ref`/`anyOf`/`enum`/`const` (except checked typed literals),
 and unsupported assertions such as `uniqueItems`, `oneOf`, `allOf`, or conditionals fail
 admission with HTTP 400 `invalid_output_constraint`; they are never silently relaxed.
-JSON permits optional spaces, tabs, carriage returns, and newlines before and after the document
-and between syntax elements, including a space before a string's opening quote. Unescaped control
-characters remain invalid inside strings. Properties follow schema order to avoid an exponential
+For both JSON modes, the root value starts immediately, except that after a reasoning close up to
+two line feeds may appear as framing and are preserved in the content. Each gap between JSON
+syntax elements permits up to 65 spaces, tabs, or line feeds, including a space before a string's
+opening quote. After the root value, up to four spaces, tabs, carriage returns, or line feeds may
+precede the stop token. These bounds do not apply inside strings, where unescaped control
+characters remain invalid. Properties follow schema order to avoid an exponential
 unordered-property state space. Request JSON keeps the client's member order, so the response's
 property order is the order of `properties` in the request; put context-establishing fields before
 the lists or details that depend on them. Additional keys alongside named properties use printable ASCII without escapes,

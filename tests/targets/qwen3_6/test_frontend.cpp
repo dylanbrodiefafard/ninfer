@@ -2895,10 +2895,11 @@ int test_constrained_output() {
         if (!vocab.contains(symbol)) { vocab[symbol] = 1000 + c; }
         byte_tokens[c] = vocab.at(symbol).get<ninfer::TokenId>();
     }
-    tokenizer_json["added_tokens"].push_back(added(25, R"(nk>{"value":)"));
+    constexpr auto fused_close = "nk>\n\n{\"value\":";
+    tokenizer_json["added_tokens"].push_back(added(25, fused_close));
     owned.tokenizer_json  = tokenizer_json.dump();
     auto tokenizer_config = nlohmann::json::parse(owned.tokenizer_config_json);
-    tokenizer_config["added_tokens_decoder"]["25"] = decoder_added(R"(nk>{"value":)");
+    tokenizer_config["added_tokens_decoder"]["25"] = decoder_added(fused_close);
     owned.tokenizer_config_json                    = tokenizer_config.dump();
     const Frontend frontend                        = FrontendFactory::create_component(owned);
     const fi::Tokenizer tokenizer(
@@ -2945,10 +2946,11 @@ int test_constrained_output() {
                       "constrained publication changed literal framing bytes");
 
     xgrammar::GrammarMatcher document(grammar->compiled);
-    failures += check(document.AcceptString(answer) && document.IsCompleted() &&
-                          document.AcceptString("\n\t\r ") && document.IsCompleted() &&
-                          document.AcceptToken(6),
-                      "completed JSON rejected trailing whitespace or EOS");
+    failures += check(
+        document.AcceptString(answer) && document.IsCompleted() &&
+            document.AcceptString("\n\t\r ") && document.IsCompleted() &&
+            !document.AcceptString(" ") && document.AcceptToken(6),
+        "completed JSON did not bound trailing whitespace to four characters or rejected EOS");
 
     auto thinking_input                    = input;
     thinking_input.options.enable_thinking = true;
@@ -2966,8 +2968,8 @@ int test_constrained_output() {
             delta.text;
     }
     failures += check(thinking_decision.finish_reason == ninfer::FinishReason::StopToken &&
-                          thinking_content == answer && reasoning_text == "thought",
-                      "a fused reasoning-close/JSON token changed constrained output");
+                          thinking_content == "\n\n" + answer && reasoning_text == "thought",
+                      "a fused reasoning-close/JSON token did not preserve the canonical framing");
 
     ninfer::StopPolicy ignore_model_stops;
     ignore_model_stops.include_model_defaults = false;
