@@ -93,42 +93,6 @@
      return RegexToEBNF(range_regex, false);
    }
    // Note: The format must be "-"? ("0" | ...) not ("0" | "-"? ...)
-@@ -2173,15 +2181,26 @@
- 
-   // Check for length constraints
-   if (spec.min_length != 0 || spec.max_length != -1) {
--    std::string char_pattern = "[^\"\\\\\\r\\n]";
-+    // One grammar unit is one decoded Unicode scalar, including a JSON escape.
-+    // A surrogate pair contributes one scalar; isolated surrogate escapes are excluded.
-+    const std::string plain = R"([^\x00-\x1f"\\])";
-+    const std::string hex = " [0-9a-fA-F]";
-+    const std::string hex2 = hex + hex;
-+    const std::string escape = std::string(R"("\\" ["\\/bfnrt] | "\\u" [0-9a-cA-Ce-fE-F])") +
-+        hex2 + hex + R"( | "\\u" [dD] [0-7])" + hex2 + R"( | "\\u" [dD] [89aAbB])" +
-+        hex2 + R"( "\\u" [dD] [c-fC-F])" + hex2;
-+    // Flat byte/character alternatives let the matcher compile the scalar
-+    // and its repetition in the same FSM as the closing quote.
-+    const auto scalar = ebnf_script_creator_.AddRule("ninfer_json_scalar", plain + " | " + escape);
-+    if (spec.max_length == -1 && spec.min_length > 64) {
-+      // For large counts, still avoid cross-rule matching in the unlimited tail.
-+      const auto tail = ebnf_script_creator_.AllocateRuleName(rule_name + "_tail");
-+      ebnf_script_creator_.AddRuleWithAllocatedName(
-+          tail, plain + R"(* ("\"" | ()" + escape + ") " + tail + ")");
-+      return "\"\\\"\" " + scalar + "{" + std::to_string(spec.min_length) + "} " + tail;
-+    }
--    std::string repetition;
--    if (spec.max_length == -1) {
--      repetition = "{" + std::to_string(spec.min_length) + ",}";
--    } else {
--      repetition =
--          "{" + std::to_string(spec.min_length) + "," + std::to_string(spec.max_length) + "}";
--    }
--    return "\"\\\"\" " + char_pattern + repetition + " \"\\\"\"";
-+    const auto upper = spec.max_length == -1 ? "" : std::to_string(spec.max_length);
-+    return "\"\\\"\" " + scalar + "{" + std::to_string(spec.min_length) + "," + upper + "} \"\\\"\"";
-   }
-
-   // Default string
 --- a/support/encoding.h
 +++ b/support/encoding.h
 @@ -181,10 +181,10 @@

@@ -174,9 +174,10 @@ compiler's signed 64-bit representation. Omitted `additionalProperties` and `ite
 Normal prompt preparation validates and compiles constraints before Engine submission. The
 resident frontend shares the tokenizer and bounded compiled-grammar cache, but each output session
 owns its matcher. String length assertions count decoded Unicode scalars, including a surrogate
-pair escaped in JSON as one scalar. Within a fixed compilation budget, the mask compiler keeps
-those counted scalars in the same state machine as the closing quote so ordinary text tokens can
-use the precomputed mask. The length and whitespace bounds do not depend on this optimization.
+pair escaped in JSON as one scalar. All length bounds use the same precomputed scalar masks.
+The matcher tracks the count and filters body tokens by the remaining budget, without compiling a
+separate state or mask for each count. Tokens that cross the closing quote still use the enclosing
+grammar. This does not change JSON whitespace limits.
 DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
 The packed masks are built alongside target computation and consumed by target sampling.
 Unconstrained requests retain the mask-free route.
