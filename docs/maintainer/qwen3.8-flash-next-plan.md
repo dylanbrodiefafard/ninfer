@@ -1212,16 +1212,20 @@ in the same direction in both repetitions at C=1/4/5, in line with the removed t
 follow wall-clock picker timing, so their outputs and arm mixes differ and the adaptive rows are
 not a controlled comparison.
 
-Fully captured commit: not built. nsys of forced-K0 rounds (128 per run) puts the eager commit
+Fully captured commit: rejected. nsys of forced-K0 rounds (128 per run) puts the eager commit
 window (commit-ingress upload, fold, selects, scatters) at C=1 / C=5 at 155 / 788 us median span
 with 134 / 765 us GPU busy (fold 108 / 733 us, about 2.1 TB/s of state traffic); the 21 / 23 us
 idle is the most a single captured commit graph could remove, about 0.2% / 0.1% of a round, below
 run-to-run spread. A device-metadata `gdn_replay_fold` form would have no measurable benefit and
 was not added. The fold itself is now the K0 root's main remaining cost over in-place decode.
 Since `round-gaps` (17bf0631b) removed the commit's stream synchronization, its 9-13 enqueue calls
-are serial host time between graph B and graph A rather than overlapped GPU idle, which reopens the
-question; `plans/flash-next-commit-graph.md` defers a captured commit until an nsys measurement at
-head shows at least 25 us of enqueue.
+are serial host time between graph B and graph A rather than overlapped GPU idle. Graph-mode nsys
+at d18b34e36 measured that enqueue at 72-90 us per round, so the commit and fold were captured as
+width-keyed graphs with rows padded to 12 (branch `flash-next-commit-graph-s1`, d1cd68ba4). The
+result was exact (licensed tokens, counts, calibration and continuations bit-identical to the
+eager path at C1/4/8/12, greedy and p-less), but its paired median round-time change was +0.22% at
+C4, +0.08% at C8 and -0.29% at C12, all within repeat spread, while it added 200 graphs and about
+21-25 MB of primary VRAM. It is not merged; the eager commit stays.
 
 ### Drafter column top-16 (2026-11-16)
 
