@@ -1,11 +1,17 @@
 #include <xgrammar/xgrammar.h>
 
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <optional>
 #include <set>
-#include <string>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -127,6 +133,182 @@ int finite_language(bool any_order) {
     return failures;
 }
 
+// Use XGrammar's mask diagnostic to count the candidates subject to runtime reparsing,
+// not wall time. The diagnostic reports one uncertainty count per active parser state.
+std::optional<std::size_t> uncertain_mask_candidates(xgrammar::GrammarMatcher& matcher,
+                                                     DLTensor& mask) {
+    std::ostringstream diagnostics;
+    {
+        struct RestoreStderr {
+            std::streambuf* previous;
+
+            ~RestoreStderr() { std::cerr.rdbuf(previous); }
+        } restore{std::cerr.rdbuf(diagnostics.rdbuf())};
+
+        (void)matcher.FillNextTokenBitmask(&mask, 0, true);
+    }
+    constexpr std::string_view field = ", uncertain_num=";
+    const std::string text           = diagnostics.str();
+    std::optional<std::size_t> total;
+    for (std::size_t pos = text.find(field); pos != std::string::npos;
+         pos             = text.find(field, pos)) {
+        pos += field.size();
+        std::size_t count = 0;
+        const auto [end, error] =
+            std::from_chars(text.data() + pos, text.data() + text.size(), count);
+        if (error != std::errc{} || end == text.data() + text.size() || *end != ',') {
+            return std::nullopt;
+        }
+        total = total.value_or(0) + count;
+    }
+    return total;
+}
+
+int counted_string_masks(bool bounded) {
+    const std::string length = bounded ? R"("minLength":2,"maxLength":3)" : R"("minLength":2)";
+    const std::string schema = R"({"type":"object","properties":{"s":{"type":"string",)" + length +
+                               R"(}},"required":["s"],"additionalProperties":false})";
+    const std::string open   = "{\"s\":\"";
+    // A RAW tokenizer can emit partial UTF-8, partial escapes, and pieces that span
+    // both a decoded scalar and the surrounding JSON syntax.
+    const std::vector<std::string> vocab{open,
+                                         "a",
+                                         "b",
+                                         "ab",
+                                         "abc",
+                                         "abcd",
+                                         "with space",
+                                         "é",
+                                         "😀",
+                                         "é漢",
+                                         "é😀\"}",
+                                         "\xf0\x9f",
+                                         "\x98\x80",
+                                         "\x98\x80\"}",
+                                         "\"",
+                                         "}",
+                                         "\"}",
+                                         "\"}x",
+                                         "\n",
+                                         "\\",
+                                         R"(\n)",
+                                         R"(\n"})",
+                                         R"(\""})",
+                                         R"(\u0041)",
+                                         R"(\u00)",
+                                         "41",
+                                         "41\"}",
+                                         R"(\uD83D)",
+                                         R"(\uDE00)",
+                                         R"(\uDE00"})",
+                                         R"(\uD83D\uDE00"})",
+                                         R"(a\uD83D\uDE00)",
+                                         R"(\uD83D\u0041"})",
+                                         R"(\x41)",
+                                         "<eos>"};
+    const auto stop = static_cast<std::int32_t>(vocab.size() - 1);
+    xgrammar::GrammarCompiler compiler(
+        xgrammar::TokenizerInfo(vocab, xgrammar::VocabType::RAW, stop + 1, std::vector{stop}), 1,
+        false);
+    const auto grammar    = compile(compiler, schema, false);
+    int failures          = 0;
+    const auto check_mask = [&](xgrammar::GrammarMatcher& matcher, const std::string& prefix,
+                                bool check_cache = false) {
+        // Replay text on a fresh matcher so a bad fork or rollback cannot contaminate
+        // the oracle. AcceptString checks bytes without consulting the token mask.
+        xgrammar::GrammarMatcher oracle(grammar);
+        if (!oracle.AcceptString(prefix)) {
+            throw std::runtime_error("counted-string fixture rejected: " + prefix);
+        }
+        std::vector<std::uint32_t> bits((vocab.size() + 31) / 32);
+        auto shape = static_cast<std::int64_t>(bits.size());
+        DLTensor mask{.data        = bits.data(),
+                      .device      = {kDLCPU, 0},
+                      .ndim        = 1,
+                      .dtype       = {kDLInt, 32, 1},
+                      .shape       = &shape,
+                      .strides     = nullptr,
+                      .byte_offset = 0};
+        if (check_cache) {
+            // Structural continuations may depend on a caller. Ordinary text pieces
+            // must not fill the uncertain list at a string-body position.
+            constexpr std::size_t budget = 8;
+            const auto candidates        = uncertain_mask_candidates(matcher, mask);
+            if (!candidates || *candidates > budget) {
+                std::cerr << "counted-string uncertainty budget exceeded or missing: bounded="
+                          << bounded << " prefix=" << prefix << " candidates="
+                          << (candidates ? std::to_string(*candidates) : "missing") << '\n';
+                ++failures;
+            }
+        } else {
+            (void)matcher.FillNextTokenBitmask(&mask);
+        }
+        for (std::size_t id = 0; id < vocab.size(); ++id) {
+            auto probe = oracle.Fork();
+            const bool expected =
+                id == vocab.size() - 1 ? oracle.IsCompleted() : probe.AcceptString(vocab[id]);
+            const bool allowed = (bits[id / 32] & (1u << (id % 32))) != 0;
+            if (allowed != expected) {
+                std::cerr << "counted-string mask mismatch: bounded=" << bounded
+                          << " prefix=" << prefix << " token=" << id << " (" << vocab[id]
+                          << ") expected=" << expected << '\n';
+                ++failures;
+            }
+        }
+    };
+    const auto advance = [&](xgrammar::GrammarMatcher& matcher, const std::string& piece) {
+        const auto found = std::find(vocab.begin(), vocab.end(), piece);
+        if (found == vocab.end() ||
+            !matcher.AcceptToken(static_cast<std::int32_t>(found - vocab.begin()))) {
+            throw std::runtime_error("counted-string draft token rejected: " + piece);
+        }
+    };
+
+    xgrammar::GrammarMatcher committed(grammar);
+    advance(committed, open);
+    check_mask(committed, open);
+    advance(committed, "é");
+    const auto prefix = open + "é";
+    check_mask(committed, prefix, true);
+
+    // Fork from one scalar, then branch through different counts and partially
+    // consumed scalars. Roll back across those same boundaries, including closure.
+    std::vector<std::vector<std::string>> drafts{{"é漢", "\"}"},
+                                                 {R"(\uD83D)", R"(\uDE00"})"},
+                                                 {"\xf0\x9f", "\x98\x80", R"(\n"})"},
+                                                 {R"(\u00)", "41", R"(\""})"}};
+    if (!bounded) { drafts.push_back({"abc", R"(\uD83D\uDE00"})"}); }
+    for (const auto& draft : drafts) {
+        auto branch = committed.Fork();
+        auto text   = prefix;
+        for (const auto& piece : draft) {
+            advance(branch, piece);
+            text += piece;
+            check_mask(branch, text);
+        }
+        for (auto piece = draft.rbegin(); piece != draft.rend(); ++piece) {
+            branch.Rollback();
+            text.resize(text.size() - piece->size());
+            check_mask(branch, text);
+        }
+        check_mask(committed, prefix);
+    }
+    auto after_min = committed.Fork();
+    advance(after_min, "a");
+    const auto min_prefix = prefix + "a";
+    check_mask(after_min, min_prefix, true);
+    auto finish                         = after_min.Fork();
+    const std::string close_with_scalar = R"(\uD83D\uDE00"})";
+    advance(finish, close_with_scalar);
+    check_mask(finish, min_prefix + close_with_scalar);
+    finish.Rollback();
+    check_mask(finish, min_prefix);
+    committed.Rollback();
+    check_mask(committed, open);
+    check_mask(after_min, min_prefix);
+    return failures;
+}
+
 int fixtures(const std::string& schema, const std::vector<std::string>& valid,
              const std::vector<std::string>& invalid, bool any_order) {
     xgrammar::GrammarCompiler compiler(xgrammar::TokenizerInfo({}, xgrammar::VocabType::RAW, 0), 1,
@@ -187,6 +369,7 @@ int compiler_errors() {
 
 int main() {
     int failures = finite_language(false) + finite_language(true) + compiler_errors();
+    failures += counted_string_masks(true) + counted_string_masks(false);
     const std::string recursive = R"({
         "$defs":{
             "a1":{"enum":["left"]},
