@@ -1,29 +1,305 @@
---- a/grammar_functor.cc
-+++ b/grammar_functor.cc
-@@ -1064,6 +1064,34 @@
+--- a/compiled_grammar.cc
++++ b/compiled_grammar.cc
+@@ -169,6 +169,7 @@
+   result["grammar"] = AutoSerializeJSONValue(impl.grammar);
+   result["tokenizer_metadata"] = impl.tokenizer_info->DumpMetadataValue();
+   result["adaptive_token_mask_cache"] = AutoSerializeJSONValue(impl.adaptive_token_mask_cache);
++  result["counted_scalar_masks"] = AutoSerializeJSONValue(impl.counted_scalar_masks);
+   return picojson::value(result);
+ }
+
+@@ -200,13 +201,17 @@
+     return ConstructDeserializeError("Expect a 'adaptive_token_mask_cache' field", type_name);
+   }
+   AutoDeserializeJSONValue(&(impl->adaptive_token_mask_cache), object["adaptive_token_mask_cache"]);
++  if (const auto it = object.find("counted_scalar_masks"); it != object.end()) {
++    AutoDeserializeJSONValue(&impl->counted_scalar_masks, it->second);
++  }
+   return std::nullopt;
+ }
+
+ /************** CompiledGrammar **************/
+
+ std::size_t MemorySize(const CompiledGrammar::Impl& impl) {
+-  return MemorySize(impl.grammar) + MemorySize(impl.adaptive_token_mask_cache);
++  return MemorySize(impl.grammar) + MemorySize(impl.adaptive_token_mask_cache) +
++         MemorySize(impl.counted_scalar_masks);
+ }
+
+ std::size_t CompiledGrammar::MemorySizeBytes() const { return MemorySize(*pimpl_); }
+--- a/compiled_grammar_impl.h
++++ b/compiled_grammar_impl.h
+@@ -99,6 +99,26 @@
+     &AdaptiveTokenMask::uncertain_indices
+ );
+
++// A second mask for a scalar DFA state when reached from a quoted repeat. The
++// adaptive mask lists all body-only prefixes and tokens that may cross the quote.
++// The bit planes encode the number of scalars the body-only prefixes need.
++struct CountedScalarMask {
++  AdaptiveTokenMask mask;
++  std::vector<DynamicBitset> count_planes;
++  uint32_t max_count = 0;
++
++  friend std::size_t MemorySize(const CountedScalarMask& self) {
++    return MemorySize(self.mask) + MemorySize(self.count_planes) + sizeof(self.max_count);
++  }
++};
++
++XGRAMMAR_MEMBER_TABLE(
++    CountedScalarMask,
++    "mask", &CountedScalarMask::mask,
++    "count_planes", &CountedScalarMask::count_planes,
++    "max_count", &CountedScalarMask::max_count
++);
++
+ /*!
+  * \brief All information that we need to match tokens in the tokenizer to the specified grammar.
+  * It is the result of preprocessing.
+@@ -117,6 +137,7 @@
+
+   /*! \brief Mapping from the parser state to the adaptive token mask. */
+   std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache> adaptive_token_mask_cache;
++  std::unordered_map<ParserState, CountedScalarMask, StateHashForCache> counted_scalar_masks;
+
+   Grammar GetGrammar() const { return grammar; }
+
+--- a/earley_parser.cc
++++ b/earley_parser.cc
+@@ -118,7 +118,10 @@
+       auto info = grammar_->complete_fsm.GetRepeatEdgeInfo(edge.GetAuxIndex());
+       if (info.RuleId() != ref_id) continue;
+       handled_as_repeat = true;
+-      int32_t new_count = parent_state.repeat_count + 1;
++      // An unbounded repeat only has to remember whether it reached its minimum.
++      const bool unbounded = info.Upper() == -1;
++      const int32_t new_count = parent_state.repeat_count +
++                                (!unbounded || parent_state.repeat_count < info.Lower());
+       if (new_count >= info.Lower()) {
+         Enqueue(ParserState{
+             parent_state.rule_id,
+@@ -129,7 +132,7 @@
+             0
+         });
+       }
+-      if (new_count < info.Upper()) {
++      if (unbounded || new_count < info.Upper()) {
+         Enqueue(ParserState{
+             parent_state.rule_id,
+             parent_state.sequence_id,
+@@ -499,7 +502,7 @@
+       if (state.repeat_count >= repeat_info.Lower()) {
+         Enqueue(ParserState{state.rule_id, state.sequence_id, target, state.rule_start_pos, 0, 0});
+       }
+-      if (state.repeat_count >= repeat_info.Upper()) {
++      if (repeat_info.Upper() != -1 && state.repeat_count >= repeat_info.Upper()) {
+         continue;
+       }
+     } else {
+--- a/grammar_compiler.cc
++++ b/grammar_compiler.cc
+@@ -6,6 +6,7 @@
+ #include <xgrammar/compiler.h>
+
+ #include <algorithm>
++#include <array>
+ #include <bitset>
+ #include <cctype>
+ #include <cstddef>
+@@ -988,6 +989,86 @@
    }
  }
 
-+// The JSON converter emits these flat, non-nullable lexical atoms for string length
-+// assertions. Check the shape as well as the hint: raw EBNF can use any rule name.
-+static bool IsCountedStringAtom(const Grammar& grammar, const GrammarExpr& repeat) {
-+  constexpr int kMaxInlineScalars = 64;
-+  const auto& rule = grammar->GetRule(repeat[0]);
-+  if (!rule.name.starts_with("ninfer_json_scalar") || rule.lookahead_assertion_id != -1 ||
-+      repeat[1] < 0 || repeat[1] > kMaxInlineScalars || repeat[2] < -1 ||
-+      repeat[2] > kMaxInlineScalars || repeat[2] == 0) {
++// A counted string is a repeat of a nonempty, prefix-free byte DFA followed by a
++// quote. Treat those repeats as a lexical loop when compiling body-only masks.
++// Use the parser's DFA, not a parallel implementation of JSON escapes or UTF-8.
++class CountedScalarDFA {
++ public:
++  static std::optional<CountedScalarDFA> Create(
++      const CompactFSMWithStartEnd& fsm, const std::unordered_set<int>& reachable
++  ) {
++    if (fsm.IsEndState(fsm.GetStart())) return std::nullopt;
++    CountedScalarDFA result;
++    result.state_ids_.emplace(fsm.GetStart(), 0);
++    for (int state : reachable) {
++      if (state == fsm.GetStart()) continue;
++      if (fsm.IsEndState(state)) {
++        if (fsm.GetFsm().GetEdges(state).size() != 0) return std::nullopt;
++      } else {
++        result.state_ids_.emplace(state, static_cast<int>(result.state_ids_.size()));
++      }
++    }
++    result.transitions_.resize(result.state_ids_.size());
++    for (const auto& [state, id] : result.state_ids_) {
++      auto& row = result.transitions_[id];
++      row.fill(-1);
++      for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
++        // Zero is reserved for a completed scalar, not an internal cycle.
++        if (!edge.IsCharRange() || edge.target == fsm.GetStart()) return std::nullopt;
++        const int next = fsm.IsEndState(edge.target) ? 0 : result.state_ids_.at(edge.target);
++        for (int ch = edge.min; ch <= edge.max; ++ch) {
++          if (row[ch] != -1) return std::nullopt;
++          row[ch] = next;
++        }
++      }
++    }
++    if (result.transitions_[0]['"'] != -1) return std::nullopt;
++    return result;
++  }
++
++  CountedScalarMask CompileMask(int element_id, const TokenizerInfo& tokenizer) const {
++    const int vocab_size = tokenizer.GetVocabSize();
++    CountedScalarMask result;
++    result.mask.store_type = AdaptiveTokenMask::StoreType::kAcceptedBitset;
++    result.mask.accepted_bitset = DynamicBitset(vocab_size);
++    const auto& vocab = tokenizer.GetSortedDecodedVocab();
++    const int start = state_ids_.at(element_id);
++    for (int i = 0; i < static_cast<int>(vocab.size()); ++i) {
++      const auto& [id, bytes] = vocab[i];
++      if (bytes.empty()) continue;
++      int state = start;
++      uint32_t scalars = 0;
++      for (unsigned char byte : bytes) {
++        if (state == 0 && byte == '"') {
++          // A quote at offset zero is handled by the parent's own quote state.
++          if (scalars != 0) result.mask.uncertain_indices.push_back(i);
++          state = -1;
++          break;
++        }
++        state = transitions_[state][byte];
++        if (state == -1) break;
++        if (state == 0) ++scalars;
++      }
++      if (state == -1) continue;
++      // A trailing partial scalar needs a slot too, even if it is not yet counted
++      // by the parser. If starting inside a scalar, its slot is still unconsumed.
++      scalars += state != 0;
++      result.max_count = std::max(result.max_count, scalars);
++      result.mask.accepted_bitset.Set(id);
++      size_t bit = 0;
++      for (; scalars != 0; scalars >>= 1, ++bit) {
++        if (bit == result.count_planes.size()) result.count_planes.emplace_back(vocab_size);
++        if (scalars & 1U) result.count_planes[bit].Set(id);
++      }
++    }
++    return result;
++  }
++
++ private:
++  std::unordered_map<int, int> state_ids_;
++  std::vector<std::array<int, 256>> transitions_;
++};
++
+ /******************* GrammarCompilerNoCache *******************/
+
+ /*!
+@@ -1069,14 +1150,20 @@
+   // TODO(Charlie): Figure out how to support ThreadPool and std::mutex in WebAssembly.
+   // Only declare ThreadPool and mutex if max_threads > 1, so when max_threads = 1, we do
+   // not need ThreadPool or std::mutex, which throws error in runtime in WebAssembly.
+-  std::optional<ThreadPool> thread_pool;
++  // Workers borrow these DFA tables and the mutex; the pool must die first.
++  std::vector<std::optional<CountedScalarDFA>> scalar_dfas(
++      compiled_grammar_impl->grammar->NumRules()
++  );
+   std::optional<std::mutex> adaptive_token_mask_cache_mutex;
++  std::optional<ThreadPool> thread_pool;
+   if (max_threads_ > 1) {
+     thread_pool.emplace(max_threads_);
+     adaptive_token_mask_cache_mutex.emplace();
+   }
+
+-  auto add_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
++  auto add_adaptive_token_mask = [&](
++      const ParserState& state, bool is_root_rule, const CountedScalarDFA* scalar_dfa
++  ) {
+     auto grammar_matcher = GrammarMatcherForTokenMaskCache(
+         compiled_grammar_impl->grammar,
+         state,
+@@ -1086,24 +1173,19 @@
+         false
+     );
+     auto cur_adaptive_token_mask_cache = grammar_matcher.GetAdaptiveTokenMask(is_root_rule);
+-    if (max_threads_ > 1) {
+-      std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex.value());
+-      compiled_grammar_impl->adaptive_token_mask_cache.emplace(
+-          state, std::move(cur_adaptive_token_mask_cache));
+-    } else {
+-      compiled_grammar_impl->adaptive_token_mask_cache.emplace(
+-          state, std::move(cur_adaptive_token_mask_cache));
++    std::optional<CountedScalarMask> scalar_mask;
++    if (scalar_dfa != nullptr) {
++      scalar_mask = scalar_dfa->CompileMask(state.element_id, tokenizer_info_);
++    }
++    std::unique_lock<std::mutex> lock;
++    if (adaptive_token_mask_cache_mutex) {
++      lock = std::unique_lock(*adaptive_token_mask_cache_mutex);
+     }
+-  };
+-
+-  auto add_task_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
+-    // Execute depending on whether we use thread_pool
+-    if (max_threads_ > 1) {
+-      thread_pool->Execute([add_adaptive_token_mask, state, is_root_rule]() {
+-        add_adaptive_token_mask(state, is_root_rule);
+-      });
+-    } else {
+-      add_adaptive_token_mask(state, is_root_rule);
++    compiled_grammar_impl->adaptive_token_mask_cache.emplace(
++        state, std::move(cur_adaptive_token_mask_cache)
++    );
++    if (scalar_mask) {
++      compiled_grammar_impl->counted_scalar_masks.emplace(state, std::move(*scalar_mask));
+     }
+   };
+
+@@ -1118,12 +1200,24 @@
+         ParserState(rule_id, rule.body_expr_id, 0, ParserState::kNoPrevInputPos, 0);
+     std::unordered_set<int> reachable_states;
+     rule_fsm->GetFsm().GetReachableStates(&reachable_states);
++    auto& scalar_dfa = scalar_dfas[rule_id];
++    if (rule.name.starts_with("ninfer_json_scalar") && rule.lookahead_assertion_id == -1) {
++      scalar_dfa = CountedScalarDFA::Create(rule_fsm->GetFsm(), reachable_states);
++    }
+     for (int i : reachable_states) {
+       cur_stack_element.element_id = i;
+       if (!rule_fsm->GetFsm().IsScanableState(i)) {
+         continue;
+       }
+-      add_task_adaptive_token_mask(cur_stack_element, rule_id == root_rule_id);
++      auto task = [add_adaptive_token_mask, state = cur_stack_element, is_root = rule_id == root_rule_id,
++                   dfa = scalar_dfa ? &*scalar_dfa : nullptr]() {
++        add_adaptive_token_mask(state, is_root, dfa);
++      };
++      if (thread_pool) {
++        thread_pool->Execute(std::move(task));
++      } else {
++        task();
++      }
+     }
+   }
+
+--- a/grammar_functor.cc
++++ b/grammar_functor.cc
+@@ -1658,6 +1658,29 @@
+   );
+ }
+
++// Keep JSON scalar counts on Earley's repeat edge instead of expanding the grammar.
++// Check non-nullability as raw EBNF can also use the converter's rule names.
++static bool IsCountedStringAtom(const Grammar& grammar, int rule_id) {
++  const auto& rule = grammar->GetRule(rule_id);
++  if (!rule.name.starts_with("ninfer_json_scalar") || rule.lookahead_assertion_id != -1) {
 +    return false;
 +  }
 +  const auto choices = grammar->GetGrammarExpr(rule.body_expr_id);
-+  if (choices.type != ExprType::kChoices || choices.size() == 0 || choices.size() > 5) {
-+    return false;
-+  }
++  if (choices.type != ExprType::kChoices || choices.size() == 0) return false;
 +  for (const int choice : choices) {
 +    const auto seq = grammar->GetGrammarExpr(choice);
-+    if (seq.type != ExprType::kSequence || seq.size() == 0 || seq.size() > 12) return false;
++    if (seq.type != ExprType::kSequence || seq.size() == 0) return false;
 +    for (const int id : seq) {
 +      const auto expr = grammar->GetGrammarExpr(id);
-+      if (expr.size() == 0 || expr.size() > 17 ||
++      if (expr.size() == 0 ||
 +          (expr.type != ExprType::kCharacterClass && expr.type != ExprType::kByteString)) {
 +        return false;
 +      }
@@ -32,82 +308,197 @@
 +  return true;
 +}
 +
- class GrammarFSMBuilderImpl {
+ class RepetitionRangeExpanderImpl : public GrammarMutator {
   public:
-   const static uint32_t kMax1ByteUnicode = 0x7F;
-@@ -1132,7 +1160,7 @@
-   static FSMWithStartEnd RuleRef(const GrammarExpr& expr);
-   static FSMWithStartEnd CharacterClass(const GrammarExpr& expr);
-   static FSMWithStartEnd ByteString(const GrammarExpr& expr);
--  static FSMWithStartEnd Repeat(const GrammarExpr& expr);
-+  static FSMWithStartEnd Repeat(const GrammarExpr& expr, const Grammar& grammar);
-   static FSMWithStartEnd Token(const GrammarExpr& expr);
-   static FSMWithStartEnd ExcludeToken(const GrammarExpr& expr);
-   static std::optional<FSMWithStartEnd> TokenTagDispatch(const Grammar::Impl::TokenTagDispatch& ttd
-@@ -1368,7 +1396,27 @@
-   return result_fsm;
- }
-
--FSMWithStartEnd GrammarFSMBuilderImpl::Repeat(const GrammarExpr& expr) {
-+FSMWithStartEnd GrammarFSMBuilderImpl::Repeat(const GrammarExpr& expr, const Grammar& grammar) {
-+  if (IsCountedStringAtom(grammar, expr)) {
-+    const auto body = grammar->GetGrammarExpr(grammar->GetRule(expr[0]).body_expr_id);
-+    auto scalar = Choices(body, grammar).value();
-+    FSMWithStartEnd result;
-+    result.SetStartState(result.AddState());
-+    int boundary = result.GetStart();
-+    const int copies = expr[2] < 0 ? expr[1] + 1 : expr[2];
-+    std::vector<int> mapping;
-+    for (int n = 0; n < copies; ++n) {
-+      if (n >= expr[1]) result.AddEndState(boundary);
-+      const auto copy = scalar.AddToCompleteFSM(&result.GetFsm(), &mapping);
-+      result.GetFsm().AddEpsilonEdge(boundary, copy.GetFsm().GetStart());
-+      const bool loop = expr[2] < 0 && n == expr[1];
-+      const int next = loop ? boundary : result.AddState();
-+      for (const int end : copy.GetFsm().GetEnds()) result.GetFsm().AddEpsilonEdge(end, next);
-+      boundary = next;
-+    }
-+    if (expr[2] >= 0) result.AddEndState(boundary);
-+    return result;
-+  }
-   int32_t rule_id = expr[0];
-   int32_t lower = expr[1];
-   int32_t upper = expr[2];
-@@ -1457,7 +1505,7 @@
-         break;
-       }
-       case (ExprType::kRepeat): {
--        fsm_lists.push_back(Repeat(sequence_expr));
-+        fsm_lists.push_back(Repeat(sequence_expr, grammar));
-         break;
-       }
-       case (ExprType::kToken): {
-@@ -1668,6 +1716,11 @@
+   using GrammarMutator::Apply;
+@@ -1668,6 +1691,9 @@
      int32_t ref_rule_id = grammar_expr[0];
      int64_t lower = grammar_expr[1];
      int64_t upper = grammar_expr[2];
-+    const int64_t copies = upper < 0 ? lower + 1 : upper;
-+    if (copies <= inline_scalar_copies_left_ && IsCountedStringAtom(base_grammar_, grammar_expr)) {
-+      inline_scalar_copies_left_ -= copies;
++    if (IsCountedStringAtom(base_grammar_, ref_rule_id)) {
 +      return builder_->AddRepeat(ref_rule_id, lower, upper);
 +    }
      return HandleRepetitionRange(cur_rule_name_, ref_rule_id, lower, upper);
    }
 
-@@ -1721,6 +1774,8 @@
-    * linear in the schema size.
-    */
-   std::map<std::vector<int64_t>, int32_t> repetition_cache_;
-+  // Bound the extra FSM expansion and mask compilation across a whole grammar.
-+  int64_t inline_scalar_copies_left_ = 128;
- };
+--- a/grammar_matcher.cc
++++ b/grammar_matcher.cc
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdint>
++#include <limits>
+ #include <optional>
+ #include <thread>
+ #include <utility>
+@@ -469,6 +470,8 @@
 
- /****************** Repetition range helpers ******************/
-@@ -1922,6 +1977,7 @@
-       if (expr.type != Grammar::Impl::GrammarExprType::kRepeat) {
-         continue;
-       }
-+      if (IsCountedStringAtom(grammar_ref, expr)) continue;
-       int repeat_rule_id = expr[0];
-       grammar_ref->GetRule(repeat_rule_id).is_exact_lookahead = true;
-       if (std::binary_search(
+   bool FillNextTokenBitmask(DLTensor* next_token_bitmask, int index, bool debug_print = false);
+
++  std::optional<uint32_t> GetCountedScalarBudget(const ParserState& state) const;
++
+   std::string FindJumpForwardString();
+
+   void Rollback(int num_tokens);
+@@ -806,6 +809,37 @@
+   return next_token_bitset.All();
+ }
+
++std::optional<uint32_t> GrammarMatcher::Impl::GetCountedScalarBudget(
++    const ParserState& state
++) const {
++  if (state.rule_start_pos == ParserState::kNoPrevInputPos) return std::nullopt;
++  const auto& parents = rule_id_to_completable_states_[state.rule_start_pos];
++  std::optional<uint32_t> budget;
++  for (const auto& [ref_id, parent] : parents) {
++    if (ref_id != state.rule_id) continue;
++    if (parent.rule_id == -1) return std::nullopt;
++    const auto& fsm = grammar_->per_rule_fsms[parent.rule_id]->GetFsm();
++    const auto edges = fsm.GetFsm().GetEdges(parent.element_id);
++    if (edges.size() != 1 || !edges[0].IsRepeatRef()) return std::nullopt;
++    const auto repeat = grammar_->complete_fsm.GetRepeatEdgeInfo(edges[0].GetAuxIndex());
++    if (repeat.RuleId() != ref_id) return std::nullopt;
++    const auto tail = fsm.GetFsm().GetEdges(edges[0].target);
++    // Body-only tokens cannot also match the suffix. All paths out of the repeat
++    // must consume a quote first; the regular adaptive mask handles other callers.
++    if (fsm.IsEndState(edges[0].target) || tail.size() != 1 ||
++        tail[0].min != '"' || tail[0].max != '"') {
++      return std::nullopt;
++    }
++    const uint32_t remaining = repeat.Upper() == -1
++                                   ? std::numeric_limits<uint32_t>::max()
++                                   : static_cast<uint32_t>(repeat.Upper() - parent.repeat_count);
++    // Different Earley parents can share a scalar prediction. Any parent with
++    // enough room suffices; closure still goes through the actual parser.
++    budget = std::max(budget.value_or(0), remaining);
++  }
++  return budget;
++}
++
+ bool GrammarMatcher::Impl::FillNextTokenBitmask(
+     DLTensor* next_token_bitmask, int index, bool debug_print
+ ) {
+@@ -836,14 +870,29 @@
+                        << ", num of states=" << latest_states.size();
+   }
+
+-  std::vector<std::pair<ParserState, decltype(adaptive_token_mask_cache.cbegin())>>
+-      latest_states_with_masks;
++  std::vector<std::pair<ParserState, const AdaptiveTokenMask*>> latest_states_with_masks;
++  const auto& scalar_masks = compiled_grammar_->counted_scalar_masks;
+
+   for (const auto& state : latest_states) {
+-    auto adaptive_token_mask_it = adaptive_token_mask_cache.find(state);
++    if (!scalar_masks.empty()) {
++      const auto scalar = scalar_masks.find(state);
++      if (scalar != scalar_masks.end()) {
++        if (const auto budget = GetCountedScalarBudget(state)) {
++          const auto& mask = scalar->second;
++          if (*budget >= mask.max_count) {
++            tmp_accepted_bitset_ |= mask.mask.accepted_bitset;
++          } else {
++            tmp_accepted_bitset_.OrWithBounded(mask.mask.accepted_bitset, mask.count_planes, *budget);
++          }
++          latest_states_with_masks.emplace_back(state, &mask.mask);
++          continue;
++        }
++      }
++    }
++    const auto adaptive_token_mask_it = adaptive_token_mask_cache.find(state);
+     XGRAMMAR_CHECK(adaptive_token_mask_it != adaptive_token_mask_cache.end()) << state;
+     const auto& adaptive_token_mask = adaptive_token_mask_it->second;
+-    latest_states_with_masks.push_back(std::make_pair(state, adaptive_token_mask_it));
++    latest_states_with_masks.emplace_back(state, &adaptive_token_mask);
+     if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
+       tmp_accepted_bitset_ |= adaptive_token_mask.accepted_bitset;
+     } else if (adaptive_token_mask.store_type == StoreType::kAccepted) {
+@@ -853,8 +902,8 @@
+     }
+   }
+
+-  for (const auto& [state, adaptive_token_mask_it] : latest_states_with_masks) {
+-    const auto& adaptive_token_mask = adaptive_token_mask_it->second;
++  for (const auto& [state, mask] : latest_states_with_masks) {
++    const auto& adaptive_token_mask = *mask;
+
+     // For each ParserState, we will check every uncertain token and put them into the accepted or
+     // rejected list.
+--- a/json_schema_converter.cc
++++ b/json_schema_converter.cc
+@@ -2182,26 +2182,21 @@
+
+   // Check for length constraints
+   if (spec.min_length != 0 || spec.max_length != -1) {
+-    // One grammar unit is one decoded Unicode scalar, including a JSON escape.
+-    // A surrogate pair contributes one scalar; isolated surrogate escapes are excluded.
+-    const std::string plain = R"([^\x00-\x1f"\\])";
+-    const std::string hex = " [0-9a-fA-F]";
+-    const std::string hex2 = hex + hex;
+-    const std::string escape = std::string(R"("\\" ["\\/bfnrt] | "\\u" [0-9a-cA-Ce-fE-F])") +
+-        hex2 + hex + R"( | "\\u" [dD] [0-7])" + hex2 + R"( | "\\u" [dD] [89aAbB])" +
+-        hex2 + R"( "\\u" [dD] [c-fC-F])" + hex2;
+-    // Flat byte/character alternatives let the matcher compile the scalar
+-    // and its repetition in the same FSM as the closing quote.
+-    const auto scalar = ebnf_script_creator_.AddRule("ninfer_json_scalar", plain + " | " + escape);
+-    if (spec.max_length == -1 && spec.min_length > 64) {
+-      // For large counts, still avoid cross-rule matching in the unlimited tail.
+-      const auto tail = ebnf_script_creator_.AllocateRuleName(rule_name + "_tail");
+-      ebnf_script_creator_.AddRuleWithAllocatedName(
+-          tail, plain + R"(* ("\"" | ()" + escape + ") " + tail + ")");
+-      return "\"\\\"\" " + scalar + "{" + std::to_string(spec.min_length) + "} " + tail;
++    if (spec.max_length == 0) return R"("\"\"")";
++    if (counted_scalar_rule_.empty()) {
++      // Flat alternatives give one shared, prefix-free lexical DFA for every length bound.
++      // A surrogate pair contributes one scalar; isolated surrogate escapes are excluded.
++      const std::string plain = R"([^\x00-\x1f"\\])";
++      const std::string hex = " [0-9a-fA-F]";
++      const std::string hex2 = hex + hex;
++      const std::string escape = std::string(R"("\\" ["\\/bfnrt] | "\\u" [0-9a-cA-Ce-fE-F])") +
++          hex2 + hex + R"( | "\\u" [dD] [0-7])" + hex2 + R"( | "\\u" [dD] [89aAbB])" +
++          hex2 + R"( "\\u" [dD] [c-fC-F])" + hex2;
++      counted_scalar_rule_ = ebnf_script_creator_.AddRule("ninfer_json_scalar", plain + " | " + escape);
+     }
+     const auto upper = spec.max_length == -1 ? "" : std::to_string(spec.max_length);
+-    return "\"\\\"\" " + scalar + "{" + std::to_string(spec.min_length) + "," + upper + "} \"\\\"\"";
++    return "\"\\\"\" " + counted_scalar_rule_ + "{" + std::to_string(spec.min_length) + "," +
++           upper + "} \"\\\"\"";
+   }
+
+   // Default string
+--- a/json_schema_converter.h
++++ b/json_schema_converter.h
+@@ -407,6 +407,7 @@
+   // ==================== Protected members ====================
+
+   EBNFScriptCreator ebnf_script_creator_;
++  std::string counted_scalar_rule_;
+   IndentManager indent_manager_;
+   std::string colon_pattern_;
+   bool any_whitespace_;
+--- a/support/dynamic_bitset.h
++++ b/support/dynamic_bitset.h
+@@ -163,6 +163,24 @@
+     return *this;
+   }
+
++  // OR in members whose unsigned value (bit planes in increasing significance)
++  // is at most bound. The most significant differing bit decides the comparison.
++  void OrWithBounded(
++      const DynamicBitset& members, const std::vector<DynamicBitset>& planes, uint32_t bound
++  ) {
++    DynamicBitset within(size_);
++    within.Set();
++    for (size_t bit = 0; bit < planes.size(); ++bit) {
++      const auto* plane = planes[bit].data_;
++      if ((bound >> bit) & 1U) {
++        for (int i = 0; i < buffer_size_; ++i) within.data_[i] |= ~plane[i];
++      } else {
++        for (int i = 0; i < buffer_size_; ++i) within.data_[i] &= ~plane[i];
++      }
++    }
++    for (int i = 0; i < buffer_size_; ++i) data_[i] |= members.data_[i] & within.data_[i];
++  }
++
+   int FindFirstOne() const { return DoFindOneFrom(0); }
+
+   int FindNextOne(int pos) const {
