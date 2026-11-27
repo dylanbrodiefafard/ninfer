@@ -153,12 +153,14 @@ Type-specific assertions require an explicit `type`; count bounds are nonnegativ
 Regex `pattern` assertions, anchor references, assertion siblings of `$ref`/`anyOf`/`enum`/`const` (except checked typed literals),
 and unsupported assertions such as `uniqueItems`, `oneOf`, `allOf`, or conditionals fail
 admission with HTTP 400 `invalid_output_constraint`; they are never silently relaxed.
-For both JSON modes, the root value starts immediately, except that after a reasoning close up to
-two line feeds may appear as framing and are preserved in the content. Each gap between JSON
-syntax elements permits up to 65 spaces, tabs, or line feeds, including a space before a string's
-opening quote. After the root value, up to four spaces, tabs, carriage returns, or line feeds may
-precede the stop token. These bounds do not apply inside strings, where unescaped control
-characters remain invalid. Properties follow schema order to avoid an exponential
+For both JSON modes, the root value starts immediately and a whitespace-only response cannot
+complete. After a reasoning close, up to two line feeds may appear as framing and are preserved
+in the content. Each gap between JSON syntax elements permits up to 65 spaces, tabs, or line
+feeds, enough for a line feed plus 16 levels of four-space indentation. A single token can span
+whitespace and syntax (such as a space plus an opening quote); the limit counts characters, not
+tokens. After the root value, up to four spaces, tabs, carriage returns, or line feeds may precede
+the stop token. These bounds do not apply inside strings, where unescaped control characters
+remain invalid. Properties follow schema order to avoid an exponential
 unordered-property state space. Request JSON keeps the client's member order, so the response's
 property order is the order of `properties` in the request; put context-establishing fields before
 the lists or details that depend on them. Additional keys alongside named properties use printable ASCII without escapes,
@@ -169,9 +171,15 @@ distinct-property count. Bounded-number emission uses up to six fractional digit
 bounds; intervals with no representable value fail admission. Integer bounds must fit the
 compiler's signed 64-bit representation. Omitted `additionalProperties` and `items` retain JSON Schema's permissive defaults.
 
-The resident frontend shares a bounded compiled-grammar/tokenizer cache. Each request owns its
-matcher, and the existing packed GPU token mask constrains target sampling, including DFlash verification. Speculative matcher forks only advance on committed output, and mask
-construction overlaps target GPU execution. Unconstrained requests retain the mask-free route.
+Normal prompt preparation validates and compiles constraints before Engine submission. The
+resident frontend shares the tokenizer and bounded compiled-grammar cache, but each output session
+owns its matcher. String length assertions count decoded Unicode scalars, including a surrogate
+pair escaped in JSON as one scalar. Within a fixed compilation budget, the mask compiler keeps
+those counted scalars in the same state machine as the closing quote so ordinary text tokens can
+use the precomputed mask. The length and whitespace bounds do not depend on this optimization.
+DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
+The packed masks are built alongside target computation and consumed by target sampling.
+Unconstrained requests retain the mask-free route.
 
 The request `model` is informational: NInfer runs one resident model, so it serves that model
 regardless of the identifier and echoes the requested value back (llama.cpp-compatible). The
