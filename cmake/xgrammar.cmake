@@ -24,7 +24,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-json-constraints.patch"
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-direct-schema.patch"
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-tokenizer.patch"
-  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-bounded-whitespace.patch"
+  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-counted-string.patch"
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-lark-default.patch")
 set(grammar_patch_dir "${CMAKE_CURRENT_BINARY_DIR}/ninfer_xgrammar_format")
 file(MAKE_DIRECTORY "${grammar_patch_dir}")
@@ -79,11 +79,11 @@ if(NOT grammar_patch_result EQUAL 0)
   message(FATAL_ERROR "Tokenizer prefix metadata patch failed: ${grammar_patch_error}")
 endif()
 execute_process(COMMAND "${NINFER_PATCH_EXECUTABLE}" --batch --fuzz=0 -p1 -i
-  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-bounded-whitespace.patch"
+  "${CMAKE_CURRENT_LIST_DIR}/xgrammar-counted-string.patch"
   WORKING_DIRECTORY "${grammar_patch_dir}" RESULT_VARIABLE grammar_patch_result
   ERROR_VARIABLE grammar_patch_error)
 if(NOT grammar_patch_result EQUAL 0)
-  message(FATAL_ERROR "Bounded whitespace grammar patch failed: ${grammar_patch_error}")
+  message(FATAL_ERROR "Counted JSON string grammar patch failed: ${grammar_patch_error}")
 endif()
 execute_process(COMMAND "${NINFER_PATCH_EXECUTABLE}" --batch --fuzz=0 -p1 -i
   "${CMAKE_CURRENT_LIST_DIR}/xgrammar-lark-default.patch"

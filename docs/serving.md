@@ -171,13 +171,15 @@ distinct-property count. Bounded-number emission uses up to six fractional digit
 bounds; intervals with no representable value fail admission. Integer bounds must fit the
 compiler's signed 64-bit representation. Omitted `additionalProperties` and `items` retain JSON Schema's permissive defaults.
 
-The resident frontend shares a bounded compiled-grammar/tokenizer cache. Each request owns its
-matcher, and the packed GPU token mask constrains target sampling, including DFlash verification.
-Within a fixed compilation budget, XGrammar keeps bounded whitespace in the same state machine
-as nearby syntax so masks can reject unrelated space-prefixed tokens from the cache. The bounds
-are enforced regardless of the compiled representation. Speculative matcher forks only advance on
-committed output, and mask construction overlaps target GPU execution. Unconstrained requests
-retain the mask-free route.
+Normal prompt preparation validates and compiles constraints before Engine submission. The
+resident frontend shares the tokenizer and bounded compiled-grammar cache, but each output session
+owns its matcher. String length assertions count decoded Unicode scalars, including a surrogate
+pair escaped in JSON as one scalar. Within a fixed compilation budget, the mask compiler keeps
+those counted scalars in the same state machine as the closing quote so ordinary text tokens can
+use the precomputed mask. The length and whitespace bounds do not depend on this optimization.
+DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
+The packed masks are built alongside target computation and consumed by target sampling.
+Unconstrained requests retain the mask-free route.
 
 The request `model` is informational: NInfer runs one resident model, so it serves that model
 regardless of the identifier and echoes the requested value back (llama.cpp-compatible). The

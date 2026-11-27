@@ -1,0 +1,113 @@
+--- a/grammar_functor.cc
++++ b/grammar_functor.cc
+@@ -1064,6 +1064,34 @@
+   }
+ }
+
++// The JSON converter emits these flat, non-nullable lexical atoms for string length
++// assertions. Check the shape as well as the hint: raw EBNF can use any rule name.
++static bool IsCountedStringAtom(const Grammar& grammar, const GrammarExpr& repeat) {
++  constexpr int kMaxInlineScalars = 64;
++  const auto& rule = grammar->GetRule(repeat[0]);
++  if (!rule.name.starts_with("ninfer_json_scalar") || rule.lookahead_assertion_id != -1 ||
++      repeat[1] < 0 || repeat[1] > kMaxInlineScalars || repeat[2] < -1 ||
++      repeat[2] > kMaxInlineScalars || repeat[2] == 0) {
++    return false;
++  }
++  const auto choices = grammar->GetGrammarExpr(rule.body_expr_id);
++  if (choices.type != ExprType::kChoices || choices.size() == 0 || choices.size() > 5) {
++    return false;
++  }
++  for (const int choice : choices) {
++    const auto seq = grammar->GetGrammarExpr(choice);
++    if (seq.type != ExprType::kSequence || seq.size() == 0 || seq.size() > 12) return false;
++    for (const int id : seq) {
++      const auto expr = grammar->GetGrammarExpr(id);
++      if (expr.size() == 0 || expr.size() > 17 ||
++          (expr.type != ExprType::kCharacterClass && expr.type != ExprType::kByteString)) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
+ class GrammarFSMBuilderImpl {
+  public:
+   const static uint32_t kMax1ByteUnicode = 0x7F;
+@@ -1132,7 +1160,7 @@
+   static FSMWithStartEnd RuleRef(const GrammarExpr& expr);
+   static FSMWithStartEnd CharacterClass(const GrammarExpr& expr);
+   static FSMWithStartEnd ByteString(const GrammarExpr& expr);
+-  static FSMWithStartEnd Repeat(const GrammarExpr& expr);
++  static FSMWithStartEnd Repeat(const GrammarExpr& expr, const Grammar& grammar);
+   static FSMWithStartEnd Token(const GrammarExpr& expr);
+   static FSMWithStartEnd ExcludeToken(const GrammarExpr& expr);
+   static std::optional<FSMWithStartEnd> TokenTagDispatch(const Grammar::Impl::TokenTagDispatch& ttd
+@@ -1368,7 +1396,27 @@
+   return result_fsm;
+ }
+
+-FSMWithStartEnd GrammarFSMBuilderImpl::Repeat(const GrammarExpr& expr) {
++FSMWithStartEnd GrammarFSMBuilderImpl::Repeat(const GrammarExpr& expr, const Grammar& grammar) {
++  if (IsCountedStringAtom(grammar, expr)) {
++    const auto body = grammar->GetGrammarExpr(grammar->GetRule(expr[0]).body_expr_id);
++    auto scalar = Choices(body, grammar).value();
++    FSMWithStartEnd result;
++    result.SetStartState(result.AddState());
++    int boundary = result.GetStart();
++    const int copies = expr[2] < 0 ? expr[1] + 1 : expr[2];
++    std::vector<int> mapping;
++    for (int n = 0; n < copies; ++n) {
++      if (n >= expr[1]) result.AddEndState(boundary);
++      const auto copy = scalar.AddToCompleteFSM(&result.GetFsm(), &mapping);
++      result.GetFsm().AddEpsilonEdge(boundary, copy.GetFsm().GetStart());
++      const bool loop = expr[2] < 0 && n == expr[1];
++      const int next = loop ? boundary : result.AddState();
++      for (const int end : copy.GetFsm().GetEnds()) result.GetFsm().AddEpsilonEdge(end, next);
++      boundary = next;
++    }
++    if (expr[2] >= 0) result.AddEndState(boundary);
++    return result;
++  }
+   int32_t rule_id = expr[0];
+   int32_t lower = expr[1];
+   int32_t upper = expr[2];
+@@ -1457,7 +1505,7 @@
+         break;
+       }
+       case (ExprType::kRepeat): {
+-        fsm_lists.push_back(Repeat(sequence_expr));
++        fsm_lists.push_back(Repeat(sequence_expr, grammar));
+         break;
+       }
+       case (ExprType::kToken): {
+@@ -1668,6 +1716,11 @@
+     int32_t ref_rule_id = grammar_expr[0];
+     int64_t lower = grammar_expr[1];
+     int64_t upper = grammar_expr[2];
++    const int64_t copies = upper < 0 ? lower + 1 : upper;
++    if (copies <= inline_scalar_copies_left_ && IsCountedStringAtom(base_grammar_, grammar_expr)) {
++      inline_scalar_copies_left_ -= copies;
++      return builder_->AddRepeat(ref_rule_id, lower, upper);
++    }
+     return HandleRepetitionRange(cur_rule_name_, ref_rule_id, lower, upper);
+   }
+
+@@ -1721,6 +1774,8 @@
+    * linear in the schema size.
+    */
+   std::map<std::vector<int64_t>, int32_t> repetition_cache_;
++  // Bound the extra FSM expansion and mask compilation across a whole grammar.
++  int64_t inline_scalar_copies_left_ = 128;
+ };
+
+ /****************** Repetition range helpers ******************/
+@@ -1922,6 +1977,7 @@
+       if (expr.type != Grammar::Impl::GrammarExprType::kRepeat) {
+         continue;
+       }
++      if (IsCountedStringAtom(grammar_ref, expr)) continue;
+       int repeat_rule_id = expr[0];
+       grammar_ref->GetRule(repeat_rule_id).is_exact_lookahead = true;
+       if (std::binary_search(

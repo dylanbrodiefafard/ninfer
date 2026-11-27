@@ -242,5 +242,24 @@ int main() {
         {R"({"tree":{"next":{"next":null,"value":0},"value":1},"right":"right","left":"left"})"},
         {}, true);
     failures += fixtures(quantified, {R"({"items":[1,0],"text":"é"})"}, {}, true);
+    // Count decoded scalars, not UTF-8 bytes or the number of escape sequences.
+    // The same scalar alternatives serve both the looping and finite automata.
+    const std::vector<std::string> two_scalars{R"("\u0041\uD83D\uDE00")", R"("é\n")", R"("😀\"")",
+                                               R"("\\\uD700")", R"("\uE000\/")"};
+    const std::vector<std::string> too_short_or_invalid{
+        R"("")",        R"("\uD83D\uDE00")", R"("é")",     R"("a\uD800")",
+        R"("\uDC00a")", R"("\uD800\u0041")", R"("a\x41")", "\"a\nb\""};
+    auto more_scalars = two_scalars;
+    more_scalars.push_back(R"("\u0041\uD83D\uDE00abc")");
+    failures +=
+        fixtures(R"({"type":"string","minLength":2})", more_scalars, too_short_or_invalid, false);
+    auto finite_invalid = too_short_or_invalid;
+    finite_invalid.push_back(R"("a\uD83D\uDE00b")");
+    failures += fixtures(R"({"type":"string","minLength":2,"maxLength":2})", two_scalars,
+                         finite_invalid, false);
+    failures += fixtures(R"({"type":"string","maxLength":0})", {R"("")"}, {R"("é")"}, false);
+    failures += fixtures(R"({"type":"string","minLength":65})",
+                         {"\"" + std::string(65, 'a') + R"(é\n\uD83D\uDE00")"},
+                         {"\"" + std::string(64, 'a') + "\""}, false);
     return failures == 0 ? 0 : 1;
 }
