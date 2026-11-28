@@ -19,7 +19,7 @@ constexpr auto kHelper  = fn::SpeculativePlacement::ExpertHelper;
 
 void cases() {
     constexpr std::array primary{3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1};
-    constexpr std::array helper{5, 5, 5, 5, 3, 3, 3, 3, 3, 3, 2, 2};
+    constexpr std::array helper{5, 5, 5, 3, 3, 3, 3, 3, 3, 3, 2, 2};
     for (std::size_t batch = 1; batch <= primary.size(); ++batch) {
         const auto& policy = fn::speculative_batch_policy(kPrimary, batch);
         require(policy.k == primary[batch - 1],

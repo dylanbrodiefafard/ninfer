@@ -471,7 +471,7 @@ after each target layer's MoE inject (not an HC read).
   C=1 160 tok/s at K=2 against 147 autoregressive at 19.95 GB (190 against 165 at 23.4 GB),
   9-15%; this model predicts every speculative arm loses at C=4. That is a study projection,
   not the native result. Native DFlash2 runs K in 0..7 (block 8); its measured per-batch defaults
-  are K3 at C1–2, K2 at C3–5 and K1 above C5 on the primary alone, and K5 at C1–4, K3 at C5–10
+  are K3 at C1–2, K2 at C3–5 and K1 above C5 on the primary alone, and K5 at C1–3, K3 at C4–10
   and K2 at C11–12 with the R9700 helper
   ([helper-placement table](#helper-placement-table-2026-11-20)), with request-local acceptance
   step-down rather than timed arm exploration.
@@ -820,7 +820,7 @@ already mix several prompts. C4 K2, C6 K1/K3, C8 K1/K2, C10 K1/K3 and C12 K1/K2/
 same workload on `/build/flash-next-merged` (`qwen3.8-flash-next` before the small-T helper
 kernel). Decode tok/s:
 
-| C | K0 | K1 | K2 | K3 | K4 | K5 | K7 | Default K |
+| C | K0 | K1 | K2 | K3 | K4 | K5 | K7 | Initial default K |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | 129.5 | 184.0 | — | 250.3 | — | **269.3** | 269.7 | 5 |
 | 2 | 215.3 | 277.3 | — | 344.7 | — | **369.2** | 346.7 | 5 |
@@ -856,9 +856,15 @@ therefore taken only where they beat every narrower arm by more than that spread
 (C1, C2 and C4 by 7–8%). C8 keeps K3: K4's 612.5 does not clear the earlier K3 run. Arms are not
 measured contiguously, so the rows carry a measured mask: a request ceiling or step-down limit
 maps to the widest measured arm of the current row at or below it (a failing third hop at C1
-steps from K3 to K1), and observations of unmeasured arms are rejected. C3 takes the C4 row, C5
-and C7 the K3 rows of C6 and C8, C9 the C8 row and C11 the C12 row. Raw results:
-`out/sol/gpu-train/helper-table/`, `k-c8`, `k-c6c12` and `k-c10c12`.
+steps from K3 to K1), and observations of unmeasured arms are rejected. C3 uses the C4 acceptance
+and root-cost references but has its own default arm. C5 and C7 use the K3 rows of C6 and C8, C9
+uses the C8 row and C11 uses the C12 row. Raw results: `out/sol/gpu-train/helper-table/`, `k-c8`,
+`k-c6c12` and `k-c10c12`.
+
+With per-request draft-temperature calibration and p-less sampling at target temperature 1.5,
+a matched fixed-width serving A/B changed the C4 default to K3. K3 beat K5 by 2.35% and 7.98%
+in exact-C4 wall decode throughput (+5.04% in the ratio of arm means), clearing +2% in both
+pairs. The acceptance and root-cost references are unchanged. See `out/sol/k2k3-c234/README.md`.
 
 **Validation** (build `/build/dflash-k7-dual` at `3a1a0e07`, helper on, 1M KV; adaptive arms use
 `--spec dflash --draft-tokens 5 --adaptive-draft`, the helper startup default):
@@ -966,8 +972,8 @@ commits 2.0× the drafts of K3 for 1.19× the round time (+44% tok/s). With 21 t
 and one prompt this shows that K > 3 can pay at C1, not by how much in general.
 
 **Defaults for K4..K7.** With the expert helper the
-[helper-placement table](#helper-placement-table-2026-11-20) selects K5 at C1–C4. On the primary
-alone the default stays K3-capped with the measured static per-batch table until its own K4..K7
+[helper-placement table](#helper-placement-table-2026-11-20) selects K5 at C1–C3 and K3 at C4.
+On the primary alone the default stays K3-capped with the measured static per-batch table until its own K4..K7
 measurements exist; round times are still moving with kernel and verification work, and the next
 step replaces both static tables with the 27B's online picker, which measures round time live.
 Before a primary-only arm above three becomes selectable:

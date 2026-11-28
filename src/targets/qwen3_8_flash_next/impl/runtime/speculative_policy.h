@@ -61,10 +61,18 @@ inline constexpr std::array<std::uint8_t, kMaxLanes> kPrimaryOnlyRowOfBatch{0, 1
 
 // With the R9700 expert helper, 1,000,000-token KV pool, context 125000, 4096-token prompts
 // (docs/maintainer/qwen3.8-flash-next-plan.md, "Helper-placement table"): C1 and C2 average
-// prompt offsets 0, 5 and 11 at 128 outputs, C4 and above use offset 0 at 256 outputs. Rows C1,
-// C2, C4, C6, C8, C10 and C12; C3 takes the C4 row, C5 and C7 the narrower K3 rows of C6 and C8,
-// C9 the C8 row and C11 the C12 row. Root costs are against the helper's own K0 round.
-inline constexpr std::array<SpeculativeBatchPolicy, 7> kExpertHelperRows{{
+// prompt offsets 0, 5 and 11 at 128 outputs, C4 and above use offset 0 at 256 outputs.
+// C3 uses C4's acceptance and root-cost references because the calibration grid omits C3.
+// Default width selection is independent of those references. Root costs are against the helper's
+// own K0 round.
+inline constexpr SpeculativeBatchPolicy kExpertHelperC4{
+    3,
+    {{{0.781}, {0.859, 0.835}, {0.773, 0.805, 0.808}, {}, {0.835, 0.812, 0.791, 0.850, 0.874}}},
+    {1.36, 1.66, 2.02, 0, 2.32},
+};
+// Rows C1, C2, C3, C4, C6, C8, C10 and C12. C5 and C7 use the K3 rows of C6 and C8,
+// respectively, C9 uses the C8 row and C11 uses the C12 row.
+inline constexpr std::array<SpeculativeBatchPolicy, 8> kExpertHelperRows{{
     {5,
      {{{0.781},
        {},
@@ -83,15 +91,8 @@ inline constexpr std::array<SpeculativeBatchPolicy, 7> kExpertHelperRows{{
        {},
        {0.726, 0.667, 0.715, 0.755, 0.693, 0.640, 0.859}}},
      {1.35, 0, 1.71, 0, 1.97, 0, 2.25}},
-    {5,
-     {{{0.781},
-       {0.859, 0.835},
-       {0.773, 0.805, 0.808},
-       {},
-       {0.835, 0.812, 0.791, 0.850, 0.874},
-       {},
-       {}}},
-     {1.36, 1.66, 2.02, 0, 2.32, 0, 0}},
+    {5, kExpertHelperC4.acceptance, kExpertHelperC4.root_cost},
+    kExpertHelperC4,
     {3, {{{0.825}, {}, {0.788, 0.814, 0.819}, {}, {}, {}, {}}}, {1.43, 0, 1.98, 0, 0, 0, 0}},
     {3,
      {{{0.812},
@@ -107,8 +108,8 @@ inline constexpr std::array<SpeculativeBatchPolicy, 7> kExpertHelperRows{{
      {{{0.823}, {0.810, 0.804}, {0.782, 0.801, 0.797}, {}, {}, {}, {}}},
      {1.49, 1.97, 2.40, 0, 0, 0, 0}},
 }};
-inline constexpr std::array<std::uint8_t, kMaxLanes> kExpertHelperRowOfBatch{0, 1, 2, 2, 3, 3,
-                                                                             4, 4, 4, 5, 6, 6};
+inline constexpr std::array<std::uint8_t, kMaxLanes> kExpertHelperRowOfBatch{0, 1, 2, 3, 4, 4,
+                                                                             5, 5, 5, 6, 7, 7};
 
 [[nodiscard]] consteval bool speculative_rows_valid(std::span<const SpeculativeBatchPolicy> rows) {
     for (const auto& policy : rows) {
