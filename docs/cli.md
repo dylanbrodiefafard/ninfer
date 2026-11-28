@@ -396,8 +396,8 @@ proposal head and a K3 ceiling, or K5 with `--expert-helper-pci`. `--spec none` 
 in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
 the ceiling. On the primary alone the default table selects K3 at batch sizes 1–2, K2 at 3–5, and
 K1 at 6–12 (7 and 9–12 use the measured C8 policy), and has no K4..K7 entry, so a higher adaptive
-ceiling still selects at most K3. With the expert helper its own table selects K5 at 1–4, K3 at
-5–10 and K2 at 11–12. Each table runs only arms it measured; other arms run as fixed arms. Verification records, chain graphs and
+ceiling still selects at most K3. With the expert helper its own table selects K5 at 1–3, K3 at
+4–10 and K2 at 11–12. Each table runs only arms it measured; other arms run as fixed arms. Verification records, chain graphs and
 drafter transfer panels are sized for the configured ceiling, so a K7 ceiling costs more device
 memory (less expert cache) and startup capture than the K3 default. Only a request's own
 conditional per-hop acceptance drives additional step-down: two consecutive 32-observation windows
