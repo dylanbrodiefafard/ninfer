@@ -13,10 +13,12 @@
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/kv_state_codec.h"
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops {
@@ -222,13 +224,22 @@ enum class IndexSelectMode : std::uint8_t {
  * from the decoded state and the FP64-rotated query codec; outputs are compared as sets, with the
  * oracle's k-th and (k+1)-th scores allowed to swap where they lie within the profile.
  *
- * Workspace: none; selection is cluster-local and the scores never leave the chip. Execution:
- * asynchronous on `stream`, graph-capturable; invalid shapes throw std::invalid_argument.
+ * Workspace: index_select_workspace_bytes(T, state, mode) bytes of `workspace`, released on
+ * return. The ranked rows of a column are scored in slices of at most 16384 rows, each slice's
+ * scores stay on chip, and only each slice's selected candidates (at most 512 rows, plus the
+ * block maxima for FullWithPool) pass through the workspace to a per-column merge. The workspace
+ * depends on T, the state's capacity (block_tables rows) and the mode, and is zero when one
+ * slice covers a column. Execution: asynchronous on `stream`, graph-capturable for fixed shapes
+ * and addresses; the kernels are programmatic dependents of the preceding kernel. Invalid shapes
+ * throw std::invalid_argument before any work is queued.
  */
+[[nodiscard]] std::size_t index_select_workspace_bytes(std::int32_t columns,
+                                                       const CompressedKvState& state,
+                                                       IndexSelectMode mode);
 void index_select(const Tensor& index_query, const Tensor& head_weights, const Tensor& positions,
                   const Tensor& lanes, const CompressedKvState& state, TailRope rope,
                   IndexSelectMode mode, const Tensor& pool_in, Tensor& topk, Tensor& pool_out,
-                  cudaStream_t stream);
+                  WorkspaceArena& workspace, cudaStream_t stream);
 
 /** The compressed half of an attention call: the source state and each column's selection. */
 struct SparseMqaSelection {
@@ -256,20 +267,27 @@ struct SparseMqaSelection {
  *
  * Numeric: the rotated query is rounded to BF16 for BF16 tensor-core products with the exactly
  * decoded rows; logits accumulate in FP32; softmax in FP32; each weight enters the value sum as
- * the sum of two BF16 values (error at most 2^-16 of the weight) with FP32 accumulation; T <= 64
- * splits the keys over a cluster of CTAs and merges FP32 partial softmax states, so results depend
- * on whether T is at most 64. The oracle is the FP64 formula over the decoded state rows and the
- * BF16 query.
+ * the sum of two BF16 values (error at most 2^-16 of the weight) with FP32 accumulation; the keys
+ * are split over up to 10 CTAs (one per 64 key slots), a count chosen from T, n and the device's
+ * cluster capacity that falls to one per column and head group at wide T, and their FP32 partial
+ * softmax states are merged, so results depend on T, n and the device. The
+ * oracle is the FP64 formula over the decoded state rows and the BF16 query.
  *
- * Workspace: none. Execution: asynchronous on `stream`, graph-capturable; invalid shapes throw.
+ * Workspace: sparse_mqa_attention_workspace_bytes(T, n) bytes of `workspace` (n = 0 without a
+ * selection), released on return: the split CTAs' FP32 merge states, which the merging CTAs read
+ * through L2; zero when the call does not split. Execution: asynchronous on `stream`,
+ * graph-capturable for fixed shapes and addresses; the kernel is a programmatic dependent of the
+ * preceding kernel. Invalid shapes throw.
  */
+[[nodiscard]] std::size_t sparse_mqa_attention_workspace_bytes(std::int32_t columns,
+                                                               std::int32_t selected);
 void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor& lanes,
                           const SwaRing& ring, const SwaStaging* staging,
                           const SparseMqaSelection* selection, const Tensor& sinks, TailRope rope,
-                          Tensor& out, cudaStream_t stream);
+                          Tensor& out, WorkspaceArena& workspace, cudaStream_t stream);
 void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor& lanes,
                           const SwaRing& ring, const SwaStaging* staging,
                           const SparseMqaSelection* selection, const Tensor& sinks, TailRope rope,
-                          I8G32Activation& out, cudaStream_t stream);
+                          I8G32Activation& out, WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops

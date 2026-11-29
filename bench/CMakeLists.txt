@@ -84,6 +84,7 @@ ninfer_add_op_bench(ninfer_proposal_remap_bench SOURCES ops/proposal_remap_bench
 ninfer_add_op_bench(ninfer_dflash2_path_select_bench SOURCES ops/dflash2_path_select_bench.cu)
 ninfer_add_op_bench(ninfer_moe_experts_bench SOURCES ops/moe_experts_bench.cu)
 ninfer_add_op_bench(ninfer_qsa_bench SOURCES ops/qsa_bench.cpp)
+ninfer_add_op_bench(ninfer_sparse_mqa_bench SOURCES ops/sparse_mqa_bench.cu)
 ninfer_add_op_bench(ninfer_lane_batched_state_bench SOURCES ops/lane_batched_state_bench.cu)
 ninfer_add_op_bench(ninfer_hyper_connection_bench SOURCES ops/hyper_connection_bench.cu)
 ninfer_add_op_bench(ninfer_bf16_projection_bench SOURCES ops/bf16_projection_bench.cpp)

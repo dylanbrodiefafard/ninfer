@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -273,10 +274,12 @@ int run_case(const Case& c, std::vector<int>& pools, std::uint32_t seed) {
     Tensor pool_out_t = c.mode == ops::IndexSelectMode::FullWithPool
                             ? Tensor(pool_out.data(), DType::I32, {kBlocks, t})
                             : Tensor();
+    WorkspaceArena workspace(
+        std::max<std::size_t>(ops::index_select_workspace_bytes(t, state, c.mode), 256));
     ops::index_select(Tensor(d_iq.p, DType::FP32, {kDim, kHeads, t}),
                       Tensor(d_w.p, DType::FP32, {kHeads, t}), Tensor(d_pos.p, DType::I32, {t}),
                       Tensor(d_lanes.p, DType::I32, {t}), state, ops::TailRope::Theta160000Yarn16,
-                      c.mode, pool_in_t, topk_t, pool_out_t, nullptr);
+                      c.mode, pool_in_t, topk_t, pool_out_t, workspace, nullptr);
     cuda_synchronize();
     std::vector<int> got_topk(static_cast<std::size_t>(t) * kTopK);
     topk.copy_to_host(got_topk.data(), got_topk.size() * 4);
@@ -369,6 +372,13 @@ int main(int argc, char** argv) {
                       {{0, 30}, {1, 1023}, {1, 1025}, {2, 19999}, {0, -1}, {0, 0}, {2, 8191}},
                       "index_select Full r2"},
                      pools, 101U);
+        // A state of at most 128 units: one slice lists each column directly.
+        failures += run_case({ops::IndexSelectMode::Full,
+                              2,
+                              false,
+                              {{0, 1500}, {0, 700}, {1, 1999}, {1, -1}},
+                              "index_select single slice r2"},
+                             pools, 105U);
         // Ratio 1 with the candidate pool: fewer and more than 2048 visible blocks.
         failures += run_case({ops::IndexSelectMode::FullWithPool,
                               1,
@@ -390,13 +400,28 @@ int main(int argc, char** argv) {
                                   {{0, 20000}, {0, 700}},
                                   "index_select exact ties r1"},
                                  pools, 103U);
-            // A slice larger than the shared score cache: every pass recomputes the scores.
+            // More candidates than the merge's 16384-key cache: the merge streams them from the
+            // workspace.
             failures += run_case({ops::IndexSelectMode::FullWithPool,
                                   1,
                                   false,
                                   {{0, 139999}},
-                                  "index_select recompute r1"},
+                                  "index_select long r1"},
                                  pools, 104U);
+            // Prefill widths: one slice per column (at most 16384 rows), and a call wider than
+            // one launch's slice budget (live columns in both launches, padding elsewhere).
+            Case wide{ops::IndexSelectMode::Full, 2, false, {}, "index_select wide r2"};
+            for (int j = 0; j < 170; ++j) { wide.columns.push_back({j % 2, 3000 + 7 * j}); }
+            failures += run_case(wide, pools, 106U);
+            Case wide_pool{
+                ops::IndexSelectMode::FullWithPool, 1, false, {}, "index_select wide pool r1"};
+            for (int j = 0; j < 170; ++j) { wide_pool.columns.push_back({0, 2000 + 5 * j}); }
+            failures += run_case(wide_pool, pools, 107U);
+            Case groups{ops::IndexSelectMode::Full, 1, false, {}, "index_select launch groups r1"};
+            for (int j = 0; j < 400; ++j) { groups.columns.push_back({0, -1}); }
+            groups.columns[5]   = {0, 199999};
+            groups.columns[350] = {0, 150000};
+            failures += run_case(groups, pools, 108U);
         }
     } catch (const std::exception& error) {
         std::cerr << "index_select: " << error.what() << '\n';
