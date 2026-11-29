@@ -46,7 +46,7 @@ struct I8G32Activation {
 namespace detail {
 
 inline constexpr std::int32_t kI8G32GroupRows = 32;
-// The consumers read codes with 8-byte and group parameters with 8-byte loads; 256-byte alignment
+// The consumers copy codes in 16-byte and group parameters in 8-byte units; 256-byte alignment
 // lets a producer write into any arena slot.
 inline constexpr std::size_t kI8G32ActivationAlignment = 256;
 

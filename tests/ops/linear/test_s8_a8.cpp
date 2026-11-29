@@ -28,12 +28,12 @@ constexpr std::array kProblems{
     ProblemCase{"W8 attn_kv [512,5120]", QType::W8G32_F16S, 512, 5120, 1, 108U},
 };
 
-// The P2 widths plus the token-tile boundary (9), the first tiled width (73) and a partial tiled
-// tile (137). The decode band ends at T = 72.
-constexpr std::array<std::int32_t, 16> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,   12,
-                                                   16, 24, 36, 48, 72, 73, 137, 4096};
-constexpr std::array<std::int32_t, 5> kBf16Tokens{1, 9, 72, 73, 4096};
-constexpr std::array<std::int32_t, 3> kSanitizerTokens{1, 72, 73};
+// The P2 widths plus the route boundaries: the decode band ends at T = 16 (its token tile changes
+// at 9), the staged route's token tile grows to 72 columns and then repeats (73, 137).
+constexpr std::array<std::int32_t, 18> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12,  16,
+                                                   17, 24, 36, 48, 64, 72, 73, 137, 4096};
+constexpr std::array<std::int32_t, 6> kBf16Tokens{1, 9, 16, 17, 72, 4096};
+constexpr std::array<std::int32_t, 4> kSanitizerTokens{1, 16, 17, 137};
 
 } // namespace
 

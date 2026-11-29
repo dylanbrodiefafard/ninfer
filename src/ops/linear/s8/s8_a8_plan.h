@@ -11,13 +11,26 @@
 
 namespace ninfer::ops::detail {
 
-// Decode-band launches (T <= 8 kS8A8SmallTMaxTokenTiles) hold every token in one CTA, one 16-row
-// tile per CTA with K split over up to kS8A8SmallTMaxKSplit warps; wider launches tile tokens by
-// kS8A8WideTokenTiles 8-token tiles over kS8A8WideRowWarps row tiles per CTA without a K split.
-inline constexpr int kS8A8SmallTMaxTokenTiles = 9;
-inline constexpr int kS8A8SmallTMaxKSplit     = 10;
-inline constexpr int kS8A8WideTokenTiles      = 8;
-inline constexpr int kS8A8WideRowWarps        = 8;
+// Decode-band launches (T <= 8 kS8A8DecodeMaxTokenTiles) hold every token in one CTA of one
+// 16-row tile with K split over up to kS8A8DecodeMaxKSplit warps; wider launches use the
+// activation-staged route with token tiles of up to 8 kS8A8StagedMaxTokenTiles columns and a
+// per-problem (row warps, K split) pair from kS8A8StagedConfigs.
+inline constexpr int kS8A8DecodeMaxTokenTiles = 2;
+inline constexpr int kS8A8DecodeMaxKSplit     = 10;
+inline constexpr int kS8A8StagedMaxTokenTiles = 9;
+
+// The staged route's instantiated (row warps, K split) pairs.
+struct S8A8StagedConfig {
+    std::int32_t row_warps;
+    std::int32_t k_split;
+};
+
+inline constexpr S8A8StagedConfig kS8A8StagedConfigs[] = {{8, 1}, {4, 2}};
+
+enum class S8A8Route : std::uint8_t {
+    DecodeBand,
+    Staged,
+};
 
 // One registered weight problem: `groups` activation slices of K rows each feed N / groups output
 // rows apiece (groups == 1 for an ordinary projection).
@@ -28,9 +41,10 @@ struct S8A8Problem {
     std::int32_t groups;
 };
 
-// The launch configuration of one call: `token_tiles` 8-token MMA tiles per CTA, `row_warps`
-// 16-row tiles per CTA and `k_split` warps per row tile along K.
+// The launch configuration of one call: the route, `token_tiles` 8-token MMA tiles per CTA,
+// `row_warps` 16-row tiles per CTA (1 in the decode band) and `k_split` warps per row tile along K.
 struct S8A8Launch {
+    S8A8Route route;
     std::int32_t token_tiles;
     std::int32_t row_warps;
     std::int32_t k_split;

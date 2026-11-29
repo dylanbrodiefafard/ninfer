@@ -165,7 +165,7 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
  * [5120,8192], [2304,5120], [5120,2304], [25600,6144], [129280,5120]}. The normative weight of row
  * n, column k is the FP32 rounding of (d sc) q - (dmin m) of its super-block and sub-block.
  * - W8G32_F16S, RowSplit with FP16 scales, [N,K] in {[1280,5120], [512,5120]}: code times scale.
- * Every positive T up to 4,194,240 is admitted; other problems throw std::invalid_argument. The
+ * Every positive T up to 4,718,520 is admitted; other problems throw std::invalid_argument. The
  * grouped Q5_K problem [8192,4096] runs through `grouped_linear`.
  *
  * @par Tensors
@@ -180,7 +180,7 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
  * 32-K sub-block's integer dot product exactly and accumulates the scaled sub-block terms in FP32;
  * the criterion bounds the error pointwise by FP32 accumulation over 2 K / 32 terms relative to
  * the sum of term magnitudes, plus BF16 output rounding for a BF16 `out`. A column's result
- * depends only on its own activation and on whether T lies in the decode band (T <= 72) or above
+ * depends only on its own activation and on whether T lies in the decode band (T <= 16) or above
  * it: within either band, it is the same for every T.
  *
  * @param[in] x I8G32 activation [K,T].

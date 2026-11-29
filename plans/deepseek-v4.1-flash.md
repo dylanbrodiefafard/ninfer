@@ -884,6 +884,42 @@ before any production kernel exists, and the S2–S4 correctness gates do not in
 | DSpark experts and dense | 5090 | ≥ 70% | | ≥ 80% |
 | Sparse core | 5090 | ≤ 8 µs per layer at C1 | | |
 
+**S2 measured (2026-11-29).** The dense Ops are `linear` over an I8G32 activation (int8 per 32 rows,
+FP32 scale, group-major storage) for the GGML_Q5_K and W8G32 problems, `grouped_linear`
+(attn_output_a), the GGML_Q5_K embedding (FP32 out), and `i8g32_quantize` with a fusable device
+quantizer. There are two routes: a decode band for T ≤ 16 (one 16-row tile per CTA, K split over
+warps) and an activation-staged route above that (a cp.async ring shared by 4–8 row warps, token
+tiles of up to 72). Rates are model bytes per call on the RTX 5090, CUDA-graph chained over weight
+copies larger than the L2 (`ninfer_s8_a8_bench --graph-chain 16`):
+
+| Problem | T = 1 | T = 6 | T = 16 | T = 72 | T = 4096 |
+|---|---|---|---|---|---|
+| attn_q_a W8 [1280,5120] | 6.4 µs, 61% | 61% | 50% | 31.7 µs | 221 µs |
+| attn_kv W8 [512,5120] | 4.5 µs, 35% | 34% | 28% | 29.6 µs | 94 µs |
+| attn_q_b [32768,1280] | 19.8 µs, 82% | 82% | 75% | 30.9 µs, 61% | 1.31 ms |
+| attn_output_a 8×[1024,4096] | 17.9 µs, 72% | 78% | 72% | 30.0 µs, 51% | 1.25 ms |
+| attn_output_b [5120,8192] | 20.6 µs, 78% | 79% | 72% | 49.3 µs, 34% | 1.47 ms |
+| shexp gate or up [2304,5120] | 8.0 µs, 57% | 57% | 48% | 31.0 µs | 415 µs |
+| shexp_down [5120,2304] | 7.2 µs, 63% | 64% | 52% | 22.8 µs | 364 µs |
+| engram_kv [25600,6144] | 71 µs, 85% | 85% | 81% | 124 µs, 51% | 5.30 ms |
+| head [129280,5120] | 284 µs, 89% | 90% | 89% | 384 µs, 66% | — |
+
+- One decode step's dense bytes (40 layers, 2 Engram layers and the head, 5.27 GB) run at 72% of
+  1,792 GB/s at T = 1. The ≥ 80% target is met by attn_q_b, engram_kv and the head; the small
+  problems are below it.
+- shexp_down's 55% M0 floor was mostly launch cost: a cold stream-launched call measures 10.2 µs
+  (event-timed, launch included), while the graph-chained call measures 7.2 µs (63%). The rest is
+  the ramp of an 8 MB kernel; fusing gate|up and stacking q_a|kv (one launch over both tensors,
+  M0's 73.5%) are the remaining levers for the small problems.
+- The staged route is 4–20× above the s8 MMA issue floor at T = 4096 (q_b 1.31 ms against
+  341 µs). The per-sub-block FP32 scale epilogue is about as costly as the MMA, and occupancy is
+  one CTA per SM. Prefill tuning is open.
+- The embedding from mapped host memory reads 47 GB/s of rows at T = 4096 (PCIe), and 4.9 µs at
+  T = 1.
+- Every Op passes its FP64 oracle suite at every P2 width and route boundary, both with random
+  codes and with the real artifact's tensors (layer 5, the layer-1 Engram, the head and the
+  embedding); compute-sanitizer memcheck, racecheck and synccheck are clean.
+
 Register pressure is the main 5090 kernel risk. Flash-Next's F3 C=16 gate|up schedule sits at 214
 registers; the IQ grid gather adds about 4 per 8-weight group. S3 starts from the Flash-Next tile
 skeleton and re-tunes C.

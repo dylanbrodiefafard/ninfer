@@ -13,9 +13,12 @@
 // which is the exact sub-block contribution up to FP32 rounding of the scale products and the
 // accumulation.
 //
-// Mapping. A CTA has RowWarps x KSplit warps; warp (rw, kw) owns the 16-row tile
-// blockIdx.x * RowWarps + rw and super-blocks [kw KB / KSplit, (kw + 1) KB / KSplit) of its K
-// (KB = K / 256), for the 8 NTiles tokens starting at blockIdx.y * 8 NTiles. Lane (g, t) =
+// Two routes share this arithmetic: the decode band below (T <= 16, every token in one CTA) and
+// the activation-staged route of s8_a8_staged.cuh for wider T.
+//
+// Decode-band mapping. A CTA has KSplit warps over the 16-row tile blockIdx.x; warp kw owns
+// super-blocks [kw KB / KSplit, (kw + 1) KB / KSplit) of its K (KB = K / 256), for all T <=
+// 8 NTiles tokens. Lane (g, t) =
 // (lane / 4, lane % 4) loads its share of rows g and g + 8 one super-block ahead (register double
 // buffering), decodes each sub-block into the A fragment (a K permutation shared by A and B puts
 // weights 8 t .. 8 t + 7 of the sub-block in the lane: slots 4 t + i hold weight 8 t + i and slots
@@ -28,13 +31,13 @@
 // 16-row tile never straddles groups because group_rows is a multiple of 16.
 //
 // Reduction. With KSplit == 1 each lane stores its outputs directly. Otherwise every warp writes
-// its partial tile to dynamic shared memory, partial[kw][rw][16][8 NTiles] FP32, one
+// its partial tile to dynamic shared memory, partial[kw][16][8 NTiles] FP32, one
 // __syncthreads() publishes it, and the CTA sums the KSplit partials in ascending kw and stores.
-// The summation order of an output depends only on (KSplit, K), never on T or the token tile, so
-// a column's result is the same at every T that selects the same launch configuration.
+// The summation order of an output depends only on (KSplit, K), never on T, so a column's result
+// is the same at every T that selects the same route and configuration.
 //
 // Requirements (validated by the host plan): K a positive multiple of 256, N and group_rows
-// multiples of 16 RowWarps and 16 respectively, codes 32-byte and group parameters 8-byte aligned,
+// multiples of 16, codes 32-byte and group parameters 8-byte aligned,
 // every weight row 16-byte aligned, and the products of the shape bounded below 2^31 except where
 // 64-bit offsets are used (weight rows, token strides).
 
@@ -148,40 +151,36 @@ __device__ __forceinline__ void s8_a8_store(void* out, std::int64_t index, float
     }
 }
 
-// Stream selects streaming (evict-first) weight loads for launches that read every weight byte
-// once (one token tile); multi-tile launches re-read weights from L2 and load them normally.
-template <class Weights, int NTiles, int RowWarps, int MaxKSplit, bool Stream, class Out>
-__global__ void __launch_bounds__(32 * RowWarps * MaxKSplit)
-    s8_a8_linear_kernel(const S8A8LinearArgs a) {
-    extern __shared__ float partial[]; // [k_split][RowWarps][16][8 NTiles] when k_split > 1
+// The decode band reads every weight byte once, so its weight loads stream (evict-first).
+template <class Weights, int NTiles, int MaxKSplit, class Out>
+__global__ void __launch_bounds__(32 * MaxKSplit) s8_a8_linear_kernel(const S8A8LinearArgs a) {
+    extern __shared__ float partial[]; // [k_split][16][8 NTiles] when k_split > 1
     constexpr int kTileTokens = 8 * NTiles;
 
     const int warp     = static_cast<int>(threadIdx.x) >> 5;
     const int lane     = static_cast<int>(threadIdx.x) & 31;
     const int g        = lane >> 2;
     const int t        = lane & 3;
-    const int kw       = warp % a.k_split;
-    const int rw       = warp / a.k_split;
+    const int kw       = warp;
     const int kb_total = a.k / kS8A8SuperK;
     const int kb0      = kw * kb_total / a.k_split;
     const int kb1      = (kw + 1) * kb_total / a.k_split;
-    const int row0     = (static_cast<int>(blockIdx.x) * RowWarps + rw) * 16;
-    const int token0   = static_cast<int>(blockIdx.y) * kTileTokens;
-    // The first 32-row activation group of this row tile's slice (grouped weights read slice
+    const int row0     = static_cast<int>(blockIdx.x) * 16;
+    // The first 32-K activation group of this row tile's slice (grouped weights read slice
     // row0 / group_rows).
     const int group0 = (row0 / a.group_rows) * (a.k / kS8A8SubK);
 
     float acc[NTiles][2][2] = {};
     typename Weights::Lane cur[2];
     if (kb0 < kb1) {
-        cur[0] = Weights::template load<Stream>(a, row0 + g, kb0, t);
-        cur[1] = Weights::template load<Stream>(a, row0 + g + 8, kb0, t);
+        cur[0] = Weights::template load<true>(a, row0 + g, kb0, t);
+        cur[1] = Weights::template load<true>(a, row0 + g + 8, kb0, t);
     }
     for (int kb = kb0; kb < kb1; ++kb) {
         typename Weights::Lane next[2] = {cur[0], cur[1]};
         if (kb + 1 < kb1) {
-            next[0] = Weights::template load<Stream>(a, row0 + g, kb + 1, t);
-            next[1] = Weights::template load<Stream>(a, row0 + g + 8, kb + 1, t);
+            next[0] = Weights::template load<true>(a, row0 + g, kb + 1, t);
+            next[1] = Weights::template load<true>(a, row0 + g + 8, kb + 1, t);
         }
 #pragma unroll
         for (int j = 0; j < kS8A8SubTile; ++j) {
@@ -198,7 +197,7 @@ __global__ void __launch_bounds__(32 * RowWarps * MaxKSplit)
             cur[1].scales(j, dsc[1], dm[1]);
 #pragma unroll
             for (int nt = 0; nt < NTiles; ++nt) {
-                const int b_token = token0 + 8 * nt + g;
+                const int b_token = 8 * nt + g;
                 uint2 b           = make_uint2(0, 0);
                 if (b_token < a.tokens) {
                     b = __ldg(reinterpret_cast<const uint2*>(xj + b_token * kS8A8SubK + 8 * t));
@@ -208,7 +207,7 @@ __global__ void __launch_bounds__(32 * RowWarps * MaxKSplit)
 #pragma unroll
                 for (int jj = 0; jj < 2; ++jj) {
                     float2 param    = make_float2(0.0F, 0.0F);
-                    const int token = token0 + 8 * nt + 2 * t + jj;
+                    const int token = 8 * nt + 2 * t + jj;
                     if (token < a.tokens) {
                         param = __ldg(reinterpret_cast<const float2*>(params_j + 2 * token));
                     }
@@ -232,7 +231,7 @@ __global__ void __launch_bounds__(32 * RowWarps * MaxKSplit)
         for (int nt = 0; nt < NTiles; ++nt) {
 #pragma unroll
             for (int jj = 0; jj < 2; ++jj) {
-                const int token = token0 + 8 * nt + 2 * t + jj;
+                const int token = 8 * nt + 2 * t + jj;
                 if (token >= a.tokens) { continue; }
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
@@ -245,7 +244,7 @@ __global__ void __launch_bounds__(32 * RowWarps * MaxKSplit)
         return;
     }
 
-    float* mine = partial + (kw * RowWarps + rw) * 16 * kTileTokens;
+    float* mine = partial + kw * 16 * kTileTokens;
 #pragma unroll
     for (int nt = 0; nt < NTiles; ++nt) {
 #pragma unroll
@@ -257,19 +256,15 @@ __global__ void __launch_bounds__(32 * RowWarps * MaxKSplit)
         }
     }
     __syncthreads();
-    const int active_tokens = min(kTileTokens, a.tokens - token0);
-    const int cta_row0      = static_cast<int>(blockIdx.x) * RowWarps * 16;
-    for (int i = static_cast<int>(threadIdx.x); i < RowWarps * 16 * active_tokens;
+    for (int i = static_cast<int>(threadIdx.x); i < 16 * a.tokens;
          i += static_cast<int>(blockDim.x)) {
-        const int row   = i % (RowWarps * 16); // CTA-local row, fastest for coalesced stores
-        const int token = i / (RowWarps * 16);
-        const int tile  = row / 16;
+        const int row   = i % 16; // fastest for coalesced stores
+        const int token = i / 16;
         float sum       = 0.0F;
         for (int s = 0; s < a.k_split; ++s) {
-            sum += partial[((s * RowWarps + tile) * 16 + row % 16) * kTileTokens + token];
+            sum += partial[(s * 16 + row) * kTileTokens + token];
         }
-        s8_a8_store<Out>(a.out, static_cast<std::int64_t>(token0 + token) * a.n + cta_row0 + row,
-                         sum);
+        s8_a8_store<Out>(a.out, static_cast<std::int64_t>(token) * a.n + row0 + row, sum);
     }
 }
 

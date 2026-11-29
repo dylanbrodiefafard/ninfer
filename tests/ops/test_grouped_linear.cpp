@@ -1,6 +1,6 @@
 // grouped_linear: the DeepSeek-V4.1-Flash attn_output_a problem (8 GGML_Q5_K groups of
-// [1024,4096]) at the P2 token widths and route boundaries, against the FP64 oracle of
-// tests/ops/linear/s8_a8_test_common.cpp applied per group.
+// [1024,4096]) at the P2 token widths and the route boundaries of tests/ops/linear/test_s8_a8.cpp,
+// against the FP64 oracle of tests/ops/linear/s8_a8_test_common.cpp applied per group.
 
 #include "ops/linear/s8_a8_test_common.h"
 
@@ -19,10 +19,10 @@ using ninfer::test::s8_a8::ProblemCase;
 
 constexpr ProblemCase kAttnOutputA{
     "Q5_K attn_output_a [8x1024,4096]", QType::GGML_Q5_K, 8192, 4096, 8, 201U};
-constexpr std::array<std::int32_t, 16> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,   12,
-                                                   16, 24, 36, 48, 72, 73, 137, 4096};
-constexpr std::array<std::int32_t, 5> kBf16Tokens{1, 9, 72, 73, 4096};
-constexpr std::array<std::int32_t, 3> kSanitizerTokens{1, 72, 73};
+constexpr std::array<std::int32_t, 18> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12,  16,
+                                                   17, 24, 36, 48, 64, 72, 73, 137, 4096};
+constexpr std::array<std::int32_t, 6> kBf16Tokens{1, 9, 16, 17, 72, 4096};
+constexpr std::array<std::int32_t, 4> kSanitizerTokens{1, 16, 17, 137};
 
 } // namespace
 
