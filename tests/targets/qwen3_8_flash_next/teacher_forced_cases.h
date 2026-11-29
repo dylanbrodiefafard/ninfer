@@ -27,7 +27,7 @@ struct TeacherCriterion {
 // B1 and B4 consume each B1 greedy trajectory, position 0 being the prefill distribution. Both
 // decode in A16; the prefill profile changes the starting states and can change the trajectory.
 // The bounds cover twice the extrema observed over the qualifying arithmetic profiles on the RTX
-// 5090 alone, with upward rounding.
+// 5090 alone, with upward rounding; kHelperRegressionCriterion widens panel 0 for the helper.
 //   Panel 0, synthetic regression prompts: random-token prompts drive the model into low-margin
 //     states where the B1/B4 arithmetic difference is amplified, and one prompt set's statistics
 //     vary about tenfold between seeds, so the panel pools the six kRegressionSeeds sets (24
@@ -75,6 +75,34 @@ constexpr std::array<TeacherCriterion, 2> kTeacherCriteria{{
      .trajectory_mean_gap   = .075,
      .trajectory_mismatches = 4},
 }};
+
+// Panel 0 with the R9700 helper. Decode routes run on the side that holds the record, or for a
+// mirror on the side the per-shape-class table picks, and the helper returns its partial rounded
+// to BF16, so B1 and B4 differ by more than the primary's arithmetic and by an amount that follows
+// the startup placement. Each field is the larger of the primary bound and twice the extremum
+// measured with the A8 default profile, rounded upward. The measurements are nine static-residency
+// runs at eight placements and three adaptive-residency runs (the test's movement parameters).
+// The placements hold 11562 to 12854 records on the helper. They come from both Flash-Next
+// artifacts, with up to 1.5 GiB of the 5090's memory held by another process. The 11817- and
+// 11819-record static runs are the failing master-gate placement and a reproduction of it.
+//   Pooled extrema: KL mean/p95/max .083859/.444017/5.46372; gap .167687/.835930/5.84535;
+//     64/600 mismatches. The maximum KL and gap come from an adaptive run at 11823 records.
+//   Worst trajectory: mean KL .591899 and mean gap .870698, from the 11817- and 11819-record
+//     runs (and an adaptive run at 11819 records, which gives the same values); at most 10/25
+//     mismatches, reached in five runs. In the other runs the worst trajectory mean
+//     KL ranges from .112324 to .370503.
+// At 20/25 the per-trajectory mismatch bound no longer separates a damaged lane; the
+// per-trajectory mean KL and gap bounds carry that check.
+constexpr TeacherCriterion kHelperRegressionCriterion{.mean_kl               = .17,
+                                                      .p95_kl                = .89,
+                                                      .maximum_kl            = 11.0,
+                                                      .mean_gap              = .34,
+                                                      .p95_gap               = 1.68,
+                                                      .maximum_gap           = 11.7,
+                                                      .mismatches            = 128,
+                                                      .trajectory_mean_kl    = 1.2,
+                                                      .trajectory_mean_gap   = 1.75,
+                                                      .trajectory_mismatches = 20};
 
 // Bounds of the Engine-history replay (the four 48-token answers one C=4 Engine batch gives the
 // seed-100 synthetic prompts, replayed B1 on the Program; 192 positions, 48 per lane), each twice
@@ -395,7 +423,9 @@ void cross_batch_teacher_forcing(const Inputs& inputs, const EngineBatch& observ
                 trajectories.push_back(std::move(trajectory));
             }
         }
-        require_teacher_errors(pooled, trajectories, kTeacherCriteria[0],
+        const auto& criterion =
+            inputs.expert_helper_pci.has_value() ? kHelperRegressionCriterion : kTeacherCriteria[0];
+        require_teacher_errors(pooled, trajectories, criterion,
                                "teacher-forced B1/B4 panel 0 (pooled)");
     }
 
