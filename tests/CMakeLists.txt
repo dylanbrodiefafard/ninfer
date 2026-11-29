@@ -651,6 +651,10 @@ ninfer_add_op_test(ninfer_grouped_linear_test
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_rmsnorm_i8g32_test
+  SOURCES ops/test_rmsnorm_i8g32.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_rmsnorm_i8g32_test)
 ninfer_add_op_test(ninfer_kv_row_encode_test
   SOURCES ops/test_kv_row_encode.cpp
   LIBRARIES ninfer_ops)
