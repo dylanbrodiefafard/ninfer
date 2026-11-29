@@ -85,8 +85,8 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
         // bits, 4-bit scale on top).
         const double d = half_value(load16(b));
         for (int ib = 0; ib < 8; ++ib) {
-            const std::uint32_t aux0 = load32(b + 2 + 8 * ib);
-            const std::uint32_t aux1 = load32(b + 2 + 8 * ib + 4);
+            const std::uint32_t aux0 = load32(b + 2 + 8 * std::ptrdiff_t{ib});
+            const std::uint32_t aux1 = load32(b + 2 + 8 * std::ptrdiff_t{ib} + 4);
             const double db          = d * (0.5 + static_cast<double>(aux1 >> 28)) * 0.25;
             for (int l = 0; l < 4; ++l) {
                 const std::uint64_t grid = ops::iq::kIq2xxsGrid[(aux0 >> (8 * l)) & 0xFF];
@@ -106,7 +106,7 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
             const double db[2] = {d * (0.5 + (scales & 0xF)) * 0.25,
                                   d * (0.5 + (scales >> 4)) * 0.25};
             for (int l = 0; l < 4; ++l) {
-                const std::uint16_t code = load16(b + 2 + 2 * (4 * ib + l));
+                const std::uint16_t code = load16(b + 2 + 2 * std::ptrdiff_t{4 * ib + l});
                 const std::uint64_t grid = ops::iq::kIq2xsGrid[code & 511];
                 const int signs          = ksign(code >> 9);
                 for (int j = 0; j < 8; ++j) {
@@ -124,8 +124,8 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
         for (int ib = 0; ib < 8; ++ib) {
             const double dl[2]     = {d * (2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1),
                                       d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1)};
-            const std::uint8_t* qs = b + 4 * ib;
-            const std::uint8_t* qh = b + 32 + 2 * ib;
+            const std::uint8_t* qs = b + 4 * std::ptrdiff_t{ib};
+            const std::uint8_t* qh = b + 32 + 2 * std::ptrdiff_t{ib};
             const int idx[4] = {qs[0] | ((qh[0] << 8) & 0x700), qs[1] | ((qh[0] << 4) & 0x700),
                                 qs[2] | ((qh[1] << 8) & 0x700), qs[3] | ((qh[1] << 4) & 0x700)};
             const double delta[4] = {qh[0] & 0x08 ? -0.125 : 0.125, qh[0] & 0x80 ? -0.125 : 0.125,
@@ -242,8 +242,8 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
             for (int ib = 0; ib < 8; ++ib) {
                 for (int r = 0; r < 2; ++r) {
                     const std::uint8_t* b  = rows[g + 8 * r];
-                    const std::uint32_t a0 = load32(b + 2 + 8 * ib);
-                    const std::uint32_t a1 = load32(b + 2 + 8 * ib + 4);
+                    const std::uint32_t a0 = load32(b + 2 + 8 * std::ptrdiff_t{ib});
+                    const std::uint32_t a1 = load32(b + 2 + 8 * std::ptrdiff_t{ib} + 4);
                     idx[2 * ib + r]        = static_cast<std::uint8_t>(a0 >> (8 * t));
                     half[ib >> 2] |= static_cast<std::uint64_t>((a1 >> (7 * t)) & 0x7FU)
                                      << (7 * (2 * (ib & 3) + r));
@@ -252,16 +252,17 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
             for (int k = 0; k < 2; ++k) {
                 for (int r = 0; r < 2; ++r) {
                     const std::uint32_t ls =
-                        load32(rows[g + 8 * r] + 2 + 8 * (2 * t + k) + 4) >> 28;
+                        load32(rows[g + 8 * r] + 2 + 8 * std::ptrdiff_t{2 * t + k} + 4) >> 28;
                     half[k] |= static_cast<std::uint64_t>(ls) << (56 + 4 * r);
                 }
             }
-            std::memcpy(out + 16 * lane, idx, sizeof(idx));
-            put64(out + 512 + 16 * lane, half[0]);
-            put64(out + 512 + 16 * lane + 8, half[1]);
+            std::memcpy(out + 16 * std::ptrdiff_t{lane}, idx, sizeof(idx));
+            put64(out + 512 + 16 * std::ptrdiff_t{lane}, half[0]);
+            put64(out + 512 + 16 * std::ptrdiff_t{lane} + 8, half[1]);
             if (t == 0) {
                 for (int r = 0; r < 2; ++r) {
-                    put16(out + 1024 + 4 * g + 2 * r, load16(rows[g + 8 * r]));
+                    put16(out + 1024 + 4 * std::ptrdiff_t{g} + 2 * std::ptrdiff_t{r},
+                          load16(rows[g + 8 * r]));
                 }
             }
             break;
@@ -270,7 +271,8 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
             std::uint16_t codes[16] = {};
             for (int ib = 0; ib < 8; ++ib) {
                 for (int r = 0; r < 2; ++r) {
-                    codes[2 * ib + r] = load16(rows[g + 8 * r] + 2 + 2 * (4 * ib + t));
+                    codes[2 * ib + r] =
+                        load16(rows[g + 8 * r] + 2 + 2 * std::ptrdiff_t{4 * ib + t});
                 }
             }
             std::uint32_t scale_word = 0;
@@ -280,12 +282,13 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
                                   << (8 * (2 * k + r));
                 }
             }
-            std::memcpy(out + 16 * lane, codes, 16);
-            std::memcpy(out + 512 + 16 * lane, codes + 8, 16);
-            put32(out + 1024 + 4 * lane, scale_word);
+            std::memcpy(out + 16 * std::ptrdiff_t{lane}, codes, 16);
+            std::memcpy(out + 512 + 16 * std::ptrdiff_t{lane}, codes + 8, 16);
+            put32(out + 1024 + 4 * std::ptrdiff_t{lane}, scale_word);
             if (t == 0) {
                 for (int r = 0; r < 2; ++r) {
-                    put16(out + 1152 + 4 * g + 2 * r, load16(rows[g + 8 * r]));
+                    put16(out + 1152 + 4 * std::ptrdiff_t{g} + 2 * std::ptrdiff_t{r},
+                          load16(rows[g + 8 * r]));
                 }
             }
             break;
@@ -303,8 +306,8 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
                     qh |= nibble << (4 * e);
                 }
             }
-            std::memcpy(out + 16 * lane, qs, sizeof(qs));
-            put64(out + 512 + 8 * lane, qh);
+            std::memcpy(out + 16 * std::ptrdiff_t{lane}, qs, sizeof(qs));
+            put64(out + 512 + 8 * std::ptrdiff_t{lane}, qh);
             if (t == 0) {
                 std::uint32_t fields[3] = {0, 0, 0};
                 for (int r = 0; r < 2; ++r) {
@@ -319,9 +322,11 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
                             if ((p & 31) > 29) { fields[(p >> 5) + 1] |= s >> (32 - (p & 31)); }
                         }
                     }
-                    put16(out + 864 + 4 * g + 2 * r, iq1m_d(b));
+                    put16(out + 864 + 4 * std::ptrdiff_t{g} + 2 * std::ptrdiff_t{r}, iq1m_d(b));
                 }
-                for (int i = 0; i < 3; ++i) { put32(out + 768 + 12 * g + 4 * i, fields[i]); }
+                for (int i = 0; i < 3; ++i) {
+                    put32(out + 768 + 12 * std::ptrdiff_t{g} + 4 * std::ptrdiff_t{i}, fields[i]);
+                }
             }
             break;
         }
@@ -389,7 +394,7 @@ inline std::vector<std::int32_t> build_chunk_sources(IqExpertCodec codec) {
     std::vector<std::uint8_t> chunk(static_cast<std::size_t>(bytes));
     const std::uint8_t* rows[kTileRows];
     for (int rho = 0; rho < kTileRows; ++rho) {
-        rows[rho] = blocks.data() + rho * block_bytes(codec);
+        rows[rho] = blocks.data() + std::ptrdiff_t{rho} * block_bytes(codec);
     }
     std::vector<std::int32_t> source(static_cast<std::size_t>(8 * bytes), -1);
     for (int bit = 0; bit < 8 * bytes; ++bit) {

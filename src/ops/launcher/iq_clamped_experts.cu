@@ -1,0 +1,150 @@
+#include "ops/launcher/iq_clamped_experts.h"
+
+#include "core/device.h"
+#include "core/pdl.cuh"
+#include "ops/kernel/iq_clamped_experts.cuh"
+#include "ops/kernel/moe_grouping.cuh"
+
+#include <stdexcept>
+
+namespace ninfer::ops::detail {
+namespace {
+
+using IqGrouping = MoeGroupingGeometry<kIqExpertsPerLayer, kIqExpertRoutesPerToken, false>;
+static_assert(IqGrouping::kSlots == kIqSlots && IqGrouping::kMaskWords == kIqExpertMaskWords);
+
+using iq_mma::IqLaneIq1M;
+using iq_mma::IqLaneIq2Xs;
+using iq_mma::IqLaneIq2Xxs;
+
+// Raises a wide kernel's dynamic shared-memory limit once (the product runs on one device).
+template <auto Kernel, std::size_t Bytes>
+void enable_shared_bytes() {
+    static const bool enabled = [] {
+        CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(Bytes)));
+        return true;
+    }();
+    static_cast<void>(enabled);
+}
+
+// Every kernel after the grouping is launched as a programmatic dependent of its predecessor
+// (core/pdl.cuh): its prologue (grid staging, and in the down projection the first weight chunk)
+// overlaps the predecessor's tail, and each waits before reading the predecessor's output.
+template <class... Args>
+void launch(void (*kernel)(Args...), dim3 grid, int threads, std::size_t smem, cudaStream_t stream,
+            const IqKernelParams& params) {
+    CUDA_CHECK(pdl::launch_dependent(pdl::LaunchConfig{grid, dim3(threads), smem, stream}, kernel,
+                                     params));
+}
+
+template <class Codec>
+void launch_gate_up(const IqKernelParams& params, std::int32_t token_tile, std::int32_t max_jobs,
+                    cudaStream_t stream) {
+    const auto jobs = static_cast<unsigned>(max_jobs);
+    if (token_tile == kIqWideTokenTile) {
+        constexpr auto kernel       = iq_kernel::iq_gate_up_wide_kernel<Codec>;
+        constexpr std::size_t kSmem = iq_kernel::wide_shared_bytes<Codec>();
+        enable_shared_bytes<kernel, kSmem>();
+        launch(kernel, dim3(iq_kernel::kWideGateUpGroups, jobs), iq_kernel::kWideThreads, kSmem,
+               stream, params);
+    } else if (token_tile == 4) {
+        launch(iq_kernel::iq_gate_up_decode_kernel<Codec, 4>,
+               dim3(iq_kernel::kDecodeGateUpGroups, jobs), iq_kernel::kDecodeGateUpThreads, 0,
+               stream, params);
+    } else {
+        launch(iq_kernel::iq_gate_up_decode_kernel<Codec, 8>,
+               dim3(iq_kernel::kDecodeGateUpGroups, jobs), iq_kernel::kDecodeGateUpThreads, 0,
+               stream, params);
+    }
+}
+
+template <class Codec>
+void launch_down(const IqKernelParams& params, std::int32_t token_tile, std::int32_t max_jobs,
+                 cudaStream_t stream) {
+    const auto jobs = static_cast<unsigned>(max_jobs);
+    if (token_tile == kIqWideTokenTile) {
+        constexpr auto kernel       = iq_kernel::iq_down_wide_kernel<Codec>;
+        constexpr std::size_t kSmem = iq_kernel::wide_shared_bytes<Codec>();
+        enable_shared_bytes<kernel, kSmem>();
+        launch(kernel, dim3(iq_kernel::kWideDownGroups, jobs), iq_kernel::kWideThreads, kSmem,
+               stream, params);
+    } else if (token_tile == 4) {
+        launch(iq_kernel::iq_down_decode_kernel<Codec, 4>, dim3(iq_kernel::kDecodeDownGroups, jobs),
+               iq_kernel::kDecodeDownThreads, 0, stream, params);
+    } else {
+        launch(iq_kernel::iq_down_decode_kernel<Codec, 8>, dim3(iq_kernel::kDecodeDownGroups, jobs),
+               iq_kernel::kDecodeDownThreads, 0, stream, params);
+    }
+}
+
+// Runs body.template operator()<Lane>() with the lane codec of `codec`.
+template <class Body>
+void with_codec(IqExpertCodec codec, Body&& body) {
+    switch (codec) {
+    case IqExpertCodec::Iq1M:
+        body.template operator()<IqLaneIq1M>();
+        return;
+    case IqExpertCodec::Iq2Xxs:
+        body.template operator()<IqLaneIq2Xxs>();
+        return;
+    case IqExpertCodec::Iq2Xs:
+        body.template operator()<IqLaneIq2Xs>();
+        return;
+    }
+    throw std::logic_error("iq_clamped_experts: unknown codec");
+}
+
+} // namespace
+
+void iq_clamped_experts_launch(const IqExpertsOperands& operands,
+                               const IqExpertsWorkspace& workspace, cudaStream_t stream) {
+    const std::int32_t tokens      = operands.tokens;
+    const std::int32_t token_tile  = iq_experts_token_tile(tokens);
+    const std::int32_t max_jobs    = iq_experts_max_jobs(tokens);
+    const std::int64_t assignments = static_cast<std::int64_t>(tokens) * kIqSlots;
+
+    moe_group_kernel<IqGrouping><<<1, IqGrouping::kThreads, 0, stream>>>(
+        operands.expert_ids, nullptr, operands.local_experts, tokens, token_tile, workspace.sorted,
+        workspace.jobs, workspace.schedule);
+    CUDA_CHECK(cudaGetLastError());
+
+    IqKernelParams params{};
+    params.records            = operands.records;
+    params.down_offset        = iq_gate_up_plane_bytes(operands.codecs.gate_up);
+    params.jobs               = workspace.jobs;
+    params.schedule           = workspace.schedule;
+    params.sorted             = workspace.sorted;
+    params.x_codes            = operands.x_codes;
+    params.x_params           = operands.x_params;
+    params.x_code_stride      = operands.x_code_stride;
+    params.x_param_stride     = operands.x_param_stride;
+    params.h_codes            = workspace.h_codes;
+    params.h_params           = workspace.h_params;
+    params.h_code_stride      = 32 * assignments;
+    params.h_param_stride     = 2 * assignments;
+    params.route_weights      = operands.route_weights;
+    params.contributions      = workspace.contributions;
+    params.contributions_bf16 = workspace.contributions_bf16;
+
+    with_codec(operands.codecs.gate_up,
+               [&]<class Codec>() { launch_gate_up<Codec>(params, token_tile, max_jobs, stream); });
+    with_codec(operands.codecs.down,
+               [&]<class Codec>() { launch_down<Codec>(params, token_tile, max_jobs, stream); });
+
+    const dim3 merge_grid(kIqExpertHidden / kMoeMergeRowsPerBlock, static_cast<unsigned>(tokens));
+    const pdl::LaunchConfig merge{merge_grid, dim3(kMoeMergeThreads), 0, stream};
+    if (workspace.contributions_bf16 != nullptr) {
+        CUDA_CHECK(pdl::launch_dependent(
+            merge, moe_merge_kernel<IqGrouping, kIqExpertHidden, std::uint16_t>,
+            static_cast<const std::uint16_t*>(workspace.contributions_bf16), operands.expert_ids,
+            operands.local_experts, static_cast<std::uint16_t*>(nullptr), operands.y));
+    } else {
+        CUDA_CHECK(pdl::launch_dependent(
+            merge, moe_merge_kernel<IqGrouping, kIqExpertHidden, float>,
+            static_cast<const float*>(workspace.contributions), operands.expert_ids,
+            operands.local_experts, static_cast<std::uint16_t*>(nullptr), operands.y));
+    }
+}
+
+} // namespace ninfer::ops::detail

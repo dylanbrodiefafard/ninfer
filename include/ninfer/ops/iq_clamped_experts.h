@@ -1,0 +1,101 @@
+#pragma once
+
+#include "core/arena.h"
+#include "core/tensor.h"
+#include "ninfer/ops/i8g32_activation.h"
+#include "ninfer/ops/iq_expert_record.h"
+
+#include <cuda_runtime.h> // cudaStream_t
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ninfer::ops {
+
+// The token extent one iq_clamped_experts call admits: a prefill sub-chunk of up to 4096 columns.
+inline constexpr std::int32_t kIqExpertsMaxTokens = 4096;
+
+// A per-layer expert bitset is U32 [6]: bit e % 32 of word e / 32 is set when expert e is local.
+inline constexpr std::int32_t kIqExpertMaskWords = kIqExpertsPerLayer / 32;
+
+/**
+ * One layer's routed experts as iq_clamped_experts reads them.
+ *
+ *   records  I64 [192] on the device, the U64 bit pattern of each expert's record address: a
+ *            kIqRecordAlignment-aligned record (ninfer/ops/iq_expert_record.h) in device memory or
+ *            in device-mapped pinned host memory, read the same way. Entries of experts no
+ *            computed route names are not read.
+ *   codecs   the layer's codec pair; passed by value, so a captured CUDA Graph keeps it.
+ *
+ * Table and records are read on the device when the call executes and must not change until it
+ * completes.
+ */
+struct IqExpertTable {
+    Tensor records;
+    IqExpertCodecPair codecs;
+};
+
+/**
+ * Workspace bytes of iq_clamped_experts for every T in [1, max_tokens]; max_tokens in
+ * [1, kIqExpertsMaxTokens], else std::invalid_argument. About 137 KiB per token at T <= 48 and
+ * 77 KiB per token above (308 MiB at 4096).
+ */
+[[nodiscard]] std::size_t iq_clamped_experts_workspace_capacity_bytes(std::int32_t max_tokens);
+
+/**
+ * Op: iq_clamped_experts
+ *
+ * Math, for each token t with x_t = x[:,t] and its computed route entries (e_j, w_j) =
+ * (expert_ids[j,t], route_weights[j,t]), j in [0,6):
+ *
+ *   E_e(x)  = D_e (SiLU(min(G_e x, 10)) * clamp(U_e x, -10, 10))
+ *   y[:,t]  = sum_{computed j} w_j E_{e_j}(x_t)
+ *
+ * with SiLU(z) = z / (1 + exp(-z)) and * elementwise, where G_e, U_e [2304][5120] and D_e
+ * [5120][2304] are expert e's record decoded exactly (ninfer/ops/iq_expert_record.h). Without
+ * local_experts every entry is computed; with it only the entries whose expert's bit is set, and
+ * the records of the other experts are not read (the RTX 5090 share of a helper split; a token
+ * with no computed entry gets y[:,t] = +0 exactly). There is no shared expert.
+ *
+ * Logical shapes: x an I8G32 activation [5120,T] (ninfer/ops/i8g32_activation.h: x[k,t] is the
+ * exact product code times its group scale); expert_ids I32 [6,T] with the six ids of a token
+ * distinct and in [0,192) (the router's output; violating this is a precondition violation whose
+ * result is unspecified, and an id outside [0,192) is clamped into it, so the Op still touches only
+ * its documented buffers); route_weights FP32 [6,T], finite; local_experts null or I32 [6] holding
+ * U32 bit patterns (kIqExpertMaskWords); y FP32 [5120,T]; 1 <= T <= kIqExpertsMaxTokens. The
+ * plain tensors are contiguous and 16-byte aligned, and y is disjoint from every input.
+ *
+ * Numeric: the oracle evaluates the formula in FP64 from the represented x, the decoded weights
+ * and the FP32 route weights; it does not quantize. Implementation profile A8 (the profile of
+ * every GGUF-coded matrix of the target): each 32-K sub-block's products of the int8 weight codes
+ * and the activation codes are summed exactly in int32 (IQ2_XS and IQ1_M, whose levels are per
+ * 16 K, sum each half separately and combine the halves with their integer levels 2 s + 1 in
+ * int32; IQ2_XXS multiplies its sum by its level), and that exact integer, scaled by the row's
+ * d / 8 and the activation's group scale, is accumulated in FP32. SiLU, the clamps and
+ * the product are FP32. The product h is quantized per (route entry, 32 intermediate rows) by the
+ * I8G32 codec (scale amax / 127, codes rint(h / scale)), which dominates the error against the
+ * oracle (about 1e-2 relative L2), and the down projection takes those codes the same way. Each
+ * entry's contribution w_j E_{e_j}(x_t) is computed in FP32 and stored as FP32 for T <= 48
+ * (decode and narrow verification rounds), else rounded once to BF16 (relative error 2^-9); a
+ * token's contributions are summed in FP32 in slot order j = 0..5 and stored as FP32. No float
+ * atomics: y is bit-identical for identical inputs and T, and a token's column depends only on its
+ * own inputs at a given T.
+ *
+ * Effects: writes y and the workspace only. Records are immutable while enqueued work may read
+ * them.
+ *
+ * Workspace: iq_clamped_experts_workspace_capacity_bytes(T) bytes from a 256-byte aligned arena
+ * cursor; the allocations are released on return.
+ *
+ * Execution: asynchronous on stream with no host synchronization or readback. The table, records,
+ * route entries and bitset are read on the device at execution, so a captured CUDA Graph is valid
+ * for a fixed T, codec pair and tensor addresses while their contents change between replays; the
+ * bitset must not change while the call runs. Invalid shapes, dtypes, alignment or aliasing throw
+ * std::invalid_argument before any work is queued; a launch failure throws std::runtime_error.
+ */
+void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
+                        const Tensor& route_weights, const IqExpertTable& experts,
+                        const Tensor* local_experts, Tensor& y, WorkspaceArena& workspace,
+                        cudaStream_t stream);
+
+} // namespace ninfer::ops
