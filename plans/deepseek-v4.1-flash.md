@@ -1429,6 +1429,24 @@ for a user decision before S7c (helper work) or S9 (DSpark integration), whichev
 prototypes) and, on the CPU, S0 and the S8 frontend code. **Waits:** S1–S5 for M0's exit, S6a for
 the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700 and the cable.
 
+### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
+
+Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
+and after; an item that does not move the claimed level is dropped. Status: open unless marked.
+
+| # | Item | Measured today | Target | Levers found so far |
+|---|---|---|---|---|
+| K1 | 5090 IQ experts, per-expert T = 1 | IQ1_M 67.3%, IQ2_XXS 60.9%, IQ2_XS 67.5% of 1,792 GB/s (S3, graph-chained) | ≥ 70–78%; IQ2_XXS ≥ 65% | instruction-bound weight decode: grid and sign tables in registers or shared memory, fold levels into the int8 A operand, fewer kernel boundaries between gate\|up, down and the merge |
+| K2 | 5090 IQ experts, T = 6–8 | 1.18–1.24× T = 1 for IQ1_M and IQ2_XS | ≤ 1.15× | a T ≤ 8 split-halves variant (four-token pairs) instead of two masked MMAs |
+| K3 | 5090 IQ experts, prefill T = 4,096 | 2.6–3.9× the int8 MMA floor; issue-bound, about 36 non-MMA instructions per IMMA | ≤ 2× | decode the weight tile once into shared memory and reuse it across column blocks; level folding; 2 CTAs per SM |
+| K4 | R9700 IQ experts, T = 1 | 81 / 70 / 75–76% of 640 GB/s (S4); random-record roof about 620 GB/s | IQ2_XXS ≥ 75% | fuse the group launch away (about 5 µs per call; needs coherent scale reads) |
+| K5 | R9700 IQ experts, T = 7–8 | 52–59.5% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | the unexplained gate\|up and down gap against the prototype at T = 8 (83 vs 76 µs, 44 vs 41 µs; LDS-bound at occupancy 8–9) |
+| K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | the per-32 FP32 scale epilogue costs twice the WMMA issue; down-kernel per-item overhead. Going further needs a coarser prefill activation scale (for example per 256), a cross-stage numerics decision made with P3/P4 evidence |
+| K7 | Dense decode, small problems | q_a\|kv 66%, shexp gate\|up 67%, shexp_down 63%, router [192,5120] 36% | ≥ 70% | producer fusion or a split-row kernel; split-K small-T schedule for the BF16 projections |
+| K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
+| K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
+| K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
