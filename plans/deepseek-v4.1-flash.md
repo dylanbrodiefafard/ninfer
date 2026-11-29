@@ -180,7 +180,12 @@ Change these rows:
   measured per-batch K table, request-local step-down), the p-less proposal calibration, and the
   chain-commit helpers. *Must not own*: drafter mathematics or target state.
 - `src/runtime`: add "the ConcurrentExecutor's frontend, prepared-prompt and output-session types,
-  taken from the target instance" to *Owns*.
+  taken from the target instance" and "target-neutral token grammars (`src/runtime/grammar`: tool
+  and output schema admission, compilation against a target's vocabulary, matcher state and mask
+  fill)" to *Owns*. The grammar owner landed with the S8 frontend code; the Qwen3.6 frontend keeps
+  only its tool envelope, reasoning framing and call decoding over it.
+- The byte-level BPE merge engine moved from the Qwen3.6 tokenizer to `src/text/byte_level_bpe`
+  (S8): the merge loop is identical for both tokenizers (§2.4).
 - `src/targets/qwen3_8_flash_next`: replace "expert residency, optional helper placement/round
   scheduling, n-gram reader" with "its expert placement inputs and helper round shapes over
   `src/runtime/expert_offload`, its n-gram row codec over the core row store".
@@ -838,6 +843,16 @@ DeepSeek-specific code keeps the properties below, each proven by a test before 
   over DeepSeek's 129,280-token vocabulary against an independent mask oracle, including counted
   strings (`maxLength` 120, 500, 4096) and bounded whitespace, and measures the per-round fill time
   on the CPU against Flash-Next's 0.70 ms per C4 K5 round.
+- S8 result (2026-11-29, CPU, shared host at load about 16): masks from the shared owner over
+  DeepSeek's vocabulary equal an independent byte-level recognizer of the JSON output contract on
+  every one of the 129,280 tokens at every checked position, root and K5 chains, for `maxLength`
+  120, 500 and 4096 (at the bound and one under), nullable `minLength` 30, a gate-shaped schema
+  and gaps at the 65-character limit; XGrammar's byte matcher agrees on the reasoning prologue.
+  Four lanes of K5 chains took a mean of 0.62 ms per round (gate-shaped, `maxLength` 120; max
+  1.1 ms), 0.70 ms (120/500/4096 nested; max 2.3 ms) and 0.34 ms (`minLength` 30) on a quieter
+  host, and 0.8, 1.1–1.5 and 0.4 ms at load 16, when Flash-Next's own gate bench measured
+  1.3–1.8 ms alongside (its recorded quiet-host figure is 0.70 ms); no schema fell back to the
+  grammar-rule path (`ninfer_deepseek_v4_1_flash_grammar_test --bench`).
 - The reasoning prologue is the identity's: free text up to `</think>` (128822), then the
   constrained document. `encoding.py` renders content directly after `</think>`; whether up to two
   framing line feeds stay admitted, as for Qwen, is a measured S7d choice.

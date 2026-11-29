@@ -154,7 +154,12 @@ ctest --test-dir build --output-on-failure -E '_real_test$'
 ```
 
 GPU tests fail if there is no usable CUDA device. CTest skip (`77`) is only for
-opt-in real-artifact Engine tests when the corresponding weights env is unset.
+opt-in real-artifact Engine tests when the corresponding weights env is unset, and for the
+DeepSeek-V4.1-Flash frontend and grammar tests when `NINFER_DEEPSEEK_FRONTEND_DIR` does not name
+a directory holding the vocabulary resource (`vocabulary.json`, written from the GGUF by
+`python3 -m tools.reference.deepseek_v4_1_flash.export_vocabulary --gguf-dir DIR --out DIR`). The
+frontend test also checks exact ids against HF `tokenizers` on a local corpus with
+`--corpus FILE`, and the grammar test prints its mask-fill timings alone with `--bench`.
 Frontend tests that need the official HF tokenizer skip those cases when
 `NINFER_OFFICIAL_TOKENIZER_DIR` (or the maintainer checkout paths) is unset;
 synthetic tokenizer coverage still runs. The frontend test also compares the prompt tokens of

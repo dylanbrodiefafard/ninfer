@@ -349,6 +349,7 @@ endif()
 add_subdirectory(targets/qwen3_6)
 add_subdirectory(targets/qwen3_6_27b)
 add_subdirectory(targets/qwen3_8_flash_next)
+add_subdirectory(targets/deepseek_v4_1_flash)
 
 target_include_directories(ninfer_engine PRIVATE ${ZSTD_INCLUDE_DIRS})
 if(ZSTD_CFLAGS_OTHER)

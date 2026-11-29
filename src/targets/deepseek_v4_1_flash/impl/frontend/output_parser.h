@@ -1,0 +1,81 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
+
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
+
+// What one push or finish publishes: channel text in generation order and completed calls.
+struct OutputPublication {
+    std::vector<OutputDelta> deltas;
+    std::vector<ToolCall> tool_calls;
+};
+
+// Incremental output semantics of `encoding.py`'s parse_message_from_completion_text, over
+// committed tokens. A thinking-mode turn starts in reasoning, which the dedicated close token
+// (128822) ends; the content that follows ends at EOS. With declared tools, the content text
+// "\n\n<｜DSML｜ calls" opens a DSML block, parsed as `parse_tool_calls` parses it, whose
+// complete, well-formed calls of declared tools with JSON-valid non-string values publish as
+// ToolCall values; any other block publishes its text as content. Text is published as soon as
+// it is unambiguous: an incomplete UTF-8 sequence and a possible block opener are held back.
+// Call names keep their "namespace::name" qualification and arguments are
+// `decode_dsml_to_arguments`'s JSON object text.
+class OutputParser {
+public:
+    // `tools` are the request's OpenAI tool declarations; without any, DSML text is content.
+    OutputParser(std::shared_ptr<const Tokenizer> tokenizer, ThinkingMode mode,
+                 std::span<const std::string> tools);
+
+    // Consumes committed tokens. Tokens after EOS are a logic error.
+    void push(std::span<const TokenId> tokens, OutputPublication& out);
+    // Ends the turn (EOS, a stop or a limit): held-back text and an unfinished block publish as
+    // content.
+    void finish(OutputPublication& out);
+
+private:
+    enum class Phase : std::uint8_t { Reasoning, Content, Block, Terminal };
+    // The DSML block grammar of parse_tool_calls: each state reads up to the next of its stop
+    // strings and checks the text it read.
+    enum class BlockState : std::uint8_t { ExpectInvoke, InName, InParameter, AfterParameter };
+    enum class Scan : std::uint8_t { Incomplete, Complete, Malformed };
+
+    void append(OutputChannel channel, std::string text, OutputPublication& out);
+    // Publishes the unambiguous prefix of the pending text; `final` publishes all of it.
+    void drain(bool final, OutputPublication& out);
+    [[nodiscard]] Scan scan_block(bool final);
+    void close_block(Scan result, OutputPublication& out);
+
+    std::shared_ptr<const Tokenizer> tokenizer_;
+    std::vector<std::string> tool_names_;
+    Phase phase_;
+    // Decoded bytes not yet published (reasoning or content) or the open block's text after its
+    // opener.
+    std::string pending_;
+
+    BlockState block_state_ = BlockState::ExpectInvoke;
+    // Start of the text the current block state reads, in pending_.
+    std::size_t segment_ = 0;
+    // pending_ size at the last scan: a stop starting before it is already ruled out unless it
+    // could end after it.
+    std::size_t scanned_ = 0;
+    std::string call_name_;
+
+    // One DSML parameter of the open call: a string="true" value is raw text, a string="false"
+    // value JSON text.
+    struct Argument {
+        std::string name;
+        std::string value;
+        bool is_string = false;
+    };
+
+    std::vector<Argument> call_arguments_;
+    std::vector<ToolCall> block_calls_;
+};
+
+} // namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal

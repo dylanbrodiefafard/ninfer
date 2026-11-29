@@ -1,0 +1,96 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "runtime/grammar/vocabulary.h"
+#include "text/byte_level_bpe.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
+
+// The identity's vocabulary is a compile-time constant; the artifact's vocabulary must match it.
+inline constexpr std::size_t kTokenDomain = 129280;
+
+inline constexpr TokenId kBosToken            = 0;
+inline constexpr TokenId kEosToken            = 1;
+inline constexpr TokenId kSystemToken         = 128799;
+inline constexpr TokenId kUserToken           = 128803;
+inline constexpr TokenId kAssistantToken      = 128804;
+inline constexpr TokenId kThinkOpenToken      = 128821;
+inline constexpr TokenId kThinkCloseToken     = 128822;
+inline constexpr TokenId kDsmlToken           = 128825;
+inline constexpr TokenId kLatestReminderToken = 128828;
+
+// GGUF token types of this vocabulary. Control and user-defined tokens are added tokens: they
+// are matched in text before pre-tokenization and decode to their literal UTF-8 text.
+enum class TokenType : std::uint8_t {
+    Normal      = 1,
+    Control     = 3,
+    UserDefined = 4,
+};
+
+// The artifact's `frontend/vocabulary.json`: the GGUF `tokenizer.ggml.*` values as one JSON
+// object with keys model ("gpt2"), pre ("joyai-llm"), bos_token_id, eos_token_id, tokens,
+// token_types and merges ("left right" strings in rank order). Normal tokens and merges use the
+// GPT-2 byte-level spelling; added tokens are literal text.
+struct TokenizerResources {
+    std::string_view vocabulary_json;
+};
+
+// DeepSeek-V4.1's byte-level BPE tokenizer. Encoding splits out every added token by
+// leftmost-longest match on the raw text, then pre-tokenizes each remaining run with the
+// `joyai-llm` sequence (three isolated regex splits: digit runs of at most three, CJK and kana
+// runs, then the GPT-2-style word/punctuation/whitespace split) and merges each piece with the
+// shared byte-level BPE engine. There is no normalizer and no automatic BOS. Immutable after
+// construction and safe to share across threads.
+class Tokenizer {
+public:
+    // Throws std::invalid_argument when the resource is malformed or is not exactly this
+    // identity's vocabulary (domain, model, pre-tokenizer and named special tokens).
+    explicit Tokenizer(TokenizerResources resources);
+
+    // Added-token text anywhere in `text` encodes as its added token, as `encoding.py`'s prompts
+    // are tokenized. Throws std::invalid_argument for invalid UTF-8.
+    [[nodiscard]] std::vector<TokenId> encode(std::string_view text) const;
+
+    // The exact bytes of one token, added tokens included. Throws std::out_of_range outside the
+    // vocabulary.
+    [[nodiscard]] std::string_view token_bytes(TokenId token) const;
+
+    // The vocabulary for constrained decoding: normal and user-defined tokens keep their bytes,
+    // control tokens other than EOS are never admitted, and EOS is the stop token.
+    [[nodiscard]] runtime::grammar::GrammarVocabulary grammar_vocabulary() const;
+
+private:
+    // The validated resource, consumed by construction.
+    struct Parsed;
+    [[nodiscard]] static Parsed parse(std::string_view json);
+    explicit Tokenizer(Parsed parsed);
+
+    void append_plain(std::string_view text, text::ByteLevelBpe::Scratch& scratch,
+                      std::vector<TokenId>& ids) const;
+
+    struct TrieNode {
+        std::array<std::int32_t, 256> next{};
+        // The added token whose content ends at this node, or -1.
+        TokenId token = -1;
+
+        TrieNode() { next.fill(-1); }
+    };
+
+    // One byte blob with per-token offsets: token t is bytes_[offsets_[t], offsets_[t + 1]).
+    std::string bytes_;
+    std::vector<std::size_t> offsets_;
+    std::vector<TokenType> types_;
+    text::ByteLevelBpe bpe_;
+    std::vector<TrieNode> added_trie_;
+    std::array<bool, 256> added_start_bytes_{};
+};
+
+} // namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal
