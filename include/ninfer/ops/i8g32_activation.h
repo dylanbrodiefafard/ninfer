@@ -85,14 +85,14 @@ allocate_i8g32_activation(Allocator& allocator, std::int32_t input_rows, std::in
 }
 
 /**
- * Quantizes a represented BF16 activation `x` [K,T] into `out` with the codec above.
+ * Quantizes a represented BF16 or FP32 activation `x` [K,T] into `out` with the codec above.
  *
- * `x` is contiguous, non-null, 16-byte-aligned BF16 [K,T] with K a positive multiple of 32 and
- * T positive; `out` is an activation of K rows and T columns as described above (codes 32-byte and
- * group parameters 8-byte aligned), not overlapping `x`; its two tensors do not overlap. Every
- * value of `x` must be finite. The oracle is the exact codec evaluated on the FP32 values of `x`;
- * every output byte compares exactly. Invalid tensors throw std::invalid_argument; there is no
- * workspace and no persistent state. Execution is enqueued on `stream`.
+ * `x` is contiguous, non-null, 16-byte-aligned BF16 or FP32 [K,T] with K a positive multiple of 32
+ * and T positive; `out` is an activation of K rows and T columns as described above (codes
+ * 32-byte and group parameters 8-byte aligned), not overlapping `x`; its two tensors do not
+ * overlap. Every value of `x` must be finite. The oracle is the exact codec evaluated on the FP32
+ * values of `x`; every output byte compares exactly. Invalid tensors throw std::invalid_argument;
+ * there is no workspace and no persistent state. Execution is enqueued on `stream`.
  */
 void i8g32_quantize(const Tensor& x, I8G32Activation& out, cudaStream_t stream);
 
