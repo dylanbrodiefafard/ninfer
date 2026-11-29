@@ -200,6 +200,8 @@ add_library(ninfer_ops STATIC
   ops/linear/w8/w8_rowsplit_gemm_simt.cu
   ops/linear/w8/w8_small_t.cu
   ops/linear/w8/w8_dispatch.cpp
+  ops/linear/s8/s8_a8_plan.cpp
+  ops/linear/s8/s8_a8_linear.cu
   ops/linear_pair/w8/w8_pair_gemm_mma.cu
   ops/linear_pair/w8/w8_pair_plan.cpp
   ops/linear/linear.cpp
@@ -218,6 +220,9 @@ add_library(ninfer_ops STATIC
   ops/wrapper/cast.cpp
   ops/wrapper/causal_conv1d_silu.cpp
   ops/wrapper/embedding.cpp
+  ops/wrapper/grouped_linear.cpp
+  ops/wrapper/i8g32_quantize.cpp
+  ops/launcher/i8g32_quantize.cu
   ops/wrapper/gdn_gating.cpp
   ops/wrapper/gdn_gating_proj.cpp
   ops/wrapper/gdn_input_proj.cpp

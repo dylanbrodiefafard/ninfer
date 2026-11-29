@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/i8g32_activation.h"
 
 #include <cuda_runtime.h>
 
@@ -145,6 +146,49 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
  * @param[in] stream CUDA stream on which execution is enqueued.
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+
+/**
+ * @brief Applies a bias-free integer-code projection to an I8G32 activation (the A8 profile).
+ *
+ * @details The ideal result is
+ *
+ * @f[
+ *   \mathrm{ideal}_{n,t} = \sum_{k=0}^{K-1} w_{n,k}\, c_{k,t}\, s_{\lfloor k/32 \rfloor,t},
+ * @f]
+ *
+ * the complete dot product of the normative FP32 weight values with the represented activation
+ * values (codes times group scales, `ninfer/ops/i8g32_activation.h`). `out` stores an FP32 or BF16
+ * approximation.
+ *
+ * @par Registered problems
+ * - GGML_Q5_K in `ggml-block-rows-v1` (QuantLayout::Contiguous), [N,K] in {[32768,1280],
+ * [5120,8192], [2304,5120], [5120,2304], [25600,6144], [129280,5120]}. The normative weight of row
+ * n, column k is the FP32 rounding of (d sc) q - (dmin m) of its super-block and sub-block.
+ * - W8G32_F16S, RowSplit with FP16 scales, [N,K] in {[1280,5120], [512,5120]}: code times scale.
+ * Every positive T up to 4,194,240 is admitted; other problems throw std::invalid_argument. The
+ * grouped Q5_K problem [8192,4096] runs through `grouped_linear`.
+ *
+ * @par Tensors
+ * `x` is an I8G32 activation of K rows and T columns in the group-major storage of
+ * `ninfer/ops/i8g32_activation.h` (a column slice is admitted). `out` is contiguous, non-null,
+ * 16-byte-aligned FP32 or BF16 [N,T] and must not overlap `x` or the weight. No workspace and no
+ * persistent state.
+ *
+ * @par Numerical contract
+ * The oracle decodes every weight from its stored bytes to its normative FP32 value and every
+ * activation to codes times scale, and evaluates each dot product in FP64. The kernel forms each
+ * 32-K sub-block's integer dot product exactly and accumulates the scaled sub-block terms in FP32;
+ * the criterion bounds the error pointwise by FP32 accumulation over 2 K / 32 terms relative to
+ * the sum of term magnitudes, plus BF16 output rounding for a BF16 `out`. A column's result
+ * depends only on its own activation and on whether T lies in the decode band (T <= 72) or above
+ * it: within either band, it is the same for every T.
+ *
+ * @param[in] x I8G32 activation [K,T].
+ * @param[in] w Registered GGML_Q5_K or W8G32_F16S weight [N,K].
+ * @param[out] out FP32 or BF16 [N,T].
+ * @param[in] stream CUDA stream on which execution is enqueued.
+ */
+void linear(const I8G32Activation& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
 /**
  * @brief Applies Linear independently to each packed sequence of `sequence_width` columns.

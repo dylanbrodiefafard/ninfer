@@ -46,6 +46,8 @@ QTYPES = {
     "q5": {"group": 64, "bytes_per_group": 42, "pad_k": 128},
     "q6": {"group": 64, "bytes_per_group": 50, "pad_k": 128},
     "w8": {"group": 32, "bytes_per_group": 34, "pad_k": 128},
+    # GGML Q5_K: 176-byte super-blocks of 256 K, row-major without padding.
+    "q5k": {"group": 256, "bytes_per_group": 176, "pad_k": 0},
     "nvfp4": {"group": 16, "bytes_per_group": 9, "pad_k": 0},
     "bf16": {"group": 1, "bytes_per_group": 2, "pad_k": 0},
     "fp8": {"group": 1, "bytes_per_group": 1, "pad_k": 0},
@@ -240,7 +242,7 @@ def add_problem_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--n", type=int)
     parser.add_argument("--k", type=int)
     parser.add_argument("--t", type=int)
-    parser.add_argument("--qtype", default=None, help="q4|q5|q6|w8|nvfp4|bf16|fp8")
+    parser.add_argument("--qtype", default=None, help="q4|q5|q6|w8|q5k|nvfp4|bf16|fp8")
     parser.add_argument("--policy", default="a16", choices=["a16", "a8", "a4"])
     parser.add_argument("--phase", choices=["prefill", "decode", "mixed"])
     parser.add_argument("--idea", help="idea class to gate; see --list-ideas")

@@ -65,7 +65,7 @@ QType qtype_for(NumericFormat format) {
     case NumericFormat::GGML_IQ2_XS:
         throw std::invalid_argument("routed-expert records are not Weight matrices");
     case NumericFormat::GGML_Q5_K:
-        throw std::invalid_argument("GGML_Q5_K has no Weight quantization type");
+        return QType::GGML_Q5_K;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -162,6 +162,32 @@ Weight row_scale_weight(const MaterializedArtifact& materialized, ObjectHandle h
     return out;
 }
 
+// ggml-block-rows-v1 binds as one [rows, columns] matrix; a [G,N,K] tensor binds with rows = G N,
+// the stacked form `grouped_linear` consumes.
+Weight ggml_block_rows_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                              NumericFormat format, std::int32_t rows, std::int32_t columns) {
+    const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
+                                                static_cast<std::uint64_t>(columns)};
+    const GgmlBlockRowsGeometry geometry     = ggml_block_rows_geometry(format, shape);
+
+    Weight out{};
+    out.payload         = materialized.device_data(handle);
+    out.qdata           = out.payload;
+    out.payload_bytes   = geometry.encoded_bytes;
+    out.qtype           = qtype_for(format);
+    out.layout          = QuantLayout::Contiguous;
+    out.group_size      = 256;
+    out.group           = 256;
+    out.n               = rows;
+    out.k               = columns;
+    out.ndim            = 2;
+    out.shape[0]        = rows;
+    out.shape[1]        = columns;
+    out.padded_shape[0] = rows;
+    out.padded_shape[1] = columns;
+    return out;
+}
+
 } // namespace
 
 ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
@@ -206,8 +232,8 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
         storage_layout_for(format) == StorageLayout::IqLaneTilesV1) {
         throw std::invalid_argument("materialized_weight: routed-expert records are not matrices");
     }
-    if (format == NumericFormat::GGML_Q5_K) {
-        throw std::invalid_argument("materialized_weight: GGML_Q5_K has no Weight binding");
+    if (storage_layout_for(format) == StorageLayout::GgmlBlockRowsV1) {
+        return ggml_block_rows_weight(materialized, handle, format, rows, columns);
     }
     if (storage_layout_for(format) == StorageLayout::ContiguousLeV1) {
         return contiguous_weight(materialized, handle, format, rows, columns);

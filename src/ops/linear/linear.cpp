@@ -7,6 +7,7 @@
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
+#include "ops/linear/s8/s8_a8_plan.h"
 #include "ops/linear/w8/w8_dispatch.h"
 
 #include <algorithm>
@@ -162,6 +163,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::FP8_E4M3FN_ROW_BF16S:
         detail::fp8_dispatch(x, w, out, policy, stream);
         return;
+    case QType::GGML_Q5_K:
     case QType::BF16_CTRL:
     case QType::FP32_CTRL:
     case QType::I32_CTRL:
@@ -207,6 +209,7 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::FP8_E4M3FN_ROW_BF16S:
         return detail::fp8_linear_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                            min_tokens, max_tokens);
+    case QType::GGML_Q5_K:
     case QType::BF16_CTRL:
     case QType::FP32_CTRL:
     case QType::I32_CTRL:
@@ -224,6 +227,12 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
+}
+
+void linear(const I8G32Activation& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    const detail::S8A8Problem problem{w.qtype, w.n, w.k, 1};
+    detail::validate_s8_a8_call(problem, w, x, out, "linear");
+    detail::s8_a8_linear_launch(problem, w, x, out, stream);
 }
 
 void linear_packed_sequences(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,

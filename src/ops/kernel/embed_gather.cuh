@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/ggml_q5k.cuh"
 #include "ops/common/math.h"
 
 // ninfer::ops - embedding kernels. Dense copies BF16 rows; quantized variants decode only the
@@ -131,6 +132,53 @@ __launch_bounds__(kEmbedGatherW8TextThreads) __global__
         reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(t) * kEmbedGatherW8TextD + k);
     dst[0] = *reinterpret_cast<const uint4*>(&pairs[0]);
     dst[1] = *reinterpret_cast<const uint4*>(&pairs[4]);
+}
+
+inline constexpr std::int32_t kEmbedGatherQ5kTextD   = 5120;
+inline constexpr std::int32_t kEmbedGatherQ5kThreads = 256;
+inline constexpr std::int32_t kEmbedGatherQ5kRowBytes =
+    kEmbedGatherQ5kTextD / detail::kGgmlQ5kSuperK * detail::kGgmlQ5kBlockBytes;
+
+// GGML_Q5_K gather of 5120-wide rows into FP32: grid T, block 256. The block copies its row's 20
+// super-blocks (3520 bytes, 16-byte aligned because rows are whole 176-byte blocks) into shared
+// memory with one 16-byte load per thread, which keeps reads from a mapped host table in whole
+// PCIe requests; one __syncthreads() publishes it. Thread l then decodes element l of every
+// super-block b to out[b * 256 + l], so each store instruction writes 256 consecutive floats. The
+// value is the FP32 rounding of (d sc) q - (dmin m): d sc q is exact, so one FMA rounds once.
+__launch_bounds__(kEmbedGatherQ5kThreads) __global__
+    void embed_gather_q5k_row_5120_kernel(const std::int32_t* ids, const std::uint8_t* blocks,
+                                          float* out) {
+    constexpr int kVectors = kEmbedGatherQ5kRowBytes / 16;
+    __shared__ uint4 row[kVectors];
+    const int token    = static_cast<int>(blockIdx.x);
+    const int l        = static_cast<int>(threadIdx.x);
+    const auto* source = reinterpret_cast<const uint4*>(
+        blocks + static_cast<std::int64_t>(ids[token]) * kEmbedGatherQ5kRowBytes);
+    if (l < kVectors) { row[l] = source[l]; }
+    __syncthreads();
+
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(row);
+    const int j       = l / 32; // sub-block
+    const int lane    = l % 32; // weight within the sub-block
+    float* column     = out + static_cast<std::int64_t>(token) * kEmbedGatherQ5kTextD;
+#pragma unroll 4
+    for (int b = 0; b < kEmbedGatherQ5kTextD / detail::kGgmlQ5kSuperK; ++b) {
+        const std::uint8_t* block = bytes + b * detail::kGgmlQ5kBlockBytes;
+        std::uint32_t sc          = 0;
+        std::uint32_t m           = 0;
+        detail::ggml_q5k_scale_min([&](int i) { return static_cast<std::uint32_t>(block[4 + i]); },
+                                   j, sc, m);
+        const std::uint32_t low =
+            (block[detail::kGgmlQ5kQsOffset + 32 * (j / 2) + lane] >> (4 * (j % 2))) & 0xFU;
+        const std::uint32_t high = (block[detail::kGgmlQ5kQhOffset + lane] >> j) & 1U;
+        const float d =
+            detail::ggml_q5k_half(block[0] | (static_cast<std::uint32_t>(block[1]) << 8));
+        const float dmin =
+            detail::ggml_q5k_half(block[2] | (static_cast<std::uint32_t>(block[3]) << 8));
+        column[b * detail::kGgmlQ5kSuperK + l] =
+            __fmaf_rn(d * static_cast<float>(sc), static_cast<float>(low | (high << 4)),
+                      -(dmin * static_cast<float>(m)));
+    }
 }
 
 } // namespace ninfer::ops

@@ -175,6 +175,7 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
     case QType::Q4G64_F16S:
     case QType::Q5G64_F16S:
     case QType::Q6G64_F16S:
+    case QType::GGML_Q5_K:
     case QType::FP32_CTRL:
     case QType::I32_CTRL:
         break;

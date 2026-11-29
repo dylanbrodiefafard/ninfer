@@ -141,6 +141,29 @@ void require_fp8_metadata(const Weight& table, const Tensor& out) {
     (void)detail::validate_fp8_weight(table, "embedding");
 }
 
+// The registered GGML_Q5_K domain is the [129280,5120] table with FP32 output.
+void require_q5k_metadata(const Weight& table, const Tensor& out) {
+    constexpr std::int32_t kVocabulary = 129280;
+    constexpr std::int32_t kWidth      = 5120;
+    require_weight_2d(table);
+    if (table.layout != QuantLayout::Contiguous || table.n != kVocabulary || table.k != kWidth ||
+        table.shape[0] != kVocabulary || table.shape[1] != kWidth || out.ne[0] != kWidth) {
+        throw std::invalid_argument("embedding: unsupported GGML_Q5_K table");
+    }
+    if (out.dtype != DType::FP32) {
+        throw std::invalid_argument("embedding: GGML_Q5_K output must be FP32");
+    }
+    const std::uint64_t row_bytes = static_cast<std::uint64_t>(kWidth) / 256 * 176;
+    if (table.scales != nullptr || table.qhigh != nullptr || table.high_plane_bytes != 0) {
+        throw std::invalid_argument("embedding: GGML_Q5_K table has one plane");
+    }
+    if (table.qdata == nullptr || (reinterpret_cast<std::uintptr_t>(table.qdata) & 15U) != 0 ||
+        table.payload_bytes < checked_mul_u64(kVocabulary, row_bytes)) {
+        throw std::invalid_argument(
+            "embedding: GGML_Q5_K table must be a 16-byte-aligned plane of whole rows");
+    }
+}
+
 bool is_empty_T(const Tensor& ids, const Tensor& out) { return ids.ne[0] == 0 || out.ne[1] == 0; }
 
 void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
@@ -156,7 +179,9 @@ void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
 
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding: ids must be I32"); }
-    if (out.dtype != DType::BF16) { throw std::invalid_argument("embedding: out must be BF16"); }
+    if (table.qtype != QType::GGML_Q5_K && out.dtype != DType::BF16) {
+        throw std::invalid_argument("embedding: out must be BF16");
+    }
 
     (void)numel_allow_zero(ids, "ids");
     (void)numel_allow_zero(out, "out");
@@ -185,6 +210,12 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
         if (is_empty_T(ids, out)) { return; }
         require_non_empty_tensors(ids, out);
         detail::embed_gather_fp8_launch(ids, table, out, stream);
+        break;
+    case QType::GGML_Q5_K:
+        require_q5k_metadata(table, out);
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        detail::embed_gather_q5k_launch(ids, table, out, stream);
         break;
     default:
         throw std::invalid_argument("embedding: unsupported table qtype");

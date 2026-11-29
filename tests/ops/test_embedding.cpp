@@ -2,6 +2,7 @@
 #include "core/device.h"
 #include "core/decode_graph.h"
 #include "ops/op_tester.h"
+#include "ops/s8_a8_reference.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -506,6 +508,89 @@ int test_dense() {
     return failures;
 }
 
+// GGML_Q5_K [129280,5120] rows into FP32: every output word equals the normative weight value of
+// the reference decoder. The table is read from device memory and from mapped pinned host memory
+// (the production placement).
+int test_q5k() {
+    constexpr std::int32_t kQ5kVocab = 129280;
+    constexpr std::int32_t kQ5kD     = 5120;
+    constexpr std::size_t kRowBytes  = kQ5kD / ggml_q5k::kSuperK * ggml_q5k::kBlockBytes;
+    const std::vector<std::uint8_t> blocks =
+        ggml_q5k::random_blocks(kQ5kVocab, kQ5kD / ggml_q5k::kSuperK, 4242U);
+
+    DeviceBuffer device_table(blocks.size());
+    device_table.copy_from_host(blocks.data(), blocks.size());
+    void* host_allocation = nullptr;
+    cuda_check(cudaHostAlloc(&host_allocation, blocks.size(), cudaHostAllocMapped),
+               "cudaHostAlloc");
+    const std::unique_ptr<void, cudaError_t (*)(void*)> host_table(host_allocation, cudaFreeHost);
+    std::memcpy(host_table.get(), blocks.data(), blocks.size());
+    void* mapped_table = nullptr;
+    cuda_check(cudaHostGetDevicePointer(&mapped_table, host_table.get(), 0),
+               "cudaHostGetDevicePointer");
+
+    const auto weight_for = [&](void* plane) {
+        Weight w;
+        w.payload         = plane;
+        w.payload_bytes   = blocks.size();
+        w.qtype           = QType::GGML_Q5_K;
+        w.group_size      = ggml_q5k::kSuperK;
+        w.shape[0]        = kQ5kVocab;
+        w.shape[1]        = kQ5kD;
+        w.padded_shape[0] = kQ5kVocab;
+        w.padded_shape[1] = kQ5kD;
+        w.ndim            = 2;
+        w.qdata           = plane;
+        w.n               = kQ5kVocab;
+        w.k               = kQ5kD;
+        w.group           = ggml_q5k::kSuperK;
+        w.layout          = QuantLayout::Contiguous;
+        return w;
+    };
+
+    int failures = 0;
+    for (void* plane : {device_table.p, mapped_table}) {
+        const char* placement = plane == device_table.p ? "device" : "mapped host";
+        for (const std::int32_t tokens : {1, 2, 72, 4096}) {
+            std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens));
+            for (std::int32_t i = 0; i < tokens; ++i) {
+                ids[static_cast<std::size_t>(i)] =
+                    i == 0 ? kQ5kVocab - 1
+                           : static_cast<std::int32_t>((static_cast<std::int64_t>(i) * 7919) %
+                                                       kQ5kVocab);
+            }
+            GuardedDeviceBuffer device_ids(ids.size() * sizeof(std::int32_t));
+            device_ids.copy_from_host(ids.data(), ids.size() * sizeof(std::int32_t));
+            const std::size_t count = static_cast<std::size_t>(kQ5kD) * ids.size();
+            GuardedDeviceBuffer output(count * sizeof(float));
+            output.fill(0x7d);
+            Tensor input(device_ids.data(), DType::I32, {tokens});
+            Tensor result(output.data(), DType::FP32, {kQ5kD, tokens});
+            const Weight table = weight_for(plane);
+            ops::embedding(input, table, result, nullptr);
+            cuda_synchronize();
+
+            std::vector<float> expected(count);
+            for (std::size_t t = 0; t < ids.size(); ++t) {
+                ggml_q5k::decode_row(blocks.data() + static_cast<std::size_t>(ids[t]) * kRowBytes,
+                                     kQ5kD, expected.data() + t * kQ5kD);
+            }
+            std::vector<float> got(count);
+            output.copy_to_host(got.data(), count * sizeof(float));
+            std::vector<std::uint32_t> got_bits(count);
+            std::vector<std::uint32_t> expected_bits(count);
+            std::memcpy(got_bits.data(), got.data(), count * sizeof(float));
+            std::memcpy(expected_bits.data(), expected.data(), count * sizeof(float));
+            const std::string label =
+                std::string("Q5_K embedding ") + placement + " T=" + std::to_string(tokens);
+            failures += verify_exact(label.c_str(), got_bits, expected_bits);
+            failures += output.verify_guards(label);
+            failures += verify_input(label.c_str(), device_ids, ids);
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -520,6 +605,7 @@ int main() {
         failures += test_fp8(5120);
         failures += test_fp8(2560);
         failures += test_w8();
+        failures += test_q5k();
     } catch (const std::exception& error) {
         std::cerr << "embedding test exception: " << error.what() << '\n';
         return 1;
