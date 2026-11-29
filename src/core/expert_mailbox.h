@@ -9,6 +9,12 @@
 #include <span>
 
 namespace ninfer {
+// The fatal Host failure a host abort latches (ExpertMailbox::abort): Runtime when the mailbox's
+// own round faulted on the host (its helper's graph launch failed after the 5090 began the
+// round), OtherHelper when the round ends because the round of another helper's mailbox, begun
+// with it for the same 5090 round, failed.
+enum class ExpertHostAbort : std::uint8_t { Runtime, OtherHelper };
+
 class ExpertMailbox {
 public:
     // CUDA context and the selected HIP context must already exist. No expert-store registration.
@@ -57,6 +63,14 @@ public:
     // keep their ring slots leased and still end only on their tickets, their deadlines, or a
     // fatal failure or host abort of the round.
     void cancel() noexcept;
+    // Host abort of the active round, by its single host owner, for a cause the device sides
+    // cannot see. It latches `cause` as the round's Host failure unless a fatal Host failure (the
+    // watchdog's deadline) is latched already, then writes the abort and cancellation lines, so
+    // every decode wait and prefill ticket wait of the round ends at once instead of at its
+    // deadline. The round stays active: finish joins both runtimes and throws the latched
+    // failure, and the mailbox stays poisoned (cancel_and_drain does not recover it). A no-op at
+    // an idle boundary.
+    void abort(ExpertHostAbort cause) noexcept;
     // Exception/teardown path: request cancellation and join. If both joins succeed and only
     // cancellation was latched, clear its device codes/seals at idle for reuse. Fatal errors
     // remain sticky; failed runtime joins retain backing until process exit. No output from
@@ -69,7 +83,17 @@ public:
     // cancelled finish throws to prevent output licensing; cancel_and_drain may then recover benign
     // host cancellation. Protocol, deadline, helper and runtime failures stay sticky.
     void finish();
+    // The first phase of finish, for an owner that joins several mailboxes' helpers before the
+    // shared CUDA stream: samples the CUDA stream, joins both HIP streams of the active round
+    // (aborting the round on a runtime fault, as finish does) and returns false when either join
+    // or the sample found a runtime fault. finish then joins only the CUDA stream and reports the
+    // outcome. Repeated calls return the recorded outcome; true at an idle boundary.
+    [[nodiscard]] bool join_helper_streams() noexcept;
     [[nodiscard]] ExpertWireFailure failure() const;
+    // At an idle boundary: true when a fatal failure is latched or a runtime join failed, so no
+    // drain can make the mailbox reusable. A benign Cancelled record that recovery could not clear
+    // also refuses begin but is not counted. False while a round is active.
+    [[nodiscard]] bool poisoned() const noexcept;
     // True at idle/joined boundaries. After a failed drain, enclosing owners must also be retained.
     [[nodiscard]] bool drained() const noexcept;
 private:

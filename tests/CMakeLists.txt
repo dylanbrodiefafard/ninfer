@@ -907,6 +907,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> shared-host-alias)
   set_tests_properties(ninfer_expert_mailbox_shared_host_alias_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 60)
+  add_test(NAME ninfer_expert_mailbox_host_abort_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-abort)
+  set_tests_properties(ninfer_expert_mailbox_host_abort_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60)
   # The decode publication word's 8-byte racing-read atomicity across both links, under copies.
   add_test(NAME ninfer_expert_mailbox_word_atomicity_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)
