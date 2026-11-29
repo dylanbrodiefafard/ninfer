@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/ops/moe_experts.h"
+#include "ops/kernel/moe_jobs.h"
 
 #include <cuda_runtime.h>
 
@@ -29,34 +30,17 @@ inline constexpr std::int32_t kMoeSharedExpert = kMoeExperts;
     return 64;
 }
 
-// Upper bound of the job count for T tokens and token tile C: sum over experts of ceil(n_e / C),
-// with at most min(512, 10T) routed experts holding the 10T routed assignments, plus ceil(T / C)
-// shared jobs. Every term stays below 2^31 for T <= 16384.
+// Upper bound of the job count for T tokens and token tile C (moe_max_jobs: the ten routed
+// entries per token over 512 experts, plus the shared expert's jobs). Every term stays below 2^31
+// for T <= 16384.
 [[nodiscard]] constexpr std::int32_t moe_experts_max_jobs(std::int32_t tokens, std::int32_t tile) {
-    const std::int32_t experts = std::min(kMoeExperts, kMoeTopK * tokens);
-    return (kMoeTopK * tokens + experts * (tile - 1)) / tile + (tokens + tile - 1) / tile;
+    return moe_max_jobs(tokens, kMoeTopK, kMoeExperts, true, tile);
 }
 
-// One job: up to C assignments of one expert, contiguous in the sorted assignment list.
-struct alignas(16) MoeJob {
-    std::int32_t expert; // [0,512) routed, 512 shared
-    std::int32_t begin;  // first sorted position
-    std::int32_t count;  // assignments, in [1,C]
-};
-
 // Matmul launches of one call, in stream order: gate|up and down over the jobs before the deferred
-// ones (every job without a deferral), then gate|up and down over the deferred jobs.
-inline constexpr std::int32_t kMoeMatmulLaunches = 4;
-
-// Device-side schedule of one call, written by the grouping kernel before any matmul launch:
-//   job_count  jobs before the deferred ones, and all jobs (equal without a deferral)
-//   next_item  per matmul launch, the count of work-item claims issued so far: claim w takes item
-//              w while w is below the launch's item count (zeroed by the grouping kernel; see
-//              moe_expert_matmul_kernel)
-struct MoeJobSchedule {
-    std::int32_t job_count[2];
-    std::int32_t next_item[kMoeMatmulLaunches];
-};
+// ones (every job without a deferral), then gate|up and down over the deferred jobs; each claims
+// work items from its own MoeJobSchedule::next_item counter.
+static_assert(kMoeMatmulLaunches == 4);
 
 // Workspace of one call, for T tokens and token tile C:
 //   jobs           [moe_experts_max_jobs(T, C)]: the shared expert's jobs, then the routed jobs

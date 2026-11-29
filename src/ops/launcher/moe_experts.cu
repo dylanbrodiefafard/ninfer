@@ -5,6 +5,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/kernel/moe_grouping.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_w4a8_mma.cuh"
 
@@ -37,6 +38,11 @@ namespace {
 //        block. The block's K must spread over the four lanes c of a quad (an MMA row's K slots
 //        come from all four), so each chunk's codes are first transposed across the quad
 //        (quad_transpose); see F3A8Codec and Nvfp4A8Codec for the step-to-K maps.
+
+// The routing geometry of the shared grouping and merge (ops/kernel/moe_grouping.cuh).
+using MoeExpertsGrouping = MoeGroupingGeometry<kMoeExperts, kMoeTopK, true>;
+static_assert(MoeExpertsGrouping::kSlots == kMoeSlots &&
+              MoeExpertsGrouping::kSharedId == kMoeSharedExpert);
 
 constexpr int kChunkK        = 128;
 constexpr int kStepsPerChunk = 8; // A16 m16n8k16 steps of one lane's 32 K offsets
@@ -1058,139 +1064,6 @@ __global__ void __launch_bounds__(Plan<M, C, A>::kThreads, Plan<M, C, A>::kMinCt
     }
 }
 
-// --- Grouping kernel ---------------------------------------------------------------------------
-
-constexpr int kGroupThreads = kMoeExperts; // thread e owns routed expert e in the plan phase
-constexpr int kGroupWarps   = kGroupThreads / kWarpSize;
-
-// Exclusive prefix sum over the 512 threads of the block; total receives the block sum. Contains
-// three block barriers; every thread must call it.
-__device__ int block_exclusive_sum(int value, int* scratch, int& total) {
-    const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
-    const int warp = static_cast<int>(threadIdx.x) / kWarpSize;
-    int inclusive  = value;
-#pragma unroll
-    for (int offset = 1; offset < kWarpSize; offset *= 2) {
-        const int lower = __shfl_up_sync(kFullWarpMask, inclusive, offset);
-        if (lane >= offset) { inclusive += lower; }
-    }
-    if (lane == kWarpSize - 1) { scratch[warp] = inclusive; }
-    __syncthreads();
-    if (warp == 0) {
-        const int warp_total = lane < kGroupWarps ? scratch[lane] : 0;
-        int prefix           = warp_total;
-#pragma unroll
-        for (int offset = 1; offset < kWarpSize; offset *= 2) {
-            const int lower = __shfl_up_sync(kFullWarpMask, prefix, offset);
-            if (lane >= offset) { prefix += lower; }
-        }
-        if (lane < kGroupWarps) { scratch[lane] = prefix - warp_total; }
-        if (lane == kGroupWarps - 1) { scratch[kGroupWarps] = prefix; }
-    }
-    __syncthreads();
-    const int exclusive = scratch[warp] + inclusive - value;
-    total               = scratch[kGroupWarps];
-    __syncthreads();
-    return exclusive;
-}
-
-// Expert e is local (or every expert is, with no bitset); bit e % 32 of word e / 32.
-__device__ __forceinline__ bool is_local(const std::uint32_t* local_experts, int expert) {
-    return local_experts == nullptr || ((local_experts[expert / 32] >> (expert % 32)) & 1U) != 0;
-}
-
-// Grid: one CTA of 512 threads. Builds the stable expert grouping and the job table.
-//
-// Warp w walks the routed assignments r = 10 t + j of tokens [w * ceil(T/16), (w+1) * ceil(T/16))
-// in ascending r, 32 at a time; __match_any_sync groups the lanes holding one expert, so a lane's
-// rank among earlier assignments of its expert in the warp is the running count plus the number of
-// lower matching lanes. Shared memory counts[16][512] (32 KiB) holds per-warp counts after the
-// first walk and per-warp bases (exclusive over warps) after the plan phase; the second walk
-// scatters assignment 11 t + j to sorted[T + offset_e + base_{w,e} + rank]. The shared expert's
-// assignments 11 t + 10 occupy sorted[0, T) in token order. Jobs: the shared expert's ceil(T/C)
-// first, then each routed expert's ceil(n_e/C) in ascending expert order, those of deferred
-// experts (deferred non-null and deferred[e] != 0) after all others; job_count[0] counts the jobs
-// before the deferred ones and job_count[1] all jobs. The matmul launches' next_item counters are
-// zeroed. With a local-expert bitset, routed assignments of non-local experts are not walked:
-// they get no sorted position, job or contribution.
-__global__ void __launch_bounds__(kGroupThreads)
-    moe_group_kernel(const std::int32_t* __restrict__ expert_ids,
-                     const std::uint64_t* __restrict__ deferred,
-                     const std::uint32_t* __restrict__ local_experts, int tokens, int token_tile,
-                     std::int32_t* __restrict__ sorted, MoeJob* __restrict__ jobs,
-                     MoeJobSchedule* __restrict__ schedule) {
-    __shared__ int counts[kGroupWarps][kMoeExperts];
-    __shared__ int routed_offset[kMoeExperts];
-    __shared__ int scratch[kGroupWarps + 1];
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int lane = tid % kWarpSize;
-    const int warp = tid / kWarpSize;
-#pragma unroll
-    for (int w = 0; w < kGroupWarps; ++w) { counts[w][tid] = 0; }
-    __syncthreads();
-
-    const int warp_tokens = (tokens + kGroupWarps - 1) / kGroupWarps;
-    const int first       = min(tokens, warp * warp_tokens) * kMoeTopK;
-    const int last        = min(tokens, (warp + 1) * warp_tokens) * kMoeTopK;
-    const unsigned lower  = (1U << lane) - 1U;
-    const auto walk       = [&](bool scatter) {
-        for (int base = first; base < last; base += kWarpSize) {
-            const int r = base + lane;
-            // Ids are promised in [0,512); the clamp only keeps a violation inside the tables.
-            const int id         = r < last ? min(max(expert_ids[r], 0), kMoeExperts - 1) : -1;
-            const bool valid     = id >= 0 && is_local(local_experts, id);
-            const int expert     = valid ? id : -1;
-            const unsigned peers = __match_any_sync(kFullWarpMask, expert);
-            if (valid && scatter) {
-                const int rank = counts[warp][expert] + __popc(peers & lower);
-                sorted[tokens + routed_offset[expert] + rank] =
-                    (r / kMoeTopK) * kMoeSlots + r % kMoeTopK;
-            }
-            __syncwarp();
-            if (valid && lane == kWarpSize - 1 - __clz(peers)) {
-                counts[warp][expert] += __popc(peers);
-            }
-            __syncwarp();
-        }
-    };
-    walk(false);
-    __syncthreads();
-
-    int assignments = 0;
-#pragma unroll
-    for (int w = 0; w < kGroupWarps; ++w) {
-        const int count = counts[w][tid];
-        counts[w][tid]  = assignments;
-        assignments += count;
-    }
-    int unused                = 0;
-    routed_offset[tid]        = block_exclusive_sum(assignments, scratch, unused);
-    const int expert_jobs     = (assignments + token_tile - 1) / token_tile;
-    const int shared_jobs     = (tokens + token_tile - 1) / token_tile;
-    const bool late           = deferred != nullptr && expert_jobs > 0 && deferred[tid] != 0;
-    int resident_jobs         = 0;
-    int late_jobs             = 0;
-    const int resident_offset = block_exclusive_sum(late ? 0 : expert_jobs, scratch, resident_jobs);
-    const int late_offset     = block_exclusive_sum(late ? expert_jobs : 0, scratch, late_jobs);
-    const int job_base = shared_jobs + (late ? resident_jobs + late_offset : resident_offset);
-    for (int i = 0; i < expert_jobs; ++i) {
-        jobs[job_base + i] = MoeJob{tid, tokens + routed_offset[tid] + i * token_tile,
-                                    min(token_tile, assignments - i * token_tile)};
-    }
-    for (int i = tid; i < shared_jobs; i += kGroupThreads) {
-        jobs[i] =
-            MoeJob{kMoeSharedExpert, i * token_tile, min(token_tile, tokens - i * token_tile)};
-    }
-    for (int t = tid; t < tokens; t += kGroupThreads) { sorted[t] = t * kMoeSlots + kMoeTopK; }
-    if (tid == 0) {
-        schedule->job_count[0] = shared_jobs + resident_jobs;
-        schedule->job_count[1] = shared_jobs + resident_jobs + late_jobs;
-    }
-    if (tid < kMoeMatmulLaunches) { schedule->next_item[tid] = 0; }
-    __syncthreads();
-    walk(true);
-}
-
 // --- A8 activation quantization ----------------------------------------------------------------
 
 constexpr int kQuantizeThreads = 256; // eight warps, one row per warp at a time
@@ -1274,79 +1147,6 @@ __global__ void __launch_bounds__(kQuantizeThreads)
                                           codes + position * kMoeIntermediate, scales + position);
     }
 }
-
-// --- Merge kernel ------------------------------------------------------------------------------
-
-constexpr int kMergeThreads      = 128;
-constexpr int kMergeRowsPerBlock = kMergeThreads * 4;
-
-// Four consecutive contribution rows of one slot as FP32: one float4 load of FP32 rows (16-byte
-// aligned), or one 8-byte load of BF16 rows widened exactly.
-__device__ __forceinline__ float4 load_contribution_rows(const float* rows) {
-    return load_vec<float4>(rows);
-}
-
-__device__ __forceinline__ float4 load_contribution_rows(const std::uint16_t* rows) {
-    const uint2 bits  = load_vec<uint2>(rows);
-    const float2 low  = bf16x2_bits_to_float2(bits.x);
-    const float2 high = bf16x2_bits_to_float2(bits.y);
-    return make_float4(low.x, low.y, high.x, high.y);
-}
-
-// Grid: (2560 / 512, T); block 128. Thread i of block (b, t) sums rows 512 b + 4 i .. +3 of the
-// contributions of token t (Contribution float or BF16 bits, the call's store) in FP32 in slot
-// order: every routed slot, or with a local-expert bitset only the slots of local experts, then
-// the shared slot. An ordinary call rounds each sum once to BF16 into y; a local-partial call
-// stores it as FP32.
-template <class Contribution>
-__global__ void __launch_bounds__(kMergeThreads)
-    moe_merge_kernel(const Contribution* __restrict__ contributions,
-                     const std::int32_t* __restrict__ expert_ids,
-                     const std::uint32_t* __restrict__ local_experts, std::uint16_t* __restrict__ y,
-                     float* __restrict__ partial) {
-    const int token = static_cast<int>(blockIdx.y);
-    const int row =
-        static_cast<int>(blockIdx.x) * kMergeRowsPerBlock + static_cast<int>(threadIdx.x) * 4;
-    const Contribution* source =
-        contributions + static_cast<std::int64_t>(token) * kMoeSlots * kMoeHidden + row;
-    // The sum starts as the first added contribution (not 0 + it, which would turn a -0 sum +0).
-    float4 sum     = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-    bool started   = false;
-    const auto add = [&](int slot) {
-        const float4 value = load_contribution_rows(source + slot * kMoeHidden);
-        if (!started) {
-            sum     = value;
-            started = true;
-            return;
-        }
-        sum.x += value.x;
-        sum.y += value.y;
-        sum.z += value.z;
-        sum.w += value.w;
-    };
-#pragma unroll
-    for (int slot = 0; slot < kMoeTopK; ++slot) {
-        if (local_experts == nullptr) {
-            add(slot);
-        } else {
-            // The same clamp as moe_group_kernel, so a slot is added exactly when it was computed.
-            const int id = min(max(expert_ids[token * kMoeTopK + slot], 0), kMoeExperts - 1);
-            if (is_local(local_experts, id)) { add(slot); }
-        }
-    }
-    add(kMoeTopK);
-    if (partial != nullptr) {
-        store_vec(partial + static_cast<std::int64_t>(token) * kMoeHidden + row, sum);
-        return;
-    }
-    const __nv_bfloat162 low  = __floats2bfloat162_rn(sum.x, sum.y);
-    const __nv_bfloat162 high = __floats2bfloat162_rn(sum.z, sum.w);
-    store_vec(y + static_cast<std::int64_t>(token) * kMoeHidden + row,
-              make_uint2(*reinterpret_cast<const unsigned*>(&low),
-                         *reinterpret_cast<const unsigned*>(&high)));
-}
-
-static_assert(kMoeHidden % kMergeRowsPerBlock == 0);
 
 // --- Launch ------------------------------------------------------------------------------------
 
@@ -1464,7 +1264,7 @@ void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWork
     const std::int32_t token_tile = moe_experts_token_tile(tokens, a);
     const std::int32_t max_jobs   = moe_experts_max_jobs(tokens, token_tile);
 
-    moe_group_kernel<<<1, kGroupThreads, 0, stream>>>(
+    moe_group_kernel<MoeExpertsGrouping><<<1, MoeExpertsGrouping::kThreads, 0, stream>>>(
         operands.expert_ids, operands.deferred_slots, operands.local_experts, tokens, token_tile,
         workspace.sorted, workspace.jobs, workspace.schedule);
     CUDA_CHECK(cudaGetLastError());
@@ -1532,15 +1332,17 @@ void moe_experts_launch(const MoeExpertsOperands& operands, const MoeExpertsWork
         run_range(JobRange::Deferred, max_jobs - (tokens + token_tile - 1) / token_tile);
     }
 
-    const dim3 merge_grid(kMoeHidden / kMergeRowsPerBlock, static_cast<unsigned>(tokens));
+    const dim3 merge_grid(kMoeHidden / kMoeMergeRowsPerBlock, static_cast<unsigned>(tokens));
     if (workspace.contributions_bf16 != nullptr) {
-        moe_merge_kernel<<<merge_grid, kMergeThreads, 0, stream>>>(
-            workspace.contributions_bf16, operands.expert_ids, operands.local_experts, operands.y,
-            operands.partial);
+        moe_merge_kernel<MoeExpertsGrouping, kMoeHidden>
+            <<<merge_grid, kMoeMergeThreads, 0, stream>>>(
+                workspace.contributions_bf16, operands.expert_ids, operands.local_experts,
+                operands.y, operands.partial);
     } else {
-        moe_merge_kernel<<<merge_grid, kMergeThreads, 0, stream>>>(
-            workspace.contributions, operands.expert_ids, operands.local_experts, operands.y,
-            operands.partial);
+        moe_merge_kernel<MoeExpertsGrouping, kMoeHidden>
+            <<<merge_grid, kMoeMergeThreads, 0, stream>>>(
+                workspace.contributions, operands.expert_ids, operands.local_experts, operands.y,
+                operands.partial);
     }
     CUDA_CHECK(cudaGetLastError());
 }
