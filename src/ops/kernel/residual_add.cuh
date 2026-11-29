@@ -1,7 +1,7 @@
 #pragma once
 
 // Implements: include/ninfer/ops/residual_add.h
-// Match: contiguous BF16 inputs. Registered aligned/eight-element domains use
+// Match: contiguous BF16 or FP32 inputs. Registered aligned/eight-element domains use
 // one 16-byte pack per thread; BF16x2 and scalar routes preserve correctness for
 // smaller alignments and odd tails.
 
@@ -81,6 +81,29 @@ __launch_bounds__(256) __global__
         const std::int64_t i = n - 1;
         x[i]                 = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
     }
+}
+
+// FP32: one IEEE addition per element, grid-stride over float4 packs or single floats.
+__launch_bounds__(256) __global__
+    void residual_add_fp32x4_kernel(const float4* y, float4* x, std::int64_t packs) {
+    const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = start; i < packs; i += stride) {
+        const float4 a = y[i];
+        float4 b       = x[i];
+        b.x            = __fadd_rn(b.x, a.x);
+        b.y            = __fadd_rn(b.y, a.y);
+        b.z            = __fadd_rn(b.z, a.z);
+        b.w            = __fadd_rn(b.w, a.w);
+        x[i]           = b;
+    }
+}
+
+__launch_bounds__(256) __global__
+    void residual_add_fp32_kernel(const float* y, float* x, std::int64_t n) {
+    const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = start; i < n; i += stride) { x[i] = __fadd_rn(x[i], y[i]); }
 }
 
 } // namespace ninfer::ops

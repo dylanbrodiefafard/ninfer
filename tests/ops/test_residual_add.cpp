@@ -87,6 +87,39 @@ int run_cancellation_case() {
     return failures;
 }
 
+// FP32: each element is one IEEE addition, so it equals the FP32 rounding of the FP64 oracle.
+// `offset_elements` misaligns both tensors to exercise the scalar route.
+int run_fp32_case(const char* label, std::int32_t rows, std::int32_t columns,
+                  std::int32_t offset_elements, std::uint32_t seed) {
+    const std::size_t count = static_cast<std::size_t>(rows) * columns;
+    std::vector<float> y(count), x(count);
+    fill_uniform(y, seed, -8.0f, 8.0f);
+    fill_uniform(x, seed + 1, -8.0f, 8.0f);
+    const auto expected = residual_add_oracle(y, x);
+    std::vector<float> want(count);
+    for (std::size_t i = 0; i < count; ++i) want[i] = static_cast<float>(expected[i]);
+    const std::size_t offset = static_cast<std::size_t>(offset_elements);
+    GuardedDeviceBuffer device_y((count + offset) * sizeof(float));
+    GuardedDeviceBuffer device_x((count + offset) * sizeof(float));
+    auto* y_data = static_cast<float*>(device_y.data()) + offset;
+    auto* x_data = static_cast<float*>(device_x.data()) + offset;
+    cuda_check(cudaMemcpy(y_data, y.data(), count * sizeof(float), cudaMemcpyHostToDevice),
+               "copy y");
+    cuda_check(cudaMemcpy(x_data, x.data(), count * sizeof(float), cudaMemcpyHostToDevice),
+               "copy x");
+
+    Tensor y_tensor(y_data, DType::FP32, {rows, columns});
+    Tensor x_tensor(x_data, DType::FP32, {rows, columns});
+    ops::residual_add(y_tensor, x_tensor, nullptr);
+    cuda_synchronize();
+
+    int failures = verify_exact(label, from_device<float>(x_data, count), want);
+    failures += verify_exact("residual_add fp32 y unchanged", from_device<float>(y_data, count), y);
+    failures += device_y.verify_guards("residual_add fp32 y");
+    failures += device_x.verify_guards("residual_add fp32 x");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -102,6 +135,9 @@ int main() {
     failures += run_case("residual_add [2048,48]", 2048, 48, 202u);
     failures += run_case("residual_add [1152,128]", 1152, 128, 301u);
     failures += run_cancellation_case();
+    failures += run_fp32_case("residual_add fp32 [5120,1]", 5120, 1, 0, 401u);
+    failures += run_fp32_case("residual_add fp32 [5120,4096]", 5120, 4096, 0, 402u);
+    failures += run_fp32_case("residual_add fp32 [5120,3] unaligned", 5120, 3, 1, 403u);
     std::cout << (failures ? "FAIL" : "OK") << " residual_add\n";
     return failures ? 1 : 0;
 }

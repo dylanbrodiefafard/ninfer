@@ -433,60 +433,58 @@ bool PagedRowStore::load_resident_ranked(const RankedRows& ranked, std::int64_t 
     if (layout_.rows > std::numeric_limits<std::uint32_t>::max()) {
         throw std::invalid_argument("paged row store: a resident tier needs at most 2^32 - 1 rows");
     }
-    const std::size_t entry_bytes = record_bytes_ + sizeof(std::uint32_t);
-    // count <= rows < 2^32 and entry_bytes <= 4100, so the span fits in 64 bits.
-    const std::int64_t end = ranked.offset_bytes + count * static_cast<std::int64_t>(entry_bytes);
-    if (end > file_.bytes()) {
+    const std::int64_t per_page = ranked.entries_per_page;
+    if (per_page < 1 ||
+        per_page * static_cast<std::int64_t>(sizeof(std::uint32_t)) > ranked.record_offset_bytes ||
+        ranked.record_offset_bytes + per_page * static_cast<std::int64_t>(record_bytes_) >
+            kRowStorePageBytes) {
+        throw std::invalid_argument("paged row store: ranked page geometry does not fit a page");
+    }
+    // count <= rows < 2^32, so the page span fits in 64 bits.
+    const std::int64_t pages = (count + per_page - 1) / per_page;
+    if (ranked.offset_bytes + pages * kRowStorePageBytes > file_.bytes()) {
         throw std::runtime_error("paged row file " + file_.name() + ": " + std::to_string(count) +
                                  " ranked rows extend past the file");
     }
     settle();
 
-    // One sequential pass: each chunk read starts on the page holding the next entry, takes the
-    // entries it holds whole, and the next read starts on the page of the first entry it cut.
-    // Records land in rank order; their row ids go to `slots`.
-    constexpr std::size_t kChunkBytes = std::size_t{16} << 20;
-    const auto words                  = static_cast<std::size_t>((layout_.rows + 63) / 64);
+    // One sequential pass of whole pages in 16 MiB reads. Records land in rank order; their row
+    // ids go to `slots`.
+    constexpr std::int64_t kChunkPages = std::int64_t{4096};
+    const auto words                   = static_cast<std::size_t>((layout_.rows + 63) / 64);
     std::vector<std::uint64_t> bits(words, 0);
     std::vector<std::uint32_t> ranks(words, 0);
     std::vector<std::uint32_t> slots(static_cast<std::size_t>(count));
     AnonymousRegion records(static_cast<std::size_t>(count) * record_bytes_);
-    const AlignedBuffer chunk = aligned_buffer(kChunkBytes);
-    std::int64_t taken        = 0;
-    while (taken < count) {
+    const AlignedBuffer chunk =
+        aligned_buffer(static_cast<std::size_t>(kChunkPages) * kRowStorePageBytes);
+    for (std::int64_t page = 0; page < pages; page += kChunkPages) {
         if (stop.stop_requested()) { return false; }
-        const std::int64_t at =
-            ranked.offset_bytes + taken * static_cast<std::int64_t>(entry_bytes);
-        const std::int64_t page_start = at / kRowStorePageBytes * kRowStorePageBytes;
-        const auto wanted             = std::min<std::size_t>(
-            kChunkBytes, static_cast<std::size_t>((end - page_start + kRowStorePageBytes - 1) /
-                                                  kRowStorePageBytes * kRowStorePageBytes));
-        const std::size_t got  = file_.read_to_end(chunk.get(), wanted, page_start);
-        const auto skip        = static_cast<std::size_t>(at - page_start);
-        const std::int64_t run = std::min<std::int64_t>(
-            count - taken, got > skip ? static_cast<std::int64_t>((got - skip) / entry_bytes) : 0);
-        if (run == 0) {
-            throw std::runtime_error("paged row file " + file_.name() +
-                                     ": ranked rows end early at " + std::to_string(at));
-        }
-        for (std::int64_t i = 0; i < run; ++i) {
-            const std::uint8_t* entry =
-                chunk.get() + skip + static_cast<std::size_t>(i) * entry_bytes;
-            std::uint32_t row = 0;
-            std::memcpy(&row, entry + record_bytes_, sizeof(row));
-            const std::uint64_t bit = std::uint64_t{1} << (row % 64);
-            if (row >= layout_.rows || (bits[row / 64] & bit) != 0) {
-                throw std::runtime_error("paged row file " + file_.name() + ": ranked entry " +
-                                         std::to_string(taken + i) + " names row " +
-                                         std::to_string(row) +
-                                         (row >= layout_.rows ? " outside the file" : " twice"));
+        const std::int64_t run = std::min(kChunkPages, pages - page);
+        file_.read(chunk.get(), static_cast<std::size_t>(run) * kRowStorePageBytes,
+                   ranked.offset_bytes + page * kRowStorePageBytes);
+        for (std::int64_t q = 0; q < run; ++q) {
+            const std::uint8_t* bytes =
+                chunk.get() + static_cast<std::size_t>(q) * kRowStorePageBytes;
+            const std::int64_t first = (page + q) * per_page;
+            for (std::int64_t j = 0; j < std::min(per_page, count - first); ++j) {
+                std::uint32_t row = 0;
+                std::memcpy(&row, bytes + j * sizeof(row), sizeof(row));
+                const std::uint64_t bit = std::uint64_t{1} << (row % 64);
+                if (row >= layout_.rows || (bits[row / 64] & bit) != 0) {
+                    throw std::runtime_error(
+                        "paged row file " + file_.name() + ": ranked entry " +
+                        std::to_string(first + j) + " names row " + std::to_string(row) +
+                        (row >= layout_.rows ? " outside the file" : " twice"));
+                }
+                bits[row / 64] |= bit;
+                slots[static_cast<std::size_t>(first + j)] = row;
+                std::memcpy(records.data() + static_cast<std::size_t>(first + j) * record_bytes_,
+                            bytes + ranked.record_offset_bytes +
+                                static_cast<std::size_t>(j) * record_bytes_,
+                            record_bytes_);
             }
-            bits[row / 64] |= bit;
-            slots[static_cast<std::size_t>(taken + i)] = row;
-            std::memcpy(records.data() + static_cast<std::size_t>(taken + i) * record_bytes_, entry,
-                        record_bytes_);
         }
-        taken += run;
     }
     // Ranks, then each entry's row-order slot, then the records permuted in place by cycles: each
     // swap puts one record in its final slot.

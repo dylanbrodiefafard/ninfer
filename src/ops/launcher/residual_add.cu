@@ -1,6 +1,6 @@
 // Implements: include/ninfer/ops/residual_add.h
 // Finite dispatch: aligned BF16x8 production route, BF16x2 fallback, then
-// scalar fallback for two-byte-aligned sliced storage.
+// scalar fallback for two-byte-aligned sliced storage; FP32 as float4 or scalar.
 #include "ops/launcher/residual_add.h"
 
 #include "ops/common/math.h"
@@ -18,6 +18,21 @@ void residual_add_launch(const Tensor& y, Tensor& x, cudaStream_t stream) {
     constexpr int kMaxGrid = 4096;
     const auto y_addr      = reinterpret_cast<std::uintptr_t>(y.data);
     const auto x_addr      = reinterpret_cast<std::uintptr_t>(x.data);
+    if (x.dtype == DType::FP32) {
+        const bool vector        = ((y_addr | x_addr) % alignof(float4)) == 0 && (n % 4) == 0;
+        const std::int64_t items = vector ? n / 4 : n;
+        const int grid           = static_cast<int>(std::min<std::int64_t>(
+            kMaxGrid, std::max<std::int64_t>(1, div_up(items, static_cast<std::int64_t>(kBlock)))));
+        if (vector) {
+            residual_add_fp32x4_kernel<<<grid, kBlock, 0, stream>>>(
+                static_cast<const float4*>(y.data), static_cast<float4*>(x.data), items);
+        } else {
+            residual_add_fp32_kernel<<<grid, kBlock, 0, stream>>>(
+                static_cast<const float*>(y.data), static_cast<float*>(x.data), items);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (((y_addr | x_addr) & (alignof(Bf16x8Pack) - 1)) == 0 && (n % 8) == 0) {
         const std::int64_t packs = n / 8;
         const int grid           = static_cast<int>(std::min<std::int64_t>(

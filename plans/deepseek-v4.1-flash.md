@@ -1429,6 +1429,46 @@ for a user decision before S7c (helper work) or S9 (DSpark integration), whichev
 prototypes) and, on the CPU, S0 and the S8 frontend code. **Waits:** S1–S5 for M0's exit, S6a for
 the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700 and the cable.
 
+**S7a result** (2026-11-29, RTX 5090 alone, eager C1; the parity driver
+`ninfer_deepseek_v4_1_flash_parity` and `tools/parity/deepseek_v4_1_flash/compare.py`):
+
+- Placement and memory: 25.09 GB of expert records in 5090 slots (the M0 counts per record byte;
+  KV capacity 4K) and 40.94 GB in the pinned host tail; 28.8M Engram rows resident in the 4 GiB
+  tier. The measured forward workspace is 1.41 GB at T = 4,096 with a 256-column head and 4K
+  capacity, 1.45 GB at 64K capacity (the index-select merge workspace grows with capacity), and
+  0.20 GB at T = 512. It replaces the 1.5 GB allowance of Section 4.5.
+- Eager C1 throughput, including a full-vocabulary D2H per position: prefill 1,516 tok/s over
+  40,960 tokens in 4,096-column sub-chunks (346 tok/s at 512), decode 29–38 tok/s, and 25–27
+  tok/s while sampling with p-less 1.5.
+- P3 (8 x 1,024 positions, exact FP64 and ref_fp8 references). Mean KL(oracle || ·): envelope E
+  0.0343 (p99 0.546, top-1 0.952). NInfer prefill: 0.0245 (p99 0.459, top-1 0.966); NInfer
+  decode: 0.0230 (0.427, 0.966). Both pass. Teacher-forced NLL: oracle 1.180, ref_fp8 1.180,
+  NInfer prefill 1.191, NInfer decode 1.180 nats.
+- Long context (the first 3,072 tokens of the P4 panel, both profiles in FP64): E 0.176 (p99 2.42,
+  top-1 0.877). NInfer prefill: 0.130 (1.67, 0.896); decode: 0.134 (1.94, 0.890). Both pass.
+  Every route, the ref_fp8 profile included, moves away from the oracle by about 10x once the
+  ratio-2 top-512 selection truncates (position 1,024 and beyond). NInfer's NLL equals the
+  oracle's (2.22 against 2.22 nats beyond position 1,024), so this is the model's sensitivity to
+  selection near-ties, not an implementation drift.
+- The full 40K-token P4 oracle was not computed: it runs at more than 9 minutes per layer and
+  profile (about 7 h each). The 40K NInfer outputs exist (prefill 4,096 and 512, decode, stride
+  4). Prefill against decode at 40K gives KL 0.16 and top-1 0.885; beyond position 16,384 (the
+  candidate-pool restriction) the KL is 0.12 to 0.28, the same range as at 1K to 8K.
+- P5:
+  - Prefill in 4,096- and 512-column sub-chunks is bit-identical over all positions (P3 8 x 1,024
+    and P4 40,960).
+  - Prefill one column per forward (staging) is bit-identical to decode (ring appends).
+  - Prefill at 4,096 against decode on P3: KL 0.025 (p99 0.48, top-1 0.964). That is the route
+    floor, below either route's distance to the oracle at those positions.
+- Routes:
+  - NInfer's route sets equal the exact oracle's per token and layer in 59–67% of cases, against
+    52–57% for ref_fp8; the overlap is 0.90–0.93 of the six slots.
+  - On 6,144 tokens of NInfer's own p-less 1.5 generations from the 12 M0 prompts, the
+    M0-trained placement serves 66.2% of lookups at 16.8 GB and 78.1% at 24.7 GB (hindsight
+    76.6% and 86.3%; uniform 25.4% and 37.4%).
+  - On the P3 teacher-forced text it serves 70.1% and 82.3%, against M0's 71.0% and 82.1%.
+- P6 (llama.cpp on the same streams) is not recorded: the M0 dump tool takes text, not token ids.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before

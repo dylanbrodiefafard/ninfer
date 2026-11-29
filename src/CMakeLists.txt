@@ -226,6 +226,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/embedding.cpp
   ops/wrapper/grouped_linear.cpp
   ops/wrapper/i8g32_quantize.cpp
+  ops/wrapper/clamped_swiglu.cpp
   ops/launcher/i8g32_quantize.cu
   ops/wrapper/sparse_mqa.cpp
   ops/launcher/sparse_mqa.cu

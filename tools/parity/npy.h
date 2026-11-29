@@ -1,6 +1,6 @@
 #pragma once
 
-// Minimal NumPy .npy reading and writing for the Qwen3.8-Flash-Next parity and timing driver:
+// Minimal NumPy .npy reading and writing for the parity and timing drivers:
 // C-order arrays of one exact little-endian dtype, format versions 1 and 2.
 
 #include <cstddef>
@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ninfer::tools::flash_next {
+namespace ninfer::tools {
 
 struct NpyArray {
     std::vector<std::int64_t> shape;
@@ -39,4 +39,4 @@ private:
     std::filesystem::path path_;
 };
 
-} // namespace ninfer::tools::flash_next
+} // namespace ninfer::tools

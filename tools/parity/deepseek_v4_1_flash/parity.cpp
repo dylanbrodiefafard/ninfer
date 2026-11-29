@@ -1,0 +1,351 @@
+// Teacher-forced parity, route-profile and chunking driver for DeepSeek-V4.1-Flash: loads the
+// artifact, the Engram tier and the bring-up Program once, then runs each panel (a JSON list of
+// token ids) through the requested append route and writes its logits and routes as .npy files
+// that tools/parity/deepseek_v4_1_flash/compare.py reads.
+
+#include "npy.h"
+
+#include "artifact/reader.h"
+#include "core/device.h"
+#include "ninfer/ops/sampling.h"
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace ds = ninfer::targets::deepseek_v4_1_flash;
+namespace fs = std::filesystem;
+
+constexpr std::string_view kUsage =
+    R"(usage: ninfer_deepseek_v4_1_flash_parity [options] PANEL.json...
+
+  --weights PATH          deepseek-v4.1-flash-gsq-rco-coder.ninfer (required)
+  --engram-tier PATH      deepseek-v4.1-engram-iq4nl.bin (required)
+  --engram-ram-bytes N    Engram RAM tier bytes (default 4294967296; 0 disables)
+  --out DIR               output directory (required)
+  --route prefill|decode  prefill: forwards of --chunk columns through the window staging
+                          transaction; decode: one forward per token (default prefill)
+  --chunk N               prefill columns per forward, 1..4096 (default 4096)
+  --logit-stride S        keep the logits of positions 0, S, 2S, ... (default 1)
+  --no-logits             write no logits
+  --routes                write the routed expert ids of every position
+  --generate N            after the panel, sample N tokens (p-less) by decode and write their ids
+                          and routes; the panel's logits are not written
+  --temperature T         p-less temperature for --generate (default 1.5)
+  --seed S                sampling seed (default 1)
+  --max-context N         lane context bound (default 65536)
+
+Writes, per panel STEM and run tag TAG (prefill<chunk>, decode or gen):
+  STEM.TAG.logits.npy  float32 [P, 129280]: the logits of the kept positions
+  STEM.TAG.routes.npy  int16 [T, 40, 6]: the routed expert ids (with --routes or --generate)
+  STEM.gen.tokens.json the sampled token ids (with --generate)
+  summary.TAG.json     memory, load time and per-panel throughput
+)";
+
+struct Options {
+    fs::path weights;
+    fs::path tier;
+    std::uint64_t engram_ram_bytes = std::uint64_t{4} << 30;
+    fs::path out;
+    ds::AppendRoute route     = ds::AppendRoute::Prefill;
+    std::int32_t chunk        = 4096;
+    std::int32_t logit_stride = 1;
+    bool logits               = true;
+    bool routes               = false;
+    std::int32_t generate     = 0;
+    double temperature        = 1.5;
+    std::uint64_t seed        = 1;
+    std::int32_t max_context  = 65536;
+    std::vector<fs::path> panels;
+};
+
+std::int64_t integer_argument(std::string_view flag, const char* value) {
+    if (value == nullptr) { throw std::invalid_argument(std::string(flag) + " needs a value"); }
+    std::size_t used       = 0;
+    const std::int64_t out = std::stoll(value, &used);
+    if (used != std::string_view(value).size()) {
+        throw std::invalid_argument(std::string(flag) + ": not an integer");
+    }
+    return out;
+}
+
+Options parse(int argc, char** argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        const char* next         = i + 1 < argc ? argv[i + 1] : nullptr;
+        const auto take          = [&] {
+            if (next == nullptr) { throw std::invalid_argument(std::string(a) + " needs a value"); }
+            ++i;
+            return std::string(next);
+        };
+        if (a == "--weights") {
+            o.weights = take();
+        } else if (a == "--engram-tier") {
+            o.tier = take();
+        } else if (a == "--engram-ram-bytes") {
+            o.engram_ram_bytes = static_cast<std::uint64_t>(integer_argument(a, next));
+            ++i;
+        } else if (a == "--out") {
+            o.out = take();
+        } else if (a == "--route") {
+            const std::string r = take();
+            if (r != "prefill" && r != "decode") {
+                throw std::invalid_argument("--route must be prefill or decode");
+            }
+            o.route = r == "prefill" ? ds::AppendRoute::Prefill : ds::AppendRoute::Decode;
+        } else if (a == "--chunk") {
+            o.chunk = static_cast<std::int32_t>(integer_argument(a, next));
+            ++i;
+        } else if (a == "--logit-stride") {
+            o.logit_stride = static_cast<std::int32_t>(integer_argument(a, next));
+            ++i;
+        } else if (a == "--no-logits") {
+            o.logits = false;
+        } else if (a == "--routes") {
+            o.routes = true;
+        } else if (a == "--generate") {
+            o.generate = static_cast<std::int32_t>(integer_argument(a, next));
+            ++i;
+        } else if (a == "--temperature") {
+            o.temperature = std::stod(take());
+        } else if (a == "--seed") {
+            o.seed = static_cast<std::uint64_t>(integer_argument(a, next));
+            ++i;
+        } else if (a == "--max-context") {
+            o.max_context = static_cast<std::int32_t>(integer_argument(a, next));
+            ++i;
+        } else if (a == "--help" || a == "-h") {
+            std::cout << kUsage;
+            std::exit(0);
+        } else if (a.starts_with("--")) {
+            throw std::invalid_argument("unknown option " + std::string(a));
+        } else {
+            o.panels.emplace_back(a);
+        }
+    }
+    if (o.weights.empty() || o.tier.empty() || o.out.empty() || o.panels.empty() || o.chunk < 1 ||
+        o.chunk > ds::kMaxForwardTokens || o.logit_stride < 1 || o.generate < 0 ||
+        !(o.temperature > 0.0)) {
+        throw std::invalid_argument("missing or invalid options\n" + std::string(kUsage));
+    }
+    return o;
+}
+
+std::vector<std::int32_t> read_panel(const fs::path& path) {
+    std::ifstream file(path);
+    if (!file) { throw std::runtime_error("cannot read " + path.string()); }
+    const nlohmann::json json     = nlohmann::json::parse(file);
+    std::vector<std::int32_t> ids = json.get<std::vector<std::int32_t>>();
+    if (ids.empty()) { throw std::runtime_error(path.string() + ": empty panel"); }
+    return ids;
+}
+
+// One draw of p-less sampling at temperature T (ninfer/ops/sampling.h): p = softmax(z / T),
+// keep {v : p_v >= max(sum p^2 exp(-2 eps / T), 1 / M)} and draw from it renormalized.
+std::int32_t p_less_sample(std::span<const float> logits, double temperature,
+                           std::mt19937_64& rng) {
+    double peak = -INFINITY;
+    for (const float z : logits) { peak = std::max(peak, static_cast<double>(z)); }
+    std::vector<double> p(logits.size());
+    double sum = 0.0;
+    for (std::size_t v = 0; v < logits.size(); ++v) {
+        p[v] = std::exp((static_cast<double>(logits[v]) - peak) / temperature);
+        sum += p[v];
+    }
+    double collision = 0.0;
+    for (double& value : p) {
+        value /= sum;
+        collision += value * value;
+    }
+    const double cut = ninfer::ops::p_less_membership_cut(collision, temperature);
+    double kept      = 0.0;
+    for (const double value : p) { kept += value >= cut ? value : 0.0; }
+    double draw       = std::uniform_real_distribution<double>(0.0, kept)(rng);
+    std::int32_t last = 0;
+    for (std::size_t v = 0; v < p.size(); ++v) {
+        if (p[v] < cut) { continue; }
+        last = static_cast<std::int32_t>(v);
+        draw -= p[v];
+        if (draw <= 0.0) { return last; }
+    }
+    return last;
+}
+
+// Route ids [T][40][6] in token order, from the Program's per-forward [40][t][6] blocks.
+class RouteCollector {
+public:
+    explicit RouteCollector(std::int64_t base) : base_(base) {}
+
+    ds::Program::RouteSink sink() {
+        return [this](std::int64_t first, std::int32_t tokens, std::span<const std::int32_t> ids) {
+            const std::size_t offset = static_cast<std::size_t>(first - base_) * kPerToken;
+            if (routes_.size() < offset + static_cast<std::size_t>(tokens) * kPerToken) {
+                routes_.resize(offset + static_cast<std::size_t>(tokens) * kPerToken);
+            }
+            for (std::int32_t layer = 0; layer < ds::kLayers; ++layer) {
+                for (std::int32_t slot = 0; slot < ds::kRoutes; ++slot) {
+                    for (std::int32_t t = 0; t < tokens; ++t) {
+                        routes_[offset + static_cast<std::size_t>(t) * kPerToken +
+                                static_cast<std::size_t>(layer) * ds::kRoutes +
+                                static_cast<std::size_t>(slot)] =
+                            static_cast<std::int16_t>(ids[(static_cast<std::size_t>(layer) *
+                                                               static_cast<std::size_t>(tokens) +
+                                                           static_cast<std::size_t>(t)) *
+                                                              ds::kRoutes +
+                                                          static_cast<std::size_t>(slot)]);
+                    }
+                }
+            }
+        };
+    }
+
+    void write(const fs::path& path) const {
+        const std::vector<std::int64_t> shape{static_cast<std::int64_t>(routes_.size() / kPerToken),
+                                              ds::kLayers, ds::kRoutes};
+        ninfer::tools::NpyWriter writer(path, "<i2", shape);
+        writer.write(std::as_bytes(std::span(routes_)));
+    }
+
+private:
+    static constexpr std::size_t kPerToken = static_cast<std::size_t>(ds::kLayers) * ds::kRoutes;
+    std::int64_t base_;
+    std::vector<std::int16_t> routes_;
+};
+
+double seconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+int run(const Options& o) {
+    fs::create_directories(o.out);
+    ninfer::DeviceContext device(0);
+    const auto load_start = std::chrono::steady_clock::now();
+    const ninfer::artifact::Reader reader(o.weights);
+    const ds::LoadedModel model(reader, device);
+    const bool all_logits = o.logits && o.generate == 0;
+    const ds::ProgramOptions program_options{
+        .engram_tier        = o.tier,
+        .engram_ram_bytes   = o.engram_ram_bytes,
+        .lanes              = 1,
+        .kv_capacity_tokens = o.max_context,
+        .max_context        = o.max_context,
+        .prefill_chunk      = o.chunk,
+        .head_columns       = all_logits ? std::min(o.chunk, 256) : 1,
+    };
+    ds::Program program(model, program_options, device);
+    const double load_seconds        = seconds_since(load_start);
+    const ds::Program::Memory memory = program.memory();
+    std::cerr << "loaded in " << load_seconds << " s; workspace " << memory.workspace_bytes
+              << " B, experts device " << memory.expert_device_bytes << " B host "
+              << memory.expert_host_bytes << " B, Engram resident rows "
+              << memory.engram_resident_rows << '\n';
+
+    nlohmann::json summary{
+        {"load_seconds", load_seconds},
+        {"memory",
+         {{"workspace_bytes", memory.workspace_bytes},
+          {"state_slot_bytes", memory.state_slot_bytes},
+          {"state_pool_bytes", memory.state_pool_bytes},
+          {"expert_device_bytes", memory.expert_device_bytes},
+          {"expert_host_bytes", memory.expert_host_bytes},
+          {"engram_resident_rows", memory.engram_resident_rows}}},
+        {"route", o.route == ds::AppendRoute::Prefill ? "prefill" : "decode"},
+        {"chunk", o.chunk},
+        {"panels", nlohmann::json::array()},
+    };
+    const std::string tag = o.generate > 0 ? "gen"
+                            : o.route == ds::AppendRoute::Prefill
+                                ? "prefill" + std::to_string(o.chunk)
+                                : std::string("decode");
+    std::mt19937_64 rng(o.seed);
+    for (const fs::path& panel : o.panels) {
+        const std::vector<std::int32_t> ids = read_panel(panel);
+        const std::string stem              = panel.stem().string();
+        const std::int32_t lane             = program.open_lane();
+        const auto kept    = static_cast<std::int64_t>((ids.size() + o.logit_stride - 1) /
+                                                       static_cast<std::size_t>(o.logit_stride));
+        std::string prefix = stem;
+        prefix += '.';
+        prefix += tag;
+        std::unique_ptr<ninfer::tools::NpyWriter> logits;
+        if (all_logits) {
+            const std::vector<std::int64_t> shape{kept, ds::kVocab};
+            logits = std::make_unique<ninfer::tools::NpyWriter>(o.out / (prefix + ".logits.npy"),
+                                                                "<f4", shape);
+        }
+        std::vector<float> last(static_cast<std::size_t>(ds::kVocab));
+        const ds::Program::LogitsSink logits_sink = [&](std::int64_t position,
+                                                        std::span<const float> values) {
+            if (logits && position % o.logit_stride == 0) { logits->write(std::as_bytes(values)); }
+            std::copy(values.begin(), values.end(), last.begin());
+        };
+        RouteCollector routes(o.generate > 0 ? static_cast<std::int64_t>(ids.size()) : 0);
+        const ds::Program::RouteSink route_sink = routes.sink();
+        const auto start                        = std::chrono::steady_clock::now();
+        program.append(lane, ids,
+                       {.route      = o.route,
+                        .all_logits = all_logits,
+                        .logits     = &logits_sink,
+                        .routes     = o.routes && o.generate == 0 ? &route_sink : nullptr});
+        const double panel_seconds = seconds_since(start);
+        nlohmann::json record{
+            {"panel", stem},
+            {"tokens", ids.size()},
+            {"seconds", panel_seconds},
+            {"tokens_per_second", static_cast<double>(ids.size()) / panel_seconds}};
+        if (o.generate > 0) {
+            std::vector<std::int32_t> generated;
+            const auto gen_start = std::chrono::steady_clock::now();
+            for (std::int32_t g = 0; g < o.generate; ++g) {
+                const std::int32_t token = p_less_sample(last, o.temperature, rng);
+                generated.push_back(token);
+                program.append(lane, std::span(&token, 1),
+                               {.route      = ds::AppendRoute::Decode,
+                                .all_logits = false,
+                                .logits     = &logits_sink,
+                                .routes     = &route_sink});
+            }
+            const double gen_seconds = seconds_since(gen_start);
+            record["generated"]      = generated.size();
+            record["decode_tokens_per_second"] =
+                static_cast<double>(generated.size()) / gen_seconds;
+            std::ofstream(o.out / (stem + ".gen.tokens.json")) << nlohmann::json(generated).dump();
+        }
+        if (o.routes || o.generate > 0) { routes.write(o.out / (prefix + ".routes.npy")); }
+        program.close_lane(lane);
+        std::cerr << stem << ": " << record.dump() << '\n';
+        summary["panels"].push_back(record);
+    }
+    std::ofstream(o.out / ("summary." + tag + ".json")) << summary.dump(1) << '\n';
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(parse(argc, argv));
+    } catch (const std::exception& error) {
+        std::cerr << "ninfer_deepseek_v4_1_flash_parity: " << error.what() << '\n';
+        return 1;
+    }
+}

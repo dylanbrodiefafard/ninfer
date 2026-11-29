@@ -303,13 +303,19 @@ class Trace:
 
 class Reference:
     def __init__(
-        self, model: GGUFModel, numerics: Numerics, threads: int = 8, query_chunk: int = 64
+        self,
+        model: GGUFModel,
+        numerics: Numerics,
+        threads: int = 8,
+        query_chunk: int = 64,
+        row_block: int = 1024,
     ):
         check_metadata(model.metadata)
         self.w = Weights(model)
         self.num = numerics
         self.threads = threads
         self.query_chunk = query_chunk
+        self.row_block = row_block
         self.engram = EngramConstants.from_gguf_metadata(model.metadata)
 
     # ---------------------------------------------------------------- attention pieces
@@ -406,10 +412,6 @@ class Reference:
             self.num.linear(x, self.w.mat(pre + "attn_q_a.weight"), True),
             self.w.vec(pre + "attn_q_a_norm.weight"),
         )
-        q = self.num.linear(qr, self.w.mat(pre + "attn_q_b.weight"), True).reshape(
-            T, N_HEADS, HEAD_DIM
-        )
-        q = rope(q, positions[:, None], freqs)
         kv = rmsnorm(
             self.num.linear(x, self.w.mat(pre + "attn_kv.weight"), True),
             self.w.vec(pre + "attn_kv_a_norm.weight"),
@@ -433,32 +435,43 @@ class Reference:
             main = source.main
 
         sink = self.w.vec(pre + "attn_sinks.weight")
-        o = np.empty((T, N_HEADS, HEAD_DIM))
-        scale = HEAD_DIM**-0.5
-        for q0 in range(0, T, self.query_chunk):
-            q1 = min(T, q0 + self.query_chunk)
-            t = positions[q0:q1]
-            win = t[:, None] - (WINDOW - 1) + np.arange(WINDOW)[None, :]  # [Q, 128]
-            win_ok = win >= 0
-            keys = kv[np.maximum(win, 0)]  # [Q, 128, 512]
-            valid = win_ok
-            if main is not None:
-                sel = topk[q0:q1]
-                keys = np.concatenate([keys, main[np.maximum(sel, 0)]], axis=1)
-                valid = np.concatenate([win_ok, sel >= 0], axis=1)
-            s = (q[q0:q1] @ np.swapaxes(keys, 1, 2)) * scale
-            s = np.where(valid[:, None, :], s, -np.inf)
-            m = np.maximum(s.max(axis=-1), sink[None, :])  # [Q, H]
-            p = np.exp(s - m[..., None])
-            denom = p.sum(axis=-1) + np.exp(sink[None, :] - m)
-            o[q0:q1] = (p @ keys) / denom[..., None]
-        o = rope(o, positions[:, None], freqs, inverse=True)
-        o = self.num.act(o.reshape(T, O_GROUPS, (N_HEADS // O_GROUPS) * HEAD_DIM))
+        wq_b = self.w.mat(pre + "attn_q_b.weight")
         wo_a = self.w.mat(pre + "attn_output_a.weight").reshape(O_GROUPS, O_LORA, -1)
-        o2 = np.concatenate(
-            [self.num.linear(o[:, g], wo_a[g], False) for g in range(O_GROUPS)], axis=1
-        )
-        return self.num.linear(o2, self.w.mat(pre + "attn_output_b.weight"), True)
+        wo_b = self.w.mat(pre + "attn_output_b.weight")
+        scale = HEAD_DIM**-0.5
+        out = np.empty((T, DIM))
+        # The per-head queries and outputs ([T, 64, 512] each) are formed one block of rows at a
+        # time, so memory stays bounded at long panels; every row's arithmetic is independent of
+        # the blocking (the activation codec groups along the feature axis only).
+        for b0 in range(0, T, self.row_block):
+            b1 = min(T, b0 + self.row_block)
+            q = self.num.linear(qr[b0:b1], wq_b, True).reshape(b1 - b0, N_HEADS, HEAD_DIM)
+            q = rope(q, positions[b0:b1, None], freqs)
+            o = np.empty((b1 - b0, N_HEADS, HEAD_DIM))
+            for q0 in range(b0, b1, self.query_chunk):
+                q1 = min(b1, q0 + self.query_chunk)
+                t = positions[q0:q1]
+                win = t[:, None] - (WINDOW - 1) + np.arange(WINDOW)[None, :]  # [Q, 128]
+                win_ok = win >= 0
+                keys = kv[np.maximum(win, 0)]  # [Q, 128, 512]
+                valid = win_ok
+                if main is not None:
+                    sel = topk[q0:q1]
+                    keys = np.concatenate([keys, main[np.maximum(sel, 0)]], axis=1)
+                    valid = np.concatenate([win_ok, sel >= 0], axis=1)
+                s = (q[q0 - b0 : q1 - b0] @ np.swapaxes(keys, 1, 2)) * scale
+                s = np.where(valid[:, None, :], s, -np.inf)
+                m = np.maximum(s.max(axis=-1), sink[None, :])  # [Q, H]
+                p = np.exp(s - m[..., None])
+                denom = p.sum(axis=-1) + np.exp(sink[None, :] - m)
+                o[q0 - b0 : q1 - b0] = (p @ keys) / denom[..., None]
+            o = rope(o, positions[b0:b1, None], freqs, inverse=True)
+            o = self.num.act(o.reshape(b1 - b0, O_GROUPS, (N_HEADS // O_GROUPS) * HEAD_DIM))
+            o2 = np.concatenate(
+                [self.num.linear(o[:, g], wo_a[g], False) for g in range(O_GROUPS)], axis=1
+            )
+            out[b0:b1] = self.num.linear(o2, wo_b, True)
+        return out
 
     # ---------------------------------------------------------------- MoE
 
@@ -526,9 +539,12 @@ class Reference:
 
     # ---------------------------------------------------------------- full forward
 
-    def forward(self, token_ids, log=print):
+    def forward(self, token_ids, log=print, logit_positions=None):
+        """Logits [P, vocab] at `logit_positions` (every position when None) and the trace; the
+        DSpark features are kept at the same positions."""
         token_ids = np.asarray(token_ids, dtype=np.int64)
         T = token_ids.size
+        keep = np.arange(T) if logit_positions is None else np.asarray(logit_positions)
         positions = np.arange(T)
         trace = Trace()
         emb = self.w.rows("token_embd.weight", token_ids).astype(np.float64)
@@ -543,7 +559,7 @@ class Reference:
             if L in ENGRAM_LAYERS:
                 X = self._engram(L, X, engram_rows[:, ENGRAM_LAYERS.index(L)])
             if L in DSPARK_TARGET_LAYERS:
-                trace.dspark_features.append(X.mean(axis=1).astype(np.float32))
+                trace.dspark_features.append(X[keep].mean(axis=1).astype(np.float32))
             a_pre, a_post, a_comb = hc_mixes(
                 X,
                 self.w.mat(pre + "hc_attn_fn.weight").astype(np.float64),
@@ -570,7 +586,7 @@ class Reference:
             )
             if not finite:
                 raise FloatingPointError(f"non-finite residual after layer {L}")
-        h = rmsnorm(hc_pre(X, pre_prev), self.w.vec("output_norm.weight"))
+        h = rmsnorm(hc_pre(X[keep], pre_prev[keep]), self.w.vec("output_norm.weight"))
         logits = self._head(h)
         return logits, trace
 
@@ -604,6 +620,12 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, default="exact")
     parser.add_argument("--matmul-dtype", choices=("float64", "float32"), default="float64")
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument(
+        "--logit-stride",
+        type=int,
+        default=1,
+        help="keep the logits and DSpark features of every n-th position only (long panels)",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -619,12 +641,14 @@ def main():
     numerics = Numerics(args.profile, np.float64 if args.matmul_dtype == "float64" else np.float32)
     ref = Reference(model, numerics, threads=args.threads)
     t0 = time.time()
-    logits, trace = ref.forward(ids)
+    logit_positions = np.arange(0, len(ids), args.logit_stride)
+    logits, trace = ref.forward(ids, logit_positions=logit_positions)
     print(f"forward of {len(ids)} tokens in {time.time() - t0:.0f} s")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
         args.out,
         token_ids=np.asarray(ids, dtype=np.int64),
+        logit_positions=logit_positions,
         logits=logits,
         route_ids=np.stack([r[0] for r in trace.routes]),
         route_weights=np.stack([r[1] for r in trace.routes]),
@@ -633,7 +657,8 @@ def main():
         profile=np.array(args.profile),
         matmul_dtype=np.array(args.matmul_dtype),
     )
-    summarize(ids, logits, tok)
+    if args.logit_stride == 1:
+        summarize(ids, logits, tok)
 
 
 def summarize(ids, logits, tok=None, print_fn=print):
