@@ -225,6 +225,10 @@ add_library(ninfer_ops STATIC
   ops/launcher/i8g32_quantize.cu
   ops/wrapper/sparse_mqa.cpp
   ops/launcher/sparse_mqa.cu
+  ops/wrapper/mhc.cpp
+  ops/launcher/mhc.cu
+  ops/wrapper/sqrt_softplus_route.cpp
+  ops/launcher/sqrt_softplus_route.cu
   ops/wrapper/gdn_gating.cpp
   ops/wrapper/gdn_gating_proj.cpp
   ops/wrapper/gdn_input_proj.cpp
