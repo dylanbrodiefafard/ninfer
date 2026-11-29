@@ -37,8 +37,11 @@ void check(bool condition, const std::string& what) {
 }
 
 Json fixture(const char* name) {
-    return Json::parse(
-        read_file(std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/deepseek_v4_1_flash/" + name));
+    const std::string path =
+        std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/deepseek_v4_1_flash/" + name;
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) { throw std::runtime_error("cannot read " + path); }
+    return Json::parse(stream);
 }
 
 std::string decode(const fi::Tokenizer& tokenizer, const std::vector<TokenId>& ids) {

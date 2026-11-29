@@ -154,24 +154,23 @@ Tokenizer::Parsed Tokenizer::parse(std::string_view json) {
     try {
         root = Json::parse(json);
     } catch (const Json::exception& error) {
-        throw std::invalid_argument(std::string("malformed vocabulary.json: ") + error.what());
+        throw std::invalid_argument(std::string("malformed bpe_vocabulary.json: ") + error.what());
     }
     try {
-        if (root.at("model").get<std::string>() != "gpt2" ||
-            root.at("pre").get<std::string>() != "joyai-llm") {
+        if (!root.is_object() || root.size() != 3 || !root.contains("tokens") ||
+            !root.contains("token_types") || !root.contains("merges")) {
             throw std::invalid_argument(
-                "vocabulary.json is not the joyai-llm byte-level BPE tokenizer");
-        }
-        if (root.at("bos_token_id").get<std::int64_t>() != kBosToken ||
-            root.at("eos_token_id").get<std::int64_t>() != kEosToken) {
-            throw std::invalid_argument("vocabulary.json BOS/EOS ids differ from the identity's");
+                "bpe_vocabulary.json must hold exactly tokens, token_types and merges");
         }
         Parsed parsed;
         parsed.tokens         = root.at("tokens").get<std::vector<std::string>>();
         const auto types      = root.at("token_types").get<std::vector<int>>();
         const auto merge_list = root.at("merges").get<std::vector<std::string>>();
         if (parsed.tokens.size() != kTokenDomain || types.size() != kTokenDomain) {
-            throw std::invalid_argument("vocabulary.json must hold exactly 129280 tokens");
+            throw std::invalid_argument("bpe_vocabulary.json must hold exactly 129280 tokens");
+        }
+        if (merge_list.size() != kMergeCount) {
+            throw std::invalid_argument("bpe_vocabulary.json must hold exactly 127741 merges");
         }
         std::unordered_set<std::string_view> seen;
         seen.reserve(kTokenDomain);
@@ -182,11 +181,11 @@ Tokenizer::Parsed Tokenizer::parse(std::string_view json) {
             if (type != static_cast<int>(TokenType::Normal) &&
                 type != static_cast<int>(TokenType::Control) &&
                 type != static_cast<int>(TokenType::UserDefined)) {
-                throw std::invalid_argument("vocabulary.json token " + std::to_string(id) +
+                throw std::invalid_argument("bpe_vocabulary.json token " + std::to_string(id) +
                                             " has unsupported type " + std::to_string(type));
             }
             if (parsed.tokens[id].empty() || !seen.insert(parsed.tokens[id]).second) {
-                throw std::invalid_argument("vocabulary.json token " + std::to_string(id) +
+                throw std::invalid_argument("bpe_vocabulary.json token " + std::to_string(id) +
                                             " is empty or duplicated");
             }
             parsed.types.push_back(static_cast<TokenType>(type));
@@ -197,7 +196,7 @@ Tokenizer::Parsed Tokenizer::parse(std::string_view json) {
         for (const NamedToken& named : kNamedTokens) {
             const auto id = static_cast<std::size_t>(named.id);
             if (parsed.tokens[id] != named.content || parsed.types[id] == TokenType::Normal) {
-                throw std::invalid_argument("vocabulary.json token " + std::to_string(id) +
+                throw std::invalid_argument("bpe_vocabulary.json token " + std::to_string(id) +
                                             " is not the added token " +
                                             std::string(named.content));
             }
@@ -207,17 +206,18 @@ Tokenizer::Parsed Tokenizer::parse(std::string_view json) {
             const std::size_t space = merge.find(' ');
             if (space == std::string::npos || space == 0 || space + 1 == merge.size() ||
                 merge.find(' ', space + 1) != std::string::npos) {
-                throw std::invalid_argument("malformed vocabulary.json merge: " + merge);
+                throw std::invalid_argument("malformed bpe_vocabulary.json merge: " + merge);
             }
             parsed.merges.push_back({merge.substr(0, space), merge.substr(space + 1)});
         }
         return parsed;
     } catch (const Json::exception& error) {
-        throw std::invalid_argument(std::string("invalid vocabulary.json: ") + error.what());
+        throw std::invalid_argument(std::string("invalid bpe_vocabulary.json: ") + error.what());
     }
 }
 
-Tokenizer::Tokenizer(TokenizerResources resources) : Tokenizer(parse(resources.vocabulary_json)) {}
+Tokenizer::Tokenizer(TokenizerResources resources)
+    : Tokenizer(parse(resources.bpe_vocabulary_json)) {}
 
 Tokenizer::Tokenizer(Parsed parsed)
     : types_(std::move(parsed.types)), bpe_(parsed.normal, parsed.merges) {

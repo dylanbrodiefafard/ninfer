@@ -42,6 +42,7 @@ WEIGHT_VARS=(
   NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS
   NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS
   NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE
+  NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS
 )
 
 while [[ $# -gt 0 ]]; do
@@ -104,6 +105,9 @@ weight_filenames() {
     NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
       printf '%s\n' ngram_table.int8.bin
       ;;
+    NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS)
+      printf '%s\n' deepseek-v4.1-flash-gsq-rco-coder.ninfer
+      ;;
   esac
 }
 
@@ -114,6 +118,9 @@ weight_tests() {
       ;;
     NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS|NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
       echo "ninfer_qwen3_8_flash_next_engine_real_test, program-parity"
+      ;;
+    NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS)
+      echo "DeepSeek-V4.1-Flash frontend and grammar tests (its vocabulary resource)"
       ;;
   esac
 }

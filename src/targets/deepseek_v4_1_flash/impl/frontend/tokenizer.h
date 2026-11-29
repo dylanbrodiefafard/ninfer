@@ -16,6 +16,8 @@ namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
 
 // The identity's vocabulary is a compile-time constant; the artifact's vocabulary must match it.
 inline constexpr std::size_t kTokenDomain = 129280;
+// The ranked byte-level BPE merges of this vocabulary.
+inline constexpr std::size_t kMergeCount = 127741;
 
 inline constexpr TokenId kBosToken            = 0;
 inline constexpr TokenId kEosToken            = 1;
@@ -43,12 +45,13 @@ struct ByteSpan {
     friend bool operator==(const ByteSpan&, const ByteSpan&) = default;
 };
 
-// The artifact's `frontend/vocabulary.json`: the GGUF `tokenizer.ggml.*` values as one JSON
-// object with keys model ("gpt2"), pre ("joyai-llm"), bos_token_id, eos_token_id, tokens,
-// token_types and merges ("left right" strings in rank order). Normal tokens and merges use the
-// GPT-2 byte-level spelling; added tokens are literal text.
+// The artifact's `frontend/bpe_vocabulary.json` resource (deepseek-v4.1-flash-artifact.md
+// Section 4): one JSON object with exactly the members tokens (the token strings by id),
+// token_types (their GGUF token types) and merges ("left right" strings in rank order). Normal
+// tokens and merges use the GPT-2 byte-level spelling; added tokens are literal text. The
+// pre-tokenizer and the special-token ids are this frontend's code.
 struct TokenizerResources {
-    std::string_view vocabulary_json;
+    std::string_view bpe_vocabulary_json;
 };
 
 // DeepSeek-V4.1's byte-level BPE tokenizer. Encoding splits out every added token by
@@ -60,7 +63,7 @@ struct TokenizerResources {
 class Tokenizer {
 public:
     // Throws std::invalid_argument when the resource is malformed or is not exactly this
-    // identity's vocabulary (domain, model, pre-tokenizer and named special tokens).
+    // identity's vocabulary (domain, merge count, token types and named special tokens).
     explicit Tokenizer(TokenizerResources resources);
 
     // Added-token text in `text` encodes as its added token, except within the literal spans:

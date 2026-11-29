@@ -288,15 +288,16 @@ target_include_directories(ninfer_qwen3_6_frontend_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
 # DeepSeek-V4.1-Flash frontend: the tokenizer, chat encoding and output parser exact against the
-# S0 fixtures, and token masks over its vocabulary against an independent oracle. Both read the
-# vocabulary resource from NINFER_DEEPSEEK_FRONTEND_DIR and skip without it.
+# S0 fixtures, and token masks over its vocabulary against an independent oracle. Both bind the
+# vocabulary resource of the artifact named by NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and skip without
+# it.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_frontend_test
   SOURCES targets/deepseek_v4_1_flash/test_frontend.cpp
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_deepseek_v4_1_flash_frontend)
+  LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
-  LIBRARIES ninfer_deepseek_v4_1_flash_frontend)
+  LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
 set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4_1_flash_grammar_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
