@@ -1,6 +1,7 @@
 #include "runtime/program.h"
 
 #include "runtime/graph_memory.h"
+#include "runtime/speculation/chain_round.h"
 
 #include "artifact/materializer.h"
 #include "core/device.h"

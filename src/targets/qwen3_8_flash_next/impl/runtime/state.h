@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "runtime/cuda_event.h"
+#include "runtime/speculation/p_less_calibration.h"
 #include "runtime/speculative_policy.h"
 
 #include "core/arena.h"
@@ -87,11 +88,11 @@ namespace ninfer::targets::qwen3_8_flash_next {
  * may have been partly applied by a failed round is ambiguous (mark_gdn_ambiguous): settling or
  * exporting it throws std::logic_error until it is closed or overwritten.
  */
+// A lane's request-local DFlash continuation metadata: the unappended context columns, the
+// request's p-less draft-temperature calibration and its adaptive width policy.
 struct DflashLaneState {
-    std::int32_t pending    = 0;
-    float draft_temperature = 0.4F;
-    std::array<double, ops::kPLessProposalCalibrationTemperatureCount> calibration_sum{};
-    std::array<std::uint64_t, ops::kPLessProposalCalibrationTemperatureCount> calibration_count{};
+    std::int32_t pending = 0;
+    runtime::speculation::PLessRequestCalibration calibration;
     SpeculativeRequestPolicy policy;
 };
 

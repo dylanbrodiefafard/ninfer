@@ -220,6 +220,9 @@ ninfer_add_test(ninfer_paged_row_store_test
   SOURCES test_paged_row_store.cpp
   LIBRARIES ninfer_core)
 set_tests_properties(ninfer_paged_row_store_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_p_less_calibration_test
+  SOURCES test_p_less_calibration.cpp)
+set_tests_properties(ninfer_p_less_calibration_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)

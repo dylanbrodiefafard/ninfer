@@ -385,12 +385,12 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
         std::memset(bytes, 0, m::kBytes);
         const auto& metadata = open_lane(lane).dflash;
         std::memcpy(bytes + m::kPending, &metadata.pending, sizeof(metadata.pending));
-        std::memcpy(bytes + m::kTemperature, &metadata.draft_temperature,
-                    sizeof(metadata.draft_temperature));
-        std::memcpy(bytes + m::kSums, metadata.calibration_sum.data(),
-                    sizeof(metadata.calibration_sum));
-        std::memcpy(bytes + m::kCounts, metadata.calibration_count.data(),
-                    sizeof(metadata.calibration_count));
+        std::memcpy(bytes + m::kTemperature, &metadata.calibration.draft_temperature,
+                    sizeof(metadata.calibration.draft_temperature));
+        std::memcpy(bytes + m::kSums, metadata.calibration.sums.data(),
+                    sizeof(metadata.calibration.sums));
+        std::memcpy(bytes + m::kCounts, metadata.calibration.counts.data(),
+                    sizeof(metadata.calibration.counts));
         // The request-local policy's windows survive RAM/SSD transport and lane relocation.
         std::memcpy(bytes + m::kReached, metadata.policy.reached.data(),
                     sizeof(metadata.policy.reached));
@@ -419,12 +419,12 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
         namespace m        = dflash_metadata;
         const auto* header = bytes + continuation_bytes() - m::kBytes;
         std::memcpy(&restored.pending, header + m::kPending, sizeof(restored.pending));
-        std::memcpy(&restored.draft_temperature, header + m::kTemperature,
-                    sizeof(restored.draft_temperature));
-        std::memcpy(restored.calibration_sum.data(), header + m::kSums,
-                    sizeof(restored.calibration_sum));
-        std::memcpy(restored.calibration_count.data(), header + m::kCounts,
-                    sizeof(restored.calibration_count));
+        std::memcpy(&restored.calibration.draft_temperature, header + m::kTemperature,
+                    sizeof(restored.calibration.draft_temperature));
+        std::memcpy(restored.calibration.sums.data(), header + m::kSums,
+                    sizeof(restored.calibration.sums));
+        std::memcpy(restored.calibration.counts.data(), header + m::kCounts,
+                    sizeof(restored.calibration.counts));
         std::memcpy(restored.policy.reached.data(), header + m::kReached,
                     sizeof(restored.policy.reached));
         std::memcpy(restored.policy.accepted.data(), header + m::kAccepted,
@@ -446,10 +446,10 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
             restored.policy.width > kDflashMaxK || restored.policy.ceiling < 0 ||
             restored.policy.ceiling > kDflashMaxK || restored.policy.restore < 0 ||
             restored.policy.restore > kDflashMaxK ||
-            restored.policy.probe_rounds < kSpeculativeProbeRounds ||
-            restored.policy.probe_rounds > kSpeculativeMaxProbeRounds ||
-            restored.policy.probing > 1 || !std::isfinite(restored.draft_temperature) ||
-            !std::all_of(restored.calibration_sum.begin(), restored.calibration_sum.end(),
+            restored.policy.probe_rounds < runtime::speculation::kSpeculativeProbeRounds ||
+            restored.policy.probe_rounds > runtime::speculation::kSpeculativeMaxProbeRounds ||
+            restored.policy.probing > 1 || !std::isfinite(restored.calibration.draft_temperature) ||
+            !std::all_of(restored.calibration.sums.begin(), restored.calibration.sums.end(),
                          [](double value) { return std::isfinite(value) && value >= 0.0; })) {
             throw std::invalid_argument(
                 "Flash-Next continuation has an invalid DFlash pending count");

@@ -351,13 +351,11 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             if (safe == 0) { mask_row_errors_[row] = mask_results[row].error; }
             // Invalid columns carry no calibration evidence, even if the fallback
             // all-ones domain let device acceptance visit them before the CPU clamp.
-            for (std::int32_t hop = safe; hop < k; ++hop) {
-                const auto offset =
-                    (row * static_cast<std::size_t>(k) + static_cast<std::size_t>(hop)) *
-                    ops::kPLessProposalCalibrationTemperatureCount;
-                std::fill_n(output.calibration.data() + offset,
-                            ops::kPLessProposalCalibrationTemperatureCount, -1.0F);
-            }
+            const auto stride =
+                static_cast<std::size_t>(k) * ops::kPLessProposalCalibrationTemperatureCount;
+            runtime::speculation::withhold_chain_calibration(
+                std::span(output.calibration).subspan(row * stride, stride),
+                static_cast<std::size_t>(safe));
         }
         licensed_accepted_[row] = std::min(output.accepted[row], licensed_counts_[row]);
     }
@@ -398,11 +396,11 @@ void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
     // (resolve_speculative's contract); greedy rows and rows without counts counted nothing.
     std::array<std::int32_t, kMaxLanes> rollback{};
     for (std::size_t row = 0; row < counts.size(); ++row) {
-        rollback[row] = counts[row] != output.counts[row] &&
-                                ingress.configs[row].temperature > 0.0F &&
-                                ingress.configs[row].token_counts != nullptr
-                            ? 1
-                            : 0;
+        rollback[row] =
+            counts[row] != output.counts[row] &&
+                    runtime::speculation::sampling_counts_roll_back(ingress.configs[row])
+                ? 1
+                : 0;
     }
     const auto rows           = static_cast<std::int32_t>(counts.size());
     const Tensor backup_slots = at(verify_.spec_ingress, offsetof(SpecIngress, backup_slots),

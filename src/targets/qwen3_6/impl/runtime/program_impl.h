@@ -2,6 +2,7 @@
 #include "targets/qwen3_6/impl/runtime/instance.h"
 #include "targets/qwen3_6/impl/runtime/program.h"
 #include "runtime/contract/typical_cycle.h"
+#include "runtime/speculation/chain_round.h"
 
 #include <functional>
 
@@ -138,35 +139,12 @@ void arm_typical_exclude(RequestControl& request, const SequenceState& sequence)
     }
 }
 
-void trim_speculative_stats_to_commit(RequestControl& request, const PendingCandidate& pending,
-                                      std::uint32_t committed) {
-    if (committed == pending.produced || pending.drafted == 0) { return; }
-    SpeculativeStats& stats              = request.speculative_stats;
-    const std::uint32_t counted_accepted = pending.produced - 1U;
-    // Licensed tokens are A drafts plus one correction/bonus. A committed prefix
-    // shorter than `produced` has not reached that last token, so all `committed`
-    // tokens are drafts.
-    const std::uint32_t keep_accepted = committed;
-    if (keep_accepted >= counted_accepted) { return; }
-    const std::uint32_t drop = counted_accepted - keep_accepted;
-    if (stats.accepted_tokens < drop || counted_accepted > stats.accepted_per_position.size()) {
-        throw std::logic_error("partial speculative commit stats do not match pending round");
-    }
-    stats.accepted_tokens -= drop;
-    for (std::uint32_t index = keep_accepted; index < counted_accepted; ++index) {
-        if (stats.accepted_per_position[index] == 0) {
-            throw std::logic_error("partial speculative position stats underflow");
-        }
-        --stats.accepted_per_position[index];
-    }
-}
-
 // The counts are read and written on the compute stream so the rollback is ordered against the
 // speculative tail that produced them and the next round that consumes them. A pageable
 // cudaMemcpyAsync H2D copies the source before returning, so the stack value is safe.
 void rollback_sampling_counts(const DeviceContext& device, const ops::SamplingConfig& sampling,
                               std::span<const TokenId> tokens) {
-    if (sampling.temperature <= 0.0F || sampling.token_counts == nullptr) { return; }
+    if (!runtime::speculation::sampling_counts_roll_back(sampling)) { return; }
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         if (std::find(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(index),
                       tokens[index]) != tokens.begin() + static_cast<std::ptrdiff_t>(index)) {
@@ -1992,7 +1970,8 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             sequence.text_kv_valid      = sequence.execution_frontier;
             sequence.tail_hidden_valid  = true;
             if (committed < pending.produced) {
-                trim_speculative_stats_to_commit(request, pending, committed);
+                runtime::speculation::trim_chain_round_to_commit(
+                    request.speculative_stats, pending.drafted, pending.produced, committed);
             }
 
             if (speculative_backend == SpeculativeBackend::Mtp) {
@@ -5308,19 +5287,10 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             validate_licensed_tokens(row_tokens);
             const std::uint32_t pcur =
                 static_cast<std::uint32_t>(mtp_host_ingress->current_extents[row]);
-            if (pcur == 0) {
-                request.speculative_stats.fallback_steps += 1;
-            } else {
-                request.speculative_stats.rounds += 1;
-                request.speculative_stats.drafted_tokens += pcur;
-                request.speculative_stats.accepted_tokens += static_cast<std::uint32_t>(accepted_i);
-                for (std::int32_t i = 0; i < accepted_i; ++i) {
-                    request.speculative_stats.accepted_per_position[static_cast<std::size_t>(i)] +=
-                        1;
-                }
-                if (batch_k < request.speculative_stats.rounds_per_draft.size()) {
-                    request.speculative_stats.rounds_per_draft[batch_k] += 1;
-                }
+            runtime::speculation::record_chain_round(request.speculative_stats, pcur,
+                                                     static_cast<std::uint32_t>(accepted_i));
+            if (pcur != 0 && batch_k < request.speculative_stats.rounds_per_draft.size()) {
+                request.speculative_stats.rounds_per_draft[batch_k] += 1;
             }
             if (adaptive_draft) {
                 const std::uint32_t remaining_after =
@@ -5566,9 +5536,10 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->sampling[row]     = request.sampling_host;
             ops::SamplingConfig& row_sampling      = dflash_host_ingress->sampling[row];
             if (calibrate_p_less && row_sampling.draft_temperature > 0.0f) {
-                row_sampling.draft_temperature = qwen3_6::p_less_calibrated_draft_temperature(
-                    p_less_calibration, row_sampling.temperature, batch_k,
-                    row_sampling.draft_temperature);
+                row_sampling.draft_temperature =
+                    runtime::speculation::p_less_calibrated_draft_temperature(
+                        p_less_calibration, row_sampling.temperature, batch_k,
+                        row_sampling.draft_temperature);
             }
             if (chain_round && row_sampling.p_less != 0 && row_sampling.temperature > 0.0f &&
                 extent > 0) {
@@ -5650,7 +5621,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                     !(row_sampling.draft_temperature > 0.0f)) {
                     continue;
                 }
-                qwen3_6::p_less_calibration_observe(
+                runtime::speculation::p_less_calibration_observe(
                     p_less_calibration, row_sampling.temperature,
                     std::span<const float>(dflash_host_egress->proposal_calibration.data() +
                                                row * row_values,
@@ -5681,19 +5652,10 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
-            if (extent == 0) {
-                request.speculative_stats.fallback_steps += 1;
-            } else {
-                request.speculative_stats.rounds += 1;
-                request.speculative_stats.drafted_tokens += extent;
-                request.speculative_stats.accepted_tokens += static_cast<std::uint32_t>(accepted_i);
-                for (std::int32_t i = 0; i < accepted_i; ++i) {
-                    request.speculative_stats.accepted_per_position[static_cast<std::size_t>(i)] +=
-                        1;
-                }
-                if (batch_k < request.speculative_stats.rounds_per_draft.size()) {
-                    request.speculative_stats.rounds_per_draft[batch_k] += 1;
-                }
+            runtime::speculation::record_chain_round(request.speculative_stats, extent,
+                                                     static_cast<std::uint32_t>(accepted_i));
+            if (extent != 0 && batch_k < request.speculative_stats.rounds_per_draft.size()) {
+                request.speculative_stats.rounds_per_draft[batch_k] += 1;
             }
             if (adaptive_draft) {
                 const std::uint32_t remaining_after =

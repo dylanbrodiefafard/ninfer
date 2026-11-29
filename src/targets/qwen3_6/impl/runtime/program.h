@@ -10,9 +10,10 @@
 #include "core/decode_graph.h"
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
+#include <ninfer/targets/qwen3_6/round_state.h>
 
 #include "targets/qwen3_6/impl/runtime/adaptive_draft.h"
-#include "targets/qwen3_6/impl/runtime/p_less_draft_calibration.h"
+#include "runtime/speculation/p_less_calibration.h"
 #include "targets/qwen3_6/impl/runtime/context_checkpoint.h"
 #include "targets/qwen3_6/impl/runtime/context_checkpoint_image.h"
 #include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
@@ -509,7 +510,7 @@ public:
     const bool adaptive_draft;
     // Pinned DFlash2 p-less draft temperature; unset, chain rounds use p_less_calibration.
     const std::optional<float> p_less_draft_temperature;
-    qwen3_6::PLessDraftCalibration p_less_calibration{};
+    runtime::speculation::PLessDraftCalibration<kDFlashDecodeMaximumDrafts> p_less_calibration{};
 
     [[nodiscard]] bool calibrates_p_less_drafts() const {
         return !p_less_draft_temperature.has_value() &&

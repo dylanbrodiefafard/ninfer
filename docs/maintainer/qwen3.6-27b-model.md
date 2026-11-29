@@ -613,7 +613,8 @@ draft length, and `ρ_k` absorbs the remaining differences.
 ### 8.2 P-less proposal calibration
 
 Unless `--dflash-p-less-draft-temperature` pins it, the Program chooses each p-less chain round's
-draft temperature `T_d` online (`p_less_draft_calibration.h`). A p-less row draws hop j from
+draft temperature `T_d` online (`PLessDraftCalibration` in the shared
+`src/runtime/speculation/p_less_calibration.h`). A p-less row draws hop j from
 `q_j = softmax(score_j / T_d)` over its 16 selector candidates, so re-tempering the recorded `q_j`
 gives any other temperature's proposal without drafter work: `q'_j ∝ q_j^(T_d/T')`. The chain
 accept op scores the grid `T' ∈ {0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25}` on every round:
