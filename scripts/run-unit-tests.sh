@@ -99,7 +99,7 @@ weight_filenames() {
         qwen3_8_27b_nvfp4_dflash_nvfp4_codebook.ninfer
       ;;
     NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS)
-      printf '%s\n' qwen3.8-flash-next-f3-fp8-nvfp4.ninfer
+      printf '%s\n' qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer
       ;;
     NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
       printf '%s\n' ngram_table.int8.bin

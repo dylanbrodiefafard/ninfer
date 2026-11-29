@@ -208,7 +208,7 @@ python3 -m pytest \
 ```
 
 `ninfer_qwen3_8_flash_next_engine_real_test` and `ninfer_qwen3_8_flash_next_program_parity_real_test`
-need `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS` (`qwen3.8-flash-next-f3-fp8-nvfp4.ninfer`) and
+need `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS` (`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer`) and
 `NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE` (`ngram_table.int8.bin`), and each load pins about 50 GB of
 host memory (start them with at least 70 GB free). The first runs one four-lane Engine: four
 concurrent greedy requests are compared with solo runs by the near-tie/logprob criterion, requests whose reservations exceed the shared QSA
