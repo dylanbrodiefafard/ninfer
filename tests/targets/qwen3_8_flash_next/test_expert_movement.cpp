@@ -1,11 +1,11 @@
-// Adaptive residency's executor (runtime/expert_movement.h) against a simulated device
-// (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md §17.6, test 2). The simulated device
-// keeps every stream as a FIFO of operations that run in a random interleaving, so copies, fences
-// and snapshots complete in random order: the CUDA movement stream, the R9700's x4 stream and its
-// execution stream, the service stream, and the fill and refill copy streams that read mapped
-// host records across boundaries. P and bank slots hold a record identity; RAM slots hold real
-// record bytes, which the executor checksums. Rounds between boundaries read records through the
-// tables (the service stream, settled at the boundary) and through host addresses (the fill and
+// Adaptive residency's executor (runtime/expert_offload/expert_movement.h) against a simulated
+// device (docs/maintainer/qwen3.8-flash-next-adaptive-residency.md §17.6, test 2). The simulated
+// device keeps every stream as a FIFO of operations that run in a random interleaving, so copies,
+// fences and snapshots complete in random order: the CUDA movement stream, the R9700's x4 stream
+// and its execution stream, the service stream, and the fill and refill copy streams that read
+// mapped host records across boundaries. P and bank slots hold a record identity; RAM slots hold
+// real record bytes, which the executor checksums. Rounds between boundaries read records through
+// the tables (the service stream, settled at the boundary) and through host addresses (the fill and
 // copy streams, unsettled), run R9700 rounds that read the bank table, queue mirror readbacks on
 // the x4 stream, and create and drop flex copies (demand admission, refill and KV reclaims), so a
 // commit meets records that hold a tail copy or a mirror. The device's commit applies the
@@ -29,9 +29,10 @@
 // covers the executor, not ExpertMovementCudaHip; the real-artifact adaptive-residency Engine
 // modes cover that.
 
-#include "runtime/expert_directory.h"
-#include "runtime/expert_helper_placement.h"
-#include "runtime/expert_movement.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_directory.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_movement.h"
 
 #include <algorithm>
 #include <array>

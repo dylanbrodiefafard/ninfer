@@ -1,8 +1,9 @@
-// Per-card round timing (runtime/round_timing.h): durations derived from synthetic device stamps
-// on each card's own clock, link bytes, invalid-round accounting, per-class aggregation and the
-// report line.
+// Per-card round timing (runtime/expert_offload/round_timing.h): durations derived from synthetic
+// device stamps on each card's own clock, link bytes, invalid-round accounting, per-class
+// aggregation and the report line.
 
-#include "runtime/round_timing.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/round_timing.h"
 
 #include <cmath>
 #include <cstdint>

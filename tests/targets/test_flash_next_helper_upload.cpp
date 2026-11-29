@@ -1,5 +1,5 @@
-#include "runtime/expert_helper_upload.h"
-#include "runtime/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_helper_upload.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +12,7 @@
 #include <vector>
 
 using namespace ninfer;
-using namespace ninfer::targets::qwen3_8_flash_next;
+using namespace ninfer::runtime::expert_offload;
 
 int main() {
     try {

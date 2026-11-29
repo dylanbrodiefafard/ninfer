@@ -1,11 +1,11 @@
-#include "runtime/round_timing.h"
+#include "runtime/expert_offload/round_timing.h"
 
 #include "ninfer/ops/moe_expert_record.h"
 
 #include <cstdio>
 #include <stdexcept>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 // Request row bytes: BF16 activation and the ten-entry I32 id and FP32 weight planes.
 constexpr double kRequestRowBytes =
@@ -216,4 +216,4 @@ void RoundTimingLedger::write_report(std::ostream& out) const {
     }
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

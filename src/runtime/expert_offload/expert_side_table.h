@@ -8,9 +8,9 @@
 // a pure function of its inputs, the residency snapshot at its start and this table. Pure host
 // code.
 
-#include "config.h"
+#include "runtime/expert_offload/round_geometry.h"
 #include "ninfer/ops/moe_helper_contract.h"
-#include "runtime/helper_round_split.h"
+#include "runtime/expert_offload/helper_round_split.h"
 
 #include <array>
 #include <cstdint>
@@ -18,17 +18,17 @@
 #include <span>
 #include <string_view>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
-// Shape classes of decode and verification rounds: rows in [1, kMaxLanes], packed columns per row
-// in [1, kDflashWidth] and the round's split. The class of a round is the RoundShape the round
-// timing ledger reports it under.
-inline constexpr std::int32_t kExpertSideClasses = kMaxLanes * kDflashWidth * 2;
+// Shape classes of decode and verification rounds: rows in [1, kExpertRoundMaxRows], packed columns
+// per row in [1, kExpertRoundMaxWidth] and the round's split. The class of a round is the
+// RoundShape the round timing ledger reports it under.
+inline constexpr std::int32_t kExpertSideClasses = kExpertRoundMaxRows * kExpertRoundMaxWidth * 2;
 
 // The table index of a round of `rows` rows of `width` columns under `split`:
-// ((split * kMaxLanes) + rows - 1) * kDflashWidth + width - 1, split being 0 for Whole and 1 for
-// Halves. Requires rows in [1, kMaxLanes] and width in [1, kDflashWidth]; std::invalid_argument
-// otherwise.
+// ((split * kExpertRoundMaxRows) + rows - 1) * kExpertRoundMaxWidth + width - 1, split being 0 for
+// Whole and 1 for Halves. Requires rows in [1, kExpertRoundMaxRows] and width in [1,
+// kExpertRoundMaxWidth]; std::invalid_argument otherwise.
 [[nodiscard]] std::int32_t expert_side_class(std::int32_t rows, std::int32_t width,
                                              HelperRoundSplit split);
 
@@ -70,10 +70,11 @@ static_assert(sizeof(ops::MoeMirrorSide) == sizeof(std::int32_t));
  *
  * Each entry sets the side of every class it matches; an omitted rows, width or split matches every
  * value of that field. Entries apply in file order, so a later entry overrides an earlier one
- * where they overlap, and a class no entry matches stays Primary. rows must be in [1, kMaxLanes],
- * width in [1, kDflashWidth] and split a boolean; any other member, value or type throws
- * std::invalid_argument naming the entry. The table is derived offline from the coefficients the
- * round timing reports (lanes-time's timing.json); the Program never derives it.
+ * where they overlap, and a class no entry matches stays Primary. rows must be in [1,
+ * kExpertRoundMaxRows], width in [1, kExpertRoundMaxWidth] and split a boolean; any other member,
+ * value or type throws std::invalid_argument naming the entry. The table is derived offline from
+ * the coefficients the round timing reports (lanes-time's timing.json); the Program never derives
+ * it.
  */
 [[nodiscard]] ExpertSideTable parse_expert_side_table(std::string_view json);
 
@@ -81,4 +82,4 @@ static_assert(sizeof(ops::MoeMirrorSide) == sizeof(std::int32_t));
 // one std::invalid_argument, both naming the path.
 [[nodiscard]] ExpertSideTable read_expert_side_table(const std::filesystem::path& path);
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

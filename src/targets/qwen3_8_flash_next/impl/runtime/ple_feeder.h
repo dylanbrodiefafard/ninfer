@@ -4,7 +4,7 @@
 
 #include "config.h"
 #include "ngram_table.h"
-#include "runtime/cuda_event.h"
+#include "core/cuda_event.h"
 
 #include "core/arena.h"
 #include "core/tensor.h"

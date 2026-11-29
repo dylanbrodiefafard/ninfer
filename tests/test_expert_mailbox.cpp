@@ -1,7 +1,7 @@
 #include "core/expert_mailbox.h"
 #include "expert_mailbox_word_fuzz.h"
 #include "ninfer/ops/moe_helper_contract.h"
-#include "runtime/expert_helper_device.h"
+#include "runtime/expert_offload/expert_helper_device.h"
 
 #include <cuda_runtime_api.h>
 
@@ -1039,7 +1039,7 @@ void prefill_round(bool inject_failure) {
 // Submit only three of six packets, reusing the first slot with the real grouped helper path.
 // Hold the third export until cancellation, but let its import and compute finish normally.
 void prefill_cancel_mid_round() {
-    using namespace ninfer::targets::qwen3_8_flash_next;
+    using namespace ninfer::runtime::expert_offload;
     constexpr std::uint32_t kCapacity = 64, kSubmitted = 3, kLast = kSubmitted - 1;
     constexpr auto kResultBytes = kCapacity * kExpertPrefillResultBytes;
     CudaStream cuda;

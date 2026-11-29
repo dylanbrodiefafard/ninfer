@@ -6,10 +6,10 @@
 // commit Op through ExpertResidency, CUDA-event fences on the streams that read mapped host
 // records, and the epoch snapshots. Compiled with the HIP expert helper.
 
-#include "runtime/cuda_event.h"
-#include "runtime/expert_helper.h"
-#include "runtime/expert_helper_set.h"
-#include "runtime/expert_movement.h"
+#include "core/cuda_event.h"
+#include "runtime/expert_offload/expert_helper.h"
+#include "runtime/expert_offload/expert_helper_set.h"
+#include "runtime/expert_offload/expert_movement.h"
 
 #include "core/arena.h"
 #include "core/hip_device.h"
@@ -24,7 +24,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 class ExpertResidency;
 
@@ -95,4 +95,4 @@ private:
     PinnedHostBuffer slots_snapshot_;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

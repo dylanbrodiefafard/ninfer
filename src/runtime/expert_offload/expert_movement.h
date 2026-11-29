@@ -8,10 +8,10 @@
 // ExpertMovementDevice (ExpertMovementCudaHip in a Program). Helper Programs with adaptive
 // residency only; compiled with the HIP expert helper.
 
-#include "runtime/expert_directory.h"
-#include "runtime/expert_movement_policy.h"
-#include "runtime/expert_route_profile.h"
-#include "runtime/round_timing.h"
+#include "runtime/expert_offload/expert_directory.h"
+#include "runtime/expert_offload/expert_movement_policy.h"
+#include "runtime/expert_offload/expert_route_profile.h"
+#include "runtime/expert_offload/round_timing.h"
 
 #include <cuda_runtime_api.h> // cudaStream_t
 
@@ -24,7 +24,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 // The copy edges of §17.3, in ExpertMovementStats order. No edge copies between the cards.
 enum class ExpertMoveEdge : std::uint8_t { PrimaryToRam, RamToPrimary, HelperToRam, RamToHelper };
@@ -204,4 +204,4 @@ private:
     ExpertMovementStats stats_;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

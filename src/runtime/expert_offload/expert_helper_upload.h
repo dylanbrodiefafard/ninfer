@@ -9,7 +9,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 struct ExpertHelperUploadStats {
     std::size_t bytes = 0, records = 0;
     // Wall time from the uploader's construction to the end of finish(): the whole record pass
@@ -87,4 +87,4 @@ private:
     bool poisoned_     = false;
     std::chrono::steady_clock::time_point started_;
 };
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

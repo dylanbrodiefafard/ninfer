@@ -1,6 +1,6 @@
-#include "runtime/expert_movement.h"
+#include "runtime/expert_offload/expert_movement.h"
 
-#include "runtime/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
 
 #include <algorithm>
 #include <cstring>
@@ -9,7 +9,7 @@
 #include <string>
 #include <utility>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 
 static_assert(kExpertCodecs == 2, "ExpertMovementEpoch holds the RAM lookups of two codecs");
@@ -504,4 +504,4 @@ bool ExpertMovement::service(cudaStream_t stream) {
            (params.x4_starts > 0 && !x4_queue_.empty());
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

@@ -25,7 +25,8 @@
 #include "core/expert_helper_pci.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "core/hip_device.h"
-#    include "runtime/expert_helper.h"
+#    include "runtime/expert_offload_names.h"
+#    include "runtime/expert_offload/expert_helper.h"
 #endif
 #include "load/binder.h"
 #include "runtime/program.h"
@@ -2573,7 +2574,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     auto* count            = static_cast<std::int32_t*>(cache.cache().frequency.counts.data) + code;
     const std::int32_t hot = fn::kMirrorAdmitCount;
     CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
-    cache.note_decode_round(kReclaimLanes);
+    cache.note_decode_round(fn::flex_tail_weight(kReclaimLanes));
     require(program.service_expert_refill(true).has_value(), "live count must start a refill");
     require(gate_and_slots(1, 1) && read_entry(expert) == 1,
             "reservation must count exactly but remain unpublished");
@@ -2593,7 +2594,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
         require(read_entry(expert) == 1 && activity()[ninfer::ops::kMoeMirrorSlots] == 0,
                 "a forced-join case must start without a resident mirror");
         CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
-        cache.note_decode_round(kReclaimLanes);
+        cache.note_decode_round(fn::flex_tail_weight(kReclaimLanes));
         require(program.service_expert_refill(true).has_value(), "the reservation must start");
         if (start_helper_leg) {
             device.synchronize_all();

@@ -1,11 +1,11 @@
-#include "runtime/expert_directory.h"
+#include "runtime/expert_offload/expert_directory.h"
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 
 using ops::MoeExpertCodec;
@@ -236,4 +236,4 @@ void ExpertDirectory::validate() const {
     }
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

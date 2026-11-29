@@ -2,7 +2,10 @@
 
 Design and qualification notes for the optional Flash-Next expert helper. See the
 [target plan](qwen3.8-flash-next-plan.md) for the implementation status and §11 for the current
-placement, load and mirror contracts.
+placement, load and mirror contracts. The helper set, its rounds, residency, slot directories,
+movement and round timing live in the target-neutral `src/runtime/expert_offload`; Flash-Next
+supplies its model view and compiled routing counts, its warm flex ranking and the per-round
+refill weight (`flex_value.h`), and its KV-extent lending (`kv_extents.h`).
 
 ## 1. Selected design and evidence
 
@@ -97,7 +100,7 @@ reads sysfs only and runs in host admission (`targets::validate_expert_helper_op
 preflight and `Package::validate_options`), before the model load or any device state; with one
 address it never runs. The Engine hands the resolved assignment to Program through
 `ProgramOptions::expert_helper_roles`. Program owns its helpers through `ExpertHelperSet`
-(`runtime/expert_helper_set.h`): it constructs them one after the other, hot first, each with its
+(`src/runtime/expert_offload/expert_helper_set.h`): it constructs them one after the other, hot first, each with its
 role, and around every construction and placement step of one helper samples the other helper's free
 VRAM. On a shared device (the test mode below) each drop is the stepping instance's allocation and
 is charged to the other as foreign use, which its measured use and bank budget exclude; on distinct
@@ -1137,7 +1140,7 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   It writes that set (`ExpertRoundPanels::routed_local`), which `moe_experts_local_partial` reads,
   so a mirrored route runs on the 5090 from the slot copy and is absent from the mailbox request.
   The tables are read on the device, so captured graphs need no recapture.
-- **Mirrored-route side.** A startup-fixed table (`runtime/expert_side_table.h`) names, per round
+- **Mirrored-route side.** A startup-fixed table (`src/runtime/expert_offload/expert_side_table.h`) names, per round
   shape class (rows, packed columns per row, split; the classes the round-timing ledger reports),
   the card that runs a route whose record is resident on both cards: `ops::MoeMirrorSide::Primary`
   (the execution above, the default for every class) or `Owner` (side-table token `owner`),

@@ -7,7 +7,7 @@
 #include <optional>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 // Where a lookup's record sat at the end of its movement epoch (adaptive residency): a 5090 fixed
 // slot, a flex-slot copy of a helper record, a flex-slot copy of a host record, the helper bank,
@@ -69,4 +69,4 @@ struct ExpertRouteProfile {
 void write_expert_route_profile(const std::filesystem::path& directory, std::uint64_t sequence,
                                 const ExpertRouteProfile& profile, double uptime_s);
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

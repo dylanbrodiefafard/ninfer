@@ -1,12 +1,13 @@
-// The adaptive-residency policy (runtime/expert_movement_policy.h) against an independent naive
-// oracle and hand-computed cases: the prior's scale, volume decay (exact powers of two), the
-// startup fixed point (a placement ranked by the prior plans nothing), random placements and
-// rates and RAM flex-hit ratios whose plans must equal the oracle's exactly (queues, order and
-// gains) with busy records, guarded records and a closed gate, the per-codec RAM cost (a codec
-// whose RAM lookups a flex slot serves is not promoted over H, a swap that loses is not planned,
-// NVFP4 is), the decay of the flex/mapped totals, and parameter validation.
+// The adaptive-residency policy (runtime/expert_offload/expert_movement_policy.h) against an
+// independent naive oracle and hand-computed cases: the prior's scale, volume decay (exact powers
+// of two), the startup fixed point (a placement ranked by the prior plans nothing), random
+// placements and rates and RAM flex-hit ratios whose plans must equal the oracle's exactly (queues,
+// order and gains) with busy records, guarded records and a closed gate, the per-codec RAM cost (a
+// codec whose RAM lookups a flex slot serves is not promoted over H, a swap that loses is not
+// planned, NVFP4 is), the decay of the flex/mapped totals, and parameter validation.
 
-#include "runtime/expert_movement_policy.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_movement_policy.h"
 
 #include <algorithm>
 #include <array>

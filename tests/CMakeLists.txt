@@ -944,12 +944,14 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     LABELS "cuda;hip;slow" TIMEOUT 75)
 
   # Keep the placement oracle independent of both GPU runtimes.
-  set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)
+  set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/runtime/expert_offload)
   add_executable(ninfer_flash_next_helper_placement_test
     targets/test_flash_next_helper_placement.cpp
     ${helper_runtime_dir}/expert_helper_placement.cpp)
+  # The compiled routing counts the placement is checked on are Flash-Next's.
   target_include_directories(ninfer_flash_next_helper_placement_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/include ${helper_runtime_dir}/..)
+    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
   add_test(NAME ninfer_flash_next_helper_placement_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_placement_test>)
   set_tests_properties(ninfer_flash_next_helper_placement_test PROPERTIES LABELS cpu)
@@ -970,7 +972,6 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
       ${helper_runtime_dir}/expert_helper_upload.cpp
       ${helper_runtime_dir}/expert_helper_placement.cpp
     LIBRARIES ninfer_hip_core)
-  target_include_directories(ninfer_flash_next_helper_upload_test PRIVATE ${helper_runtime_dir}/..)
   set_target_properties(ninfer_flash_next_helper_upload_test PROPERTIES LINKER_LANGUAGE CXX)
   set_tests_properties(ninfer_flash_next_helper_upload_test PROPERTIES LABELS hip TIMEOUT 90)
 

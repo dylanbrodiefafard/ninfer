@@ -1,16 +1,18 @@
 #pragma once
 
-#include "runtime/flex_value.h"
+// Routed-expert residency of the MoE record codecs (designed with Flash-Next,
+// docs/maintainer/qwen3.8-flash-next-plan.md, "Expert residency design"): the routed-expert
+// records the 5090 reads from device-mapped pinned host memory (every record, or only the tail
+// with an expert helper), a VRAM slot cache of two record size classes, and the device tables that
+// ops::moe_expert_cache_admit/commit and ops::moe_experts read. Replacement runs on the device
+// inside those Ops; this file owns the storage, its sizing and the initial state. Target policy
+// enters as values: the warm flex assignments a target ranks (WarmFlexRecord) and the refill
+// primary weight it supplies per settled round.
 
-// Qwen3.8-Flash-Next routed-expert residency (docs/maintainer/qwen3.8-flash-next-plan.md, "Expert
-// residency design"): the routed-expert records the 5090 reads from device-mapped pinned host
-// memory (every record, or only the tail with an expert helper), a VRAM slot cache of two record
-// size classes, and the device tables that ops::moe_expert_cache_admit/commit and ops::moe_experts
-// read. Replacement runs on the device inside those Ops; this file owns the storage, its sizing
-// and the initial state.
-
-#include "runtime/cuda_event.h"
-#include "runtime/expert_directory.h"
+#include "core/cuda_event.h"
+#include "runtime/expert_offload/flex_record.h"
+#include "runtime/expert_offload/round_geometry.h"
+#include "runtime/expert_offload/expert_directory.h"
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -26,9 +28,9 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
-inline constexpr std::int32_t kExpertLayers  = 48;
+inline constexpr std::int32_t kExpertLayers  = kExpertOffloadLayers;
 inline constexpr std::int32_t kRoutedExperts = ops::kMoeExperts;
 
 // Bytes of one pinned host chunk of the production store: 13 chunks for the 50.3 GB store.
@@ -174,9 +176,13 @@ class ExpertHelper;
 //                     adopts it; it is null exactly when the tiers are empty.
 //   mirror_domain     U32 [L,16] bitsets: helper F3 records that flex slots may hold as mirrors.
 //                     The store keeps none of them (address 0 with the codec tag).
-//   warm_flex         assignments from plan_warm_flex. The caller has filled the mirror slots;
+//   warm_flex         the target's ranked warm flex assignments (Flash-Next: plan_warm_flex). The
+//                     caller has filled the mirror slots;
 //                     residency fills the tail slots from the store and publishes both.
-//   warm_rows         startup request width used to seed the refill weight until a round settles.
+//   warm_primary_weight the refill's primary weight (ops::MoeRefillMirrors) until a round
+//                     settles: the target's value of a primary-resident record use against a
+//                     mirror's at the startup request width, in [1,
+//                     ops::kMoeCacheMaxPrimaryWeight].
 //   helper            the immutable source bank and readback staging of live mirror refills,
 //                     null without a helper (then refill never places a mirror); it outlives
 //                     residency.
@@ -193,8 +199,9 @@ struct ExpertTiers {
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags>* pinned_pools = nullptr;
     std::span<const std::uint32_t> mirror_domain{};
     std::span<const WarmFlexRecord> warm_flex{};
-    ExpertHelper* helper   = nullptr;
-    std::int32_t warm_rows = 1;
+    ExpertHelper* helper = nullptr;
+    // 0 (unset) is rejected: the weight is target policy and has no neutral default.
+    std::int32_t warm_primary_weight = 0;
     std::span<const std::uint64_t> bank_addresses{};
     // Adaptive residency's empty RAM slots, by codec tag (ExpertSlot with address and host
     // address, no record); empty for a static placement.
@@ -255,7 +262,8 @@ inline constexpr std::int32_t kMirrorAdmitCount = 2;
  * master. Only warm start and refill place them; refill replacement, KV reclaims and demand
  * admission remove them. Refill replaces either class by weighted value. Admits never take the
  * slot of a mirror their call routes; hits do not raise a mirror's reference counter. Demand uses
- * the same weighted comparison against a mirror victim, with the round's request rows.
+ * the same weighted comparison against a mirror victim, with the primary weight the target gives
+ * for the round's request rows.
  * A layer's partition reads its local set, P union T union its
  * resident mirrors; until the layer's local partial only its own admit changes that set, adding
  * tail records and removing unrouted mirrors, so the routed part stays exact.
@@ -350,8 +358,10 @@ public:
     [[nodiscard]] RefillService service_refill(cudaStream_t stream, cudaStream_t copy_stream,
                                                bool allow);
     void join_refill(cudaStream_t stream);
-    // At a settled decode/verification boundary, use the latest round's width for refill.
-    void note_decode_round(std::int32_t rows);
+    // At a settled decode/verification boundary: the target's primary weight for the latest
+    // round's request rows, in [1, ops::kMoeCacheMaxPrimaryWeight], weights the next refills.
+    // std::invalid_argument outside that range.
+    void note_decode_round(std::int32_t primary_weight);
     // KvExpertExtents reports the cache-held slots after each reclaim or return on the compute
     // stream, which orders any write of the placement gate before the next round.
     void set_flex_held(std::int32_t held_slots, cudaStream_t stream);
@@ -449,7 +459,7 @@ private:
     std::int32_t warm_mirrors_          = 0;
     std::vector<std::uint32_t> mirror_bits_;     // host copy of the mirror domain, empty without
     bool mirrors_enabled_               = false; // the mirror domain has a record
-    std::int32_t refill_primary_weight_ = flex_tail_weight(1);
+    std::int32_t refill_primary_weight_ = 1;
     bool placement_open_ = false; // a mirror source and held flex, as last written to the device
     bool populated_      = false;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> slots_;
@@ -510,4 +520,4 @@ private:
     std::optional<CudaStream> mirror_copy_stream_;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

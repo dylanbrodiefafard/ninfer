@@ -1,4 +1,4 @@
-#include "runtime/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
 
 #include <algorithm>
 #include <cstring>
@@ -8,7 +8,7 @@
 #include <string>
 #include <utility>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 constexpr std::size_t kEntries = 48 * 512;
 
@@ -328,4 +328,4 @@ std::uint64_t expert_record_checksum(std::span<const std::byte> bytes) {
     }
     return sum;
 }
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

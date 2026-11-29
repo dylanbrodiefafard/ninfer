@@ -7,14 +7,16 @@
 #include "config.h"
 #include "load/binder.h"
 #include "ngram_table.h"
-#include "runtime/expert_movement_policy.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_movement_policy.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_movement.h"
+#    include "runtime/expert_offload/expert_movement.h"
 #endif
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload/expert_residency.h"
 #include "runtime/forward.h"
-#include "runtime/round_timing.h"
+#include "runtime/expert_offload/round_timing.h"
 #include "runtime/flex_demand.h"
+#include "runtime/flex_value.h"
 #include "runtime/kv_extents.h"
 #include "runtime/ple_feeder.h"
 #include "runtime/dflash.h"
@@ -24,7 +26,7 @@
 
 #include "core/device.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_helper_set.h"
+#    include "runtime/expert_offload/expert_helper_set.h"
 #endif
 
 #include <cuda_runtime.h> // cudaStream_t

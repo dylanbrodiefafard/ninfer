@@ -2,7 +2,7 @@
 
 #include "model_view.h"
 #include "runtime/state.h"
-#include "runtime/cuda_event.h"
+#include "core/cuda_event.h"
 
 #include "core/arena.h"
 #include "ninfer/ops/sampling.h"

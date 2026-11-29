@@ -1,4 +1,5 @@
-#include "runtime/expert_route_profile.h"
+#include "runtime/expert_offload/expert_route_profile.h"
+#include "runtime/expert_offload/round_geometry.h"
 
 #include <array>
 #include <cerrno>
@@ -17,11 +18,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 namespace {
 
-constexpr std::size_t kLayers  = 48;
+constexpr auto kLayers         = static_cast<std::size_t>(kExpertOffloadLayers);
 constexpr std::size_t kExperts = 512;
 
 // Writes `bytes` to a new file at `path` and fsyncs it, so a rename that publishes the file
@@ -180,4 +181,4 @@ void write_expert_route_profile(const std::filesystem::path& directory, std::uin
               << "% miss MB/round=" << mb_per_round << " rounds=" << profile.rounds << '\n';
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

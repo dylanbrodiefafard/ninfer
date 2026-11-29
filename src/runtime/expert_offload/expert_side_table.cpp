@@ -1,4 +1,4 @@
-#include "runtime/expert_side_table.h"
+#include "runtime/expert_offload/expert_side_table.h"
 
 #include <nlohmann/json.hpp>
 
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 
 constexpr std::string_view kFormat = "flash-next-expert-sides";
@@ -46,13 +46,13 @@ ops::MoeMirrorSide parse_side(const nlohmann::json& entry, std::size_t index) {
 } // namespace
 
 std::int32_t expert_side_class(std::int32_t rows, std::int32_t width, HelperRoundSplit split) {
-    if (rows < 1 || rows > kMaxLanes || width < 1 || width > kDflashWidth) {
+    if (rows < 1 || rows > kExpertRoundMaxRows || width < 1 || width > kExpertRoundMaxWidth) {
         throw std::invalid_argument("expert side class: rows must be in [1, " +
-                                    std::to_string(kMaxLanes) + "] and width in [1, " +
-                                    std::to_string(kDflashWidth) + "]");
+                                    std::to_string(kExpertRoundMaxRows) + "] and width in [1, " +
+                                    std::to_string(kExpertRoundMaxWidth) + "]");
     }
     const std::int32_t halves = split == HelperRoundSplit::Halves ? 1 : 0;
-    return (halves * kMaxLanes + rows - 1) * kDflashWidth + width - 1;
+    return (halves * kExpertRoundMaxRows + rows - 1) * kExpertRoundMaxWidth + width - 1;
 }
 
 std::int32_t ExpertSideTable::helper_classes() const noexcept {
@@ -90,8 +90,10 @@ ExpertSideTable parse_expert_side_table(std::string_view json) {
                 reject(message);
             }
         }
-        const std::optional<std::int32_t> rows  = bounded(entry, "rows", index, 1, kMaxLanes);
-        const std::optional<std::int32_t> width = bounded(entry, "width", index, 1, kDflashWidth);
+        const std::optional<std::int32_t> rows =
+            bounded(entry, "rows", index, 1, kExpertRoundMaxRows);
+        const std::optional<std::int32_t> width =
+            bounded(entry, "width", index, 1, kExpertRoundMaxWidth);
         std::optional<HelperRoundSplit> split;
         if (const auto found = entry.find("split"); found != entry.end()) {
             if (!found->is_boolean()) { reject(at + ".split must be a boolean"); }
@@ -100,9 +102,9 @@ ExpertSideTable parse_expert_side_table(std::string_view json) {
         const ops::MoeMirrorSide side = parse_side(entry, index);
         for (const HelperRoundSplit s : {HelperRoundSplit::Whole, HelperRoundSplit::Halves}) {
             if (split && *split != s) { continue; }
-            for (std::int32_t r = 1; r <= kMaxLanes; ++r) {
+            for (std::int32_t r = 1; r <= kExpertRoundMaxRows; ++r) {
                 if (rows && *rows != r) { continue; }
-                for (std::int32_t w = 1; w <= kDflashWidth; ++w) {
+                for (std::int32_t w = 1; w <= kExpertRoundMaxWidth; ++w) {
                     if (width && *width != w) { continue; }
                     table.set(r, w, s, side);
                 }
@@ -124,4 +126,4 @@ ExpertSideTable read_expert_side_table(const std::filesystem::path& path) {
     }
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

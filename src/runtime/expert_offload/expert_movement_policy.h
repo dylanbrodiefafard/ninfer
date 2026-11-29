@@ -9,14 +9,14 @@
 // (ExpertMovement) feeds it epoch counts and runs what it plans.
 // tools/parity/qwen3_8_flash_next/movement_replay.py restates the same rules offline.
 
-#include "runtime/expert_directory.h"
+#include "runtime/expert_offload/expert_directory.h"
 
 #include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 // Startup parameters (ProgramOptions::expert_movement). Lookups are decode/verification
 // routed-set lookups (one per record per layer call), the unit of decode_route_counts.
@@ -154,4 +154,4 @@ private:
     double volume_ = 0.0;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

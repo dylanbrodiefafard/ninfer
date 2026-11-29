@@ -1,7 +1,7 @@
-#include "runtime/expert_helper_upload.h"
+#include "runtime/expert_offload/expert_helper_upload.h"
 
 #include "core/expert_mailbox.h"
-#include "runtime/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 ExpertHelperUploader::ExpertHelperUploader(HipBuffer& destination, const HipStream& stream,
                                            std::size_t records, std::span<std::byte> source,
                                            std::size_t fences)
@@ -119,4 +119,4 @@ ExpertHelperUploadStats ExpertHelperUploader::finish() {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
     return stats;
 }
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

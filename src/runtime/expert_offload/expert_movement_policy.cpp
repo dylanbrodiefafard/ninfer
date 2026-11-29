@@ -1,4 +1,4 @@
-#include "runtime/expert_movement_policy.h"
+#include "runtime/expert_offload/expert_movement_policy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <tuple>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 
 constexpr std::size_t index_of(ExpertLocation location) {
@@ -199,4 +199,4 @@ ExpertMovementPlan ExpertMovementPolicy::plan(const ExpertDirectory& directory,
     return result;
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

@@ -6,7 +6,8 @@
 // their pages. A record is a copy of an immutable host record, so taking an extent back only
 // evicts.
 
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_residency.h"
 
 #include "core/paged_kv_cache.h"
 #include "ninfer/ops/qsa.h"

@@ -19,7 +19,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 // A moved record failed an integrity or pre-state check on the device or in a copy: execution
 // cannot continue with the residency the host believes.
@@ -144,4 +144,4 @@ private:
     std::vector<bool> busy_;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

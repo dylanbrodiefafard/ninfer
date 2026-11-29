@@ -1,15 +1,14 @@
-#include "runtime/expert_helper.h"
+#include "runtime/expert_offload/expert_helper.h"
 
-#include "config.h"
 #include "core/arena.h"
 #include "core/device.h"
-#include "load/binder.h"
 #include "ninfer/ops/moe_helper_contract.h"
 #include "ninfer/ops/moe_route.h"
-#include "runtime/expert_helper_device.h"
-#include "runtime/expert_helper_profile.h"
-#include "runtime/expert_helper_upload.h"
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload/expert_helper_device.h"
+#include "runtime/expert_offload/expert_helper_upload.h"
+#include "runtime/expert_offload/expert_model.h"
+#include "runtime/expert_offload/expert_residency.h"
+#include "runtime/expert_offload/round_geometry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -20,15 +19,24 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// A helper banks records of every mailbox layer: the view must describe all of them.
+void check_model(const ExpertOffloadModel& model) {
+    constexpr auto records = static_cast<std::size_t>(kExpertOffloadLayers) * 512;
+    if (model.layers.size() != kExpertOffloadLayers || model.codecs.size() != records) {
+        throw std::invalid_argument("expert helper needs the records of all 48 expert layers");
+    }
+}
 
 // The reserve for the helper's non-record device memory is the use measured after graph setup,
 // kernel warm-up and the mapped prefill-response warm-up (Impl::measured_use_bytes), plus the
@@ -39,7 +47,7 @@ std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 // The first service rounds report any further device use (Impl::report_service_memory).
 constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
 constexpr std::size_t kHelperUploadDeviceBytes =
-    ExpertHelperUploader::device_bytes(static_cast<std::size_t>(kLayers) * 512);
+    ExpertHelperUploader::device_bytes(static_cast<std::size_t>(kExpertOffloadLayers) * 512);
 // The bank is one allocation of at most the device's total VRAM less this many bytes. On the R9700
 // (34,208,743,424 bytes, ROCm 7.1) one hipMalloc above about total - 700 MB fails although that
 // much is free: the largest that succeeded varied between runs from 33.48 to 33.52 GB, and 33.55 GB
@@ -59,7 +67,7 @@ constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
 constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
 
 // I32 entries of a pipelined half's per-row inputs (lanes, valid columns, PLE snapshot slots).
-constexpr std::size_t kHalfRowEntries = kMaxLanes;
+constexpr std::size_t kHalfRowEntries = kExpertRoundMaxRows;
 
 // One ring's ExpertRoundPanels for `capacity` packet columns, in allocation order; `split` adds
 // the pipelined halves' write scales and round inputs. Only the primary ring owns a local
@@ -321,7 +329,7 @@ struct ExpertHelper::Impl {
         }
     }
 
-    Impl(const LoadedModel& model, std::string_view pci, ExpertHelperRole helper_role,
+    Impl(const ExpertOffloadModel& model, std::string_view pci, ExpertHelperRole helper_role,
          std::int32_t lane_count, std::int32_t width, std::uint32_t prefill_tokens,
          HelperPipeline round_pipeline, const ExpertSideTable& sides,
          ExpertResidencyMode residency_mode, void* cuda_stream)
@@ -406,14 +414,14 @@ struct ExpertHelper::Impl {
 
         // Graphs capture the stable address and scale tables, not their contents. They cannot
         // execute until the bank's records and metadata are uploaded.
-        constexpr std::size_t entries = kLayers * 512;
+        constexpr std::size_t entries = kExpertOffloadLayers * 512;
         table.emplace(entries * sizeof(std::uint64_t));
         scales.emplace(entries * 3 * sizeof(float));
-        std::array<ExpertHelperBank, kLayers> banks{};
+        std::array<ExpertHelperBank, kExpertOffloadLayers> banks{};
         for (std::size_t l = 0; l < banks.size(); ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(table->data()) + l * 512,
                         .matrix_scales = static_cast<const float*>(scales->data()) + l * 512 * 3,
-                        .f3_books      = model.view().layers[l].experts.f3_books};
+                        .f3_books      = model.layers[l].f3_books};
         }
         execution = std::make_unique<ExpertHelperExecution>(
             mailbox.hip_view(ExpertDecodeRing::Primary),
@@ -519,7 +527,7 @@ struct ExpertHelper::Impl {
                          : "");
     }
 
-    void place(const LoadedModel& model, const ExpertHelperPlacement& placement,
+    void place(const ExpertOffloadModel& model, const ExpertHelperPlacement& placement,
                std::size_t primary_flex_slots, std::size_t registration_reserve,
                std::span<std::byte> upload_source, std::size_t upload_fences) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
@@ -538,7 +546,7 @@ struct ExpertHelper::Impl {
         device.bind();
         const auto max_t             = ExpertHelper::round_capacity(lanes, round_width);
         const auto prefill_tokens    = cuda.prefill_tokens;
-        const auto codecs            = model.expert_records().codecs();
+        const auto codecs            = model.codecs;
         registration_reserve_bytes   = registration_reserve;
         const std::size_t bank_bytes = codec_bytes[0] + codec_bytes[1];
         try {
@@ -575,9 +583,8 @@ struct ExpertHelper::Impl {
         uploader = std::make_unique<ExpertHelperUploader>(
             bank, stream, static_cast<std::size_t>(owned), upload_source, upload_fences);
         std::vector<float> matrix_scales(48 * 512 * 3);
-        for (std::size_t l = 0; l < kLayers; ++l) {
-            const auto& source = model.view().layers[l].experts;
-            CUDA_CHECK(cudaMemcpy(matrix_scales.data() + l * 512 * 3, source.matrix_scales.data,
+        for (std::size_t l = 0; l < kExpertOffloadLayers; ++l) {
+            CUDA_CHECK(cudaMemcpy(matrix_scales.data() + l * 512 * 3, model.layers[l].matrix_scales,
                                   512 * 3 * sizeof(float), cudaMemcpyDeviceToHost));
         }
         // Metadata is small, exact and kept alive through stream completion, including unwinds.
@@ -650,13 +657,15 @@ struct ExpertHelper::Impl {
     }
 };
 
-ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, ExpertHelperRole role,
-                           std::int32_t lanes, std::int32_t round_width,
+ExpertHelper::ExpertHelper(const ExpertOffloadModel& model, std::string_view pci,
+                           ExpertHelperRole role, std::int32_t lanes, std::int32_t round_width,
                            std::uint32_t prefill_tokens, HelperPipeline pipeline,
                            const ExpertSideTable& sides, ExpertResidencyMode residency,
-                           void* cuda_stream)
-    : impl_(std::make_unique<Impl>(model, pci, role, lanes, round_width, prefill_tokens, pipeline,
-                                   sides, residency, cuda_stream)) {}
+                           void* cuda_stream) {
+    check_model(model);
+    impl_ = std::make_unique<Impl>(model, pci, role, lanes, round_width, prefill_tokens, pipeline,
+                                   sides, residency, cuda_stream);
+}
 
 ExpertHelperRole ExpertHelper::role() const noexcept { return impl_->role; }
 
@@ -684,9 +693,10 @@ void ExpertHelper::add_registration_use(std::size_t bytes) noexcept {
 
 void ExpertHelper::add_foreign_use(std::size_t bytes) noexcept { impl_->foreign_bytes += bytes; }
 
-void ExpertHelper::place(const LoadedModel& model, const ExpertHelperPlacement& placement,
+void ExpertHelper::place(const ExpertOffloadModel& model, const ExpertHelperPlacement& placement,
                          std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                          std::span<std::byte> upload_source, std::size_t upload_fences) {
+    check_model(model);
     impl_->place(model, placement, primary_flex_slots, registration_reserve_bytes, upload_source,
                  upload_fences);
 }
@@ -708,7 +718,8 @@ bool ExpertHelper::settle_for_teardown() noexcept {
 }
 
 std::uint32_t ExpertHelper::round_capacity(std::int32_t lanes, std::int32_t round_width) {
-    if (lanes < 1 || lanes > kMaxLanes || round_width < 1 || round_width > kDflashWidth) {
+    if (lanes < 1 || lanes > kExpertRoundMaxRows || round_width < 1 ||
+        round_width > kExpertRoundMaxWidth) {
         throw std::invalid_argument("expert helper lanes must be in [1,12] and round width in "
                                     "[1,8]");
     }
@@ -1172,4 +1183,4 @@ void ExpertHelper::cancel_and_drain() noexcept {
     impl_->mailbox.cancel_and_drain();
     if (impl_->execution && impl_->mailbox.drained()) { impl_->execution->retire_joined_round(); }
 }
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

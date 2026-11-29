@@ -13,7 +13,7 @@
 #include <ostream>
 #include <tuple>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 // The shape class of a round: its rows, packed columns per row and whether its helper exchange
 // was split over both rings (always false without a helper).
@@ -147,4 +147,4 @@ private:
     std::map<RoundShape, Totals> classes_;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

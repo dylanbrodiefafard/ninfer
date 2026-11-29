@@ -1,10 +1,12 @@
-// The startup side table of mirrored routes (runtime/expert_side_table.h): the class index is a
-// bijection onto the device image the Forward indexes, every class decision a table makes (the
-// default, the gate's split table and file-order overrides) is the expected side in both the
-// accessor and the device word, and the file grammar rejects malformed input. The partition's use
-// of the word is checked against its oracle on the GPU (tests/ops/test_moe_expert_partition.cpp).
+// The startup side table of mirrored routes (runtime/expert_offload/expert_side_table.h): the class
+// index is a bijection onto the device image the Forward indexes, every class decision a table
+// makes (the default, the gate's split table and file-order overrides) is the expected side in both
+// the accessor and the device word, and the file grammar rejects malformed input. The partition's
+// use of the word is checked against its oracle on the GPU
+// (tests/ops/test_moe_expert_partition.cpp).
 
-#include "runtime/expert_side_table.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_side_table.h"
 
 #include <cstdint>
 #include <initializer_list>

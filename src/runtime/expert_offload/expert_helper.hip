@@ -1,4 +1,4 @@
-#include "runtime/expert_helper_device.h"
+#include "runtime/expert_offload/expert_helper_device.h"
 
 #include "ninfer/ops/moe_helper_experts.h"
 
@@ -12,7 +12,7 @@
 #include <string>
 #include <utility>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 std::string_view expert_helper_toolchain() noexcept { return __clang_version__; }
 
 namespace {
@@ -401,4 +401,4 @@ void ExpertHelperExecution::join() {
         impl_->pending = false;
     }
 }
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

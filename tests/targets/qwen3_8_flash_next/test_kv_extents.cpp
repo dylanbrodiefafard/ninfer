@@ -10,7 +10,9 @@
 // tail). The helper-mirrors real test exercises bank refills.
 
 #include "pinned_pools.h"
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/flex_value.h"
+#include "runtime/expert_offload/expert_residency.h"
 #include "runtime/kv_extents.h"
 #include "runtime/state.h"
 #include "runtime/engine/idle_lane_policy.h"
@@ -162,7 +164,8 @@ void test_state_machine() {
     std::iota(counts.rbegin(), counts.rend(), 1); // expert e has count 512 - e
     fn::ExpertSlotPlan plan;
     plan.slots = {0, kFixed};
-    fn::ExpertResidency residency(store, plan, extents.flex_addresses(), counts, device.stream);
+    fn::ExpertResidency residency(store, plan, extents.flex_addresses(), counts, device.stream,
+                                  {.warm_primary_weight = fn::flex_tail_weight(1)});
     const std::span<const std::uint64_t> host = store.device_addresses();
 
     // Warm model: slot N - 1 - rank holds expert rank (the hottest), N = kFixed + flex.
@@ -273,7 +276,8 @@ void test_idle_reclaim_refill() {
     }
     fn::ExpertSlotPlan plan;
     plan.slots = {0, 4};
-    fn::ExpertResidency cache(store, plan, extents.flex_addresses(), {}, device.stream);
+    fn::ExpertResidency cache(store, plan, extents.flex_addresses(), {}, device.stream,
+                              {.warm_primary_weight = fn::flex_tail_weight(1)});
     std::vector<std::int32_t> frequency(fn::kRoutedExperts);
     std::iota(frequency.rbegin(), frequency.rend(), 1);
     CUDA_CHECK(cudaMemcpyAsync(cache.cache().frequency.counts.data, frequency.data(),
@@ -384,8 +388,9 @@ void test_borrow_restarts_refill() {
         static_cast<std::size_t>(ops::moe_expert_record_bytes(ops::MoeExpertCodec::F3G32)));
     auto pools = fn::filled_pinned_pools(plan, codecs, primary_slots,
                                          [&](std::size_t) { return std::span(pinned_record); });
-    fn::ExpertResidency cache(store, plan, extents.flex_addresses(), {}, device.stream,
-                              {primary_slots, eligibility, &pools});
+    fn::ExpertResidency cache(
+        store, plan, extents.flex_addresses(), {}, device.stream,
+        {primary_slots, eligibility, &pools, {}, {}, nullptr, fn::flex_tail_weight(1)});
     std::array<std::int32_t, ops::kMoeTopK> ids{};
     std::iota(ids.begin(), ids.end(), 0);
     ninfer::DeviceBuffer routes_storage(sizeof(ids));
@@ -463,8 +468,9 @@ void test_pinned_extents() {
     const auto fixed_base = reinterpret_cast<std::uint64_t>(pools[1].p);
     const auto warm =
         fn::plan_warm_flex(eligibility, {}, calibration, extents.flex_addresses().size(), 1);
-    fn::ExpertResidency cache(store, plan, extents.flex_addresses(), calibration, device.stream,
-                              {primary_slots, eligibility, &pools, {}, warm});
+    fn::ExpertResidency cache(
+        store, plan, extents.flex_addresses(), calibration, device.stream,
+        {primary_slots, eligibility, &pools, {}, warm, nullptr, fn::flex_tail_weight(1)});
     const std::span<const std::uint64_t> host = store.device_addresses();
     const auto total                          = static_cast<std::size_t>(cache.flex_slots());
     const auto owners                         = [&] {
@@ -608,7 +614,8 @@ void test_mirror_extents() {
         CUDA_CHECK(cudaMemcpy(slot, record.data(), record.size(), cudaMemcpyHostToDevice));
     }
     fn::ExpertResidency cache(store, plan, flex_addresses, calibration, device.stream,
-                              {primary_slots, eligibility, &pools, mirror_domain, warm_plan});
+                              {primary_slots, eligibility, &pools, mirror_domain, warm_plan,
+                               nullptr, fn::flex_tail_weight(1)});
     extents.report_held(cache);
     const std::int32_t slots = extents.slots_per_extent();
     const std::int32_t flex  = cache.flex_slots();
@@ -740,7 +747,7 @@ void test_mirror_extents() {
                                         ops::MoeCacheAdmission::EveryMiss, device.stream, nullptr,
                                         &mask, nullptr, &counted);
             ops::moe_expert_cache_commit(table, fills, 0, device.stream);
-            cache.note_decode_round(2);
+            cache.note_decode_round(fn::flex_tail_weight(2));
         }
     };
     counted_rounds();

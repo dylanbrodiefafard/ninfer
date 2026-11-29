@@ -1,14 +1,15 @@
-// The residency directory (runtime/expert_directory.h) against an independent placement model:
-// random two-layer placements over P, H and RAM with slack RAM slots run many random exchanges
-// (P <-> RAM, H <-> RAM and the staged P <-> H) as the executor drives them, one primitive step at
-// a time in a random interleaving of up to four exchanges in flight. After every step the test
-// checks the directory's validate(), each record's slot against the model, the busy marks, the
-// derived bitsets and table entries against values computed from the model alone, and every commit
-// entry's pre- and post-state words. It also checks that a commit with a stale pre-state, a second
-// reservation of a busy slot and a release of an idle slot are refused, and that construction
-// rejects a record with no slot or with two.
+// The residency directory (runtime/expert_offload/expert_directory.h) against an independent
+// placement model: random two-layer placements over P, H and RAM with slack RAM slots run many
+// random exchanges (P <-> RAM, H <-> RAM and the staged P <-> H) as the executor drives them, one
+// primitive step at a time in a random interleaving of up to four exchanges in flight. After every
+// step the test checks the directory's validate(), each record's slot against the model, the busy
+// marks, the derived bitsets and table entries against values computed from the model alone, and
+// every commit entry's pre- and post-state words. It also checks that a commit with a stale
+// pre-state, a second reservation of a busy slot and a release of an idle slot are refused, and
+// that construction rejects a record with no slot or with two.
 
-#include "runtime/expert_directory.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_directory.h"
 
 #include <algorithm>
 #include <array>

@@ -7,8 +7,9 @@
 // design".
 
 #include "model_view.h"
-#include "runtime/cuda_event.h"
-#include "runtime/expert_residency.h"
+#include "core/cuda_event.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_residency.h"
 #include "runtime/ple_feeder.h"
 #include "runtime/state.h"
 
@@ -20,14 +21,14 @@
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
-#include "runtime/expert_route_profile.h"
+#include "runtime/expert_offload/expert_route_profile.h"
 #include "runtime/gdn_fold_route.h"
 #include "runtime/graph_memory.h"
-#include "runtime/helper_round_split.h"
-#include "runtime/round_timing.h"
+#include "runtime/expert_offload/helper_round_split.h"
+#include "runtime/expert_offload/round_timing.h"
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_helper.h"
+#    include "runtime/expert_offload/expert_helper.h"
 #endif
 
 #include <cuda_runtime.h> // cudaStream_t, cudaEvent_t
@@ -45,9 +46,6 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 
 class Dflash;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-class ExpertHelperSet;
-#endif
 
 // Whether an internal prefill boundary needs a tail distribution for exact continuation.
 enum class PrefillTail : std::uint8_t { Skip, Capture };

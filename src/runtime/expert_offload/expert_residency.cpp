@@ -1,9 +1,9 @@
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload/expert_residency.h"
 
 #include "core/stream_delay.h"
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_helper.h"
+#    include "runtime/expert_offload/expert_helper.h"
 #endif
 
 #include <algorithm>
@@ -16,7 +16,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 
 using ops::MoeExpertCodec;
@@ -515,7 +515,11 @@ void ExpertResidency::populate(const ExpertHostStore& store, const ExpertSlotPla
     if (std::ranges::any_of(plan_.slots, [](auto count) { return count < 0; })) {
         throw std::invalid_argument("ExpertResidency: negative slot count");
     }
-    refill_primary_weight_ = flex_tail_weight(tiers.warm_rows);
+    if (tiers.warm_primary_weight < 1 ||
+        tiers.warm_primary_weight > ops::kMoeCacheMaxPrimaryWeight) {
+        throw std::invalid_argument("ExpertResidency: warm primary weight out of range");
+    }
+    refill_primary_weight_ = tiers.warm_primary_weight;
     for (std::size_t entry = 0; entry < experts; ++entry) {
         // Bit 0 of a host address is the record's codec tag.
         const bool f3 = (store.device_addresses()[entry] & 1U) == kFlexTag;
@@ -741,8 +745,11 @@ void ExpertResidency::request_refill() {
     ++refill_generation_;
 }
 
-void ExpertResidency::note_decode_round(std::int32_t rows) {
-    refill_primary_weight_ = flex_tail_weight(rows);
+void ExpertResidency::note_decode_round(std::int32_t primary_weight) {
+    if (primary_weight < 1 || primary_weight > ops::kMoeCacheMaxPrimaryWeight) {
+        throw std::invalid_argument("ExpertResidency: primary weight out of range");
+    }
+    refill_primary_weight_ = primary_weight;
     if (placement_open_) { request_refill(); }
 }
 
@@ -948,4 +955,4 @@ Tensor ExpertResidency::host_table() { return table_view(host_table_, layers_); 
 
 Tensor ExpertResidency::fill_table() { return table_view(fill_table_, layers_); }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

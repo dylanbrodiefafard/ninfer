@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 // Helper is the hot or only helper's bank; ColdHelper is the second helper's bank, which exists
 // only in a two-helper placement (plan_expert_helper_pair).
 enum class ExpertPlacementTier : std::uint8_t { Primary, Helper, ColdHelper, Tail };
@@ -127,4 +127,4 @@ plan_expert_helper_pair(std::span<const ops::MoeExpertCodec> codecs,
 // Position-sensitive modular U64 checksum of an exact immutable record span, matching the raw
 // HIP checksum kernel. Host loads use memcpy, not potentially unaligned typed dereferences.
 [[nodiscard]] std::uint64_t expert_record_checksum(std::span<const std::byte> bytes);
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

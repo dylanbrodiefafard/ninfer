@@ -1,6 +1,6 @@
 #include "ops/moe_expert_record_reference.h"
-#include "runtime/expert_helper.h"
-#include "runtime/expert_helper_device.h"
+#include "runtime/expert_offload/expert_helper.h"
+#include "runtime/expert_offload/expert_helper_device.h"
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -18,7 +18,7 @@
 #include <vector>
 
 using namespace ninfer;
-using namespace ninfer::targets::qwen3_8_flash_next;
+using namespace ninfer::runtime::expert_offload;
 
 namespace {
 static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 4, 4));

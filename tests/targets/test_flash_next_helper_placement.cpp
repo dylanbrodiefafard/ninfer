@@ -1,4 +1,4 @@
-#include "runtime/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
 #include "runtime/expert_helper_profile.h"
 
 #include <algorithm>
@@ -11,7 +11,8 @@
 #include <string>
 #include <vector>
 
-using namespace ninfer::targets::qwen3_8_flash_next;
+using namespace ninfer::runtime::expert_offload;
+using ninfer::targets::qwen3_8_flash_next::kExpertHelperCalibCounts;
 using ninfer::ops::MoeExpertCodec;
 
 namespace {

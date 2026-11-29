@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer {
 
 // Owns one CUDA event created with `flags`; creation failures throw through CUDA_CHECK.
 class CudaEvent {
@@ -62,4 +62,4 @@ private:
     cudaStream_t stream_ = nullptr;
 };
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer

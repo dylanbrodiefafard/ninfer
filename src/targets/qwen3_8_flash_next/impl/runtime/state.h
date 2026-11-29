@@ -7,7 +7,7 @@
 // them.
 
 #include "config.h"
-#include "runtime/cuda_event.h"
+#include "core/cuda_event.h"
 #include "runtime/speculation/p_less_calibration.h"
 #include "runtime/speculative_policy.h"
 

@@ -1,8 +1,10 @@
 #include "runtime/forward.h"
 #include "runtime/dflash.h"
+#include "runtime/flex_value.h"
 #include "runtime/speculation/chain_round.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_helper_set.h"
+#    include "runtime/expert_offload_names.h"
+#    include "runtime/expert_offload/expert_helper_set.h"
 #endif
 
 #include "core/device.h"

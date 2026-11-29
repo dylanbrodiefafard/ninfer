@@ -1,11 +1,11 @@
 #pragma once
 
 #include "core/expert_mailbox.h"
-#include "runtime/expert_helper_placement.h"
-#include "runtime/expert_directory.h"
-#include "runtime/expert_side_table.h"
-#include "runtime/helper_round_split.h"
-#include "runtime/round_timing.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_directory.h"
+#include "runtime/expert_offload/expert_side_table.h"
+#include "runtime/expert_offload/helper_round_split.h"
+#include "runtime/expert_offload/round_timing.h"
 
 #include <array>
 #include <chrono>
@@ -17,8 +17,8 @@
 #include <string_view>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
-class LoadedModel;
+namespace ninfer::runtime::expert_offload {
+struct ExpertOffloadModel;
 struct ExpertSlotPlan;
 
 struct ExpertHelperMemory {
@@ -71,7 +71,7 @@ struct ExpertHelperCudaView {
     // Pipelined round routes: I32 ids [10,C], FP32 weights [10,C], and FP32 shared scale [C]
     // (null without a split ring). Each half writes its aligned slices in place; misaligned
     // slices use aligned scratch and copy back. B admits the whole round's routed set once per
-    // layer and runs the combined local experts over both halves (Forward::moe).
+    // layer and runs the combined local experts over both halves (the target Forward's MoE).
     std::int32_t* round_ids;
     float* round_weights;
     float* round_shared_scale;
@@ -115,9 +115,10 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 // free VRAM. ExpertHelperSet plans the placement from every helper's bank_budget and hands it to
 // place, which allocates this helper's bank (the tier of its role) and publishes eligibility. The
 // Program streams records, then finish_upload and begin_service license execution. round_width is
-// the startup-fixed packed columns per request of the widest round, in [1, kDflashWidth]: the
-// DFlash2 chain width K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP
-// stream owners and the LoadedModel outlive it. Destruction cancels/joins before destroying graphs
+// the startup-fixed packed columns per request of the widest round, in [1, kExpertRoundMaxWidth]:
+// the target's verification chain width of its configured draft ceiling, or 1 without
+// speculation. CUDA/HIP stream owners outlive it; `model` is read only during the calls that take
+// it. Destruction cancels/joins before destroying graphs
 // or any GPU storage. Internal activation is startup-only; flag-off construction never calls this
 // class. The helper owns the round-split policy (round_split), fixed at construction, so the CUDA
 // graphs Forward captures before placement and the HIP graph a round launches always agree on it.
@@ -129,7 +130,7 @@ public:
     // Construction measures the helper's non-record device memory; with adaptive residency it also
     // measures what registering host memory with HIP costs in helper VRAM (the RAM pool's
     // registration, ExpertHelperSet::register_ram_pool).
-    ExpertHelper(const LoadedModel& model, std::string_view pci, ExpertHelperRole role,
+    ExpertHelper(const ExpertOffloadModel& model, std::string_view pci, ExpertHelperRole role,
                  std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
                  HelperPipeline pipeline, const ExpertSideTable& sides,
                  ExpertResidencyMode residency, void* cuda_stream);
@@ -170,7 +171,7 @@ public:
     // lies in (the record pass's read slots, upload_fences of them); the caller has registered it
     // with HIP before this call and keeps it registered until finish_upload or release_upload, so
     // the helper's memory measurement includes the registration.
-    void place(const LoadedModel& model, const ExpertHelperPlacement& placement,
+    void place(const ExpertOffloadModel& model, const ExpertHelperPlacement& placement,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                std::span<std::byte> upload_source, std::size_t upload_fences);
     // Destruction calls settle_for_teardown and retains every resource of the helper until
@@ -198,7 +199,8 @@ public:
     [[nodiscard]] static std::uint32_t split_capacity(HelperPipeline pipeline, std::int32_t lanes,
                                                       std::int32_t round_width);
     // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
-    // lanes outside [1, kMaxLanes] or round_width outside [1, kDflashWidth].
+    // lanes outside [1, kExpertRoundMaxRows] or round_width outside [1,
+    // kExpertRoundMaxWidth].
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
     // The R9700 device address of every record's bank slot, layer-major [48 * 512], 0 for a record
     // the startup placement does not give this helper: for the hot helper, the H slots of the
@@ -360,4 +362,4 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

@@ -1,13 +1,13 @@
-#include "runtime/expert_movement_cuda_hip.h"
+#include "runtime/expert_offload/expert_movement_cuda_hip.h"
 
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload/expert_residency.h"
 
 #include <array>
 #include <cstdio>
 #include <stdexcept>
 #include <utility>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
 
 static_assert(ExpertMovementDevice::kMaxCommitEntries <= ExpertResidency::kMaxCommits);
@@ -175,4 +175,4 @@ void ExpertMovementCudaHip::synchronize() noexcept {
     static_cast<void>(cudaStreamSynchronize(movement_stream_.get()));
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

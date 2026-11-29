@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 
 // Whether the Program pipelines the rounds the policy admits (helper_round_pipelined).
 enum class HelperPipeline : std::uint8_t { Disabled, Enabled };
@@ -41,4 +41,4 @@ inline constexpr std::int32_t kHelperPipelineMinWidth = 3;
     return rows / 2;
 }
 
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

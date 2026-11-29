@@ -9,7 +9,8 @@
 #include "core/startup_phase.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper_profile.h"
-#    include "runtime/expert_movement_cuda_hip.h"
+#    include "runtime/expert_offload_names.h"
+#    include "runtime/expert_offload/expert_movement_cuda_hip.h"
 #endif
 
 #include <cuda_runtime.h>
@@ -249,6 +250,21 @@ std::size_t tail_store_mapping_bytes(const LoadedModel& model,
     return bytes;
 }
 
+// The expert-offload view of the model's routed experts: their codecs and per-layer record
+// metadata, with the compiled routing counts that place them (expert_helper_profile.h).
+ExpertOffloadModel expert_offload_model(const LoadedModel& model) {
+    ExpertOffloadModel view{.codecs           = model.expert_records().codecs(),
+                            .layers           = {},
+                            .placement_counts = kExpertHelperCalibCounts};
+    view.layers.reserve(model.view().layers.size());
+    for (const auto& layer : model.view().layers) {
+        view.layers.push_back(
+            {.matrix_scales = static_cast<const float*>(layer.experts.matrix_scales.data),
+             .f3_books      = layer.experts.f3_books});
+    }
+    return view;
+}
+
 // The helper's fixed pools from the free bytes after graph upload. Besides the runtime headroom
 // they leave the mapping of the one host region registered after this measurement, the tail
 // store's, whose chunks depend on the plan, since a smaller P leaves more records outside P and H
@@ -270,7 +286,8 @@ std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel
             helper_fixed_cache_budget(free_bytes, options.expert_cache_bytes, tail_mapping),
             codec_counts);
         const std::size_t needed = tail_store_mapping_bytes(
-            model, helpers.plan(model, fixed, primary_flex_slots), options.expert_residency);
+            model, helpers.plan(expert_offload_model(model), fixed, primary_flex_slots),
+            options.expert_residency);
         if (needed <= tail_mapping) { return {fixed, tail_mapping}; }
         tail_mapping = needed;
     }
@@ -1074,7 +1091,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
               ? timed_startup_phase("expert-helper-ctor",
                                     [&] {
                                         return std::make_unique<ExpertHelperSet>(
-                                            model,
+                                            expert_offload_model(model),
                                             ExpertHelperSetOptions{
                                                 .pcis           = options.expert_helper_pcis,
                                                 .roles          = options.expert_helper_roles,
@@ -1091,11 +1108,13 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       residency_(helpers_ ? ExpertResidency(helpers_->hot(), extents_.flex_addresses())
                           : ExpertResidency(
                                 records_.host(), primary_only_slot_plan(model, options, state_),
-                                extents_.flex_addresses(), options.calib_counts, device.stream)),
+                                extents_.flex_addresses(), options.calib_counts, device.stream,
+                                {.warm_primary_weight = flex_tail_weight(1)})),
 #else
       records_(load_primary_expert_records(model, options)),
       residency_(records_.host(), primary_only_slot_plan(model, options, state_),
-                 extents_.flex_addresses(), options.calib_counts, device.stream),
+                 extents_.flex_addresses(), options.calib_counts, device.stream,
+                 {.warm_primary_weight = flex_tail_weight(1)}),
 #endif
       forward_(timed_startup_phase("forward-ctor",
                                    [&] {
@@ -1149,8 +1168,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         artifact::PinnedReadBuffers staging;
         const UploadRelease release_upload{*helpers_};
         timed_startup_phase("helper-place", [&] {
-            helpers_->place(model, fixed, extents_.flex_addresses().size(), staging.block(),
-                            staging.slots().size());
+            helpers_->place(expert_offload_model(model), fixed, extents_.flex_addresses().size(),
+                            staging.block(), staging.slots().size());
         });
         // The n-gram resident scan reads its own SSD while the record pass reads the artifact;
         // nothing else touches the table until construction ends. Declared after the guard, so an
@@ -1193,17 +1212,18 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         const auto slack_slots = records_.slack
                                      ? ram_slack_slots(*records_.slack)
                                      : std::array<std::vector<ExpertSlot>, kExpertCodecs>{};
-        residency_.populate_tiers(records_.store(), fixed, kExpertHelperCalibCounts, device.stream,
-                                  ExpertTiers{.primary_slots     = placement.primary_slot,
-                                              .admit_eligibility = placement.admission_mask,
-                                              .pinned_pools      = &records_.pinned_pools,
-                                              .mirror_domain     = placement.mirror_mask,
-                                              .warm_flex         = records_.warm_flex,
-                                              .helper            = &helper,
-                                              .warm_rows         = options.lanes,
-                                              .bank_addresses    = bank_addresses,
-                                              .ram_slack         = {slack_slots[0], slack_slots[1]},
-                                              .local             = placement.local_eligibility});
+        residency_.populate_tiers(
+            records_.store(), fixed, kExpertHelperCalibCounts, device.stream,
+            ExpertTiers{.primary_slots       = placement.primary_slot,
+                        .admit_eligibility   = placement.admission_mask,
+                        .pinned_pools        = &records_.pinned_pools,
+                        .mirror_domain       = placement.mirror_mask,
+                        .warm_flex           = records_.warm_flex,
+                        .helper              = &helper,
+                        .warm_primary_weight = flex_tail_weight(options.lanes),
+                        .bank_addresses      = bank_addresses,
+                        .ram_slack           = {slack_slots[0], slack_slots[1]},
+                        .local               = placement.local_eligibility});
         if (adaptive) {
             residency_.set_refill_copy_delay(options.expert_movement.reader_delay_us);
             auto movement_device =
@@ -1509,7 +1529,7 @@ std::optional<std::chrono::milliseconds> Program::service_expert_refill(bool all
     // ran no decode round (idle, prefill-only) never inherits an older round's misses. A settled
     // round's counted mirror lookups may rank a new mirror candidate.
     const Forward::RoundDemand demand = forward_.take_round_demand();
-    if (demand.rows != 0) { residency_.note_decode_round(demand.rows); }
+    if (demand.rows != 0) { residency_.note_decode_round(flex_tail_weight(demand.rows)); }
     // The refill select would otherwise queue behind the whole grid of a pending GDN replay fold,
     // and the next round's graph A, ordered after it, would lose its overlap with the fold.
     cudaStream_t priority                  = forward_.fork_priority_stream();

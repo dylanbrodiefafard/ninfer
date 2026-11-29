@@ -1,9 +1,9 @@
 #pragma once
 
-// Narrow HIP graph owner used only by the optional Flash-Next helper. Runtime headers remain
-// private to expert_helper.hip, never Program/Forward or ordinary CUDA Ops.
+// Narrow HIP graph owner used only by the optional expert helper. Runtime headers remain private
+// to expert_helper.hip, never a target Program/Forward or ordinary CUDA Ops.
 #include "core/expert_mailbox.h"
-#include "runtime/helper_round_split.h"
+#include "runtime/expert_offload/helper_round_split.h"
 
 #include <array>
 #include <cstdint>
@@ -11,7 +11,7 @@
 #include <optional>
 #include <string_view>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 [[nodiscard]] std::string_view expert_helper_toolchain() noexcept;
 
 struct ExpertHelperBank {
@@ -81,4 +81,4 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

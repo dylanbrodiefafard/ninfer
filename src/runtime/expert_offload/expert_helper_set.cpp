@@ -1,10 +1,10 @@
-#include "runtime/expert_helper_set.h"
+#include "runtime/expert_offload/expert_helper_set.h"
 
 #include "core/hip_device.h"
-#include "load/binder.h"
 #include "ninfer/ops/moe_expert_record.h"
-#include "runtime/expert_helper_device.h"
-#include "runtime/expert_helper_profile.h"
+#include "runtime/expert_offload/expert_helper_device.h"
+#include "runtime/expert_offload/expert_model.h"
+#include "runtime/expert_offload/round_geometry.h"
 
 #include <cstdio>
 #include <exception>
@@ -14,13 +14,17 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::runtime::expert_offload {
 namespace {
-std::vector<ops::MoeExpertCodec> codec_map(const ExpertRecordSource& records) {
-    if (records.layers() != 48) {
-        throw std::invalid_argument("expert helper needs all 48 expert layers");
+// The helper placement covers every record of every mailbox layer, and its routing counts are the
+// same shape.
+std::vector<ops::MoeExpertCodec> codec_map(const ExpertOffloadModel& model) {
+    constexpr auto records = static_cast<std::size_t>(kExpertOffloadLayers) * 512;
+    if (model.codecs.size() != records || model.layers.size() != kExpertOffloadLayers ||
+        model.placement_counts.size() != records) {
+        throw std::invalid_argument("expert helper needs all 48 expert layers and their counts");
     }
-    return {records.codecs().begin(), records.codecs().end()};
+    return {model.codecs.begin(), model.codecs.end()};
 }
 
 constexpr std::size_t kHot  = 0;
@@ -31,8 +35,8 @@ ExpertHelperRole role_of(std::size_t index) {
 }
 } // namespace
 
-ExpertHelperSet::ExpertHelperSet(const LoadedModel& model, const ExpertHelperSetOptions& options,
-                                 void* cuda_stream)
+ExpertHelperSet::ExpertHelperSet(const ExpertOffloadModel& model,
+                                 const ExpertHelperSetOptions& options, void* cuda_stream)
     : instances_(options.instances), residency_(options.residency) {
     const bool shared = options.instances == ExpertHelperInstances::SharedDeviceTest;
     if (shared ? options.pcis.size() != 1 || options.roles
@@ -125,10 +129,10 @@ void ExpertHelperSet::attributed(std::size_t owner, Step&& step) {
     if (helpers_[kHot]) { helpers_[kHot]->bind_device(); }
 }
 
-ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const LoadedModel& model,
+ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const ExpertOffloadModel& model,
                                                   const ExpertSlotPlan& fixed,
                                                   std::size_t primary_flex_slots) const {
-    const auto codecs   = codec_map(model.expert_records());
+    const auto codecs   = codec_map(model);
     const bool adaptive = residency_ == ExpertResidencyMode::Adaptive;
     if (count_ == 1) {
         // A smaller bank leaves a larger tail to register, so the bank and the registration
@@ -140,8 +144,8 @@ ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const LoadedModel& model,
             const std::optional<ExpertBankBudget> budget = helper.bank_budget(registration);
             if (!budget) { break; }
             ExpertHelperPlacement candidate =
-                plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed.slots,
-                                   budget->free_bytes, budget->reserve_bytes, primary_flex_slots);
+                plan_expert_helper(codecs, model.placement_counts, fixed.slots, budget->free_bytes,
+                                   budget->reserve_bytes, primary_flex_slots);
             if (!adaptive) { return {.placement = std::move(candidate)}; }
             const std::size_t needed =
                 helper.registration_bytes(candidate.tail_bytes[0] + candidate.tail_bytes[1]);
@@ -174,24 +178,24 @@ ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const LoadedModel& model,
                 : *budget;
         plan.registration_bytes[index] = registration;
     }
-    plan.placement = plan_expert_helper_pair(codecs, kExpertHelperCalibCounts, fixed.slots,
+    plan.placement = plan_expert_helper_pair(codecs, model.placement_counts, fixed.slots,
                                              budgets[kHot], budgets[kCold], primary_flex_slots);
     return plan;
 }
 
-ExpertHelperPlacement ExpertHelperSet::plan(const LoadedModel& model,
+ExpertHelperPlacement ExpertHelperSet::plan(const ExpertOffloadModel& model,
                                             const ExpertSlotPlan& fixed_primary,
                                             std::size_t primary_flex_slots) const {
     return plan_banks(model, fixed_primary, primary_flex_slots).placement;
 }
 
-void ExpertHelperSet::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
+void ExpertHelperSet::place(const ExpertOffloadModel& model, const ExpertSlotPlan& fixed_primary,
                             std::size_t primary_flex_slots, std::span<std::byte> upload_source,
                             std::size_t upload_fences) {
     if (placement_) { throw std::logic_error("expert helper placement is already set"); }
     Plan plan = plan_banks(model, fixed_primary, primary_flex_slots);
     // Every helper's bank and the record pass rest on the tiers' invariant.
-    plan.placement.validate(model.expert_records().codecs());
+    plan.placement.validate(model.codecs);
     const ExpertHelperPlacement& placement = placement_.emplace(std::move(plan.placement));
     const ExpertSlotPlan& primary          = primary_.emplace(fixed_primary);
     // Registered as the hot helper's step: on a shared device the cold instance counts it as
@@ -467,4 +471,4 @@ void ExpertHelperSet::stop_after(std::size_t index) noexcept {
 }
 
 std::string ExpertHelperSet::describe() const { return description_; }
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::runtime::expert_offload

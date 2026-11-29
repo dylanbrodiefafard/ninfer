@@ -104,9 +104,9 @@ Options:
                       (default on); pipeline-check compares on against unsplit rounds itself
   --expert-side-table PATH
                       with a helper, the startup side table of mirrored routes per round class
-                      (runtime/expert_side_table.h; default: every class on the primary); not
-                      lanes-bench, which runs the Engine; lanes-check and pipeline-check take only
-                      a table with one side for every class
+                      (runtime/expert_offload/expert_side_table.h; default: every class on the
+                      primary); not lanes-bench, which runs the Engine; lanes-check and
+                      pipeline-check take only a table with one side for every class
   --expert-residency adaptive
                       lanes-time with a helper: move expert records between the 5090, the R9700
                       and host RAM while the rounds run (the policy of the product's adaptive
