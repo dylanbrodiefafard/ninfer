@@ -13,3 +13,27 @@ target_link_libraries(ninfer_deepseek_v4_1_flash_frontend PUBLIC ninfer_runtime_
 add_library(ninfer_deepseek_v4_1_flash_engram STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/engram/hash.cpp)
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash_engram)
+
+# The target's own Program at bring-up: binder and LoadedModel, request state, the Engram feeder,
+# the static expert placement and the eager Forward. The parity driver links it.
+add_library(ninfer_deepseek_v4_1_flash STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/model.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/engram_feeder.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_placement.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/program.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/state.cpp)
+ninfer_internal_includes(ninfer_deepseek_v4_1_flash)
+target_link_libraries(ninfer_deepseek_v4_1_flash
+  PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram)
+
+if(BUILD_TESTING)
+  # Teacher-forced parity, route-profile and chunking driver; tools/parity/deepseek_v4_1_flash.
+  add_executable(ninfer_deepseek_v4_1_flash_parity
+    ${PROJECT_SOURCE_DIR}/tools/parity/deepseek_v4_1_flash/parity.cpp
+    ${PROJECT_SOURCE_DIR}/tools/parity/npy.cpp)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_parity PRIVATE ninfer_deepseek_v4_1_flash)
+  target_include_directories(ninfer_deepseek_v4_1_flash_parity PRIVATE
+    ${PROJECT_SOURCE_DIR}/tools/parity)
+  ninfer_internal_includes(ninfer_deepseek_v4_1_flash_parity)
+endif()

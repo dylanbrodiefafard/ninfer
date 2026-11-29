@@ -1,0 +1,88 @@
+#pragma once
+
+// Loads a deepseek-v4.1-flash/gsq-rco-coder .ninfer artifact
+// (docs/maintainer/deepseek-v4.1-flash-artifact.md) into the storage behind a ModelView.
+
+#include "targets/deepseek_v4_1_flash/impl/engram/hash.h"
+#include "targets/deepseek_v4_1_flash/impl/model_view.h"
+
+#include "artifact/materializer.h"
+#include "artifact/reader.h"
+#include "core/device.h"
+
+#include <array>
+#include <filesystem>
+#include <string>
+
+namespace ninfer::targets::deepseek_v4_1_flash {
+
+// Where layer L's routed-expert records lie in the artifact: the gate|up and down tensors
+// (`routed_experts/gate_up` [192, 4608, 5120] and `routed_experts/down` [192, 5120, 2304]), each
+// 192 planes of its codec in expert order. Expert e's record is plane e of gate_up followed by
+// plane e of down (ninfer/ops/iq_expert_record.h).
+struct ExpertLayerFiles {
+    artifact::FileRange gate_up;
+    artifact::FileRange down;
+    ops::IqExpertCodecPair codecs;
+};
+
+struct ExpertRecordFiles {
+    std::filesystem::path artifact;
+    std::array<ExpertLayerFiles, kLayers> layers;
+};
+
+// The binding result the constructor materializes (load/model.cpp).
+struct BoundModel;
+
+/**
+ * The resident dense model: every tensor of Sections 5 and 6 in device memory, except the token
+ * embedding (device-mapped pinned host memory, read one row per token). The routed-expert
+ * records are not loaded; the object keeps their file ranges (ExpertRecordFiles) for the
+ * Program's placement. The Engram hash constants are read into an EngramHash, and the
+ * `tensor-sha256-v1` identity of the four Engram tensors (the tier file's `artifact_binding`) is
+ * computed. The frontend vocabulary resource is retained as host bytes.
+ *
+ * Construction accepts only deepseek-v4.1-flash/gsq-rco-coder, binds every one of the artifact's
+ * 968 objects by its documented name, format, layout and shape (the expert codecs of each layer
+ * included), and throws artifact::ArtifactError for another identity or a missing, extra or
+ * mismatched object; I/O, allocation and CUDA failures propagate. The reader must outlive the
+ * constructor only. A non-null `progress` receives the materializer's "weights" phase. The views
+ * stay valid while the object lives; it is not movable because ModelView points into its storage.
+ */
+class LoadedModel {
+public:
+    LoadedModel(const artifact::Reader& reader, DeviceContext& device,
+                artifact::LoadProgress* progress = nullptr);
+
+    LoadedModel(const LoadedModel&)            = delete;
+    LoadedModel& operator=(const LoadedModel&) = delete;
+
+    [[nodiscard]] const ModelView& view() const noexcept { return view_; }
+
+    [[nodiscard]] const EngramHash& engram_hash() const noexcept { return engram_hash_; }
+
+    // The content identity an Engram tier file must name as its artifact_binding.
+    [[nodiscard]] const std::string& engram_binding() const noexcept { return engram_binding_; }
+
+    [[nodiscard]] const ExpertRecordFiles& expert_records() const noexcept { return experts_; }
+
+    // frontend/bpe_vocabulary.json (Section 4).
+    [[nodiscard]] const std::string& bpe_vocabulary_json() const noexcept { return vocabulary_; }
+
+    [[nodiscard]] const artifact::MaterializationStats& materialization_stats() const noexcept {
+        return dense_.stats();
+    }
+
+private:
+    LoadedModel(const artifact::Reader& reader, DeviceContext& device,
+                artifact::LoadProgress* progress, BoundModel bound);
+
+    artifact::MaterializedArtifact dense_;
+    ModelView view_{};
+    EngramHash engram_hash_;
+    std::string engram_binding_;
+    ExpertRecordFiles experts_;
+    std::string vocabulary_;
+};
+
+} // namespace ninfer::targets::deepseek_v4_1_flash
