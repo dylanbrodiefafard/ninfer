@@ -1,0 +1,338 @@
+#include "ops/linear/s8_a8_test_common.h"
+
+#include "core/arena.h"
+#include "ninfer/ops/grouped_linear.h"
+#include "ninfer/ops/i8g32_activation.h"
+#include "ninfer/ops/linear.h"
+#include "ops/op_tester.h"
+#include "ops/s8_a8_reference.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace ninfer::test::s8_a8 {
+namespace {
+
+// Criterion. The Op forms each 32-K sub-block's integer dot product exactly and accumulates the
+// scaled sub-block terms (two per sub-block for GGML_Q5_K) in FP32, then sums at most ten K-split
+// partials; the scale products and the stored scaled sums each round once, and the oracle's weight
+// is the FP32-rounded normative value while the Op uses the unrounded affine form. The classical
+// forward bound of that evaluation is |y - ref| <= (2 K / 32 + 16) u M with u = 2^-24 and
+// M = sum_k (|d sc q_k| + |dmin m_k|) |a_k| (|w_k| |a_k| for W8G32_F16S), evaluated in FP64. It is
+// pointwise and accounts for cancellation through M, so it needs no separate normwise test. A BF16
+// output adds its round-to-nearest error, 2^-8 of the magnitude.
+constexpr double kFp32UnitRoundoff = 1.0 / 16777216.0;
+constexpr double kBf16UnitRoundoff = 1.0 / 256.0;
+
+struct HostWeight {
+    std::vector<std::uint8_t> payload;
+    std::uint64_t scale_plane_offset = 0; // W8G32_F16S only
+};
+
+HostWeight make_weight(const ProblemCase& p) {
+    HostWeight w;
+    if (p.qtype == QType::GGML_Q5_K) {
+        w.payload = ggml_q5k::random_blocks(p.n, p.k / ggml_q5k::kSuperK, p.seed);
+        return w;
+    }
+    const std::uint64_t code_bytes  = static_cast<std::uint64_t>(p.n) * p.k;
+    const std::uint64_t scale_bytes = static_cast<std::uint64_t>(p.n) * (p.k / 32) * 2;
+    w.scale_plane_offset            = (code_bytes + 255) / 256 * 256;
+    w.payload.assign(w.scale_plane_offset + scale_bytes, 0);
+    std::mt19937_64 rng(p.seed);
+    for (std::uint64_t i = 0; i < code_bytes; ++i) {
+        // Signed codes in [-127, 127]; W8G32_F16S excludes -128.
+        w.payload[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(rng() % 255) - 127);
+    }
+    for (std::uint64_t i = 0; i < scale_bytes / 2; ++i) {
+        const std::uint64_t r = rng();
+        const auto bits =
+            static_cast<std::uint16_t>(((3 + r % 8) << 10) | ((r >> 8) & 0x3FFU)); // [2^-12, 2^-4)
+        std::memcpy(w.payload.data() + w.scale_plane_offset + 2 * i, &bits, 2);
+    }
+    return w;
+}
+
+Weight device_weight(const ProblemCase& p, const HostWeight& host, void* device) {
+    Weight w;
+    w.payload         = device;
+    w.payload_bytes   = host.payload.size();
+    w.qtype           = p.qtype;
+    w.shape[0]        = p.n;
+    w.shape[1]        = p.k;
+    w.padded_shape[0] = p.n;
+    w.padded_shape[1] = p.k;
+    w.ndim            = 2;
+    w.n               = p.n;
+    w.k               = p.k;
+    w.qdata           = device;
+    if (p.qtype == QType::GGML_Q5_K) {
+        w.layout     = QuantLayout::Contiguous;
+        w.group_size = ggml_q5k::kSuperK;
+        w.group      = ggml_q5k::kSuperK;
+    } else {
+        w.layout      = QuantLayout::RowSplit;
+        w.group_size  = 32;
+        w.group       = 32;
+        w.scale_dtype = DType::FP16;
+        w.scales      = static_cast<std::uint8_t*>(device) + host.scale_plane_offset;
+    }
+    return w;
+}
+
+// One decoded oracle row: the normative weight and the term magnitude of every K.
+struct OracleRow {
+    std::vector<double> weight;
+    std::vector<double> magnitude;
+};
+
+OracleRow decode_row(const ProblemCase& p, const HostWeight& host, std::int32_t row) {
+    OracleRow out{std::vector<double>(p.k), std::vector<double>(p.k)};
+    if (p.qtype == QType::GGML_Q5_K) {
+        const std::uint8_t* blocks = host.payload.data() + static_cast<std::size_t>(row) *
+                                                               (p.k / ggml_q5k::kSuperK) *
+                                                               ggml_q5k::kBlockBytes;
+        for (std::int32_t k = 0; k < p.k; ++k) {
+            const std::uint8_t* block =
+                blocks + static_cast<std::size_t>(k / ggml_q5k::kSuperK) * ggml_q5k::kBlockBytes;
+            const ggml_q5k::Terms terms = ggml_q5k::terms(block, k % ggml_q5k::kSuperK);
+            out.weight[k]    = static_cast<double>(ggml_q5k::weight(block, k % ggml_q5k::kSuperK));
+            out.magnitude[k] = std::fabs(terms.scaled_code) + std::fabs(terms.min);
+        }
+        return out;
+    }
+    for (std::int32_t k = 0; k < p.k; ++k) {
+        const auto code =
+            static_cast<std::int8_t>(host.payload[static_cast<std::size_t>(row) * p.k + k]);
+        std::uint16_t scale_bits = 0;
+        std::memcpy(&scale_bits,
+                    host.payload.data() + host.scale_plane_offset +
+                        2 * (static_cast<std::size_t>(row) * (p.k / 32) + k / 32),
+                    2);
+        out.weight[k]    = static_cast<double>(code) * ggml_q5k::half_value(scale_bits);
+        out.magnitude[k] = std::fabs(out.weight[k]);
+    }
+    return out;
+}
+
+std::vector<std::int32_t> sample_rows(const ProblemCase& p) {
+    std::set<std::int32_t> rows;
+    const std::int32_t group_rows = p.n / p.groups;
+    for (std::int32_t r = 0; r < 32; ++r) {
+        rows.insert(r);
+        rows.insert(p.n - 1 - r);
+    }
+    for (std::int32_t g = 1; g < p.groups; ++g) {
+        for (std::int32_t r = -8; r < 8; ++r) { rows.insert(g * group_rows + r); }
+    }
+    std::mt19937 rng(p.seed ^ 0x9e3779b9U);
+    while (rows.size() < 160) { rows.insert(static_cast<std::int32_t>(rng() % p.n)); }
+    return {rows.begin(), rows.end()};
+}
+
+std::vector<std::int32_t> sample_columns(std::int32_t t, std::uint32_t seed) {
+    std::set<std::int32_t> columns;
+    if (t <= 80) {
+        for (std::int32_t c = 0; c < t; ++c) { columns.insert(c); }
+        return {columns.begin(), columns.end()};
+    }
+    for (std::int32_t c = 0; c < 16; ++c) {
+        columns.insert(c);
+        columns.insert(t - 1 - c);
+    }
+    for (const std::int32_t c : {63, 64, 65}) { columns.insert(c); }
+    std::mt19937 rng(seed);
+    while (columns.size() < 64) { columns.insert(static_cast<std::int32_t>(rng() % t)); }
+    return {columns.begin(), columns.end()};
+}
+
+// Activation values: BF16-rounded uniform values whose magnitude varies per column, plus an
+// all-zero group in column 0.
+i8g32::HostActivation make_activation(std::int32_t rows, std::int32_t t, std::uint32_t seed) {
+    std::vector<float> v(static_cast<std::size_t>(rows) * t);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> unit(-1.0F, 1.0F);
+    for (std::int32_t c = 0; c < t; ++c) {
+        const float magnitude = 0.25F + static_cast<float>(c % 7);
+        for (std::int32_t r = 0; r < rows; ++r) {
+            v[static_cast<std::size_t>(c) * rows + r] = magnitude * unit(rng);
+        }
+    }
+    std::fill(v.begin(), v.begin() + 32, 0.0F);
+    round_to_bf16(v);
+    return i8g32::quantize(v, rows, t);
+}
+
+struct DeviceActivation {
+    DeviceBuffer codes;
+    DeviceBuffer params;
+
+    [[nodiscard]] ops::I8G32Activation columns(std::int32_t rows, std::int32_t max_t,
+                                               std::int32_t first, std::int32_t t) const {
+        const ops::I8G32Activation all{Tensor(codes.p, DType::I8, {32, max_t, rows / 32}),
+                                       Tensor(params.p, DType::FP32, {2, max_t, rows / 32})};
+        return ops::i8g32_activation_columns(all, first, t);
+    }
+};
+
+void run_op(const ProblemCase& p, const ops::I8G32Activation& x, const Weight& w, Tensor& out,
+            cudaStream_t stream) {
+    if (p.groups == 1) {
+        ops::linear(x, w, out, stream);
+    } else {
+        ops::grouped_linear(x, w, p.groups, out, stream);
+    }
+}
+
+std::vector<double> read_output(const GuardedDeviceBuffer& buffer, DType dtype, std::size_t count) {
+    std::vector<double> values(count);
+    if (dtype == DType::FP32) {
+        std::vector<float> raw(count);
+        buffer.copy_to_host(raw.data(), count * sizeof(float));
+        std::copy(raw.begin(), raw.end(), values.begin());
+    } else {
+        std::vector<std::uint16_t> raw(count);
+        buffer.copy_to_host(raw.data(), count * sizeof(std::uint16_t));
+        std::transform(raw.begin(), raw.end(), values.begin(),
+                       [](std::uint16_t bits) { return static_cast<double>(bf16_to_f32(bits)); });
+    }
+    return values;
+}
+
+// `got` holds the outputs of activation columns [first, first + t).
+int check_case(const ProblemCase& p, const std::vector<OracleRow>& oracle_rows,
+               const std::vector<std::int32_t>& rows, const i8g32::HostActivation& x,
+               std::int32_t first, std::int32_t t, DType dtype, const std::vector<double>& got) {
+    const std::int32_t group_rows = p.n / p.groups;
+    const double coefficient      = (2.0 * p.k / 32.0 + 16.0) * kFp32UnitRoundoff;
+    double worst_ratio            = 0.0;
+    std::int64_t violations       = 0;
+    std::int64_t checked          = 0;
+    std::vector<double> a(static_cast<std::size_t>(x.k));
+    for (const std::int32_t c : sample_columns(t, p.seed + static_cast<std::uint32_t>(t))) {
+        for (std::int32_t r = 0; r < x.k; ++r) { a[r] = x.value(r, first + c); }
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const std::int32_t row   = rows[i];
+            const std::int32_t slice = (row / group_rows) * p.k;
+            double ref               = 0.0;
+            double magnitude         = 0.0;
+            for (std::int32_t k = 0; k < p.k; ++k) {
+                ref += oracle_rows[i].weight[k] * a[slice + k];
+                magnitude += oracle_rows[i].magnitude[k] * std::fabs(a[slice + k]);
+            }
+            double limit = coefficient * magnitude;
+            if (dtype == DType::BF16) { limit += kBf16UnitRoundoff * (std::fabs(ref) + limit); }
+            const double value = got[static_cast<std::size_t>(c) * p.n + row];
+            const double error = std::fabs(value - ref);
+            ++checked;
+            if (!std::isfinite(value) || error > limit) { ++violations; }
+            if (limit > 0.0) { worst_ratio = std::max(worst_ratio, error / limit); }
+        }
+    }
+    const char* name = dtype == DType::FP32 ? "FP32" : "BF16";
+    if (violations != 0) {
+        std::cerr << "FAIL " << p.label << " columns " << first << "+" << t << ' ' << name << ": "
+                  << violations << " of " << checked << " outputs exceed the A8 criterion (worst "
+                  << worst_ratio << ")\n";
+        return 1;
+    }
+    if (error_stats_enabled()) {
+        std::cout << "PASS " << p.label << " T=" << t << ' ' << name << " checked " << checked
+                  << " worst " << worst_ratio << " of the criterion\n";
+    }
+    return 0;
+}
+
+int run_graph_replay(const ProblemCase& p, const ops::I8G32Activation& x, const Weight& w,
+                     cudaStream_t stream) {
+    const std::size_t bytes = static_cast<std::size_t>(p.n) * sizeof(float);
+    GuardedDeviceBuffer eager(bytes);
+    GuardedDeviceBuffer replayed(bytes);
+    replayed.fill(0x7f);
+    Tensor eager_out(eager.data(), DType::FP32, {p.n, 1});
+    Tensor replay_out(replayed.data(), DType::FP32, {p.n, 1});
+    run_op(p, x, w, eager_out, stream);
+    cuda_check(cudaStreamSynchronize(stream), "eager call");
+
+    cudaGraph_t graph    = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    run_op(p, x, w, replay_out, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "end capture");
+    cuda_check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    cuda_check(cudaGraphLaunch(exec, stream), "replay");
+    cuda_check(cudaStreamSynchronize(stream), "replay");
+    cuda_check(cudaGraphExecDestroy(exec), "destroy exec");
+    cuda_check(cudaGraphDestroy(graph), "destroy graph");
+
+    std::vector<std::uint8_t> a(bytes);
+    std::vector<std::uint8_t> b(bytes);
+    eager.copy_to_host(a.data(), bytes);
+    replayed.copy_to_host(b.data(), bytes);
+    const std::string label = std::string(p.label) + " graph replay";
+    return verify_exact(label.c_str(), b, a) + replayed.verify_guards(label);
+}
+
+} // namespace
+
+int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
+                std::span<const std::int32_t> bf16_tokens, bool graph_replay) {
+    // Columns are taken from offset 0 and, for the offset-slice cases, from kSliceFirst.
+    constexpr std::int32_t kSliceFirst = 8;
+    std::int32_t max_t                 = 1;
+    for (const std::int32_t t : fp32_tokens) { max_t = std::max(max_t, t); }
+    for (const std::int32_t t : bf16_tokens) { max_t = std::max(max_t, t); }
+    max_t = std::max(max_t, kSliceFirst + 73);
+
+    const HostWeight host_weight = make_weight(p);
+    DeviceBuffer weight_storage(host_weight.payload.size());
+    weight_storage.copy_from_host(host_weight.payload.data(), host_weight.payload.size());
+    const Weight weight = device_weight(p, host_weight, weight_storage.p);
+
+    const std::int32_t input_rows      = p.groups * p.k;
+    const i8g32::HostActivation x_host = make_activation(input_rows, max_t, p.seed + 1);
+    DeviceActivation x{DeviceBuffer(x_host.codes.size()),
+                       DeviceBuffer(x_host.params.size() * sizeof(float))};
+    x.codes.copy_from_host(x_host.codes.data(), x_host.codes.size());
+    x.params.copy_from_host(x_host.params.data(), x_host.params.size() * sizeof(float));
+
+    const std::vector<std::int32_t> rows = sample_rows(p);
+    std::vector<OracleRow> oracle_rows;
+    oracle_rows.reserve(rows.size());
+    for (const std::int32_t row : rows) { oracle_rows.push_back(decode_row(p, host_weight, row)); }
+
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    int failures   = 0;
+    const auto run = [&](std::int32_t first, std::int32_t t, DType dtype) {
+        const std::size_t count = static_cast<std::size_t>(p.n) * t;
+        GuardedDeviceBuffer out(count * dtype_size(dtype));
+        out.fill(0x7f);
+        Tensor result(out.data(), dtype, {p.n, t});
+        run_op(p, x.columns(input_rows, max_t, first, t), weight, result, stream);
+        cuda_check(cudaStreamSynchronize(stream), "op");
+        failures += check_case(p, oracle_rows, rows, x_host, first, t, dtype,
+                               read_output(out, dtype, count));
+        failures += out.verify_guards(std::string(p.label) + " output");
+    };
+    for (const std::int32_t t : fp32_tokens) { run(0, t, DType::FP32); }
+    for (const std::int32_t t : bf16_tokens) { run(0, t, DType::BF16); }
+    for (const std::int32_t t : {1, 73}) { run(kSliceFirst, t, DType::FP32); }
+    if (graph_replay) {
+        failures += run_graph_replay(p, x.columns(input_rows, max_t, 0, 1), weight, stream);
+    }
+    cuda_check(cudaStreamDestroy(stream), "stream destroy");
+    return failures;
+}
+
+} // namespace ninfer::test::s8_a8

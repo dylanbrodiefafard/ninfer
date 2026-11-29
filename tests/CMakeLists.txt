@@ -632,6 +632,16 @@ ninfer_add_op_test(ninfer_speculative_round_test
 ninfer_add_op_test(ninfer_speculative_rollback_token_counts_test
   SOURCES ops/test_speculative_rollback_token_counts.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_linear_s8_a8_test
+  SOURCES ops/linear/test_s8_a8.cpp ops/linear/s8_a8_test_common.cpp
+  LIBRARIES ninfer_ops)
+set_property(TEST ninfer_linear_s8_a8_test APPEND PROPERTY LABELS slow)
+ninfer_add_op_test(ninfer_grouped_linear_test
+  SOURCES ops/test_grouped_linear.cpp ops/linear/s8_a8_test_common.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_i8g32_quantize_test
+  SOURCES ops/test_i8g32_quantize.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_linear_test(ninfer_linear_q4_a16_test ops/linear/test_q4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q5_a16_test ops/linear/test_q5_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q6_a16_test ops/linear/test_q6_a16.cpp)

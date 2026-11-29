@@ -1,0 +1,30 @@
+#pragma once
+
+// Shared qualification driver of the I8G32 (A8) integer-code projections: `linear` over an
+// I8G32Activation and `grouped_linear`.
+
+#include "core/tensor.h"
+
+#include <cstdint>
+#include <span>
+
+namespace ninfer::test::s8_a8 {
+
+struct ProblemCase {
+    const char* label;
+    QType qtype; // GGML_Q5_K or W8G32_F16S
+    std::int32_t n;
+    std::int32_t k; // reduction length of one group
+    std::int32_t groups;
+    std::uint32_t seed;
+};
+
+// Runs the public Op (`linear` when groups == 1, else `grouped_linear`) at every T of `fp32_tokens`
+// with FP32 output and every T of `bf16_tokens` with BF16 output, comparing sampled rows and
+// columns against the FP64 oracle; with `graph_replay`, also checks that a captured T = 1 call
+// replays to the eager bits. Columns sliced at a nonzero offset are checked at T = 1 and 73.
+// Returns the failure count.
+int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
+                std::span<const std::int32_t> bf16_tokens, bool graph_replay);
+
+} // namespace ninfer::test::s8_a8

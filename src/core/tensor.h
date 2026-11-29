@@ -37,6 +37,9 @@ enum class QType : std::uint16_t {
     I32_CTRL             = 6,
     NVFP4                = 7,
     FP8_E4M3FN_ROW_BF16S = 8,
+    // GGML Q5_K: 176-byte super-blocks of 256 K (FP16 d and dmin, twelve packed 6-bit scale and
+    // min bytes, 32 high-bit bytes, 128 low-nibble bytes), row-major with Contiguous layout.
+    GGML_Q5_K = 9,
 };
 
 enum class QuantLayout : std::uint16_t {

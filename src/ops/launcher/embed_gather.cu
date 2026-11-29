@@ -94,4 +94,12 @@ void embed_gather_fp8_launch(const Tensor& ids, const Weight& table, Tensor& out
     CUDA_CHECK(cudaGetLastError());
 }
 
+void embed_gather_q5k_launch(const Tensor& ids, const Weight& table, Tensor& out,
+                             cudaStream_t stream) {
+    embed_gather_q5k_row_5120_kernel<<<ids.ne[0], kEmbedGatherQ5kThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(table.qdata),
+        static_cast<float*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail
