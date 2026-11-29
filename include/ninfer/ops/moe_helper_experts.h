@@ -2,6 +2,7 @@
 
 #include "ninfer/ops/moe_expert_record.h"
 #include "ninfer/ops/moe_helper_contract.h"
+#include "ninfer/ops/moe_helper_signal.h"
 
 #include <hip/hip_runtime_api.h> // hipStream_t
 
@@ -98,23 +99,6 @@ struct MoeHelperE4m3Rows {
 };
 
 /**
- * Completion signal of a call with max_tokens <= kMoeHelperPersistentMaxTokens (48), for an
- * observer on another agent (the expert-helper mailbox's response publication word):
- *
- *   flag   U64, 8-byte aligned, may be host memory mapped into the device: receives *value.
- *   value  U64 [1], 8-byte aligned device memory, read on the device when the call executes.
- *
- * The call's last workgroup to finish stores *value to *flag with one system-scope release store,
- * after which the call writes no memory an observer may read: every store that precedes the call
- * in stream order and every store of y (including mapped y) happens-before any system-scope
- * acquire that reads that value. A null flag means no signal.
- */
-struct MoeHelperCompletionSignal {
-    std::uint64_t* flag        = nullptr;
-    const std::uint64_t* value = nullptr;
-};
-
-/**
  * Device operands of one moe_helper_experts call, with N = min(*tokens, max_tokens) compact tokens
  * read on the device when the call executes.
  *
@@ -139,8 +123,8 @@ struct MoeHelperCompletionSignal {
  *               stream order (a fence that writes back the device L2, then the publishing store).
  *   output_dtype y's element type: Fp32 or Bf16 at every max_tokens. Bf16 rounds the final
  *               FP32 partial to nearest even at the output store.
- *   completion  MoeHelperCompletionSignal, only at max_tokens <= 48; flag disjoint from every
- *               other operand, value disjoint from y.
+ *   completion  MoeHelperCompletionSignal (ninfer/ops/moe_helper_signal.h), only at
+ *               max_tokens <= 48; flag disjoint from every other operand, value disjoint from y.
  */
 struct MoeHelperExpertsArgs {
     const std::int32_t* tokens            = nullptr;
