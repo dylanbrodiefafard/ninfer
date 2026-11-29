@@ -36,6 +36,9 @@ namespace ninfer::ops {
  * is scaled_sum[g,t], with 8-byte stride over t and group stride nb[2] >= 8 T. Both group strides
  * describe the same column capacity (codes nb[2] / 32 == group_params nb[2] / 8), so a column
  * slice of an activation is again an activation.
+ * A producer may also store an exact representation that is not the codec of its value (the
+ * Engram rows, engram_activation in ninfer/ops/engram.h): every code in [-127, 127] and
+ * scaled_sum = FP32(scale * sum of the group's codes); consumers read codes times scale either way.
  * The value does not own storage.
  */
 struct I8G32Activation {

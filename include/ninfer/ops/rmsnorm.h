@@ -3,6 +3,7 @@
 #include "core/tensor.h"
 #include "ninfer/ops/a4_activation.h"
 #include "ninfer/ops/a8_activation.h"
+#include "ninfer/ops/i8g32_activation.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -24,6 +25,25 @@ namespace ninfer::ops {
  */
 void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, Tensor& out,
              cudaStream_t stream);
+
+/**
+ * RMSNorm of an FP32 activation published for the A8 projections:
+ *
+ *   y[d,t] = weight[d] * x[d,t] / sqrt((1/D) sum_d x[d,t]^2 + eps)
+ *
+ * written to `i8g32` (the I8G32 codec of the FP32 y, ninfer/ops/i8g32_activation.h) and/or
+ * `bf16` (BF16(y), contiguous 16-byte-aligned [D,T]); at least one is non-null. x is contiguous
+ * 16-byte-aligned finite FP32 [D,T] with D a multiple of 256 in [256, 8192], T >= 1 and a finite
+ * FP32 sum of squares per column; weight contiguous 16-byte-aligned FP32 [D]; eps positive and
+ * finite. No output overlaps an input or the other output.
+ *
+ * Numeric: the mean of squares is an FP32 reduction in a fixed order, the scale an FP32 rsqrt and
+ * y one FP32 product per element; the BF16 output rounds once and the codec is applied to the FP32
+ * y. The oracle is the FP64 formula. Workspace: none. Asynchronous on `stream`,
+ * graph-capturable; invalid arguments throw std::invalid_argument before any work is queued.
+ */
+void rmsnorm_i8g32(const Tensor& x, const Tensor& weight, float eps, I8G32Activation* i8g32,
+                   Tensor* bf16, cudaStream_t stream);
 
 /**
  * Unit-offset RMSNorm over D=5120 that publishes its output as an A8 activation

@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/radix_select.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
@@ -613,74 +614,14 @@ __global__ void __launch_bounds__(kTiledThreads)
 constexpr int kSelectThreads = 1024;
 constexpr int kSelectWarps   = kSelectThreads / kWarpSize;
 constexpr int kSelectTile    = 8 * kSelectThreads; // listing tile: eight blocks per thread
-constexpr int kRadixBins     = 256;
 // Chunks of at most kSelectClusterQueries queries whose rows exceed one listing tile are selected
 // by a cluster of kSelectClusterCtas CTAs per query; larger chunks fill the GPU with one CTA per
 // query, and a short row is cheaper on one CTA than across a cluster.
 constexpr int kSelectClusterCtas    = 8;
 constexpr int kSelectClusterQueries = 16;
-static_assert(kSelectWarps == kWarpSize && kRadixBins == 8 * kWarpSize);
+static_assert(kSelectWarps == kWarpSize);
 // Packed 16-bit tile counts: a tile holds fewer than 2^16 blocks.
 static_assert(kSelectTile < (1 << 16));
-
-// Unsigned comparison of the keys orders finite FP32 scores like FP32 comparison.
-__device__ __forceinline__ std::uint32_t score_key(float score) {
-    const std::uint32_t bits = __float_as_uint(score);
-    return (bits & 0x80000000U) != 0 ? ~bits : bits | 0x80000000U;
-}
-
-// Inclusive warp prefix sum.
-__device__ __forceinline__ int warp_inclusive_scan(int value, int lane) {
-#pragma unroll
-    for (int offset = 1; offset < kWarpSize; offset <<= 1) {
-        const int other = __shfl_up_sync(kFullWarpMask, value, offset);
-        if (lane >= offset) { value += other; }
-    }
-    return value;
-}
-
-// Exclusive prefix sum of `value` over the 1024-thread CTA in thread order; *total receives the
-// CTA sum. warp_totals is shared [32]. Every thread must call it. Three barriers: the warp totals
-// are published, scanned by warp 0, and kept intact until every thread has read them.
-__device__ __forceinline__ int block_exclusive_scan(int value, int* warp_totals, int* total) {
-    const int lane      = static_cast<int>(threadIdx.x) % kWarpSize;
-    const int warp      = static_cast<int>(threadIdx.x) / kWarpSize;
-    const int inclusive = warp_inclusive_scan(value, lane);
-    if (lane == kWarpSize - 1) { warp_totals[warp] = inclusive; }
-    __syncthreads();
-    if (warp == 0) { warp_totals[lane] = warp_inclusive_scan(warp_totals[lane], lane); }
-    __syncthreads();
-    const int before = warp == 0 ? 0 : warp_totals[warp - 1];
-    *total           = warp_totals[kSelectWarps - 1];
-    __syncthreads();
-    return before + inclusive - value;
-}
-
-// Thread block cluster primitives (PTX ISA 7.8, sm_90+).
-__device__ __forceinline__ int cluster_cta_rank() {
-    std::uint32_t rank;
-    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
-    return static_cast<int>(rank);
-}
-
-// Cluster-wide barrier: release orders this thread's shared-memory writes before every other
-// CTA's acquire, so distributed shared-memory reads after it observe them.
-__device__ __forceinline__ void cluster_sync() {
-    asm volatile("barrier.cluster.arrive.release.aligned;\n"
-                 "barrier.cluster.wait.acquire.aligned;\n" ::
-                     : "memory");
-}
-
-// Adds `value` to the int at `local` (an address in this CTA's shared memory) in the shared memory
-// of cluster CTA `rank`. The add is a fire-and-forget reduction; cluster_sync's release/acquire
-// makes it visible to the target CTA.
-__device__ __forceinline__ void cluster_shared_add(int* local, int rank, int value) {
-    const auto address = static_cast<std::uint32_t>(__cvta_generic_to_shared(local));
-    std::uint32_t remote;
-    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(remote) : "r"(address), "r"(rank));
-    asm volatile("red.relaxed.cluster.shared::cluster.add.s32 [%0], %1;\n" ::"r"(remote), "r"(value)
-                 : "memory");
-}
 
 // Lists the visible prefix [0, visible) into the output column (count = visible) or, with
 // visible = 0, an empty column; CTA `rank` of a cluster of `ctas` writes the 1024-entry stripes
@@ -692,14 +633,6 @@ __device__ __forceinline__ void list_prefix(std::int32_t* output, std::int32_t* 
         output[i] = i < visible ? i : -1;
     }
     if (rank == 0 && threadIdx.x == 0) { *count = visible; }
-}
-
-// Adds one to histogram[digit] for every calling lane, one shared atomic per distinct digit of
-// the warp (scores of nearby magnitude share their leading digits, so lanes collide heavily).
-__device__ __forceinline__ void histogram_add(int* histogram, unsigned digit, unsigned active,
-                                              int lane) {
-    const unsigned peers = __match_any_sync(active, digit);
-    if (lane == __ffs(peers) - 1) { atomicAdd(&histogram[digit], __popc(peers)); }
 }
 
 // Grid (chunk queries * Ctas), block 1024, cluster (Ctas): the Ctas CTAs of cluster i select for
@@ -792,28 +725,8 @@ __global__ void __launch_bounds__(kSelectThreads)
             totals = sums;
         }
         if (warp == 0) {
-            int counts[8];
-            int lane_total = 0;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                counts[j] = totals[kRadixBins - 1 - 8 * lane - j];
-                lane_total += counts[j];
-            }
-            const int through = warp_inclusive_scan(lane_total, lane);
-            int above         = through - lane_total;
-            if (above < remaining && remaining <= through) {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    if (above + counts[j] >= remaining) {
-                        const auto digit =
-                            static_cast<std::uint32_t>(kRadixBins - 1 - 8 * lane - j);
-                        pass_prefix    = prefix | (digit << shift);
-                        pass_remaining = remaining - above;
-                        break;
-                    }
-                    above += counts[j];
-                }
-            }
+            radix_digit_decision(totals, prefix, shift, remaining, lane, &pass_prefix,
+                                 &pass_remaining);
         }
         __syncthreads();
         prefix    = pass_prefix;
@@ -838,8 +751,8 @@ __global__ void __launch_bounds__(kSelectThreads)
     // Separate sums: a range may hold up to 65536 ties (fewer than `budget` blocks are above).
     int above_total = 0;
     int tie_total   = 0;
-    (void)block_exclusive_scan(above_count, warp_totals, &above_total);
-    (void)block_exclusive_scan(tie_count, warp_totals, &tie_total);
+    (void)block_exclusive_scan<kSelectThreads>(above_count, warp_totals, &above_total);
+    (void)block_exclusive_scan<kSelectThreads>(tie_count, warp_totals, &tie_total);
     int above_before = 0;
     int ties_before  = 0;
     if constexpr (Ctas > 1) {
@@ -864,7 +777,7 @@ __global__ void __launch_bounds__(kSelectThreads)
             packed += base + j < last && keys[j] == prefix ? 1 << 16 : 0;
         }
         int tile_total   = 0;
-        const int before = block_exclusive_scan(packed, warp_totals, &tile_total);
+        const int before = block_exclusive_scan<kSelectThreads>(packed, warp_totals, &tile_total);
         int above_rank   = above_before + (before & 0xFFFF);
         int tie_rank     = ties_before + (before >> 16);
 #pragma unroll

@@ -139,4 +139,58 @@ void validate_s8_a8_call(const S8A8Problem& problem, const Weight& weight, const
     }
 }
 
+void validate_s8_a8_pair(const S8A8Problem& first, const Weight& first_weight,
+                         const Tensor& first_out, const S8A8Problem& second,
+                         const Weight& second_weight, const Tensor& second_out,
+                         const I8G32Activation& x, const char* op) {
+    validate_s8_a8_call(first, first_weight, x, first_out, op);
+    validate_s8_a8_call(second, second_weight, x, second_out, op);
+    const auto fail = [op](const char* what) {
+        throw std::invalid_argument(std::string(op) + ": " + what);
+    };
+    // The registered pairs: attn_q_a with attn_kv, and the shared expert's gate with up. Both
+    // share their decode-band K split (10 and 8 in kRegistered), which the single launch requires.
+    const auto is = [](const S8A8Problem& p, QType qtype, std::int32_t n, std::int32_t k) {
+        return p.qtype == qtype && p.n == n && p.k == k && p.groups == 1;
+    };
+    const bool q_a_kv =
+        is(first, QType::W8G32_F16S, 1280, 5120) && is(second, QType::W8G32_F16S, 512, 5120);
+    const bool gate_up =
+        is(first, QType::GGML_Q5_K, 2304, 5120) && is(second, QType::GGML_Q5_K, 2304, 5120);
+    if (!q_a_kv && !gate_up) { fail("unregistered pair of weight problems"); }
+    if (find_registered(first)->decode_k_split != find_registered(second)->decode_k_split) {
+        fail("the pair's problems must share their decode-band K split");
+    }
+    if (first_out.dtype != second_out.dtype) { fail("both outputs must have one dtype"); }
+
+    struct Range {
+        std::uintptr_t begin;
+        std::uintptr_t end;
+    };
+
+    const auto range = [](const void* data, std::size_t bytes) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(data);
+        return Range{begin, begin + bytes};
+    };
+    const auto overlap     = [](Range a, Range b) { return a.begin < b.end && b.begin < a.end; };
+    const Range outputs[2] = {range(first_out.data, first_out.bytes()),
+                              range(second_out.data, second_out.bytes())};
+    // The activation planes may be column slices: their extent runs from the first group's
+    // first column to the last group's last column.
+    const auto extent = [](const Tensor& plane) {
+        return static_cast<std::size_t>(plane.nb[2]) * static_cast<std::size_t>(plane.ne[2] - 1) +
+               static_cast<std::size_t>(plane.nb[1]) * static_cast<std::size_t>(plane.ne[1]);
+    };
+    const Range inputs[4] = {range(x.codes.data, extent(x.codes)),
+                             range(x.group_params.data, extent(x.group_params)),
+                             range(first_weight.payload, first_weight.payload_bytes),
+                             range(second_weight.payload, second_weight.payload_bytes)};
+    if (overlap(outputs[0], outputs[1])) { fail("outputs must not overlap"); }
+    for (const Range out : outputs) {
+        for (const Range in : inputs) {
+            if (overlap(out, in)) { fail("an output overlaps the activation or a weight"); }
+        }
+    }
+}
+
 } // namespace ninfer::ops::detail

@@ -24,14 +24,23 @@ bool overlaps(const Tensor& a, const Tensor& b) {
 } // namespace
 
 bool bf16_projection_admits(std::int32_t output_rows, std::int32_t input_rows) {
-    return input_rows == 2560 &&
-           (output_rows == 96 || output_rows == 128 || output_rows == 512 || output_rows == 544 ||
-            output_rows == 2560 || output_rows == 10240);
+    switch (input_rows) {
+    case 2560: // Qwen3.8-Flash-Next
+        return output_rows == 96 || output_rows == 128 || output_rows == 512 ||
+               output_rows == 544 || output_rows == 2560 || output_rows == 10240;
+    case 5120: // DeepSeek-V4.1-Flash indexer head weights, router, compressor
+        return output_rows == 32 || output_rows == 192 || output_rows == 512;
+    case 1280: // DeepSeek-V4.1-Flash indexer query
+        return output_rows == 4096;
+    default:
+        return false;
+    }
 }
 
-DType bf16_projection_output_dtype(std::int32_t output_rows) {
-    // The QSA indexer query [512] and key [128] projections feed BF16 QSA inputs.
-    return output_rows == 128 || output_rows == 512 ? DType::BF16 : DType::FP32;
+DType bf16_projection_output_dtype(std::int32_t output_rows, std::int32_t input_rows) {
+    // The Flash-Next QSA indexer query [512] and key [128] projections feed BF16 QSA inputs.
+    return input_rows == 2560 && (output_rows == 128 || output_rows == 512) ? DType::BF16
+                                                                            : DType::FP32;
 }
 
 void bf16_projection(const Tensor& x, const Tensor& weight, Tensor& y, cudaStream_t stream) {
@@ -51,7 +60,7 @@ void bf16_projection(const Tensor& x, const Tensor& weight, Tensor& y, cudaStrea
         throw std::invalid_argument(
             "bf16_projection: x must be aligned contiguous BF16 [K,T], T>0");
     }
-    const DType output_dtype = bf16_projection_output_dtype(output_rows);
+    const DType output_dtype = bf16_projection_output_dtype(output_rows, input_rows);
     if (y.dtype != output_dtype || y.ne[0] != output_rows || y.ne[1] != tokens || y.ne[2] != 1 ||
         y.ne[3] != 1 || !aligned_contiguous(y)) {
         throw std::invalid_argument(

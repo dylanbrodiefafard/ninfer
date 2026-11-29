@@ -17,12 +17,15 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// Routes, by output rows N and tokens T (public-Op measurements on RTX 5090 in bench/README.md):
+// Routes, by output rows N and tokens T (public-Op measurements of the K = 2560 shapes on RTX
+// 5090 in bench/README.md):
 //   - small-T MMA (below) for T <= 48 at N in {96, 128, 512, 544}, T = 1 included, and for
-//     T = 2..48 at N = 2560;
+//     T = 2..48 at N = 2560; the DeepSeek-V4.1-Flash shapes ([32|192|512, 5120], [4096, 1280])
+//     take the same route for T <= 48 by N, [4096, 1280] with a 4-warp schedule (K = 1280 is
+//     not a multiple of the 8-warp schedules' 512-value K slice);
 //   - the GEMV for T = 1 at N in {2560, 10240}, where it reads the weight at 73% and 89% of the
 //     sustained DRAM roof;
-//   - the tensor-core GEMM for T > 48, and for every T >= 2 at N = 10240, where it reads the
+//   - the tensor-core GEMM for T > 48, and for every T >= 2 at [10240, 2560], where it reads the
 //     50 MiB weight at 74% of the roof.
 constexpr std::int32_t kSmallTMaxTokens = 48;
 
@@ -32,8 +35,9 @@ using DecodeSchedule =
     Bf16GemvSchedule<8, 2, 1, 8, 4, Bf16ActivationAccess::Direct, Bf16WeightCache::Default,
                      Bf16PhaseOrder::RowSwizzled, 1, 1, 1, 2>;
 
-// GEMM: the production BF16 GEMM tile (64 rows x 128 tokens) where N is a multiple of 64 (every
-// projection but two), and a 32-row tile for the 96-row gate and 544-row MoE control projections.
+// GEMM: the production BF16 GEMM tile (64 rows x 128 tokens) where N is a multiple of 64, and a
+// 32-row tile for the others (the 96-row gate, the 544-row MoE control and the 32-row DeepSeek
+// indexer head-weight projections).
 template <class Geometry>
 using PrefillSchedule = std::conditional_t<
     (Geometry::kOutputRows % 64) == 0, Bf16MmaProductionSchedule<Geometry>,
@@ -67,12 +71,17 @@ struct SmallTSchedule {
     static constexpr int kRowsPerCta              = 8 * RowTiles;
 };
 
-// Measured schedules. Each keeps its launch within one wave of the 170 SMs: Narrow launches
-// N/8 * div_up(T,16) CTAs (N in {96, 128} for every T <= 48, N in {512, 544} for T <= 32), Wide
-// N/16 * div_up(T,16) (N in {512, 544}, T = 33..48), and Whole N/16 = 160 (N = 2560, T = 2..48).
+// Schedules measured at K = 2560 (bench/ops/bf16_projection_bench.cpp). Each keeps those launches
+// within one wave of the 170 SMs: Narrow launches N/8 * div_up(T,16) CTAs (N in {96, 128} for
+// every T <= 48, N in {512, 544} for T <= 32), Wide N/16 * div_up(T,16) (N in {512, 544},
+// T = 33..48), and Whole N/16 = 160 (N = 2560, T = 2..48). The DeepSeek shapes reuse Narrow and
+// Wide by N (N/8 = 4 and 24 CTAs per token tile at N = 32 and 192).
 using SmallTNarrow = SmallTSchedule<1, 8, SmallTTokenSplit::PerTile>;
 using SmallTWide   = SmallTSchedule<2, 8, SmallTTokenSplit::PerTile>;
 using SmallTWhole  = SmallTSchedule<2, 8, SmallTTokenSplit::Whole>;
+// [4096, 1280]: 4 warps of 320 K values, 16 rows per CTA, N/16 * div_up(T,16) CTAs (256 per
+// token tile, more than one wave).
+using SmallTShortK = SmallTSchedule<2, 4, SmallTTokenSplit::PerTile>;
 
 // Output element conversion: FP32 stores the accumulator unrounded, BF16 rounds it to nearest even.
 template <class Element>
@@ -353,7 +362,8 @@ void launch_small_t_tiles(const __nv_bfloat16* x, const __nv_bfloat16* weight, E
                           std::int32_t tokens, cudaStream_t stream) {
     const dim3 grid(Geometry::kOutputRows / Schedule::kRowsPerCta,
                     div_up(tokens, kSmallTTokenTile * TokenTiles));
-    // Row and token strides are 5120 bytes, so the bases decide every lane's alignment.
+    // Row and token strides are 2 K bytes, a multiple of 32, so the bases decide every lane's
+    // alignment.
     static_assert((Geometry::kInputRows * sizeof(__nv_bfloat16)) % 32 == 0);
     const bool aligned32 =
         ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(weight)) % 32) ==
@@ -436,6 +446,12 @@ void launch_problem(const __nv_bfloat16* x, const __nv_bfloat16* weight, Element
         } else {
             launch_gemm<Geometry>(x, weight, y, tokens, stream);
         }
+    } else if constexpr (Geometry::kInputRows == 1280) {
+        if (tokens <= kSmallTMaxTokens) {
+            launch_small_t<Geometry, SmallTShortK>(x, weight, y, tokens, stream);
+        } else {
+            launch_gemm<Geometry>(x, weight, y, tokens, stream);
+        }
     } else if constexpr (N < 512) {
         if (tokens <= kSmallTMaxTokens) {
             launch_small_t<Geometry, SmallTNarrow>(x, weight, y, tokens, stream);
@@ -460,6 +476,26 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
                             cudaStream_t stream) {
     const auto* activation = reinterpret_cast<const __nv_bfloat16*>(x);
     const auto* matrix     = reinterpret_cast<const __nv_bfloat16*>(weight);
+    if (input_rows == 5120) {
+        switch (output_rows) {
+        case 32:
+            launch_problem<Bf16GemvGeometry<32, 5120>>(activation, matrix, y, tokens, stream);
+            return;
+        case 192:
+            launch_problem<Bf16GemvGeometry<192, 5120>>(activation, matrix, y, tokens, stream);
+            return;
+        case 512:
+            launch_problem<Bf16GemvGeometry<512, 5120>>(activation, matrix, y, tokens, stream);
+            return;
+        default:
+            throw std::logic_error(
+                "bf16_projection: unadmitted FP32-output height reached the launcher");
+        }
+    }
+    if (input_rows == 1280 && output_rows == 4096) {
+        launch_problem<Bf16GemvGeometry<4096, 1280>>(activation, matrix, y, tokens, stream);
+        return;
+    }
     if (input_rows != 2560) {
         throw std::logic_error("bf16_projection: unadmitted input width reached the launcher");
     }

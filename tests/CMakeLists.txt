@@ -298,6 +298,11 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_frontend_test
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
+# The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
+  SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_deepseek_v4_1_flash_engram)
 set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4_1_flash_grammar_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
@@ -636,6 +641,10 @@ ninfer_add_op_test(ninfer_linear_s8_a8_test
   SOURCES ops/linear/test_s8_a8.cpp ops/linear/s8_a8_test_common.cpp
   LIBRARIES ninfer_ops)
 set_property(TEST ninfer_linear_s8_a8_test APPEND PROPERTY LABELS slow)
+ninfer_add_op_test(ninfer_linear_pair_s8_a8_test
+  SOURCES ops/linear_pair/test_s8_a8.cpp ops/linear/s8_a8_test_common.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_linear_pair_s8_a8_test)
 ninfer_add_op_test(ninfer_grouped_linear_test
   SOURCES ops/test_grouped_linear.cpp ops/linear/s8_a8_test_common.cpp
   LIBRARIES ninfer_ops)
@@ -656,6 +665,38 @@ ninfer_add_op_test(ninfer_iq_expert_partition_test
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_rmsnorm_i8g32_test
+  SOURCES ops/test_rmsnorm_i8g32.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_rmsnorm_i8g32_test)
+ninfer_add_op_test(ninfer_kv_row_encode_test
+  SOURCES ops/test_kv_row_encode.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_kv_row_encode_test)
+ninfer_add_op_test(ninfer_sparse_mqa_state_test
+  SOURCES ops/test_sparse_mqa_state.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_sparse_mqa_state_test)
+ninfer_add_op_test(ninfer_sparse_mqa_attention_test
+  SOURCES ops/test_sparse_mqa_attention.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_sparse_mqa_attention_test)
+ninfer_add_op_test(ninfer_index_select_test
+  SOURCES ops/test_index_select.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_index_select_test)
+ninfer_add_op_test(ninfer_mhc_test
+  SOURCES ops/test_mhc.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_mhc_test)
+ninfer_add_op_test(ninfer_engram_activation_test
+  SOURCES ops/test_engram_activation.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_engram_activation_test)
+ninfer_add_op_test(ninfer_sqrt_softplus_route_test
+  SOURCES ops/test_sqrt_softplus_route.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_sqrt_softplus_route_test)
 ninfer_add_linear_test(ninfer_linear_q4_a16_test ops/linear/test_q4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q5_a16_test ops/linear/test_q5_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q6_a16_test ops/linear/test_q6_a16.cpp)

@@ -99,6 +99,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/prepare_masked_block.cu
   ops/launcher/residual_add.cu
   ops/launcher/rmsnorm.cu
+  ops/launcher/rmsnorm_i8g32.cu
   ops/launcher/residual_rmsnorm.cu
   ops/launcher/rope.cu
   ops/launcher/sampling.cu
@@ -225,6 +226,12 @@ add_library(ninfer_ops STATIC
   ops/wrapper/grouped_linear.cpp
   ops/wrapper/i8g32_quantize.cpp
   ops/launcher/i8g32_quantize.cu
+  ops/wrapper/sparse_mqa.cpp
+  ops/launcher/sparse_mqa.cu
+  ops/wrapper/mhc.cpp
+  ops/launcher/mhc.cu
+  ops/wrapper/sqrt_softplus_route.cpp
+  ops/launcher/sqrt_softplus_route.cu
   ops/wrapper/gdn_gating.cpp
   ops/wrapper/gdn_gating_proj.cpp
   ops/wrapper/gdn_input_proj.cpp
@@ -248,6 +255,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/prepare_masked_block.cpp
   ops/wrapper/residual_add.cpp
   ops/wrapper/rmsnorm.cpp
+  ops/wrapper/rmsnorm_i8g32.cpp
   ops/wrapper/residual_rmsnorm.cpp
   ops/wrapper/rope.cpp
   ops/wrapper/sampling.cpp
