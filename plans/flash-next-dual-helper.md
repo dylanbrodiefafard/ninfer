@@ -34,7 +34,7 @@ C11–C12 4%.
    **cold** helper holds the rest. The rule ranks the minimum link capacity along each helper's
    path to its root port (maximum speed × trained width) and takes the first address on a tie.
    `--expert-helper-roles ordered` pins the first address as hot and is validated against the
-   topology. Roles are resolved from sysfs alone, before any helper is constructed. In this layout
+   topology. Roles are resolved from sysfs alone, in host admission before the model load. In this layout
    the rule makes R9700 #2 hot (32 GT/s × 8) and R9700 #1 cold (16 GT/s × 4). One helper skips all
    of it.
 4. **Step 1, durable copies only, is the whole plan.** The hot helper holds today's bank; the cold
@@ -133,10 +133,16 @@ reports 32 GT/s x16, its internal link. The chipset bridges report 16 GT/s x4, a
     says that a larger `--kv-capacity` shrinks P, notes that the bound moves with the hot card's
     free VRAM, and suggests dropping the second address. `plan_expert_helper_pair` raises it as
     `ExpertColdBankEmpty` (S1). The smallest `--kv-capacity` figure needs the Program's KV-to-P
-    mapping and joins the message in S2, where startup first reaches the planner.
-  - Until S4, Program construction with two addresses resolves the roles from sysfs (§3.2) and
-    then fails with the role line, so the option, the role rule and their errors are live while
-    two-helper execution is not.
+    mapping and joins the message in S4, the first stage at which the refusal can be reached by a
+    two-helper start that would otherwise run.
+  - `--expert-helper-roles` is `std::optional` in every options struct: any value, `auto`
+    included, is rejected with fewer than two addresses.
+  - Host admission (`targets::validate_expert_helper_option`, run by product preflight and by
+    `Package::validate_options` before the model load) resolves the roles from sysfs (§3.2) and
+    returns the assignment; the Engine hands it to Program in `ProgramOptions`. Until S4, Program
+    construction with two addresses fails with the role line (from S2a, after placement and
+    upload), so the option, the role rule and their errors are live while two-helper execution is
+    not.
   - No request-level toggle, automatic discovery or HTTP field is added.
 
 ### 3.2 Role rule (two helpers only)
@@ -163,8 +169,8 @@ reports 32 GT/s x16, its internal link. The chipset bridges report 16 GT/s x4, a
   VRAM samples and read a rate disturbed by the startup disk read on the same uplink.
 - **`ordered`.** The first address is hot. Startup fails if its path capacity is below the
   second's, naming both capacities.
-- **When.** Roles are resolved from sysfs before any `ExpertHelper` is constructed and before CUDA
-  capture (§8.3), because the role selects each helper's captured import route and prefill
+- **When.** Roles are resolved from sysfs in host admission, before the model load, any
+  `ExpertHelper` construction and CUDA capture (§8.3), because the role selects each helper's captured import route and prefill
   protocol, and the 5090 graphs bind the join order and each helper's panels and publish CTA. The
   role is a constructor argument of `ExpertHelper`.
 - The capacities, the shared flag and the roles appear in the startup line and in
@@ -211,7 +217,7 @@ role-specific, on the cold role:
 - today's kernels with one CTA group, one word and one partial (the join's two-partial form is a
   separate instantiation).
 
-S1 checks placement byte for byte in `static` and `adaptive`; S2 and S4 check outputs bit for bit
+S1 checks placement byte for byte in `static` and `adaptive`; S2a–S2c and S4 check outputs bit for bit
 (`lanes-check`, graph/eager) against a base binary.
 
 ## 4. Step 1 placement
@@ -224,7 +230,7 @@ F3 flex slots. All routed records total 50.29 GB. Record sizes: NVFP4 2,764,800 
 
 | Tier | Two helpers, 1M / 8 lanes |
 |---|---|
-| P (5090 fixed) | about 11.9 GB: the second helper's 5090 buffers (partition outputs and panels, about 50 MiB) and the cold helper's one-entry prefill landing (4,096 × 5,120 B ≈ 21 MB, §6) cost about 35 F3 records. S1's oracle reports the exact count. |
+| P (5090 fixed) | about 11.9 GB: the second helper's 5090 buffers (partition outputs and panels, about 50 MiB) and the cold helper's one-entry prefill landing (4,096 × 5,120 B ≈ 21 MB, §6) cost about 35 F3 records. S2a's two-instance startup reports the exact count. |
 | Hot durable | today's H: 1,108 NVFP4 + about 15,118 F3 ≈ 33.25 GB |
 | Cold durable | the rest of the complement: about 2,560 F3 ≈ 5.1 GB (today's T and the records P loses) |
 | Cold spare | about 28.2 GB, unused: no replicas (§10) and no KV on a helper (§9.4) |
@@ -512,7 +518,7 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 - **Two-instance test mode.** Both instances share one device, so free VRAM cannot split the bank:
   each instance gets an explicit fixed bank budget of 14 GB, and the set hands each instance the
   other's measured deltas as foreign use. The 64K complement of 26.1 GB splits into a 14 GB hot
-  bank and a 12.1 GB cold bank. S2 starts this mode as one of its gate cases.
+  bank and a 12.1 GB cold bank. S2a starts this mode as one of its gate cases.
 - The record pass dispatches each record to P, a bank or warm mirrors from the same read slot. A
   slot is reused only after the CUDA event and the HIP fences of every helper the chunk used.
 - Upload checksums and the nonce exchange run per helper (the nonce covers a split round per
@@ -652,8 +658,11 @@ Until card 2 is installed only the existing R9700 lock applies; the lock for car
 | **S0 prerequisite** x16 baseline (orchestrator, before the split) | Fixed-work `lanes-time` cells at x16 (C1 K5, C3 K5, C4 K3, C8 K3, C12 K2; 1M KV; adaptive residency) and one 16K and one 64K prefill, in `out/sol/dual-helper/x16-baseline/`. | Recorded before the slot is split; it is the only chance (F4). | today's host |
 | **S0** Split and link gate (user and agent) | Bifurcate the slot; install card 2. Re-read every PCI address (`lspci`, sysfs) and both ROCm UUIDs (`rocminfo`); update the serve launcher and compose file. Record each card's trained link under a copy loop (`lspci -vv` LnkSta), 120 s of concurrent 1 GiB copies on both x8 halves and on the chipset card with NVML replay and PCIe advanced error reporting counters, per-card pinned H2D/D2H and mapped-read rates, `hipDeviceCanAccessPeer`. Repeat the x16 baseline cells in mode A; record CUDA-only C8 and a KV-tier restore (M10). | The 5090 and card 2 both train at Gen5 x8 under load, card 1 at Gen4 x4; zero replay and error counts. **Stop rule:** if either x8 half trains at Gen4, stop and decide with the user (Gen4 x8 on the 5090 costs about 4.7% weighted in mode A). | card 2 |
 | **S0b** One helper on card 2 (mode B, no code) | Serve with `--expert-helper-pci` set to card 2's address and its ROCm UUID. One-helper Engine real suite on card 2. Repeat the x16 baseline cells in mode B. | Engine suite passes; mode B becomes the serving configuration and the S6 baseline. | card 2 |
-| **S1** Options, roles, placement (CPU). **Done** (ef644f163). | Repeated flag, Engine vector, `--expert-helper-roles`, validation; role rule over sysfs, resolved before helper construction; `plan_expert_helper_pair`; side token `owner`; Program refuses two helpers after resolving roles. | Role tests over fake sysfs trees: this host's chipset chain, the bifurcated layout (the 5090 and R9700 #2 on two Gen5 x8 root ports, R9700 #1 on the chipset: 2,560 against 640), both cards on the chipset, idle-downtrained current speeds, missing and unparsable files, `ordered` contradiction, tie → first address. Placement oracle at 1M/8 lanes, maximum KV and the 14 GB test-mode budget at 64K; hot bank equal to the one-helper H; T = ∅; empty-cold refusal with the P bound; overflow error. Parser and preflight tests. CPU tests, clang-tidy. | — |
-| **S2** Helper set core. **Ready to implement.** | `ExpertHelperSet` with two helpers: role-carrying construction, sequential construction with foreign-use attribution, shared registrations made before placement and charged to both reserves, alias checks, per-helper mirror staging, `ExpertMovementCudaHip` over the set, declaration order and failed-join retention of storage and backing memory (§8.1, §8.3); coordination rules (§5.3); the 5090's trained link in the startup line. Two-instance test mode (parity tool and tests only): 14 GB fixed bank budget per instance; qualification-only holds on one instance (held import, delayed publish, held response, in the style of `BulkCopyFault::Hold`). | Two-instance startup passes placement accounting at 64K (both banks allocated, no reserve or free-VRAM-growth throw); mailbox suite and word-atomicity fuzz per instance; nonce exchange both; held cold instance: response after the hot helper's next layer, cold-only deadline expiry, cold import that sees cancellation mid-wait, cold launch failure after graph A; hot seal mid-copy at 48 or more columns; cold import leader failure mid-wait (the copy CTAs exit on the leader's count-0 flag); each poisons the round and drains both; abandoned mirror readback on one helper beside a readback on the other; teardown and retention; one-helper `lanes-check` bit identity against a base binary. Never racecheck cross-device tests. | — |
+| **S1** Options, roles, placement (CPU). **Done** (ef644f163; review fixes follow it). | Repeated flag, Engine vector, optional `--expert-helper-roles`, validation; role rule over sysfs, resolved in host admission before the model load; `plan_expert_helper_pair`; side token `owner`; Program refuses two helpers after resolving roles. | Role tests over fake sysfs trees: this host's chipset chain, the bifurcated layout (the 5090 and R9700 #2 on two Gen5 x8 root ports, R9700 #1 on the chipset: 2,560 against 640), both cards on the chipset, idle-downtrained current speeds, missing and unparsable files, `ordered` contradiction, tie → first address. Placement oracle at 1M/8 lanes, maximum KV and the 14 GB test-mode budget at 64K; hot bank equal to the one-helper H; T = ∅; empty-cold refusal with the P bound; overflow error. Parser and preflight tests. CPU tests, clang-tidy. | — |
+| **S2a** Placement owned by the set. | `ExpertHelperSet` (`runtime/expert_helper_set.h`) owned by Program, with one or two helpers: sequential construction in role order (hot first), each helper with its role; free-VRAM samples of every helper device around each construction and placement step, every drop on another helper's device recorded as that helper's foreign use, which its measured use excludes; planning moves from `ExpertHelper` to the set: one helper keeps today's plan with the registration fixed point, two use `plan_expert_helper_pair` from each helper's measured budget or, in the two-instance test mode, a fixed 14 GB bank budget each; each helper's `place()` takes the set's placement and allocates and uploads its own bank; the upload source is registered once by the set for both uploaders; the record pass sends each record to P, the hot bank, the cold bank or warm mirrors. Two-instance test mode: a Program-level qualification option (parity tool flag, Flash-Next tests), both instances on the one `--expert-helper-pci` device, `ordered` roles. Two helpers still fail construction after the upload, with the role and tier lines. | CPU: placement, role, parser and preflight tests; OFF and HIP builds; clang-tidy. GPU: one-helper `lanes-check` bit identity against a `da9536d67` base build (static and adaptive, graph and eager); two-instance startup at 64K reaches the refusal after both uploads verify (both banks allocated, no reserve or free-VRAM-growth throw) and reports both fixed-slot inventories, which give the P loss count of §4.1 against a one-helper start at the same shape. Opus review of the diff before the GPU gate. | — |
+| **S2b** Shared host ranges. | `HipSharedHostRegistration` (one registration, unregistered once, alias resolved per device) for the read slots and the adaptive RAM slack, which moves from `ExpertMovementCudaHip` to the set and is charged to both reserves; mailbox registrations charged to both devices; alias checks in each nonce exchange; per-helper mirror staging; `ExpertMovementCudaHip` over the set; declaration and destruction order and failed-join retention of every helper's storage, the set's registrations and their backing memory (§8.1); the 5090's trained link in the startup line (§8.3). | CPU gate as S2a. GPU: two-instance startup with `adaptive`; mailbox suite and word-atomicity fuzz per instance; nonce exchange on both; abandoned mirror readback on one helper beside a readback on the other; teardown and retention; one-helper `adaptive` bit identity. Opus review before GPU. | — |
+| **S2c** Round coordination. | §5.3 without the cold import: `start_round`/`launch` split; a partial begin cancels and drains the started helpers before graph A; cross-abort through a new public `ExpertMailbox` host abort that writes the abort lines with a stated failure code, used by the set's `finish` when joining one helper faults and after a cold launch failure; per-mailbox watchdogs, disarmed only after all words of both. | CPU gate as S2a. GPU: two-instance begin/finish/cancel cycles with injected start and launch failures; each poisons the round and drains both; one-helper bit identity. Opus review before GPU. | — |
+| **S2d** Qualification holds. | Qualification-only holds on one instance in the style of `BulkCopyFault::Hold`: held import, delayed publish, held response. | CPU gate as S2a. GPU, on two instances: response after the hot helper's next layer, cold-only deadline expiry, cold launch failure after graph A, hot seal mid-copy at 48 or more columns; each poisons the round and drains both. The cold import cases (cancellation mid-wait and leader failure mid-wait, V2) need S3's `Mapped` import and move to S3 (Op level) and S4 (round level). Never racecheck cross-device tests. Opus review before GPU. | — |
 | **S3** Ops. **Ready to implement.** | Partition with owner bitset and per-helper VRAM panels; per-helper-CTA publish and acquire; two-partial decode join; `ExpertImportRoute` in both views; cold `Mapped` import at every width with one polling leader; wire v5 counted prefill header; cold device-counted prefill (compaction, import, grouped Op with device count, mapped response, core counted landing, three-input prefill join). | Exact oracles for the two-partial decode join and the three-input prefill join in the documented order (including absent partials and −0, an empty hot layer and an empty cold layer); cold import flag on every exit path and grid ≤ 25 CTAs; FP64 oracles for per-helper restrictions at T = 1, 4, 20, 48, 72, 96 and prefill 49–4,096 rows, all-local, all-hot, all-cold and mixed; byte-exact cold import against the published rows, beside x4 copy loops; compaction exactness; one-helper dispatch bit identity; memcheck and racecheck of the CUDA Ops. **Round-trip check:** the cold prefill round trip at 4K with 2% and 10% rows is shorter than the hot round trip measured beside it, else stop (§6 fallback). Prefill cold row share measured from the route census. | — |
 | **S4** Forward and scheduler. **Ready to implement.** | Decode, verify, split and prefill rounds with two helpers; begin, finish and cancel; graph seams; memory report. | On two instances: graph/eager exactness; `pipeline-check`; teacher-forced decode panel (two helpers, one helper and CUDA-only against the study reference, within the route floor, criterion of §5.2 frozen before the run); prefill-mode panel; state and tier exactness; Engine real suite `--with-helper` with two instances; short needle suite; one-helper fixed-work overhead check (C1 K5, C8 K3; within ±0.3%). | — |
 | **S5** Mirrors and adaptive residency | Mirror domain over both banks, staging per helper; `Owner` side; directory locations hot and cold; hot ↔ cold exchange with host-mediated cross-device sequencing; owner-bitset device check; per-link copy budget as time (two helpers only). | Simulated-device executor tests; CPU replay of `movement_replay.py` with two helpers; on two instances, the RM correctness plan (§17.6) extended to hot ↔ cold, with an injected owner/bank-table mismatch; `adaptive` with one helper unchanged. | — |
@@ -661,6 +670,12 @@ Until card 2 is installed only the existing R9700 lock applies; the lock for car
 | **S7** Retune and close | Retunes measured on the x16 or chipset links (F8): DFlash K rows with a helper by a short fixed-arm sweep at C3 and C4 (then the rest from the speculation log), the `Split48` DMA threshold of the hot import, the split-round rule; copy budgets per link at the measured rates (F9). Remove the two-instance test mode (question 4); move stable content into the active documents and AGENTS.md; delete this plan. | Each retune is a paired fixed-work or serving A/B within the time budget. Doc review and `git diff --check`. | card 2 |
 | **P1** (optional, prefill only) 5090 prefill copies off the compute stream | Issue `expert_mailbox_cuda_prefill_publish`/`_acquire` copies and kernels on a transfer stream joined by event, so they overlap the next sub-chunk (F1). | Measured first: 16K and 64K prefill A/B; decode unchanged. | card 2 |
 
+- **The S2 split.** Placement is planned per helper today (`ExpertHelper::Impl::plan_with_registration`,
+  called by `place()` through `plan_expert_helper`), and helpers exist only inside Program, so the
+  set must first own placement before shared ranges and coordination can be built on it: S2a
+  (placement), S2b (shared ranges), S2c (coordination), S2d (holds), each with its own CPU gate,
+  Opus review and GPU gate. S1 could not report the P loss count of §4.1: it depends on the second
+  helper's 5090 buffers, which first exist in S2a's two-instance startup.
 - **Testing before card 2.** S2–S5 complete on the current host. The two-instance mode uses a fixed
   14 GB bank budget per instance (§8.3) and shapes whose complement fits both: the 64K shape
   (complement 26.1 GB: hot 14 GB, cold 12.1 GB) or an explicit fixed P budget. It never exercises a
@@ -721,15 +736,15 @@ Correctness review (`out/sol/dual-helper/review-correctness.md`):
 | M2 | Ungated copies on x4 slow the slow helper | Per-link budget: one in flight, only after an idle boundary, bytes per epoch, one budget for a shared uplink; per-epoch copy time reported (§7). Replica churn draws on it (§10). |
 | M3 | Free-slot reservation oversized; replica count | No bank free slots; `K_c` slack only; replicas about 13,700 (28.2 GB); one-helper layout untouched (§4.2, §10). |
 | M4 | Test mode at 1M contradicts the algorithm | Test shapes whose complement fits two fixed 14 GB test banks; overflow still fails; no two-helper tail path (§8.3, §11). |
-| M5 | Symmetric two-instance timing misses ordering bugs | Fixed 14 GB bank budget per instance with foreign-use attribution (sequential construction alone does not separate the windows); qualification-only holds on one instance covering the step-1 paths (cold cancellation mid-wait, cold launch failure, hot seal at 48+ columns); byte-exact import fuzz beside copy loops (§8.3, S2, S3). |
+| M5 | Symmetric two-instance timing misses ordering bugs | Fixed 14 GB bank budget per instance with foreign-use attribution (sequential construction alone does not separate the windows); qualification-only holds on one instance covering the step-1 paths (cold cancellation mid-wait, cold launch failure, hot seal at 48+ columns); byte-exact import fuzz beside copy loops (§8.3, S2a, S2d, S3). |
 | M6 | Shared-region wire underspecified, extra round trip | Per-helper request copies in both steps; v5 only after a measured A/B (§10). |
 | M7 | Mixed logs; routes per token; missing 5090 prefill legs | One log per class; 2.6–3.5 routes per token (factor 1.6–1.8); 5090 legs in every prefill round trip (§9). |
 | M8 | Envelope per partial; exact join oracle | Bound 2^-9 · (\|h_hot\| + \|h_cold\|) plus final rounding, frozen before S4; join checked exactly (§5.2, S3). |
-| M9 | Cross-helper begin, finish, watchdog | Partial begin cancels and drains; a join fault aborts the other mailbox first; watchdog disarms after all words of both; tested in S2 (§5.3). |
+| M9 | Cross-helper begin, finish, watchdog | Partial begin cancels and drains; a join fault aborts the other mailbox first; watchdog disarms after all words of both; tested in S2c (§5.3). |
 | M10 | Bifurcation regresses the default path | Applies: the user fixed the bifurcated layout. Outputs stay unchanged; CUDA-only decode is 1.03–1.72× slower per round (measured Gen4 x16 against Gen5 x16 table), one-helper mode about −0.8 to −1.4% weighted; S0 records CUDA-only C8 and a tier restore on the split host (§2, §12). |
 | L1 | One-helper identity needs explicit gates | Listed in §3.4; S1 identity covers `static` and `adaptive`. |
 | L2 | Prefill request set must be static | A helper gets a layer's request exactly when it holds a record there in the round's snapshot; `begin_prefill(0)` otherwise (§6). |
-| L3 | P loss count; lock statement contradiction | Cold prefill uses one 21 MB counted landing, so P loses about 35 F3 records (S1 reports the count); §11 no longer asserts the lock answer (§4.1, §11). |
+| L3 | P loss count; lock statement contradiction | Cold prefill uses one 21 MB counted landing, so P loses about 35 F3 records (S2a reports the count); §11 no longer asserts the lock answer (§4.1, §11). |
 | L4 | Wait gate floor and scope | The wait gate is removed from this plan; today's P ↔ H gate stays. If revived, it uses the 15 µs floor and per-class weighting (§7). |
 | L5 | Second graph launch on the host path; redundant staging | Cold graph launches after graph A (§5.3). Staging stays per helper: sharing it loses the per-helper drain state (delta N3). |
 | L6 | Missing AGENTS.md host-pool sentence | Added to §3.3. |
@@ -760,7 +775,7 @@ Delta review (`out/sol/dual-helper/review-delta.md`, of 11ed07625):
 | ID | Finding | Resolution |
 |---|---|---|
 | N1 (HIGH) | Roles resolved after the graphs that bind them are captured; the probe allocates inside the helpers' sampling windows | Roles come from sysfs before any `ExpertHelper` is constructed and before capture; the role is a constructor argument choosing the import route and prefill protocol; the tie probe is dropped (§3.2, §8.3). |
-| N2 (HIGH) | Two instances on one card fail the helper's own VRAM accounting | Fixed 14 GB bank budget per instance; the set samples the device around each instance's steps and hands each the other's deltas as foreign use; S2 gates on a passing two-instance startup at 64K (§8.3, §11). |
+| N2 (HIGH) | Two instances on one card fail the helper's own VRAM accounting | Fixed 14 GB bank budget per instance; the set samples the device around each instance's steps and hands each the other's deltas as foreign use; S2a gates on a passing two-instance startup at 64K (§8.3, §11). |
 | N3 (HIGH) | One shared mirror staging loses per-helper drain state | Staging stays per helper, with today's state machine, drain rule and teardown retention; cost 2 MB pinned (§4.3, §3.4). |
 | N4 | Cold prefill join order and mapped-read ownership | Core `expert_mailbox_cuda_prefill_acquire_counted` copies `count` rows into a one-entry 21 MB VRAM landing in `collect_prefill`; a three-input prefill join computes `BF16((local + hot) + cold[map])` with an exact oracle; landing charged to P (§6, §4.1). |
 | N5 | Copy budget changes one-helper adaptive | Gated on two helpers in §3.4 and §7. |
@@ -771,7 +786,7 @@ Delta review (`out/sol/dual-helper/review-delta.md`, of 11ed07625):
 | L1 | Watchdog location; begin split; cold launch failure | Per-mailbox watchdogs stay, only the set's finish cross-aborts; `start_round` before graph A, cold `launch` after; a failed cold launch aborts the cold mailbox and poisons the round (§5.3). |
 | L2 | Drop the tie probe | Dropped; ties take the first address (§3.2). |
 | L3 | Hot ↔ cold exchange crosses devices | Host polls `bank_copy_done` on cold before `begin_bank_copy` on hot; bank-entry writes wait on same-device events (§7). |
-| L4 | "Cold seal mid-copy" tests an absent path | Replaced by a hot seal at 48+ columns and a cold import that sees cancellation mid-wait (S2). |
+| L4 | "Cold seal mid-copy" tests an absent path | Replaced by a hot seal at 48+ columns (S2d) and a cold import that sees cancellation mid-wait (S3, S4). |
 | L5 | Wire unspecified | `ExpertImportRoute` enum per mailbox in both views; wire v5 for the counted prefill header; partition writes VRAM panels and the publish CTA copies them (§5.1). |
 | L6 | Bank order with two helpers | The one-helper rule is evaluated unchanged, so the hot bank is the one-helper H at the same P; NVFP4-first at 1M/8 lanes (§4.2). |
 | L7 | Startup failure at small KV | Message names the largest P and smallest `--kv-capacity` giving the cold helper records, notes the free-VRAM dependence, suggests dropping the second address (§3.1). |
@@ -784,7 +799,7 @@ Verify pass of the delta review (04c85c5dc):
 | ID | Finding | Resolution |
 |---|---|---|
 | V1 | Prefill join has no rule for a layer without a hot request | Cold map written for every layer (all −1 without a cold request, no counted acquire); hot-absent join form; empty-hot and empty-cold cases in the S3 oracle (§6, §11). |
-| V2 | Cold import VRAM flag needs a handoff on every exit | Leader writes the flag on every exit (count 0 on SKIP, failure, cancellation, deadline); value carries sequence and layer; agent-scope acquire then system acquire fence before payload loads; grid at most 25 CTAs; leader failure mid-wait in S2 (§5.1, §11). |
+| V2 | Cold import VRAM flag needs a handoff on every exit | Leader writes the flag on every exit (count 0 on SKIP, failure, cancellation, deadline); value carries sequence and layer; agent-scope acquire then system acquire fence before payload loads; grid at most 25 CTAs; leader failure mid-wait in S3 and S4, which bring the cold import (§5.1, §11). |
 
 Bifurcated-layout review (`out/sol/dual-helper/review-fable-bifurcated.md`), ranked changes and
 findings:
@@ -793,7 +808,7 @@ findings:
 |---|---|---|
 | Change 1 | Measure the x16 baseline before the split | S0 prerequisite, run by the orchestrator into `out/sol/dual-helper/x16-baseline/` (§11). |
 | Change 2 / F12 | Rewrite the premise and numbers for the one layout; reinstate M10 | §1, §2, §3.2, §8.3, §9 and §12 rewritten; M10 row reinstated. |
-| Change 3 / F5 / F6 | Link gate on both x8 halves with a Gen4 stop rule; re-read addresses and UUIDs; log the 5090's link | S0 gate and stop rule; addresses and UUIDs re-read in S0; 5090 link line at startup (§2, §8.3, S2). The S1 role tests include the bifurcated tree (two Gen5 x8 root ports, 2,560 against 640). |
+| Change 3 / F5 / F6 | Link gate on both x8 halves with a Gen4 stop rule; re-read addresses and UUIDs; log the 5090's link | S0 gate and stop rule; addresses and UUIDs re-read in S0; 5090 link line at startup (§2, §8.3, S2b). The S1 role tests include the bifurcated tree (two Gen5 x8 root ports, 2,560 against 640). |
 | Change 4 | Bring up one helper on card 2 first | S0b, mode B, which is also the S6 baseline (§1 item 9, §11). |
 | Change 5 / F3 | Step 1 only; drop step 2, R1–R4, G2; close question 3 | §10 dropped with a reopen condition; question 3 closed (§9.4, §12). |
 | Change 6 / F2 / F10 | Same-host falsifier and measured poll floor | S6 gates: C1 ≥ +0.7% and C8 ≥ +2% against mode B; per-class minimum 5090 wait reported and §9 restated with it. |
@@ -803,3 +818,12 @@ findings:
 | F7 | One-helper identity is bit-exact but not speed-neutral | §1 item 2 and §12 state the speed cost; §3.4 identity gates stand. |
 | F11 | Cold lookups exceed the tail misses | Cold traffic is between misses and lookups (2.4–6.1 routes per C1 round, up to about 130 at C9); S6 checks the 0.02 ms overhead at C9–C12. |
 | KV question | KV on an R9700 | No: live KV stays on the 5090 and a helper-VRAM tier never beats the RAM tier; indirect KV effects recorded in §9.4. |
+
+S1 code review (`out/sol/dual-helper/review-s1.md`):
+
+| ID | Finding | Resolution |
+|---|---|---|
+| M1 | `auto` with fewer than two addresses accepted silently | `std::optional<ExpertHelperRoles>` in `EngineOptions`, the CLI and server options and every validator; any value with fewer than two addresses is rejected (§3.1). |
+| M2 | Roles resolved after the shell load | The role rule moves to `targets/expert_helper_roles.h` in host admission (`validate_expert_helper_option`), which returns the assignment before the model load; Program receives it in `ProgramOptions` (§3.1, §3.2). |
+| M3 | AGENTS.md describes an option that only fails startup | AGENTS.md keeps the one-helper text until two-helper execution exists (§3.3); the CLI, serving and helper documents describe the startup-validated option. |
+| L1–L5 | Unsigned underflow of the P bound, `tier()` guard, unused role enum and `cold` field, deliberate bank-order rule, include order, repeated parity flag | Bound saturates at 0 with its own message; `tier()` checks the cold mask; the enum is dropped and `cold()` derived; header sentence on the order rule; includes sorted; the parity tool rejects a repeated `--expert-helper-pci`. No test of the dropped `helper0` token is added (deleted compatibility); the untracked `residency-4a` tables keep it for that stage's base binary. |
