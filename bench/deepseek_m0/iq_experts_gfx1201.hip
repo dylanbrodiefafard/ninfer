@@ -156,8 +156,8 @@ __device__ __forceinline__ void stage_grid(typename Codec::GridWord* grid, const
 }
 
 // Per-wave WMMA scratch: double-buffered sub-block tile [2][16][kTileStride] and row scales
-// [2][16][2] (FP32, (row, half)).
-struct WaveScratch {
+// [2][16][2] (FP32, (row, half)); 16-byte aligned for the 8-byte LDS accesses.
+struct alignas(16) WaveScratch {
     std::uint8_t tile[2][kTileRows * kTileStride];
     float scales[2][kTileRows][2];
 };

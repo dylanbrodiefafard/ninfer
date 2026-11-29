@@ -4,7 +4,8 @@
 // ggml/src/ggml-common.h of llama.cpp b11998 (78feec0) (MIT license, Copyright (c) 2023-2024 The
 // ggml authors). Entry i is eight weights, byte j (little-endian) holding weight j:
 // kIq2xxsGrid and kIq2xsGrid bytes are magnitudes in {8, 25, 43}; kIq1sGrid bytes are int8 values
-// in {-1, 0, +1}. The sign tables are computed (ksign()), not stored.
+// in {-1, 0, +1}. The ksigns_iq2xs entries are computed from their definition (ksign_byte in
+// m0_codecs.h), not stored.
 
 #include <cstdint>
 

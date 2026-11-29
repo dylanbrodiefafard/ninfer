@@ -2,7 +2,7 @@
 // shapes and for Q5_K at real dense shapes, on synthetic codes,
 //   1. exact decode: every weight the lane decode (m0_codecs.h) produces from the packed record,
 //      int8 code times its FP32 scale, equals the independent ggml-formula dequantization of the
-//      GGUF blocks bit for bit (this also proves the packer lossless);
+//      GGUF blocks bit for bit (so the packer preserves every decoded value);
 //   2. emulated kernels: the sm_120a MMA decomposition (all three MMA modes) and the gfx1201 SIMT
 //      and WMMA decompositions, with exact models of the matrix instructions, against the FP64
 //      dequantize-then-dot reference at per-expert T = 1, 2, 3 and 6 (gate|up, the clamped SwiGLU

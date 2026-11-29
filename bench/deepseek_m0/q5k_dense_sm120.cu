@@ -13,8 +13,8 @@
 // read group (row / group_rows)'s K slice of x.
 //
 // Bench. Each shape is replicated over a pool of copies larger than the L2 and cycled; rates count
-// weight bytes. --check compares rows [0, 2048) and the last 512 rows of every shape against the
-// FP64 reference (m0_host.h).
+// weight bytes. Unless --no-check is given, the bench compares rows [0, 2048) and the last 512 rows
+// of every shape against the FP64 reference (m0_host.h).
 
 #include "m0_bench.h"
 #include "m0_codecs.h"

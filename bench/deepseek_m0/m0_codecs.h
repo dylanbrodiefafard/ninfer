@@ -20,15 +20,17 @@
 // rearranged into lane streams. Lane L = 4 g + t of a 32-lane warp or wave owns local rows
 // g (r = 0) and g + 8 (r = 1) and, in every 32-K sub-block ib = 0..7, the eight-weight group t
 // (K offsets 32 ib + 8 t .. + 7, one grid entry). Entry e = 2 ib + r names the lane's
-// (row, sub-block) pair. Each stream is 16-byte aligned and a warp-wide load of it is one
-// contiguous 256- or 512-byte segment.
+// (row, sub-block) pair. Each stream starts 16-byte aligned; a warp-wide load of a per-lane stream
+// (16 or 8 bytes per lane) is one contiguous 512- or 256-byte segment, and the small word streams
+// (scale words, d) are read per lane or shared by the four lanes of a quad.
 //
 // Why this ownership. An int8 MMA sums its K step exactly in int32, so one K step must not mix
 // weight scales: the sm_120 m16n8k32 step covers one sub-block (32 K) of 16 rows, and a lane's A
 // fragment holds rows g and g + 8 at eight K, which (after a K permutation applied to A and B
 // alike) is exactly one grid group of each row. The gfx1201 SIMT path dots the same decoded
-// bytes per token, and its WMMA path restages them through LDS (the WMMA lane holds one row at 16
-// K). Flash-Next's 32-K-per-lane layout would mix four sub-blocks in one int8 K step.
+// bytes per token, and its WMMA path restages them through LDS (a WMMA lane holds one row at eight
+// K per instruction, 16 K over a sub-block's two instructions). Flash-Next's 32-K-per-lane layout
+// would mix four sub-blocks in one int8 K step.
 //
 // --- Numerics -----------------------------------------------------------------------------------
 //
@@ -116,8 +118,17 @@ M0_HD float bits_to_float(std::uint32_t bits) {
 #endif
 }
 
-// Exact IEEE binary16 -> binary32 of the low 16 bits of `h`.
+// Exact IEEE binary16 -> binary32 of the low 16 bits of `h` (one conversion instruction on the
+// devices; subnormals are exact since the builds do not flush them).
 M0_HD float half_to_float(std::uint32_t h) {
+#if defined(__CUDA_ARCH__)
+    float value;
+    // NOLINTNEXTLINE(portability-no-assembler): cvt.f32.f16 is exact for every binary16 value
+    asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(static_cast<unsigned short>(h)));
+    return value;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(h)));
+#else
     const std::uint32_t sign     = (h & 0x8000U) << 16;
     const std::uint32_t exponent = (h >> 10) & 0x1FU;
     const std::uint32_t mantissa = h & 0x3FFU;
@@ -128,6 +139,7 @@ M0_HD float half_to_float(std::uint32_t h) {
     }
     if (exponent == 31) { return bits_to_float(sign | 0x7F800000U | (mantissa << 13)); }
     return bits_to_float(sign | ((exponent + 112U) << 23) | (mantissa << 13));
+#endif
 }
 
 // The GGUF ksigns_iq2xs entry of a 7-bit sign index: bit 7 makes the number of negative signs of
