@@ -183,6 +183,40 @@ HipHostRegistration::~HipHostRegistration() {
     destroy_check(hipHostUnregister(host_), "unregister CUDA-owned host memory");
 }
 
+HipSharedHostRegistration::HipSharedHostRegistration(void* host, std::size_t bytes,
+                                                     std::span<const HipDevice* const> devices)
+    : host_(host), bytes_(bytes), devices_(devices.size()) {
+    if (devices.empty() || devices.size() > kMaxExpertHelpers || host == nullptr || bytes == 0) {
+        throw std::invalid_argument("a shared HIP host registration needs a nonempty range and "
+                                    "one or two devices");
+    }
+    devices.front()->bind();
+    device_ = current_device();
+    check(hipHostRegister(host, bytes, hipHostRegisterMapped),
+          "register CUDA-owned host memory for every helper device");
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        try {
+            devices[index]->bind();
+            check(hipHostGetDevicePointer(&aliases_[index], host, 0),
+                  "HIP alias of shared CUDA-owned host memory");
+        } catch (...) {
+            destroy_check(hipSetDevice(device_), "bind shared registration owner for rollback");
+            destroy_check(hipHostUnregister(host), "roll back shared host memory registration");
+            throw;
+        }
+    }
+}
+
+HipSharedHostRegistration::~HipSharedHostRegistration() {
+    destroy_check(hipSetDevice(device_), "bind shared registration owner");
+    destroy_check(hipHostUnregister(host_), "unregister shared CUDA-owned host memory");
+}
+
+const void* HipSharedHostRegistration::alias(std::size_t device) const {
+    if (device >= devices_) { throw std::out_of_range("shared HIP registration device index"); }
+    return aliases_[device];
+}
+
 HipGraph::HipGraph(const HipStream& stream) : stream_(stream.get()) {
     stream.bind();
     device_ = current_device();

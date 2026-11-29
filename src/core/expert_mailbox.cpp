@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdio>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <exception>
 #include <limits>
@@ -693,6 +694,63 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
         if (!std::equal(metadata.begin(), metadata.end(), actual.begin())) {
             throw HipError("expert helper startup nonce metadata mismatch");
         }
+    }
+}
+
+void qualify_expert_host_alias(std::span<std::byte> host, const void* alias,
+                               const HipStream& stream) {
+    constexpr std::size_t kBytes = kExpertHostAliasProbeBytes;
+    constexpr std::size_t kWords = kBytes / sizeof(std::uint64_t);
+    if (host.size() < 2 * kBytes || reinterpret_cast<std::uintptr_t>(host.data()) % 8 != 0 ||
+        alias == nullptr || reinterpret_cast<std::uintptr_t>(alias) % 8 != 0) {
+        throw std::invalid_argument("expert helper alias check needs two aligned probe blocks");
+    }
+    const std::vector<std::byte> saved(host.begin(), host.begin() + 2 * kBytes);
+    // A position-dependent nonce, so neither a mapping at another offset nor untouched memory
+    // reproduces it.
+    std::vector<std::uint64_t> nonce(kWords);
+    for (std::size_t i = 0; i < kWords; ++i) {
+        nonce[i] = (0x9e3779b97f4a7c15ULL * (i + 1)) ^ 0xd1b54a32d192ed03ULL;
+    }
+    stream.bind();
+    std::memcpy(host.data(), nonce.data(), kBytes);
+    std::memset(host.data() + kBytes, 0, kBytes);
+    const auto restore = [&] { std::memcpy(host.data(), saved.data(), saved.size()); };
+    std::array<std::uint64_t, 2> sums{};
+    try {
+        const HipBuffer staged(kBytes), device_sums(sizeof(sums));
+        auto* const sum = static_cast<std::uint64_t*>(device_sums.data());
+        // Set when the final synchronization starts: once it returns or throws, nothing queued
+        // below still runs.
+        bool synchronizing = false;
+        try {
+            hip_copy_to_device(staged.data(), host.data(), kBytes, stream);
+            expert_mailbox_hip_checksum(staged.data(), kBytes, sum, stream);
+            expert_mailbox_hip_checksum(alias, kBytes, sum + 1, stream);
+            hip_copy_to_host(host.data() + kBytes, staged.data(), kBytes, stream);
+            hip_copy_to_host(sums.data(), sum, sizeof(sums), stream);
+            synchronizing = true;
+            stream.synchronize();
+        } catch (...) {
+            // A failed submission leaves earlier copies that may still read or write the probe
+            // blocks and the device buffers.
+            if (!synchronizing) {
+                try {
+                    stream.synchronize();
+                } catch (...) { std::terminate(); }
+            }
+            throw;
+        }
+    } catch (...) {
+        restore();
+        throw;
+    }
+    const bool returned = std::memcmp(host.data() + kBytes, nonce.data(), kBytes) == 0;
+    restore();
+    if (sums[0] != sums[1] || !returned) {
+        throw HipError(std::string("expert helper startup alias nonce mismatch: ") +
+                       (sums[0] != sums[1] ? "the alias reads other bytes than DMA"
+                                           : "DMA did not return the nonce"));
     }
 }
 } // namespace ninfer

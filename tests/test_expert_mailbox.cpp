@@ -10,8 +10,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1307,6 +1310,46 @@ void prefill_cuda_fault() {
     }
     std::printf("mailbox prefill CUDA fault requests=%u seconds=%.2f ok\n", kRequests, seconds);
 }
+
+// Two helper instances on one card map one host range, as ExpertHelperSet's shared ranges do:
+// one registration (HipSharedHostRegistration) with an alias per instance, each passing the startup
+// alias nonce on its own stream with the range's bytes restored. An alias into the range's second
+// half fails the nonce and still restores the bytes; a second registration of the range fails while
+// the shared one lives; destruction unregisters it once, so the range registers again afterwards.
+void shared_host_alias(const HipDevice& device) {
+    constexpr std::size_t kBytes = std::size_t{1} << 20;
+    void* host                   = nullptr;
+    cuda_check(cudaHostAlloc(&host, kBytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    const std::unique_ptr<void, void (*)(void*)> owner(
+        host, [](void* memory) { static_cast<void>(cudaFreeHost(memory)); });
+    const std::span<std::byte> range(static_cast<std::byte*>(host), kBytes);
+    for (std::size_t i = 0; i < kBytes; ++i) { range[i] = static_cast<std::byte>((i * 131) & 255); }
+    const std::vector<std::byte> pattern(range.begin(), range.end());
+    const auto intact = [&] { return std::equal(range.begin(), range.end(), pattern.begin()); };
+    device.bind();
+    const HipStream first, second;
+    const std::array<const HipDevice*, 2> instances{&device, &device};
+    {
+        const HipSharedHostRegistration shared(host, kBytes, instances);
+        qualify_expert_host_alias(shared.host(), shared.alias(0), first);
+        qualify_expert_host_alias(shared.host(), shared.alias(1), second);
+        require(intact(), "the alias nonce did not restore the range");
+        bool rejected = false;
+        try {
+            qualify_expert_host_alias(
+                shared.host(), static_cast<const std::byte*>(shared.alias(1)) + kBytes / 2, second);
+        } catch (const HipError&) { rejected = true; }
+        require(rejected, "an alias of other bytes passed the alias nonce");
+        require(intact(), "a failed alias nonce did not restore the range");
+        bool registered_twice = true;
+        try {
+            const HipHostRegistration again(host, kBytes);
+        } catch (const HipError&) { registered_twice = false; }
+        require(!registered_twice, "a shared range registered a second time");
+    }
+    { const HipHostRegistration again(host, kBytes); }
+    std::printf("mailbox shared host alias instances=2 bytes=%zu ok\n", kBytes);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1345,6 +1388,8 @@ int main(int argc, char** argv) {
             asynchronous_error();
         } else if (argc == 2 && std::string(argv[1]) == "split") {
             split_suite();
+        } else if (argc == 2 && std::string_view(argv[1]) == "shared-host-alias") {
+            shared_host_alias(device);
         } else if (argc == 2 && !skip_hip_deadline) {
             failure_case(argv[1]);
         } else if (argc == 3) {

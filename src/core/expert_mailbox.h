@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace ninfer {
 class ExpertMailbox {
@@ -82,6 +83,19 @@ private:
 // not qualify single-copy atomicity of racing reads (the mailbox test's word-atomicity fuzz does).
 // Leaves the mailbox idle; failures poison it.
 void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream, const HipStream& hip_stream);
+
+// Startup-only exact nonce check of one HIP alias of registered host memory, on the device of
+// `stream`: `host` is the registered range and `alias` the device's alias of it
+// (HipSharedHostRegistration::alias). It writes a nonce block into the first
+// kExpertHostAliasProbeBytes of the range, DMA-copies it into helper VRAM, checksums it there and
+// through the alias in one helper kernel each, DMA-copies it back into the next
+// kExpertHostAliasProbeBytes and requires equal checksums and the exact bytes back. Both blocks
+// are restored before it returns or throws. No other reader or writer, host or device, may touch
+// those bytes meanwhile. A range shorter than both blocks or an unaligned alias throws
+// std::invalid_argument; HIP failures and mismatches throw HipError.
+inline constexpr std::size_t kExpertHostAliasProbeBytes = 4096;
+void qualify_expert_host_alias(std::span<std::byte> host, const void* alias,
+                               const HipStream& stream);
 
 // Capturable raw transfers on the ring `view` names. These own no expert semantics. Input/output
 // are CUDA VRAM planes. Publish is one CTA and uses the current ingress sequence; `tokens` is the
