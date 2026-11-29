@@ -1,15 +1,19 @@
 // Qwen3.8-Flash-Next lane State: a lane reserves exactly ceil(reserve / 64) pages of the shared QSA
 // pool and maps them in its block-table row; admission fails when no lane or not enough free pages
 // remain; closing unmaps the row and returns the pages, which a reopened lane reuses; a lane
-// cannot advance past its reservation; every one-lane selector is 16-byte aligned.
+// cannot advance past its reservation; every one-lane selector is 16-byte aligned. Deferred GDN
+// prefixes are settled by an export, discarded by an overwrite or close, refuse a second deferral
+// while live, and an ambiguous lane refuses export until it is overwritten.
 
 #include "runtime/state.h"
 
+#include "core/arena.h"
 #include "core/device.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -143,9 +147,64 @@ void run() {
 
 } // namespace
 
+template <class Call>
+bool throws_logic_error(Call call) {
+    try {
+        call();
+    } catch (const std::logic_error&) { return true; }
+    return false;
+}
+
+void deferred_prefixes() {
+    ninfer::DeviceContext device(0);
+    constexpr std::int32_t kLanes = 3;
+    constexpr std::int32_t kWidth = 2;
+    fn::State state(kLanes, 128, 384, ninfer::ops::QsaKvFormat::NVFP4G16);
+    const std::int32_t outer = kLanes * fn::kGdnLayers;
+    ninfer::GdnReplayRecords bank;
+    bank.spec = {fn::kGdnLayers, kLanes, kWidth, 10240, 16, 48, 128, 128};
+    ninfer::DeviceBuffer key(std::size_t{128} * 16 * kWidth * outer * 2);
+    ninfer::DeviceBuffer value(std::size_t{128} * 48 * kWidth * outer * 2);
+    ninfer::DeviceBuffer gate(std::size_t{2} * 48 * kWidth * outer * 4);
+    key.fill(0);
+    value.fill(0);
+    gate.fill(0);
+    bank.key   = ninfer::Tensor(key.p, ninfer::DType::BF16, {128, 16, kWidth, outer});
+    bank.value = ninfer::Tensor(value.p, ninfer::DType::BF16, {128, 48, kWidth, outer});
+    bank.gate  = ninfer::Tensor(gate.p, ninfer::DType::FP32, {2, 48, kWidth, outer});
+    state.bind_gdn_pending_bank(bank);
+    const std::int32_t a = state.open(64, device.stream).value();
+    const std::int32_t b = state.open(64, device.stream).value();
+    const std::array<std::int32_t, 2> lanes{b, a};
+    const std::array<std::int32_t, 2> counts{2, 1};
+    state.defer_gdn_prefixes(lanes, counts, kWidth);
+    expect(state.gdn_pending(a).record_row == 1 && state.gdn_pending(a).commit_columns == 1 &&
+               state.gdn_pending(a).width == kWidth,
+           "deferral records the lane's bank row, prefix and width");
+    expect(throws_logic_error([&] { state.defer_gdn_prefixes(lanes, counts, kWidth); }),
+           "a deferral refuses to overwrite live prefixes");
+    ninfer::PinnedHostBuffer image(state.continuation_bytes());
+    state.pack_continuation(a, image.data(), device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    expect(!state.gdn_deferred(a) && state.gdn_deferred(b), "export settles only its lane");
+    state.mark_gdn_ambiguous(b);
+    expect(!state.gdn_deferred(b) &&
+               throws_logic_error([&] { state.pack_continuation(b, image.data(), device.stream); }),
+           "an ambiguous lane refuses export");
+    state.unpack_continuation(b, image.data(), device.stream);
+    expect(state.gdn_pending(b).commit_columns == 0, "an overwrite clears the ambiguity");
+    state.defer_gdn_prefixes(lanes, counts, kWidth);
+    state.close(a, device.stream);
+    expect(state.gdn_deferred(b) && !state.gdn_deferred(a), "close discards its lane's prefix");
+    state.unbind_gdn_pending_bank();
+    expect(!state.gdn_pending_any(), "unbinding drops every prefix");
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+}
+
 int main() {
     try {
         run();
+        deferred_prefixes();
         if (failures != 0) {
             std::cerr << failures << " failures\n";
             return 1;

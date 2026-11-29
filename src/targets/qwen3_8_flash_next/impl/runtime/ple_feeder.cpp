@@ -135,7 +135,8 @@ void PleRowFeeder::begin(std::int32_t lane, std::span<const std::int32_t> tokens
                 const std::span<const std::int32_t> part_ids(staging.tokens.data() + first, count);
                 table_.gather(part_ids, lane_history,
                               std::span<std::uint8_t>(out + first * kNgramTokenBytes,
-                                                      count * kNgramTokenBytes));
+                                                      count * kNgramTokenBytes),
+                              NgramReplay::Immediate);
                 staging.parts[part].set_value();
             }
         } catch (...) {
@@ -253,11 +254,19 @@ void PleRowFeeder::gather_proposals(std::span<const std::int32_t> lanes,
     if (missing == 0) { return; }
     proposal_rows_.resize(missing * static_cast<std::size_t>(kNgramTokenBytes));
     table_.gather(std::span<const std::int32_t>(missing_tokens).first(missing),
-                  std::span<NgramHistory* const>(histories).first(missing), proposal_rows_);
+                  std::span<NgramHistory* const>(histories).first(missing), proposal_rows_,
+                  NgramReplay::Deferred);
     for (std::size_t i = 0; i < missing; ++i) {
         std::copy_n(proposal_rows_.data() + i * kNgramTokenBytes, kNgramTokenBytes,
                     out.data() + destinations[i] * kNgramTokenBytes);
     }
+}
+
+void PleRowFeeder::settle() {
+    // A pending prefill gather's worker may still read the table; its staged parts stay pending.
+    wait_pending();
+    finish_anchors();
+    table_.settle();
 }
 
 void PleRowFeeder::finish_anchors() {
@@ -324,7 +333,8 @@ void PleRowFeeder::anchor_worker(const std::stop_token& stop) {
         try {
             table_.gather(std::span<const std::int32_t>(ids).first(anchor_count_),
                           std::span<NgramHistory* const>(histories).first(anchor_count_),
-                          std::span<std::uint8_t>(bytes).first(anchor_count_ * kNgramTokenBytes));
+                          std::span<std::uint8_t>(bytes).first(anchor_count_ * kNgramTokenBytes),
+                          NgramReplay::Immediate);
             for (std::size_t row = 0; row < anchor_count_; ++row) {
                 std::copy_n(bytes.data() + row * kNgramTokenBytes, kNgramTokenBytes,
                             anchor_batch_[row].bytes.data());

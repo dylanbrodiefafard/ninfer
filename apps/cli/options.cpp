@@ -1,4 +1,5 @@
 #include "options.h"
+#include "core/expert_helper_pci.h"
 #include "product/speculative_options.h"
 
 #include <cerrno>
@@ -82,6 +83,20 @@ std::size_t parse_kv_ram_capacity_bytes(const char* text) {
     return static_cast<std::size_t>(bytes);
 }
 
+// --ngram-ram-capacity off|N: N MiB as 64-bit bytes, overflow-checked.
+std::uint64_t parse_ngram_ram_capacity_bytes(const char* text) {
+    if (text == nullptr || std::string_view(text) == "off") { return 0; }
+    const std::uint64_t mib = parse_u64(text, "ngram-ram-capacity");
+    if (mib == 0) {
+        throw std::invalid_argument("--ngram-ram-capacity must be off or a positive MiB integer");
+    }
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    if (mib > std::numeric_limits<std::uint64_t>::max() / kMiB) {
+        throw std::invalid_argument("--ngram-ram-capacity overflows 64-bit bytes");
+    }
+    return mib * kMiB;
+}
+
 std::size_t parse_kv_disk_capacity_bytes(const char* text) {
     if (text == nullptr || std::string_view(text) == "off") { return 0; }
     const std::uint64_t mib = parse_u64(text, "kv-disk-capacity");
@@ -118,6 +133,8 @@ std::string usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--kv-capacity-headroom MiB]\n"
+           "       [--kv-idle-timeout SECONDS] (Flash-Next RAM tier: default 30; 0 disables)\n"
+           "       [--kv-idle-headroom TOKENS] (Flash-Next idle expiry: default 200000)\n"
            "       [--kv-ram-capacity off|N] [--kv-ram-system-prompts N] [--kv-disk-capacity "
            "off|N] [--kv-disk-location PATH]\n"
            "       [--kv-disk-compress off|zstd] [--prefill-chunk N] [--max-new N]\n"
@@ -135,7 +152,14 @@ std::string usage_text(const char* argv0) {
            "       [--reasoning-effort low|medium|xhigh]\n"
            "       [--vision] [--no-cuda-graph] [--capture-context-checkpoint]\n"
            "       [--context-checkpoints off|on|a,b,c]\n"
-           "       [--ngram-table PATH] [--qsa-select-budget 512|1024|2048]\n"
+           "       [--ngram-table PATH] [--ngram-ram-capacity off|N]\n"
+           "       [--qsa-select-budget 512|1024|2048]\n"
+           "       [--expert-prefill-activation a8|a16]\n"
+           "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
+           "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]\n"
+           "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
+           "       [--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N]\n"
+           "       [--expert-residency-x4-rate N] [--expert-residency-gate on|off]\n"
            "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
@@ -163,10 +187,28 @@ std::string usage_text(const char* argv0) {
            "P-less sampling is enabled by default and uses temperature (default 1.5) and seed "
            "only; top-p, top-k, min-p, and penalties are ignored.\n"
            "--no-p-less-sampling opts into the registered production sampler.\n"
+           "--expert-helper-pci selects one gfx1201 expert helper for Flash-Next decode and\n"
+           "prefill. Requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON; experimental.\n"
+           "--expert-residency adaptive (with --expert-helper-pci) moves expert records between\n"
+           "the 5090, the helper and host RAM while serving; static (default) keeps the startup\n"
+           "placement. The --expert-residency-* parameters tune adaptive movement.\n"
+           "--expert-route-profile PATH is Flash-Next only: writes a timestamped per-start\n"
+           "cumulative decode route snapshots (one file each) beside PATH every five minutes and "
+           "at\n"
+           "clean shutdown.\n"
+           "--speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
            "qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and accepts\n"
-           "--qsa-select-budget (QSA blocks per query, default 512). A DFlash2 companion enables\n"
-           "adaptive K0-3 with the full shared head; --spec none disables it. RAM/disk KV tiers\n"
-           "are supported. It rejects --lm-head-draft, --dflash-verify-width, context "
+           "--ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked subset of\n"
+           "the table's rows, loaded at startup; default off),\n"
+           "--qsa-select-budget (QSA blocks per query, default 512) and\n"
+           "--expert-prefill-activation (routed-expert prefill activations: a8, the default, uses\n"
+           "E4M3 rows with FP32 scales; a16 keeps BF16; decode is always BF16). A DFlash2 "
+           "companion\n"
+           "enables adaptive drafting up to K3 (K5 with --expert-helper-pci) with the full shared\n"
+           "head;\n"
+           "--spec dflash --draft-tokens K\n"
+           "fixes K in 0..7; --spec none disables it. RAM/disk KV tiers are supported. It rejects "
+           "--lm-head-draft, --dflash-verify-width, context "
            "checkpoints,\n"
            "--vision, --kv-dtype int8, --sage,\n"
            "--keep-frac, --xattn-tau and --no-cuda-graph. --kv-capacity auto reserves\n"
@@ -208,6 +250,10 @@ Options parse_options(int argc, char** argv) {
             options.kv_capacity = parse_kv_capacity(value(arg));
         } else if (arg == "--kv-capacity-headroom") {
             kv_capacity_headroom_mib = parse_u64(value(arg), "kv-capacity-headroom");
+        } else if (arg == "--kv-idle-timeout") {
+            options.kv_idle_timeout = parse_u32(value(arg), "kv-idle-timeout", true);
+        } else if (arg == "--kv-idle-headroom") {
+            options.kv_idle_headroom = parse_u32(value(arg), "kv-idle-headroom", true);
         } else if (arg == "--kv-ram-capacity") {
             options.kv_ram_capacity_bytes = parse_kv_ram_capacity_bytes(value(arg));
         } else if (arg == "--kv-ram-system-prompts") {
@@ -262,13 +308,31 @@ Options parse_options(int argc, char** argv) {
             options.capture_context_checkpoint = true;
         } else if (arg == "--context-checkpoints") {
             options.context_checkpoint_marks = parse_context_checkpoint_marks_flag(value(arg));
+        } else if (arg == "--expert-helper-pci") {
+            options.expert_helper_pci = normalize_helper_pci(value(arg));
+        } else if (is_expert_residency_flag(arg)) {
+            parse_expert_residency_flag(options.expert_residency, arg, value(arg));
+        } else if (arg == "--speculation-log") {
+            options.speculation_log_path = value(arg);
+            if (options.speculation_log_path.empty()) {
+                throw std::invalid_argument("--speculation-log must not be empty");
+            }
+        } else if (arg == "--expert-route-profile") {
+            options.expert_route_profile_path = value(arg);
+            if (options.expert_route_profile_path.empty()) {
+                throw std::invalid_argument("--expert-route-profile must not be empty");
+            }
         } else if (arg == "--ngram-table") {
             options.ngram_table_path = value(arg);
             if (options.ngram_table_path.empty()) {
                 throw std::invalid_argument("--ngram-table must not be empty");
             }
+        } else if (arg == "--ngram-ram-capacity") {
+            options.ngram_ram_capacity_bytes = parse_ngram_ram_capacity_bytes(value(arg));
         } else if (arg == "--qsa-select-budget") {
             options.qsa_select_budget = parse_qsa_select_budget_flag(value(arg));
+        } else if (arg == "--expert-prefill-activation") {
+            options.expert_prefill_activation = parse_expert_prefill_activation_flag(value(arg));
         } else if (arg == "--stop-token-id") {
             const std::uint32_t token = parse_u32(value(arg), "stop-token-id", true);
             if (token > static_cast<std::uint32_t>(std::numeric_limits<TokenId>::max())) {

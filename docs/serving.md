@@ -24,8 +24,9 @@ requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--v
 server must accept image or video input. Speculative residency is likewise frozen by
 `--spec none|dflash` and `--draft-tokens`. Omitting `--spec` inspects the artifact directory:
 a supported Qwen3.8-27B NVFP4 file containing DFlash2 selects seven draft tokens, adaptive drafting
-and the optimized proposal head. A Flash-Next companion selects adaptive K0..3 with the full
-shared head. A base file stays non-speculative. `--spec none` disables
+and the optimized proposal head. A Flash-Next companion selects adaptive drafting with a K3
+ceiling, or K5 with `--expert-helper-pci` (the widest default arm of the running placement's table),
+and the full shared head. A base file stays non-speculative. `--spec none` disables
 speculation explicitly. MTP execution is disabled.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen3.8-27B DFlash2 is available
 when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes
@@ -152,9 +153,14 @@ Type-specific assertions require an explicit `type`; count bounds are nonnegativ
 Regex `pattern` assertions, anchor references, assertion siblings of `$ref`/`anyOf`/`enum`/`const` (except checked typed literals),
 and unsupported assertions such as `uniqueItems`, `oneOf`, `allOf`, or conditionals fail
 admission with HTTP 400 `invalid_output_constraint`; they are never silently relaxed.
-JSON permits optional spaces, tabs, carriage returns, and newlines before and after the document
-and between syntax elements, including a space before a string's opening quote. Unescaped control
-characters remain invalid inside strings. Properties follow schema order to avoid an exponential
+For both JSON modes, the root value starts immediately and a whitespace-only response cannot
+complete. After a reasoning close, up to two line feeds may appear as framing and are preserved
+in the content. Each gap between JSON syntax elements permits up to 65 spaces, tabs, or line
+feeds, enough for a line feed plus 16 levels of four-space indentation. A single token can span
+whitespace and syntax (such as a space plus an opening quote); the limit counts characters, not
+tokens. After the root value, up to four spaces, tabs, carriage returns, or line feeds may precede
+the stop token. These bounds do not apply inside strings, where unescaped control characters
+remain invalid. Properties follow schema order to avoid an exponential
 unordered-property state space. Request JSON keeps the client's member order, so the response's
 property order is the order of `properties` in the request; put context-establishing fields before
 the lists or details that depend on them. Additional keys alongside named properties use printable ASCII without escapes,
@@ -165,9 +171,16 @@ distinct-property count. Bounded-number emission uses up to six fractional digit
 bounds; intervals with no representable value fail admission. Integer bounds must fit the
 compiler's signed 64-bit representation. Omitted `additionalProperties` and `items` retain JSON Schema's permissive defaults.
 
-The resident frontend shares a bounded compiled-grammar/tokenizer cache. Each request owns its
-matcher, and the existing packed GPU token mask constrains target sampling, including DFlash verification. Speculative matcher forks only advance on committed output, and mask
-construction overlaps target GPU execution. Unconstrained requests retain the mask-free route.
+Normal prompt preparation validates and compiles constraints before Engine submission. The
+resident frontend shares the tokenizer and bounded compiled-grammar cache, but each output session
+owns its matcher. String length assertions count decoded Unicode scalars, including a surrogate
+pair escaped in JSON as one scalar. All length bounds use the same precomputed scalar masks.
+The matcher tracks the count and filters body tokens by the remaining budget, without compiling a
+separate state or mask for each count. Tokens that cross the closing quote still use the enclosing
+grammar. This does not change JSON whitespace limits.
+DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
+The packed masks are built alongside target computation and consumed by target sampling.
+Unconstrained requests retain the mask-free route.
 
 The request `model` is informational: NInfer runs one resident model, so it serves that model
 regardless of the identifier and echoes the requested value back (llama.cpp-compatible). The
@@ -886,6 +899,8 @@ curl http://127.0.0.1:8080/v1/models \
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
+| `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
+| `--kv-idle-headroom TOKENS` | Flash-Next idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
@@ -918,7 +933,12 @@ curl http://127.0.0.1:8080/v1/models \
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
+| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
+| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
+| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--default-thinking-token-budget N\|off` | cap inherited by thinking requests that omit their reasoning budget | `off` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
@@ -933,6 +953,110 @@ curl http://127.0.0.1:8080/v1/models \
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
+
+### Flash-Next traffic telemetry
+
+`--expert-route-profile PATH` records unique `(layer, expert)` jobs per packed decode or
+verification round, not token assignments; prefill is excluded and rejected proposals count.
+Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
+`codecs: {nvfp4: {decode_lookups, decode_misses}, f3g32: {decode_lookups, decode_misses}}`,
+`hit_rate`, `miss_bytes`, and integer `decode_lookups[48][512]` in layer-major order.
+`hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
+before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
+expert routed in that layer/round, and those immutable helper-resident records count as hits.
+Misses count only non-resident local records demanded on the NVIDIA primary; `miss_bytes` is
+that logical demand times each codec's record size. It excludes helper activation/partial
+exchange bytes and speculative staging of unused records, so it is not measured PCIe traffic.
+This is **not** the 5090-domain cache hit rate, whose denominator excludes helper-owned experts.
+The Program creates a private directory `PATH.<unix-seconds>-<unique>/` once per start; the
+parent directory must exist. It atomically publishes a new file there at startup, every five
+minutes at a settled round boundary, and at clean shutdown. The file is fsynced before its
+atomic rename, and the single writer never reuses a name in the start's unique directory. Files
+are named `routes-<sequence>-<unix-seconds>.json` (six-digit zero-padded write sequence from
+000000, wall-clock seconds of the write); the sequence, not the timestamp, orders them. Each file is cumulative since process start, so subtracting
+consecutive files gives per-interval counts and the file series replays routing drift at
+five-minute resolution; the newest file is the whole start. Each file is about 140 KB, so a
+continuously busy server accumulates roughly 40 MB per day. There is no retention: delete old
+start directories yourself. Idle time does not force a write until the next round; SIGKILL cannot
+save the final partial interval. Neither `PATH` itself nor files from earlier starts are
+replaced. For offline placement, sum one snapshot per start with `merge-routes` below.
+
+With `--expert-residency adaptive` each file also holds a `movement` object: `mode`,
+`gate_open`, cumulative `epochs`, `commits`, `dropped`, `hysteresis_stops`, `cost_stops`,
+`guarded`, `claimed` and `gate_closed_epochs`, `started` and `completed` exchanges by kind (`P-RAM`,
+`H-RAM`, `P-H`), `copies` and `bytes` by edge (`P->RAM`, `RAM->P`, `H->RAM`, `RAM->H`),
+`recent_epochs` (the policy epochs completed since the previous file, each with its `rounds`, its
+`lookups` by where each record sat at the epoch's end, `P`, `mirror`, `tail-flex`, `H` and
+`mapped`, its completed `exchanges`, `gate_open`, `cost_stops` and the policy's decayed `ram_flex` and
+`ram_mapped` lookups per codec (NVFP4, F3), whose ratio prices an F3 RAM record), and `locations[48][512]` (0 = 5090, 1 =
+helper, 2 = host RAM). `tools/parity/qwen3_8_flash_next/movement_replay.py --snapshots` replays the
+policy over such a series and sets the measured serving shares beside the static placement's on
+the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the server's
+`expert-helper tiers` line, which the startup placement's bank order depends on.
+
+`--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
+text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch
+counters are scoped by a JSONL `session` record (`version: 1`) at every open. Each settled
+lane-round records:
+
+- `type: "round"`, request `id`, `batch`, compact batch size `c` and the Program's `helper`
+  placement flag (not the fraction of routes actually executed on the helper).
+- Executed `k`, verified `extent`, accepted draft prefix `accepted`, published total `published`,
+  and `full_walk` (the entire raw verified output was published). Truncation/cancellation must
+  not be interpreted as rejection.
+- `sampler` (0 greedy, 1 p-less, 2 filtered) and `top1`, one maximum probability from the
+  16-way Markov selector's actual proposal law per executed draft column, including columns
+  clipped by extent. Greedy proposal laws are one-hot; K0 has no confidence values.
+
+Each settled batch also records one `type: "timing"` record with its `batch`, `c`, executed `k`,
+`helper` placement flag, `split` (the round's helper exchange ran as two pipelined halves),
+`valid` (false when its device stamps were out of order: its per-card times are then 0 and the
+analyzer counts it as `invalid_batches`) and `replay_ms`, the 5090 stream time of the round, `tail_misses` (5090 cache demand misses, each a
+record moved over its link) and `link_5090_mb` (logical 5090 link payload). With the helper it
+adds `helper_routes`, `link_r9700_mb` and the per-card fields of
+the [round timing](maintainer/qwen3.8-flash-next-expert-helper.md#round-timing), each measured on
+one card's own clock: `wait_5090_ms` (the 5090 waiting for R9700 partials), `busy_r9700_ms`,
+`wait_r9700_ms` (the R9700 waiting for 5090 requests) and `lead_r9700_ms` (its wait for the
+round's first request).
+
+A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `sampler` and
+`temperature`, and `outcome` (0 completed, 1 cancelled, 2 failed). Per-round sampler can differ
+from the initial sampler on a retry. `drops` records contain a cumulative `count` per session.
+The writer publishes batches of settled records from a bounded 4,096-record queue on a host
+thread. If it cannot keep up, a whole batch (or a single request summary) is dropped, never
+waiting on file I/O in decode. The writer flushes periodically; this is not crash-durable. At
+clean shutdown it writes the at most 4,096 records still queued, a final `drops` record, flushes,
+and closes the file. Shutdown waits for those writes without a timeout, so a stalled filesystem
+delays shutdown until its writes return. An interrupted write can leave a torn final line, which
+the analyzer skips. A write error is reported to stderr and disables further output without
+stopping decode.
+
+Use a private directory and a separate regular file from other logs; only one live writer
+may open the path. A symlink, FIFO, device, or other non-regular `PATH` is rejected at startup
+before anything is written. New files are created with mode `0600` (existing permissions are
+unchanged).
+The file grows across runs. To archive/rotate it, stop serving cleanly before moving it.
+
+```sh
+analyzer=tools/debug/qwen3_8_flash_next/analyze_speculation_log.py
+python3 -I "$analyzer" analyze /path/to/speculation.jsonl
+python3 -I "$analyzer" merge-routes /path/to/expert-route-profile.json.* > /path/to/combined-routes.json
+```
+
+`merge-routes` takes one input per start: a start directory (its newest snapshot is used; an
+empty one, from a server stopped before its first write, is skipped with a warning) or one
+snapshot file.
+
+The analyzer reports per-placement, per-batch hop acceptance and measured-cost fixed-arm,
+picker, and confidence-gate simulations for p-less. Cross-arm comparisons use matched-prefix
+proxies rather than ranking yields from different adaptive cohorts. Those proxies
+hold recorded draft paths fixed; changing K can alter both the proposal and the p-less block
+verifier's earlier decisions. They screen tuning candidates, not correctness or speed claims.
+Each cell's `round_timing_ms` gives the mean `timing` fields per executed K (`-split` for
+pipelined rounds).
+Both diagnostics are available with the same flags in the CLI.
+
+### Scheduling and cache options
 
 Mixed prefill defaults to `--mixed-forward 4096 --mixed-forward-rounds 12
 --mixed-forward-min-tokens 4096`. Remaining uncached suffixes below 4,096 tokens finish
@@ -1027,6 +1151,37 @@ not later hops in the same speculative round. There is
 no OpenAI or Anthropic schema field for this mode.
 
 Run `./build/apps/ninfer-serve --help` for the exact option contract.
+
+### Experimental expert-helper startup
+
+For Flash-Next only, add `--expert-helper-pci 0000:13:00.0` to the usual server command in an
+[opt-in dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container).
+The address must be a complete hexadecimal domain:bus:device.function (device 00–1f, function
+0–7); it is normalized to lowercase. Empty/malformed addresses, a different model identity or
+an OFF build are rejected. There is no request JSON field or per-request toggle; OpenAI and
+Anthropic schemas are unchanged. Omitting the flag keeps the ordinary CUDA path. The server environment needs
+`ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` and `HIP_VISIBLE_DEVICES=0`: HIP also honors
+`CUDA_VISIBLE_DEVICES` as its device filter, which hides the R9700 when it selects the NVIDIA
+primary (see [CLI](cli.md#experimental-flash-next-expert-helper)). `--expert-residency adaptive`
+and its `--expert-residency-*` parameters (see [CLI](cli.md)) move records between the cards and
+host RAM while serving; the default `static` keeps the startup placement.
+
+One gfx1201 R9700 holds an immutable, compiled-profile-selected subset of routed experts for
+packed decode/verification. One RTX 5090 remains primary; prefill, shared experts, routing,
+n-gram state and drafting stay local. Upload checksum and startup nonce validation precede
+readiness. Missing/unsupported devices or failed initialization/exchange fail startup, never
+silently fall back. A failed helper round is drained and cannot publish output or cache state.
+This adds 192 MiB of transient startup read slots and up to about 34 MiB of pinned exchange storage,
+not another host copy of the expert arena. Startup logs and Engine memory summaries separate
+helper VRAM from primary fixed/KV-lendable cache and CUDA panels (included in workspace).
+
+The FP32 partial join changes reduction association, not represented weights; cross-mode output
+need not be bitwise identical. Which experts run on the primary in decode and verification also
+follows the mirrors that earlier traffic placed, so with the helper a repeated greedy request can
+differ from its earlier run. Helper-enabled inference, Engine lifecycle, protocol smoke and performance qualification
+remain pending. CUDA-only performance results do not qualify this
+experimental option. `--expert-route-profile` remains output-only; no runtime placement JSON
+input is supported.
 
 ## Metrics
 
@@ -1208,10 +1363,12 @@ preserves its source and suppresses checkpoint captures; disposable idle state i
 The shared RAM tier and inclusive SSD tier preserve complete QSA/GDN/PLE/tail-logit images,
 including saved rewrite/occupy boundaries. System-prefix anchors remain RAM-only. An ordinary
 source may migrate to RAM to make a disposable destination feasible; the branch itself does
-not persist. A complete DFlash2 companion enables chain-only adaptive K0..3, with the full shared
-FP8 head. Fixed K is selected with `--spec dflash --draft-tokens K`; `--adaptive-draft` uses that
-value as the ceiling. The picker learns seconds per published token independently per batch size,
-with bounded exploration. Its cyclic KV, pending features and calibration accompany retained,
+not persist. A complete DFlash2 companion enables chain-only adaptive drafting with a K3 ceiling (K5
+with the expert helper), with the full shared FP8 head. Fixed K in 0..7 is selected with `--spec dflash --draft-tokens K`;
+`--adaptive-draft` uses that value as the ceiling. The measured per-batch-size table of the running
+placement chooses only its measured arms (K1..K3 on the primary alone, up to K5 with the helper),
+with request-local acceptance step-down
+([CLI](cli.md#speculative-decoding)). Its cyclic KV, pending features and calibration accompany retained,
 RAM and SSD continuations; live resume preserves request counters and sampling history. K0 still
 maintains this context and defers publication. `--lm-head-draft`, `--dflash-verify-width` and context
 checkpoints are unsupported. Tools, constraints, reasoning budgets, logprobs and cancellation
@@ -1249,6 +1406,22 @@ only actual KV/backing pressure can block growth or suspend a settled continuati
 Resume preserves output and sampling state without replay or prefill. Live images cannot be evicted
 or spilled to disk. A joint completion guarantee or image credit funds every admitted identity;
 finite RAM can still limit concurrency. RAM off retains full-lifetime GPU reservation.
+
+`--kv-idle-timeout SECONDS` requires Flash-Next and a RAM tier for any explicit nonzero value.
+Expiry runs only while the extents the expert cache can hold (lendable: held by the cache or
+fully free) are fewer than its flex demand plus `--kv-idle-headroom` rounded up to extents
+(default 200000 tokens; an explicit value requires an enabled timeout). Lanes held back stay
+retained and are rechecked at every boundary, and one expiry captures at a time.
+Its timer starts at request settlement, is cancelled by lane reuse or a disposable fork, and
+restarts when the lane becomes idle again. The most recently idle retained lane is exempt.
+Deadline wake-ups work without ingress and never interrupt a GPU unit. Complete-original RAM
+migration preserves exact prefix restoration. Capture and release are separate boundaries:
+continuation/page D2H stays off the compute stream, and the retained original closes only after
+its copy completes. Failed/deferred capture keeps the original and retries a full timeout later;
+preservation alone never changes idle recency. Lowest-free allocation and background refill of returned
+flex extents reclaim expert capacity without moving live KV or changing decode results. Refill
+issuance requires zero local demand misses in the latest decode/verification round and no prefill;
+completed copies can still publish when issuance is gated.
 
 `--kv-ram-capacity` is a separate pinned-host budget in MiB for completed prefix bundles and
 secured live continuations; it does not change GPU pool sizing. One long DFlash chat with five
@@ -1288,8 +1461,11 @@ enabled. Artifacts must remain immutable while an Engine is using them. KV dtype
 backend, page/state schema, and attention settings (`--sage`, `--keep-frac`, `--xattn-tau`, and the
 active C++ `xattn_min_len` option) also define compatibility. Token IDs, positions, and media
 identity are checked per entry; sampling defaults and chat rendering are not directory
-compatibility boundaries. Pre-v8 locations fail startup: select a new directory and retain the old
-one until its contents are no longer needed.
+compatibility boundaries. Flash-Next's `--expert-prefill-activation` applies only to newly
+computed tokens and is not part of the disk fingerprint. After switching profiles (including an
+upgrade to the A8 default), SSD prefix reuse can restore state computed under the previous profile.
+Use separate cache directories to keep the profiles' retained states apart. Pre-v8 locations fail
+startup: select a new directory and retain the old one until its contents are no longer needed.
 On stop, orderly shutdown copies active chats into the host cache, saves cache entries that are not
 yet on SSD, and finishes outstanding disk writes. The progress renderer prints `kv-disk`
 `copy active chats` / `save cache entries` / `finish disk writes` counts while shutdown runs.

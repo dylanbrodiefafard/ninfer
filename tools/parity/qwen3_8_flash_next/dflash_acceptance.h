@@ -13,7 +13,8 @@ int run_dflash_acceptance(const Options& options, const TokenFile& input) {
     const fn::LoadedModel model(reader, device);
     const auto counts = options.calib_counts.empty() ? std::vector<std::uint64_t>{}
                                                      : read_counts(options.calib_counts);
-    auto config       = program_options_for(options, 4096, fn::LogitColumns::Last, counts, 1);
+    auto config =
+        program_options_for(options, 4096, fn::LogitColumns::Last, counts, 1, options.kv_capacity);
     config.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
     config.speculative.draft_tokens = 3;
     fn::Program program(model, config, device);

@@ -88,17 +88,42 @@ std::int32_t KvExpertExtents::lent_extents() const noexcept {
     return static_cast<std::int32_t>(std::count(lent_.begin(), lent_.end(), true));
 }
 
+std::int32_t KvExpertExtents::lendable_extents() const noexcept {
+    std::int32_t count = 0;
+    for (std::size_t x = 0; x < lent_.size(); ++x) {
+        if (!lent_[x] || pool_.pages_free(extent_first_page(x), extent_pages_)) { ++count; }
+    }
+    return count;
+}
+
 void KvExpertExtents::make_room(std::uint32_t pages, ExpertResidency& cache) {
+    bool borrowed = false;
     for (std::size_t x = 0; x < lent_.size() && pool_.free_pages() < pages; ++x) {
         if (lent_[x]) { continue; }
-        Tensor expert_table = cache.expert_table();
-        ops::moe_expert_cache_borrow(expert_table, cache.host_table(), cache.cache(), kFlexCodec,
-                                     ops::MoeCacheSlotRegion::Flex,
-                                     static_cast<std::int32_t>(x) * slots_per_extent_,
-                                     slots_per_extent_, stream_);
+        // Settle the refill reservation before borrow changes its owner or KV overwrites its
+        // bytes, without waiting for a helper readback on the host.
+        cache.join_refill(stream_);
+        Tensor expert_table               = cache.expert_table();
+        const ops::MoeMirrorState mirrors = cache.mirror_state();
+        ops::moe_expert_cache_borrow(
+            expert_table, cache.host_table(), cache.cache(), kFlexCodec,
+            ops::MoeCacheSlotRegion::Flex, static_cast<std::int32_t>(x) * slots_per_extent_,
+            slots_per_extent_, stream_, mirrors.domain.data != nullptr ? &mirrors : nullptr);
         pool_.restore_pages(extent_first_page(x), extent_pages_);
         lent_[x] = true;
+        borrowed = true;
     }
+    // A scan can stop with every eligible record resident but high flex slots still empty.
+    // Borrowing a lower extent can evict those records while leaving those high slots lent to
+    // the cache. Retry only after a real borrow, and only when cache-held extents remain.
+    if (borrowed && std::ranges::any_of(lent_, [](bool lent) { return !lent; })) {
+        cache.request_refill();
+    }
+    if (borrowed) { report_held(cache); }
+}
+
+void KvExpertExtents::report_held(ExpertResidency& cache) const {
+    cache.set_flex_held((extents() - lent_extents()) * slots_per_extent_, stream_);
 }
 
 void KvExpertExtents::record_tier_copy(cudaEvent_t done) const {
@@ -119,7 +144,9 @@ void KvExpertExtents::give_back(ExpertResidency& cache) {
                                      slots_per_extent_, stream_);
         pool_.withhold_pages(extent_first_page(x), extent_pages_);
         lent_[x] = false;
+        cache.request_refill();
     }
+    report_held(cache);
 }
 
 } // namespace ninfer::targets::qwen3_8_flash_next

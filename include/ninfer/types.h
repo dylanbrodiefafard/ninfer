@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -152,6 +153,8 @@ struct SpeculativeOptions {
     std::optional<float> dflash_p_less_draft_temperature;
 };
 
+// A target may invoke the callback from a startup worker thread rather than the thread that
+// constructs the Engine, so a renderer must not assume it is the only stderr writer.
 struct LoadProgress {
     std::function<void(std::string_view phase, std::uint64_t done, std::uint64_t total)> callback;
 };
@@ -169,6 +172,98 @@ enum class QsaSelectBudget : std::uint8_t {
     if (raw == "1024") { return QsaSelectBudget::Blocks1024; }
     if (raw == "2048") { return QsaSelectBudget::Blocks2048; }
     throw std::invalid_argument("--qsa-select-budget must be 512, 1024 or 2048");
+}
+
+// qwen3.8-flash-next: activation precision of the routed experts in prefill sub-chunks; decode and
+// verification rounds always use BF16 activations. A8 quantizes each expert input row to E4M3 with
+// an FP32 row scale on both cards (and halves the activation bytes sent to an expert helper); A16
+// keeps BF16 activations.
+enum class ExpertPrefillActivation : std::uint8_t {
+    A8,
+    A16,
+};
+
+// Parses `--expert-prefill-activation`: a8 or a16.
+[[nodiscard]] inline ExpertPrefillActivation
+parse_expert_prefill_activation_flag(std::string_view raw) {
+    if (raw == "a8") { return ExpertPrefillActivation::A8; }
+    if (raw == "a16") { return ExpertPrefillActivation::A16; }
+    throw std::invalid_argument("--expert-prefill-activation must be a8 or a16");
+}
+
+// qwen3.8-flash-next with an expert helper only: whether routed-expert records keep their startup
+// placement for the process lifetime (Static) or move between the RTX 5090, the helper and host
+// RAM while serving (Adaptive), and adaptive residency's startup parameters; an unset parameter
+// keeps the target's default (docs/cli.md).
+enum class ExpertResidency : std::uint8_t { Static, Adaptive };
+
+struct ExpertResidencyOptions {
+    ExpertResidency mode = ExpertResidency::Static;
+    std::optional<double> half_life_lookups;
+    std::optional<double> hysteresis;
+    std::optional<std::int32_t> gen5_starts;
+    std::optional<std::int32_t> x4_starts;
+    std::optional<bool> criticality_gate;
+
+    [[nodiscard]] bool tuned() const noexcept {
+        return half_life_lookups || hysteresis || gen5_starts || x4_starts || criticality_gate;
+    }
+};
+
+// Whether `flag` is one of the --expert-residency flags parse_expert_residency_flag applies.
+[[nodiscard]] inline bool is_expert_residency_flag(std::string_view flag) noexcept {
+    return flag == "--expert-residency" || flag == "--expert-residency-half-life" ||
+           flag == "--expert-residency-hysteresis" || flag == "--expert-residency-gen5-rate" ||
+           flag == "--expert-residency-x4-rate" || flag == "--expert-residency-gate";
+}
+
+// Applies one of the --expert-residency flags (--expert-residency static|adaptive,
+// --expert-residency-half-life LOOKUPS, --expert-residency-hysteresis RATIO,
+// --expert-residency-gen5-rate N, --expert-residency-x4-rate N, --expert-residency-gate on|off).
+// Callers select the flag with is_expert_residency_flag before taking its value, so any other
+// flag is a caller bug and throws std::logic_error; a malformed value throws
+// std::invalid_argument. The target checks the ranges.
+inline void parse_expert_residency_flag(ExpertResidencyOptions& options, std::string_view flag,
+                                        std::string_view raw) {
+    const auto number = [&](auto& out) {
+        using Value = std::remove_reference_t<decltype(out)>;
+        const std::string text(raw);
+        std::size_t used = 0;
+        try {
+            if constexpr (std::is_same_v<Value, double>) {
+                out = std::stod(text, &used);
+            } else {
+                out = static_cast<Value>(std::stoi(text, &used));
+            }
+        } catch (const std::exception&) { used = 0; }
+        if (used == 0 || used != text.size()) {
+            throw std::invalid_argument(std::string(flag) + " needs a number, got '" + text + "'");
+        }
+    };
+    if (flag == "--expert-residency") {
+        if (raw == "static") {
+            options.mode = ExpertResidency::Static;
+        } else if (raw == "adaptive") {
+            options.mode = ExpertResidency::Adaptive;
+        } else {
+            throw std::invalid_argument("--expert-residency must be static or adaptive");
+        }
+    } else if (flag == "--expert-residency-half-life") {
+        number(options.half_life_lookups.emplace());
+    } else if (flag == "--expert-residency-hysteresis") {
+        number(options.hysteresis.emplace());
+    } else if (flag == "--expert-residency-gen5-rate") {
+        number(options.gen5_starts.emplace());
+    } else if (flag == "--expert-residency-x4-rate") {
+        number(options.x4_starts.emplace());
+    } else if (flag == "--expert-residency-gate") {
+        if (raw != "on" && raw != "off") {
+            throw std::invalid_argument("--expert-residency-gate must be on or off");
+        }
+        options.criticality_gate = raw == "on";
+    } else {
+        throw std::logic_error(std::string(flag) + " is not an --expert-residency flag");
+    }
 }
 
 struct EngineOptions {
@@ -189,7 +284,15 @@ struct EngineOptions {
     std::uint32_t mixed_forward            = 4096;
     std::uint32_t mixed_forward_rounds     = 12;
     std::uint32_t mixed_forward_min_tokens = 4096;
-    std::size_t kv_ram_capacity_bytes      = 0;
+    // Flash-Next retained-idle eviction to RAM, in seconds. Unset selects 30 with RAM enabled,
+    // otherwise 0. Explicit nonzero values require Flash-Next and the RAM tier; 0 disables it.
+    std::optional<std::uint32_t> kv_idle_timeout;
+    // Flash-Next idle expiry stops once the KV extents the expert cache can hold cover its flex
+    // demand plus this headroom in tokens, rounded up to whole extents. Unset selects 200000; 0
+    // evicts only to cover the demand.
+    // An explicit value requires Flash-Next and an enabled idle timeout.
+    std::optional<std::uint32_t> kv_idle_headroom;
+    std::size_t kv_ram_capacity_bytes = 0;
     // Retained system prefixes share the RAM budget; zero disables capture.
     std::uint32_t kv_ram_system_prompts = 0;
     std::size_t kv_disk_capacity_bytes  = 0;
@@ -219,8 +322,25 @@ struct EngineOptions {
     // qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file. Other
     // targets reject a non-empty path.
     std::filesystem::path ngram_table_path;
+    // qwen3.8-flash-next only: bytes of host RAM (records plus index) for a scale-ranked subset of
+    // the n-gram table's rows, loaded at startup; 0 keeps every row on the SSD. Other targets
+    // reject a nonzero value.
+    std::uint64_t ngram_ram_capacity_bytes = 0;
+    // Flash-Next only: stem for a private timestamped per-start directory of cumulative
+    // routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A snapshot
+    // is added at startup, at settled five-minute boundaries and at clean shutdown.
+    std::filesystem::path expert_route_profile_path;
+    // Flash-Next DFlash2 only. Numeric lane-round and request statistics, appended as JSONL.
+    std::filesystem::path speculation_log_path;
+    // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
+    // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
+    std::optional<std::string> expert_helper_pci;
+    // Flash-Next with expert_helper_pci only: static or adaptive expert residency.
+    ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.
     std::optional<QsaSelectBudget> qsa_select_budget;
+    // qwen3.8-flash-next only; unset uses the Program default. Other targets reject a value.
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
     bool generation_recovery = true;
@@ -788,6 +908,19 @@ struct ArenaMemorySummary {
     std::size_t peak_used_bytes = 0;
 };
 
+// Separate helper-device accounting; never added to primary CUDA free memory or KV capacity.
+// cuda_device_bytes is already included in workspace; mailbox_host_bytes is additional pinned RAM.
+struct ExpertHelperMemorySummary {
+    std::size_t free_at_start_bytes    = 0;
+    std::size_t reserve_bytes          = 0;
+    std::size_t record_bytes           = 0;
+    std::size_t nonrecord_device_bytes = 0;
+    std::size_t cuda_device_bytes      = 0;
+    std::size_t mailbox_host_bytes     = 0;
+    // NVFP4, F3G32, respectively.
+    std::array<std::int32_t, 2> record_counts{};
+};
+
 struct MemorySummary {
     int device                                = 0;
     std::uint32_t max_context                 = 0;
@@ -817,6 +950,13 @@ struct MemorySummary {
     // second lies inside kv_payload_bytes and is an upper bound, not the current holding.
     std::size_t expert_cache_bytes      = 0;
     std::size_t expert_cache_flex_bytes = 0;
+    // Flash-Next flex region of the KV pool and the cache's static demand for it, in extents
+    // (0 otherwise): the extents the pool can lend, and those that hold the admittable F3
+    // records beyond the fixed slots, bounded by the region.
+    std::uint32_t expert_flex_region_extents = 0;
+    std::uint32_t expert_flex_demand_extents = 0;
+    // Absent when the helper is disabled, in either build configuration.
+    std::optional<ExpertHelperMemorySummary> expert_helper;
     // Pinned host memory for checkpoint images (per-lane rewrite images plus the
     // context-checkpoint head pool), allocated and prefaulted at startup, separate from
     // kv_ram_capacity_bytes.
@@ -890,6 +1030,11 @@ struct RuntimeStats {
     // Decode batch executions and the sum of their batch sizes.
     std::uint64_t decode_rounds     = 0;
     std::uint64_t decode_row_rounds = 0;
+    // Widest decode batch execution: its resolved rows times its per-row token stride
+    // (BatchedGeneratedRound::row_stride). Flash-Next reports the round's verification width (1
+    // for plain decode), so this is the most packed columns one round evaluated; the 27B target
+    // reports its storage verify width instead. A mixed round's prefill owner is not counted.
+    std::uint32_t widest_decode_round_tokens = 0;
     // Decode rounds that also evaluate a prefill owner in the target forward.
     std::uint64_t mixed_decode_rounds            = 0;
     std::uint32_t running_requests               = 0;

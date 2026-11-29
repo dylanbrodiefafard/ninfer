@@ -30,6 +30,7 @@ void exercise(const char* artifact, std::uint32_t concurrency) {
     options.prefill_chunk   = 128;
     options.mixed_forward   = 0;
     options.kv_ram_capacity_bytes = 1ULL << 20;
+    options.speculative.backend   = ninfer::SpeculativeBackend::None;
     ninfer::Engine engine(options);
 
     // Fill every free lane with a distinct one-page retained bundle. Each GDN
@@ -168,10 +169,9 @@ void exercise_eight_windows(const char* artifact) {
 int main(int argc, char** argv) {
     const bool eight_windows = argc == 2 && std::string_view(argv[1]) == "--eight-windows";
     if (argc != 1 && !eight_windows) { return 1; }
-    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    if (eight_windows) { artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS"); }
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
     if (artifact == nullptr || *artifact == '\0') {
-        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_WEIGHTS to the Qwen3.8 NVFP4 artifact\n";
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
     if (eight_windows) {

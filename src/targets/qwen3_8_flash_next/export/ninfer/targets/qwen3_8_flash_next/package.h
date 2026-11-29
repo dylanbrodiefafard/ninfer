@@ -36,10 +36,11 @@
 //                                              target-owned continuation images
 //   windows, live suspension                   funded output windows, secured complete-state RAM
 //                                              images with request and sampling history preserved
-//   speculation                                optional native DFlash2, chain K0..3, full shared
+//   speculation                                optional native DFlash2, chain K0..7, full shared
 //                                              head; complete context and request-stat transport
 //   context checkpoints                        absent (rejected at startup)
 
+#include "core/arena.h"
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
@@ -49,8 +50,10 @@
 #include <ninfer/targets/qwen3_6/frontend.h>
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -123,7 +126,23 @@ public:
     using PreparedPrompt = qwen3_6::PreparedPrompt;
     using OutputSession  = qwen3_6::OutputSession;
 
-    EngineProgram(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
+    // The Engine's pinned host regions: the continuation-image slab (two images per lane, three
+    // with a KV RAM tier) and the KV RAM tier's arena (null without one).
+    struct HostArenas {
+        std::unique_ptr<HostPinnedArena> checkpoint_slab;
+        std::unique_ptr<HostPinnedArena> kv_ram;
+    };
+
+    // Checks the host memory budget for the regions now (std::runtime_error) and allocates and
+    // registers them on another thread bound to `device`, so the work overlaps the model load.
+    // They are registered before the Program measures device memory, so their mappings never
+    // enter its plans. `device` must outlive the future.
+    [[nodiscard]] static std::future<HostArenas> start_host_arenas(const EngineOptions& options,
+                                                                   const DeviceContext& device);
+
+    // Joins `arenas` before the Program allocates any device state.
+    EngineProgram(const LoadedModel& model, const EngineOptions& options, DeviceContext& device,
+                  std::future<HostArenas> arenas);
     ~EngineProgram();
 
     EngineProgram(const EngineProgram&)            = delete;
@@ -196,7 +215,14 @@ public:
                                                                   runtime::PrefillPace pace);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
-                 std::span<const runtime::RoundBudget> budgets);
+                 std::span<const runtime::RoundBudget> budgets,
+                 std::span<const std::uint64_t> request_ids = {});
+    [[nodiscard]] bool speculation_logging() const noexcept;
+    // Executor-owned identity and output totals survive lane reuse, suspension and recovery.
+    void log_request_completion(std::uint64_t request, std::uint32_t prompt_tokens,
+                                std::size_t output_tokens,
+                                const ResolvedSamplingParameters& sampling,
+                                std::optional<FinishReason> reason) noexcept;
     [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t lane) const;
     // Every lane's prompt state (GDN, QSA, PLE and n-gram history) is its own, so a suspended
     // owner resumes with nothing to restage.
@@ -237,6 +263,17 @@ public:
     void retarget_plan_to_ram(RequestPlan& plan, std::uint64_t entry_id);
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
                                               bool may_block, bool& deferred);
+
+    // Scheduler-boundary maintenance. Capture retains the source and claims its complete RAM
+    // image; a later boundary closes only after its copy fence is ready and returns the lane to
+    // invalidate. Failed captures keep retention and retry a full timeout later. Disposable state
+    // releases without capture. No active request can own this lane.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> idle_lane_deadline() const;
+    [[nodiscard]] std::optional<std::uint32_t> expire_idle_lane();
+    // Publishes completed refill copies and optionally starts one. While refill work remains,
+    // returns the delay after which an idle executor arranges its next control boundary
+    // (Program::service_expert_refill).
+    [[nodiscard]] std::optional<std::chrono::milliseconds> service_expert_refill(bool allow_refill);
 
     void evict_retained_lane(std::uint32_t lane);
     void mark_turn_closed(std::uint32_t lane) noexcept;
@@ -349,14 +386,19 @@ struct Package {
     // n-gram table, and a context beyond the QSA state capacity; std::invalid_argument names the
     // option.
     static void validate_options(const EngineOptions& options);
-    // Loads the opened artifact (identity already dispatched by the registry).
-    [[nodiscard]] static std::unique_ptr<LoadedModel>
-    load(const artifact::Reader& reader, DeviceContext& device, artifact::LoadProgress* progress);
+    // Reads the host resources and starts streaming dense tensors at stable addresses. The
+    // Reader and device must outlive the LoadedModel, whose destruction joins the stream whether
+    // or not a Program was built; Program construction joins it before the first dense read.
+    [[nodiscard]] static std::unique_ptr<LoadedModel> start_load(const artifact::Reader& reader,
+                                                                 DeviceContext& device,
+                                                                 artifact::LoadProgress* progress);
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);
     // Builds the Program over all free device memory after the model: QSA state for the Engine's
-    // KV capacity (Automatic: max_concurrency * max_context), then the expert cache.
+    // KV capacity (Automatic: max_concurrency * max_context), then the expert cache. `arenas` comes
+    // from Program::start_host_arenas for the same options and device.
     [[nodiscard]] static std::unique_ptr<Program>
-    create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
+    create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device,
+                   std::future<Program::HostArenas> arenas);
 };
 
 } // namespace targets::qwen3_8_flash_next

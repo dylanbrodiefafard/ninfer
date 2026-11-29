@@ -71,8 +71,10 @@ or will be changed, proportionately and without performative apology or praise.
 
 ## Current product contract
 
-NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU inference performance,
-compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Two identities are supported. The
+NInfer is a from-scratch C++/CUDA inference engine for maximum inference performance on one
+NVIDIA primary GPU, compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Flash-Next
+alone may use one optional startup-selected gfx1201 expert-compute helper, as described below;
+this is not a general ROCm port or multi-GPU Engine. Two identities are supported. The
 recommended one is `qwen3.8-27b/nvfp4`; its recommended artifact is the DFlash2 variant (NVFP4
 matrices, BF16 selector codebook) over the base Ostfralla NVFP4 shell. CLI/server default to
 automatic KV capacity and enable adaptive DFlash2 K7 with the optimized proposal head when that
@@ -80,21 +82,66 @@ companion is present; base artifacts run without speculation. MTP execution is d
 MTP tensors remain artifact-validation inputs only. NVFP4 KV is the recommended cache format. The
 second is `qwen3.8-flash-next/f3-fp8-nvfp4`, text only: its routed experts live in pinned host
 memory behind a VRAM expert cache, and it requires its external 8-bit n-gram table
-(`--ngram-table`); its KV pool is the shared NVFP4 (or BF16) QSA state, sized by `--kv-capacity`
+(`--ngram-table`), of which opt-in `--ngram-ram-capacity` keeps a startup-loaded, scale-ranked
+subset of rows in unlocked host RAM (default off); its KV pool is the shared NVFP4 (or BF16) QSA state, sized by `--kv-capacity`
 (`auto` reserves `max_concurrency × max_context`), with the expert cache taking the device memory
 left plus whole extents of pool pages no request reserves, which the pool takes back before mapping
 them. It serves one to twelve requests under the same Engine scheduling, interrupts prefill only
 at 16,384-token super-chunk boundaries, and retains idle lanes for exact-prefix reuse at the current
-frontier or a complete saved rewrite/occupy checkpoint. Retention includes QSA pages, exact GDN and
-PLE state, raw n-gram history and committed tokens; disposable turns fork independent state and
+frontier or a complete saved rewrite/occupy checkpoint. With RAM enabled, Flash-Next evicts idle
+retention to complete-state RAM (or straight to the SSD tier when the complete state exceeds what
+RAM can hold) after `--kv-idle-timeout` seconds (default 30; 0 disables), exempting
+the most recently idle lane, and only while the KV extents the expert cache can hold (lendable)
+are fewer than its flex demand (admittable F3 records beyond the fixed F3 slots, in whole
+extents) plus `--kv-idle-headroom` tokens (default 200000, rounded up to extents); disposable
+idle state is released without persistence. Ordinary
+expiry retains its source through asynchronous complete-state D2H and releases it only at a later
+completed-copy boundary. Failed RAM captures keep the lane and retry after a full timeout without
+changing idle recency. Lowest-free page allocation leaves whole top extents lendable, and returned
+flex slots refill from live cache frequencies, one unpublished copy at a time, only with zero local
+demand misses in the latest decode/verification round and no active prefill.
+Retention includes QSA pages, exact GDN and PLE state, raw n-gram history and committed tokens;
+disposable turns fork independent state and
 preserve their source. Shared RAM and inclusive SSD tiers transport its complete GDN/PLE/logit
-continuation and QSA pages; RAM-on execution uses funded output windows and secured live suspension.
-Its optional DFlash2 companion enables chain-only adaptive K0–3 speculation with the full shared
-proposal head. Complete retained, RAM and SSD continuations include its cyclic draft context,
+continuation and QSA pages; a retained continuation larger than the RAM tier can hold is written
+directly from VRAM to SSD before its lane is released, and SSD restores never need RAM; RAM-on execution uses funded output windows and secured live suspension.
+Its optional DFlash2 companion enables chain-only K0–7 speculation with the full shared proposal
+head: the default adaptive ceiling and per-batch table use the measured arms of the running
+placement (K0–3 on the primary alone, up to K5 with the expert helper), and other arms run as
+explicit fixed arms. Complete retained, RAM and SSD continuations include its cyclic draft context,
 pending features and calibration; live suspension also preserves request statistics. It rejects
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
-sparse or Sage attention.
-The workload is one GPU, one resident model instance, and a startup-fixed one to twelve active
+sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201 R9700
+in an opt-in HIP-enabled build for expert ownership in decode, verification and prefill, static or
+adaptive. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state. In
+helper mode each routed record has exactly one durable copy, in a primary fixed slot, a helper bank
+slot or a startup-pinned host pool; with `--expert-residency adaptive`, same-codec exchanges
+between these locations at settled boundaries follow volume-decayed decode/verification lookup
+counts, and `static` (the default) keeps the startup placement. F3 tail records and mirrors of
+helper-owned F3 records share its flex slots by value: a tail record's live count is weighted 10 at
+one active request, falling linearly to 1 at eight or more, a mirror's is not, mirrors enter refill
+on their second counted lookup, and either class can replace a less valuable incumbent past a
+one-unit deadband. Demand keeps GCLOCK and never evicts a mirror the current layer routes. KV
+reclaims whole low extents first, regardless of class; mirrors use cache-held slots but do not
+count toward idle-KV eviction demand. A decode/verification route whose record is resident only on
+the primary runs there; a mirrored route runs on the side that a startup-fixed per-shape-class
+table selects (the primary by default and always in the Engine); a mirror copies the helper's
+durable copy. The helper returns its FP32 partial rounded to BF16; the primary adds it to the
+unrounded local partial in FP32 and rounds the result to BF16. Mirrors and adaptive residency
+follow earlier traffic, so helper greedy output can depend on prior requests. Prefill splits by the
+residency at its round's start and streams no windows: each prefill sub-chunk of at most 4,096
+tokens sends its helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return),
+overlapped with the primary's work on the next sub-chunk, while the tail is read from mapped host
+memory. Startup streams each record once into the fixed slots, helper bank or mapped tail, copying
+selected helper records to warm mirrors in the same pass. The host pool pins the tail, plus a fixed
+slack registered with HIP when residency is adaptive; mirror refills from the helper bank use one
+pinned record of staging.
+Helper completion joins settled rounds; failures poison execution without fallback.
+Compiled routing counts are placement policy, not artifact metadata or continuation state; they
+set the initial placement and the adaptive policy's prior.
+Helper-enabled inference/performance qualification remains pending; default execution is unchanged.
+The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
+instance, and a startup-fixed one to twelve active
 requests. The Engine forms one compact decode batch per round boundary with bounded FIFO
 ingress. A short text prefill may interrupt a large prefill at a completed chunk boundary only on a genuinely
 available spare lane with its own feasible resources; the suspended owner retains its lane
@@ -161,12 +208,12 @@ them, updating the corresponding authorities and implementation together.
 | `.ninfer` | the only C++ product artifact | `.qus` fallback, extension detection, compatibility shims, a second product lane |
 | `include/ninfer/engine.h`, `include/ninfer/types.h` | the opaque Engine interface used by in-tree applications and owning host values; NInfer does not install or export a C++ SDK | |
 | `include/ninfer/ops/` | repository-internal semantic Op contracts | |
-| `src/core` | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV-cache containers, raw transfer mechanisms | |
+| `src/core` | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV-cache containers, raw transfer mechanisms, optional HIP resource RAII and runtime-neutral mapped-mailbox transport | expert placement or model mathematics |
 | `src/artifact` | generic `.ninfer` framing, descriptors, binding primitives, materialization | checkpoint execution semantics |
 | `src/ops` | every semantically closed Op implementation, including fused, fixed-shape, and device-specialized paths; ownership follows the mathematical or state-transition contract, not the first model caller or demonstrated cross-target reuse | |
 | `src/targets/qwen3_6` | shared Qwen3.6-family architecture code used by the Qwen3.8-27B target (Qwen3.8-Flash-Next uses only its frontend and output semantics): tokenizer/template and output semantics, media preprocessing and MRoPE prompt construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive Vision definitions, and the fixed planning/Program/Text/Vision/speculative/state/workspace/CUDA-Graph algorithms | target identity, registry entry, artifact binder, target leaf implementation, storage for a live Program instance |
 | `src/targets/<package>` | registered checkpoint identities, storage profiles, binder, `LoadedModel`, configuration, populated family model-view values and private leaf payloads, diagnostics, graph frontier values, and exactly three execution-leaf families (attention projection, GDN projection/control, post-mixer); aliases and instantiates the family runtime types | a copied Program, Text/Vision/speculative schedule, workspace composition, state transaction, or graph-capture algorithm; leaf Ops remain in `src/ops` |
-| `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its own Program (Forward, State, expert residency, n-gram reader and PLE row feeder; the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers), and `EngineProgram`, the adapter that maps the ConcurrentExecutor's Program surface onto that Program; it reuses the shared Qwen3.6 frontend | family Program types, the Engine scheduler, KV-tier or speculative machinery it does not run; Ops remain in `src/ops` |
+| `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its own Program (Forward, State, expert residency, optional helper placement/round scheduling, n-gram reader and PLE row feeder; the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers), and `EngineProgram`, the adapter that maps the ConcurrentExecutor's Program surface onto that Program; it reuses the shared Qwen3.6 frontend | family Program types, the Engine scheduler, KV-tier or speculative machinery it does not run; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |

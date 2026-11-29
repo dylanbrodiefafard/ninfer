@@ -21,9 +21,11 @@ struct Options {
     std::filesystem::path grammar_path;
     bool json_object = false;
 
-    std::uint32_t max_new               = 128;
-    std::uint32_t max_context           = 2048;
-    KvCapacityPolicy kv_capacity        = KvCapacityPolicy::automatic();
+    std::uint32_t max_new        = 128;
+    std::uint32_t max_context    = 2048;
+    KvCapacityPolicy kv_capacity = KvCapacityPolicy::automatic();
+    std::optional<std::uint32_t> kv_idle_timeout;
+    std::optional<std::uint32_t> kv_idle_headroom;
     std::size_t kv_ram_capacity_bytes   = 0;
     std::uint32_t kv_ram_system_prompts = 0;
     std::size_t kv_disk_capacity_bytes  = 0;
@@ -43,7 +45,13 @@ struct Options {
     bool use_cuda_graph = true;
     // qwen3.8-flash-next only.
     std::filesystem::path ngram_table_path;
+    std::uint64_t ngram_ram_capacity_bytes = 0;
+    std::filesystem::path expert_route_profile_path;
+    std::filesystem::path speculation_log_path;
+    std::optional<std::string> expert_helper_pci;
+    ExpertResidencyOptions expert_residency;
     std::optional<QsaSelectBudget> qsa_select_budget;
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
 
     bool capture_context_checkpoint = false;
     std::vector<std::uint32_t> context_checkpoint_marks;

@@ -26,6 +26,41 @@ ninfer::cli::Options parse(std::vector<std::string> arguments) {
 
 int main() {
     int failures = 0;
+    failures +=
+        check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--speculation-log", "spec.jsonl"})
+                      .speculation_log_path == "spec.jsonl",
+              "CLI lost the speculation log path");
+    for (const auto& tail : {std::vector<std::string>{}, std::vector<std::string>{""}}) {
+        bool rejected = false;
+        try {
+            std::vector<std::string> args{"ninfer", "model.ninfer", "--prompt", "hi",
+                                          "--speculation-log"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            (void)parse(std::move(args));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "CLI accepted an empty or missing speculation log path");
+    }
+    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_pci,
+                      "CLI enabled an expert helper by default");
+    failures += check(
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci", "ABCD:EF:1F.7"})
+                .expert_helper_pci == "abcd:ef:1f.7",
+        "CLI did not normalize the complete helper PCI address");
+    for (const char* pci : {"", "13:00.0", "0000:13:20.0", "0000:13:00.8", "0000:gg:00.0",
+                            "0000:13:00.00", " 0000:13:00.0", "0000:13:00.0x"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci", pci});
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string(error.what()).find("--expert-helper-pci") != std::string::npos;
+        }
+        failures += check(rejected, "CLI accepted a malformed or empty helper PCI address");
+    }
+    bool missing_helper = false;
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci"});
+    } catch (const std::invalid_argument&) { missing_helper = true; }
+    failures += check(missing_helper, "CLI accepted a missing helper PCI value");
     failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).thinking_token_budget,
                       "CLI enabled a reasoning budget by default");
     failures += check(
@@ -51,6 +86,34 @@ int main() {
     } catch (const std::invalid_argument&) { mtp_rejected = true; }
     failures += check(mtp_rejected, "MTP execution was accepted");
 
+
+    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).kv_idle_timeout,
+                      "idle timeout default must be target-resolved");
+    for (const char* seconds : {"0", "15"}) {
+        failures +=
+            check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-idle-timeout", seconds})
+                          .kv_idle_timeout == static_cast<std::uint32_t>(std::stoul(seconds)),
+                  "CLI lost idle timeout seconds");
+    }
+    bool negative_idle_timeout = false;
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-idle-timeout", "-1"});
+    } catch (const std::invalid_argument&) { negative_idle_timeout = true; }
+    failures += check(negative_idle_timeout, "CLI accepted negative idle timeout");
+
+    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).kv_idle_headroom,
+                      "idle headroom default must be target-resolved");
+    for (const char* tokens : {"0", "123456"}) {
+        failures +=
+            check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-idle-headroom", tokens})
+                          .kv_idle_headroom == static_cast<std::uint32_t>(std::stoul(tokens)),
+                  "CLI lost idle headroom tokens");
+    }
+    bool negative_idle_headroom = false;
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-idle-headroom", "-1"});
+    } catch (const std::invalid_argument&) { negative_idle_headroom = true; }
+    failures += check(negative_idle_headroom, "CLI accepted negative idle headroom");
 
     const auto system_cache = parse({"ninfer", "model.ninfer", "--prompt", "hi",
                                      "--kv-ram-capacity", "1024", "--kv-ram-system-prompts", "3"});
@@ -108,17 +171,48 @@ int main() {
 
     const ninfer::cli::Options flash_next =
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--ngram-table", "table.bin",
-               "--qsa-select-budget", "2048"});
+               "--ngram-ram-capacity", "24576", "--qsa-select-budget", "2048",
+               "--expert-route-profile", "routes.json", "--expert-prefill-activation", "a16"});
+    failures += check(flash_next.ngram_ram_capacity_bytes == (std::uint64_t{24576} << 20U),
+                      "--ngram-ram-capacity 24576 was not parsed as 64-bit bytes");
+    for (const char* invalid : {"0", "-1", "17592186044416"}) {
+        bool rejected = false;
+        try {
+            (void)parse(
+                {"ninfer", "model.ninfer", "--prompt", "hi", "--ngram-ram-capacity", invalid});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --ngram-ram-capacity was accepted");
+    }
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks2048,
                       "--ngram-table / --qsa-select-budget were not parsed");
-    failures += check(!on.qsa_select_budget.has_value() && on.ngram_table_path.empty(),
-                      "omitted Flash-Next options were not left unset");
+    failures += check(flash_next.expert_prefill_activation == ninfer::ExpertPrefillActivation::A16,
+                      "--expert-prefill-activation a16 was not parsed");
+    failures += check(flash_next.expert_route_profile_path == "routes.json",
+                      "--expert-route-profile was not parsed");
+    bool empty_profile = false;
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-route-profile", ""});
+    } catch (const std::invalid_argument&) { empty_profile = true; }
+    failures += check(empty_profile, "an empty --expert-route-profile was accepted");
+    failures +=
+        check(!on.qsa_select_budget.has_value() && on.ngram_table_path.empty() &&
+                  on.expert_route_profile_path.empty() && !on.expert_prefill_activation.has_value(),
+              "omitted Flash-Next options were not left unset");
     bool bad_budget = false;
     try {
         (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--qsa-select-budget", "768"});
     } catch (const std::invalid_argument&) { bad_budget = true; }
     failures += check(bad_budget, "an unsupported --qsa-select-budget was accepted");
+    bool bad_activation = false;
+    try {
+        (void)parse(
+            {"ninfer", "model.ninfer", "--prompt", "hi", "--expert-prefill-activation", "A8"});
+    } catch (const std::invalid_argument&) { bad_activation = true; }
+    failures += check(bad_activation, "an unsupported --expert-prefill-activation was accepted");
+    failures += check(ninfer::cli::usage_text("ninfer").find("activations: a8, the default") !=
+                          std::string::npos,
+                      "CLI help omits the Flash-Next A8 routed-expert prefill default");
 
     failures += check(ninfer::cli::usage_text("ninfer").find("--capture-context-checkpoint") !=
                           std::string::npos,

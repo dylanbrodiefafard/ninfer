@@ -5,7 +5,7 @@ rejected at Engine admission. MTP algorithms and layouts below describe dormant 
 machinery, not an available product backend.
 
 This document defines the execution architecture by which NInfer supports a small number of
-concurrent requests on a single GPU with a single model instance. A typical `max_concurrency` is
+concurrent requests on one NVIDIA primary GPU with a single model instance. A typical `max_concurrency` is
 1-8.
 
 The design goal is not to let multiple requests execute in turn, but to let all requests in the
@@ -23,7 +23,8 @@ runtime, operator, and qualification documents.
 
 ### 1.1 Supported workload
 
-- Single GPU, single resident model instance;
+- One NVIDIA primary GPU, single resident model instance; Flash-Next alone may select one
+  gfx1201 expert-compute helper at startup (not a general ROCm port or multi-GPU Engine);
 - `max_concurrency=C` is fixed at startup, and `C=1..12` is supported;
 - `0..C` admitted requests at run time;
 - Text and image/video prompts (text only for qwen3.8-flash-next, §1.4);
@@ -31,6 +32,13 @@ runtime, operator, and qualification documents.
 - streaming and non-streaming output;
 - prefix reuse, plus an optional completed-bundle pinned-host RAM second tier;
 - Different prompt lengths, context lengths, generation limits, and sampling configurations.
+
+The optional Flash-Next helper owns immutable decode-resident expert weights and round-local
+scratch only. The target Program submits its HIP graph before CUDA graph A, retains the layer-zero /
+host PLE / graph-B split, and joins helper completion before licensing output or settling the
+round. Prefill stays on the primary. Helper errors poison the round/Engine; no CUDA-only retry
+is licensed. No helper state enters request lanes, KV pools, retained/RAM/SSD continuations or
+scheduler policy. Helper-enabled numerical/lifecycle qualification remains pending.
 
 ### Eight-lane execution geometry
 
@@ -100,10 +108,12 @@ answers:
   n-gram history are fixed per-lane state. Admission reserves the pages of
   `prompt + effective output - 1` tokens at `open_lane` (RAM-off completion reservation, §6.2);
   a request that does not fit waits in the FIFO under the protected-head rules of §5.
-- **Lanes.** Executor lanes map to the Program lanes `open_lane` returns; a terminal, cancelled or
-  aborted request closes its Program lane, which unmaps its pages. No lane is retained, so every
-  turn is a cold prefill; the mapping keeps a retained Program lane bound to its executor lane once
-  lane retention is added.
+- **Lanes.** Executor lanes map to the Program lanes `open_lane` returns. Completed reusable
+  state remains bound to its idle executor lane at an exact current or saved rewrite/occupy
+  frontier. RAM-on retention has `--kv-idle-timeout` (default 30 seconds; 0 disables), exempting
+  the most recently idle retained lane, and expires lanes only while demand requires it (§6.4).
+  Expiry saves complete ordinary originals to RAM and
+  releases disposable state at a safe boundary; active requests keep their state unchanged.
 - **Prefill.** One prefill step appends one super-chunk (16,384 tokens, layer-major over
   `--prefill-chunk` sub-chunks); it is the target's only interruption unit. Shared pace (§7.3)
   interleaves `--mixed-forward-rounds` decode rounds between super-chunks, and a short prompt may
@@ -118,10 +128,20 @@ answers:
   `BatchedGeneratedRound::row_errors`; the executor fails that request alone
   (`invalid_output_constraint`) and commits the other rows. A prefill step that fails with a
   request-local error likewise ends only its request.
-- **Absent features.** Speculation, RAM/disk tiers, context checkpoints, live suspension and
-  Vision are rejected at startup; their executor queries return the empty answers (no retained
-  lane, copies always ready, index version 0, suspension credit refused) and their mutators are
-  unreachable and throw `std::logic_error`.
+- **Continuation and tiers.** Retained, RAM and SSD continuations carry complete QSA, GDN, PLE,
+  logits and raw n-gram/token history; optional DFlash2 includes cyclic context, pending features
+  and calibration. RAM-on funded windows and secured live suspension use the common executor.
+  Context checkpoints, Vision and the optimized proposal head remain unsupported.
+- **Flex maintenance.** Lowest-free physical page allocation applies to admission, growth and
+  tier restores. Returned whole top extents refill from live cache frequencies, one protected,
+  unpublished copy at a time, only at settled boundaries with zero local demand misses in the
+  latest decode/verification round and no active prefill. Counter readback shares the existing
+  round completion fence; it introduces no extra host synchronization.
+  Completed copies publish through stable cache tables. Before prefill or reclaim, a queued CUDA
+  copy is ordered by its event. If no mirror H2D was queued, the reservation is released without a
+  host wait; any orphaned HIP readback keeps its own staging and deadline until a later poll.
+  While refill work remains, an idle worker's next boundary is the delay the Program returns:
+  1 ms, backing off to 64 ms while an orphaned readback stays busy.
 
 ---
 
@@ -1134,7 +1154,13 @@ limit, and output state are always created by the new request.
 
 Retained state occupies actual state-pool memory but not an active control slot, and does not keep future
 growth reservation. Active admission has priority; before cache occupancy blocks an otherwise feasible
-request, the retained entries on free lanes are evicted first. VRAM retained physical state stays on its
+request, the retained entries on free lanes are evicted first. Every eviction outside admission (an
+active request's output-window growth, KV-pressure planning, a live resume onto a dirty lane)
+first captures the lane to the host tiers (blocking on a disk write only when no other request is
+admitted), waits for the RAM tier's pending copies (normally just that capture's page D2H), and
+keeps a lane whose capture is still in flight for a later boundary; window growth releases lanes
+one at a time in victim order, skipping such lanes, until its grant fits, and KV-pressure
+planning waits for them instead of suspending an active request. VRAM retained physical state stays on its
 original lane, and the Planner selects the largest legal reuse among the free lanes. Ordinary consuming hits do not copy or migrate GPU page mappings; disposable forks
 copy payloads into independently owned mappings. Equal reuse prefers a free lane with no retained
 bundle; among equal-reuse dirty free lanes disposable state precedes ordinary state, then it covers the least-recently-admitted retained chat
@@ -1150,6 +1176,50 @@ Prefix lookup changes only the uncached prompt work and the prospective reuse pl
 grant queue priority. It may conservatively shorten the service projection of §5.5, but must still pass the
 same protected-head qualification; whether or not it hits, the final active request enters the same
 prefill/decode schedule and compact batch formation.
+
+#### Flash-Next idle retention timeout
+
+`--kv-idle-timeout SECONDS` defaults to 30 for Flash-Next with RAM enabled and otherwise to 0;
+0 disables it. Explicit nonzero values require Flash-Next and a RAM tier. The timer starts when
+the request settles and its lane becomes retained-idle, never at admission. Any reattachment or
+disposable fork cancels it; becoming idle again starts a fresh timer and recency sequence. The
+most recently idle currently retained lane is always exempt, including equal clock ticks.
+
+Expiry is demand-based, in whole KV extents. `Program::flex_demand()` is static: the F3 records
+the residency may admit (`ExpertResidency::admittable_f3_records`), minus the fixed F3 slots,
+rounded up to extents (NVFP4: 84 slots per 244-page, 15,616-token extent) and bounded by the flex
+region; NVFP4 records cannot use flex slots, and a helper placement changes only the admittable
+set. Helper mirrors (expert-helper plan §11.4) compete for cache-held slots but do not increase
+this demand: the helper can still serve their routes, so mirrors alone do not justify evicting
+retained KV. At every boundary `KvExpertExtents::lendable_extents()` counts the extents the cache can
+hold now: cache-held ones and lent-back ones whose pages are all free. Free pages below the
+region or in partly mapped extents (`kv_free_tokens` counts them) are not lendable. A lane that
+is not yet capturing starts an expiry only while no lane is capturing and
+`lendable_extents < flex_demand.extents + ceil(--kv-idle-headroom / extent tokens)` (default
+200000 tokens; 0 stops once the demand is covered; an explicit value requires an enabled
+timeout). Otherwise it stays retained with its timer expired, no capture or close is issued, and
+the policy pushes its wake-up out by one second instead of spinning (a lane becoming idle or
+active clears that push); any later boundary where the condition holds evicts the oldest expired
+lane. A lane already in its capture phase is processed first and closes regardless of the
+condition.
+
+At each safe scheduler boundary, expiry migrates an ordinary original through the complete-state
+RAM preservation path, bypassing preserve-off rewrite cutting, or releases disposable idle state.
+Expiry is two-phase: complete continuation and page D2H run on the copy stream while the
+original remains retained, with its RAM image claimed. Only a later boundary whose lane fence
+reports complete may close it and run `give_back`; decoding lanes never wait behind the capture
+on the compute stream. Any failed or deferred capture keeps the original resident and retries
+after another full timeout, without changing idle recency or the exempt lane. Preservation for
+admission is not activity and does not restart the timer. Successful eviction releases the RAM
+claim and invalidates cached lane plans. Deadline maintenance clears cache-idle before tier work. Admission copy-holds and live transfers protect their source and
+destination lanes from timeout maintenance. A condition-variable deadline wakes an otherwise idle
+executor; no polling thread or GPU-unit interruption is involved.
+
+Once every nonexempt idle owner has successfully migrated or released its disposable state,
+only active lanes and the exempt lane can pin top-region QSA pages. Unfunded RAM captures keep
+older idle owners resident until a later retry or admission-pressure eviction. Lowest-free allocation on new mappings and restores
+leaves whole free extents lendable, with one spare extent retained as hysteresis. Active high pages
+do not move; the bound does not promise one contiguous run per lane.
 
 #### Disposable cache reads
 
@@ -1215,8 +1285,9 @@ released. Host RAM is not a precondition for admission. A failed optional captur
 remove that lane from the reclaimable victim set or return `Overloaded`: this applies both
 to the selected dirty lane and to other free retained lanes needed for shared-pool capacity.
 
-Capture and retained-lane eviction run only after `find_admission_lane` has already selected a
-free lane for that request. A queued prompt that still cannot fit — because in-flight lanes occupy
+Admission-triggered capture and retained-lane eviction run only after `find_admission_lane` has
+already selected a free lane for that request. Flash-Next's idle timeout is the independent
+boundary-driven retention eviction described in §6.4. A queued prompt that still cannot fit — because in-flight lanes occupy
 enough shared pool pages that no free lane is feasible even after reclaiming every other free
 retained bundle — waits and does not dump any GPU lane. A later smaller backfill candidate that
 can fit may still admit and may capture other free retained lanes for itself.
@@ -1292,7 +1363,9 @@ The planner picks the larger `reusable_prompt_tokens` between VRAM and RAM; equa
 VRAM. VRAM `FullReset` and RAM restore both prefer a free lane with no retained bundle and cover a
 dirty lane only when no empty lane is feasible. Among those equal-reuse dirty lanes, the victim is
 disposable before ordinary retention, then the least-recently-admitted bundle and lowest lane
-index. Page-reclaim eviction of other free retained lanes uses the same order and never captures the selected lane twice.
+index. Flash-Next orders ordinary retention by release cost before recency: a continuation shorter
+than one 16,384-token super-chunk (title, tag and other side requests) first, then one already
+durable on disk, then the rest, and last one whose direct disk spill failed. Page-reclaim eviction of other free retained lanes uses the same order and never captures the selected lane twice.
 The admitted `RequestPlan` is the winner: RAM pass 1 keeps `evict_retained=false` even if the
 target lane is dirty, and restore captures that lane's old bundle. `GenerationResult` uses
 `prefix_reuse_source` for `none` / `vram_resident` / `host_ram` / `host_disk`; `prefix_reuse_path` still describes
@@ -1311,8 +1384,11 @@ missing system prefix. See `paged-kv-cache.md` for ownership and eviction detail
 
 `--kv-disk-capacity` adds an inclusive SSD third tier beside the RAM FIFO. Disk is considered in
 both admission passes after the RAM strictly-greater check; equal reuse keeps VRAM then RAM. C=1
-disk restore never enqueues RestoreRead until the VRAM victim is evicted. Orderly shutdown captures
-retained VRAM, flushes not-durable RAM, and fsyncs before aborting occupied lanes. When
+disk restore never enqueues RestoreRead until the VRAM victim is evicted. Orderly shutdown first
+retains every settled active request's reusable state as a cancellation does (a lane in a copy
+hold or live transfer excepted), then captures retained VRAM, flushes not-durable RAM, and fsyncs
+before aborting occupied lanes. A Flash-Next continuation too large for RAM is written straight to
+disk during that capture, so the stop grace period must cover gigabytes of SSD writes. When
 `EngineOptions.load_progress` is set, that callback reports `kv-disk copy active chats`,
 `kv-disk save cache entries`, and `kv-disk finish disk writes` during shutdown.
 

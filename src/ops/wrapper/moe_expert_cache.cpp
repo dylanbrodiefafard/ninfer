@@ -4,6 +4,7 @@
 
 #include "core/device.h"
 #include "core/dtype.h"
+#include "ninfer/ops/moe_helper_contract.h"
 #include "ops/launcher/moe_expert_cache.h"
 
 #include <cstdint>
@@ -46,6 +47,42 @@ void require_disjoint(const std::vector<ByteRange>& ranges, const char* message)
             }
         }
     }
+}
+
+static_assert(kMoeExpertMaskWords * 32 == kMoeExperts);
+
+// Validates an optional eligibility bitset (contiguous I32 [16], 4-byte aligned), appends its
+// range for the disjointness check, and returns its words, or null when absent.
+const std::uint32_t* validate_eligible(const Tensor* eligible, const char* op,
+                                       std::vector<ByteRange>& ranges) {
+    if (eligible == nullptr) { return nullptr; }
+    if (!contiguous_2d(*eligible, DType::I32, sizeof(std::int32_t)) ||
+        eligible->ne[0] != kMoeExpertMaskWords || eligible->ne[1] != 1) {
+        throw std::invalid_argument(std::string(op) + ": eligible must be contiguous I32 [16]");
+    }
+    ranges.push_back(range_of(*eligible));
+    return static_cast<const std::uint32_t*>(eligible->data);
+}
+
+// Validates a mirror state (MoeMirrorState): the domain contiguous I32 [16,L] and the activity
+// contiguous I32 [3], both 4-byte aligned. Appends both ranges for the disjointness check.
+detail::MoeMirrorStateArgs validate_mirror_state(const MoeMirrorState& state, std::int32_t layers,
+                                                 const std::string& op,
+                                                 std::vector<ByteRange>& ranges) {
+    const Tensor& domain   = state.domain;
+    const Tensor& activity = state.activity;
+    if (!contiguous_2d(domain, DType::I32, sizeof(std::int32_t)) ||
+        domain.ne[0] != kMoeExpertMaskWords || domain.ne[1] != layers) {
+        throw std::invalid_argument(op + ": the mirror domain must be contiguous I32 [16,L]");
+    }
+    if (!contiguous_2d(activity, DType::I32, sizeof(std::int32_t)) ||
+        activity.ne[0] != kMoeMirrorActivityEntries || activity.ne[1] != 1) {
+        throw std::invalid_argument(op + ": the mirror activity must be contiguous I32 [3]");
+    }
+    ranges.push_back(range_of(domain));
+    ranges.push_back(range_of(activity));
+    return {.domain   = static_cast<const std::uint32_t*>(domain.data),
+            .activity = static_cast<std::int32_t*>(activity.data)};
 }
 
 bool table_of(const Tensor& t, DType dtype, std::int32_t layers) {
@@ -97,9 +134,10 @@ detail::MoeExpertSlotPoolArgs validate_pool(const MoeExpertSlotPool& pool, const
     const bool no_fixed = pool.slots.data == nullptr && pool.slots.bytes == 0;
     const bool no_flex  = pool.flex_address.data == nullptr;
     if (no_fixed && no_flex) {
-        if (pool.owner.data != nullptr || pool.referenced.data != nullptr) {
-            throw std::invalid_argument(op +
-                                        ": a pool without slots has null owner and referenced");
+        if (pool.owner.data != nullptr || pool.referenced.data != nullptr ||
+            pool.clock_first != 0) {
+            throw std::invalid_argument(
+                op + ": a pool without slots has null owner and referenced and clock_first 0");
         }
         return {};
     }
@@ -138,13 +176,17 @@ detail::MoeExpertSlotPoolArgs validate_pool(const MoeExpertSlotPool& pool, const
                                     ": pool owner and referenced must be contiguous I32 [N] and "
                                     "U8 [N], N = slots.bytes / record_bytes + X");
     }
+    if (pool.clock_first < 0 || pool.clock_first > slots) {
+        throw std::invalid_argument(op + ": pool clock_first must lie in [0, N]");
+    }
     return {reinterpret_cast<std::uint64_t>(pool.slots.data),
             pool.record_bytes,
             static_cast<const std::uint64_t*>(pool.flex_address.data),
             static_cast<std::int32_t*>(pool.owner.data),
             static_cast<std::uint8_t*>(pool.referenced.data),
             static_cast<std::int32_t>(fixed),
-            slots};
+            slots,
+            pool.clock_first};
 }
 
 // The pool's metadata ranges for the disjointness check: owner, referenced, flex_address and the
@@ -182,7 +224,7 @@ detail::MoeAdmitPolicyArgs validate_policy(const MoeExpertCache& cache, std::int
         if (!table_of(freq.counts, DType::I32, layers) ||
             !contiguous_2d(freq.lookups, DType::I32, sizeof(std::int32_t)) ||
             freq.lookups.ne[0] != 1 || freq.lookups.ne[1] != 1 || freq.halving_lookups < 1 ||
-            freq.halving_lookups > std::numeric_limits<std::int32_t>::max() - kMoeExperts) {
+            freq.halving_lookups > kMoeCacheMaxHalvingLookups) {
             throw std::invalid_argument(
                 "moe_expert_cache_admit: frequency counts must be contiguous I32 [512,L], "
                 "lookups I32 [1] and halving_lookups in [1, 2^31 - 513]");
@@ -200,11 +242,125 @@ detail::MoeAdmitPolicyArgs validate_policy(const MoeExpertCache& cache, std::int
     return policy;
 }
 
+// Shared checked refill views. Selection reads the live frequency table, and both phases mutate
+// only the F3 pool and the explicitly named reservation/table state.
+detail::MoeExpertSlotPoolArgs validate_refill(const Tensor& host, const MoeExpertCache& cache,
+                                              const Tensor& state, std::vector<ByteRange>& ranges) {
+    const auto layers = validate_table(host, 0, "moe_expert_cache_refill", "host_ptr");
+    (void)validate_slot_index(cache, layers, "moe_expert_cache_refill");
+    if (!contiguous_2d(state, DType::I32, sizeof(std::int32_t)) || state.ne[0] != 2 ||
+        state.ne[1] != 1) {
+        throw std::invalid_argument("moe_expert_cache_refill: state must be contiguous I32 [2]");
+    }
+    ranges = {range_of(host), range_of(cache.slot_index), range_of(state)};
+    for (const auto& pool : cache.pools) { append_pool_ranges(pool, ranges); }
+    return validate_pool(cache.pools[static_cast<int>(MoeExpertCodec::F3G32)],
+                         "moe_expert_cache_refill");
+}
+
 } // namespace
+
+void moe_expert_cache_refill_select(Tensor& expert_ptr, const Tensor& host_ptr,
+                                    const MoeExpertCache& cache, Tensor& state, Tensor& source,
+                                    Tensor& destination, cudaStream_t stream,
+                                    const Tensor* eligible, const MoeRefillMirrors* mirrors) {
+    std::vector<ByteRange> ranges;
+    const auto pool   = validate_refill(host_ptr, cache, state, ranges);
+    const auto layers = host_ptr.ne[1];
+    (void)validate_tables(expert_ptr, host_ptr, 0, "moe_expert_cache_refill", "expert_ptr",
+                          "host_ptr");
+    ranges.push_back(range_of(expert_ptr));
+    const auto policy = validate_policy(cache, layers, MoeCacheAdmission::FrequencyFilter);
+    validate_column(source, "moe_expert_cache_refill", "source");
+    validate_column(destination, "moe_expert_cache_refill", "destination");
+    ranges.push_back(range_of(source));
+    ranges.push_back(range_of(destination));
+    ranges.push_back(range_of(cache.frequency.counts));
+    ranges.push_back(range_of(cache.frequency.lookups));
+    const std::uint32_t* mask = nullptr;
+    if (eligible != nullptr) {
+        if (!contiguous_2d(*eligible, DType::I32, sizeof(std::int32_t)) ||
+            eligible->ne[0] != kMoeExpertMaskWords || eligible->ne[1] != layers) {
+            throw std::invalid_argument("moe_expert_cache_refill: eligible must be I32 [16,L]");
+        }
+        ranges.push_back(range_of(*eligible));
+        mask = static_cast<const std::uint32_t*>(eligible->data);
+    }
+    detail::MoeMirrorStateArgs mirror_state;
+    std::int32_t mirror_min_count = 1;
+    if (mirrors != nullptr) {
+        if (eligible == nullptr || mirrors->min_count < 1 || mirrors->primary_weight < 1 ||
+            mirrors->primary_weight > kMoeCacheMaxPrimaryWeight) {
+            throw std::invalid_argument(
+                "moe_expert_cache_refill: mirrors need eligible, a min_count >= 1 and a "
+                "primary_weight in [1, 1024]");
+        }
+        mirror_state =
+            validate_mirror_state(mirrors->state, layers, "moe_expert_cache_refill", ranges);
+        mirror_min_count = mirrors->min_count;
+    }
+    require_disjoint(ranges, "moe_expert_cache_refill: operands overlap");
+    detail::moe_expert_cache_refill_select_launch(
+        static_cast<std::uint64_t*>(expert_ptr.data),
+        static_cast<const std::uint64_t*>(host_ptr.data),
+        static_cast<std::int32_t*>(cache.slot_index.data), policy.counts, kMoeExperts * layers,
+        pool, static_cast<std::int32_t*>(state.data), static_cast<std::uint64_t*>(source.data),
+        static_cast<std::uint64_t*>(destination.data), mask, mirror_state, mirror_min_count,
+        mirrors != nullptr ? mirrors->primary_weight : 1, stream);
+}
+
+void moe_expert_cache_refill_publish(Tensor& expert_ptr, const Tensor& host_ptr,
+                                     const MoeExpertCache& cache, Tensor& state,
+                                     const Tensor& source, cudaStream_t stream,
+                                     const MoeMirrorState* mirrors) {
+    std::vector<ByteRange> ranges;
+    const auto pool           = validate_refill(host_ptr, cache, state, ranges);
+    const std::int32_t layers = validate_tables(expert_ptr, host_ptr, 0, "moe_expert_cache_refill",
+                                                "expert_ptr", "host_ptr");
+    validate_column(source, "moe_expert_cache_refill", "source");
+    ranges.push_back(range_of(expert_ptr));
+    ranges.push_back(range_of(source));
+    detail::MoeMirrorStateArgs mirror_state;
+    if (mirrors != nullptr) {
+        mirror_state = validate_mirror_state(*mirrors, layers, "moe_expert_cache_refill", ranges);
+    }
+    require_disjoint(ranges, "moe_expert_cache_refill: operands overlap");
+    detail::moe_expert_cache_refill_publish_launch(
+        static_cast<std::uint64_t*>(expert_ptr.data),
+        static_cast<const std::uint64_t*>(host_ptr.data),
+        static_cast<std::int32_t*>(cache.slot_index.data), pool,
+        static_cast<std::int32_t*>(state.data), static_cast<const std::uint64_t*>(source.data),
+        mirror_state, stream);
+}
+
+void moe_expert_cache_refill_release_mirror(const MoeExpertCache& cache, Tensor& state,
+                                            const Tensor& source, const MoeMirrorState& mirrors,
+                                            cudaStream_t stream) {
+    const std::string op = "moe_expert_cache_refill_release_mirror";
+    // The slot index fixes L for the mirror domain; the Op reads no table.
+    const std::int32_t layers = cache.slot_index.ne[1];
+    if (layers < 1) { throw std::invalid_argument(op + ": slot_index must be I32 [512,L]"); }
+    (void)validate_slot_index(cache, layers, op);
+    if (!contiguous_2d(state, DType::I32, sizeof(std::int32_t)) || state.ne[0] != 2 ||
+        state.ne[1] != 1) {
+        throw std::invalid_argument(op + ": state must be contiguous I32 [2]");
+    }
+    validate_column(source, op, "source");
+    std::vector<ByteRange> ranges{range_of(state), range_of(source)};
+    for (const auto& pool : cache.pools) { append_pool_ranges(pool, ranges); }
+    const auto pool = validate_pool(cache.pools[static_cast<int>(MoeExpertCodec::F3G32)], op);
+    const auto mirror_state = validate_mirror_state(mirrors, layers, op, ranges);
+    require_disjoint(ranges, "moe_expert_cache_refill_release_mirror: operands overlap");
+    detail::moe_expert_cache_refill_release_mirror_launch(
+        pool, static_cast<std::int32_t*>(state.data),
+        static_cast<const std::uint64_t*>(source.data), mirror_state, stream);
+}
 
 void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor& host_ptr,
                             Tensor& fill_ptr, const MoeExpertCache& cache, std::int32_t layer,
-                            MoeCacheAdmission admission, cudaStream_t stream, Tensor* counters) {
+                            MoeCacheAdmission admission, cudaStream_t stream, Tensor* counters,
+                            const Tensor* eligible, Tensor* route_counts,
+                            const MoeCacheMirrors* mirrors) {
     const std::int32_t layers = validate_tables(expert_ptr, fill_ptr, layer,
                                                 "moe_expert_cache_admit", "expert_ptr", "fill_ptr");
     if (!contiguous_2d(ids, DType::I32, sizeof(std::int32_t)) || ids.ne[0] != kMoeTopK) {
@@ -246,10 +402,48 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
         }
         ranges.push_back(range_of(*counters));
     }
+    const std::uint32_t* const eligible_bits =
+        validate_eligible(eligible, "moe_expert_cache_admit", ranges);
+    if (route_counts != nullptr) {
+        if (!table(*route_counts, layers)) {
+            throw std::invalid_argument(
+                "moe_expert_cache_admit: route_counts must be contiguous I64 [512,L]");
+        }
+        ranges.push_back(range_of(*route_counts));
+    }
+    detail::MoeAdmitMirrorArgs mirror_args;
+    if (mirrors != nullptr) {
+        constexpr const char* kOp = "moe_expert_cache_admit";
+        const bool counted        = mirrors->lookups == MoeMirrorLookups::Counted;
+        if (eligible == nullptr || (mirrors->counters.data != nullptr && !counted)) {
+            throw std::invalid_argument(std::string(kOp) +
+                                        ": mirrors need eligible, and mirror counters need "
+                                        "counted lookups");
+        }
+        if (policy.counts == nullptr || mirrors->primary_weight < 1 ||
+            mirrors->primary_weight > kMoeCacheMaxPrimaryWeight) {
+            throw std::invalid_argument(std::string(kOp) +
+                                        ": mirrors need the frequency state and a "
+                                        "primary_weight in [1, 1024]");
+        }
+        mirror_args.state          = validate_mirror_state(mirrors->state, layers, kOp, ranges);
+        mirror_args.counted        = counted;
+        mirror_args.primary_weight = mirrors->primary_weight;
+        if (mirrors->counters.data != nullptr) {
+            const Tensor& sums = mirrors->counters;
+            if (!contiguous_2d(sums, DType::I64, sizeof(std::int64_t)) || sums.ne[0] != 2 ||
+                sums.ne[1] != 1) {
+                throw std::invalid_argument(std::string(kOp) +
+                                            ": mirror counters must be contiguous I64 [2]");
+            }
+            ranges.push_back(range_of(sums));
+            mirror_args.counters = static_cast<std::uint64_t*>(sums.data);
+        }
+    }
     for (const MoeExpertSlotPool& pool : cache.pools) { append_pool_ranges(pool, ranges); }
     require_disjoint(
-        ranges,
-        "moe_expert_cache_admit: tables, slots, pool metadata and counters must be disjoint");
+        ranges, "moe_expert_cache_admit: tables, slots, pool metadata, counters, route counts, the "
+                "eligibility bitset and the mirror state must be disjoint");
 
     detail::moe_expert_cache_admit_launch(
         static_cast<const std::int32_t*>(ids.data), static_cast<std::int32_t>(id_count),
@@ -257,15 +451,19 @@ void moe_expert_cache_admit(const Tensor& ids, Tensor& expert_ptr, const Tensor&
         static_cast<const std::uint64_t*>(host_ptr.data),
         static_cast<std::uint64_t*>(fill_ptr.data), slot_index, pool0, pool1,
         static_cast<std::int32_t*>(hands.data), layer, policy,
-        counters == nullptr ? nullptr : static_cast<std::uint64_t*>(counters->data), stream);
+        counters == nullptr ? nullptr : static_cast<std::uint64_t*>(counters->data), eligible_bits,
+        route_counts == nullptr ? nullptr : static_cast<std::uint64_t*>(route_counts->data),
+        mirror_args, stream);
 }
 
 namespace {
 
-// Borrows (with the tables) or returns (expert_ptr and host_ptr null) a run of one region.
-void lend(Tensor* expert_ptr, const Tensor* host_ptr, const MoeExpertCache& cache,
-          MoeExpertCodec codec, MoeCacheSlotRegion region, std::int32_t first, std::int32_t count,
-          detail::MoeCacheLend lend_kind, cudaStream_t stream) {
+// Borrows (with the tables and, when given, the mirror state) or returns (expert_ptr, host_ptr
+// and mirrors null) a run of one region.
+void lend(Tensor* expert_ptr, const Tensor* host_ptr, const MoeMirrorState* mirrors,
+          const MoeExpertCache& cache, MoeExpertCodec codec, MoeCacheSlotRegion region,
+          std::int32_t first, std::int32_t count, detail::MoeCacheLend lend_kind,
+          cudaStream_t stream) {
     const bool borrow = lend_kind == detail::MoeCacheLend::Borrow;
     const std::string op(borrow ? "moe_expert_cache_borrow" : "moe_expert_cache_return");
     const MoeExpertSlotPool& view            = cache.pools[static_cast<std::size_t>(codec)];
@@ -279,6 +477,7 @@ void lend(Tensor* expert_ptr, const Tensor* host_ptr, const MoeExpertCache& cach
     }
     std::vector<ByteRange> ranges{range_of(view.owner), range_of(view.referenced)};
     std::int32_t* slot_index = nullptr;
+    detail::MoeMirrorStateArgs mirror_state;
     if (borrow) {
         const std::int32_t layers = expert_ptr->ne[1];
         if (!table(*expert_ptr, layers) || !table(*host_ptr, layers)) {
@@ -289,12 +488,16 @@ void lend(Tensor* expert_ptr, const Tensor* host_ptr, const MoeExpertCache& cach
         ranges.push_back(range_of(*expert_ptr));
         ranges.push_back(range_of(*host_ptr));
         ranges.push_back(range_of(cache.slot_index));
+        if (mirrors != nullptr) {
+            mirror_state = validate_mirror_state(*mirrors, layers, op, ranges);
+        }
     }
-    require_disjoint(ranges, (op + ": tables and pool metadata must be disjoint").c_str());
+    require_disjoint(
+        ranges, (op + ": tables, pool metadata and the mirror state must be disjoint").c_str());
     detail::moe_expert_cache_lend_launch(
         pool, borrow ? static_cast<std::uint64_t*>(expert_ptr->data) : nullptr,
         borrow ? static_cast<const std::uint64_t*>(host_ptr->data) : nullptr, slot_index,
-        region_first + first, count, lend_kind, stream);
+        mirror_state, region_first + first, count, lend_kind, stream);
 }
 
 } // namespace
@@ -302,16 +505,16 @@ void lend(Tensor* expert_ptr, const Tensor* host_ptr, const MoeExpertCache& cach
 void moe_expert_cache_borrow(Tensor& expert_ptr, const Tensor& host_ptr,
                              const MoeExpertCache& cache, MoeExpertCodec codec,
                              MoeCacheSlotRegion region, std::int32_t first, std::int32_t count,
-                             cudaStream_t stream) {
-    lend(&expert_ptr, &host_ptr, cache, codec, region, first, count, detail::MoeCacheLend::Borrow,
-         stream);
+                             cudaStream_t stream, const MoeMirrorState* mirrors) {
+    lend(&expert_ptr, &host_ptr, mirrors, cache, codec, region, first, count,
+         detail::MoeCacheLend::Borrow, stream);
 }
 
 void moe_expert_cache_return(const MoeExpertCache& cache, MoeExpertCodec codec,
                              MoeCacheSlotRegion region, std::int32_t first, std::int32_t count,
                              cudaStream_t stream) {
-    lend(nullptr, nullptr, cache, codec, region, first, count, detail::MoeCacheLend::Return,
-         stream);
+    lend(nullptr, nullptr, nullptr, cache, codec, region, first, count,
+         detail::MoeCacheLend::Return, stream);
 }
 
 void moe_expert_cache_fill(const Tensor& source_ptr, const Tensor& fill_ptr, std::int32_t layer,
@@ -368,13 +571,13 @@ void moe_expert_cache_window(const Tensor& expert_ptr, const Tensor& host_ptr, s
 void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
                             const Tensor& expert_ptr, const Tensor& host_ptr, std::int32_t layer,
                             DeviceSpan staging, std::size_t budget_bytes, Tensor& stage_ptr,
-                            Tensor& source, cudaStream_t stream) {
+                            Tensor& source, cudaStream_t stream, const Tensor* eligible) {
     const std::string op("moe_expert_cache_stage");
     validate_tables(expert_ptr, host_ptr, layer, op, "expert_ptr", "host_ptr");
     if (!contiguous_2d(predicted, DType::I32, sizeof(std::int32_t)) ||
-        predicted.ne[0] != kMoeTopK || predicted.ne[1] > kMoeMaxTokens) {
+        predicted.ne[0] != kMoeTopK || predicted.ne[1] > kMoeStageMaxTokens) {
         throw std::invalid_argument(op + ": predicted must be contiguous I32 [10,T], 1 <= T <= " +
-                                    std::to_string(kMoeMaxTokens));
+                                    std::to_string(kMoeStageMaxTokens));
     }
     if (candidates < 1 || candidates > kMoeStageMaxCandidates) {
         throw std::invalid_argument(op + ": candidates must lie in [1,10]");
@@ -393,6 +596,7 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
     if (!empty) {
         ranges.push_back({reinterpret_cast<std::uintptr_t>(staging.data), staging.bytes});
     }
+    const std::uint32_t* const eligible_bits = validate_eligible(eligible, op.c_str(), ranges);
     require_disjoint(ranges, (op + ": tensors and the staging span must be disjoint").c_str());
     const std::size_t column = static_cast<std::size_t>(layer) * kMoeExperts;
     detail::moe_expert_cache_stage_launch(
@@ -401,7 +605,7 @@ void moe_expert_cache_stage(const Tensor& predicted, std::int32_t candidates,
         static_cast<const std::uint64_t*>(host_ptr.data) + column,
         reinterpret_cast<std::uint64_t>(staging.data), budget_bytes,
         static_cast<std::uint64_t*>(stage_ptr.data), static_cast<std::uint64_t*>(source.data),
-        stream);
+        eligible_bits, stream);
 }
 
 void moe_expert_cache_defer(const Tensor& fill_ptr, std::int32_t layer, const Tensor& stage_ptr,
@@ -427,6 +631,49 @@ void moe_expert_cache_commit(Tensor& expert_ptr, Tensor& fill_ptr, std::int32_t 
     detail::moe_expert_cache_commit_launch(static_cast<std::uint64_t*>(expert_ptr.data),
                                            static_cast<std::uint64_t*>(fill_ptr.data), layer,
                                            stream);
+}
+
+void moe_expert_residency_commit(Tensor& expert_ptr, Tensor& host_ptr, const MoeExpertCache& cache,
+                                 const MoeMirrorState& mirrors, Tensor& local, Tensor& eligible,
+                                 const Tensor& entries, Tensor& error, cudaStream_t stream) {
+    const std::string op = "moe_expert_residency_commit";
+    const std::int32_t layers =
+        validate_tables(expert_ptr, host_ptr, 0, op, "expert_ptr", "host_ptr");
+    std::int32_t* const slot_index = validate_slot_index(cache, layers, op);
+    std::vector<ByteRange> ranges{range_of(expert_ptr), range_of(host_ptr),
+                                  range_of(cache.slot_index)};
+    detail::MoeExpertSlotPoolArgs pools[kMoeCacheCodecTags];
+    for (std::size_t tag = 0; tag < kMoeCacheCodecTags; ++tag) {
+        pools[tag] = validate_pool(cache.pools[tag], op);
+        append_pool_ranges(cache.pools[tag], ranges);
+    }
+    const detail::MoeMirrorStateArgs mirror_state =
+        validate_mirror_state(mirrors, layers, op, ranges);
+    for (const Tensor* bits : {&local, &eligible}) {
+        if (!contiguous_2d(*bits, DType::I32, sizeof(std::int32_t)) ||
+            bits->ne[0] != kMoeExpertMaskWords || bits->ne[1] != layers) {
+            throw std::invalid_argument(op + ": local and eligible must be contiguous I32 [16,L]");
+        }
+        ranges.push_back(range_of(*bits));
+    }
+    if (!contiguous_2d(entries, DType::I64, sizeof(std::int64_t)) ||
+        entries.ne[0] != kMoeResidencyEntryWords || entries.ne[1] < 1 ||
+        entries.ne[1] > kMoeResidencyMaxEntries) {
+        throw std::invalid_argument(op + ": entries must be contiguous I64 [8,n], n in [1, 4096]");
+    }
+    if (!contiguous_2d(error, DType::I32, sizeof(std::int32_t)) || error.ne[0] != 1 ||
+        error.ne[1] != 1) {
+        throw std::invalid_argument(op + ": error must be contiguous I32 [1]");
+    }
+    ranges.push_back(range_of(entries));
+    ranges.push_back(range_of(error));
+    require_disjoint(ranges, "moe_expert_residency_commit: operands overlap");
+    detail::moe_expert_residency_commit_launch(
+        static_cast<std::uint64_t*>(expert_ptr.data), static_cast<std::uint64_t*>(host_ptr.data),
+        slot_index, pools, static_cast<std::uint32_t*>(mirrors.domain.data), mirror_state.activity,
+        static_cast<std::uint32_t*>(local.data), static_cast<std::uint32_t*>(eligible.data),
+        static_cast<const std::int64_t*>(entries.data), entries.ne[1],
+        static_cast<std::int32_t*>(error.data), stream);
 }
 
 } // namespace ninfer::ops

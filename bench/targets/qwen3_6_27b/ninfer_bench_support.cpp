@@ -345,6 +345,7 @@ std::string usage_text(std::string_view program) {
         << "  --ngram-table <path>        n-gram table file (required by qwen3.8-flash-next)\n"
         << "  --qsa-select-budget <512|1024|2048>  QSA blocks per query (qwen3.8-flash-next,\n"
         << "                              default: 512)\n"
+        << "  --expert-prefill-activation <a8|a16>  Flash-Next routed-expert prefill (default a8)\n"
         << "  --profile-measured          bracket measured repetition or contention with CUDA "
            "profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
@@ -459,6 +460,9 @@ BenchOptions parse_args(int argc, char** argv) {
             options.ngram_table_path = value("--ngram-table");
         } else if (arg == "--qsa-select-budget") {
             options.qsa_select_budget = parse_qsa_select_budget_flag(value("--qsa-select-budget"));
+        } else if (arg == "--expert-prefill-activation") {
+            options.expert_prefill_activation =
+                parse_expert_prefill_activation_flag(value("--expert-prefill-activation"));
         } else if (arg == "--profile-measured") {
             options.profile_measured = true;
         } else if (arg == "-o" || arg == "--output") {

@@ -93,18 +93,6 @@
      return RegexToEBNF(range_regex, false);
    }
    // Note: The format must be "-"? ("0" | ...) not ("0" | "-"? ...)
-@@ -2173,7 +2181,10 @@
- 
-   // Check for length constraints
-   if (spec.min_length != 0 || spec.max_length != -1) {
--    std::string char_pattern = "[^\"\\\\\\r\\n]";
-+    // One grammar unit is one decoded Unicode scalar, including a JSON escape.
-+    // A surrogate pair contributes one scalar; isolated surrogate escapes are excluded.
-+    std::string char_pattern =
-+        R"(([^\x00-\x1f"\\] | "\\" (["\\/bfnrt] | "u" ([0-9a-cA-Ce-fE-F] [0-9a-fA-F]{3} | [dD] [0-7] [0-9a-fA-F]{2} | [dD] [89aAbB] [0-9a-fA-F]{2} "\\u" [dD] [c-fC-F] [0-9a-fA-F]{2}))))";
-     std::string repetition;
-     if (spec.max_length == -1) {
-       repetition = "{" + std::to_string(spec.min_length) + ",}";
 --- a/support/encoding.h
 +++ b/support/encoding.h
 @@ -181,10 +181,10 @@

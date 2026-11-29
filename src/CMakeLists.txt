@@ -21,6 +21,7 @@ add_library(ninfer_core STATIC
   core/arena.cu
   core/device.cu
   core/device_copy.cu
+  core/stream_delay.cu
   core/dtype.cpp
   core/gdn_replay_records.cpp
   core/gdn_history.cpp
@@ -30,6 +31,7 @@ add_library(ninfer_core STATIC
   core/linear_attention_state.cpp
   core/layout.cpp
   core/tensor.cpp
+  core/host_memory.cpp
   core/decode_graph.cpp
   runtime/engine/admission_policy.cpp
   runtime/engine/kv_capacity.cpp
@@ -108,6 +110,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/moe_route.cu
   ops/launcher/moe_expert_cache.cu
   ops/launcher/moe_experts.cu
+  ops/launcher/moe_expert_partition.cu
   ops/launcher/ple.cu
   ops/launcher/dflash2_path_select.cu
   ops/launcher/scalar.cu
@@ -249,6 +252,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/moe_route.cpp
   ops/wrapper/moe_expert_cache.cpp
   ops/wrapper/moe_experts.cpp
+  ops/wrapper/moe_expert_partition.cpp
   ops/wrapper/ple.cpp
   ops/wrapper/dflash2_path_select.cpp
   ops/wrapper/scalar.cpp
@@ -289,10 +293,17 @@ if(NINFER_BUILD_PROMPT_INPUT)
   target_link_libraries(ninfer_product_prompt_input PRIVATE ninfer_media_acquire ninfer_text)
 endif()
 
+# Host-only target admission is shared by Engine and product preflight; it links neither runtime.
+add_library(ninfer_target_startup STATIC targets/startup_options.cpp)
+ninfer_internal_includes(ninfer_target_startup)
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  target_compile_definitions(ninfer_target_startup PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
+endif()
+
 if(NINFER_BUILD_APPS OR BUILD_TESTING)
   add_library(ninfer_product_startup STATIC product/startup_options.cpp)
   ninfer_internal_includes(ninfer_product_startup)
-  target_link_libraries(ninfer_product_startup PRIVATE ninfer_artifact)
+  target_link_libraries(ninfer_product_startup PUBLIC ninfer_target_startup PRIVATE ninfer_artifact)
   add_library(ninfer_product_load_progress STATIC
     product/load_progress/load_progress.cpp)
   ninfer_internal_includes(ninfer_product_load_progress)
@@ -304,8 +315,29 @@ add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/sampling.cpp
   runtime/engine/engine.cpp)
+target_link_libraries(ninfer_engine PRIVATE ninfer_target_startup)
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
+
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # CUDA and HIP sources stay in separate archives; only the opaque host interface crosses them.
+  add_library(ninfer_hip_core STATIC
+    core/hip_device.cpp
+    core/expert_mailbox.hip)
+  ninfer_hip_target(ninfer_hip_core)
+  target_link_libraries(ninfer_hip_core PRIVATE hip::host)
+  target_sources(ninfer_core PRIVATE
+    core/expert_mailbox.cpp
+    core/expert_mailbox.cu)
+  target_link_libraries(ninfer_core PRIVATE ninfer_hip_core)
+
+  # gfx1201 HIP Ops of the Flash-Next expert helper (cmake/hip_expert_helper.cmake).
+  add_library(ninfer_hip_ops STATIC
+    ops/r9700/moe_helper_experts.hip
+    ops/r9700/moe_helper_experts_grouped.hip)
+  ninfer_hip_target(ninfer_hip_ops)
+  target_include_directories(ninfer_hip_ops PUBLIC ${PROJECT_SOURCE_DIR}/include)
+endif()
 
 add_subdirectory(targets/qwen3_6)
 add_subdirectory(targets/qwen3_6_27b)

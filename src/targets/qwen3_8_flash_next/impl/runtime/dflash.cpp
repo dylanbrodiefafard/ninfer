@@ -90,10 +90,13 @@ void reserve(WorkspaceLayoutBuilder& builder, std::size_t bytes) {
     if (bytes != 0) { static_cast<void>(builder.alloc_bytes(bytes, 256)); }
 }
 
-std::size_t plan_work_bytes(const ModelView& model, const State& state) {
+std::size_t plan_work_bytes(const ModelView& model, const State& state, std::int32_t chain_width) {
     if (!model.dflash || !state.has_dflash()) {
         throw std::invalid_argument(
             "Flash-Next drafter requires companion weights and context state");
+    }
+    if (chain_width < 1 || chain_width > kDflashWidth) {
+        throw std::invalid_argument("Flash-Next drafter chain width must be in [1,8]");
     }
     const auto& weights = *model.dflash;
     WorkspaceLayoutBuilder builder;
@@ -110,7 +113,7 @@ std::size_t plan_work_bytes(const ModelView& model, const State& state) {
                              std::max(kDflashWindow, kDflashWidth * state.lanes())));
     }
     for (std::int32_t batch = 1; batch <= state.lanes(); ++batch) {
-        for (std::int32_t width = 2; width <= kDflashWidth; ++width) {
+        for (std::int32_t width = 2; width <= chain_width; ++width) {
             auto scope = builder.scope();
             static_cast<void>(draft_scratch(builder, width, batch));
             std::size_t child = ops::swa_workspace_capacity_bytes(
@@ -136,14 +139,18 @@ std::size_t plan_work_bytes(const ModelView& model, const State& state) {
 
 } // namespace
 
-Dflash::Dflash(const ModelView& model, State& state, cudaStream_t stream)
-    : model_(model), weights_(model.dflash.value()), state_(state), stream_(stream),
-      work_(plan_work_bytes(model, state)),
-      // Both panel extents are multiples of 256 bytes at the registered dimensions.
+Dflash::Dflash(const ModelView& model, State& state, std::int32_t chain_width, cudaStream_t stream)
+    : model_(model), weights_(model.dflash.value()), state_(state), chain_width_(chain_width),
+      stream_(stream), work_(plan_work_bytes(model, state, chain_width)),
+      // Both panel extents are multiples of 256 bytes at the registered dimensions. A chain width
+      // of one leaves the head panel empty; propose() is then never admitted.
       transfers_(std::size_t{2} * static_cast<std::size_t>(state.lanes()) *
-                 (std::size_t{kHidden} * kDflashWidth + std::size_t{kVocabRows} * kDflashMaxK)),
-      proposal_residual_(transfers_.alloc(DType::BF16, {kHidden, kDflashWidth * state.lanes()})),
-      head_logits_(transfers_.alloc(DType::BF16, {kVocabRows, kDflashMaxK * state.lanes()})),
+                 (std::size_t{kHidden} * static_cast<std::size_t>(chain_width) +
+                  std::size_t{kVocabRows} * static_cast<std::size_t>(chain_width - 1))),
+      proposal_residual_(transfers_.alloc(DType::BF16, {kHidden, chain_width * state.lanes()})),
+      head_logits_(chain_width > 1 ? transfers_.alloc(DType::BF16, {kVocabRows, (chain_width - 1) *
+                                                                                    state.lanes()})
+                                   : Tensor()),
       inputs_(sizeof(HostInputs)),
       input_frame_(inputs_.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(HostInputs))})),
       input_staging_(sizeof(HostInputs)),
@@ -333,9 +340,9 @@ void Dflash::restore_context(const Tensor& slots, const Tensor& keys, const Tens
 void Dflash::propose(std::int32_t width, const Tensor& anchors, const Tensor& frontiers,
                      const Tensor& valid_columns, const Tensor& lanes,
                      const ops::SamplingConfig* configs, Tensor& drafts, Tensor& selector_ids,
-                     Tensor& selector_q) {
+                     Tensor& selector_q, cudaEvent_t head_done) {
     const auto batch = lanes.ne[0];
-    if (width < 2 || width > kDflashWidth || batch < 1 || batch > state_.lanes()) {
+    if (width < 2 || width > chain_width_ || batch < 1 || batch > state_.lanes()) {
         throw std::invalid_argument("Flash-Next drafter proposal dimensions are invalid");
     }
     auto scope         = work_.scope();
@@ -408,6 +415,7 @@ void Dflash::propose(std::int32_t width, const Tensor& anchors, const Tensor& fr
     ops::rmsnorm(s.draft_raw, weights_.final_norm, kRmsEpsilon, false, s.draft_hidden, stream_);
     ops::linear_packed_sequences(s.draft_hidden, model_.head, s.full_logits, stream_,
                                  drafts_per_row);
+    CUDA_CHECK(cudaEventRecordWithFlags(head_done, stream_, cudaEventRecordExternal));
     ops::extract_bf16_columns(s.full_logits, 0, s.logits, stream_);
     ops::dflash2_path_select(s.logits.view({kTokenDomain, drafts_per_row, batch}),
                              s.draft_hidden.view({kHidden, drafts_per_row, batch}),

@@ -1,0 +1,317 @@
+#pragma once
+
+// Wire-only descriptor shared by CUDA and HIP translation units. No runtime headers, handles,
+// host resource owners, expert IDs or placement policy enter this boundary.
+#include <cstddef>
+#include <cstdint>
+
+namespace ninfer {
+inline constexpr std::uint32_t kExpertWireVersion   = 4;
+inline constexpr std::uint32_t kExpertMailboxLayers = 48;
+// Packed columns of the widest round: twelve requests of eight DFlash2 chain columns.
+inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
+// Rounds of at least this many packed columns move all T request rows by DMA, whatever the compact
+// count (the measured faster route at 48); narrower rounds copy their populated prefix through
+// the mapped aliases.
+inline constexpr std::uint32_t kExpertMailboxDmaTokens = 48;
+inline constexpr std::size_t kExpertActivationBytes    = 5120;
+inline constexpr std::size_t kExpertMetadataBytes      = 80;
+// Local accumulation and the mapped decode response are distinct representations.
+inline constexpr std::size_t kExpertPartialBytes = 10240; // FP32 local row
+using ExpertDecodeResult = std::uint16_t;                 // BF16 bits on both runtime aliases
+inline constexpr std::size_t kExpertDecodeResultBytes = 2560 * sizeof(ExpertDecodeResult);
+inline constexpr std::uint64_t kExpertLayerDeadlineNs = 5'000'000'000ULL;
+
+// Prefill link: one ring of kExpertPrefillRing request/response entries, shared by every layer
+// and sub-chunk of a prefill round. A request is named by its round-local index k; entry k % 2
+// is reused by request k + 2, which the producer publishes only after the response of request k
+// was consumed (the schedule in docs/maintainer/qwen3.8-flash-next-expert-helper.md, 11.2).
+// Its payload per token is 5120 BF16 activation bytes (or 2560 E4M3 code bytes plus a 4-byte row
+// scale) and two 40-byte route planes (ten I32 expert ids, ten FP32 weights); the response is 5120
+// BF16 bytes.
+inline constexpr std::uint32_t kExpertPrefillRing      = 2;
+inline constexpr std::size_t kExpertPrefillPlaneBytes  = 40;
+inline constexpr std::size_t kExpertPrefillResultBytes = 5120;
+inline constexpr std::size_t kExpertPrefillScaleBytes  = 4;
+inline constexpr std::uint64_t kExpertPrefillWaitNs    = 30'000'000'000ULL;
+inline constexpr std::uint64_t kExpertPrefillRoundNs   = 300'000'000'000ULL;
+// Request indices of one prefill round fit the low 20 bits of its tickets.
+inline constexpr std::uint32_t kExpertPrefillMaxRequests = (1U << 20) - 1;
+// Round sequences (decode and prefill share one counter) stay below this bound, the width of the
+// decode publication word's sequence field; prefill tickets (round << 20) fit 64 bits with room.
+inline constexpr unsigned kExpertDecodeSequenceShift = 22;
+inline constexpr std::uint64_t kExpertSequenceLimit  = std::uint64_t{1}
+                                                       << (64 - kExpertDecodeSequenceShift);
+
+// The header sequence that publishes request `request` of the round whose control sequence is
+// `round`. Distinct across requests and rounds, so a stale ring entry never matches.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#    define NINFER_WIRE_HOST_DEVICE __host__ __device__
+#else
+#    define NINFER_WIRE_HOST_DEVICE
+#endif
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
+expert_prefill_ticket(std::uint64_t round, std::uint32_t request) noexcept {
+    return (round << 20) | (static_cast<std::uint64_t>(request) + 1);
+}
+
+// Status of a prefill ring header. Cancelled is a response status: the acquired ticket carries
+// the cancellation cause even if the primary has not observed the host cancellation line.
+enum class ExpertWireStatus : std::uint32_t { Work = 1, Failed = 3, Cancelled = 4 };
+// Status of a decode packet, the 2-bit status field of its publication word (raw 0 is invalid).
+// A request is Failed only when its CUDA writer found the packet invalid and recorded Protocol; a
+// response is Failed only when its HIP import failed or was cancelled and recorded the cause.
+enum class ExpertDecodeStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3 };
+// The two decode rings. A decode round of T packed columns either sends each layer's request on
+// the primary ring alone (one packet of T columns), or splits its columns into a first packet of
+// F columns on the primary ring and a second of T - F columns on the split ring, the same layer's
+// slot in each.
+enum class ExpertDecodeRing : std::uint32_t { Primary = 0, Split = 1 };
+enum class ExpertWireError : std::uint32_t { None, Cancelled, Deadline, Protocol, Helper, Runtime };
+enum class ExpertWireSide : std::uint32_t { Cuda = 1, Hip = 2, Host = 3 };
+
+// Every error but cancellation poisons the round and the mailbox.
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr bool
+expert_wire_fatal(ExpertWireError code) noexcept {
+    return code != ExpertWireError::None && code != ExpertWireError::Cancelled;
+}
+
+// Each sequence has exactly one writer. Payload/status fields are protected by release/acquire
+// of sequence; host never changes them while a round is active. Cancellation has its own line.
+// After successful joins the host may clear benign cancellation codes and copy guards, never
+// sequence flags or publication words. Each GPU owns its failure record while active; fatal causes
+// supersede only cancellation, and are retained across rounds.
+// A prefill ring entry's request or response header.
+struct alignas(128) ExpertWireHeader {
+    std::uint64_t sequence;
+    // The request's tokens; `compact_tokens` equals it.
+    std::uint32_t version, layer, tokens, compact_tokens;
+    ExpertWireStatus status;
+};
+
+// A decode slot's request or response header: one publication word, written by one aligned 64-bit
+// system-scope release store that publishes the packet (expert_decode_word), so a consumer's
+// polling load returns the sequence and every field it checks at once. Correctness depends on
+// 8-byte single-copy atomicity of a racing read across both PCIe links (an aligned QW is one TLP);
+// the mailbox test's word-atomicity fuzz qualifies it. Never written as part of a vector access.
+struct alignas(128) ExpertDecodeHeader {
+    std::uint64_t word;
+    // Raw DMA exclusion of the request-DMA route (packets of at least kExpertMailboxDmaTokens
+    // columns), not a packet flag. Request: CUDA's writer-active sequence (0 idle). Response:
+    // HIP's failed-source seal sequence (0 unsealed). Separate single writers use system
+    // sequentially-consistent stores/loads, not unsupported mapped-host atomic RMW.
+    std::uint64_t copy_guard;
+};
+
+// Decode publication word: bits 63..22 the round sequence (< kExpertSequenceLimit), 21..16 the
+// layer, 15..14 the ExpertDecodeStatus, 13..7 the packet's columns (expert_packet_tokens) and 6..0
+// the compact count N <= columns. Every field is masked to its width, so an out-of-range input
+// never changes another field. A Failed word carries zero columns and count.
+inline constexpr unsigned kExpertDecodeLayerShift       = 16;
+inline constexpr unsigned kExpertDecodeStatusShift      = 14;
+inline constexpr unsigned kExpertDecodeColumnsShift     = 7;
+inline constexpr std::uint64_t kExpertDecodeLayerMask   = 0x3f;
+inline constexpr std::uint64_t kExpertDecodeStatusMask  = 0x3;
+inline constexpr std::uint64_t kExpertDecodeColumnsMask = 0x7f;
+inline constexpr std::uint64_t kExpertDecodeCompactMask = 0x7f;
+static_assert(kExpertMailboxMaxTokens <= kExpertDecodeColumnsMask &&
+              kExpertMailboxLayers <= kExpertDecodeLayerMask + 1);
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
+expert_decode_word(std::uint64_t sequence, std::uint32_t layer, ExpertDecodeStatus status,
+                   std::uint32_t columns, std::uint32_t compact) noexcept {
+    return (sequence << kExpertDecodeSequenceShift) |
+           ((layer & kExpertDecodeLayerMask) << kExpertDecodeLayerShift) |
+           ((static_cast<std::uint64_t>(status) & kExpertDecodeStatusMask)
+            << kExpertDecodeStatusShift) |
+           ((columns & kExpertDecodeColumnsMask) << kExpertDecodeColumnsShift) |
+           (compact & kExpertDecodeCompactMask);
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
+expert_decode_sequence(std::uint64_t word) noexcept {
+    return word >> kExpertDecodeSequenceShift;
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_layer(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>((word >> kExpertDecodeLayerShift) & kExpertDecodeLayerMask);
+}
+
+// The raw status field; 0 names no ExpertDecodeStatus.
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_status(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>((word >> kExpertDecodeStatusShift) & kExpertDecodeStatusMask);
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_columns(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>((word >> kExpertDecodeColumnsShift) &
+                                      kExpertDecodeColumnsMask);
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_decode_compact(std::uint64_t word) noexcept {
+    return static_cast<std::uint32_t>(word & kExpertDecodeCompactMask);
+}
+
+// The compact count of a Work or Skip word that describes exactly `layer`'s packet of `columns`
+// columns: N <= columns, Skip exactly when N is zero. Anything else, including a Failed word, is
+// not a valid packet (callers classify Failed themselves before this check).
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr bool
+expert_decode_packet_valid(std::uint64_t word, std::uint32_t layer,
+                           std::uint32_t columns) noexcept {
+    const std::uint32_t compact = expert_decode_compact(word);
+    const std::uint32_t status  = expert_decode_status(word);
+    const auto expected = static_cast<std::uint32_t>(compact == 0 ? ExpertDecodeStatus::Skip
+                                                                  : ExpertDecodeStatus::Work);
+    return expert_decode_layer(word) == layer && expert_decode_columns(word) == columns &&
+           compact <= columns && status == expected;
+}
+
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr bool
+expert_decode_failed(std::uint64_t word) noexcept {
+    return expert_decode_status(word) == static_cast<std::uint32_t>(ExpertDecodeStatus::Failed);
+}
+
+// The round's ingress line. `tokens` is a decode round's packed columns T (a prefill round's
+// ring-entry capacity); `first_tokens` is F, the columns of the primary ring's packet of a round
+// split over both rings, or 0 for a round on the primary ring alone.
+struct alignas(128) ExpertWireControl {
+    std::uint64_t sequence;
+    std::uint32_t tokens;
+    std::uint32_t first_tokens;
+};
+
+// Columns of the packet `ring` carries in a decode round of `tokens` columns whose primary packet
+// has `first_tokens` (0: unsplit). Zero means the ring carries no packet in that round, so a
+// request or response on it can never match.
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint32_t
+expert_packet_tokens(ExpertDecodeRing ring, std::uint32_t tokens,
+                     std::uint32_t first_tokens) noexcept {
+    if (first_tokens == 0) { return ring == ExpertDecodeRing::Primary ? tokens : 0; }
+    if (first_tokens >= tokens) { return 0; }
+    return ring == ExpertDecodeRing::Primary ? first_tokens : tokens - first_tokens;
+}
+
+// Host-written drain lines, compared against the round's control sequence. `sequence` is benign
+// cancellation: decode waits stop on it, but prefill ticket waits do not, because a queued copy's
+// ring slot stays leased until its ticket arrives. `abort` names a round the host has already
+// poisoned (round watchdog deadline or failed runtime join); it, like a fatal code on either
+// failure line, ends every wait, since a poisoned round's slots are never reused.
+struct alignas(128) ExpertWireCancellation {
+    std::uint64_t sequence;
+    std::uint64_t abort;
+};
+
+// The first fatal record of a side. `ring` names the decode ring of the failing slot; prefill-ring
+// failures record Primary, which the round's kind tells apart.
+struct alignas(128) ExpertWireFailure {
+    ExpertWireError code;
+    ExpertWireSide side;
+    std::uint64_t sequence;
+    std::uint32_t layer;
+    ExpertDecodeRing ring;
+};
+
+static_assert(sizeof(ExpertWireHeader) == 128 && sizeof(ExpertDecodeHeader) == 128);
+static_assert(sizeof(ExpertWireControl) == 128);
+static_assert(sizeof(ExpertWireCancellation) == 128);
+static_assert(sizeof(ExpertWireFailure) == 128);
+
+// Device timestamps of a decode round, rewritten by every round and read by the host only after
+// both runtimes joined it. Each field has one writer thread on one side. The CUDA fields are
+// %globaltimer nanoseconds and the HIP fields gfx1201 constant wall-clock ticks
+// (hipDeviceAttributeWallClockRate). The two clocks are not aligned, so only differences within
+// one side are meaningful. Fields of a ring that carried no packet keep an older round's values.
+// The CUDA stamps go to caller-owned device memory, which the caller copies to the host with its
+// other end-of-round results: a mapped store would make each acquire kernel, which otherwise
+// only loads, wait at its end for a posted PCIe write. The HIP stamps go to the mailbox's mapped
+// region directly; those kernels already end with mapped stores.
+struct ExpertCudaPacketTimes {
+    // The request publication's release store (publish kernel), and the response acquire
+    // kernel's entry and the end of its wait (both at entry for a packet with no remote route).
+    std::uint64_t publish_end, acquire_start, acquire_end, reserved;
+};
+
+struct ExpertHipPacketTimes {
+    // The import kernel's entry and the end of its wait for the request.
+    std::uint64_t import_start, import_acquired;
+};
+
+// Indexed [ring][layer].
+struct ExpertCudaRoundTimes {
+    ExpertCudaPacketTimes cuda[2][kExpertMailboxLayers];
+};
+
+struct alignas(128) ExpertHipRoundTimes {
+    ExpertHipPacketTimes hip[2][kExpertMailboxLayers];
+    // The end of the HIP round graph: after the last layer's response publication.
+    std::uint64_t round_end;
+};
+
+// Runtime-neutral aliases: these addresses are valid only on the named runtime. Input planes
+// are BF16[T,2560], I32[T,10], FP32[T,10]; output BF16[T,2560]. All bases are 16-byte aligned.
+struct ExpertMailboxSlot {
+    ExpertDecodeHeader* request;
+    ExpertDecodeHeader* response;
+    void* activations;
+    void* ids;
+    void* weights;
+    void* partial;
+    // CPU aliases are only for host-enqueued request DMA (rounds of at least
+    // kExpertMailboxDmaTokens), never kernel dereference.
+    void* host_activations = nullptr;
+    void* host_ids         = nullptr;
+    void* host_weights     = nullptr;
+};
+
+// One prefill ring entry. Request planes: `activations` holds BF16 [n,2560] (A16) or E4M3 codes
+// [n,2560] (A8), `scales` the FP32 row scales [n] (A8 only), `ids` and `weights` the n x 10 helper
+// route entries (I32 expert id or the inactive id -1, FP32 weight); `result` receives BF16
+// [n,2560]. Every plane is 128-byte aligned. CUDA and HIP aliases address the same pinned memory;
+// the host_* CPU aliases are only for DMA enqueue, never kernel dereference.
+struct ExpertPrefillSlot {
+    ExpertWireHeader* request;
+    ExpertWireHeader* response;
+    void* activations;
+    void* scales;
+    void* ids;
+    void* weights;
+    void* result;
+    void* host_activations = nullptr;
+    void* host_scales      = nullptr;
+    void* host_ids         = nullptr;
+    void* host_weights     = nullptr;
+    void* host_result      = nullptr;
+};
+
+// The control, cancellation and failure lines both rings share. `failure` is the calling side's
+// own record and `peer_failure` the other side's.
+struct ExpertWireLines {
+    ExpertWireControl* control;
+    ExpertWireCancellation* cancellation;
+    ExpertWireFailure* failure;
+    ExpertWireFailure* peer_failure;
+};
+
+// One decode ring: one slot per layer, each sized for `capacity` packet columns. Both rings share
+// the lines. Passed by value to kernels, so it must stay below the kernel argument limit; the
+// prefill ring has its own view.
+struct ExpertMailboxView : ExpertWireLines {
+    ExpertMailboxSlot slots[kExpertMailboxLayers];
+    // The round timestamps both rings share; the kernels write the view's ring's entries.
+    // cuda_times (CUDA views only) is caller-owned device memory, null for no stamps (the
+    // mailbox's own views); hip_times (HIP and host views) is the mailbox's mapped region.
+    ExpertCudaRoundTimes* cuda_times;
+    ExpertHipRoundTimes* hip_times;
+    std::uint32_t capacity;
+    ExpertDecodeRing ring;
+};
+
+// Prefill ring and its shared lines; capacity is the tokens per ring entry (0: no ring).
+struct ExpertPrefillView : ExpertWireLines {
+    ExpertPrefillSlot slots[kExpertPrefillRing];
+    std::uint32_t capacity;
+};
+} // namespace ninfer

@@ -1,4 +1,5 @@
-// Exact complete-state transport at real Flash-Next GDN/PLE/QSA geometry, without trained weights.
+// Exact complete-state transport at real Flash-Next GDN/PLE/QSA geometry, without trained weights,
+// including continuations too large for the RAM tier, which the disk tier persists directly.
 #include "runtime/state.h"
 #include "runtime/kv_extents.h"
 #include "runtime/cuda_event.h"
@@ -49,16 +50,26 @@ void fill(fn::State& state, std::int32_t lane, ninfer::PinnedHostBuffer& image, 
             pattern(context.v);
         }
         pattern(state.dflash_pending_features());
-        auto& calibration             = state.dflash_lane(lane);
-        calibration.pending           = static_cast<std::int32_t>(seed % fn::kDflashWidth);
+        auto& calibration = state.dflash_lane(lane);
+        // Each of the seven policy hops carries its own counters and the pending count spans the
+        // full eight-column range, so a truncated or shifted metadata field cannot round-trip.
+        calibration.pending           = static_cast<std::int32_t>(seed % (fn::kDflashWidth + 1));
         calibration.draft_temperature = 0.6F;
         calibration.calibration_sum.fill(static_cast<double>(seed) / 16.0);
         calibration.calibration_count.fill(16);
-        calibration.policy.reached     = {seed % 32, (seed + 1) % 32, (seed + 2) % 32};
-        calibration.policy.accepted    = {seed % 8, 0, 0};
-        calibration.policy.low_windows = {1, 0, 1};
-        calibration.policy.width       = 3;
-        calibration.policy.ceiling     = 2;
+        for (std::size_t hop = 0; hop < calibration.policy.reached.size(); ++hop) {
+            const auto value                    = static_cast<std::uint32_t>(seed + hop);
+            calibration.policy.reached[hop]     = value % 32;
+            calibration.policy.accepted[hop]    = value % 8;
+            calibration.policy.low_windows[hop] = value % 2;
+        }
+        calibration.policy.width   = fn::kDflashMaxK;
+        calibration.policy.ceiling = static_cast<std::int32_t>(seed % fn::kDflashMaxK);
+        // The probe schedule travels with the windows: a restored request resumes its hold.
+        calibration.policy.restore      = fn::kDflashMaxK;
+        calibration.policy.held         = static_cast<std::uint32_t>(seed % 200);
+        calibration.policy.probe_rounds = 2 * fn::kSpeculativeProbeRounds;
+        calibration.policy.probing      = static_cast<std::uint32_t>(seed % 2);
     }
     state.pack_continuation(lane, image.data(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -272,6 +283,260 @@ void run(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
               << " continuation bytes and exact QSA pages pass\n";
 }
 
+// Fills every mapped page of `lane` with a byte that differs per logical page and plane, so a
+// transport that reorders, drops or truncates pages fails the comparison.
+void fill_pages(fn::State& state, std::int32_t lane, unsigned seed, cudaStream_t stream) {
+    const auto& pool = state.pool();
+    const auto pages = state.pages(lane).page_ids();
+    for (std::size_t logical = 0; logical < pages.size(); ++logical) {
+        for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
+            const auto& tensor = pool.plane(plane);
+            const auto stride  = static_cast<std::size_t>(tensor.nb[3]);
+            auto* address      = static_cast<std::byte*>(tensor.data) +
+                                 static_cast<std::size_t>(pages[logical]) * stride;
+            CUDA_CHECK(cudaMemsetAsync(
+                address, static_cast<int>((seed + 7U * logical + 31U * plane) & 0xffU), stride,
+                stream));
+        }
+    }
+}
+
+// A complete continuation whose RAM entry exceeds the whole RAM tier (the RTX 5090 serving
+// case of 150K-260K-token chats in a 3 GiB arena): the RAM tier reports it Oversize without
+// counting a drop, the disk tier persists it straight from the device, the source lane is then
+// released and scribbled, and every restore path reproduces the exact pages and images from a
+// reopened store. A cancelled direct spill publishes nothing, and a longer retention of the
+// same chat extends the committed entry, sharing its unchanged pages.
+void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress codec,
+                          fn::DflashExecution execution) {
+    constexpr std::int32_t kContext           = 2048;
+    constexpr std::uint32_t frontier          = 1290; // 21 pages, the last one partial
+    constexpr std::uint32_t rewrite_frontier  = 1200;
+    constexpr std::uint32_t rollback_frontier = 1250;
+    constexpr std::uint32_t extended_frontier = 1700;
+    fn::State state(3, kContext, std::int64_t{3} * kContext, ninfer::ops::QsaKvFormat::NVFP4G16,
+                    execution);
+    auto& pool             = state.pool();
+    const auto image_bytes = state.continuation_bytes();
+    const auto source_lane = state.open(kContext, device.stream).value();
+    state.advance(source_lane, static_cast<std::int32_t>(frontier));
+    ninfer::PinnedHostBuffer current(image_bytes), rewrite(image_bytes), rollback(image_bytes);
+    ninfer::PinnedHostBuffer restored(image_bytes), restored_rewrite(image_bytes);
+    fill(state, source_lane, rewrite, 41, device.stream);
+    fill(state, source_lane, rollback, 113, device.stream);
+    fill(state, source_lane, current, 199, device.stream);
+    fill_pages(state, source_lane, 3, device.stream);
+    const std::uint32_t pages = ninfer::pages_for_tokens(frontier);
+    const auto page_bytes     = ninfer::paged_kv_host_image_bytes(pool, pages);
+    ninfer::PinnedHostBuffer original_pages(page_bytes), restored_pages(page_bytes);
+    ninfer::pack_paged_kv_allocation_to_host(state.pages(source_lane), pool, original_pages.data(),
+                                             pages, device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+
+    ninfer::targets::qwen3_6::PreparedPromptData prompt;
+    const std::size_t prompt_tokens = extended_frontier + 8;
+    prompt.token_ids.resize(prompt_tokens);
+    prompt.token_types.resize(prompt_tokens, 0);
+    prompt.positions.resize(3 * prompt_tokens);
+    prompt.identity.reusable = true;
+    for (std::size_t p = 0; p < prompt_tokens; ++p) {
+        prompt.token_ids[p] = static_cast<std::int32_t>(2000 + p % 50000);
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            prompt.positions[axis * prompt_tokens + p] = static_cast<std::int32_t>(p);
+        }
+    }
+    const auto source_at = [&](std::uint32_t at, tier::ResidentPrefixIdentity& identity,
+                               std::int32_t lane, std::uint64_t disk_entry_id) {
+        identity.assign(prompt);
+        identity.truncate(at + 1U);
+        tier::RamCaptureSource source;
+        source.execution_frontier = at;
+        source.ledger_frontier    = at + 1;
+        source.text_kv_valid      = at;
+        source.tail_hidden_valid  = true;
+        source.ledger             = std::span(prompt.token_ids).first(at + 1U);
+        source.identity           = &identity;
+        source.hash_f             = tier::prefix_hash_at(source.ledger, identity, at);
+        source.rewrite_valid      = true;
+        source.rewrite_frontier   = rewrite_frontier;
+        source.hash_c_valid       = true;
+        source.hash_c             = tier::prefix_hash_at(source.ledger, identity, rewrite_frontier);
+        source.text               = &state.pages(lane);
+        source.text_pool          = &pool;
+        source.text_pages         = ninfer::pages_for_tokens(at);
+        source.flash_next_state   = bytes(current);
+        source.flash_next_rewrite = bytes(rewrite);
+        source.disk_entry_id      = disk_entry_id;
+        source.stream             = device.copy_stream;
+        tier::RamLadderHead head;
+        head.frontier         = rollback_frontier;
+        head.hash             = tier::prefix_hash_at(source.ledger, identity, rollback_frontier);
+        head.kind             = tier::ContextCheckpointKind::TurnRollback;
+        head.flash_next_state = bytes(rollback);
+        source.ladder_heads.push_back(head);
+        return source;
+    };
+    tier::ResidentPrefixIdentity identity;
+    const auto source = source_at(frontier, identity, source_lane, 0);
+
+    // The entry carries three ~116 MB images; a 256 MiB arena cannot hold it at all.
+    tier::KVRamCache ram(std::size_t{256} << 20);
+    device.order_copy_after_compute();
+    require(ram.capture(source).status == tier::RamCaptureStatus::Oversize,
+            "an entry larger than the RAM tier was not reported Oversize");
+    require(ram.snapshot().drops == 0 && ram.snapshot().entry_count == 0,
+            "an Oversize report stored or counted a RAM entry");
+
+    Directory directory;
+    tier::DiskOpenConfig config;
+    config.location           = directory.path;
+    config.capacity_bytes     = std::size_t{3} << 30;
+    config.compress           = codec;
+    config.max_context        = kContext;
+    config.ram                = &ram;
+    config.text_pool          = &pool;
+    config.logical_page_bytes = ninfer::paged_kv_logical_page_bytes(pool);
+    config.fingerprint        = tier::make_disk_fingerprint(
+        "qwen3.8-flash-next", "fixture", "exact-fixture", ninfer::KvCacheStorage::Nvfp4,
+        execution == fn::DflashExecution::Enabled ? ninfer::SpeculativeBackend::DFlash
+                                                  : ninfer::SpeculativeBackend::None,
+        pool, nullptr, nullptr, nullptr);
+    config.fingerprint.flash_next_state_bytes    = image_bytes;
+    config.fingerprint.flash_next_ngram_identity = "fixture-table";
+    config.fingerprint.flash_next_select_budget  = 512;
+    std::uint64_t entry_id                       = 0;
+    {
+        tier::KVDiskCache disk(config);
+        // A direct spill cancelled while the worker encodes its images stops reading its
+        // source and publishes nothing.
+        tier::ResidentPrefixIdentity cancelled_identity;
+        const auto cancelled =
+            source_at(rollback_frontier + 8U, cancelled_identity, source_lane, 0);
+        disk.test_hold_spill_encode(true);
+        const auto cancelled_ticket = disk.begin_device_spill(cancelled);
+        require(cancelled_ticket != 0, "an idle disk tier refused a direct spill");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!disk.test_spill_encode_entered()) {
+            require(std::chrono::steady_clock::now() < deadline,
+                    "the disk worker never prepared the direct spill");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        disk.end_device_spill(cancelled_ticket);
+        disk.test_hold_spill_encode(false);
+        require(disk.snapshot().entry_count == 0 && disk.snapshot().captures == 0,
+                "a cancelled direct spill published an entry");
+        const auto ticket = disk.begin_device_spill(source);
+        require(ticket != 0, "a direct spill slot stayed busy after its cancellation");
+        const auto result = disk.wait_device_spill(ticket);
+        require(result.state == tier::DeviceSpillState::Durable && result.disk_entry_id != 0,
+                "an Oversize continuation was not persisted directly to disk");
+        disk.end_device_spill(ticket);
+        entry_id = result.disk_entry_id;
+        require(disk.test_entry_in_index(entry_id) &&
+                    disk.test_load_meta(entry_id).execution_frontier == frontier,
+                "the direct spill published the cancelled frontier");
+        disk.wait_idle_and_fsync();
+    }
+    // Release and scribble the source: only the disk copy remains.
+    ninfer::PinnedHostBuffer expected_current(image_bytes), expected_rewrite(image_bytes),
+        expected_rollback(image_bytes);
+    std::memcpy(expected_current.data(), current.data(), image_bytes);
+    std::memcpy(expected_rewrite.data(), rewrite.data(), image_bytes);
+    std::memcpy(expected_rollback.data(), rollback.data(), image_bytes);
+    std::memset(current.data(), 0, image_bytes);
+    std::memset(rewrite.data(), 0, image_bytes);
+    std::memset(rollback.data(), 0, image_bytes);
+    fill_pages(state, source_lane, 101, device.stream);
+    state.close(source_lane, device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    require(ram.snapshot().entry_count == 0, "the direct spill went through the RAM tier");
+
+    tier::KVDiskCache reopened(config);
+    const auto match = reopened.plan_match(prompt, tier::prefix_hash_chain(prompt));
+    require(match && match->entry_id == entry_id && match->reuse_base == frontier,
+            "the reopened disk tier lost the directly spilled continuation");
+    const auto destination = state.open(kContext, device.stream).value();
+    state.advance(destination, static_cast<std::int32_t>(frontier));
+    require(reopened.claim(entry_id), "direct spill disk claim failed");
+    for (const auto path :
+         {ninfer::PrefixReusePath::AppendAtFrontier, ninfer::PrefixReusePath::RestoreTurnCheckpoint,
+          ninfer::PrefixReusePath::RestoreTurnRollback}) {
+        const std::uint32_t base = path == ninfer::PrefixReusePath::AppendAtFrontier ? frontier
+                                   : path == ninfer::PrefixReusePath::RestoreTurnCheckpoint
+                                       ? rewrite_frontier
+                                       : rollback_frontier;
+        tier::DiskRestoreTarget target;
+        target.text               = &state.pages(destination);
+        target.text_pool          = &pool;
+        target.text_dst_pages     = ninfer::pages_for_tokens(base);
+        target.flash_next_state   = bytes(restored);
+        target.flash_next_rewrite = bytes(restored_rewrite);
+        target.reuse              = path;
+        target.reuse_base         = base;
+        target.stream             = device.copy_stream;
+        const auto restore        = reopened.restore_device(entry_id, target);
+        reopened.wait_copies(restore);
+        require(!reopened.restore_failed(), "direct spill disk restore failed");
+        const auto& expected = path == ninfer::PrefixReusePath::AppendAtFrontier ? expected_current
+                               : path == ninfer::PrefixReusePath::RestoreTurnCheckpoint
+                                   ? expected_rewrite
+                                   : expected_rollback;
+        require(std::memcmp(restored.data(), expected.data(), image_bytes) == 0 &&
+                    std::memcmp(restored_rewrite.data(), expected_rewrite.data(), image_bytes) == 0,
+                "direct spill restored different continuation images");
+        ninfer::pack_paged_kv_allocation_to_host(state.pages(destination), pool,
+                                                 restored_pages.data(), target.text_dst_pages,
+                                                 device.stream);
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        // Packed images are plane-major: compare each plane's leading pages.
+        std::size_t source_offset      = 0;
+        std::size_t destination_offset = 0;
+        for (std::size_t p = 0; p < pool.plane_count(); ++p) {
+            const auto per_page = static_cast<std::size_t>(pool.plane(p).nb[3]);
+            const auto count    = per_page * target.text_dst_pages;
+            require(std::memcmp(
+                        static_cast<const std::byte*>(restored_pages.data()) + destination_offset,
+                        static_cast<const std::byte*>(original_pages.data()) + source_offset,
+                        count) == 0,
+                    "direct spill restored different QSA pages");
+            source_offset += per_page * pages;
+            destination_offset += count;
+        }
+        reopened.release_restore_ticket(restore);
+        reopened.cancel_restore();
+    }
+    reopened.release(entry_id);
+
+    // The chat grows on its restored lane; the next direct spill extends the same entry.
+    state.advance(destination, static_cast<std::int32_t>(extended_frontier - frontier));
+    std::memcpy(current.data(), expected_current.data(), image_bytes);
+    std::memcpy(rewrite.data(), expected_rewrite.data(), image_bytes);
+    std::memcpy(rollback.data(), expected_rollback.data(), image_bytes);
+    const auto shared_pages = reopened.test_main_page_ids(entry_id);
+    tier::ResidentPrefixIdentity extended_identity;
+    const auto extended = source_at(extended_frontier, extended_identity, destination, entry_id);
+    device.order_copy_after_compute();
+    const auto ticket = reopened.begin_device_spill(extended);
+    require(ticket != 0, "an idle reopened disk tier refused a direct spill");
+    const auto result = reopened.wait_device_spill(ticket);
+    reopened.end_device_spill(ticket);
+    require(result.state == tier::DeviceSpillState::Durable && result.disk_entry_id == entry_id,
+            "a longer retention did not extend its committed entry");
+    const auto extended_pages = reopened.test_main_page_ids(entry_id);
+    require(extended_pages.size() == ninfer::pages_for_tokens(extended_frontier) &&
+                std::equal(shared_pages.begin(), shared_pages.end() - 1, extended_pages.begin()),
+            "the extension rewrote the unchanged complete pages");
+    const auto grown = reopened.plan_match(prompt, tier::prefix_hash_chain(prompt));
+    require(grown && grown->entry_id == entry_id && grown->reuse_base == extended_frontier,
+            "the extended entry does not plan at its new frontier");
+    state.close(destination, device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    std::cout << "Flash-Next oversize continuation ("
+              << (codec == ninfer::KvDiskCompress::Off ? "raw" : "Zstd")
+              << "): direct disk spill, cancellation, exact restore after reopen and extension "
+                 "pass\n";
+}
+
 // Both gates must be released before either callback is joined: CUDA may serialize callbacks
 // across streams, including the RAM tier's pinned-image copy stream.
 struct TierCopyGates {
@@ -482,6 +747,8 @@ int main() {
         for (const auto execution : {fn::DflashExecution::Disabled, fn::DflashExecution::Enabled}) {
             run(device, ninfer::KvDiskCompress::Off, execution);
             run(device, ninfer::KvDiskCompress::Zstd, execution);
+            oversize_direct_disk(device, ninfer::KvDiskCompress::Off, execution);
+            oversize_direct_disk(device, ninfer::KvDiskCompress::Zstd, execution);
         }
         return_extent_during_other_restore(device);
         return 0;

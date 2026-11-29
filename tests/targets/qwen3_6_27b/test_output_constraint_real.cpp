@@ -176,16 +176,13 @@ int exercise(const char* artifact, ninfer::SpeculativeBackend backend) {
 } // namespace
 
 int main() {
-    const char* dflash = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
-    const char* base   = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    if (dflash == nullptr && base == nullptr) {
-        std::cout << "SKIP: constrained-output Engine test needs a Qwen3.8 NVFP4 artifact\n";
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
-    if (exercise(dflash != nullptr ? dflash : base, ninfer::SpeculativeBackend::None) != 0) {
-        return 1;
-    }
-    if (dflash != nullptr && exercise(dflash, ninfer::SpeculativeBackend::DFlash) != 0) {
+    if (exercise(artifact, ninfer::SpeculativeBackend::None) != 0 ||
+        exercise(artifact, ninfer::SpeculativeBackend::DFlash) != 0) {
         return 1;
     }
     return 0;

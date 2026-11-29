@@ -4,6 +4,7 @@
 #include "ninfer/ops/qsa.h"
 #include "runtime/forward.h"
 #include "runtime/program.h"
+#include "targets/startup_options.h"
 
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
@@ -11,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
@@ -48,7 +50,11 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 void Package::validate_options(const EngineOptions& options) {
+    validate_expert_helper_option(options.expert_helper_pci, model_id);
     validate_speculative_options(options.speculative);
+    (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes, model_id);
+    (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
+                                   options.kv_ram_capacity_bytes, model_id);
     if (options.kv_ram_system_prompts != 0 && options.kv_ram_capacity_bytes == 0) {
         throw std::invalid_argument("--kv-ram-system-prompts requires --kv-ram-capacity");
     }
@@ -81,9 +87,11 @@ void Package::validate_options(const EngineOptions& options) {
     }
 }
 
-std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, DeviceContext& device,
-                                           artifact::LoadProgress* progress) {
-    return std::make_unique<LoadedModel>(reader, device, progress);
+std::unique_ptr<LoadedModel> Package::start_load(const artifact::Reader& reader,
+                                                 DeviceContext& device,
+                                                 artifact::LoadProgress* progress) {
+    return std::make_unique<LoadedModel>(reader, device, progress,
+                                         LoadedModel::DenseLoad::Overlapped);
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {
@@ -92,8 +100,9 @@ Package::Frontend Package::make_frontend(const LoadedModel& model) {
 
 std::unique_ptr<Package::Program> Package::create_program(const LoadedModel& model,
                                                           const EngineOptions& options,
-                                                          DeviceContext& device) {
-    return std::make_unique<Program>(model, options, device);
+                                                          DeviceContext& device,
+                                                          std::future<Program::HostArenas> arenas) {
+    return std::make_unique<Program>(model, options, device, std::move(arenas));
 }
 
 } // namespace ninfer::targets::qwen3_8_flash_next

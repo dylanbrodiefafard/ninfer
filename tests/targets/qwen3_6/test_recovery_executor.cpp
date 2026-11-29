@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -1791,7 +1792,7 @@ public:
 
     [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id,
                                              bool may_block, bool* deferred,
-                                             std::span<const std::uint64_t> keep) override {
+                                             std::span<const std::uint64_t> keep = {}) override {
         std::lock_guard lock(mu_);
         Capture capture{.lane      = lane,
                         .may_block = may_block,
@@ -3961,7 +3962,11 @@ public:
     [[nodiscard]] BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const RoundBudget> budgets) override {
-        if ((require_peer || wait_for_queue) && starts == 1) {
+        // No round decodes before the test has queued every request. Waiting only while one
+        // request is bound would let a peer admitted before the first round start decoding with
+        // the rest still unsubmitted, and those early requests could finish before the
+        // remaining ones bind.
+        if ((require_peer || wait_for_queue) && !peer_submitted.load()) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (!peer_submitted.load()) {
                 if (std::chrono::steady_clock::now() >= deadline) {
@@ -4037,6 +4042,12 @@ public:
         return {sequence_.begin(), sequence_.end()};
     }
 
+protected:
+    void seed_retained_lane(std::uint32_t lane, std::uint32_t pages) {
+        pages_.at(lane)    = pages;
+        retained_.at(lane) = true;
+    }
+
 private:
     struct Saved {
         std::uint64_t id;
@@ -4099,6 +4110,178 @@ struct ChunkedProbe {
     ProbeLoaded* loaded     = nullptr;
     ProbeMemory request_memory;
 };
+
+// Scripts the executor's deferred window-growth transactions on four lanes and 13 pages. In
+// WindowGrowth and KvPressure, the save of retained lane 0 stays in flight until a decode round
+// has run beside it; retained lanes precede by index, so lane 0 is always the first candidate.
+// SuspensionRefused has no retained lane and refuses the first live suspension it is asked for.
+// Credits are counted in bytes equal to the funded window's page count.
+class GrowthDeferralProgram final : public ChunkedProgram {
+public:
+    enum class Case { WindowGrowth, KvPressure, SuspensionRefused };
+
+    explicit GrowthDeferralProgram(Case test_case) : test_case_(test_case) {
+        physical_concurrency = 4;
+        initial_window       = 5;
+        physical_pages       = 13;
+        if (test_case != Case::SuspensionRefused) { seed_retained_lane(0, 1); }
+        if (test_case == Case::WindowGrowth) { seed_retained_lane(1, 3); }
+    }
+
+    void finish_submission() { submitted_.set_value(); }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
+                                                       ProbePlan plan, TransientRegion region,
+                                                       PrefillPace pace,
+                                                       const OutputSession* output) override {
+        // Admit the scripted batch before spending its initial decode windows.
+        if (starts == 0 && ready_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            throw std::runtime_error("growth deferral probe did not finish submission");
+        }
+        return ChunkedProgram::start_prefill_lane(lane, std::move(prompt), plan, region, pace,
+                                                  output);
+    }
+
+    [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id,
+                                             bool may_block, bool* deferred,
+                                             std::span<const std::uint64_t>) override {
+        // A real Program asked to block waits for the save instead of deferring it, which
+        // would stall runnable decode; record that request rather than modelling the wait.
+        if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
+        const bool pending =
+            test_case_ != Case::SuspensionRefused && lane == 0 && !decode_while_pending;
+        if (deferred != nullptr) { *deferred = pending; }
+        if (pending) {
+            if (++deferred_captures > 32) {
+                throw std::logic_error("pending save retried without allowing a decode round");
+            }
+            blocking_capture |= may_block;
+            peak_credit_while_pending = std::max(peak_credit_while_pending, total_credit());
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool start_suspend(std::uint32_t lane, std::uint64_t owner) override {
+        if (test_case_ == Case::SuspensionRefused && !refused_suspend_) {
+            refused_suspend_ = true;
+            return false;
+        }
+        return ChunkedProgram::start_suspend(lane, owner);
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const RoundBudget> budgets) override {
+        if (refused_suspend_ && !credit_after_refusal) { credit_after_refusal = total_credit(); }
+        if (deferred_captures != 0 && !decode_while_pending) {
+            pending_lane_kept         = has_retained_lane(0);
+            other_lane_reclaimed      = !has_retained_lane(1);
+            runnable_while_pending    = lanes.size();
+            suspensions_while_pending = suspensions;
+            credit_after_deferral     = total_credit();
+            // Keep the save pending across the scheduling decision, then let it settle.
+            decode_while_pending = true;
+        }
+        return ChunkedProgram::decode_batch(lanes, budgets);
+    }
+
+    bool decode_while_pending               = false;
+    bool pending_lane_kept                  = false;
+    bool other_lane_reclaimed               = false;
+    bool blocking_capture                   = false;
+    std::size_t runnable_while_pending      = 0;
+    std::uint32_t suspensions_while_pending = 0;
+    std::size_t peak_credit_while_pending   = 0;
+    std::size_t credit_after_deferral       = 0;
+    std::optional<std::size_t> credit_after_refusal;
+
+private:
+    const Case test_case_;
+    bool refused_suspend_ = false;
+
+    [[nodiscard]] std::size_t total_credit() const {
+        return std::accumulate(live_credits.begin(), live_credits.end(), std::size_t{0});
+    }
+
+    std::promise<void> submitted_;
+    std::future<void> ready_        = submitted_.get_future();
+    std::uint32_t deferred_captures = 0;
+};
+
+int run_growth_deferral(Frontend& frontend, GrowthDeferralProgram::Case test_case) {
+    using Case = GrowthDeferralProgram::Case;
+    GrowthDeferralProgram program(test_case);
+    ProbeLoaded loaded{frontend};
+    ChunkedProbe instance{.program = &program, .loaded = &loaded};
+    auto engine                = engine_options();
+    engine.max_concurrency     = 4;
+    engine.generation_recovery = false;
+    int failures               = 0;
+    {
+        ninfer::runtime::ConcurrentExecutor<ChunkedProbe> executor(instance, engine);
+        const auto submit = [&](std::uint32_t window) {
+            auto input                    = thinking_input();
+            input.options.enable_thinking = false;
+            auto prompt                   = frontend.prepare(std::move(input));
+            const auto summary            = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions options;
+            options.execution.allow_prefix_reuse        = false;
+            options.execution.cache_write               = false;
+            options.execution.requested_output_tokens   = 6;
+            options.execution.reservation_window_tokens = window;
+            options.output.raw                          = true;
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                   ninfer::OutputDelivery::Streaming);
+        };
+        using Handle = decltype(submit(0));
+        std::vector<Handle> requests;
+        if (test_case == Case::WindowGrowth) {
+            // All 13 pages are held: retained lanes hold 1 and 3, the active pair holds 4
+            // and 5. The first request needs three more pages; the second can still decode.
+            requests.push_back(submit(3));
+            requests.push_back(submit(4));
+        } else {
+            // A cohort member holds 6 pages and can still decode when the two backed peers
+            // exhaust their 3-page windows. The pending save holds the only slack page;
+            // without it, one peer can grow by a page. Full growth requires a suspension.
+            requests.push_back(submit(5));
+            requests.push_back(submit(2));
+            requests.push_back(submit(2));
+        }
+        program.finish_submission();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        ninfer::CancellationView cancellation(
+            [deadline] { return std::chrono::steady_clock::now() >= deadline; });
+        for (auto& request : requests) {
+            const auto result = request.wait(nullptr, cancellation);
+            failures += check(result.generated_token_ids == ChunkedProgram::expected() &&
+                                  result.finish_reason == FinishReason::OutputLimit,
+                              "growth deferral: continuation did not finish with its exact output");
+        }
+    }
+    if (test_case == Case::SuspensionRefused) {
+        // The backed peers hold four and three pages when starting the suspension fails.
+        return failures + check(program.credit_after_refusal == 7,
+                                "KV pressure: failed suspension did not return growth credit");
+    }
+    failures += check(program.decode_while_pending && program.pending_lane_kept &&
+                          !program.blocking_capture,
+                      "growth deferral: pending lane was released or blocked runnable decode");
+    if (test_case == Case::WindowGrowth) {
+        failures +=
+            check(program.other_lane_reclaimed && program.runnable_while_pending == 2,
+                  "growth deferral: growth did not skip the pending lane and reclaim the other");
+    } else {
+        failures +=
+            check(program.runnable_while_pending == 1 && program.suspensions_while_pending == 0,
+                  "growth deferral: pressure suspended a peer instead of waiting for the save");
+        // Full growth tentatively raises one peer's credit from three to seven bytes.
+        failures +=
+            check(program.peak_credit_while_pending == 10 && program.credit_after_deferral == 6,
+                  "growth deferral: pressure did not return credit to the held windows");
+    }
+    return failures;
+}
 
 // Models the shared RAM arena's FIFO eviction during live-credit allocation. The first
 // request owns the completion cohort; its queued peer must fund credit after choosing reuse.
@@ -5041,6 +5224,9 @@ int main(int argc, char** argv) {
         failures += run_chunked_continuation(frontend, false);
         failures += run_chunked_continuation(frontend, true);
         failures += run_chunked_continuation(frontend, true, true);
+        failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::WindowGrowth);
+        failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::KvPressure);
+        failures += run_growth_deferral(frontend, GrowthDeferralProgram::Case::SuspensionRefused);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
         failures += run_limited_recovery_policy(frontend);

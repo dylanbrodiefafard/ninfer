@@ -3,6 +3,7 @@
 
 #include "core/device.h"
 #include "core/layout.h"
+#include "core/startup_phase.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/bf16_projection.h"
@@ -16,6 +17,9 @@
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_experts.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "ninfer/ops/moe_expert_partition.h"
+#endif
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/ple.h"
 #include "ninfer/ops/qsa.h"
@@ -32,7 +36,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <exception>
+#include <immintrin.h>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -286,16 +293,19 @@ std::size_t plan_work_bytes(const ModelView& model, const ForwardOptions& option
     {
         auto scope = builder.scope();
         static_cast<void>(allocate_moe(builder, max_tokens));
-        reserve(builder, ops::moe_experts_workspace_capacity_bytes(max_tokens));
+        reserve(builder, std::max(ops::moe_experts_workspace_capacity_bytes(
+                                      max_tokens, ops::MoeActivationProfile::A16),
+                                  ops::moe_experts_workspace_capacity_bytes(
+                                      max_tokens, options.prefill_activation)));
     }
     {
         auto scope = builder.scope();
         reserve(builder, ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, lanes));
     }
-    if (options.dflash_features == DflashExecution::Enabled) {
+    if (options.dflash_features == DflashExecution::Enabled && options.max_verify_width > 1) {
         auto scope = builder.scope();
         reserve(builder, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                             kTokenDomain, 1, kDflashMaxK, 1, lanes));
+                             kTokenDomain, 1, options.max_verify_width - 1, 1, lanes));
     }
     return builder.peak_bytes(kAlignment);
 }
@@ -330,13 +340,11 @@ ForwardOptions validated(const ForwardOptions& options) {
         throw std::invalid_argument("qwen3_8_flash_next Forward: window_min_tokens must be at "
                                     "least 2 and expert_window_bytes a multiple of 256");
     }
-    if (options.max_verify_width != 0 &&
-        (options.max_verify_width < 2 || options.max_verify_width > 8)) {
-        throw std::invalid_argument("Flash-Next verify capacity must be 0 or in [2,8]");
+    if (options.max_verify_width < 0 || options.max_verify_width > kDflashWidth) {
+        throw std::invalid_argument("Flash-Next verify capacity must be 0 or in [1,8]");
     }
-    if (options.dflash_features == DflashExecution::Enabled &&
-        options.max_verify_width != kDflashWidth) {
-        throw std::invalid_argument("Flash-Next DFlash features require four-column capacity");
+    if (options.dflash_features == DflashExecution::Enabled && options.max_verify_width == 0) {
+        throw std::invalid_argument("Flash-Next DFlash features require a chain capacity");
     }
     return options;
 }
@@ -354,6 +362,37 @@ void check_tokens(std::span<const std::int32_t> tokens) {
 Tensor at(const Tensor& base, std::size_t offset, DType dtype,
           std::initializer_list<std::int32_t> shape) {
     return Tensor(static_cast<std::byte*>(base.data) + offset, dtype, shape);
+}
+
+// Longest host poll of a speculative round's completion event after its warning event fired.
+// Under the device's BlockingSync scheduling a blocking wait returns about 45-60 us after its
+// event completes, so each host wait of a round blocks on a warning that the graph records ahead
+// of the completion and polls only the remainder. Graph A records its warning after the
+// drafter's vocabulary projection, 57-88 us of device time before the drafts are ready; graph B
+// after the target head, 36-110 us before the round's last copy (C1 K5 to C12 K2 at 4K-token
+// contexts, RTX 5090). The poll is then usually under 60 us. The bound covers twice C12 K2's
+// verification tail, the widest adaptive arm, with margin; a round still running at the bound (a
+// mask exchange's host matcher can hold graph B) is waited for blocking, so a stalled round
+// costs at most this much busy host time.
+constexpr std::chrono::microseconds kCompletionPollBound{200};
+
+// Returns once `done` has completed: blocks until `warning`, which the same stream order records
+// before `done`, then polls `done` for up to kCompletionPollBound before blocking on it. Throws
+// through CUDA_CHECK on any error either event reports.
+void wait_after_warning(cudaEvent_t warning, cudaEvent_t done) {
+    CUDA_CHECK(cudaEventSynchronize(warning));
+    const auto deadline = std::chrono::steady_clock::now() + kCompletionPollBound;
+    do {
+        const cudaError_t status = cudaEventQuery(done);
+        if (status != cudaErrorNotReady) {
+            CUDA_CHECK(status);
+            return;
+        }
+        // Yields the core to a sibling hyperthread between queries; each query already costs
+        // about a microsecond, so the pause adds no measurable wake latency.
+        _mm_pause();
+    } while (std::chrono::steady_clock::now() < deadline);
+    CUDA_CHECK(cudaEventSynchronize(done));
 }
 
 } // namespace
@@ -405,6 +444,14 @@ Forward::ChunkStorage Forward::allocate_chunk(Allocator& allocator, const Forwar
     storage.score_top_logprobs = allocator.alloc(DType::FP32, {logit_width});
     storage.expert_cache_counters =
         allocator.alloc(DType::I64, {ops::kMoeCacheCounterKinds, ops::kMoeCacheCodecTags});
+    storage.round_results =
+        allocator.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(RoundResults))});
+    storage.decode_cache_counters = Tensor(storage.round_results.data, DType::I64,
+                                           {ops::kMoeCacheCounterKinds, ops::kMoeCacheCodecTags});
+    storage.decode_route_counts   = allocator.alloc(DType::I64, {ops::kMoeExperts, kLayers});
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    storage.decode_mirror_counters = allocator.alloc(DType::I64, {2});
+#endif
     storage.window_columns = allocator.alloc(DType::I64, {ops::kMoeExperts, 2});
     if (options.dflash_features == DflashExecution::Enabled) {
         storage.dflash_features = allocator.alloc(DType::BF16, {kDflashFeatures, kDflashWindow});
@@ -438,7 +485,7 @@ std::size_t Forward::plan_staging_bytes(const ForwardOptions& options, std::int3
 
 bool Forward::stages(std::int32_t layer, const SubChunk& chunk, bool streamed) const {
     return options_.expert_staging == ExpertStaging::Enabled && !streamed && chunk.lane < 0 &&
-           layer >= kFirstStagedLayer && layer < kLayers;
+           chunk.half < 0 && layer >= kFirstStagedLayer && layer < kLayers;
 }
 
 std::size_t Forward::plan_input_bytes(const ForwardOptions& options) {
@@ -464,11 +511,20 @@ std::size_t Forward::device_bytes(const ModelView& model, const ForwardOptions& 
 
 Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
                  ExpertResidency& experts, const ForwardOptions& options, cudaStream_t stream,
-                 Dflash* drafter)
+                 Dflash* drafter
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                 ,
+                 ExpertHelper* helper
+#endif
+                 )
     : model_(model), drafter_(drafter), state_(state), feeder_(feeder),
       expert_table_(experts.expert_table()), host_table_(experts.host_table()),
-      fill_table_(experts.fill_table()), cache_(experts.cache()), options_(validated(options)),
-      stream_(stream),
+      fill_table_(experts.fill_table()), cache_(experts.cache()),
+      mirror_state_(experts.mirror_state()), options_(validated(options)), stream_(stream),
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+      local_bits_(experts.local_bits()), admission_bits_(experts.admission_bits()), helper_(helper),
+      helper_view_(helper ? helper->cuda_view() : ExpertHelperCudaView{}),
+#endif
       activations_(plan_activation_bytes(options_) + plan_verify_bytes(options_, state.lanes()) +
                    plan_staging_bytes(options_, state.lanes())),
       work_(plan_work_bytes(model, options_, state)),
@@ -492,6 +548,15 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     if (chunk_.input_blocks.front().token_ids.data != activations_.base()) {
         throw std::logic_error("qwen3_8_flash_next Forward: inputs must start the activations");
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Helper prefill replaces the streaming windows, and its link panels hold one sub-chunk.
+    if (helper_ &&
+        (options_.expert_window_bytes != 0 ||
+         static_cast<std::uint32_t>(options_.max_chunk_tokens) > helper_view_.prefill_tokens)) {
+        throw std::invalid_argument("qwen3_8_flash_next Forward: an expert helper streams no "
+                                    "windows and prefills at most its link capacity per chunk");
+    }
+#endif
     // The pinned frames hold trivially copyable values; start them in their default state.
     std::construct_at(static_cast<DecodeIngress*>(ingress_staging_.data()));
     std::construct_at(static_cast<SamplingEgress*>(egress_.data()));
@@ -500,6 +565,8 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
     if (options_.max_verify_width != 0) {
         verify_ingress_staging_.emplace(sizeof(VerifyIngress));
         verify_commit_staging_.emplace(sizeof(VerifyCommitIngress));
+        fold_stream_.emplace(StreamPriority::Lowest);
+        priority_stream_.emplace(StreamPriority::Highest);
         std::construct_at(static_cast<VerifyIngress*>(verify_ingress_staging_->data()));
         std::construct_at(static_cast<VerifyCommitIngress*>(verify_commit_staging_->data()));
     }
@@ -507,39 +574,204 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
         throw std::invalid_argument("Flash-Next drafter and feature-capture configuration differ");
     }
     if (options_.dflash_features == DflashExecution::Enabled) {
-        if (drafter_ == nullptr || !state_.has_dflash()) {
+        if (drafter_ == nullptr || !state_.has_dflash() ||
+            drafter_->chain_width() != options_.max_verify_width) {
             throw std::invalid_argument(
-                "Flash-Next speculative features require the native drafter");
+                "Flash-Next speculative features require the native drafter at the verify "
+                "chain capacity");
         }
         spec_ingress_staging_.emplace(sizeof(SpecIngress));
         spec_egress_staging_.emplace(sizeof(SpecEgress));
+        if (options_.capture_proposal_confidence) {
+            const auto elems = SpeculativeRows::kProposalCandidates *
+                               static_cast<std::size_t>(options_.max_verify_width - 1) *
+                               static_cast<std::size_t>(state_.lanes());
+            proposal_q_staging_.emplace(elems * sizeof(float));
+            // Establish the host array lifetime before captured DMA writes its active prefix.
+            ::new (proposal_q_staging_->data()) float[elems];
+        }
         std::construct_at(static_cast<SpecIngress*>(spec_ingress_staging_->data()));
         std::construct_at(static_cast<SpecEgress*>(spec_egress_staging_->data()));
         drafts_ready_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
+        draft_head_done_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
+        target_head_done_.emplace(cudaEventDisableTiming | cudaEventBlockingSync);
+        token_masks_ = std::make_unique<qwen3_6::TokenMaskExchange>(
+            verify_.token_masks, verify_.mask_sampling, verify_.mask_nodes, stream_);
         CUDA_CHECK(
             cudaMemsetAsync(verify_.spec_egress.data, 0, verify_.spec_egress.bytes(), stream_));
     }
     constexpr std::int32_t kOne = 1;
     CUDA_CHECK(cudaMemcpyAsync(chunk_.row_enabled.data, &kOne, sizeof(kOne), cudaMemcpyHostToDevice,
                                stream_));
+    CUDA_CHECK(
+        cudaMemsetAsync(chunk_.round_results.data, 0, chunk_.round_results.bytes(), stream_));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // The rounds' CUDA mailbox views stamp the round results block (RoundResults); graphs
+    // capture these views below.
+    for (auto& round : helper_view_.rounds) {
+        round.mailbox.cuda_times = &static_cast<RoundResults*>(chunk_.round_results.data)->stamps;
+    }
+#endif
+    CUDA_CHECK(cudaMemsetAsync(chunk_.decode_route_counts.data, 0,
+                               chunk_.decode_route_counts.bytes(), stream_));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    CUDA_CHECK(cudaMemsetAsync(chunk_.decode_mirror_counters.data, 0,
+                               chunk_.decode_mirror_counters.bytes(), stream_));
+#endif
     clear_expert_cache_counts();
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     // Capture reads no staging contents and needs no idle feeder (thread-local capture mode), so
     // it can run before any request.
-    if (options_.logits == LogitColumns::Last) { capture_decode_graphs(); }
-    if (drafter_ != nullptr) { capture_spec_graphs(); }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&graph_memory_.free_before_bytes, &total_bytes));
+        graph_memory_.free_after_bytes = graph_memory_.free_before_bytes;
+    }
+#endif
+    if (options_.logits == LogitColumns::Last) {
+        timed_startup_phase("decode-graph-capture", [&] { capture_decode_graphs(); });
+    }
+    if (drafter_ != nullptr) {
+        timed_startup_phase("speculative-graph-capture", [&] { capture_spec_graphs(); });
+    }
     feature_columns_ = 0;
+    // Bound last, once nothing in the constructor can throw: the destructor, which unbinds, runs
+    // only for a constructed Forward.
+    if (options_.max_verify_width != 0) { state_.bind_gdn_pending_bank(pending_records()); }
 }
 
 Forward::~Forward() {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) { helper_->cancel_and_drain(); }
+#endif
     // No enqueued work may outlive the buffers below; errors cannot propagate from here.
     static_cast<void>(cudaStreamSynchronize(stream_));
     static_cast<void>(cudaStreamSynchronize(fill_stream_.get()));
+    static_cast<void>(cudaStreamSynchronize(mask_stream_.get()));
+    if (fold_stream_) { static_cast<void>(cudaStreamSynchronize(fold_stream_->get())); }
+    if (priority_stream_) { static_cast<void>(cudaStreamSynchronize(priority_stream_->get())); }
+    // Pending GDN prefixes live in this Forward's bank. The Program destroys its State right
+    // after its Forward, so no state that still needed them survives.
+    state_.unbind_gdn_pending_bank();
+}
+
+cudaStream_t Forward::fork_priority_stream() {
+    if (!priority_stream_) { return stream_; }
+    CUDA_CHECK(cudaEventRecord(priority_fork_.get(), stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(priority_stream_->get(), priority_fork_.get(), 0));
+    return priority_stream_->get();
+}
+
+void Forward::join_priority_stream() {
+    if (!priority_stream_) { return; }
+    CUDA_CHECK(cudaEventRecord(priority_join_.get(), priority_stream_->get()));
+    CUDA_CHECK(cudaStreamWaitEvent(stream_, priority_join_.get(), 0));
 }
 
 void Forward::clear_expert_cache_counts() {
     CUDA_CHECK(cudaMemsetAsync(chunk_.expert_cache_counters.data, 0,
                                chunk_.expert_cache_counters.bytes(), stream_));
+    CUDA_CHECK(
+        cudaMemcpyAsync(diagnostic_decode_baseline_.data(), chunk_.decode_cache_counters.data,
+                        sizeof(diagnostic_decode_baseline_), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+ExpertRouteProfile Forward::expert_route_profile() {
+    require_resolved();
+    ExpertRouteProfile out;
+    out.decode_lookups.resize(static_cast<std::size_t>(kLayers) * ops::kMoeExperts);
+    std::array<std::uint64_t, 4> counters{};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Route-profile lookups describe global placement hotness. Helper-resident records are
+    // hits, not missing local cache lookups; cache diagnostics still describe only local work.
+    std::vector<std::uint64_t> hosts;
+    if (helper_) {
+        hosts.resize(out.decode_lookups.size());
+        CUDA_CHECK(cudaMemcpyAsync(hosts.data(), host_table_.data, host_table_.bytes(),
+                                   cudaMemcpyDeviceToHost, stream_));
+    }
+#endif
+    CUDA_CHECK(cudaMemcpyAsync(out.decode_lookups.data(), chunk_.decode_route_counts.data,
+                               chunk_.decode_route_counts.bytes(), cudaMemcpyDeviceToHost,
+                               stream_));
+    CUDA_CHECK(cudaMemcpyAsync(counters.data(), chunk_.decode_cache_counters.data, sizeof(counters),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (std::size_t codec = 0; codec < out.lookups.size(); ++codec) {
+        out.lookups[codec] = counters[2 * codec];
+        out.misses[codec]  = counters[2 * codec + 1];
+        out.miss_bytes +=
+            out.misses[codec] * static_cast<std::uint64_t>(ops::moe_expert_record_bytes(
+                                    static_cast<ops::MoeExpertCodec>(codec)));
+    }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        out.lookups = {};
+        for (std::size_t i = 0; i < hosts.size(); ++i) {
+            out.lookups[hosts[i] & 1U] += out.decode_lookups[i];
+        }
+    }
+#endif
+    out.rounds = decode_profile_rounds_;
+    return out;
+}
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+Forward::MirrorCounts Forward::expert_mirror_counts() {
+    std::array<std::uint64_t, 2> counts{};
+    CUDA_CHECK(cudaMemcpyAsync(counts.data(), chunk_.decode_mirror_counters.data, sizeof(counts),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return {.lookups = counts[0], .hits = counts[1]};
+}
+#endif
+
+void Forward::settle_round_sides(std::int32_t rows, std::int32_t width,
+                                 HelperRoundSplit split) noexcept {
+    const RoundShape shape{
+        .rows = rows, .width = width, .split = split == HelperRoundSplit::Halves};
+    // The round's admit counter deltas; enqueue_round_cache_counts' copy completed with the round,
+    // and settle_round_cache_counts advances the baseline afterwards.
+    const auto* counts = static_cast<const std::uint64_t*>(round_cache_counts_.data());
+    TailDemand tail;
+    for (std::size_t codec = 0; codec < tail.lookups.size(); ++codec) {
+        const auto lookups  = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Lookups);
+        const auto misses   = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Misses);
+        tail.lookups[codec] = counts[lookups] - previous_round_cache_counts_[lookups];
+        tail.misses[codec]  = counts[misses] - previous_round_cache_counts_[misses];
+    }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        const auto& stamps = static_cast<const RoundResults*>(round_cache_counts_.data())->stamps;
+        last_round_sides_ = helper_->round_sides(shape, stamps, tail, last_replay_ms_, round_ends_);
+        round_ends_       = last_round_sides_.ends;
+        return;
+    }
+#endif
+    last_round_sides_ = primary_round_sides(shape, tail, last_replay_ms_);
+}
+
+void Forward::enqueue_round_cache_counts() {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const std::size_t bytes = helper_ ? sizeof(RoundResults) : sizeof(RoundResults::cache_counters);
+#else
+    const std::size_t bytes = sizeof(RoundResults::cache_counters);
+#endif
+    CUDA_CHECK(cudaMemcpyAsync(round_cache_counts_.data(), chunk_.round_results.data, bytes,
+                               cudaMemcpyDeviceToHost, stream_));
+}
+
+void Forward::settle_round_cache_counts(std::int32_t rows) {
+    const auto* counts        = static_cast<const std::uint64_t*>(round_cache_counts_.data());
+    last_round_demand_misses_ = false;
+    settled_round_rows_       = rows;
+    for (std::size_t codec = 0; codec < ops::kMoeCacheCodecTags; ++codec) {
+        const auto miss = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Misses);
+        last_round_demand_misses_ |= counts[miss] != previous_round_cache_counts_[miss];
+    }
+    std::copy_n(counts, previous_round_cache_counts_.size(), previous_round_cache_counts_.begin());
 }
 
 ExpertCacheCounts Forward::expert_cache_counts() {
@@ -548,7 +780,13 @@ ExpertCacheCounts Forward::expert_cache_counts() {
         values{};
     CUDA_CHECK(cudaMemcpyAsync(values.data(), chunk_.expert_cache_counters.data, sizeof(values),
                                cudaMemcpyDeviceToHost, stream_));
+    std::array<std::uint64_t, 4> decode{};
+    CUDA_CHECK(cudaMemcpyAsync(decode.data(), chunk_.decode_cache_counters.data, sizeof(decode),
+                               cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (std::size_t i = 0; i < decode.size(); ++i) {
+        values[i] += static_cast<std::int64_t>(decode[i] - diagnostic_decode_baseline_[i]);
+    }
     ExpertCacheCounts counts;
     for (std::size_t codec = 0; codec < counts.lookups.size(); ++codec) {
         const std::size_t base = static_cast<std::size_t>(ops::kMoeCacheCounterKinds) * codec;
@@ -604,6 +842,9 @@ std::int32_t Forward::prefill_step(std::int32_t lane, std::span<const std::int32
         feeder_.cancel();
         feeder_.begin(lane, chunk, options_.max_chunk_tokens);
     }
+    // The GDN mixer advances the slot itself, so a deferred prefix must be in it first.
+    state_.settle_gdn(std::span<const std::int32_t>(&lane, 1), stream_);
+    state_.order_after_gdn_writes(stream_);
     run_super_chunk(lane, chunk, next, n == remaining.size() || tail == PrefillTail::Capture, sink,
                     observer, {});
     // The step's device work is complete on return, so its caller's wall clock measures it and a
@@ -644,6 +885,8 @@ std::vector<float> Forward::score(std::int32_t lane, std::span<const std::int32_
     }
     const auto span = static_cast<std::size_t>(options_.super_chunk_tokens);
     std::vector<float> out(inputs.size());
+    state_.settle_gdn(std::span<const std::int32_t>(&lane, 1), stream_);
+    state_.order_after_gdn_writes(stream_);
     feeder_.cancel();
     feeder_.begin(lane, inputs.first(std::min(span, inputs.size())), options_.max_chunk_tokens);
     for (std::size_t begin = 0; begin < inputs.size(); begin += span) {
@@ -710,6 +953,77 @@ Forward::SubChunk Forward::decode_batch(std::int32_t rows) const {
     };
 }
 
+HelperRoundSplit Forward::round_split([[maybe_unused]] std::int32_t rows,
+                                      [[maybe_unused]] std::int32_t width) const noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) { return helper_->round_split(rows, width); }
+#endif
+    return HelperRoundSplit::Whole;
+}
+
+std::vector<Forward::SubChunk> Forward::enqueue_round_chunks(const SubChunk& whole,
+                                                             HelperRoundSplit split) {
+    if (split == HelperRoundSplit::Whole) { return {whole}; }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_ == nullptr || whole.lane >= 0 ||
+        helper_->round_split(whole.rows, whole.width) != HelperRoundSplit::Halves) {
+        throw std::logic_error("qwen3_8_flash_next Forward: only a round the helper's policy "
+                               "pipelines runs in halves");
+    }
+    constexpr auto kI32     = sizeof(std::int32_t);
+    const std::int32_t rows = whole.rows, width = whole.width, round_tokens = whole.tokens();
+    const auto copy = [this](std::int32_t* destination, const Tensor& source, std::int32_t first,
+                             std::int32_t count) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            destination, static_cast<const std::int32_t*>(source.data) + first,
+            static_cast<std::size_t>(count) * kI32, cudaMemcpyDeviceToDevice, stream_));
+    };
+    std::vector<SubChunk> halves;
+    const std::int32_t first_rows = helper_first_half_rows(rows);
+    for (std::int32_t h = 0; h < 2; ++h) {
+        const ExpertRoundPanels& panels = helper_view_.rounds[static_cast<std::size_t>(h)];
+        const std::int32_t row_offset   = h == 0 ? 0 : first_rows;
+        const std::int32_t half_rows    = h == 0 ? first_rows : rows - first_rows;
+        const std::int32_t offset       = row_offset * width;
+        const std::int32_t tokens       = half_rows * width;
+        copy(panels.lanes, whole.lanes, row_offset, half_rows);
+        copy(panels.slots, whole.slots, offset, tokens);
+        // [W,3,B] is row-major over B: a row range is contiguous.
+        copy(panels.qsa_positions, whole.qsa_positions, kMropeAxes * offset, kMropeAxes * tokens);
+        // Axis-major [T,3]: each axis's column range moves to the half's own axis-major [T_h,3].
+        CUDA_CHECK(cudaMemcpy2DAsync(
+            panels.rope_positions, static_cast<std::size_t>(tokens) * kI32,
+            static_cast<const std::int32_t*>(whole.rope_positions.data) + offset,
+            static_cast<std::size_t>(round_tokens) * kI32, static_cast<std::size_t>(tokens) * kI32,
+            kMropeAxes, cudaMemcpyDeviceToDevice, stream_));
+        SubChunk half   = whole;
+        half.index      = h;
+        half.offset     = offset;
+        half.rows       = half_rows;
+        half.half       = h;
+        half.row_offset = row_offset;
+        half.round_rows = rows;
+        // The round embeds its tokens once, before the layer loop; a half reads none.
+        half.token_ids      = Tensor{};
+        half.rope_positions = Tensor(panels.rope_positions, DType::I32, {tokens, kMropeAxes});
+        half.slots          = Tensor(panels.slots, DType::I32, {width, half_rows});
+        half.qsa_positions =
+            Tensor(panels.qsa_positions, DType::I32, {width, kMropeAxes, half_rows});
+        half.lanes = Tensor(panels.lanes, DType::I32, {half_rows});
+        if (whole.state_mode == StateMode::Record) {
+            copy(panels.valid_columns, whole.valid_columns, row_offset, half_rows);
+            copy(panels.ple_snapshot_slots, whole.ple_snapshot_slots, row_offset, half_rows);
+            half.valid_columns      = Tensor(panels.valid_columns, DType::I32, {half_rows});
+            half.ple_snapshot_slots = Tensor(panels.ple_snapshot_slots, DType::I32, {half_rows});
+        }
+        halves.push_back(half);
+    }
+    return halves;
+#else
+    throw std::logic_error("qwen3_8_flash_next Forward: a pipelined round needs an expert helper");
+#endif
+}
+
 void Forward::write_inputs(std::span<const SubChunk> chunks, std::span<const std::int32_t> tokens) {
     auto* host        = static_cast<std::byte*>(input_staging_.data());
     const auto* base  = static_cast<const std::byte*>(activations_.base());
@@ -747,6 +1061,38 @@ void Forward::run_super_chunk(std::int32_t lane, std::span<const std::int32_t> t
                               std::span<const std::int32_t> next_tokens, bool final_super_chunk,
                               const LogitsSink& sink, const ForwardObserver* observer,
                               std::span<const std::int32_t> score_targets) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        // One helper request per layer and sub-chunk. The sink, the observer and the lane's state
+        // advance run before the round is joined: on a failed round they see provisional data
+        // and the helper is poisoned, so no result is licensed. The round ends (both runtimes
+        // joined, any failure thrown) before the super-chunk's results are used, so a failed round
+        // never licenses them.
+        const auto sub_chunk_count =
+            (static_cast<std::int32_t>(tokens.size()) + options_.max_chunk_tokens - 1) /
+            options_.max_chunk_tokens;
+        try {
+            static_cast<void>(helper_->begin_prefill_round(
+                static_cast<std::uint32_t>(kLayers * sub_chunk_count)));
+            enqueue_super_chunk(lane, tokens, next_tokens, final_super_chunk, sink, observer,
+                                score_targets);
+            helper_->seal_prefill_round();
+            helper_->finish_round();
+        } catch (...) {
+            drain_helper_round();
+            throw;
+        }
+        return;
+    }
+#endif
+    enqueue_super_chunk(lane, tokens, next_tokens, final_super_chunk, sink, observer,
+                        score_targets);
+}
+
+void Forward::enqueue_super_chunk(std::int32_t lane, std::span<const std::int32_t> tokens,
+                                  std::span<const std::int32_t> next_tokens, bool final_super_chunk,
+                                  const LogitsSink& sink, const ForwardObserver* observer,
+                                  std::span<const std::int32_t> score_targets) {
     const auto t                       = static_cast<std::int32_t>(tokens.size());
     const std::int32_t first_position  = state_.committed(lane);
     const std::vector<SubChunk> chunks = sub_chunks(lane, t, first_position);
@@ -815,6 +1161,11 @@ Tensor Forward::residual_columns(const SubChunk& chunk) const {
                   DType::BF16, {kHidden, ops::kHyperConnectionStreams, chunk.tokens()});
 }
 
+Tensor Forward::block_input_columns(const SubChunk& chunk) const {
+    // B's mixer must not overwrite A's MoE input before the joint local expert call.
+    return chunk_.block_input.slice(1, chunk.half >= 0 ? chunk.offset : 0, chunk.tokens());
+}
+
 void Forward::enqueue_layers(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                              std::span<const std::int32_t> next_tokens,
                              const ForwardObserver* observer) {
@@ -857,51 +1208,115 @@ void Forward::enqueue_layer_loop(std::span<const SubChunk> chunks, bool streamed
                                  std::span<const std::int32_t> next_tokens,
                                  const ForwardObserver* observer, std::int32_t first_layer,
                                  std::int32_t past_layer) {
-    // Staging keeps one span and one stage column per layer parity, so a staged round is one batch.
+    const bool pipelined = chunks.size() == 2 && chunks.front().half == 0;
+    // Staging keeps one span and one stage column per layer parity, so a staged round is one batch;
+    // a pipelined round's halves stage nothing (stages).
     if (options_.expert_staging == ExpertStaging::Enabled && chunks.size() > 1 &&
-        chunks.front().lane < 0) {
+        chunks.front().lane < 0 && !pipelined) {
         throw std::logic_error("qwen3_8_flash_next Forward: a round runs as one batch");
     }
-    for (std::int32_t layer = first_layer; layer < past_layer; ++layer) {
+    if (pipelined && (observer != nullptr || streamed)) {
+        throw std::logic_error("qwen3_8_flash_next Forward: a pipelined round takes no observer "
+                               "and streams no windows");
+    }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // A helper prefill sub-chunk's MoE completes after the next sub-chunk's mixer and local
+    // experts, so its helper round trip overlaps them; only the layer's last sub-chunk waits.
+    const bool helper_prefill = helper_ != nullptr && chunks.front().lane >= 0;
+#else
+    constexpr bool helper_prefill = false;
+#endif
+    // What follows a completed MoE: feature capture and the observer's layer tap read the residual.
+    const auto completed = [&](std::int32_t layer, const SubChunk& chunk) {
+        capture_features(layer, chunk);
+        if (observer != nullptr && observer->after_layer) {
+            observer->after_layer(layer, residual_columns(chunk), chunk.first_position);
+        }
+    };
+    // One chunk's layer through its MoE: PLE at kPleLayer, the mixer and its injection, then the
+    // MoE (whose helper join a pipelined half or a helper prefill sub-chunk defers).
+    const auto run_layer = [&](std::int32_t layer, const SubChunk& chunk) {
         const LayerWeights& weights = model_.layers.at(static_cast<std::size_t>(layer));
-        for (const SubChunk& chunk : chunks) {
-            const std::int32_t t = chunk.tokens();
-            if (layer == kPleLayer) {
-                if (rows == RowSource::Feeder) {
-                    // Blocks the host until this part is gathered; the device meanwhile runs the
-                    // layers already enqueued (layer 0 and earlier sub-chunks of layer 1).
-                    Tensor part(static_cast<std::byte*>(chunk_.ple_rows.data) +
-                                    static_cast<std::size_t>(chunk.offset) * ops::kPleRowsPerToken *
-                                        ops::kPleInt8RowBytes,
-                                DType::U8, {ops::kPleInt8RowBytes, ops::kPleRowsPerToken, t});
-                    feeder_.upload(part, chunk.index, stream_);
-                    if (&chunk == &chunks.back() && !next_tokens.empty()) {
-                        feeder_.begin(chunk.lane, next_tokens, options_.max_chunk_tokens);
-                    }
+        const std::int32_t t        = chunk.tokens();
+        if (layer == kPleLayer) {
+            if (rows == RowSource::Feeder) {
+                // Blocks the host until this part is gathered; the device meanwhile runs the
+                // layers already enqueued (layer 0 and earlier sub-chunks of layer 1).
+                Tensor part(static_cast<std::byte*>(chunk_.ple_rows.data) +
+                                static_cast<std::size_t>(chunk.offset) * ops::kPleRowsPerToken *
+                                    ops::kPleInt8RowBytes,
+                            DType::U8, {ops::kPleInt8RowBytes, ops::kPleRowsPerToken, t});
+                feeder_.upload(part, chunk.index, stream_);
+                if (&chunk == &chunks.back() && !next_tokens.empty()) {
+                    feeder_.begin(chunk.lane, next_tokens, options_.max_chunk_tokens);
                 }
-                ple(chunk);
             }
-            Tensor residual    = residual_columns(chunk);
-            Tensor block_input = columns(chunk_.block_input, kHidden, t);
-            Tensor write_scale = columns(chunk_.write_scale, ops::kHyperConnectionStreams, t);
-            ops::hyper_connection_read(residual, weights.mixer_connection, block_input, write_scale,
-                                       work_, stream_);
-            if (is_qsa_layer(layer)) {
-                qsa_mixer(layer, chunk);
-            } else {
-                gdn_mixer(layer, chunk);
-            }
-            const Tensor block_output = columns(chunk_.block_output, kHidden, t);
-            if (observer != nullptr && observer->after_mixer) {
-                observer->after_mixer(layer, block_input, block_output, chunk.first_position);
-            }
-            ops::hyper_connection_inject(residual, block_output, write_scale, residual, stream_);
-            moe(layer, chunk, streamed, &chunk == &chunks.back(), observer);
-            capture_features(layer, chunk);
-            if (observer != nullptr && observer->after_layer) {
-                observer->after_layer(layer, residual, chunk.first_position);
+            ple(chunk);
+        }
+        Tensor residual    = residual_columns(chunk);
+        Tensor block_input = block_input_columns(chunk);
+        Tensor write_scale = columns(chunk_.write_scale, ops::kHyperConnectionStreams, t);
+        ops::hyper_connection_read(residual, weights.mixer_connection, block_input, write_scale,
+                                   work_, stream_);
+        if (is_qsa_layer(layer)) {
+            qsa_mixer(layer, chunk);
+        } else {
+            gdn_mixer(layer, chunk);
+        }
+        const Tensor block_output = columns(chunk_.block_output, kHidden, t);
+        if (observer != nullptr && observer->after_mixer) {
+            observer->after_mixer(layer, block_input, block_output, chunk.first_position);
+        }
+        ops::hyper_connection_inject(residual, block_output, write_scale, residual, stream_);
+        const auto request =
+            static_cast<std::uint32_t>(static_cast<std::size_t>(layer) * chunks.size() +
+                                       static_cast<std::size_t>(chunk.index));
+        moe(layer, chunk, streamed, &chunk == &chunks.back(), observer, request);
+    };
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pipelined) {
+        for (std::int32_t layer = first_layer; layer < past_layer; ++layer) {
+            for (const SubChunk& chunk : chunks) {
+                if (layer > first_layer) {
+                    moe_join_round(layer - 1, chunk);
+                    completed(layer - 1, chunk);
+                }
+                run_layer(layer, chunk);
             }
         }
+        for (const SubChunk& chunk : chunks) {
+            moe_join_round(past_layer - 1, chunk);
+            completed(past_layer - 1, chunk);
+        }
+        return;
+    }
+#endif
+    for (std::int32_t layer = first_layer; layer < past_layer; ++layer) {
+        for (const SubChunk& chunk : chunks) {
+            run_layer(layer, chunk);
+            if (!helper_prefill) {
+                completed(layer, chunk);
+            } else if (chunk.index > 0) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                const SubChunk& previous = chunks[static_cast<std::size_t>(chunk.index) - 1];
+                moe_join_prefill(
+                    layer, previous,
+                    static_cast<std::uint32_t>(static_cast<std::size_t>(layer) * chunks.size() +
+                                               static_cast<std::size_t>(previous.index)));
+                completed(layer, previous);
+#endif
+            }
+        }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_prefill) {
+            const SubChunk& last = chunks.back();
+            moe_join_prefill(
+                layer, last,
+                static_cast<std::uint32_t>(static_cast<std::size_t>(layer) * chunks.size() +
+                                           static_cast<std::size_t>(last.index)));
+            completed(layer, last);
+        }
+#endif
     }
 }
 
@@ -961,12 +1376,12 @@ void Forward::enqueue_decode_a(std::int32_t rows, const ForwardObserver* observe
     feature_columns_ = rows;
     CUDA_CHECK(cudaMemcpyAsync(chunk_.ingress.data, ingress_staging_.data(), sizeof(DecodeIngress),
                                cudaMemcpyHostToDevice, stream_));
-    const std::array batch{decode_batch(rows)};
-    const SubChunk& chunk = batch.front();
-    Tensor embedded       = columns(chunk_.block_input, kHidden, rows);
+    const SubChunk chunk = decode_batch(rows);
+    Tensor embedded      = columns(chunk_.block_input, kHidden, rows);
     ops::embedding(chunk.token_ids, model_.embedding, embedded, stream_);
     Tensor residual = residual_columns(chunk);
     ops::hyper_connection_broadcast(embedded, residual, stream_);
+    const std::vector<SubChunk> batch = enqueue_round_chunks(chunk, round_split(rows, 1));
     enqueue_layer_loop(batch, false, RowSource::Resident, {}, observer, 0, kPleLayer);
 }
 
@@ -975,10 +1390,47 @@ void Forward::enqueue_decode_b(std::int32_t rows, const ForwardObserver* observe
                                static_cast<std::size_t>(rows) * ops::kPleRowsPerToken *
                                    ops::kPleInt8RowBytes,
                                cudaMemcpyHostToDevice, stream_));
-    const std::array<SubChunk, 1> batch{decode_batch(rows)};
+    const std::vector<SubChunk> batch =
+        enqueue_round_chunks(decode_batch(rows), round_split(rows, 1));
     enqueue_layer_loop(batch, false, RowSource::Resident, {}, observer, kPleLayer, kLayers);
     head(0, rows);
     enqueue_sampling(rows, ops::kSamplePurposeDecode);
+}
+
+void Forward::capture_graph(DecodeGraphDefinition& definition, DecodeGraphExecutable& executable,
+                            const std::function<void()>& enqueue, cudaStream_t replay_stream) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) {
+        const auto context = [this] {
+            return "Flash-Next helper: CUDA Graph startup at " + std::to_string(state_.lanes()) +
+                   " lanes, verify width " + std::to_string(options_.max_verify_width) + ", " +
+                   std::to_string(graph_memory_.count) + " graphs uploaded, " +
+                   std::to_string(graph_memory_.free_after_bytes) + " free primary bytes";
+        };
+        try {
+            if (graph_memory_.free_after_bytes <= kHelperCudaHeadroomBytes) {
+                throw StartupMemoryError(context() + ": insufficient CUDA runtime headroom");
+            }
+            definition.capture(stream_, enqueue);
+            executable.instantiate(definition);
+            executable.upload(replay_stream);
+            // Upload may allocate asynchronously. Settle it before measuring or admitting the
+            // next graph, so a memory failure is attributed to startup, not the first request.
+            const auto status = cudaStreamSynchronize(replay_stream);
+            if (status != cudaSuccess) { throw CudaGraphError("CUDA Graph upload sync", status); }
+            ++graph_memory_.count;
+            std::size_t total_bytes = 0;
+            CUDA_CHECK(cudaMemGetInfo(&graph_memory_.free_after_bytes, &total_bytes));
+        } catch (const CudaGraphError& error) {
+            if (error.status() != cudaErrorMemoryAllocation) { throw; }
+            throw StartupMemoryError(context() + ": " + error.what());
+        }
+        return;
+    }
+#endif
+    definition.capture(stream_, enqueue);
+    executable.instantiate(definition);
+    executable.upload(replay_stream);
 }
 
 void Forward::capture_decode_graphs() {
@@ -991,14 +1443,12 @@ void Forward::capture_decode_graphs() {
     decode_b_graphs_.resize(batches);
     for (std::size_t b = 0; b < batches; ++b) {
         const auto rows = static_cast<std::int32_t>(b + 1);
-        decode_a_definitions_[b].capture(stream_,
-                                         [this, rows] { enqueue_decode_a(rows, nullptr); });
-        decode_b_definitions_[b].capture(stream_,
-                                         [this, rows] { enqueue_decode_b(rows, nullptr); });
-        decode_a_graphs_[b].instantiate(decode_a_definitions_[b]);
-        decode_b_graphs_[b].instantiate(decode_b_definitions_[b]);
-        decode_a_graphs_[b].upload(stream_);
-        decode_b_graphs_[b].upload(stream_);
+        capture_graph(
+            decode_a_definitions_[b], decode_a_graphs_[b],
+            [this, rows] { enqueue_decode_a(rows, nullptr); }, stream_);
+        capture_graph(
+            decode_b_definitions_[b], decode_b_graphs_[b],
+            [this, rows] { enqueue_decode_b(rows, nullptr); }, stream_);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
@@ -1056,7 +1506,13 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
     const auto batch = static_cast<std::int32_t>(rows);
     feature_offset_  = 0;
     feature_columns_ = batch;
+    // Decode snapshots read and rewrite the slots, so deferred prefixes are folded first.
+    state_.settle_gdn(lanes, stream_);
+    state_.order_after_gdn_writes(stream_);
     try {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_) { static_cast<void>(helper_->begin_round(batch, 1, round_split(batch, 1))); }
+#endif
         CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
         if (execution == DecodeExecution::Graph) {
             decode_a_graphs_[rows - 1].launch(stream_);
@@ -1075,6 +1531,8 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
         } else {
             enqueue_decode_b(batch, observer);
         }
+        // The row cache's recency replay runs while the second half executes.
+        feeder_.settle();
         for (std::size_t row = 0; row < rows; ++row) {
             const Tensor tail = state_.tail_logits(lanes[row]);
             const auto* source =
@@ -1082,16 +1540,30 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
             CUDA_CHECK(cudaMemcpyAsync(tail.data, source, tail.bytes(), cudaMemcpyDeviceToDevice,
                                        stream_));
         }
+        enqueue_round_cache_counts();
         CUDA_CHECK(cudaEventRecord(replay_stop_.get(), stream_));
         CUDA_CHECK(cudaEventSynchronize(replay_stop_.get()));
         CUDA_CHECK(cudaEventElapsedTime(&last_replay_ms_, replay_start_.get(), replay_stop_.get()));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_) { helper_->finish_round(); }
+#endif
     } catch (...) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_) {
+            drain_helper_round();
+            throw;
+        }
+#endif
         // A failed row read can follow layer zero's launch; drain its ingress and workspace
         // readers before a caller closes or reuses the lane and pinned frames.
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         CUDA_CHECK(cudaStreamSynchronize(fill_stream_.get()));
         throw;
     }
+    // Timing reads the admit-counter deltas, so it settles before their baseline advances.
+    settle_round_sides(batch, 1, round_split(batch, 1));
+    settle_round_cache_counts(batch);
+    ++decode_profile_rounds_;
     for (const std::int32_t lane : lanes) { state_.advance(lane, 1); }
     return sampled_rows(batch);
 }
@@ -1139,7 +1611,7 @@ void Forward::gdn_mixer(std::int32_t layer, const SubChunk& chunk) {
         s.value = columns(chunk_.decode_gdn_value, kGdnValueDim, tokens);
         s.z = Tensor(chunk_.decode_gdn_z.data, DType::BF16, {kGdnHeadDim, kGdnValueHeads, tokens});
     }
-    const Tensor x = columns(chunk_.block_input, kHidden, tokens);
+    const Tensor x = block_input_columns(chunk);
     Tensor z       = s.z.view({kGdnValueDim, tokens});
 
     if (chunk.lane >= 0) {
@@ -1150,12 +1622,14 @@ void Forward::gdn_mixer(std::int32_t layer, const SubChunk& chunk) {
         ops::causal_conv1d_silu_split(s.qkv, weights.convolution, convolution_state, s.query, s.key,
                                       s.value, stream_);
     } else if (chunk.state_mode == StateMode::Record) {
-        // Every verify width, including a K0 root (W=1), reads the canonical pool and leaves it
-        // untouched; the records carry the round to the commit fold. At W=1 the record route runs
-        // the width-one snapshot's projection and convolution, so a K0 root matches decode.
+        // Every verify width, including a K0 root (W=1), reads the canonical convolution pool and
+        // leaves it untouched; the records carry the round to the commit. The recurrence below
+        // first folds each lane's deferred prefix, the only state the round writes. At W=1 the
+        // record route runs the width-one snapshot's projection and convolution, so a K0 root
+        // matches decode.
         const auto width   = chunk.width;
         const auto rows    = chunk.rows;
-        const auto record  = verify_records(width).layer(index, rows);
+        const auto record  = verify_records(width).layer(index, chunk.row_offset, rows);
         Tensor convolution = record.conv;
         Tensor query       = s.query.view({kGdnKeyDim, width, rows});
         Tensor key         = s.key.view({kGdnKeyDim, width, rows});
@@ -1194,18 +1668,29 @@ void Forward::gdn_mixer(std::int32_t layer, const SubChunk& chunk) {
     } else if (chunk.state_mode == StateMode::Record) {
         const auto width  = chunk.width;
         const auto rows   = chunk.rows;
-        const auto record = verify_records(width).layer(index, rows);
+        const auto record = verify_records(width).layer(index, chunk.row_offset, rows);
         Tensor keys       = record.key;
         Tensor values     = record.value;
         Tensor gates      = record.gate;
         Tensor core       = s.core.view({kGdnHeadDim, kGdnValueHeads, width, rows});
-        ops::gated_delta_net_replay_record(s.query.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
-                                           s.key.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
-                                           s.value.view({kGdnHeadDim, kGdnValueHeads, width, rows}),
-                                           s.decay.view({kGdnValueHeads, width, rows}),
-                                           s.beta.view({kGdnValueHeads, width, rows}), kGdnScale,
-                                           state_.gdn_recurrent_pool(index), chunk.valid_columns,
-                                           chunk.lanes, keys, values, gates, core, stream_);
+        Tensor recurrent  = state_.gdn_recurrent_pool(index);
+        // Each row first folds its lane's deferred prefix into the slot (prepare_verify wrote the
+        // descriptors), then records the round from the folded state.
+        const ops::GdnPendingFold pending{
+            .records = pending_records(),
+            .layer   = index,
+            .rows =
+                at(verify_.ingress,
+                   offsetof(VerifyIngress, pending) +
+                       static_cast<std::size_t>(chunk.row_offset) * sizeof(ops::GdnPendingFoldRow),
+                   DType::I32, {4, rows})};
+        ops::gated_delta_net_replay_record_pending(
+            s.query.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
+            s.key.view({kGdnHeadDim, kGdnKeyHeads, width, rows}),
+            s.value.view({kGdnHeadDim, kGdnValueHeads, width, rows}),
+            s.decay.view({kGdnValueHeads, width, rows}), s.beta.view({kGdnValueHeads, width, rows}),
+            kGdnScale, recurrent, chunk.valid_columns, chunk.lanes, keys, values, gates, core,
+            pending, stream_);
     } else {
         const Tensor query = s.query.view({kGdnHeadDim, kGdnKeyHeads, 1, tokens});
         const Tensor key   = s.key.view({kGdnHeadDim, kGdnKeyHeads, 1, tokens});
@@ -1236,7 +1721,7 @@ void Forward::qsa_mixer(std::int32_t layer, const SubChunk& chunk) {
     ops::QsaPagedState& state      = state_.qsa(index);
     auto scope                     = work_.scope();
     QsaScratch s   = allocate_qsa(work_, tokens, selected_slots(options_.select_budget));
-    const Tensor x = columns(chunk_.block_input, kHidden, tokens);
+    const Tensor x = block_input_columns(chunk);
 
     ops::attn_input_proj(x, weights.query_key_gate_value, s.query, s.gate, s.key, s.value, stream_);
     const Tensor query = s.query.view({ops::kQsaHeadDim, ops::kQsaQueryHeads, tokens});
@@ -1329,12 +1814,29 @@ void Forward::enqueue_window(std::int32_t layer, std::int32_t buffer) {
 }
 
 void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool last,
-                  const ForwardObserver* observer) {
+                  const ForwardObserver* observer, [[maybe_unused]] std::uint32_t request) {
     const std::int32_t tokens   = chunk.tokens();
     const LayerWeights& weights = model_.layers.at(static_cast<std::size_t>(layer));
     Tensor residual             = residual_columns(chunk);
-    Tensor x                    = columns(chunk_.block_input, kHidden, tokens);
-    Tensor write_scale          = columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
+    Tensor x                    = block_input_columns(chunk);
+    // Prefill sub-chunks run the routed experts under the configured profile; rounds are A16.
+    const ops::MoeActivationProfile profile =
+        chunk.lane >= 0 ? options_.prefill_activation : ops::MoeActivationProfile::A16;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const bool helper_prefill = helper_ != nullptr && chunk.lane >= 0;
+    // The deferred join of a helper prefill sub-chunk reads its write scale after the next
+    // sub-chunk has overwritten the shared one, so each ring entry keeps its own; likewise each
+    // half of a pipelined round, whose join follows the other half's mixer.
+    Tensor write_scale =
+        helper_prefill ? Tensor(helper_view_.prefill_write_scale[request % kExpertPrefillRing],
+                                DType::FP32, {ops::kHyperConnectionStreams, tokens})
+        : chunk.half >= 0
+            ? Tensor(helper_view_.rounds[static_cast<std::size_t>(chunk.half)].write_scale,
+                     DType::FP32, {ops::kHyperConnectionStreams, tokens})
+            : columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
+#else
+    Tensor write_scale = columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
+#endif
     ops::hyper_connection_read(residual, weights.moe_connection, x, write_scale, work_, stream_);
     // Verify packs t = row * width + column, with at least the root valid in every row.
     // Route padding from the last valid logits so it adds no experts to admit or staging.
@@ -1362,12 +1864,29 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
 
     auto scope   = work_.scope();
     MoeScratch s = allocate_moe(work_, tokens);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Write aligned route slices in place. Keep aligned scratch for any unaligned slice.
+    const auto offset = static_cast<std::size_t>(chunk.offset);
+    if (chunk.half >= 0) {
+        if ((offset * ops::kMoeTopK * sizeof(float)) % 16 == 0) {
+            s.expert_ids    = Tensor(helper_view_.round_ids + offset * ops::kMoeTopK, DType::I32,
+                                     {ops::kMoeTopK, tokens});
+            s.route_weights = Tensor(helper_view_.round_weights + offset * ops::kMoeTopK,
+                                     DType::FP32, {ops::kMoeTopK, tokens});
+        }
+        if ((offset * sizeof(float)) % 16 == 0) {
+            s.shared_scale =
+                Tensor(helper_view_.round_shared_scale + offset, DType::FP32, {tokens});
+        }
+    }
+#endif
     ops::bf16_projection(x, weights.moe_control, s.control, stream_);
     ops::moe_route(s.control, s.expert_ids, s.route_weights, s.shared_scale, valid_columns,
                    route_width, stream_);
     if (options_.trace_verify_routes && chunk.state_mode == StateMode::Record) {
         auto* destination = static_cast<std::byte*>(verify_.expert_routes.data) +
-                            static_cast<std::size_t>(layer) * verify_.expert_routes.nb[2];
+                            static_cast<std::size_t>(layer) * verify_.expert_routes.nb[2] +
+                            static_cast<std::size_t>(chunk.offset) * verify_.expert_routes.nb[1];
         CUDA_CHECK(cudaMemcpyAsync(destination, s.expert_ids.data, s.expert_ids.bytes(),
                                    cudaMemcpyDeviceToDevice, stream_));
     }
@@ -1386,8 +1905,8 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
             .slots = chunk_.window_columns.slice(1, layer % 2, 1).view({ops::kMoeExperts}),
             .ready = window_ready_[b].get()};
         Tensor y = columns(chunk_.block_output, kHidden, tokens);
-        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, y, work_, stream_,
-                         &deferral);
+        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, profile, y, work_,
+                         stream_, &deferral);
         if (last && layer + 2 < kLayers) {
             CUDA_CHECK(cudaEventRecord(window_free_[b].get(), stream_));
             CUDA_CHECK(cudaStreamWaitEvent(fill_stream_.get(), window_free_[b].get(), 0));
@@ -1408,28 +1927,158 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     // (the class comment) admits once its stage has read the tables, fills its admitted misses from
     // the stage's source column, and reads its staged records through the deferral; the round
     // stages the next layer around this one's MoE.
-    if (staged) { CUDA_CHECK(cudaStreamWaitEvent(stream_, stage_planned_.get(), 0)); }
-    const ops::MoeCacheAdmission admission = chunk.rows >= 2
-                                                 ? ops::MoeCacheAdmission::FrequencyFilter
-                                                 : ops::MoeCacheAdmission::EveryMiss;
-    ops::moe_expert_cache_admit(s.expert_ids, expert_table_, host_table_, fill_table_, cache_,
-                                layer, admission, stream_, &chunk_.expert_cache_counters);
-    CUDA_CHECK(cudaEventRecord(admitted_.get(), stream_));
-    CUDA_CHECK(cudaStreamWaitEvent(fs, admitted_.get(), 0));
-    if (staged) {
-        ops::moe_expert_cache_fill(staging_.source.view({ops::kMoeExperts, 1}),
-                                   fill_table_.slice(1, layer, 1), 0, fs);
-    } else {
-        ops::moe_expert_cache_fill(host_table_, fill_table_, layer, fs);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const Tensor eligible =
+        helper_ ? local_bits_.slice(1, layer, 1).view({ops::kMoeExpertMaskWords}) : Tensor{};
+    // Admission covers only the F3 records of T: P is pinned (outside this domain and the CLOCK
+    // ranges of cache_, ExpertResidency) and H is remote. The F3 records of H may be resident as
+    // mirrors, which refill places: every admit protects the slots of the mirrors it routes, and
+    // decode/verification rounds count their lookups for refill's ranking (ExpertResidency,
+    // "Mirrors").
+    const Tensor admit_eligible =
+        helper_ ? admission_bits_.slice(1, layer, 1).view({ops::kMoeExpertMaskWords}) : Tensor{};
+    const bool helper_round = helper_ && chunk.lane < 0;
+    // An unsplit round uses the primary ring's panels; a pipelined half its own ring's.
+    const ExpertRoundPanels& panels =
+        helper_view_.rounds[static_cast<std::size_t>(std::max(chunk.half, 0))];
+    // Mirrors exist only with a helper whose bank has F3 records. Their device activity keeps the
+    // mirror steps of admit and partition off while no slot holds one and placement is closed.
+    const bool mirrored = helper_ && mirror_state_.domain.data != nullptr;
+    const ops::MoeCacheMirrors mirrors{
+        .state    = mirror_state_,
+        .lookups  = helper_round ? ops::MoeMirrorLookups::Counted : ops::MoeMirrorLookups::Ignored,
+        .counters = helper_round ? chunk_.decode_mirror_counters : Tensor{},
+        // The second half admits the whole round, so splitting must not change its weight.
+        .primary_weight = flex_tail_weight(!helper_round     ? 1
+                                           : chunk.half >= 0 ? chunk.round_rows
+                                                             : chunk.rows)};
+    // The packet's local set, P union T union the resident mirrors when the round's class runs
+    // mirrored routes on the primary (P union T when it runs them on the helper), which the
+    // partition derives from the tables and the side table and the local partial then uses;
+    // prefill runs the static split.
+    Tensor routed_local(panels.routed_local, DType::I32, {ops::kMoeExpertMaskWords});
+    if (helper_prefill) {
+        // Every token of the sub-chunk goes to the helper with its helper-owned routes (nearly
+        // every token has one), in the form the profile fixes: BF16 activations, or E4M3 codes
+        // and FP32 row scales quantized once here.
+        Tensor helper_ids(helper_view_.prefill_ids, DType::I32, {ops::kMoeTopK, tokens});
+        Tensor helper_weights(helper_view_.prefill_weights, DType::FP32, {ops::kMoeTopK, tokens});
+        ops::moe_expert_prefill_routes(s.expert_ids, s.route_weights, eligible, helper_ids,
+                                       helper_weights, stream_);
+        const bool a8 = profile == ops::MoeActivationProfile::A8;
+        const ExpertPrefillShape shape{.request              = request,
+                                       .layer                = static_cast<std::uint32_t>(layer),
+                                       .tokens               = static_cast<std::uint32_t>(tokens),
+                                       .activation_row_bytes = a8 ? kHidden * std::size_t{1}
+                                                                  : kHidden * sizeof(std::uint16_t),
+                                       .row_scales           = a8};
+        if (a8) {
+            Tensor codes(helper_view_.prefill_codes, DType::FP8_E4M3FN, {kHidden, tokens});
+            Tensor scales(helper_view_.prefill_scales, DType::FP32, {tokens});
+            ops::moe_activation_quantize(x, codes, scales, stream_);
+            helper_->submit_prefill(shape, codes.data, scales.data, helper_ids.data,
+                                    helper_weights.data);
+        } else {
+            helper_->submit_prefill(shape, x.data, nullptr, helper_ids.data, helper_weights.data);
+        }
     }
-    CUDA_CHECK(cudaEventRecord(filled_.get(), fs));
+    if (helper_round) {
+        Tensor map(panels.compact_map, DType::I32, {tokens});
+        Tensor count(panels.compact_count, DType::I32, {1});
+        Tensor compact_x(panels.compact_x, DType::BF16, {kHidden, tokens});
+        Tensor compact_ids(panels.compact_ids, DType::I32, {ops::kMoeTopK, tokens});
+        Tensor compact_weights(panels.compact_weights, DType::FP32, {ops::kMoeTopK, tokens});
+        // Both halves of a pipelined round read the layer's tables before its one admission (the
+        // first half admits nothing) and the side word of the round's class (rows of the whole
+        // round, so both halves read one word), so each half's local set is the one the unsplit
+        // round's partition would give its routes and the combined local call keeps one mask. The
+        // class, hence the word's address, is fixed when the round's graph is captured.
+        const HelperRoundSplit split =
+            chunk.half >= 0 ? HelperRoundSplit::Halves : HelperRoundSplit::Whole;
+        const std::int32_t side_class = expert_side_class(
+            split == HelperRoundSplit::Halves ? chunk.round_rows : chunk.rows, chunk.width, split);
+        const ops::MoePartitionMirrors residency{
+            .expert_ptr = expert_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
+            .host_ptr   = host_table_.slice(1, layer, 1).view({ops::kMoeExperts}),
+            .activity   = mirror_state_.activity,
+            .side       = Tensor(const_cast<std::int32_t*>(helper_view_.mirror_sides) + side_class,
+                                 DType::I32, {1})};
+        ops::moe_expert_partition(x, s.expert_ids, s.route_weights, eligible,
+                                  mirrored ? &residency : nullptr, routed_local, map, count,
+                                  compact_x, compact_ids, compact_weights, stream_);
+        expert_mailbox_cuda_publish(panels.mailbox, static_cast<std::uint32_t>(layer),
+                                    compact_x.data, compact_ids.data, compact_weights.data,
+                                    panels.compact_count, static_cast<std::uint32_t>(tokens),
+                                    stream_);
+    }
+#endif
+    // Both halves snapshot placement before the single union admission. Once B has published,
+    // admission protects routed resident records (including mirrors); either half may use the
+    // identical bytes of a newly filled tail slot through the usual fill deferral.
+    Tensor admit_ids = s.expert_ids;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (chunk.half == 0) { return; }
+    if (chunk.half == 1) {
+        const auto copy_if_needed = [this](void* destination, const Tensor& source) {
+            if (destination != source.data) {
+                CUDA_CHECK(cudaMemcpyAsync(destination, source.data, source.bytes(),
+                                           cudaMemcpyDeviceToDevice, stream_));
+            }
+        };
+        copy_if_needed(helper_view_.round_ids + offset * ops::kMoeTopK, s.expert_ids);
+        copy_if_needed(helper_view_.round_weights + offset * ops::kMoeTopK, s.route_weights);
+        copy_if_needed(helper_view_.round_shared_scale + offset, s.shared_scale);
+        admit_ids =
+            Tensor(helper_view_.round_ids, DType::I32, {ops::kMoeTopK, chunk.offset + tokens});
+    }
+#endif
+    if (staged) { CUDA_CHECK(cudaStreamWaitEvent(stream_, stage_planned_.get(), 0)); }
+    {
+        const ops::MoeCacheAdmission admission = std::max(chunk.rows, chunk.round_rows) >= 2
+                                                     ? ops::MoeCacheAdmission::FrequencyFilter
+                                                     : ops::MoeCacheAdmission::EveryMiss;
+        ops::moe_expert_cache_admit(
+            admit_ids, expert_table_, host_table_, fill_table_, cache_, layer, admission, stream_,
+            chunk.lane < 0 ? &chunk_.decode_cache_counters : &chunk_.expert_cache_counters,
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            helper_ ? &admit_eligible : nullptr,
+#else
+            nullptr,
+#endif
+            chunk.lane < 0 ? &chunk_.decode_route_counts : nullptr,
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            mirrored ? &mirrors : nullptr
+#else
+            nullptr
+#endif
+        );
+        CUDA_CHECK(cudaEventRecord(admitted_.get(), stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(fs, admitted_.get(), 0));
+        if (staged) {
+            ops::moe_expert_cache_fill(staging_.source.view({ops::kMoeExperts, 1}),
+                                       fill_table_.slice(1, layer, 1), 0, fs);
+        } else {
+            ops::moe_expert_cache_fill(host_table_, fill_table_, layer, fs);
+        }
+        CUDA_CHECK(cudaEventRecord(filled_.get(), fs));
+    }
     if (next) {
         const DeviceSpan span = staging_.span;
         Tensor stage = staging_.stage.slice(1, parity(following), 1).view({ops::kMoeExperts});
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        const Tensor next_eligible =
+            helper_ ? admission_bits_.slice(1, following, 1).view({ops::kMoeExpertMaskWords})
+                    : Tensor{};
+#endif
         ops::moe_expert_cache_stage(columns(staging_.ids, ops::kMoeTopK, tokens),
                                     kStagingCandidates, expert_table_, host_table_, following, span,
                                     staging_budget_bytes(following, tokens), stage, staging_.source,
-                                    fs);
+                                    fs
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                                    ,
+                                    helper_ ? &next_eligible : nullptr
+#endif
+        );
         CUDA_CHECK(cudaEventRecord(stage_planned_.get(), fs));
     }
     ops::MoeExpertBank bank = weights.experts;
@@ -1444,8 +2093,33 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     // filled_ follows the layer's staging copy on the fill stream, so it covers the staged records.
     const ops::MoeExpertsDeferral deferral{.slots = slots, .ready = filled_.get()};
     Tensor y = columns(chunk_.block_output, kHidden, tokens);
-    ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, y, work_, stream_,
-                     &deferral);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (chunk.half == 1) {
+        // B's routed_local also applies to A: the partition mask depends on the table, not the
+        // packet's tokens, and mirror refill/reclaim can only change it at round boundaries.
+        // The combined FP32 panel holds distinct sums in A/B token order. Both joins are
+        // stream-ordered after this call and before the next layer writes the panel again.
+        const std::int32_t total = chunk.offset + tokens;
+        Tensor partial(helper_view_.rounds[0].local_partial, DType::FP32, {kHidden, total});
+        const Tensor round_x = columns(chunk_.block_input, kHidden, total);
+        const Tensor round_weights(helper_view_.round_weights, DType::FP32, {ops::kMoeTopK, total});
+        const Tensor round_scale(helper_view_.round_shared_scale, DType::FP32, {total});
+        ops::moe_experts_local_partial(round_x, admit_ids, round_weights, round_scale, bank,
+                                       profile, routed_local, partial, work_, stream_, &deferral);
+    } else if (helper_round || helper_prefill) {
+        Tensor partial = helper_round
+                             ? Tensor(panels.local_partial, DType::FP32, {kHidden, tokens})
+                             : Tensor(helper_view_.prefill_partial[request % kExpertPrefillRing],
+                                      DType::FP32, {kHidden, tokens});
+        ops::moe_experts_local_partial(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
+                                       profile, helper_round ? routed_local : eligible, partial,
+                                       work_, stream_, &deferral);
+    } else
+#endif
+    {
+        ops::moe_experts(x, s.expert_ids, s.route_weights, s.shared_scale, bank, profile, y, work_,
+                         stream_, &deferral);
+    }
     if (next) {
         // The span's last readers (this moe_experts and, earlier on the fill stream, the admitted
         // fill) precede the copy, which the next layer's admitted fill and deferral follow.
@@ -1456,10 +2130,99 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                    ops::kMoeStagingFillBlocks);
     }
     ops::moe_expert_cache_commit(expert_table_, fill_table_, layer, stream_);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // The helper's partial is collected and joined by moe_join_prefill, or for a pipelined half by
+    // enqueue_layer_loop's moe_join_round after the other half's layer.
+    if (helper_prefill || chunk.half >= 0) { return; }
+    if (helper_round) {
+        moe_join_round(layer, chunk);
+        return;
+    }
+#endif
     ops::hyper_connection_inject(residual, y, write_scale, residual, stream_);
 }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+void Forward::moe_join_round(std::int32_t layer, const SubChunk& chunk) {
+    const std::int32_t tokens = chunk.tokens();
+    const auto& panels = helper_view_.rounds[static_cast<std::size_t>(std::max(chunk.half, 0))];
+    expert_mailbox_cuda_acquire(panels.mailbox, static_cast<std::uint32_t>(layer),
+                                panels.compact_count, panels.remote_partial, stream_);
+    const auto offset = static_cast<std::size_t>(chunk.half >= 0 ? chunk.offset : 0) * kHidden;
+    const Tensor partial(helper_view_.rounds[0].local_partial + offset, DType::FP32,
+                         {kHidden, tokens});
+    const Tensor remote(panels.remote_partial, DType::BF16, {kHidden, tokens});
+    const Tensor map(panels.compact_map, DType::I32, {tokens});
+    const Tensor write_scale =
+        chunk.half >= 0
+            ? Tensor(panels.write_scale, DType::FP32, {ops::kHyperConnectionStreams, tokens})
+            : columns(chunk_.write_scale, ops::kHyperConnectionStreams, tokens);
+    Tensor residual = residual_columns(chunk);
+    // Every nonnegative map entry names one of the columns just landed by the acquire.
+    ops::hyper_connection_inject_joined(residual, partial, map, remote, write_scale, residual,
+                                        stream_);
+}
+
+void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request) {
+    const std::int32_t tokens = chunk.tokens();
+    const bool a8             = options_.prefill_activation == ops::MoeActivationProfile::A8;
+    helper_->collect_prefill(
+        {.request              = request,
+         .layer                = static_cast<std::uint32_t>(layer),
+         .tokens               = static_cast<std::uint32_t>(tokens),
+         .activation_row_bytes = a8 ? kHidden * std::size_t{1} : kHidden * sizeof(std::uint16_t),
+         .row_scales           = a8},
+        helper_view_.prefill_remote);
+    const std::size_t entry = request % kExpertPrefillRing;
+    const Tensor partial(helper_view_.prefill_partial[entry], DType::FP32, {kHidden, tokens});
+    const Tensor remote(helper_view_.prefill_remote, DType::BF16, {kHidden, tokens});
+    Tensor y           = columns(chunk_.block_output, kHidden, tokens);
+    Tensor write_scale = Tensor(helper_view_.prefill_write_scale[entry], DType::FP32,
+                                {ops::kHyperConnectionStreams, tokens});
+    Tensor residual    = residual_columns(chunk);
+    ops::moe_expert_prefill_join(partial, remote, y, stream_);
+    ops::hyper_connection_inject(residual, y, write_scale, residual, stream_);
+}
+
+void Forward::drain_helper_round() {
+    const auto original = std::current_exception();
+    helper_->cancel_and_drain();
+    // The fill and mask streams carry work no helper wait orders; the mask stream may still run the
+    // token-mask exchange of a failed speculative round, over buffers the caller then releases.
+    auto status = cudaStreamSynchronize(fill_stream_.get());
+    if (const auto mask = cudaStreamSynchronize(mask_stream_.get()); status == cudaSuccess) {
+        status = mask;
+    }
+    if (priority_stream_) {
+        // A speculative graph A cancelled with the round may still run on its own stream.
+        const auto priority = cudaStreamSynchronize(priority_stream_->get());
+        if (status == cudaSuccess) { status = priority; }
+    }
+    // Successful host-abort cleanup leaves the helper reusable and lets the caller rethrow
+    // its original exception. A real cleanup failure keeps that root cause nested as well.
+    try {
+        helper_->check_failure();
+        if (status != cudaSuccess) {
+            throw HipError(std::string("expert helper fill/mask/priority-stream drain: ") +
+                           cudaGetErrorString(status));
+        }
+    } catch (const std::exception& cleanup) {
+        const std::string context = std::string("expert helper drain failed: ") + cleanup.what();
+        try {
+            std::rethrow_exception(original);
+        } catch (const std::exception& host) {
+            std::throw_with_nested(HipError(context + "; original exception: " + host.what()));
+        } catch (...) {
+            std::throw_with_nested(HipError(context + "; original non-standard exception"));
+        }
+    }
+}
+#endif
+
 void Forward::require_resolved() const {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_) { helper_->check_failure(); }
+#endif
     if (speculative_pending_) {
         throw std::logic_error(
             "Flash-Next must resolve its speculative candidate before forwarding");

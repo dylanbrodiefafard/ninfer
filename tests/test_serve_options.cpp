@@ -35,6 +35,38 @@ ninfer::RequestOptions test_request_options(const GenerationRequest& request,
 int main() {
     int failures      = 0;
     bool mtp_rejected = false;
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--speculation-log", "spec.jsonl"})
+                              .speculation_log_path == "spec.jsonl",
+                      "server lost the speculation log path");
+    for (const auto& tail : {std::vector<std::string>{}, std::vector<std::string>{""}}) {
+        bool rejected = false;
+        try {
+            std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--speculation-log"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            (void)parse(std::move(args));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an empty or missing speculation log path");
+    }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_helper_pci,
+                      "server enabled an expert helper by default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
+                              .expert_helper_pci == "abcd:ef:1f.7",
+                      "server did not normalize the complete helper PCI address");
+    for (const char* pci : {"", "13:00.0", "0000:13:20.0", "0000:13:00.8", "0000:gg:00.0",
+                            "0000:13:00.00", " 0000:13:00.0", "0000:13:00.0x"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", pci});
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string(error.what()).find("--expert-helper-pci") != std::string::npos;
+        }
+        failures += check(rejected, "server accepted a malformed or empty helper PCI address");
+    }
+    bool missing_helper = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci"});
+    } catch (const std::invalid_argument&) { missing_helper = true; }
+    failures += check(missing_helper, "server accepted a missing helper PCI value");
     failures +=
         check(!ServeOptions{}.default_thinking_token_budget &&
                   !parse({"ninfer-serve", "model.ninfer"}).default_thinking_token_budget &&
@@ -60,6 +92,34 @@ int main() {
     } catch (const std::invalid_argument&) { mtp_rejected = true; }
     failures += check(mtp_rejected, "MTP execution was accepted");
 
+
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).kv_idle_timeout,
+                      "idle timeout default must be target-resolved");
+    for (const char* seconds : {"0", "15"}) {
+        failures += check(
+            parse({"ninfer-serve", "model.ninfer", "--kv-idle-timeout", seconds}).kv_idle_timeout ==
+                static_cast<std::uint32_t>(std::stoul(seconds)),
+            "server lost idle timeout seconds");
+    }
+    bool negative_idle_timeout = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--kv-idle-timeout", "-1"});
+    } catch (const std::invalid_argument&) { negative_idle_timeout = true; }
+    failures += check(negative_idle_timeout, "server accepted negative idle timeout");
+
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).kv_idle_headroom,
+                      "idle headroom default must be target-resolved");
+    for (const char* tokens : {"0", "123456"}) {
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--kv-idle-headroom", tokens})
+                          .kv_idle_headroom == static_cast<std::uint32_t>(std::stoul(tokens)),
+                  "server lost idle headroom tokens");
+    }
+    bool negative_idle_headroom = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--kv-idle-headroom", "-1"});
+    } catch (const std::invalid_argument&) { negative_idle_headroom = true; }
+    failures += check(negative_idle_headroom, "server accepted negative idle headroom");
 
     const auto system_cache = parse({"ninfer-serve", "model.ninfer", "--kv-ram-capacity", "1024",
                                      "--kv-ram-system-prompts", "3"});
@@ -223,11 +283,36 @@ int main() {
     failures +=
         check(custom_marks.context_checkpoint_marks == std::vector<std::uint32_t>{8192u, 16384u},
               "--context-checkpoints custom list was not parsed");
-    const ServeOptions flash_next = parse({"ninfer-serve", "model.ninfer", "--ngram-table",
-                                           "table.bin", "--qsa-select-budget", "1024"});
+    const ServeOptions flash_next =
+        parse({"ninfer-serve", "model.ninfer", "--ngram-table", "table.bin", "--ngram-ram-capacity",
+               "off", "--qsa-select-budget", "1024", "--expert-route-profile", "routes.json",
+               "--expert-prefill-activation", "a8"});
+    const ServeOptions resident =
+        parse({"ninfer-serve", "model.ninfer", "--ngram-ram-capacity", "32768"});
+    failures += check(flash_next.ngram_ram_capacity_bytes == 0 &&
+                          resident.ngram_ram_capacity_bytes == (std::uint64_t{32768} << 20U),
+                      "--ngram-ram-capacity off|N was not parsed");
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks1024,
                       "--ngram-table / --qsa-select-budget were not parsed");
+    const ServeOptions a16 =
+        parse({"ninfer-serve", "model.ninfer", "--expert-prefill-activation", "a16"});
+    failures += check(flash_next.expert_prefill_activation == ninfer::ExpertPrefillActivation::A8 &&
+                          a16.expert_prefill_activation == ninfer::ExpertPrefillActivation::A16 &&
+                          !configured.expert_prefill_activation.has_value(),
+                      "--expert-prefill-activation parsing or unset forwarding failed");
+    failures += check(
+        ninfer::serve::serve_usage_text("ninfer-serve").find("activations: a8, the default") !=
+            std::string::npos,
+        "serve help omits the Flash-Next A8 routed-expert prefill default");
+    failures += check(flash_next.expert_route_profile_path == "routes.json" &&
+                          configured.expert_route_profile_path.empty(),
+                      "--expert-route-profile parsing/default failed");
+    bool empty_profile = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--expert-route-profile", ""});
+    } catch (const std::invalid_argument&) { empty_profile = true; }
+    failures += check(empty_profile, "an empty --expert-route-profile was accepted");
     bool bad_marks = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--context-checkpoints", "16384,8192"});

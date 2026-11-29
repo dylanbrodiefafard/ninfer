@@ -29,6 +29,7 @@ void ordinary_continuation(const char* artifact, std::uint32_t lanes) {
     config.max_context           = 256;
     config.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(256 * lanes);
     config.kv_ram_capacity_bytes = 1ULL << 30;
+    config.speculative.backend   = ninfer::SpeculativeBackend::None;
     ninfer::Engine engine(config);
     std::vector<ninfer::TokenId> original(67, 198);
     original.front() = 1000;
@@ -362,34 +363,27 @@ void disk_forks_and_shutdown(const char* artifact) {
 } // namespace
 
 int main() {
-    const char* dflash     = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
-    const char* base       = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    const bool have_dflash = dflash != nullptr && *dflash != '\0';
-    if (!have_dflash && (base == nullptr || *base == '\0')) {
-        std::cout << "skip: set a supported NVFP4 artifact environment variable\n";
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
-    const char* artifact = have_dflash ? dflash : base;
     try {
         ordinary_continuation(artifact, 1);
         ordinary_continuation(artifact, 2);
         disposable_fork(artifact, 1, ninfer::SpeculativeBackend::None, false);
         disposable_fork(artifact, 2, ninfer::SpeculativeBackend::None, false);
-        if (have_dflash) {
-            for (const auto lanes : {1U, 2U}) {
-                disposable_fork(dflash, lanes, ninfer::SpeculativeBackend::DFlash, false);
-                disposable_fork(dflash, lanes, ninfer::SpeculativeBackend::DFlash, true);
-            }
+        for (const auto lanes : {1U, 2U}) {
+            disposable_fork(artifact, lanes, ninfer::SpeculativeBackend::DFlash, false);
+            disposable_fork(artifact, lanes, ninfer::SpeculativeBackend::DFlash, true);
         }
         preservation_capacity(artifact);
         disposable_promotion(artifact);
         concurrent_original_and_fork(artifact, ninfer::SpeculativeBackend::None);
-        if (have_dflash) {
-            concurrent_original_and_fork(dflash, ninfer::SpeculativeBackend::DFlash);
-        }
+        concurrent_original_and_fork(artifact, ninfer::SpeculativeBackend::DFlash);
         insufficient_pages_and_ram(artifact, false);
         insufficient_pages_and_ram(artifact, true);
-        if (have_dflash) { disk_forks_and_shutdown(dflash); }
+        disk_forks_and_shutdown(artifact);
         std::cout << "cache write Engine tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

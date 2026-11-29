@@ -5,6 +5,7 @@
 
 #include <ninfer/targets/qwen3_6_27b/package.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -19,20 +20,10 @@ using ninfer::artifact::NumericFormat;
 using ninfer::targets::qwen3_6_27b::Package;
 using namespace ninfer::targets::qwen3_6_27b::detail;
 
-std::filesystem::path artifact_path(const char* environment, const char* filename) {
-    if (const char* value = std::getenv(environment); value != nullptr && *value != '\0') {
-        return value;
-    }
-    return std::filesystem::path(NINFER_SOURCE_DIR) / "out" / filename;
-}
-
-ninfer::targets::qwen3_6::StartupFeatures all_features() {
-    return {
-        .vision        = true,
-        .speculative   = ninfer::SpeculativeBackend::Mtp,
-        .proposal_head = ninfer::ProposalHead::Optimized,
-    };
-}
+constexpr ninfer::targets::qwen3_6::StartupFeatures kOrdinaryFeatures{
+    .vision      = true,
+    .speculative = ninfer::SpeculativeBackend::None,
+};
 
 bool valid_divisors(const WeightPlan& weight) {
     if (weight.format != NumericFormat::NVFP4) { return false; }
@@ -49,18 +40,33 @@ int verify_nvfp4(const std::filesystem::path& path) {
         std::cerr << "NVFP4 identity resolved to the wrong profile\n";
         return 1;
     }
-    const ArtifactLoadPlan plan = bind_artifact(binder, WeightsProfile::Nvfp4, all_features());
-    if (plan.materialization.object_count != 1307 ||
-        plan.materialization.device_objects.size() != 1054 ||
-        plan.materialization.host_objects.size() != 6 ||
-        plan.materialization.object_count - plan.materialization.device_objects.size() -
-                plan.materialization.host_objects.size() !=
-            247 ||
-        plan.materialization.device_capacity_bytes == 0) {
-        std::cerr << "NVFP4 materialization plan is incomplete: objects="
-                  << plan.materialization.object_count
-                  << " device=" << plan.materialization.device_objects.size()
-                  << " host=" << plan.materialization.host_objects.size() << '\n';
+    const auto plan             = bind_artifact(binder, WeightsProfile::Nvfp4, kOrdinaryFeatures);
+    const auto& materialization = plan.materialization;
+    const auto base_objects     = std::ranges::count_if(reader.objects(), [](const auto& object) {
+        return !ninfer::artifact::object_name(object).starts_with("dflash/");
+    });
+    const auto placement_name   = [&](const auto& placement) {
+        return ninfer::artifact::object_name(binder.descriptor(placement.object));
+    };
+    const auto is_speculative = [&](const auto& placement) {
+        const auto name = placement_name(placement);
+        return name.starts_with("dflash/") || name.starts_with("mtp/") ||
+               name.starts_with("text/draft_head");
+    };
+    if (base_objects != 1307 || materialization.object_count != 1373 || !plan.bindings.dflash ||
+        materialization.device_objects.size() != 1039 || materialization.host_objects.size() != 6 ||
+        materialization.mapped_host_objects.size() != 1 ||
+        placement_name(materialization.mapped_host_objects.front()) != "text/token_embedding" ||
+        materialization.device_capacity_bytes == 0 ||
+        std::ranges::any_of(materialization.device_objects, is_speculative) ||
+        std::ranges::none_of(materialization.device_objects, [&](const auto& placement) {
+            return placement_name(placement) == "text/output_head";
+        })) {
+        std::cerr << "unexpected ordinary NVFP4 materialization plan: base=" << base_objects
+                  << " total=" << materialization.object_count
+                  << " device=" << materialization.device_objects.size()
+                  << " host=" << materialization.host_objects.size()
+                  << " mapped=" << materialization.mapped_host_objects.size() << '\n';
         return 1;
     }
     if (plan.bindings.token_embedding.format != NumericFormat::W8G32_F16S ||
@@ -154,7 +160,7 @@ int verify_selective(const std::filesystem::path& path) {
     if (Package::resolve_weights(reader.identity(), binder) != WeightsProfile::SelectiveFp8Nvfp4) {
         throw std::runtime_error("selective FP8 profile was not identified");
     }
-    const auto plan = bind_artifact(binder, WeightsProfile::SelectiveFp8Nvfp4, all_features());
+    const auto plan = bind_artifact(binder, WeightsProfile::SelectiveFp8Nvfp4, kOrdinaryFeatures);
     if (plan.bindings.token_embedding.format != NumericFormat::W8G32_F16S ||
         plan.bindings.output_head.format != NumericFormat::W8G32_F16S) {
         throw std::runtime_error("selective FP8 changed vocabulary storage");
@@ -197,14 +203,13 @@ int main() {
     if (const char* selected = std::getenv("NINFER_SELECTIVE_FP8_WEIGHTS")) {
         return verify_selective(selected);
     }
-    const std::filesystem::path nvfp4 =
-        artifact_path("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS", "qwen3_8_27b_nvfp4.ninfer");
-    if (!std::filesystem::is_regular_file(nvfp4)) {
-        std::cerr << "skip: the real 27B NVFP4 artifact is required: " << nvfp4 << '\n';
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
-    if (const int result = verify_rejection(nvfp4); result != 0) { return result; }
+    if (const int result = verify_rejection(artifact); result != 0) { return result; }
     if (const int result = verify_profile_mismatch_rejection(); result != 0) { return result; }
-    if (const int result = verify_nvfp4(nvfp4); result != 0) { return result; }
+    if (const int result = verify_nvfp4(artifact); result != 0) { return result; }
     return 0;
 }

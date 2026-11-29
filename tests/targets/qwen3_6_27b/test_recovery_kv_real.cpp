@@ -226,9 +226,11 @@ std::vector<ninfer::TokenId> decode_rounds(execution::ProgramImplCore& program, 
     std::vector<ninfer::TokenId> tokens;
     for (int i = 0; i < rounds; ++i) {
         const auto round = program.decode_batch(lanes, budgets);
-        require(round.row_counts[0] > 0, "decode did not produce a committed candidate");
-        const std::array<std::uint32_t, 1> accepted{
-            static_cast<std::uint32_t>(round.row_counts[0])};
+        // Speculative rounds report each row's licensed count; a plain decode round leaves
+        // row_counts empty and commits exactly one token per row.
+        const std::int32_t licensed = round.row_counts.empty() ? 1 : round.row_counts[0];
+        require(licensed > 0, "decode did not produce a committed candidate");
+        const std::array<std::uint32_t, 1> accepted{static_cast<std::uint32_t>(licensed)};
         tokens.insert(tokens.end(), round.tokens.begin(), round.tokens.begin() + accepted[0]);
         const std::array<std::uint8_t, 1> final_flags{
             static_cast<std::uint8_t>(terminal && i + 1 == rounds)};
@@ -791,22 +793,14 @@ int main(int argc, char** argv) {
     const bool live_only =
         allocation_case || (argc == 2 && std::string(argv[1]) == "--live-continuation");
     if (argc != 1 && !forks_only && !live_only) { return 1; }
-    const char* nvfp4                  = std::getenv("NINFER_QWEN3_8_27B_NVFP4_WEIGHTS");
-    const char* dflash                 = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
-    const char* artifact               = nullptr;
-    ninfer::SpeculativeBackend backend = ninfer::SpeculativeBackend::None;
-    if (dflash != nullptr && *dflash != '\0') {
-        artifact = dflash;
-        backend  = ninfer::SpeculativeBackend::DFlash;
-    } else if (nvfp4 != nullptr && *nvfp4 != '\0') {
-        artifact = nvfp4;
-    } else {
-        std::cout << "skip: set a supported base or DFlash artifact environment variable\n";
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
     try {
-        if (live_only) { exercise(artifact, ninfer::SpeculativeBackend::None, false, true, fault); }
-        exercise(artifact, backend, forks_only, live_only, fault);
+        exercise(artifact, ninfer::SpeculativeBackend::None, forks_only, live_only, fault);
+        exercise(artifact, ninfer::SpeculativeBackend::DFlash, forks_only, live_only, fault);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

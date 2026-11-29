@@ -110,7 +110,8 @@ void launch_history_commit(const GdnReplayRecords& records, const GdnHistory& hi
         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         records.spec.record_capacity,
         records.spec.width,
-        rows};
+        rows,
+        true};
     const auto storage = planes(history);
     history_commit_kernel<<<dim3(48, static_cast<unsigned>(batch), 48 * 8), dim3(32, 4), 0,
                             stream>>>(fold, storage, force_flush);

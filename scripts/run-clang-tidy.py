@@ -7,6 +7,10 @@ re-executes itself there. nvcc compile commands are rewritten into clang CUDA co
 sm_120a, so kernels, launchers, and host code are analyzed by the same configuration
 (.clang-tidy). Diagnostics from headers are reported once, not once per including TU.
 
+Run from a git worktree under the main checkout (the builder mounts the main checkout at /src),
+the runner analyzes that worktree: git runs on the host, which the builder cannot do for a
+worktree, and the changed lines are passed to the builder-side run.
+
 Usage:
   ./scripts/run-clang-tidy.py                    # every project TU: the gate, zero findings
   ./scripts/run-clang-tidy.py --changed          # diagnostics on lines changed vs. origin/HEAD
@@ -26,6 +30,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -70,6 +75,33 @@ def builder_running() -> bool:
     return probe.stdout.strip() == "true"
 
 
+def container_checkout_root() -> Path:
+    """The path inside the builder of this checkout, which may be a worktree of the mounted one.
+
+    The builder bind-mounts the main checkout at /src, and a worktree's `.git` file names a host
+    path that git cannot follow there, so the checkout is located through that mount.
+    """
+    mounts = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "-f",
+            "{{range .Mounts}}{{.Destination}}={{.Source}}\n{{end}}",
+            BUILDER,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    source = next((Path(m.split("=", 1)[1]) for m in mounts if m.startswith("/src=")), None)
+    if source is None:
+        sys.exit(f"container {BUILDER} has no /src mount")
+    try:
+        return Path("/src", ROOT.relative_to(source.resolve()))
+    except ValueError:
+        sys.exit(f"{ROOT} is outside the builder's /src mount ({source}); it cannot be analyzed")
+
+
 def find_clang_tidy() -> str:
     candidates = [os.environ.get("NINFER_CLANG_TIDY"), "/opt/ninfer-lint/bin/clang-tidy"]
     candidates.append(shutil.which("clang-tidy"))
@@ -95,6 +127,25 @@ def default_build_dir() -> Path:
     if Path("/build/compile_commands.json").is_file():
         return Path("/build")
     return ROOT / "build"
+
+
+def require_matching_tree(build: Path) -> None:
+    """Exit unless `build` was configured from this checkout.
+
+    A tree configured from another checkout (the default /build belongs to the main one) lists
+    only that checkout's files, so every file here would silently be treated as not compiled.
+    """
+    cache = build / "CMakeCache.txt"
+    home = None
+    if cache.is_file():
+        for line in cache.read_text().splitlines():
+            if line.startswith("CMAKE_HOME_DIRECTORY:"):
+                home = line.split("=", 1)[1]
+    if home is None or Path(home).resolve() != ROOT:
+        sys.exit(
+            f"{build} was configured from {home or 'an unknown source'}, not from {ROOT}; "
+            "pass -p with a CMake tree configured from this checkout"
+        )
 
 
 def project_relative(path: Path) -> str | None:
@@ -159,6 +210,8 @@ def translate_database(build: Path, output: Path) -> dict[str, dict]:
             "file": str(source),
             "arguments": arguments,
         }
+    if not translated:
+        sys.exit(f"{build}/compile_commands.json lists no translation unit of {ROOT}")
     output.mkdir(parents=True, exist_ok=True)
     # Write then rename, so concurrent runs never read a partially written database.
     staging = output / f"compile_commands.json.{os.getpid()}"
@@ -167,16 +220,74 @@ def translate_database(build: Path, output: Path) -> dict[str, dict]:
     return translated
 
 
-def header_includers(build: Path, headers: set[str], sources: set[str]) -> set[str]:
-    """Map changed headers to the TUs that include them, from Ninja's recorded dependencies."""
+def include_index() -> dict[str, set[str]]:
+    """Map each project file to the project files it includes, resolved from `#include` text.
+
+    A quoted include is resolved relative to the including file's directory first. Any other
+    include (and a quoted one that does not resolve that way) names every project file whose path
+    ends with the included path at a directory boundary, which is how the include directories
+    resolve it; this can over-select. An include no project file matches (system headers) is
+    ignored, so only includes spelled out in text are seen: a header named by a macro is not.
+    """
+    include = re.compile(r'^\s*#\s*include\s*(["<])([^>"]+)[>"]', re.MULTILINE)
+    skipped = {"out", "build", "models", "sessions", "plans", "node_modules"}
+    texts: dict[str, list[tuple[str, str]]] = {}
+    for directory, names, files in os.walk(ROOT):
+        names[:] = [n for n in names if not n.startswith(".") and n not in skipped]
+        for name in files:
+            if Path(name).suffix in SOURCE_SUFFIXES | HEADER_SUFFIXES:
+                relative = project_relative(Path(directory, name))
+                if relative is not None:
+                    text = Path(directory, name).read_text(errors="replace")
+                    texts[relative] = include.findall(text)
+    index: dict[str, set[str]] = {file: set() for file in texts}
+    for file, includes in texts.items():
+        for delimiter, target in includes:
+            if delimiter == '"':
+                sibling = posixpath.normpath(posixpath.join(posixpath.dirname(file), target))
+                if sibling in texts:
+                    index[file].add(sibling)
+                    continue
+            index[file] |= {t for t in texts if t == target or t.endswith("/" + target)}
+    return index
+
+
+def text_includers(header: str, index: dict[str, set[str]], sources: set[str]) -> set[str]:
+    """TUs that include `header` directly or through other headers, per `include_index`.
+
+    Only `SOURCE_SUFFIXES` and `HEADER_SUFFIXES` files are scanned, so a header included only by
+    `.hip` files (the HIP-enabled build's sources) has no includer here.
+    """
+    closure = {header}
+    pending = [header]
+    while pending:
+        target = pending.pop()
+        for file, included in index.items():
+            if target in included and file not in closure:
+                closure.add(file)
+                pending.append(file)
+    return closure & sources
+
+
+def header_includers(
+    build: Path, headers: set[str], sources: set[str]
+) -> tuple[set[str], set[str]]:
+    """Map changed headers to the TUs that include them, and list the headers no TU includes.
+
+    Ninja's recorded dependencies are exact but exist only for built TUs; a header they never
+    mention (an unbuilt tree, or a newly added header) is resolved by include text instead, so
+    that it is never silently left unanalyzed. A header that neither finds an includer is
+    returned as unanalyzed.
+    """
     if not headers:
-        return set()
+        return set(), set()
     deps = subprocess.run(
         ["ninja", "-C", str(build), "-t", "deps"], capture_output=True, text=True, check=False
     )
     if deps.returncode != 0:
-        sys.exit("header changes need a built tree; run the build first (ninja -t deps failed)")
+        sys.exit("header changes need a configured Ninja tree; `ninja -t deps` failed")
     selected: set[str] = set()
+    known: set[str] = set()
     current: list[str] = []
     for line in [*deps.stdout.splitlines(), ""]:
         if line and not line.startswith(" "):
@@ -188,10 +299,25 @@ def header_includers(build: Path, headers: set[str], sources: set[str]) -> set[s
         if not current:
             continue
         paths = {project_relative(Path(build, dep)) for dep in current}
+        known |= paths
         if paths & headers:
             selected |= paths & sources
         current = []
-    return selected
+    unrecorded = headers - known
+    unanalyzed: set[str] = set()
+    if unrecorded:
+        print(
+            f"clang-tidy: no recorded dependencies for {len(unrecorded)} changed header(s) "
+            "(unbuilt tree?); selecting includers by include text",
+            file=sys.stderr,
+        )
+        index = include_index()
+        for header in unrecorded:
+            includers = text_includers(header, index, sources)
+            selected |= includers
+            if not includers:
+                unanalyzed.add(header)
+    return selected, unanalyzed
 
 
 # The builder container runs as root over a bind-mounted checkout owned by the host user, which
@@ -243,14 +369,30 @@ def changed_lines(base: str | None) -> dict[str, set[int] | None]:
     return changed
 
 
-def run_one(clang_tidy: str, database: Path, source: str, cuda: bool, fix: bool) -> str:
+def run_one(
+    clang_tidy: str, database: Path, source: str, cuda: bool, fix: bool
+) -> tuple[str, str | None]:
+    """Run clang-tidy on one TU; return its stdout and, if the run itself failed, why.
+
+    clang-tidy exits non-zero for diagnostics too, so a failure of the run is a non-zero exit
+    that printed no diagnostic (a crash, an unloadable database, a missing compile command), or
+    any compile error.
+    """
     command = [clang_tidy, "--quiet", f"-p={database}", str(ROOT / source)]
     if cuda:
         command.append(f"--checks={CUDA_DISABLED_CHECKS}")
     if fix:
         command.append("--fix")
     result = subprocess.run(command, capture_output=True, text=True, check=False)
-    return result.stdout
+    rows = result.stdout.splitlines()
+    if result.returncode != 0 and not any(DIAGNOSTIC.match(row) for row in rows):
+        detail = result.stderr.strip() or result.stdout.strip() or "no output"
+        return result.stdout, f"{source}: clang-tidy exited {result.returncode}: {detail}"
+    # A compile error stops the analysis of the TU, wherever it lies; it must not be filtered
+    # out with the unchanged lines.
+    if error := next((row for row in rows if row.endswith("[clang-diagnostic-error]")), None):
+        return result.stdout, f"{source}: compile error: {error}"
+    return result.stdout, None
 
 
 def split_diagnostics(
@@ -295,54 +437,93 @@ def main() -> int:
     )
     parser.add_argument("--fix", action="store_true", help="apply clang-tidy fix-its")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--changed-lines-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("files", nargs="*", help="source or header paths to check")
     args = parser.parse_args()
 
     if not args.inner and not in_container() and builder_running():
         forwarded = [argument for argument in sys.argv[1:] if argument != "--inner"]
-        command = ["docker", "exec", "-w", "/src", BUILDER, "python3"]
-        command += ["/src/scripts/run-clang-tidy.py", "--inner", *forwarded]
-        return subprocess.run(command, check=False).returncode
+        if args.changed is not None:
+            # git runs on the host: the builder cannot read a worktree's repository.
+            # The lines travel over stdin: a large diff exceeds the argument length limit.
+            changed = changed_lines(args.changed or None)
+            encoded = {name: None if v is None else sorted(v) for name, v in changed.items()}
+            forwarded += ["--changed-lines-stdin"]
+            stdin = json.dumps(encoded)
+        else:
+            stdin = None
+        root = container_checkout_root()
+        command = ["docker", "exec", "-i", "-w", str(root), BUILDER, "python3"]
+        command += [str(root / "scripts" / "run-clang-tidy.py"), "--inner", *forwarded]
+        return subprocess.run(command, input=stdin, text=True, check=False).returncode
 
     clang_tidy = find_clang_tidy()
     build = (args.build_dir or default_build_dir()).resolve()
     if not (build / "compile_commands.json").is_file():
         sys.exit(f"{build}/compile_commands.json not found; configure the CMake tree first")
+    require_matching_tree(build)
     database = build / "clang-tidy"
     entries = translate_database(build, database)
     sources = set(entries)
 
     lines: dict[str, set[int] | None] | None = None
     if args.changed is not None:
-        lines = changed_lines(args.changed or None)
+        if args.changed_lines_stdin:
+            lines = {
+                name: None if v is None else set(v) for name, v in json.load(sys.stdin).items()
+            }
+        else:
+            lines = changed_lines(args.changed or None)
         requested = set(lines)
     elif args.files:
         requested = {project_relative(Path(name)) or name for name in args.files}
     else:
         requested = sources
     headers = {name for name in requested if Path(name).suffix in HEADER_SUFFIXES}
-    selected = sorted((requested & sources) | header_includers(build, headers, sources))
+    includers, headers_without_includer = header_includers(build, headers, sources)
+    selected = sorted((requested & sources) | includers)
+    # Files that nothing analyzes: a header no compiled TU includes, or a source missing from the
+    # compile database, as with HIP-only files in a build without the helper. Under --changed
+    # they are expected and only noted; a file named on the command line must be analyzed.
+    candidates = (
+        requested
+        if args.files
+        else {n for n in requested if Path(n).suffix in SOURCE_SUFFIXES | HEADER_SUFFIXES}
+    )
+    skipped = sorted(candidates - sources - (headers - headers_without_includer))
+    if skipped:
+        print(
+            "clang-tidy: not analyzed (not in this build configuration): " + ", ".join(skipped),
+            flush=True,
+        )
+    unanalyzed_request = bool(skipped) and args.changed is None
     if not selected:
         print("clang-tidy: no project translation units selected")
-        return 0
+        return 1 if unanalyzed_request else 0
 
     print(f"clang-tidy {CLANG_TIDY_VERSION}: {len(selected)} translation units", flush=True)
     seen: set[str] = set()
     reported = 0
+    failures: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [
             pool.submit(run_one, clang_tidy, database, s, s.endswith(".cu"), args.fix)
             for s in selected
         ]
         for future in concurrent.futures.as_completed(futures):
-            for head, block in split_diagnostics(future.result(), lines):
+            output, failure = future.result()
+            if failure:
+                failures.append(failure)
+            for head, block in split_diagnostics(output, lines):
                 if head in seen:
                     continue
                 seen.add(head)
                 reported += 1
                 print(block, flush=True)
-    print(f"clang-tidy: {reported} diagnostics")
-    return 1 if reported else 0
+    for failure in failures:
+        print(f"clang-tidy: run failed: {failure}", file=sys.stderr)
+    print(f"clang-tidy: {reported} diagnostics, {len(failures)} failed runs")
+    return 1 if reported or failures or unanalyzed_request else 0
 
 
 if __name__ == "__main__":

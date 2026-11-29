@@ -82,6 +82,36 @@ endfunction()
 
 # Artifact framing and model-independent runtime contracts.
 # Experimental Qwen3.8-Flash-Next runtime pieces (CPU and direct I/O; no GPU).
+# Helper startup's fixed-cache budget: header-only arithmetic, no GPU runtime linked.
+add_executable(ninfer_flash_next_graph_memory_test targets/qwen3_8_flash_next/test_graph_memory.cpp)
+target_include_directories(ninfer_flash_next_graph_memory_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
+add_test(NAME ninfer_flash_next_graph_memory_test COMMAND ${NINFER_TEST_LAUNCHER}
+  $<TARGET_FILE:ninfer_flash_next_graph_memory_test>)
+set_tests_properties(ninfer_flash_next_graph_memory_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_expert_route_profile_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_route_profile.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+ninfer_add_test(ninfer_flash_next_speculation_log_test
+  SOURCES targets/qwen3_8_flash_next/test_speculation_log.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_speculation_log_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_round_timing_test
+  SOURCES targets/qwen3_8_flash_next/test_round_timing.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_round_timing_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_expert_side_table_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_side_table.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_expert_side_table_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_expert_directory_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_directory.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_expert_directory_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_flash_next_expert_movement_policy_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_movement_policy.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+set_tests_properties(ninfer_flash_next_expert_movement_policy_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_ngram_table_test
   SOURCES targets/qwen3_8_flash_next/test_ngram_table.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
@@ -90,6 +120,9 @@ ninfer_add_test(ninfer_flash_next_ple_feeder_test
   LIBRARIES ninfer_qwen3_8_flash_next)
 ninfer_add_test(ninfer_flash_next_speculative_policy_test
   SOURCES targets/qwen3_8_flash_next/test_speculative_policy.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
+ninfer_add_test(ninfer_flash_next_flex_demand_test
+  SOURCES targets/qwen3_8_flash_next/test_flex_demand.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
 ninfer_add_test(ninfer_flash_next_state_test
   SOURCES targets/qwen3_8_flash_next/test_state.cpp
@@ -100,6 +133,10 @@ ninfer_add_test(ninfer_flash_next_kv_tiers_test
 target_include_directories(ninfer_flash_next_kv_tiers_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 # Pins about 1 GB of host memory and reads it from the GPU.
+# Streams synthetic records from a temporary artifact through caller-owned buffers; needs no GPU.
+ninfer_add_test(ninfer_flash_next_expert_record_source_test
+  SOURCES targets/qwen3_8_flash_next/test_expert_record_source.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next)
 ninfer_add_test(ninfer_flash_next_expert_residency_test
   SOURCES targets/qwen3_8_flash_next/test_expert_residency.cpp
   LIBRARIES ninfer_qwen3_8_flash_next ninfer_ops)
@@ -121,7 +158,8 @@ add_test(NAME ninfer_qwen3_8_flash_next_program_parity_real_test
     $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --program-parity)
 set_tests_properties(ninfer_qwen3_8_flash_next_program_parity_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
-foreach(mode IN ITEMS retained reuse-parity ram-tiers disk-tiers live-tiers)
+foreach(mode IN ITEMS retained reuse-parity gdn-deferral gdn-deferral-engine ram-tiers disk-tiers live-tiers oversize-tiers dflash-masks
+                     dflash-mask-program idle-timeout idle-headroom flex-refill)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_qwen3_8_flash_next_${test_mode}_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}
@@ -132,6 +170,14 @@ endforeach()
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
+# Streams every routed record of the real Flash-Next artifact (about 50 GB) through
+# ExpertRecordSource and compares each record's SHA-256 with a sequential direct read of the same
+# tensor (about 100 GB read in all); needs no GPU.
+ninfer_add_test(ninfer_artifact_direct_stream_real_test
+  SOURCES test_artifact_direct_stream_real.cpp
+  LIBRARIES ninfer_qwen3_8_flash_next OpenSSL::Crypto)
+set_tests_properties(ninfer_artifact_direct_stream_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_cache_tensor_identity_test
   SOURCES test_cache_tensor_identity.cpp
   LIBRARIES ninfer_engine ninfer_artifact)
@@ -156,6 +202,7 @@ set_property(TEST ninfer_qwen3_6_panel_copy_test APPEND PROPERTY LABELS sanitize
 ninfer_add_test(ninfer_tensor_test       SOURCES test_tensor.cpp)
 ninfer_add_test(ninfer_arena_test        SOURCES test_arena.cpp)
 ninfer_add_test(ninfer_request_memory_test SOURCES test_request_memory.cpp)
+ninfer_add_test(ninfer_idle_lane_policy_test SOURCES test_idle_lane_policy.cpp)
 ninfer_add_test(ninfer_admission_policy_test SOURCES test_admission_policy.cpp)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
 ninfer_add_test(ninfer_typical_cycle_test SOURCES test_typical_cycle.cpp)
@@ -165,6 +212,10 @@ ninfer_add_test(ninfer_sampling_defaults_test
 target_include_directories(ninfer_sampling_defaults_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export)
+ninfer_add_test(ninfer_host_memory_test
+  SOURCES test_host_memory.cpp
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_host_memory_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)
@@ -340,7 +391,7 @@ set_tests_properties(ninfer_qwen3_6_27b_disk_real_test PROPERTIES SKIP_RETURN_CO
 add_test(NAME ninfer_qwen3_6_27b_disk_metadata_real_test
   COMMAND ninfer_qwen3_6_27b_disk_real_test --case metadata)
 set_tests_properties(ninfer_qwen3_6_27b_disk_metadata_real_test PROPERTIES
-  SKIP_RETURN_CODE 77 TIMEOUT 900)
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_qwen3_8_27b_cache_write_real_test
   SOURCES targets/qwen3_6_27b/test_engine_cache_write_real.cpp
   LIBRARIES ninfer_engine)
@@ -385,7 +436,6 @@ target_include_directories(ninfer_qwen3_8_27b_verify_score_real_test PRIVATE
 set_tests_properties(ninfer_qwen3_8_27b_verify_score_real_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_6_27b_load_plan_test
   SOURCES targets/qwen3_6_27b/test_load_plan.cpp
-  NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine)
 target_include_directories(ninfer_qwen3_6_27b_load_plan_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
@@ -500,7 +550,10 @@ set(ninfer_op_tests
   moe_expert_cache_fill
   moe_expert_cache_stage
   moe_expert_cache_window
+  moe_expert_residency_commit
   moe_experts
+  moe_activation_quantize
+  moe_expert_partition
   ple)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
@@ -514,9 +567,22 @@ ninfer_add_op_test(ninfer_gqa_attention_test
   SOURCES ops/test_gqa_attention.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_sanitizer_cases(ninfer_a4_activation_test)
+add_test(NAME ninfer_moe_expert_cache_refill_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_moe_expert_cache_test> --refill)
+set_tests_properties(ninfer_moe_expert_cache_refill_test PROPERTIES LABELS "kernel;sanitizer;racecheck")
+add_test(NAME ninfer_moe_expert_cache_pinned_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_moe_expert_cache_test> --pinned)
+set_tests_properties(ninfer_moe_expert_cache_pinned_test PROPERTIES LABELS "kernel;sanitizer;racecheck")
+add_test(NAME ninfer_moe_expert_cache_mirrors_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_moe_expert_cache_test> --mirrors)
+set_tests_properties(ninfer_moe_expert_cache_mirrors_test PROPERTIES LABELS "kernel;sanitizer;racecheck")
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_fill_test)
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_stage_test)
 ninfer_add_sanitizer_cases(ninfer_moe_expert_cache_window_test)
+ninfer_add_sanitizer_cases(ninfer_moe_expert_residency_commit_test)
+ninfer_add_sanitizer_cases(ninfer_moe_expert_partition_test)
+ninfer_add_sanitizer_cases(ninfer_moe_experts_test)
+ninfer_add_sanitizer_cases(ninfer_moe_activation_quantize_test)
 ninfer_add_op_test(ninfer_gqa_xattn_sort_test
   SOURCES ops/test_gqa_xattn_sort.cu
   LIBRARIES ninfer_ops)
@@ -549,6 +615,9 @@ ninfer_add_op_test(ninfer_mtp_round_test
 ninfer_add_op_test(ninfer_speculative_round_test
   SOURCES ops/test_speculative_round.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_speculative_rollback_token_counts_test
+  SOURCES ops/test_speculative_rollback_token_counts.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_linear_test(ninfer_linear_q4_a16_test ops/linear/test_q4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q5_a16_test ops/linear/test_q5_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q6_a16_test ops/linear/test_q6_a16.cpp)
@@ -574,6 +643,9 @@ ninfer_add_op_test(ninfer_gated_delta_net_replay_record_test
   LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_gdn_replay_fold_test
   SOURCES ops/test_gdn_replay_fold.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gdn_replay_record_pending_test
+  SOURCES ops/test_gdn_replay_record_pending.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_fused_linear_test(
   ninfer_linear_add_bf16_a16_test
@@ -623,6 +695,7 @@ endforeach()
 # quick under racecheck, which tracks every shared-memory access; the GEMM-heavy linear and
 # projection sweeps take 5 to 50 minutes each under it and stay outside that label.
 ninfer_add_sanitizer_cases(ninfer_sampling_test)
+ninfer_add_sanitizer_cases(ninfer_argmax_test)
 ninfer_add_sanitizer_cases(ninfer_token_logprobs_test)
 ninfer_add_sanitizer_cases(ninfer_speculative_round_test)
 ninfer_add_sanitizer_cases(ninfer_gqa_attention_test)
@@ -643,7 +716,6 @@ set(ninfer_sanitizer_racecheck_tests
   ninfer_position_test
   ninfer_scalar_test
   ninfer_scatter_test
-  ninfer_argmax_test
   ninfer_sigmoid_mul_test
   ninfer_silu_mul_test
   ninfer_residual_add_test
@@ -651,6 +723,7 @@ set(ninfer_sanitizer_racecheck_tests
   ninfer_gated_delta_net_test
   ninfer_gated_delta_net_replay_record_test
   ninfer_gdn_replay_fold_test
+  ninfer_gdn_replay_record_pending_test
   ninfer_gdn_gating_proj_test
   ninfer_prepare_masked_block_test
   ninfer_prepare_ragged_prefix_test
@@ -703,3 +776,114 @@ add_test(NAME ninfer_qwen3_8_27b_eight_windows_real_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_qwen3_6_27b_cache_admission_real_test>
     --eight-windows)
 set_tests_properties(ninfer_qwen3_8_27b_eight_windows_real_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+# The decode mailbox's wire codec is host/device-neutral C++, so its exact oracle runs in every
+# build, with or without the HIP expert helper.
+add_executable(ninfer_expert_mailbox_word_test test_expert_mailbox_word.cpp)
+target_include_directories(ninfer_expert_mailbox_word_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME ninfer_expert_mailbox_word_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
+set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
+
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # Adaptive residency's executor against a simulated device: host code only, no GPU.
+  ninfer_add_test(ninfer_flash_next_expert_movement_test
+    SOURCES targets/qwen3_8_flash_next/test_expert_movement.cpp
+    LIBRARIES ninfer_qwen3_8_flash_next)
+  set_tests_properties(ninfer_flash_next_expert_movement_test PROPERTIES LABELS cpu)
+
+  add_test(NAME ninfer_qwen3_8_flash_next_helper_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_qwen3_8_flash_next_engine_real_test> --helper-smoke)
+  set_tests_properties(ninfer_qwen3_8_flash_next_helper_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 480)
+
+  add_library(ninfer_expert_mailbox_test_hip OBJECT test_expert_mailbox_hip.hip)
+  ninfer_hip_target(ninfer_expert_mailbox_test_hip)
+  ninfer_add_test(ninfer_expert_mailbox_test
+    SOURCES test_expert_mailbox.cpp test_expert_mailbox_cuda.cu
+      $<TARGET_OBJECTS:ninfer_expert_mailbox_test_hip>
+    LIBRARIES ninfer_qwen3_8_flash_next Threads::Threads)
+  target_include_directories(ninfer_expert_mailbox_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
+  set_target_properties(ninfer_expert_mailbox_test PROPERTIES LINKER_LANGUAGE CXX)
+  add_test(NAME ninfer_expert_mailbox_prefill_cancel_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cancel)
+  set_tests_properties(ninfer_expert_mailbox_prefill_cancel_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
+  set_tests_properties(ninfer_expert_mailbox_test PROPERTIES LABELS "cuda;hip;slow" TIMEOUT 240)
+  add_test(NAME ninfer_expert_mailbox_host_exception_reuse_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-exception-reuse)
+  set_tests_properties(ninfer_expert_mailbox_host_exception_reuse_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_split_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> split)
+  set_tests_properties(ninfer_expert_mailbox_split_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
+  # The decode publication word's 8-byte racing-read atomicity across both links, under copies.
+  add_test(NAME ninfer_expert_mailbox_word_atomicity_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)
+  set_tests_properties(ninfer_expert_mailbox_word_atomicity_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 300)
+  add_test(NAME ninfer_expert_mailbox_late_finish_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> late-finish)
+  set_tests_properties(ninfer_expert_mailbox_late_finish_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 90)
+  # Deliberate context poisoning belongs in its own process, never the sanitizer replay suite.
+  add_test(NAME ninfer_expert_mailbox_async_error_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> async-error)
+  set_tests_properties(ninfer_expert_mailbox_async_error_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 30)
+  add_test(NAME ninfer_expert_mailbox_prefill_cuda_fault_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cuda-fault)
+  set_tests_properties(ninfer_expert_mailbox_prefill_cuda_fault_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 30)
+  # One 30 s prefill wait deadline, then prompt exits of the queued acquires.
+  add_test(NAME ninfer_expert_mailbox_prefill_stall_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-stall)
+  set_tests_properties(ninfer_expert_mailbox_prefill_stall_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 75)
+  # The same bound from the helper side: one HIP import deadline, then prompt exits.
+  add_test(NAME ninfer_expert_mailbox_prefill_hip_stall_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-hip-stall)
+  set_tests_properties(ninfer_expert_mailbox_prefill_hip_stall_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 75)
+
+  # Keep the placement oracle independent of both GPU runtimes.
+  set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)
+  add_executable(ninfer_flash_next_helper_placement_test
+    targets/test_flash_next_helper_placement.cpp
+    ${helper_runtime_dir}/expert_helper_placement.cpp)
+  target_include_directories(ninfer_flash_next_helper_placement_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/include ${helper_runtime_dir}/..)
+  add_test(NAME ninfer_flash_next_helper_placement_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_placement_test>)
+  set_tests_properties(ninfer_flash_next_helper_placement_test PROPERTIES LABELS cpu)
+
+  # This executable must remain runnable with the NVIDIA device unavailable: no CUDA archive or
+  # runtime dependency, including transitively through the complete Flash-Next runtime.
+  ninfer_add_test(ninfer_flash_next_helper_upload_test
+    SOURCES targets/test_flash_next_helper_upload.cpp
+      ${helper_runtime_dir}/expert_helper_upload.cpp
+      ${helper_runtime_dir}/expert_helper_placement.cpp
+    LIBRARIES ninfer_hip_core)
+  target_include_directories(ninfer_flash_next_helper_upload_test PRIVATE ${helper_runtime_dir}/..)
+  set_target_properties(ninfer_flash_next_helper_upload_test PROPERTIES LINKER_LANGUAGE CXX)
+  set_tests_properties(ninfer_flash_next_helper_upload_test PROPERTIES LABELS hip TIMEOUT 90)
+
+  ninfer_add_test(ninfer_flash_next_helper_graph_test
+    SOURCES targets/test_flash_next_helper_graph.cpp
+    LIBRARIES ninfer_qwen3_8_flash_next)
+  set_target_properties(ninfer_flash_next_helper_graph_test PROPERTIES LINKER_LANGUAGE CXX)
+  set_tests_properties(ninfer_flash_next_helper_graph_test PROPERTIES LABELS "cuda;hip" TIMEOUT 120)
+
+  # Runs on the R9700 (the first gfx1201 device); labelled `hip` so CUDA-only runs can exclude it.
+  add_executable(ninfer_moe_helper_experts_test ops/r9700/test_moe_helper_experts.hip)
+  ninfer_hip_target(ninfer_moe_helper_experts_test)
+  target_include_directories(ninfer_moe_helper_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(ninfer_moe_helper_experts_test PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_moe_helper_experts_test PRIVATE ninfer_hip_ops Threads::Threads)
+  add_test(NAME ninfer_moe_helper_experts_test
+    COMMAND $<TARGET_FILE:ninfer_moe_helper_experts_test>)
+  set_tests_properties(ninfer_moe_helper_experts_test PROPERTIES LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+endif()

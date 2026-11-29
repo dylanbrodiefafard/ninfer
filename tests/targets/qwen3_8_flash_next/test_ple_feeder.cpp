@@ -3,7 +3,8 @@
 // carried across chunks and both staging buffers reused, and reset() restarts the history. Lanes
 // keep separate histories: a decode-round gather of other lanes may run while a lane's prefetch is
 // pending, and a cancelled prefetch leaves its lane's history as before it began. The table is a
-// small synthetic int8_row file whose records encode their row.
+// small synthetic int8_row file whose records encode their row. Decode gathers that grow from one
+// lane to twelve replay the row cache's recency from table-owned copies.
 
 #include "ngram_table.h"
 #include "runtime/ple_feeder.h"
@@ -380,6 +381,35 @@ int run() {
                                       row * fn::kNgramTokenBytes, fn::kNgramTokenBytes),
                                   std::span<const std::int32_t>(anchors).subspan(row, 1), expected,
                                   constants, "reopened lane after anchor read failure");
+            }
+        }
+    }
+    {
+        // Decode gathers defer the row cache's recency replay. Growing from one lane to twelve
+        // reallocates the feeder's compact row buffer between a gather and its replay, which must
+        // therefore not read it; a small cache makes the replayed rows' later hits observable.
+        fn::NgramTable table({.path = path, .cache_rows = 64, .io_threads = 3});
+        fn::PleRowFeeder feeder(table, 1, 12);
+        std::array<std::int32_t, 12> lanes{};
+        std::array<fn::NgramHistory, 12> committed{};
+        for (std::int32_t lane = 0; lane < 12; ++lane) {
+            lanes[static_cast<std::size_t>(lane)] = lane;
+        }
+        for (std::int32_t round = 0; round < 4; ++round) {
+            const std::size_t width = round == 0 ? 1 : lanes.size();
+            std::vector<std::int32_t> tokens(width);
+            for (std::size_t row = 0; row < width; ++row) {
+                tokens[row] = 101 + static_cast<std::int32_t>(row) * 7 + (round % 2) * 3;
+            }
+            std::vector<std::uint8_t> out(width * fn::kNgramTokenBytes);
+            feeder.gather_now(std::span<const std::int32_t>(lanes).first(width), tokens, out);
+            if (round == 2) { feeder.settle(); }
+            for (std::size_t row = 0; row < width; ++row) {
+                failures += check_records(std::span<const std::uint8_t>(out).subspan(
+                                              row * fn::kNgramTokenBytes, fn::kNgramTokenBytes),
+                                          std::span<const std::int32_t>(tokens).subspan(row, 1),
+                                          committed[row], constants,
+                                          "decode growth round " + std::to_string(round));
             }
         }
     }

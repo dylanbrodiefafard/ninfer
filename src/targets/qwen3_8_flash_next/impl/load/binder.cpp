@@ -1,28 +1,27 @@
 #include "load/binder.h"
 
 #include "artifact/binder.h"
+#include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "artifact/typed_binding.h"
 #include "core/device.h"
+#include "core/startup_phase.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
-#include <chrono>
 #include <cmath>
-#include <condition_variable>
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
-#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <variant>
 #include <vector>
 
@@ -441,7 +440,8 @@ void bind_routed_tables(artifact::Binder& binder, ModelPlan& plan) {
                                   .shape  = {kExpertMatrices * ops::kMoeExperts, kLayers},
                                   .format = NumericFormat::FP32};
 
-    // Records are read from the file into the host store, not materialized.
+    // Records are streamed from the file to their placement's destinations (ExpertRecordSource),
+    // not materialized.
     plan.e2m1_records = binder.require_tensor(
         kE2m1Records, NumericFormat::E2M1G16_E4M3FN, artifact::StorageLayout::MoeExpertTilesV1,
         std::array<std::uint64_t, 3>{static_cast<std::uint64_t>(plan.e2m1_count), u64(kHidden),
@@ -555,104 +555,42 @@ ModelPlan bind_model(artifact::Binder& binder) {
     return plan;
 }
 
-// Copies every routed record from the artifact into the host store. A records tensor holds the
-// experts of its codec in layer-major order. Reading is spread over threads because the store is
-// tens of gigabytes; write_record of distinct records is thread-safe. The calling thread reports
-// the record bytes written so far to `progress` (phase "experts") until every worker has finished.
-void fill_expert_store(const artifact::Binder& binder, const ModelPlan& plan,
-                       ExpertHostStore& store, const artifact::LoadProgress* progress) {
-    struct Source {
-        std::span<const std::byte> bytes;
-        std::size_t record_bytes = 0;
-        std::int64_t next        = 0;
-    };
-
-    std::array<Source, 2> sources{
-        Source{
-            binder.payload(plan.e2m1_records).data,
-            static_cast<std::size_t>(ops::moe_expert_record_bytes(ops::MoeExpertCodec::Nvfp4G16))},
-        Source{binder.payload(plan.f3_records).data,
-               static_cast<std::size_t>(ops::moe_expert_record_bytes(ops::MoeExpertCodec::F3G32))},
-    };
-
-    struct Job {
-        std::int32_t layer;
-        std::int32_t expert;
-        std::span<const std::byte> record;
-    };
-
-    std::vector<Job> jobs;
-    jobs.reserve(plan.codecs.size());
-    for (std::int32_t i = 0; i < kRoutedExpertsTotal; ++i) {
-        const ops::MoeExpertCodec codec = plan.codecs.at(static_cast<std::size_t>(i));
-        Source& source                  = sources.at(static_cast<std::size_t>(codec));
-        const std::size_t offset = static_cast<std::size_t>(source.next) * source.record_bytes;
-        if (offset + source.record_bytes > source.bytes.size()) {
-            throw artifact::ArtifactError("routed-expert records are shorter than their codec map");
-        }
-        jobs.push_back(Job{.layer  = i / ops::kMoeExperts,
-                           .expert = i % ops::kMoeExperts,
-                           .record = source.bytes.subspan(offset, source.record_bytes)});
-        ++source.next;
-    }
-    for (const Source& source : sources) {
-        if (static_cast<std::size_t>(source.next) * source.record_bytes != source.bytes.size()) {
-            throw artifact::ArtifactError("routed-expert record count differs from the codec map");
-        }
-    }
-
-    constexpr std::size_t kThreads   = 8;
-    constexpr auto kProgressInterval = std::chrono::milliseconds(250);
-    const bool report                = progress != nullptr && progress->callback;
-    std::atomic<std::uint64_t> written{0};
-    std::mutex state_mutex;
-    std::condition_variable finished_cv;
-    std::size_t finished = 0;
-    std::exception_ptr failure;
-    {
-        // jthreads join on every exit path, including a failed thread start or a throwing
-        // progress callback.
-        std::vector<std::jthread> threads;
-        threads.reserve(kThreads);
-        for (std::size_t t = 0; t < kThreads; ++t) {
-            threads.emplace_back([&, t] {
-                try {
-                    for (std::size_t j = t; j < jobs.size(); j += kThreads) {
-                        store.write_record(jobs[j].layer, jobs[j].expert, jobs[j].record);
-                        written.fetch_add(jobs[j].record.size(), std::memory_order_relaxed);
-                    }
-                } catch (...) {
-                    const std::lock_guard<std::mutex> lock(state_mutex);
-                    if (!failure) { failure = std::current_exception(); }
-                }
-                {
-                    const std::lock_guard<std::mutex> lock(state_mutex);
-                    ++finished;
-                }
-                finished_cv.notify_one();
-            });
-        }
-        std::uint64_t total = 0;
-        for (const Job& job : jobs) { total += job.record.size(); }
-        std::unique_lock<std::mutex> lock(state_mutex);
-        // At least one report, the last one after every worker finished.
-        do {
-            (void)finished_cv.wait_for(lock, kProgressInterval,
-                                       [&] { return finished == threads.size(); });
-            if (report) {
-                lock.unlock();
-                progress->callback("experts", written.load(std::memory_order_relaxed), total);
-                lock.lock();
-            }
-        } while (finished != threads.size());
-    }
-    if (failure) { std::rethrow_exception(failure); }
-}
-
 } // namespace
 
+const ExpertHostStore&
+LoadedModel::full_expert_store(const artifact::LoadProgress* progress) const {
+    std::call_once(full_store_once_, [&] {
+        auto store = std::make_unique<ExpertHostStore>(experts_->codecs(), kExpertHostChunkBytes);
+        std::atomic<std::size_t> written{0};
+        experts_->stream(
+            [&](std::span<const ExpertRecordView> chunk, std::size_t) {
+                // Host copies finish before the call returns, so the slot is free at once.
+                for (const ExpertRecordView& record : chunk) {
+                    store->write_record(record.index / ops::kMoeExperts,
+                                        record.index % ops::kMoeExperts, record.bytes);
+                }
+                written.fetch_add(chunk.size(), std::memory_order_relaxed);
+                return artifact::Reader::Completion{};
+            },
+            progress);
+        if (written.load() != experts_->codecs().size()) {
+            throw artifact::ArtifactError(
+                "the routed-record pass wrote " + std::to_string(written.load()) + " of " +
+                std::to_string(experts_->codecs().size()) + " records into the host store");
+        }
+        full_store_ = std::move(store);
+    });
+    return *full_store_;
+}
+
+void LoadedModel::finish_dense_load() const {
+    if (dense_.streaming_pending()) {
+        timed_startup_phase("dense-weights-wait", [&] { dense_.finish_streaming(); });
+    }
+}
+
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress) {
+                         artifact::LoadProgress* progress, DenseLoad load) {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
         throw artifact::ArtifactError("artifact is " + identity.model_id + "/" +
@@ -660,9 +598,11 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                                       std::string(kWeightsId));
     }
     artifact::Binder binder(reader);
-    const ModelPlan plan     = bind_model(binder);
-    ngram_                   = plan.ngram;
-    dense_                   = artifact::materialize(reader, binder.finish(), device, progress);
+    const ModelPlan plan = bind_model(binder);
+    ngram_               = plan.ngram;
+    dense_ = load == DenseLoad::Overlapped
+                 ? artifact::start_materialization(reader, binder.finish(), device, progress)
+                 : artifact::materialize(reader, binder.finish(), device, progress);
     const auto take_resource = [&](std::size_t index) {
         const std::vector<std::byte> bytes = dense_.take_resource_bytes(plan.frontend.at(index));
         return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -677,8 +617,12 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         .video_preprocessor_config_json = take_resource(5),
     };
 
-    experts_ = std::make_unique<ExpertHostStore>(plan.codecs, kExpertHostChunkBytes);
-    fill_expert_store(binder, plan, *experts_, progress);
+    const auto record_range = [&](const ObjectHandle records) {
+        const artifact::PayloadSpan payload = binder.payload(records);
+        return artifact::FileRange{payload.absolute_offset, payload.data.size()};
+    };
+    experts_ = std::make_unique<ExpertRecordSource>(
+        reader.path(), plan.codecs, record_range(plan.e2m1_records), record_range(plan.f3_records));
 
     const auto& d   = dense_;
     view_.embedding = materialize_matrix(d, plan.embedding);

@@ -350,6 +350,8 @@ public:
         out.decode_rounds       = published_decode_rounds_.load(std::memory_order_relaxed);
         out.decode_row_rounds   = published_decode_row_rounds_.load(std::memory_order_relaxed);
         out.mixed_decode_rounds = published_mixed_decode_rounds_.load(std::memory_order_relaxed);
+        out.widest_decode_round_tokens =
+            published_widest_decode_round_tokens_.load(std::memory_order_relaxed);
         // Background spill changes tier counters while the scheduler sleeps idle, so observers
         // read the RAM tier live and the disk tier whenever its index lock is free.
         assign_kv_ram_stats(out, instance_.program->kv_ram_snapshot());
@@ -378,6 +380,8 @@ private:
                                            std::memory_order_relaxed);
         published_mixed_decode_rounds_.store(cumulative_stats_.mixed_decode_rounds,
                                              std::memory_order_relaxed);
+        published_widest_decode_round_tokens_.store(cumulative_stats_.widest_decode_round_tokens,
+                                                    std::memory_order_relaxed);
     }
 
     static void assign_kv_ram_stats(RuntimeStats& out, const auto& ram) noexcept {
@@ -963,11 +967,25 @@ private:
         {
             std::lock_guard lock(request->mutex);
             if (request->done) { return; }
+            log_request_completion(*request, request->generated.size(), std::nullopt);
             request->error = std::move(error);
             request->done  = true;
         }
         if (mark_completed(request)) { release_reserved_capacity(); }
         request->cv.notify_one();
+    }
+
+    void log_request_completion(const Request& request, std::size_t output_tokens,
+                                std::optional<FinishReason> reason) noexcept {
+        if constexpr (requires {
+                          instance_.program->log_request_completion(
+                              request.id, request.prompt_summary.prompt_tokens, output_tokens,
+                              request.options.execution.sampling, reason);
+                      }) {
+            instance_.program->log_request_completion(
+                request.id, request.prompt_summary.prompt_tokens, output_tokens,
+                request.options.execution.sampling, reason);
+        }
     }
 
     static void discard_replacement(const std::shared_ptr<Request>& request) {
@@ -1102,6 +1120,7 @@ private:
         {
             std::lock_guard lock(request->mutex);
             if (request->done) { return; }
+            log_request_completion(*request, result.generated_token_ids.size(), reason);
             request->result = std::move(result);
             request->done   = true;
         }
@@ -1881,6 +1900,27 @@ private:
         complete_cancelled(request);
     }
 
+    // At an orderly shutdown boundary every settled active request keeps its reusable state as
+    // a retained lane, as a cancellation does, so shutdown_kv_tiers saves it before fail_all
+    // aborts the lane. The lane of a drained copy hold (`held_lane`, kMaximumConcurrency for
+    // none) and a live transfer's lane are not settled and are skipped.
+    void retain_active_lanes_for_shutdown(std::uint32_t held_lane) noexcept {
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& request = slots_[lane];
+            if (request == nullptr || held_lane == lane ||
+                (live_transfer_ && live_transfer_->request == request)) {
+                continue;
+            }
+            detail::run_secondary_cleanup([&] {
+                if (request->decode_ready) {
+                    (void)instance_.program->retain_reusable_lane(lane);
+                } else {
+                    (void)instance_.program->revert_cancelled_prefill_lane(lane);
+                }
+            });
+        }
+    }
+
     [[nodiscard]] bool expire_pending_requests() {
         std::vector<std::shared_ptr<Request>> cancelled;
         std::vector<std::shared_ptr<Request>> expired;
@@ -2037,13 +2077,60 @@ private:
         return requests;
     }
 
-    void reclaim_completed_gpu_cache() {
+    // Releases one retained lane after saving its continuation to the host tiers (RAM, or the
+    // disk tier directly when RAM cannot hold it), so a later turn restores it instead of
+    // recomputing it. Unless `may_block` (nothing else can make progress meanwhile), the capture
+    // never waits for a disk write: while it is in flight the lane stays retained and this
+    // returns false for a later boundary to retry. A capture the tiers cannot store (no host
+    // tier, a failed spill) still releases the lane.
+    [[nodiscard]] bool release_retained_lane(std::uint32_t lane, bool may_block) {
+        std::uint64_t ram_id = 0;
+        bool deferred        = false;
+        (void)instance_.program->capture_retained_lane(lane, &ram_id, may_block, &deferred);
+        if (deferred) { return false; }
+        // The capture's page copies read the lane's pages before they are released; the tier
+        // waits for all its pending copies, normally just this one.
+        if (ram_id != 0) { instance_.program->wait_kv_ram_copies(); }
+        instance_.program->evict_retained_lane(lane);
+        invalidate_lane_plans(lane);
+        return true;
+    }
+
+    // The retained lane, outside `skipped`, whose release costs least
+    // (Program::retained_lane_precedes).
+    [[nodiscard]] std::optional<std::uint32_t>
+    cheapest_retained_lane(const std::array<bool, kMaximumConcurrency>& skipped) const {
+        std::optional<std::uint32_t> victim;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (!slots_[lane] && instance_.program->has_retained_lane(lane)) {
-                instance_.program->evict_retained_lane(lane);
-                invalidate_lane_plans(lane);
+            if (slots_[lane] || skipped.at(lane) || !instance_.program->has_retained_lane(lane)) {
+                continue;
+            }
+            if (!victim || instance_.program->retained_lane_precedes(lane, *victim)) {
+                victim = lane;
             }
         }
+        return victim;
+    }
+
+    // True when some admitted request other than `lane` (none: any) occupies a slot, so a
+    // boundary that waits for a disk write would stall it.
+    [[nodiscard]] bool others_admitted(std::optional<std::uint32_t> lane) const noexcept {
+        for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
+            if (other != lane && slots_[other] != nullptr) { return true; }
+        }
+        return false;
+    }
+
+    // Releases every retained lane whose save is not in flight, saving each first. Returns
+    // whether every retained lane was released.
+    [[nodiscard]] bool reclaim_completed_gpu_cache(bool may_block) {
+        bool released = true;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (!slots_[lane] && instance_.program->has_retained_lane(lane)) {
+                released = release_retained_lane(lane, may_block) && released;
+            }
+        }
+        return released;
     }
 
     // Window growth is committed before decode membership is built. Live transfer plans hold
@@ -2075,9 +2162,17 @@ private:
                                                        request->id, window.suspension_bytes)) {
                     continue;
                 }
+                // Retained lanes fund the window one at a time, cheapest first, each saved
+                // before its pages are released; a lane whose save is in flight is skipped.
                 bool granted = instance_.program->grant_window(lane, window);
-                if (!granted) {
-                    reclaim_completed_gpu_cache();
+                std::array<bool, kMaximumConcurrency> deferred{};
+                while (!granted) {
+                    const auto victim = cheapest_retained_lane(deferred);
+                    if (!victim) { break; }
+                    if (!release_retained_lane(*victim, !others_admitted(lane))) {
+                        deferred.at(*victim) = true;
+                        continue;
+                    }
                     granted = instance_.program->grant_window(lane, window);
                 }
                 if (granted) {
@@ -2089,10 +2184,14 @@ private:
                     changed = true;
                     return;
                 }
-                if (!request->completion_member) {
-                    (void)instance_.program->reserve_suspension_credit(request->id,
-                                                                       request->suspension_bytes);
-                }
+            }
+            // No window was granted: return the credit to the held window. Besides this
+            // attempt's own reservations, that releases the tentative growth credit of a
+            // KV-pressure transaction that ends here without growth, such as one whose later
+            // victim could not start its suspension.
+            if (!request->completion_member) {
+                (void)instance_.program->reserve_suspension_credit(request->id,
+                                                                   request->suspension_bytes);
             }
         };
         if (growth_priority_ != 0) {
@@ -2295,9 +2394,11 @@ private:
                 continue;
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                 if (slots_[lane]) continue;
-                if (instance_.program->has_retained_lane(lane)) {
-                    instance_.program->evict_retained_lane(lane);
-                    invalidate_lane_plans(lane);
+                // A retained lane is saved before the resume replaces it; one whose save is in
+                // flight is skipped for another free lane or a later boundary.
+                if (instance_.program->has_retained_lane(lane) &&
+                    !release_retained_lane(lane, !others_admitted(std::nullopt))) {
+                    continue;
                 }
                 const bool claimed = joins_cohort && !request->completion_member;
                 if (claimed && !claim_completion(request)) continue;
@@ -2549,7 +2650,21 @@ private:
         } else
             return false;
 
-        reclaim_completed_gpu_cache();
+        // Returns the recipient's credit, which may have grown to the growth window above, to
+        // the window the recipient holds.
+        const auto restore_recipient_credit = [&] {
+            if (recipient && !recipient->completion_member) {
+                (void)instance_.program->reserve_suspension_credit(recipient->id,
+                                                                   recipient->suspension_bytes);
+            }
+        };
+        // A retained lane whose save is still in flight funds the transaction at a later
+        // boundary; suspending an active request meanwhile would trade live work for optional
+        // cache state.
+        if (!reclaim_completed_gpu_cache(build_round_membership().empty())) {
+            restore_recipient_credit();
+            return false;
+        }
         if (recipient && reclaim_unused_windows(needed, recipient.get())) {
             growth_priority_ = recipient->id;
             return true;
@@ -2627,6 +2742,7 @@ private:
                     replacement_.reset();
                 }
                 growth_priority_ = 0;
+                restore_recipient_credit();
                 return false;
             }
             if (replacement) {
@@ -2634,10 +2750,7 @@ private:
                 if (replacement_claimed) release_completion_claim(replacement);
             }
         }
-        if (recipient && !recipient->completion_member) {
-            (void)instance_.program->reserve_suspension_credit(recipient->id,
-                                                               recipient->suspension_bytes);
-        }
+        restore_recipient_credit();
         return false;
     }
 
@@ -4012,6 +4125,21 @@ private:
         publish_runtime_stats();
     }
 
+    [[nodiscard]] BatchedGeneratedRound decode_round(const RoundMembership& live) {
+        const auto lanes = live.lane_span();
+        if constexpr (requires { instance_.program->speculation_logging(); }) {
+            if (instance_.program->speculation_logging()) {
+                std::array<std::uint64_t, kMaximumConcurrency> ids{};
+                for (std::size_t row = 0; row < lanes.size(); ++row) {
+                    ids[row] = slots_[lanes[row]]->id;
+                }
+                return instance_.program->decode_batch(lanes, live.budget_span(),
+                                                       std::span(ids).first(lanes.size()));
+            }
+        }
+        return instance_.program->decode_batch(lanes, live.budget_span());
+    }
+
     // With `owner`, the round is mixed: the prefill owner's next step runs in the same target
     // forward (Program::decode_batch_with_prefill) and resolves after the decode rows.
     void run_decode_round(const RoundMembership& membership,
@@ -4047,7 +4175,7 @@ private:
             round = mixed.round;
             owner_step.emplace(mixed.prefill);
         } else {
-            round = instance_.program->decode_batch(lanes, live.budget_span());
+            round = decode_round(live);
         }
         // Rows the target could not sample fail alone after the others commit (row_errors).
         std::array<std::uint8_t, kMaximumConcurrency> failed{};
@@ -4148,6 +4276,10 @@ private:
             ++cumulative_stats_.decode_rounds;
             if (owner_step) { ++cumulative_stats_.mixed_decode_rounds; }
             cumulative_stats_.decode_row_rounds += resolved.size;
+            // At most kMaximumConcurrency rows times a verification width: far below 2^32.
+            cumulative_stats_.widest_decode_round_tokens =
+                std::max(cumulative_stats_.widest_decode_round_tokens,
+                         static_cast<std::uint32_t>(resolved.size) * round.row_stride);
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (!failed[row] && !cancelled[row] && !rejected[row]) {
@@ -4303,6 +4435,39 @@ private:
         bool stable_decode_epoch = false;
         for (;;) {
             const bool control_changed = control_dirty_.exchange(false, std::memory_order_acquire);
+            std::optional<Clock::time_point> maintenance_deadline;
+            if constexpr (requires { instance_.program->idle_lane_deadline(); }) {
+                try {
+                    std::scoped_lock execution_lock(execution_mutex_);
+                    // Deadline wakes enter here before the ordinary scheduler body. Stop disk
+                    // idle maintenance before any expiry capture/reclaim touches the tiers.
+                    instance_.program->set_cache_idle(false);
+                    if (!copy_hold_ && !live_transfer_) {
+                        if (const auto lane = instance_.program->expire_idle_lane()) {
+                            invalidate_lane_plans(*lane);
+                            publish_runtime_stats();
+                        }
+                        maintenance_deadline = instance_.program->idle_lane_deadline();
+                    }
+                    bool pending = false;
+                    {
+                        std::scoped_lock lock(queue_mutex_);
+                        pending = !pending_.empty() || stopping_;
+                    }
+                    const auto refill_poll = instance_.program->service_expert_refill(
+                        !pending && !prefill_lane_ && !suspended_prefill_lane_ && !copy_hold_ &&
+                        !live_transfer_);
+                    if (refill_poll) {
+                        const auto deadline = Clock::now() + *refill_poll;
+                        if (!maintenance_deadline || deadline < *maintenance_deadline) {
+                            maintenance_deadline = deadline;
+                        }
+                    }
+                } catch (...) {
+                    fail_executor(std::current_exception());
+                    return;
+                }
+            }
             if (stable_decode_epoch && !control_changed && recovery_queue_.empty()) {
                 try {
                     std::scoped_lock execution_lock(execution_mutex_);
@@ -4346,7 +4511,20 @@ private:
             {
                 std::unique_lock lock(queue_mutex_);
                 if (idle && copies_ready) {
-                    queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                    const auto wake = [&] {
+                        return stopping_ || !pending_.empty() ||
+                               control_dirty_.load(std::memory_order_acquire);
+                    };
+                    if (maintenance_deadline) {
+                        queue_cv_.wait_until(lock, *maintenance_deadline, wake);
+                    } else {
+                        queue_cv_.wait(lock, wake);
+                    }
+                    // A deadline is a control boundary even when ingress stays empty.
+                    if (maintenance_deadline && Clock::now() >= *maintenance_deadline &&
+                        !stopping_ && pending_.empty()) {
+                        continue;
+                    }
                 } else if (idle) {
                     queue_cv_.wait_for(lock, std::chrono::milliseconds(20),
                                        [&] { return stopping_ || !pending_.empty(); });
@@ -4361,7 +4539,11 @@ private:
                                 cancel_lane(copy_hold_->lane);
                             }
                         });
+                        // A drained hold's lane never settled its restore: it is not retained.
+                        const std::uint32_t held_lane =
+                            copy_hold_ ? copy_hold_->lane : kMaximumConcurrency;
                         drain_copy_hold_before_abort();
+                        retain_active_lanes_for_shutdown(held_lane);
                         detail::run_secondary_cleanup(
                             [&] { instance_.program->shutdown_kv_tiers(load_progress_); });
                     }
@@ -4589,6 +4771,7 @@ private:
     std::atomic<std::uint64_t> published_decode_rounds_{0};
     std::atomic<std::uint64_t> published_decode_row_rounds_{0};
     std::atomic<std::uint64_t> published_mixed_decode_rounds_{0};
+    std::atomic<std::uint32_t> published_widest_decode_round_tokens_{0};
     std::atomic<std::uint32_t> published_waiting_requests_{0};
     std::atomic<bool> control_dirty_{true};
     bool stopping_ = false;

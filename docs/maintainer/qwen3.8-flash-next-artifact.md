@@ -21,7 +21,8 @@ target_key = qwen3_8_flash_next
 The artifact contains the Text model only: six frontend resources, the token embedding, 48
 decoder layers, the final hyper-connection, the output head, and the routed experts. Vision and
 MTP tensors are not stored, and the 51.2B-parameter n-gram (PLE) table stays outside the artifact
-(`ngram_table.int8.bin`, read by `src/targets/qwen3_8_flash_next/impl/ngram_table.*`); the
+(`ngram_table.int8.bin`, read by `src/targets/qwen3_8_flash_next/impl/ngram_table.*`, optionally
+with a RAM-resident subset of rows); the
 artifact carries its hash constants (Section 5.2) so they can be checked against the table
 header. Every format is fixed by the weights profile. An optional complete DFlash2 companion
 appends the objects of Section 10 under the same identity; it does not replace or requantize any
@@ -262,6 +263,16 @@ most-routed experts (by calibration route count) in GPTQ NVFP4 (E4M3 scale per 1
 FP32 multiplier per matrix. The converter repacks every code, scale, multiplier, and book word
 without changing it; the BF16 checkpoint's routed-expert tensors are never read.
 
+The optional startup-selected gfx1201 expert helper changes placement, not this artifact.
+`--expert-helper-pci` copies selected records, matrix scales and books byte-for-byte into an
+immutable helper bank, and the host keeps only the tail records neither device holds (expert-helper document, 11.3). Its compiled
+CALIB routing profile is target-private performance policy, not weight metadata or an artifact
+object. There is no runtime placement JSON sidecar. Ownership is fixed for the Program lifetime,
+while primary cache residency may change. Helper PCI/placement does not enter the continuation
+fingerprint: same-mode transport remains exact, while cross-mode execution is checked
+numerically rather than requiring bitwise identity across reduction profiles. Helper inference
+qualification remains pending; see the [helper plan](qwen3.8-flash-next-expert-helper.md).
+
 ## 7. Inventory summary
 
 | Component | Objects |
@@ -351,11 +362,18 @@ extra or mismatched objects.
 - NVFP4 dense parents bind with their stored `d_w` and `input_scale_divisor = 0`: the artifact
   stores no activation divisor, and the Flash-Next NVFP4 projections accept that as A16-only
   weights, whose routes never quantize the activation.
-- Every routed-expert record is copied into the device-mapped pinned host store
-  (`ExpertHostStore`; record `i` of a codec tensor at `base + i * record_bytes`, 256-byte
-  aligned) and addressed through the per-layer device expert tables; each layer's shared-expert
-  record and its multipliers stay in device memory, as `moe_experts` `shared_record` and
-  `shared_matrix_scales`.
+- The routed-expert records are not materialized by the binder: `LoadedModel` keeps the codec
+  map and the file ranges of the two record tensors (`ExpertRecordSource`; record `i` of a codec
+  tensor at `base + i * record_bytes`, 256-byte aligned), and the Program reads every record once,
+  after its placement is final, with the sequential direct-I/O stream. Without the expert helper
+  each record is copied into the device-mapped pinned host store (`ExpertHostStore`) and
+  addressed through the per-layer device expert tables. With it, the Program's placement sends a
+  P record straight into its fixed slot of the 5090, an H record to the R9700's bank (and to a
+  5090 flex slot if selected for a warm mirror), and only a T record into the store. The store's
+  address for any other record is 0 with the codec tag, and no Op reads through it. Startup
+  never holds the full 50.3 GB. Later mirror refills use the R9700 bank rather than the store;
+  see [Mirrors of helper records](qwen3.8-flash-next-expert-helper.md#114-mirrors-of-helper-records-in-flex-slots). Each layer's shared-expert record and its multipliers stay in device memory, as
+  `moe_experts` `shared_record` and `shared_matrix_scales`.
 - The n-gram hash constants are read on the host (`LoadedModel::ngram_constants`) for comparison
   with the table header; every other tensor is device-resident.
 - Presence of `dflash/feature_projection` requires all 66 companion objects from Section 10.
@@ -424,8 +442,8 @@ not exist; a failed run can leave an incomplete file, which must be removed expl
 retrying. `tests/targets/qwen3_8_flash_next/test_dflash_conversion.py` checks append transport,
 fused row order, direct kernel/codebook bytes and incompatible-input rejection.
 
-The companion enables native chain-only DFlash2 serving with a full shared FP8 head and
-adaptive K0..3. Conversion/binding tests are separate from the native same-column numerical-floor,
+The companion enables native chain-only DFlash2 serving with a full shared FP8 head, fixed
+K0..7 and an adaptive default over the calibrated K0..3 arms. Conversion/binding tests are separate from the native same-column numerical-floor,
 accepted-prefix, forced-picker and complete-state continuation qualifications in the
 [Program plan](qwen3.8-flash-next-plan.md#native-dflash2-qualification-status).
 The optimized proposal-head flag and explicit verification widths are unsupported.

@@ -1660,6 +1660,53 @@ __global__ void __launch_bounds__(kThreads)
     residual_out[token * kWords + word] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
 }
 
+constexpr int kJoinedInjectThreads = 64;
+constexpr int kJoinedInjectTile    = 4 * kJoinedInjectThreads;
+static_assert(kHidden % kJoinedInjectTile == 0);
+
+// Grid (T, 2560 / tile): one thread owns four adjacent hidden values in all four streams.
+// Reuse the rounded join in registers; no intermediate tensor or shared memory is needed.
+// Exact in-place injection is safe because no other thread reads or writes these elements.
+// Triggering dependents at entry lets the next read stage immutable weights; it still waits
+// for this grid before accessing the residual.
+__global__ void __launch_bounds__(kJoinedInjectThreads)
+    inject_joined_kernel(const std::uint16_t* residual, const float* __restrict__ local,
+                         const std::int32_t* __restrict__ compact_map,
+                         const std::uint16_t* __restrict__ remote,
+                         const float* __restrict__ write_scale, std::uint16_t* residual_out,
+                         int remote_columns) {
+    const int token = static_cast<int>(blockIdx.x);
+    const int row =
+        static_cast<int>(blockIdx.y) * kJoinedInjectTile + static_cast<int>(threadIdx.x) * 4;
+    pdl::trigger_dependents();
+    float4 sum       = load_vec<float4>(local + token * kHidden + row);
+    const int column = min(max(compact_map[token], -1), remote_columns - 1);
+    if (column >= 0) {
+        const auto bits =
+            load_vec<uint2>(remote + static_cast<std::int64_t>(column) * kHidden + row);
+        sum.x += bf16_bits_to_float(static_cast<std::uint16_t>(bits.x));
+        sum.y += bf16_bits_to_float(static_cast<std::uint16_t>(bits.x >> 16));
+        sum.z += bf16_bits_to_float(static_cast<std::uint16_t>(bits.y));
+        sum.w += bf16_bits_to_float(static_cast<std::uint16_t>(bits.y >> 16));
+    }
+    const float2 low  = __bfloat1622float2(__floats2bfloat162_rn(sum.x, sum.y));
+    const float2 high = __bfloat1622float2(__floats2bfloat162_rn(sum.z, sum.w));
+#pragma unroll
+    for (int stream = 0; stream < kStreams; ++stream) {
+        const int index        = token * kFlat + stream * kHidden + row;
+        const float scale      = write_scale[token * kStreams + stream];
+        const uint2 bits       = load_vec<uint2>(residual + index);
+        const __nv_bfloat162 a = __floats2bfloat162_rn(
+            fmaf(scale, low.x, bf16_bits_to_float(static_cast<std::uint16_t>(bits.x))),
+            fmaf(scale, low.y, bf16_bits_to_float(static_cast<std::uint16_t>(bits.x >> 16))));
+        const __nv_bfloat162 b = __floats2bfloat162_rn(
+            fmaf(scale, high.x, bf16_bits_to_float(static_cast<std::uint16_t>(bits.y))),
+            fmaf(scale, high.y, bf16_bits_to_float(static_cast<std::uint16_t>(bits.y >> 16))));
+        store_vec(residual_out + index, make_uint2(*reinterpret_cast<const unsigned*>(&a),
+                                                   *reinterpret_cast<const unsigned*>(&b)));
+    }
+}
+
 template <int kRowsPerWarp>
 void launch_down_write(const std::uint16_t* residual, const std::uint16_t* norm_weight,
                        HyperConnectionFp8Planes down, const std::uint16_t* write_weight,
@@ -1824,6 +1871,17 @@ void hyper_connection_inject_launch(const std::uint16_t* residual,
     inject_kernel<<<dim3(tokens, kFlat / (8 * kThreads)), kThreads, 0, stream>>>(
         reinterpret_cast<const uint4*>(residual), reinterpret_cast<const uint4*>(block_output),
         write_scale, reinterpret_cast<uint4*>(residual_out));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void hyper_connection_inject_joined_launch(const std::uint16_t* residual, const float* local,
+                                           const std::int32_t* compact_map,
+                                           const std::uint16_t* remote, const float* write_scale,
+                                           std::uint16_t* residual_out, std::int32_t tokens,
+                                           std::int32_t remote_columns, cudaStream_t stream) {
+    inject_joined_kernel<<<dim3(tokens, kHidden / kJoinedInjectTile), kJoinedInjectThreads, 0,
+                           stream>>>(residual, local, compact_map, remote, write_scale,
+                                     residual_out, remote_columns);
     CUDA_CHECK(cudaGetLastError());
 }
 

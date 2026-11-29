@@ -409,9 +409,8 @@ struct Fp8LinearSmallTProductionSchedule<Fp8FlashNextMixerOutGeometry, ActiveTok
     using Type = typename Fp8FlashNextSmallTProductionSchedule<ActiveTokens>::Type;
 };
 
-// Small-T MMA column tiers of the Flash-Next problems, measured on the RTX 5090: eight K warps
-// (512-column groups) through 24 columns, four (256-column groups) for 32 and 48. Each tile masks
-// the columns beyond T.
+// Flash-Next small-T MMA uses eight K64 warps through the 24-column tile and four for wider
+// tiles. Each CTA advances by one full warp group along K, and masks columns beyond T.
 template <class Geometry, int TileTokens>
 struct Fp8FlashNextA16SmallTMmaProductionSchedule {
     static_assert(std::is_same_v<Geometry, Fp8FlashNextGdnInputGeometry> ||

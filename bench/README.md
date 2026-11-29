@@ -225,13 +225,15 @@ cmake --build build --parallel 4 --target ninfer_lane_batched_state_bench
 `ninfer_moe_experts_bench` measures `moe_experts` at the Qwen3.8-Flash-Next geometry (2560 hidden,
 512 routed experts top-10, intermediate 640, NVFP4 shared-expert record) with 32 NVFP4 and 480 F3
 expert records. Configurations: 0 all records in VRAM with uniform routing, 1 all records in mapped
-pinned host memory (PCIe), 2 odd experts on the host with skewed routing. Each call is a captured graph replayed cold; it reports microseconds, DRAM or PCIe
+pinned host memory (PCIe), 2 odd experts on the host with skewed routing. Each placement point runs
+the A16 and A8 activation profiles (`--activations a16|a8|both`). Each call is a captured graph replayed cold; it reports microseconds, DRAM or PCIe
 GB/s against `1674.5` and `26.8 GB/s`, and TFLOP/s.
 
 ```bash
 cmake --build build --parallel 4 --target ninfer_moe_experts_bench
 ./build/bench/ninfer_moe_experts_bench --tokens 1 --config 0
 ./build/bench/ninfer_moe_experts_bench --tokens 4096 --config 2
+./build/bench/ninfer_moe_experts_bench --suite placement --config 0 --tokens 16384 --activations both
 ```
 
 ## Hyper-connection read Op benchmark
@@ -642,8 +644,9 @@ cmake --build build --parallel --target ninfer_bf16_linear_add_bench
 
 `ninfer_attn_input_proj_bench` measures the registered public `attn_input_proj()` weight/shape
 contracts timed through policy entries: the 27B BF16 and NVFP4 single-parent Q/K/gate/V
-projections. Fixture packing and
-public workspace capacity queries happen before timing. Every sample and profiler range contains
+projections (`--format all`), and the Flash-Next `[13312,2560]` NVFP4 projection
+(`--format nvfp4-flash-next --nvfp4-policy a16`). Fixture packing and public workspace capacity
+queries happen before timing. Every sample and profiler range contains
 exactly one public Op call, so production owns format-specific dispatch and launch decomposition.
 
 ```bash
@@ -655,6 +658,9 @@ cmake --build build --parallel --target ninfer_attn_input_proj_bench
 ./build/bench/ninfer_attn_input_proj_bench \
   --format nvfp4 --nvfp4-policy a4 --tokens 1024 \
   --cache cold --warmup 10 --profile
+./build/bench/ninfer_attn_input_proj_bench \
+  --format nvfp4-flash-next --nvfp4-policy a16 --tokens 16,24,32,36,40,48,56,64 \
+  --cache cold --warmup 10 --repeat 150
 ```
 
 The stateful GDN projection/convolution/snapshot contract remains in its own public Op benchmark;

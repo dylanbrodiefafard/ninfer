@@ -3,8 +3,20 @@
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <stdexcept>
 
 namespace ninfer {
+
+// Setup failures are recoverable at startup, including opaque driver allocation failures.
+class CudaGraphError : public std::runtime_error {
+public:
+    CudaGraphError(const char* operation, cudaError_t status);
+
+    [[nodiscard]] cudaError_t status() const noexcept { return status_; }
+
+private:
+    cudaError_t status_;
+};
 
 class DecodeGraphDefinition {
 public:

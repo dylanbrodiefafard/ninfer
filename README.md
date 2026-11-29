@@ -359,7 +359,10 @@ mixture-of-experts model whose 24,576 routed experts live in pinned host RAM beh
 cache, with its 8-bit n-gram table read from an SSD. Qwen3.8-27B remains the recommended model.
 The [artifact guide](docs/maintainer/qwen3.8-flash-next-artifact.md) covers the conversion; the
 52 GB n-gram table (`ngram_table.int8.bin`) stays outside the artifact. Loading takes about a
-minute and needs at least 70 GB of free host RAM, of which the experts pin about 50 GB.
+minute and needs at least 70 GB of free host RAM, of which the experts pin about 50 GB. With the
+experimental expert helper (`--expert-helper-pci`) the host pins only the tail records neither GPU
+holds, about 6 GB at `--kv-capacity 800000`; `--expert-residency adaptive` adds 8 empty records
+per codec of slack, about 38 MB, and moves records between the cards and host RAM while serving.
 
 ```bash
 build/apps/ninfer-serve models/qwen3.8-flash-next-f3-fp8-nvfp4.ninfer \
@@ -374,20 +377,50 @@ cache takes the GPU memory left after it, so a smaller pool raises the expert hi
 `--kv-capacity auto` reserves `--max-concurrency × --max-context` tokens. Up to twelve requests
 run in one decode batch; a prompt is processed in 16,384-token steps, between which other
 requests decode and a short prompt may start. `--qsa-select-budget 512|1024|2048` sets the QSA
-blocks each query attends to (default 512).
+blocks each query attends to (default 512). Routed experts use E4M3 activations with FP32 row
+scales by default (`--expert-prefill-activation a8`). This speeds up prefill at the cost of
+higher measured mean KL. Use `--expert-prefill-activation a16` for BF16 routed-expert prefill.
+Dense prefill, decode, and verification stay A16.
 
 Exact-prefix reuse retains complete QSA/GDN/PLE state and prefills only a new suffix. The shared
 RAM and inclusive SSD cache tiers preserve evicted continuations; RAM-on requests use funded
 output windows and may suspend under KV pressure. The optional DFlash2 artifact
-`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer` enables adaptive chain drafting over K=0..3
-with the full shared head; base artifacts stay non-speculative. Use `--spec none` to disable it,
-or `--spec dflash --draft-tokens 3` for fixed K3. Retention and host tiers preserve complete
+`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer` enables adaptive chain drafting over the
+measured arms (K=0..3 on the primary alone, up to K5 with `--expert-helper-pci`) with the full
+shared head; base artifacts stay non-speculative. Use
+`--spec none` to disable it, or `--spec dflash --draft-tokens K` for a fixed K in 0..7. Retention and host tiers preserve complete
 speculative continuation. Context checkpoints, the optimized proposal-head flag, explicit verify
 widths, Vision and INT8 KV are unsupported.
 Tools, constraints, reasoning budgets, logprobs and p-less sampling work as for the 27B.
 [Native Gen5 measurements](docs/performance.md#flash-next-native-dflash2-gen5-2026-11-17)
 compare the product default, the base artifact, Strata, and RAM conversation TTFT. Speculation is workload-dependent;
 the base artifact wins the measured high-concurrency HTTP cases.
+
+### Experimental R9700 expert helper
+
+Flash-Next alone accepts `--expert-helper-pci 0000:13:00.0` in a build configured with
+`-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 that computes
+an immutable subset of the routed experts in decode, verification and prefill; one RTX 5090
+remains the primary. Routing, shared experts, the draft network and all request state stay on
+CUDA. This is not a general ROCm port or
+a multi-GPU Engine. The flag defaults off; ordinary OFF builds discover no HIP toolchain and
+reject the option explicitly. See the [dual-card build recipe](docs/maintainer/code-quality.md#opt-in-dual-card-development-container).
+
+Dual-card runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent
+in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime also honors
+`CUDA_VISIBLE_DEVICES` as its device filter, so a `CUDA_VISIBLE_DEVICES` that selects the NVIDIA
+primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
+cause. The dual-card container script sets both.
+
+Placement uses a compiled routing profile, not a runtime JSON sidecar. Startup copies original
+expert records without repacking, checks their bytes and a mailbox nonce, and fails rather than
+falling back if the selected device or exchange is unusable. Extra host memory includes two
+16 MiB upload buffers (released after upload) and exchange storage sized to the prefill ring and
+decode packet capacities. Helper VRAM is separate from the CUDA KV budget. The helper rounds its
+FP32 sum to BF16 on export; the primary widens it for the FP32 join and rounds the sum to BF16
+before residual injection. Cross-mode arithmetic need not be bitwise identical. Helper-enabled inference,
+startup/lifecycle and end-to-end performance qualification are **pending**; no speedup or
+production-readiness claim is made. Ordinary Flash-Next measurements above are CUDA-only.
 
 ## Docker
 

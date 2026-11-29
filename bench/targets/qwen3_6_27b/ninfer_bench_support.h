@@ -96,6 +96,7 @@ struct BenchOptions {
     // qwen3.8-flash-next only.
     std::string ngram_table_path;
     std::optional<QsaSelectBudget> qsa_select_budget;
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
     bool profile_measured = false;
     OutputFormat output   = OutputFormat::Table;
     std::string output_file;

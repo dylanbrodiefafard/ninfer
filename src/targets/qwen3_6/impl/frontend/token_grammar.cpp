@@ -388,8 +388,9 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
                 }
             }
         }
-        auto output = words.subspan(node * mask_words, mask_words);
-        if (!nodes[node]) {
+        auto output   = words.subspan(node * mask_words, mask_words);
+        auto& matcher = nodes[node];
+        if (!matcher) {
             std::fill(output.begin(), output.end(), ~std::uint32_t{0});
             continue;
         }
@@ -401,7 +402,7 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
                       .shape       = &shape,
                       .strides     = nullptr,
                       .byte_offset = 0};
-        (void)nodes[node]->FillNextTokenBitmask(&mask);
+        (void)matcher->FillNextTokenBitmask(&mask);
         if (!reasoning_close_allowed.empty() && reasoning_close_allowed[node]) {
             auto closed = xgrammar::GrammarMatcher(grammar_->compiled);
             if (!closed.AcceptToken(replay_close)) {
@@ -575,14 +576,23 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 if (constraint->kind == OutputConstraintKind::Grammar) {
                     return compiler_->CompileGrammar(constraint->source);
                 }
-                // JSON whitespace is syntax, not a schema restriction. Preserve
-                // space-plus-quote tokens at free-form string boundaries instead
-                // of forcing low-probability compact spellings.
-                const auto json = xgrammar::Grammar::FromJSONSchema(
-                    content.at("json_schema").dump(), true, std::nullopt, std::nullopt, false);
-                const auto whitespace = xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]*)");
-                return compiler_->CompileGrammar(
-                    xgrammar::Grammar::Concat({whitespace, json, whitespace}));
+                // Leave room for a newline plus sixteen levels of four-space indentation,
+                // and keep space-plus-quote tokens at free-form string boundaries.
+                constexpr int max_gap_chars = 65;
+                const auto json             = xgrammar::Grammar::FromJSONSchema(
+                    content.at("json_schema").dump(), true, std::nullopt, std::nullopt, false,
+                    max_gap_chars);
+                // Allow tokens that fuse the document close with a short whitespace suffix.
+                const auto tail = xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]{0,4})");
+                if (starts_in_reasoning) {
+                    // The Qwen template frames the reasoning close with two following LFs.
+                    // Constrained publication preserves them; a direct close-to-JSON token
+                    // can also omit the framing.
+                    const auto framing = xgrammar::Grammar::FromEBNF(R"(root ::= "\n"{0,2})");
+                    return compiler_->CompileGrammar(
+                        xgrammar::Grammar::Concat({framing, json, tail}));
+                }
+                return compiler_->CompileGrammar(xgrammar::Grammar::Concat({json, tail}));
             }();
             if (starts_in_reasoning) {
                 auto reasoning = compiler_->CompileStructuralTag(Json{

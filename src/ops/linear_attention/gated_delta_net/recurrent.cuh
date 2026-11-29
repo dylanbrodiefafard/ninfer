@@ -459,6 +459,9 @@ struct FoldAccess {
     std::int32_t record_capacity;
     std::int32_t width;
     GdnReplayFoldKernelRows rows;
+    // False for the Recurrence part: the recurrent fold then leaves the convolution history and
+    // its records unread and unwritten.
+    bool publish_convolution;
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
         const std::int32_t batch       = static_cast<std::int32_t>(blockIdx.y);
@@ -540,6 +543,7 @@ struct FoldAccess {
 
     __device__ __forceinline__ void publish_final_conv_history(const RecurrentCoordinates& coord,
                                                                std::int32_t commit) const {
+        if (!publish_convolution) { return; }
         const std::int32_t tile_block =
             static_cast<std::int32_t>(coord.value_head) * 8 + coord.state_tile;
         if (tile_block >= Geometry::kConvChannels / 128) { return; }
@@ -807,6 +811,123 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const RecurrentCoordinates coord = access.coordinates();
     recurrent_bf16_body<RecurrentMode::Fold, true>(access, coord, access.width,
                                                    access.active_columns(coord));
+}
+
+// gdn_replay_fold's Convolution part. Grid [kConvChannels / 128, active rows, layers], block
+// [32, kNumWarps]: one thread per convolution channel of one row and layer updates its own three
+// BF16 history words from the row's accepted conv records. No shared memory or synchronization;
+// the recurrent state and the key/value/gate records are not accessed.
+template <class Geometry>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps)
+    replay_fold_convolution_kernel(const __grid_constant__ FoldAccess<Geometry> access) {
+    static_assert(kWarpSize * kNumWarps == 128 && kStateDim / kBlockDv == 8);
+    const auto group = static_cast<std::int32_t>(blockIdx.x);
+    const RecurrentCoordinates coord{.lane       = static_cast<int>(threadIdx.x),
+                                     .warp       = static_cast<int>(threadIdx.y),
+                                     .batch      = static_cast<std::int32_t>(blockIdx.y),
+                                     .layer      = static_cast<std::int32_t>(blockIdx.z),
+                                     .state_tile = group % 8,
+                                     .value_head = static_cast<std::uint32_t>(group / 8),
+                                     .qk_head    = 0,
+                                     .dv_base    = 0,
+                                     .dqk_base   = 0};
+    if (const std::int32_t commit = access.active_columns(coord); commit != 0) {
+        access.publish_final_conv_history(coord, commit);
+    }
+}
+
+// The pending bank of gated_delta_net_replay_record_pending at one layer. rows is indexed by the
+// launch's local row (the caller offsets it with the launch's first row).
+struct PendingFoldAccess {
+    const __nv_bfloat16* key;
+    const __nv_bfloat16* value;
+    const uint2* gate;
+    const int4* rows;
+    float* states;
+    std::int32_t layer;
+    std::int32_t capacity;
+    std::int32_t max_width;
+
+    __device__ __forceinline__ std::int64_t column(const int4& row, std::int32_t token) const {
+        return (static_cast<std::int64_t>(layer) * capacity + row.x) * row.z + token;
+    }
+};
+
+// Grid [Hv, B, 128 / kBlockDv] and block [32, kNumWarps], the mapping of the record Op: each
+// thread owns four contiguous FP32 K elements of each of its warp's four DV rows of one value head
+// and row. The pending prefix is replayed in registers with the fold's load, normalization and
+// transition sequence, stored once to the row's slot (only by a row with a positive prefix), and
+// the chain then runs from the same registers with the record Op's sequence, so both the stored
+// state and every record/out bit match fold-then-record. Each thread reads and writes only its own
+// state words; slots are distinct across rows and the bank aliases nothing, so no shared memory
+// or barrier is needed. Vector accesses are naturally aligned by the record Op's layout checks.
+template <bool Masked>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+    recurrent_record_pending_kernel(const __grid_constant__ RecordAccess<Masked, false> record,
+                                    const __grid_constant__ PendingFoldAccess pending) {
+    const RecurrentCoordinates coord = record.coordinates();
+    const int4 row                   = pending.rows[coord.batch];
+    if (row.y < 0 || row.z < 1 || row.z > pending.max_width || row.y > row.z || row.x < 0 ||
+        row.x >= pending.capacity) {
+        __trap();
+    }
+    float* checkpoint =
+        pending.states +
+        static_cast<std::int64_t>(record.initial_slots[coord.batch]) * record.state_slot_stride +
+        static_cast<std::int64_t>(coord.value_head) * kStateDim * kStateDim;
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        load_qk_lane(state[r],
+                     checkpoint + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
+                     coord.dqk_base);
+    }
+    for (std::int32_t token = 0; token < row.y; ++token) {
+        const std::int64_t column = pending.column(row, token);
+        RawQkLane key             = load_raw_qk_lane(
+            pending.key + (column * record.heads.H_qk + coord.qk_head) * kStateDim, coord.dqk_base);
+        const RawGatePair gate =
+            load_record_gate(pending.gate, column * record.heads.H_v + coord.value_head);
+        const RawValueLane value = load_value_lane(
+            pending.value + (column * record.heads.H_v + coord.value_head) * kStateDim, coord.lane,
+            coord.dv_base);
+        normalize_qk_lane<true>(key.value, coord.lane);
+        apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+    }
+    if (row.y != 0) {
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            store_qk_lane(state[r],
+                          checkpoint + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
+                          coord.dqk_base);
+        }
+    }
+
+    const std::int32_t valid = record.active_columns(coord);
+    RawQkLane key            = load_raw_qk_lane(record.key_ptr(coord, 0), coord.dqk_base);
+    record.store_key(coord, 0, key);
+    normalize_qk_lane<true>(key.value, coord.lane);
+    for (std::int32_t token = 0; token < valid; ++token) {
+        const RawGatePair gate = record.load_gate(coord, token);
+        const RawValueLane value =
+            load_value_lane(record.value_ptr(coord, token), coord.lane, coord.dv_base);
+        record.store_value(coord, token, value);
+        record.store_gate(coord, token, gate);
+        apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+        if (token + 1 < valid) {
+            key = load_raw_qk_lane(record.key_ptr(coord, token + 1), coord.dqk_base);
+            record.store_key(coord, token + 1, key);
+            normalize_qk_lane<true>(key.value, coord.lane);
+        }
+        readout_and_store<true>(state, record.query_ptr(coord, token),
+                                record.output_ptr(coord, token), coord.dqk_base, coord.dv_base,
+                                coord.lane, record.scale);
+    }
+    if (coord.lane < kDvPerWarp) {
+        for (std::int32_t token = valid; token < record.width; ++token) {
+            record.output_ptr(coord, token)[coord.dv_base + coord.lane] = __float2bfloat16(0.0f);
+        }
+    }
 }
 
 

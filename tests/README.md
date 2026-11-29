@@ -208,14 +208,18 @@ python3 -m pytest \
 ```
 
 `ninfer_qwen3_8_flash_next_engine_real_test` and `ninfer_qwen3_8_flash_next_program_parity_real_test`
-need `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS` (`qwen3.8-flash-next-f3-fp8-nvfp4.ninfer`) and
+need `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS` (`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer`) and
 `NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE` (`ngram_table.int8.bin`), and each load pins about 50 GB of
 host memory (start them with at least 70 GB free). The first runs one four-lane Engine: four
 concurrent greedy requests are compared with solo runs by the near-tie/logprob criterion, requests whose reservations exceed the shared QSA
 pool wait and still equal their solo runs, a short prompt finishes inside a long prompt's prefill,
 and decode and mid-prefill cancellation leave a later request unchanged. The second compares greedy
 Engine output with the target Program's own prefill and decode on a two-super-chunk prompt.
-The same executable's `--reuse-parity` mode measures default versus independently shifted cold
+In a HIP-enabled build, `ninfer_qwen3_8_flash_next_helper_real_test` runs the same executable's
+`--helper-smoke` mode with both variables and `NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI`.
+`ninfer_artifact_direct_stream_real_test` needs only `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS`: it
+streams every routed record of that artifact and compares each with a direct read, without a GPU.
+The engine executable's `--reuse-parity` mode measures default versus independently shifted cold
 routes and requires retained/restored logits to match the shifted route byte-for-byte. Its
 `--ram-tiers` and `--disk-tiers` modes check fresh-lane checkpoint restore, exact-prefix and
 suffix/decode behavior, source-preserving disposable turns and exact system-prefix logits.
@@ -225,7 +229,7 @@ identities competing for four lanes and 8192 MiB of RAM, using
 `NINFER_FLASH_NEXT_BENCH_TOKENS` (at least 50,000 I32 token IDs).
 
 The manual `--verify-parity` mode is the native DFlash2 numerical gate, outside the default
-registered CTest suite. It teacher-forces packed W=2,3,4 chains on width-one greedy continuations,
+registered CTest suite. It teacher-forces packed W=2..8 chains on width-one greedy continuations,
 compares top-1 and KL against independent same-column B=W decode and W-wide ordinary-prefill
 floors, checks exact canonical continuation/frontier preservation on rejection, and checks
 subsequent ordinary decode. Accepted state is compared exactly with ordinary execution of the
@@ -234,10 +238,10 @@ same width. Cross-width greedy equality is not required. The floor is qualified;
 records the measurements. It also compares logical-width-one deferred commits exactly with
 ordinary width-one decode, and partial prefixes independently of rejected future columns.
 With the explicit DFlash2 companion artifact, `--dflash-program` checks fixed versus picker-forced
-K0..3, standard/p-less sampling, token-count histograms, partial publication, cyclic wrap and zero
-publication after pending context and root fallback. Two consecutive B2 K0 roots also match
-ordinary same-batch width-one complete images exactly, protecting refreshed record contents. `--dflash-engine` checks fixed/adaptive
-ragged packets, streamed logprobs, stop/cancel handling and unsupported context capture.
+K0..3, K5 and K7 at a shared ceiling, standard/p-less sampling, token-count histograms, partial
+publication, cyclic wrap and zero publication after pending context and root fallback. Two consecutive B2 K0 roots also match
+ordinary same-batch width-one complete images exactly, protecting refreshed record contents. `--dflash-engine` checks fixed
+K7/adaptive ragged packets, streamed logprobs, stop/cancel handling and unsupported context capture.
 `--dflash-retained`, `--dflash-ram-tiers`, `--dflash-disk-tiers` and `--dflash-live-tiers` run the
 corresponding ownership/restore cases with speculation enabled. Live cases include standard and
 p-less sampling, preserved calibration and all fifteen request rounds across suspension.
@@ -247,15 +251,15 @@ proposal reads and preservation through EOS before an ordinary decode. The CPU-o
 ordering and direct kernel/codebook words without a model artifact.
 
 `ninfer_flash_next_kv_tiers_test` needs no artifact: at real GDN/PLE/QSA geometry it checks the
-complete base (116,139,008-byte) and DFlash2 (158,184,704-byte) continuations and canonical QSA
+complete base (116,139,008-byte) and DFlash2 (158,287,104-byte) continuations and canonical QSA
 page images across RAM and reopened raw/Zstd disk stores, including current/rewrite/occupy
 rollback, pending features, seeded calibration and disjoint physical page mappings.
 
 The C++ prefix, RAM-tier, and three-tier disk integration tests load a full artifact and run
-the real Engine. Use `NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS` for the DFlash prefix,
-context-checkpoint, and speculative cache cases. Ordinary cases also accept
-`NINFER_QWEN3_8_27B_NVFP4_WEIGHTS` (the path to `qwen3_8_27b_nvfp4.ninfer`). MTP execution is disabled; the CPU cache-tensor-identity
-test checks that Engine admission rejects it before artifact or device initialization.
+the real Engine. Set `NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS` to the production NVFP4+DFlash2
+artifact for both ordinary and speculative cases. Ordinary cases explicitly disable speculation.
+MTP execution is disabled; the CPU cache-tensor-identity test checks that Engine admission
+rejects it before artifact or device initialization.
 `ninfer_qwen3_8_27b_logprobs_real_test` (`NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS`) qualifies
 token logprobs through the public Engine on the ordinary, DFlash chain, packed-tree, adaptive,
 eager, and two-row concurrent routes: a greedy token must be rank 0 of its own record, records
@@ -274,8 +278,7 @@ and the C=3 shared-pool analog (three 3-page chats, two 4-page continuations plu
 
 `ninfer_qwen3_6_27b_cache_admission_real_test` checks that a 1 MiB RAM budget cannot block
 admission at C=1–4. It forces selected-lane and shared-pool victim capture drops, then verifies
-overlapping dirty-lane replacements complete at C>1. It uses NVFP4 KV and
-`NINFER_QWEN3_8_27B_NVFP4_WEIGHTS`.
+overlapping dirty-lane replacements complete at C>1. It uses NVFP4 KV and disables speculation.
 The disk Engine suite also checks tiny-RAM capture drops during `HostDisk` admission at
 C=1–4, retained sibling continuations, greedy replay parity, and request-local copy timing.
 
@@ -289,9 +292,8 @@ explorations execute the real cache implementations:
 | `ninfer_kv_disk_cache_test` | 320 schedules over two four-page entries: reader counts 1–16; prefetch dequeued, slot assigned, reading, or filled; promotion, cancellation, reclaim, or switch; injected in-flight read failures | Exact restored KV, obsolete work cannot affect a replacement restore, failure accounting, drained I/O pins |
 | `ninfer_qwen3_6_27b_cache_interleavings_real_test` | Every cancellation subset at C=1–4, RAM-only and RAM+disk, for ordinary and DFlash execution (60 subsets per backend); ordinary cancellation after the first publication, speculative cancellation after the second with a per-request backend-round witness | Actual RAM reuse, concurrent decode, canceled/completed terminal states, next-token continuation against fresh computation of the same represented history |
 
-The Engine matrix uses NVFP4 KV and `--backend ordinary|dflash`. Ordinary uses
-`NINFER_QWEN3_8_27B_NVFP4_WEIGHTS`; DFlash uses
-`NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS`. Speculative cases require actual backend execution.
+The Engine matrix uses NVFP4 KV and `--backend ordinary|dflash` on the same artifact.
+Speculative cases require actual backend execution.
 The opt-in real CTests register ordinary and DFlash backends.
 Its cancellation
 trigger is after host-claim consumption; it does not prove cancellation during Engine copy-hold.
@@ -440,11 +442,9 @@ that copy/compute overlap proof:
 ```bash
 NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS=/path/to/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_qwen3_6_27b_prefix_real_test --output-on-failure
-NINFER_QWEN3_8_27B_NVFP4_WEIGHTS=/path/to/qwen3_8_27b_nvfp4.ninfer \
+NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS=/path/to/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_qwen3_6_27b_ram_real_test --output-on-failure
-NINFER_QWEN3_8_27B_NVFP4_WEIGHTS=/path/to/qwen3_8_27b_nvfp4.ninfer \
-  ctest --test-dir build -R ninfer_qwen3_6_27b_disk_real_test --output-on-failure
-NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS=/path/to/qwen3_8_27b_nvfp4_dflash.ninfer \
+NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS=/path/to/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_qwen3_6_27b_disk_real_test --output-on-failure
 NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS=/path/to/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_qwen3_6_27b_context_checkpoint_real_test --output-on-failure
@@ -459,8 +459,8 @@ and many-turn image prefill admission checks without the text-only cache scenari
 `build/tests/ninfer_qwen3_6_27b_prefix_real_test --case vision` with
 `NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS` set to the DFlash artifact.
 
-`ninfer_qwen3_6_27b_recovery_kv_real_test` loads the DFlash artifact when set, otherwise
-an ordinary NVFP4 artifact and drives the production Program. It prefills a
+`ninfer_qwen3_6_27b_recovery_kv_real_test` loads the NVFP4+DFlash2 artifact and drives the
+production Program with speculation disabled and with DFlash2 enabled. It prefills a
 thinking prompt, retains the lane, copies the prompt without its sampled token, and prefills
 only the recovery suffix from that resident checkpoint. It then captures the stacked prompt,
 aborts the lane three times, restores the RAM image onto the empty lane, and prefills again
@@ -468,11 +468,10 @@ without recomputing the restored prefix. Disk restore uses the same empty-lane c
 bytes stay in the disk cache tests. Two successive recovery prompts also run after four
 committed speculative decode rounds. Their checkpoint-restored GDN and hidden state must
 exactly match a control that appends the same suffix without the failed decode, using the
-same prefill decomposition. Greedy speculative continuation must match as well. Run with
-the ordinary and DFlash weight variables separately to check both restoration profiles.
+same prefill decomposition. Greedy speculative continuation must match as well.
 
 ```bash
-NINFER_QWEN3_8_27B_NVFP4_WEIGHTS=/path/to/qwen3_8_27b_nvfp4.ninfer \
+NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS=/path/to/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   ./scripts/run-unit-tests.sh --real -R '^ninfer_qwen3_6_27b_recovery_kv_real_test$'
 ```
 
@@ -537,7 +536,7 @@ tokens stay in the reusable prefix. `ninfer_serve_system_prepend_real_test` chec
 turn 2 and a host-RAM restore after an unrelated chat spills the first turn:
 
 ```bash
-NINFER_QWEN3_8_27B_NVFP4_WEIGHTS=/path/to/qwen3_8_27b_nvfp4.ninfer \
+NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS=/path/to/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_serve_system_prepend_real_test --output-on-failure
 ```
 
@@ -554,8 +553,8 @@ PYTHONPATH=eval eval/.venv/bin/python -m unittest discover \
 Run the serving contract manually after starting a resident server in another terminal:
 
 ```bash
-./build/apps/ninfer-serve models/qwen3_8_27b_nvfp4.ninfer \
-  --host 127.0.0.1 --port 18080
+./build/apps/ninfer-serve "$NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS" \
+  --spec none --host 127.0.0.1 --port 18080
 ```
 
 ```bash

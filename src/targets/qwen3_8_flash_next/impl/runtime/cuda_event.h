@@ -4,6 +4,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace ninfer::targets::qwen3_8_flash_next {
 
 // Owns one CUDA event created with `flags`; creation failures throw through CUDA_CHECK.
@@ -24,11 +26,25 @@ private:
     cudaEvent_t event_ = nullptr;
 };
 
+// Scheduling priority of a CudaStream's kernels. While CTAs of several streams are pending, the
+// device dispatches the higher-priority stream's first as SM resources free up. Among equal
+// priorities, NVIDIA GPUs in practice dispatch an earlier grid's CTAs before a later grid's (not a
+// documented guarantee), so a large grid delays every kernel queued behind it. Lowest is the
+// default priority of every other stream.
+enum class StreamPriority : std::uint8_t { Lowest, Highest };
+
 // Owns one non-blocking CUDA stream; creation failures throw through CUDA_CHECK. Destruction
 // synchronizes the stream first, so no enqueued work outlives its owner's buffers.
 class CudaStream {
 public:
-    CudaStream() { CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking)); }
+    explicit CudaStream(StreamPriority priority = StreamPriority::Lowest) {
+        int lowest  = 0;
+        int highest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lowest, &highest));
+        CUDA_CHECK(
+            cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking,
+                                         priority == StreamPriority::Highest ? highest : lowest));
+    }
 
     ~CudaStream() {
         if (stream_ != nullptr) {

@@ -12,10 +12,12 @@ void dflash_engine_cases(const Inputs& inputs) {
         }
     };
 
+    // Fixed K7 publishes eight-column chains; adaptive under the K7 ceiling selects the
+    // measured table arm.
     for (const bool adaptive : {false, true}) {
         auto options                       = engine_options(inputs, 2, 4096, 8192);
         options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
-        options.speculative.draft_tokens   = 3;
+        options.speculative.draft_tokens   = 7;
         options.speculative.adaptive_draft = adaptive;
         ninfer::Engine engine(options);
         std::vector<ninfer::GenerationHandle> handles;

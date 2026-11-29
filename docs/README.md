@@ -72,6 +72,10 @@ Pending plans:
   baseline to beat, the memory budgets, the Program and Engine-integration design, measurements,
   and the open phases.
 
+- [Flash-Next adaptive expert residency](maintainer/qwen3.8-flash-next-adaptive-residency.md)
+  designs adaptive expert placement across the RTX 5090, the R9700 helper, host RAM and the
+  artifact, in four phases with their gates.
+
 - [DFlash A8 verification follow-ups](maintainer/dflash-a8-followups.md) lists measured
   attribution and candidate speedups after the A8/A8 default, with per-candidate outcomes.
 
