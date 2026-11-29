@@ -642,6 +642,22 @@ ninfer_add_op_test(ninfer_grouped_linear_test
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_kv_row_encode_test
+  SOURCES ops/test_kv_row_encode.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_kv_row_encode_test)
+ninfer_add_op_test(ninfer_sparse_mqa_state_test
+  SOURCES ops/test_sparse_mqa_state.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_sparse_mqa_state_test)
+ninfer_add_op_test(ninfer_sparse_mqa_attention_test
+  SOURCES ops/test_sparse_mqa_attention.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_sparse_mqa_attention_test)
+ninfer_add_op_test(ninfer_index_select_test
+  SOURCES ops/test_index_select.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_index_select_test)
 ninfer_add_linear_test(ninfer_linear_q4_a16_test ops/linear/test_q4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q5_a16_test ops/linear/test_q5_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q6_a16_test ops/linear/test_q6_a16.cpp)

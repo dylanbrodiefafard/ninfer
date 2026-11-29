@@ -223,6 +223,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/grouped_linear.cpp
   ops/wrapper/i8g32_quantize.cpp
   ops/launcher/i8g32_quantize.cu
+  ops/wrapper/sparse_mqa.cpp
+  ops/launcher/sparse_mqa.cu
   ops/wrapper/gdn_gating.cpp
   ops/wrapper/gdn_gating_proj.cpp
   ops/wrapper/gdn_input_proj.cpp
