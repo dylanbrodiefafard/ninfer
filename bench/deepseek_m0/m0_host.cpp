@@ -1,6 +1,6 @@
 #include "m0_host.h"
 
-#include "iq_grids.h"
+#include "ops/kernel/iq_grids.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,6 +12,10 @@
 
 namespace m0 {
 namespace {
+
+using ninfer::ops::iq::kIq1sGrid;
+using ninfer::ops::iq::kIq2xsGrid;
+using ninfer::ops::iq::kIq2xxsGrid;
 
 constexpr double kUnitRoundoff = 5.9604644775390625e-8; // 2^-24
 

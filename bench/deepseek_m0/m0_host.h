@@ -5,9 +5,9 @@
 // emulation of the sm_120a and gfx1201 kernel decompositions.
 //
 // The reference decodes the GGUF blocks with the ggml formulas (ggml-quants.c dequantize_row_*)
-// straight from the canonical tables in iq_grids.h; it shares no code with the lane decode except
-// FP16 conversion. Dot products run in FP64 from the represented inputs (int8 activation codes
-// times their FP32 scale).
+// straight from the canonical tables in ops/kernel/iq_grids.h; it shares no code with the lane
+// decode except FP16 conversion. Dot products run in FP64 from the represented inputs (int8
+// activation codes times their FP32 scale).
 
 #include "m0_codecs.h"
 

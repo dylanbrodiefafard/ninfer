@@ -1,0 +1,95 @@
+#pragma once
+
+// DeepSeek-V4.1-Flash routed-expert record: the joint byte layout of one expert's gate, up and down
+// matrices in their GGUF IQ codecs, read by the RTX 5090 and R9700 expert Ops alike, so residency
+// moves records byte for byte between the devices. Pure host constants with no device-runtime
+// dependency; the per-device lane decode lives with each kernel.
+//
+// The authority is docs/maintainer/storage-layouts.md: Section 8 (`iq-lane-tiles-v1`) defines the
+// planes, chunks and lane streams, and Section 8.5 the record, which the artifact stores as plane e
+// of a layer's `routed_experts/gate_up` [192, 4608, 5120] and `routed_experts/down`
+// [192, 5120, 2304] tensors. In brief:
+//
+//   record         the gate|up plane at byte 0, then the down plane, each in its own codec (the
+//                  layer's codec pair); a plane is tiles of 16 local rows, tile m holding KB
+//                  chunks, one per GGUF super-block (256 K), chunk (m, kb) at plane byte (m KB +
+//                  kb) * chunk_bytes.
+//   gate|up plane  288 tiles, KB = 20 (K = 5120). Local row rho < 8 of tile m is gate row
+//                  8 m + rho and rho >= 8 is up row 8 m + rho - 8, so one tile yields eight
+//                  complete intermediate rows.
+//   down plane     320 tiles, KB = 9 (K = 2304). Local row rho of tile m is down row 16 m + rho.
+//   chunk          the 16 rows' GGUF super-blocks bit for bit (16 x 56, 66 or 74 bytes) in lane
+//                  streams: quad lane L = 4 g + t owns local rows g (r = 0) and g + 8 (r = 1) and,
+//                  in every 32-K sub-block ib, the eight-weight group t; entry e = 2 ib + r names
+//                  the lane's (row, sub-block) pair. Every stream starts 16-byte aligned, so a
+//                  wave-wide load of a per-lane stream (16 or 8 bytes per lane) is one contiguous
+//                  512- or 256-byte segment.
+//
+// --- Values -------------------------------------------------------------------------------------
+//
+// Every decoded weight equals the GGUF dequantization (ggml-quants.c dequantize_row_*) exactly:
+// IQ2 weights are d (2 s + 1) / 8 times a grid magnitude in {8, 25, 43} with its sign; IQ1_M
+// weights are d (2 s + 1) / 8 times the integer 8 (g + delta) in {+-1, +-7, +-9} (g the iq1s grid
+// value in {-1, 0, 1}, delta = +-1/8). Each scale d (2 s + 1) / 8 is exact in FP32, and every
+// weight code is exact in int8.
+
+#include <cstdint>
+
+namespace ninfer::ops {
+
+// Expert geometry of DeepSeek-V4.1-Flash: hidden width H, intermediate width I, routed experts
+// per layer and route entries per token (the router's top-k).
+inline constexpr std::int32_t kIqExpertHidden         = 5120;
+inline constexpr std::int32_t kIqExpertIntermediate   = 2304;
+inline constexpr std::int32_t kIqExpertsPerLayer      = 192;
+inline constexpr std::int32_t kIqExpertRoutesPerToken = 6;
+
+/** GGUF storage codec of one record plane. */
+enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs };
+
+/** The codecs of a layer's records: gate and up always share one; down has its own. */
+struct IqExpertCodecPair {
+    IqExpertCodec gate_up = IqExpertCodec::Iq1M;
+    IqExpertCodec down    = IqExpertCodec::Iq1M;
+};
+
+inline constexpr std::int32_t kIqTileRows    = 16;
+inline constexpr std::int32_t kIqSuperK      = 256;
+inline constexpr std::int32_t kIqGateUpTiles = 2 * kIqExpertIntermediate / kIqTileRows; // 288
+inline constexpr std::int32_t kIqGateUpKb    = kIqExpertHidden / kIqSuperK;             // 20
+inline constexpr std::int32_t kIqDownTiles   = kIqExpertHidden / kIqTileRows;           // 320
+inline constexpr std::int32_t kIqDownKb      = kIqExpertIntermediate / kIqSuperK;       // 9
+
+// Record base addresses are aligned to this many bytes.
+inline constexpr std::int64_t kIqRecordAlignment = 256;
+
+[[nodiscard]] constexpr std::int64_t iq_expert_chunk_bytes(IqExpertCodec codec) {
+    switch (codec) {
+    case IqExpertCodec::Iq1M:
+        return 16 * 56;
+    case IqExpertCodec::Iq2Xxs:
+        return 16 * 66;
+    case IqExpertCodec::Iq2Xs:
+        return 16 * 74;
+    }
+    return 0;
+}
+
+[[nodiscard]] constexpr std::int64_t iq_gate_up_plane_bytes(IqExpertCodec codec) {
+    return std::int64_t{kIqGateUpTiles} * kIqGateUpKb * iq_expert_chunk_bytes(codec);
+}
+
+[[nodiscard]] constexpr std::int64_t iq_down_plane_bytes(IqExpertCodec codec) {
+    return std::int64_t{kIqDownTiles} * kIqDownKb * iq_expert_chunk_bytes(codec);
+}
+
+[[nodiscard]] constexpr std::int64_t iq_expert_record_bytes(IqExpertCodecPair pair) {
+    return iq_gate_up_plane_bytes(pair.gate_up) + iq_down_plane_bytes(pair.down);
+}
+
+// The record byte classes of the GGUF's eight layer codec pairs.
+static_assert(iq_expert_record_bytes({IqExpertCodec::Iq1M, IqExpertCodec::Iq1M}) == 7741440);
+static_assert(iq_expert_record_bytes({IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs}) == 10229760);
+static_assert(iq_expert_record_bytes({IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M}) == 8663040);
+
+} // namespace ninfer::ops
