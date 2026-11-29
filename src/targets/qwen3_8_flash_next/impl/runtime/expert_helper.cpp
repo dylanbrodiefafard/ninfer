@@ -140,9 +140,12 @@ struct ExpertHelper::Impl {
     // The largest bank: total VRAM less kBankUnallocatableBytes.
     std::size_t bank_limit_bytes = 0;
     // Helper VRAM one kRegistrationProbeBytes registration took (adaptive residency), the
-    // registration reserve the placement implies, and what register_host has taken so far.
+    // registration reserve the placement implies, and what charge_host_registration has
+    // charged so far. registration_use_bytes is what other helpers' startup registrations took on
+    // this distinct device (add_registration_use), reported with the memory line.
     std::size_t registration_unit_bytes    = 0;
     std::size_t registration_reserve_bytes = 0, registered_bytes = 0;
+    std::size_t registration_use_bytes = 0;
     // Free VRAM once the upload released its checksums, and the widest decode packet and
     // whether a prefill round completed since then, for report_service_memory.
     std::size_t serving_free_bytes       = 0;
@@ -639,8 +642,9 @@ struct ExpertHelper::Impl {
             prefill_tokens);
         std::fprintf(stderr,
                      "expert-helper memory bank-limit=%zu registration-unit=%zu "
-                     "registration-reserve=%zu\n",
-                     bank_limit_bytes, registration_unit_bytes, registration_reserve_bytes);
+                     "registration-reserve=%zu foreign=%zu shared-registration=%zu\n",
+                     bank_limit_bytes, registration_unit_bytes, registration_reserve_bytes,
+                     foreign_bytes, registration_use_bytes);
     }
 };
 
@@ -666,6 +670,16 @@ std::size_t ExpertHelper::free_device_bytes() const { return impl_->device.info(
 
 void ExpertHelper::bind_device() const { impl_->device.bind(); }
 
+const HipDevice& ExpertHelper::device() const noexcept { return impl_->device; }
+
+void ExpertHelper::qualify_host_alias(std::span<std::byte> host, const void* alias) {
+    qualify_expert_host_alias(host, alias, impl_->stream);
+}
+
+void ExpertHelper::add_registration_use(std::size_t bytes) noexcept {
+    impl_->registration_use_bytes += bytes;
+}
+
 void ExpertHelper::add_foreign_use(std::size_t bytes) noexcept { impl_->foreign_bytes += bytes; }
 
 void ExpertHelper::place(const LoadedModel& model, const ExpertHelperPlacement& placement,
@@ -676,15 +690,19 @@ void ExpertHelper::place(const LoadedModel& model, const ExpertHelperPlacement& 
 }
 
 ExpertHelper::~ExpertHelper() {
-    cancel_and_drain();
     // Keep banks, graph storage, mirror staging and both runtimes' panels together if a join or
     // a mirror readback failed. The mailbox stops its watchdog before retention; no resources
     // can outlive their backing.
-    const bool staging_settled = impl_->mirror_staging_settled();
-    if (!impl_->mailbox.drained() || !staging_settled) {
+    if (!settle_for_teardown()) {
         std::fprintf(stderr, "expert helper retaining unjoined resources %p until process exit\n",
                      static_cast<void*>(impl_.release()));
     }
+}
+
+bool ExpertHelper::settle_for_teardown() noexcept {
+    cancel_and_drain();
+    const bool staging_settled = impl_->mirror_staging_settled();
+    return impl_->mailbox.drained() && staging_settled;
 }
 
 std::uint32_t ExpertHelper::round_capacity(std::int32_t lanes, std::int32_t round_width) {
@@ -734,12 +752,8 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint3
 
 ExpertHelperCudaView ExpertHelper::cuda_view() const noexcept { return impl_->cuda; }
 
-std::unique_ptr<HipHostRegistration> ExpertHelper::register_host(std::span<std::byte> memory) {
-    impl_->device.bind();
-    const std::size_t before = impl_->device.info().free_bytes;
-    auto registration        = std::make_unique<HipHostRegistration>(memory.data(), memory.size());
-    const std::size_t after  = impl_->device.info().free_bytes;
-    impl_->registered_bytes += before > after ? before - after : 0;
+void ExpertHelper::charge_host_registration(std::size_t bytes) {
+    impl_->registered_bytes += bytes;
     // The probe measures one CUDA-pinned registration, so a chunk's cost can differ by page-table
     // rounding; the reserve's allocator headroom absorbs that, and more is a planning error.
     if (impl_->registered_bytes > impl_->registration_reserve_bytes + kHelperHeadroomBytes) {
@@ -747,7 +761,6 @@ std::unique_ptr<HipHostRegistration> ExpertHelper::register_host(std::span<std::
                        std::to_string(impl_->registered_bytes) + " bytes of VRAM, more than the " +
                        std::to_string(impl_->registration_reserve_bytes) + " reserved");
     }
-    return registration;
 }
 
 std::uint64_t ExpertHelper::bank_record_checksum(std::int32_t code, std::size_t bytes) const {

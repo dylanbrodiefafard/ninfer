@@ -7,6 +7,7 @@
 #include "runtime/expert_helper_profile.h"
 
 #include <cstdio>
+#include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -62,7 +63,32 @@ ExpertHelperSet::ExpertHelperSet(const LoadedModel& model, const ExpertHelperSet
     if (count_ == kMaxExpertHelpers) { std::fprintf(stderr, "%s\n", description_.c_str()); }
 }
 
-ExpertHelperSet::~ExpertHelperSet() = default;
+ExpertHelperSet::~ExpertHelperSet() {
+    // Every helper joins before any is destroyed: a helper's copies may use a shared range that
+    // the other's failure would otherwise leave registered over freed memory, or unregister under.
+    bool settled = !retain_;
+    for (std::size_t index = 0; index < count_; ++index) {
+        settled = helpers_[index]->settle_for_teardown() && settled;
+    }
+    if (settled) {
+        for (std::size_t index = count_; index-- > 0;) { helpers_[index].reset(); }
+        ram_registrations_.clear();
+        upload_registration_.reset();
+        return;
+    }
+    for (auto& helper : helpers_) {
+        [[maybe_unused]] ExpertHelper* const leaked = helper.release();
+    }
+    for (auto& registration : ram_registrations_) {
+        [[maybe_unused]] HipSharedHostRegistration* const leaked = registration.release();
+    }
+    [[maybe_unused]] HipSharedHostRegistration* const upload = upload_registration_.release();
+    if (retain_backing_) { retain_backing_(); }
+    std::fprintf(stderr,
+                 "expert helper set retaining %zu helpers, %zu RAM-pool registrations and their "
+                 "backing memory until process exit after a failed join or drain\n",
+                 count_, ram_registrations_.size());
+}
 
 ExpertHelper& ExpertHelperSet::helper(ExpertHelperRole role) const {
     const std::size_t index = role == ExpertHelperRole::Hot ? kHot : kCold;
@@ -87,7 +113,11 @@ void ExpertHelperSet::attributed(std::size_t owner, Step&& step) {
                            "step of helper " + pcis_[owner] +
                            "; restart with the helper devices otherwise idle");
         }
-        helpers_[index]->add_foreign_use(before[index] - after);
+        if (instances_ == ExpertHelperInstances::SharedDeviceTest) {
+            helpers_[index]->add_foreign_use(before[index] - after);
+        } else {
+            helpers_[index]->add_registration_use(before[index] - after);
+        }
     }
     // Sampling binds the other device; later HIP work need not rebind, so the hot one is current.
     if (helpers_[kHot]) { helpers_[kHot]->bind_device(); }
@@ -126,7 +156,10 @@ ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const LoadedModel& model,
     Plan plan;
     std::array<ExpertBankBudget, kMaxExpertHelpers> budgets{};
     for (std::size_t index = 0; index < count_; ++index) {
-        const std::size_t registration = adaptive ? helpers_[index]->registration_bytes(0) : 0;
+        // register_ram_pool charges a shared device's registration once, to the hot instance.
+        const bool charged =
+            adaptive && (index == kHot || instances_ != ExpertHelperInstances::SharedDeviceTest);
+        const std::size_t registration = charged ? helpers_[index]->registration_bytes(0) : 0;
         const std::optional<ExpertBankBudget> budget = helpers_[index]->bank_budget(registration);
         if (!budget) {
             throw HipError("expert helper " + pcis_[index] +
@@ -159,13 +192,15 @@ void ExpertHelperSet::place(const LoadedModel& model, const ExpertSlotPlan& fixe
     plan.placement.validate(model.expert_records().codecs());
     const ExpertHelperPlacement& placement = placement_.emplace(std::move(plan.placement));
     const ExpertSlotPlan& primary          = primary_.emplace(fixed_primary);
-    // Registered under the hot helper's device, as the hot helper's step: ROCm registrations are
-    // process-wide, so on a shared device the cold instance does not count it again.
+    // Registered as the hot helper's step: on a shared device the cold instance counts it as
+    // foreign, on a distinct one as its own registration use.
     attributed(kHot, [&] {
-        hot().bind_device();
-        upload_registration_ =
-            std::make_unique<HipHostRegistration>(upload_source.data(), upload_source.size());
+        upload_registration_ = std::make_unique<HipSharedHostRegistration>(
+            upload_source.data(), upload_source.size(),
+            std::span<const HipDevice* const>(devices().data(), count_));
     });
+    // The check's VRAM is freed again before each helper's placement measurement.
+    qualify_aliases(*upload_registration_);
     for (std::size_t index = 0; index < count_; ++index) {
         attributed(index, [&] {
             helpers_[index]->place(model, placement, primary_flex_slots,
@@ -235,6 +270,59 @@ void ExpertHelperSet::finish_upload() {
 void ExpertHelperSet::release_upload() noexcept {
     for (std::size_t index = 0; index < count_; ++index) { helpers_[index]->release_upload(); }
     upload_registration_.reset();
+}
+
+void ExpertHelperSet::register_ram_pool(std::span<const std::span<std::byte>> chunks,
+                                        std::function<void()> retain_backing) {
+    if (residency_ != ExpertResidencyMode::Adaptive || !placement_ || retain_backing_ ||
+        !retain_backing) {
+        throw std::logic_error("the RAM pool is registered once, after placement, with adaptive "
+                               "residency and a retention callback");
+    }
+    retain_backing_ = std::move(retain_backing);
+    const auto all  = devices();
+    const std::span<const HipDevice* const> mapped(all.data(), count_);
+    // The helpers whose device no earlier helper shares: each such device is sampled and charged
+    // once.
+    const std::size_t sampled = instances_ == ExpertHelperInstances::SharedDeviceTest ? 1 : count_;
+    for (const std::span<std::byte> chunk : chunks) {
+        std::array<std::size_t, kMaxExpertHelpers> before{};
+        for (std::size_t index = 0; index < sampled; ++index) {
+            before[index] = helpers_[index]->free_device_bytes();
+        }
+        ram_registrations_.push_back(
+            std::make_unique<HipSharedHostRegistration>(chunk.data(), chunk.size(), mapped));
+        for (std::size_t index = 0; index < sampled; ++index) {
+            const std::size_t after = helpers_[index]->free_device_bytes();
+            helpers_[index]->charge_host_registration(before[index] > after ? before[index] - after
+                                                                            : 0);
+        }
+    }
+    for (const auto& registration : ram_registrations_) { qualify_aliases(*registration); }
+    hot().bind_device();
+}
+
+bool ExpertHelperSet::drain_bulk_copies() noexcept {
+    bool drained = true;
+    for (std::size_t index = 0; index < count_; ++index) {
+        drained = helpers_[index]->drain_bulk_copies() && drained;
+    }
+    return drained;
+}
+
+std::array<const HipDevice*, kMaxExpertHelpers> ExpertHelperSet::devices() const noexcept {
+    std::array<const HipDevice*, kMaxExpertHelpers> result{};
+    for (std::size_t index = 0; index < count_; ++index) {
+        result[index] = &helpers_[index]->device();
+    }
+    return result;
+}
+
+void ExpertHelperSet::qualify_aliases(const HipSharedHostRegistration& registration) {
+    for (std::size_t index = 0; index < count_; ++index) {
+        helpers_[index]->qualify_host_alias(registration.host(), registration.alias(index));
+    }
+    hot().bind_device();
 }
 
 std::string ExpertHelperSet::describe() const { return description_; }

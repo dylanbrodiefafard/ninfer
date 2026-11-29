@@ -84,41 +84,61 @@ Public startup flag: **`--expert-helper-pci 0000:13:00.0`**; owning Engine value
 normalize once, and reject malformed/empty values. The flag may be repeated once with a distinct
 address (a duplicate or a third address is rejected); the Engine requires normalized, distinct
 addresses. With two addresses, `--expert-helper-roles auto|ordered`
-(`std::optional<ExpertHelperRoles> EngineOptions::expert_helper_roles`, `auto` when unset; any
-value is rejected with fewer than two addresses) selects the
-hot helper, the one that would hold the hottest records: for each address, sysfs is walked from
-the GPU function up to its root port, and the path capacity is the minimum over those devices of
-`max_link_speed` × `current_link_width` (`current_link_speed` downtrains at idle and is not read;
-each physical link is reported by both of its ends, both on the path). `auto` makes the larger
-capacity hot and the first address hot on a tie; `ordered` makes the first address hot and fails
-startup when its capacity is below the second's. Paths that share a device below the host bridge
-report `shared-uplink=yes`. A missing or unparsable link file fails startup with the file named
-(`targets/expert_helper_roles.h`). The rule reads sysfs only and runs in host admission
-(`targets::validate_expert_helper_option`: product preflight and `Package::validate_options`),
-before the model load or any device state; with one address it never runs. The Engine hands the
-resolved assignment to Program through `ProgramOptions::expert_helper_roles`. Program owns its
-helpers through `ExpertHelperSet` (`runtime/expert_helper_set.h`): it constructs them one after
-the other, hot first, each with its role, and around every construction and placement step of
-one helper samples the other helper's free VRAM, charging each drop to that helper as foreign
-use, which its measured use and bank budget exclude. The set plans the placement: one helper
-exactly as before (its measured budget and the RAM pool's registration fixed point), two with
-`plan_expert_helper_pair`, which keeps P and the hot bank exactly as `plan_expert_helper` plans
-them for the hot budget, moves every record that would remain in T to the cold helper's bank (T
-empty), and refuses with `ExpertColdBankEmpty`, naming the P bound, when the complement of P fits
-the hot bank. Each helper's `place()` allocates the bank of its role; the set registers the
-record pass's read slots with HIP once for every helper's uploader, and the record pass sends each
-record to P, the hot bank, the cold bank or a warm mirror. Two-helper execution is not
-implemented: after both banks are uploaded and verified, Program construction fails with the
-set's line. A qualification-only Program option (`ExpertHelperInstances::SharedDeviceTest`,
-the Flash-Next real test's `--helper-two-instance-startup`) runs two instances on the one device
-of a single address, each planned with a fixed 14 GB bank budget. The flag remains recognized in OFF builds
-only to report "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON";
-that is validation, not an execution stub. `src/targets/registry.cpp::reject_flash_next_options`
-rejects it on the 27B identity. Flash-Next `Package::validate_options` validates configuration;
-core resolves the address and checks gfx1201, mapped-host/system-atomic support and available
-memory. Missing device, unsupported device, failed registration or failed startup exchange
-causes a contextual startup error, never silent CUDA-only fallback. No request-level toggle,
-helper ordinal selection, automatic device discovery policy or HTTP JSON field.
+(`std::optional<ExpertHelperRoles> EngineOptions::expert_helper_roles`, `auto` when unset; any value
+is rejected with fewer than two addresses) selects the hot helper, the one that would hold the
+hottest records: for each address, sysfs is walked from the GPU function up to its root port, and
+the path capacity is the minimum over those devices of `max_link_speed` × `current_link_width`
+(`current_link_speed` downtrains at idle and is not read; each physical link is reported by both of
+its ends, both on the path). `auto` makes the larger capacity hot and the first address hot on a
+tie; `ordered` makes the first address hot and fails startup when its capacity is below the
+second's. Paths that share a device below the host bridge report `shared-uplink=yes`. A missing or
+unparsable link file fails startup with the file named (`targets/expert_helper_roles.h`). The rule
+reads sysfs only and runs in host admission (`targets::validate_expert_helper_option`: product
+preflight and `Package::validate_options`), before the model load or any device state; with one
+address it never runs. The Engine hands the resolved assignment to Program through
+`ProgramOptions::expert_helper_roles`. Program owns its helpers through `ExpertHelperSet`
+(`runtime/expert_helper_set.h`): it constructs them one after the other, hot first, each with its
+role, and around every construction and placement step of one helper samples the other helper's free
+VRAM. On a shared device (the test mode below) each drop is the stepping instance's allocation and
+is charged to the other as foreign use, which its measured use and bank budget exclude; on distinct
+devices a drop can only be page tables of host memory the step registered (a mailbox, mirror staging
+or a shared range), which every device maps, so it stays the other helper's own use and its
+placement check charges it to its reserve. The set plans the placement: one helper exactly as before
+(its measured budget and the RAM pool's registration fixed point), two with
+`plan_expert_helper_pair`, which keeps P and the hot bank exactly as `plan_expert_helper` plans them
+for the hot budget, moves every record that would remain in T to the cold helper's bank (T empty),
+and refuses with `ExpertColdBankEmpty`, naming the P bound, when the complement of P fits the hot
+bank. Each helper's `place()` allocates the bank of its role, and the record pass sends each record
+to P, the hot bank, the cold bank or a warm mirror. Host ranges that more than one helper maps
+belong to the set: ROCm registrations are process-wide and a second registration of a range fails,
+so `HipSharedHostRegistration` (`core/hip_device.h`) registers each range once, resolves its alias
+under every helper device and unregisters it once, and each helper checks its alias with a startup
+nonce (`qualify_expert_host_alias`: DMA in, a kernel checksum through the alias, DMA back, the
+range's bytes restored). The shared ranges are the record pass's read slots, registered in `place()`
+before the helpers' placement measurement and ended after every upload joined, and with adaptive
+residency every RAM-pool chunk, registered after the record pass by
+`ExpertHelperSet::register_ram_pool`, which charges each device's measured cost to its helper's
+registration reserve (once on a shared device). Mailboxes and mirror staging stay registered per
+helper. The read slots are a local of the Program constructor whose guard ends their registration
+after the uploads joined; the RAM pool (`ExpertRecords`) is declared in Program before the set, and
+the set before `ExpertMovementCudaHip`, which drains every helper's x4 copies; the set joins every
+helper before destroying any, then ends its registrations. A failed drain or join retains every
+helper, every set registration and the RAM pool's memory until process exit. With two helpers the
+startup also logs the 5090's PCIe path and its current link speed sampled while P streams
+(`expert-helper primary-link`). Two-helper execution is not implemented: after both banks are
+uploaded and verified, Program construction fails with the set's line. A qualification-only Program
+option (`ExpertHelperInstances::SharedDeviceTest`, the Flash-Next real test's
+`--helper-two-instance-startup`) runs two instances on the one device of a single address, each
+planned with a fixed 14 GB bank budget; with adaptive residency it also reads a mirror record back
+on the cold instance beside an abandoned readback on the hot one before the refusal. The flag
+remains recognized in OFF builds only to report "expert helper requires a build with
+NINFER_ENABLE_HIP_EXPERT_HELPER=ON"; that is validation, not an execution stub.
+`src/targets/registry.cpp::reject_flash_next_options` rejects it on the 27B identity. Flash-Next
+`Package::validate_options` validates configuration; core resolves the address and checks gfx1201,
+mapped-host/system-atomic support and available memory. Missing device, unsupported device, failed
+registration or failed startup exchange causes a contextual startup error, never silent CUDA-only
+fallback. No request-level toggle, helper ordinal selection, automatic device discovery policy or
+HTTP JSON field.
 
 ## 3. Static placement: protect the primary hot core, cover its complement
 

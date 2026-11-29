@@ -38,6 +38,12 @@ struct PciLinkPath {
 [[nodiscard]] PciLinkPath read_pci_link_path(const std::filesystem::path& sysfs_root,
                                              const std::string& address);
 
+// The current_link_speed of `address` under a sysfs tree, in tenths of GT/s: a startup log of
+// the link a device trained under load, never an input to the role rule. Throws
+// std::runtime_error naming the file when it is missing or unparsable.
+[[nodiscard]] std::int32_t read_pci_current_link_speed(const std::filesystem::path& sysfs_root,
+                                                       const std::string& address);
+
 // Whether two paths share an upstream link: some device below the host bridge is on both.
 [[nodiscard]] bool paths_share_uplink(const PciLinkPath& a, const PciLinkPath& b);
 

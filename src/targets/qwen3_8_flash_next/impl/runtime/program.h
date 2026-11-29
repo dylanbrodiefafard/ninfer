@@ -460,13 +460,14 @@ private:
     std::unique_ptr<Dflash> dflash_;
     // Withholds the pool's extents before residency_ writes warm records into them.
     KvExpertExtents extents_;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    std::unique_ptr<ExpertHelperSet> helpers_;
-#endif
+    // Declared before helpers_: the RAM pool's chunks outlive the helper set's registrations of
+    // them, and the set's failed teardown retains them (ExpertRecords::release_on_teardown).
     ExpertRecords records_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    std::unique_ptr<ExpertHelperSet> helpers_;
     // Adaptive residency's executor: destroyed after residency_ (whose commits it drove) and
-    // before records_ and helpers_, so it drains the x4 copies that touch the RAM pool first.
+    // before helpers_ and records_, so it drains every helper's x4 copies that touch the RAM pool
+    // first.
     std::unique_ptr<ExpertMovement> movement_;
 #endif
     ExpertResidency residency_;

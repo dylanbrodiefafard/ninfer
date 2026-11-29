@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 #include <stop_token>
@@ -31,6 +32,7 @@
 #include <iostream>
 #include <new>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -324,6 +326,66 @@ std::size_t tail_store_bytes(const LoadedModel& model, const ExpertHelperPlaceme
     return std::accumulate(chunks.begin(), chunks.end(), std::size_t{0});
 }
 
+// The 5090's PCIe path under /sys (targets::read_pci_link_path) for the two-helper startup line.
+// The line is a diagnostic, never an input: an unreadable sysfs file is reported in it and does
+// not stop the startup.
+class PrimaryLink {
+public:
+    PrimaryLink() : address_(cuda_address()) {
+        try {
+            path_ = targets::read_pci_link_path("/sys", address_);
+        } catch (const std::runtime_error& error) { unreadable_ = error.what(); }
+    }
+
+    // The 5090's current link speed in tenths of GT/s, 0 when unreadable; thread-safe.
+    [[nodiscard]] std::int32_t current_speed() const noexcept {
+        try {
+            return targets::read_pci_current_link_speed("/sys", address_);
+        } catch (const std::exception&) { return 0; }
+    }
+
+    // The startup line: every device of the path with its maximum speed and trained width, the
+    // path capacity, and `speed`, current_speed() while P streamed (0: unreadable or no P record).
+    void report(std::int32_t speed) const {
+        std::ostringstream out;
+        out << "expert-helper primary-link pci=" << address_;
+        if (path_) {
+            out << " path=";
+            for (const targets::PciPathDevice& device : path_->devices) {
+                out << (device.address == address_ ? "" : ",") << device.address << '('
+                    << gts(device.max_speed_dgts) << " x" << device.trained_width << ')';
+            }
+            out << " capacity=" << path_->capacity();
+        } else {
+            out << " path=unreadable (" << unreadable_ << ')';
+        }
+        out << " current-during-P=" << (speed > 0 ? gts(speed) : std::string("none"));
+        std::cerr << out.str() << '\n';
+    }
+
+private:
+    [[nodiscard]] static std::string cuda_address() {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        cudaDeviceProp properties{};
+        CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+        std::array<char, 16> text{};
+        std::snprintf(text.data(), text.size(), "%04x:%02x:%02x.0",
+                      static_cast<unsigned>(properties.pciDomainID),
+                      static_cast<unsigned>(properties.pciBusID),
+                      static_cast<unsigned>(properties.pciDeviceID));
+        return text.data();
+    }
+
+    [[nodiscard]] static std::string gts(std::int32_t dgts) {
+        return std::to_string(dgts / 10) + '.' + std::to_string(dgts % 10) + "GT/s";
+    }
+
+    std::string address_;
+    std::optional<targets::PciLinkPath> path_;
+    std::string unreadable_;
+};
+
 // The helper variant of load_expert_records: stream the artifact once to P, the helper banks and T
 // through the slots of `staging`, which place() registered as every helper's upload source. The
 // tail store's registration may take at most planned_tail_mapping_bytes of device memory
@@ -390,6 +452,15 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                 }
             }
         }).share();
+    // Two helpers: the 5090's PCIe path as the role rule reads it, and its current link speed
+    // sampled when half of P is queued, since the role rule's maximum speeds would not show a
+    // bifurcation half that trained below them.
+    std::optional<PrimaryLink> primary_link;
+    if (helpers.size() == kMaxExpertHelpers) { primary_link.emplace(); }
+    const std::size_t primary_half = (static_cast<std::size_t>(placement.primary_counts[0]) +
+                                      static_cast<std::size_t>(placement.primary_counts[1])) /
+                                     2;
+    std::atomic<std::int32_t> primary_speed{0};
     report_startup_phase("record-pass-setup", setup_start);
     std::atomic<std::size_t> pinned_written{0}, tail_written{0}, mirror_written{0};
     std::array<std::atomic<std::size_t>, kMaxExpertHelpers> bank_written{};
@@ -429,7 +500,11 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                                                record.bytes.size(), cudaMemcpyHostToDevice,
                                                device.load_stream));
                     copied = true;
-                    pinned_written.fetch_add(1, std::memory_order_relaxed);
+                    if (pinned_written.fetch_add(1, std::memory_order_relaxed) == primary_half &&
+                        primary_link) {
+                        primary_speed.store(primary_link->current_speed(),
+                                            std::memory_order_relaxed);
+                    }
                     break;
                 }
                 case ExpertPlacementTier::Helper:
@@ -523,9 +598,65 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
     if (mirror_written.load() != warm_mirrors) {
         throw std::runtime_error("the record pass did not write every warm mirror");
     }
+    if (primary_link) { primary_link->report(primary_speed.load()); }
     helpers.finish_upload();
     return records;
 }
+
+// The first F3 record of `helper`'s bank, as its bank address and record index.
+std::pair<std::uint64_t, std::size_t> first_f3_bank_record(const LoadedModel& model,
+                                                           const ExpertHelper& helper) {
+    const std::vector<std::uint64_t> addresses = helper.bank_addresses();
+    const auto codecs                          = model.expert_records().codecs();
+    for (std::size_t record = 0; record < addresses.size(); ++record) {
+        if (addresses[record] != 0 && codecs[record] == ops::MoeExpertCodec::F3G32) {
+            return {addresses[record], record};
+        }
+    }
+    throw std::runtime_error("expert helper two-instance check: a bank holds no F3 record");
+}
+
+// Qualification (SharedDeviceTest with adaptive residency, before the two-helper refusal): the
+// instances' mirror readbacks are independent. The hot instance abandons a readback still in
+// flight; the cold instance reads a record back beside that drain; the hot drain then settles
+// and a second hot readback completes. Both records read back equal their startup checksums.
+// Throws std::runtime_error on a mismatch; HIP failures propagate.
+void qualify_two_instance_readbacks(const LoadedModel& model, ExpertHelperSet& helpers,
+                                    std::span<const std::uint64_t> checksums) {
+    ExpertHelper& hot                      = helpers.helper(ExpertHelperRole::Hot);
+    ExpertHelper& cold                     = helpers.helper(ExpertHelperRole::Cold);
+    const auto [hot_address, hot_record]   = first_f3_bank_record(model, hot);
+    const auto [cold_address, cold_record] = first_f3_bank_record(model, cold);
+    const auto read_back                   = [](ExpertHelper& helper, std::uint64_t address) {
+        if (!helper.begin_mirror_readback(address)) {
+            throw std::runtime_error("expert helper two-instance check: a readback did not start");
+        }
+        const void* const bytes = helper.mirror_readback(MirrorReadback::Wait);
+        if (bytes == nullptr) {
+            throw std::runtime_error("expert helper two-instance check: a waited readback did "
+                                     "not complete");
+        }
+        return expert_record_checksum({static_cast<const std::byte*>(bytes),
+                                       static_cast<std::size_t>(ops::kMoeF3RecordBytes)});
+    };
+    if (!hot.begin_mirror_readback(hot_address)) {
+        throw std::runtime_error("expert helper two-instance check: a readback did not start");
+    }
+    hot.abandon_mirror_readback();
+    const bool cold_exact = read_back(cold, cold_address) == checksums[cold_record];
+    if (!hot.settle_mirror_drain(MirrorReadback::Wait)) {
+        throw std::runtime_error("expert helper two-instance check: the abandoned readback did "
+                                 "not settle");
+    }
+    const bool hot_exact = read_back(hot, hot_address) == checksums[hot_record];
+    if (!cold_exact || !hot_exact) {
+        throw std::runtime_error(std::string("expert helper two-instance check: the ") +
+                                 (cold_exact ? "hot" : "cold") +
+                                 " instance read back other bytes than its startup record");
+    }
+    std::cerr << "expert-helper two-instance readbacks: hot abandoned beside cold, both exact\n";
+}
+
 #endif
 
 // A primary-only Program shares the model's complete host store.
@@ -665,6 +796,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
               : nullptr),
       extents_(state_.pool(), options.kv_format, device.stream, device.copy_stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+      records_(options.expert_helper_pcis.empty() ? load_primary_expert_records(model, options)
+                                                  : ExpertRecords{}),
       helpers_(
           !options.expert_helper_pcis.empty()
               ? timed_startup_phase("expert-helper-ctor",
@@ -684,7 +817,6 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                             device.stream);
                                     })
               : nullptr),
-      records_(helpers_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
       residency_(helpers_ ? ExpertResidency(helpers_->hot(), extents_.flex_addresses())
                           : ExpertResidency(
                                 records_.host(), primary_only_slot_plan(model, options, state_),
@@ -763,7 +895,16 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                               extents_.flex_addresses(), tail_mapping_bytes,
                                               staging);
         });
+        if (adaptive) {
+            // The chunks are idle until populate_tiers below copies warm records out of them.
+            helpers_->register_ram_pool(ram_chunks(records_),
+                                        [this] { records_.release_on_teardown(); });
+        }
         if (helpers_->size() == 2) {
+            if (adaptive &&
+                options.expert_helper_instances == ExpertHelperInstances::SharedDeviceTest) {
+                qualify_two_instance_readbacks(model, *helpers_, records_.checksums);
+            }
             // Both banks are allocated and their uploads verified; rounds over two helpers do
             // not exist, so the start stops here.
             throw std::invalid_argument(helpers_->describe() +
@@ -794,9 +935,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             auto movement_device =
                 std::make_unique<ExpertMovementCudaHip>(ExpertMovementCudaHip::Resources{
                     .residency    = &residency_,
-                    .helper       = &helper,
-                    .ram_chunks   = ram_chunks(records_),
-                    .release_ram  = [this] { records_.release_on_teardown(); },
+                    .helpers      = helpers_.get(),
                     .route_counts = forward_.decode_route_counts(),
                     .fill_stream  = forward_.fill_stream(),
                     .copy_stream  = copy_stream_,

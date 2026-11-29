@@ -23,8 +23,8 @@ bool event_complete(cudaEvent_t event) {
 }
 
 std::size_t records_of(const ExpertMovementCudaHip::Resources& resources) {
-    if (resources.residency == nullptr || resources.helper == nullptr ||
-        resources.residency->directory() == nullptr || !resources.release_ram) {
+    if (resources.residency == nullptr || resources.helpers == nullptr ||
+        resources.residency->directory() == nullptr) {
         throw std::invalid_argument("ExpertMovementCudaHip: incomplete resources");
     }
     const auto records = static_cast<std::size_t>(resources.residency->directory()->records());
@@ -41,23 +41,15 @@ std::size_t records_of(const ExpertMovementCudaHip::Resources& resources) {
 ExpertMovementCudaHip::ExpertMovementCudaHip(Resources resources)
     : resources_(std::move(resources)),
       counts_snapshot_(records_of(resources_) * sizeof(std::int64_t)),
-      slots_snapshot_(records_of(resources_) * sizeof(std::int32_t)) {
-    // The x4 copies read and write the RAM pool by DMA from the R9700.
-    for (const std::span<std::byte> chunk : resources_.ram_chunks) {
-        registrations_.push_back(resources_.helper->register_host(chunk));
-    }
-}
+      slots_snapshot_(records_of(resources_) * sizeof(std::int32_t)) {}
 
 ExpertMovementCudaHip::~ExpertMovementCudaHip() {
     // A sticky CUDA fault is reported by execution; teardown cannot propagate it.
     static_cast<void>(cudaStreamSynchronize(movement_stream_.get()));
-    if (!resources_.helper->drain_bulk_copies()) {
-        // The R9700 may still copy into or out of the pool: keep its memory and both runtimes'
-        // registrations until process exit.
-        for (auto& registration : registrations_) {
-            [[maybe_unused]] HipHostRegistration* const leaked = registration.release();
-        }
-        resources_.release_ram();
+    if (!resources_.helpers->drain_bulk_copies()) {
+        // An R9700 may still copy into or out of the pool: the set keeps its helpers, both
+        // runtimes' registrations and the pool's memory until process exit.
+        resources_.helpers->retain_on_teardown();
         std::fprintf(stderr, "expert movement retaining the RAM pool after a failed x4 drain\n");
     }
 }
@@ -105,22 +97,22 @@ ExpertMovementDevice::Ticket ExpertMovementCudaHip::copy(ExpertMoveEdge edge,
                                    cudaMemcpyHostToDevice, movement));
         return record(std::array{movement});
     case ExpertMoveEdge::HelperToRam:
-        return track(resources_.helper->begin_bank_copy(ExpertHelper::BankCopy::ToHost,
-                                                        from.address, to.host, bytes));
+        return track(resources_.helpers->hot().begin_bank_copy(ExpertHelper::BankCopy::ToHost,
+                                                               from.address, to.host, bytes));
     case ExpertMoveEdge::RamToHelper:
-        return track(resources_.helper->begin_bank_copy(ExpertHelper::BankCopy::ToBank, to.address,
-                                                        from.host, bytes));
+        return track(resources_.helpers->hot().begin_bank_copy(ExpertHelper::BankCopy::ToBank,
+                                                               to.address, from.host, bytes));
     }
     throw std::logic_error("ExpertMovementCudaHip: unknown edge");
 }
 
 std::int32_t ExpertMovementCudaHip::x4_copies_in_flight() const {
-    return resources_.helper->bulk_copies_in_flight();
+    return resources_.helpers->hot().bulk_copies_in_flight();
 }
 
 bool ExpertMovementCudaHip::done(Ticket ticket) {
     const Work& entry = work(ticket);
-    if (entry.bank) { return resources_.helper->bank_copy_done(*entry.bank); }
+    if (entry.bank) { return resources_.helpers->hot().bank_copy_done(*entry.bank); }
     for (const std::unique_ptr<CudaEvent>& event : entry.events) {
         if (!event_complete(event->get())) { return false; }
     }
@@ -153,7 +145,7 @@ void ExpertMovementCudaHip::write_bank_entry(std::int32_t code, std::uint64_t en
             throw std::logic_error("ExpertMovementCudaHip: a bank entry follows a non-x4 ticket");
         }
     }
-    resources_.helper->write_bank_entry(code, entry, copy);
+    resources_.helpers->hot().write_bank_entry(code, entry, copy);
 }
 
 ExpertMovementDevice::Ticket ExpertMovementCudaHip::fence_host_readers(cudaStream_t stream) {

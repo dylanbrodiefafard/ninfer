@@ -104,6 +104,12 @@ PciLinkPath read_pci_link_path(const std::filesystem::path& sysfs_root,
     return path;
 }
 
+std::int32_t read_pci_current_link_speed(const std::filesystem::path& sysfs_root,
+                                         const std::string& address) {
+    return parse_speed_dgts(sysfs_root / "bus" / "pci" / "devices" / address /
+                            "current_link_speed");
+}
+
 bool paths_share_uplink(const PciLinkPath& a, const PciLinkPath& b) {
     return std::ranges::any_of(a.devices, [&](const PciPathDevice& x) {
         return std::ranges::any_of(b.devices,

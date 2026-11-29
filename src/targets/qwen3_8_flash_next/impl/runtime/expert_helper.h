@@ -17,10 +17,6 @@
 #include <string_view>
 #include <vector>
 
-namespace ninfer {
-class HipHostRegistration;
-}
-
 namespace ninfer::targets::qwen3_8_flash_next {
 class LoadedModel;
 struct ExpertSlotPlan;
@@ -132,7 +128,7 @@ public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
     // Construction measures the helper's non-record device memory; with adaptive residency it also
     // measures what registering host memory with HIP costs in helper VRAM (the RAM pool's
-    // registration, register_host).
+    // registration, ExpertHelperSet::register_ram_pool).
     ExpertHelper(const LoadedModel& model, std::string_view pci, ExpertHelperRole role,
                  std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
                  HelperPipeline pipeline, const ExpertSideTable& sides,
@@ -150,23 +146,41 @@ public:
     // The helper device's free VRAM now; binds the device. ExpertHelperSet samples it around
     // another helper's startup steps.
     [[nodiscard]] std::size_t free_device_bytes() const;
-    // Records `bytes` of this device's VRAM that another helper's startup step took since this
-    // helper's construction began; its measured use and bank budget exclude it.
+    // Records `bytes` of this device's VRAM that another helper instance's startup step took on
+    // the same device since this helper's construction began; its measured use and bank budget
+    // exclude it.
     void add_foreign_use(std::size_t bytes) noexcept;
+    // Records `bytes` of this device's VRAM that host registrations made in another helper's
+    // startup step (that helper's mailbox and mirror staging, or the set's shared ranges) took on
+    // this distinct device: page tables of a mapping every device holds. It stays this helper's
+    // own use, so its placement check charges it to the reserve; the figure is only reported.
+    void add_registration_use(std::size_t bytes) noexcept;
     // Makes the helper's device current for a caller's own HIP call.
     void bind_device() const;
+    // The helper's device, for registrations that map host memory on every helper device.
+    [[nodiscard]] const HipDevice& device() const noexcept;
+    // The startup alias nonce (qualify_expert_host_alias) of `alias`, this device's alias of the
+    // registered `host` range, on the helper's execution stream.
+    void qualify_host_alias(std::span<std::byte> host, const void* alias);
     // Called once, after capture and before uploading any records, with the set's placement,
     // validated against the model's codec map: allocates and uploads the metadata of the bank of
     // this helper's role (H for Hot, placement.cold for Cold) and reserves
-    // registration_reserve_bytes for register_host. With adaptive residency the x4 copy stream
-    // exists even without mirrors. upload_source is the host region every upload_record span
+    // registration_reserve_bytes for charge_host_registration. With adaptive residency the x4 copy
+    // stream exists even without mirrors. upload_source is the host region every upload_record span
     // lies in (the record pass's read slots, upload_fences of them); the caller has registered it
     // with HIP before this call and keeps it registered until finish_upload or release_upload, so
     // the helper's memory measurement includes the registration.
     void place(const LoadedModel& model, const ExpertHelperPlacement& placement,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                std::span<std::byte> upload_source, std::size_t upload_fences);
+    // Destruction calls settle_for_teardown and retains every resource of the helper until
+    // process exit when it fails.
     ~ExpertHelper();
+    // Teardown join: cancels and drains the mailbox and waits for the mirror readback and every
+    // queued x4 copy until their deadlines. False when a runtime join failed or a copy failed or
+    // expired: the helper's storage and every host range its copies use must then be retained.
+    // Never throws; repeated calls are harmless.
+    [[nodiscard]] bool settle_for_teardown() noexcept;
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
     // CUDA device bytes of the helper's panels: each ring's ExpertRoundPanels (routed local set,
@@ -197,11 +211,10 @@ public:
     // Qualification only: the checksum of `code`'s bank record of `bytes` bytes as a helper kernel
     // reads it on the execution stream after its queued work (launch_bank_record_checksum).
     [[nodiscard]] std::uint64_t bank_record_checksum(std::int32_t code, std::size_t bytes) const;
-    // Registers CUDA-owned pinned host memory with the helper's HIP device, so bank copies can
-    // read and write it by DMA. The registration must die before the memory and after the last
-    // bank copy touching it completed. HipError on failure, or when the registrations so far took
-    // more helper VRAM than place() reserved for the RAM pool's.
-    [[nodiscard]] std::unique_ptr<HipHostRegistration> register_host(std::span<std::byte> memory);
+    // Charges `bytes` of helper VRAM, the measured cost on this device of one RAM-pool chunk's
+    // registration (ExpertHelperSet::register_ram_pool), to the registration reserve place()
+    // took. HipError when the charges so far exceed that reserve plus the allocator headroom.
+    void charge_host_registration(std::size_t bytes);
     [[nodiscard]] ExpertHelperCudaView cuda_view() const noexcept;
     [[nodiscard]] ExpertHelperMemory memory() const noexcept;
     // The split this Program's policy selects for a round of `rows` rows of `width` columns.

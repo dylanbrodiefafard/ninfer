@@ -138,6 +138,14 @@ int main() {
             check(chip_path.capacity() == 160 * 4, "chipset path is not 16 GT/s x4");
             check(read_pci_link_path(tree.path(), cpu).capacity() == 320 * 8,
                   "bifurcated path is not 32 GT/s x8");
+            // The 5090's startup link line: its path, and the current speed it trained (idle here).
+            check(read_pci_link_path(tree.path(), "0000:01:00.0").capacity() == 320 * 8,
+                  "the 5090's bifurcated path is not 32 GT/s x8");
+            check(read_pci_current_link_speed(tree.path(), "0000:01:00.0") == 25,
+                  "the 5090's current link speed is not read");
+            check(throws<std::runtime_error>(
+                      [&] { (void)read_pci_current_link_speed(tree.path(), "0000:99:00.0"); }),
+                  "a missing current_link_speed is accepted");
             for (const auto rule : {ExpertHelperRoles::Auto, ExpertHelperRoles::Ordered}) {
                 const std::vector<std::string> order{cpu, chipset};
                 const auto roles = resolve_expert_helper_roles(tree.path(), order, rule);
