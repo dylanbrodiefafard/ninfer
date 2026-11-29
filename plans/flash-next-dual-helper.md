@@ -31,9 +31,10 @@ C11–C12 4%.
    uplink.
 3. **Roles from an explicit, validated rule.** The **hot** helper holds the hottest records; the
    **cold** helper holds the rest. The rule ranks the minimum link capacity along each helper's
-   path to its root port (maximum speed × trained width), breaks a tie with a startup copy probe,
-   and otherwise takes the first address. `--expert-helper-roles ordered` pins the first address
-   as hot and is validated against the topology. One helper skips all of it.
+   path to its root port (maximum speed × trained width) and takes the first address on a tie.
+   `--expert-helper-roles ordered` pins the first address as hot and is validated against the
+   topology. Roles are resolved from sysfs alone, before any helper is constructed. One helper
+   skips all of it.
 4. **Step 1: durable copies only.** The hot helper holds today's bank; the cold helper holds today's
    host tail and every other record the hot bank cannot hold. No replicas, no decode execution
    map, no shared request region: each helper has its own mailbox and request copies (wire v4 per
@@ -117,8 +118,11 @@ R9700 #1's path is `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 → 
   - A missing device fails startup. The error lists the visible PCI addresses and names the
     `ROCR_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` cause.
   - Two helpers whose placement leaves the cold helper no durable record (a KV size whose
-    complement of P fits the hot bank, for example 64K contexts) fail startup with the tier sizes
-    in the message: the second card would only add SKIP traffic.
+    complement of P fits the hot bank, for example 64K contexts) fail startup: the second card
+    would only add SKIP traffic. The message gives the tier sizes, the largest P (in records and
+    GB) and the smallest `--kv-capacity` that would give the cold helper records at the hot bank
+    measured in this start, notes that the bound depends on the hot card's free VRAM, and suggests
+    dropping the second address.
   - No request-level toggle, automatic discovery or HTTP field is added.
 
 ### 3.2 Role rule (two helpers only)
@@ -138,16 +142,18 @@ R9700 #1's path is `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 → 
   - A missing or unparsable file fails startup with the path and file named.
 - **Shared segment.** Two paths that share a device below the host bridge share an upstream link.
   The startup line reports `shared-uplink=yes|no`; adaptive copy budgets use it (§7).
-- **`auto`.**
-  1. The larger path capacity is hot.
-  2. On a tie, startup copies a fixed 256 MiB pinned buffer H2D to each helper in turn, before bank
-     allocation (about 40 ms each on Gen4 x4). If one rate exceeds the other by more than 15%, the
-     faster helper is hot.
-  3. Otherwise the first address is hot. Layout C lands here.
+- **`auto`.** The larger path capacity is hot; on a tie the first address is hot (layout C). No
+  copy probe runs: a tie means equal links, outputs do not depend on which physical card is hot
+  (record sets and join order follow the role), and a probe would allocate before the helpers'
+  VRAM samples and read a rate disturbed by the startup disk read on the same uplink.
 - **`ordered`.** The first address is hot. Startup fails if its path capacity is below the
-  second's, naming both capacities; no probe runs.
-- The capacities, the probe rates (if run), the shared flag and the roles appear in the startup
-  line and in `ProgramMemory`. Helper indices follow the command-line order in every log line.
+  second's, naming both capacities.
+- **When.** Roles are resolved from sysfs before any `ExpertHelper` is constructed and before CUDA
+  capture (§8.3), because the role selects each helper's captured import route and prefill
+  protocol, and the 5090 graphs bind the join order and each helper's panels and publish CTA. The
+  role is a constructor argument of `ExpertHelper`.
+- The capacities, the shared flag and the roles appear in the startup line and in
+  `ProgramMemory`. Helper indices follow the command-line order in every log line.
 
 ### 3.3 AGENTS.md wording (applied with step 1, not now)
 
@@ -162,7 +168,7 @@ R9700 #1's path is `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 → 
 | "sends its helper-owned routes to the R9700 through a two-entry DMA ring (BF16 return)" | "sends its helper-owned routes to their owning helper through that helper's two-entry ring (BF16 return): the hot or only helper by DMA of every row, the cold helper by device-counted transfers of only the rows it serves" |
 | "Startup streams each record once into the fixed slots, helper bank or mapped tail" | "Startup streams each record once into the fixed slots, a helper bank or the mapped tail" |
 | "The host pool pins the tail, plus a fixed slack registered with HIP when residency is adaptive" | "The host pool pins the tail (empty with two helpers), plus a fixed slack registered with HIP, portable across both helpers, when residency is adaptive" |
-| "mirror refills from the helper bank use one pinned record of staging" | "mirror refills from a helper bank use one pinned record of staging" (unchanged meaning; with two helpers it is registered with both) |
+| "mirror refills from the helper bank use one pinned record of staging" | "mirror refills from a helper bank use one pinned record of staging per helper" |
 | "Helper completion joins settled rounds; failures poison execution without fallback." | "Completion of every helper joins settled rounds; a failure of either poisons execution without fallback." |
 | "The workload is one NVIDIA primary, at most that one startup-selected helper" | "The workload is one NVIDIA primary, at most two startup-selected helpers" |
 
@@ -182,11 +188,15 @@ plan doc's helper section.
 Every two-helper mechanism is gated on `expert_helper_pcis.size() == 2`, and where it is
 role-specific, on the cold role:
 
-- no sysfs read, probe or role logic with one helper, so no new startup failure;
+- no sysfs read or role logic with one helper, so no new startup failure;
 - no device-counted prefill packets and no absent-row no-add outside the cold helper (today's
   prefill adds +0 for rows without a route, which turns −0 into +0, and stays so);
 - no change to bank layout, RAM slack or `K_c`;
-- today's `HipHostRegistration` per range and today's single mirror-staging owner;
+- today's `HipHostRegistration` per range and today's mirror staging (staging stays per helper with
+  two helpers as well);
+- no per-link copy budget: one-helper `adaptive` keeps today's x4 queue rule (a budget for one
+  helper would be a separate measured change);
+- today's import route, carried as the per-mailbox route value `Split48` (§5.1);
 - today's kernels with one CTA group, one word and one partial (the join's two-partial form is a
   separate instantiation).
 
@@ -203,7 +213,7 @@ F3 flex slots. All routed records total 50.29 GB. Record sizes: NVFP4 2,764,800 
 
 | Tier | Two helpers, 1M / 8 lanes |
 |---|---|
-| P (5090 fixed) | about 11.9 GB: the second helper's 5090 buffers (partition outputs, response landing for its decode slots, about 50 MiB) cost about 25 F3 records; the cold helper's prefill needs no 5090 landing entries (§6). S1's oracle reports the exact count. |
+| P (5090 fixed) | about 11.9 GB: the second helper's 5090 buffers (partition outputs and panels, about 50 MiB) and the cold helper's one-entry prefill landing (4,096 × 5,120 B ≈ 21 MB, §6) cost about 35 F3 records. S1's oracle reports the exact count. |
 | Hot durable | today's H: 1,108 NVFP4 + about 15,118 F3 ≈ 33.25 GB |
 | Cold durable | the rest of the complement: about 2,560 F3 ≈ 5.1 GB (today's T and the records P loses) |
 | Cold spare | about 28.2 GB, unused in step 1 (step 2 replicas, or a larger KV: question 3) |
@@ -211,7 +221,10 @@ F3 flex slots. All routed records total 50.29 GB. Record sizes: NVFP4 2,764,800 
 | Flex (5090) | mirrors of F3 records of either bank; no tail copies |
 
 - **Bank budget.** Each bank is measured per device as today: initial free VRAM minus the warm-up
-  reserve, capped by the empirical bound (total − 768 MiB), about 33.25–33.40 GB per R9700.
+  reserve, capped by the empirical bound (total − 768 MiB), about 33.25–33.40 GB per R9700. Each
+  reserve also carries the VRAM cost of every host registration mapped on that device, including
+  the other helper's mailbox and the set's ranges (§8.1). The two-instance test mode uses a fixed
+  bank budget per instance instead (§8.3).
 - **T is empty** whenever the complement fits both banks (about 66.5 GB), which every KV size
   reaches (P = ∅ is 50.29 GB). The `ExpertHostStore` has no tail chunk, the admission mask is empty,
   `FlexDemand` is zero, and idle-KV eviction is driven only by headroom. Mirror lookups pace the
@@ -223,8 +236,14 @@ F3 flex slots. All routed records total 50.29 GB. Record sizes: NVFP4 2,764,800 
 ### 4.2 Algorithm (`plan_expert_helper`, generalized; deterministic)
 
 1. P as today: per codec, the top fixed-capacity records by compiled count.
-2. **Hot durable:** the complement in today's bank order (NVFP4-first rule of §19, then descending
-   `count / record_bytes`, layer-major ties) until the hot budget is full. This is today's H.
+2. **Hot durable:** the complement in today's bank order until the hot budget is full. The order is
+   chosen exactly as for one helper: NVFP4-first (§19) while the F3 records it leaves outside the
+   hot bank number at most `flex_f3_slots`, otherwise descending `count / record_bytes` over both
+   codecs, layer-major ties. With two helpers those records sit on the cold bank, not in mapped
+   memory, so the condition no longer protects anything; it is kept so that the hot bank is the
+   bank one helper would hold at the same P, which keeps the hot helper's work, its DFlash rows
+   and the step-1 A/B baseline unchanged. At 1M/8 lanes the condition holds (about 2,560 F3
+   records outside against 5,376 flex slots), so the order is NVFP4-first.
 3. **Cold durable:** the rest of the complement, in the same order. Startup fails if it exceeds the
    cold budget (unreachable with two R9700s and no test-mode budget) or if it is empty (§3.1).
 4. **Bank layout.** Both banks use today's packed layer-major layout. Adaptive mode adds no bank
@@ -236,9 +255,12 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 
 - **Domain.** The F3 records of both banks. With T = ∅ every flex slot can hold a mirror; weights
   and rules are unchanged (§11.4). The tail weight (10 at one request) has no records to apply to.
-- **Readback** from the owning helper over its link. One unpublished refill at a time, as today,
-  so one pinned staging record serves both helpers (owned by the helper set, §8.1); each helper
-  keeps its own D2H stream.
+- **Readback** from the owning helper over its link, into that helper's own `MirrorStaging` (bytes,
+  registration, event, copy stream and `Idle/Pending/Draining` state), as today. Globally one
+  refill is unpublished at a time. Per-helper staging keeps each helper's drain rule
+  (`begin_mirror_readback` refuses while its own abandoned copy drains) and its teardown retention
+  (`mirror_staging_settled()`) exactly as they are; a shared buffer would let one helper's
+  abandoned D2H land over the other's readback. The cost is one more 2 MB pinned record.
 - **Side table.** `Primary` (default, and always in the Engine) or `Owner`.
 
 ## 5. Step 1 decode and verification
@@ -248,16 +270,31 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 - **Per helper.** Each helper has its own `ExpertMailbox`: 48 primary slots, the split ring when
   pipelining applies, header lines, cancellation and failure lines, and the prefill ring. Each has
   its own sequence space, wire version 4 publication word, HIP graphs on its own device stream, and
-  5 s layer and 30 s round deadlines. The mailbox is registered only with its own device. The
-  single-writer rule of every word, the request `copy_guard` and the import seal are today's, per
-  helper: no region is read by two helpers.
-- **Requests.** The partition writes each helper's compact rows into that helper's request slot.
-  The 5090 request egress grows by the cold helper's tokens only (about 6–90 rows per round).
-- **Cold import.** The cold helper's import uses the mapped route at every packet width, including
-  packets of 48 columns or more: one CTA per four columns copies `N` rows taken from the published
-  word, so a SKIP or sparse packet moves no unused rows over the cold link. The hot helper keeps
-  today's split (mapped below 48 columns, prequeued DMA at 48 or more). The Op route (persistent at
-  T ≤ 48, grouped above) is unchanged on both.
+  5 s layer and 30 s round deadlines. ROCm host registration is process-wide, so each mailbox is
+  mapped on both devices and its page-table cost is charged to both reserves (§8.1); only its own
+  helper reads it. The single-writer rule of every word, the request `copy_guard` and the import
+  seal are today's, per helper: no region is read by two helpers.
+- **Requests.** The partition writes each helper's compact rows into VRAM panels, and that helper's
+  publish CTA copies them into its request slot. The 5090 request egress grows by the cold
+  helper's tokens only (about 6–90 rows per round).
+- **Import route.** Each mailbox carries its route as an enum in both views,
+  `ExpertImportRoute { Split48, Mapped }`, fixed at construction from the role, instead of deriving
+  it from `tokens >= 48`. `Split48` is today's route (mapped below 48 columns, prequeued DMA at 48
+  or more) and serves the only or hot helper. `Mapped` serves the cold helper at every packet
+  width, so a SKIP or sparse packet moves no unused rows and no DMA node exists on the cold link.
+  The route-plane static assert at `expert_mailbox.hip:143`, bounded today by
+  `kExpertMailboxDmaTokens`, is relaxed to the 96-column bound for `Mapped`. The Op route
+  (persistent at T ≤ 48, grouped above) is unchanged on both.
+- **Cold polling.** One leader CTA of the cold import polls the request word and the drain lines
+  over mapped memory; after its system-scope acquire it sets a VRAM flag that the copy CTAs spin
+  on. The cold helper waits through nearly the whole round for about 1–2 rows per layer, and
+  `ceil(T/4) + 1` mapped pollers would keep a read-completion stream on the shared uplink in
+  layout C. The hot helper keeps today's import. S6 reports uplink busy time with the cold helper
+  idle.
+- **Wire version.** `kExpertWireVersion` becomes 5 for both helpers: the counted prefill header
+  (§6) allows `compact_tokens < tokens`, which a v4 import rejects (`expert_mailbox.hip:408-413`).
+  One-helper words are otherwise unchanged; the identity gates concern outputs, which the version
+  value does not affect.
 - **Responses.** Per helper, today's BF16 rows in that helper's compact order.
 
 ### 5.2 Partition, publish, acquire and join
@@ -285,24 +322,27 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 
 ### 5.3 Round coordination
 
-- **Begin.** The hot helper's HIP graph launches before CUDA graph A, as today. The cold helper's
-  graph launches after graph A: its first request is published after the pre-layer work (about
-  1.1 ms at C1), so its launch leaves the host critical path. If any helper's `begin` throws
-  (poisoned, sequence limit) after another's succeeded, the succeeded helpers are cancelled and
-  drained before graph A launches, and the round fails.
-- **Watchdog.** One host watchdog arms for both helpers and disarms only after every word of both
-  (48, or 96 for split rounds, per helper) is published. Either deadline or a runtime fault writes
-  the abort lines of both mailboxes.
-- **Finish.** Each helper's HIP stream is joined, then the CUDA stream. A runtime fault while joining
-  one helper writes the other mailbox's abort lines before its join, so the other drains at once
-  instead of waiting out its deadline.
+- **Begin** splits into `start_round` and `launch`. Both helpers' `start_round` (sequence, shape and
+  watchdog arming) runs before CUDA graph A. The hot helper's HIP graph launches before graph A,
+  as today. The cold helper's graph launches after graph A: its first request is published after
+  the pre-layer work (about 1.1 ms at C1), so its launch leaves the host critical path.
+  - If any `start_round` throws (poisoned, sequence limit) after another succeeded, the started
+    helpers are cancelled and drained before graph A launches, and the round fails.
+  - If the cold launch fails after graph A, the host writes the cold mailbox's abort lines at once,
+    so graph A's cold acquires drain instead of waiting out a 5 s layer deadline, and the round is
+    poisoned.
+- **Watchdogs.** Each `ExpertMailbox::Impl` keeps its own watchdog (`expert_mailbox.cpp:194-290`),
+  bounded per mailbox as today. Only the set's `finish` aborts across mailboxes.
+- **Finish** (the set's). Each helper's HIP stream is joined, then the CUDA stream. A runtime fault
+  while joining one helper writes the other mailbox's abort lines before its join, so the other
+  drains at once instead of waiting out its deadline.
 - **Cancellation and teardown** drain both helpers. There is no cross-helper HIP dependency: a failed
   cold helper does not stall the hot graph, which waits only on 5090 requests.
 - **Split rounds** (§12, rule `rows ≥ 5`, `W ≥ 3`, `T ≤ 48`): each half publishes to both helpers;
   each helper has a split ring and a 96-program graph per shape. The rule is unchanged: the cold
   helper's few routes do not move the hot helper's busy time.
-- **Graphs and HIP memory.** Every supported shape is instantiated per helper at startup, in
-  parallel across the two devices. The reserve warm-up runs per device.
+- **Graphs and HIP memory.** Every supported shape is instantiated per helper at construction,
+  which is sequential (§8.3). The reserve warm-up runs per device.
 - **DFlash tables.** Step 1 keeps the one-helper rows (`SpeculativePlacement::ExpertHelper`): the
   hot helper's work is unchanged, and the 5090 gains only the tail-miss time.
 
@@ -321,9 +361,17 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
   3. The cold grouped Op reads `count` from VRAM; its route plane lists only compact rows. Its
      combine kernel writes `count` BF16 rows into the mapped response slot and release-stores the
      response word.
-  4. The 5090 join for sub-chunk s acquires the cold word and reads `count` rows directly from the
-     mapped response with a kernel, as the decode `acquire` does, adding each row through the token
-     map. An absent row is not added. No 5090 landing entry is needed.
+  4. **Landing (core).** `collect_prefill` of request k runs a core transfer,
+     `expert_mailbox_cuda_prefill_acquire_counted`, that acquires the cold word and copies `count`
+     rows from the mapped response into a one-entry VRAM landing (at most 4,096 × 5,120 B ≈ 21 MB)
+     on the CUDA stream, before `submit_prefill` of k + 2 on that stream, so ring reuse stays
+     ordered as today (`expert_helper.h:280-282`). Cold collection is sequential, so one entry
+     suffices. The join Op never touches mailbox memory (`hyper_connection.h:103-104`).
+  5. **Join (Op).** A three-input `moe_expert_prefill_join(partial, hot_remote, cold_landing,
+     cold_map, y)` computes `BF16((local_fp32 + float(hot)) + float(cold[map]))`: the hot add is
+     today's full-row add (+0 for rows without a hot route), and the cold add is skipped for rows
+     absent from the cold map. This is the documented order of §1 item 6 and §3.3, and its oracle
+     is exact.
 - **Static request set (L2).** In a prefill round, a helper receives a request in layer l exactly
   when it holds a durable record in layer l in the round's starting residency snapshot (fixed for
   the whole run under `static`). The HIP side enqueues one import per such layer and sub-chunk; a
@@ -332,8 +380,8 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 - **Expected row share.** Cold records carry about 0.2% of decode routes (C1: 6.1 tail lookups of
   2,880 routes per round), so about 2% of token-layers have a cold route. Prefill's share is
   unmeasured; the plan uses 2–10%. S3 measures it from the route census.
-- **Fallback.** If S3's rate check of this route fails (§11), step 1 stops before S4 and the
-  prefill design returns to the user. The alternative there is to keep pinned clean host copies of
+- **Fallback.** If S3's check fails (the cold round trip is not shorter than the hot round trip at
+  2% and 10% rows; §11), step 1 stops before S4 and the prefill design returns to the user. The alternative there is to keep pinned clean host copies of
   the cold records for prefill only, which forfeits the RAM saving and the high-fill gain.
 
 ## 7. Step 1 adaptive residency (`--expert-residency adaptive`)
@@ -347,11 +395,21 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
     commit r (frees r's cold slot and the staging); v RAM → cold into r's slot, commit v. Two slack
     slots and three commits, as P ↔ H. The promoted record never serves from mapped RAM; only the
     demoted one does, for one boundary, as v in P ↔ H.
+  - **Cross-device sequencing.** The cold D2H into staging and the hot H2D from it run on
+    different devices' streams. The host orders them: it polls `bank_copy_done` on the cold helper
+    before `begin_bank_copy` on the hot helper, and each `write_bank_entry(after)` waits only on
+    its own device's copy event. The read of r's old cold slot and the later copy of v into it are
+    FIFO on the cold copy stream.
+- **Owner check (device).** Every commit that changes a record's owner rewrites the owner bitset
+  and both bank tables. The commit Op extends the §17.3 N1/N5 checks: owner = h ⇒ h's bank entry
+  is nonzero and equals the directory's slot, and the other helper's entry is 0. A mismatch sets
+  the device error word and fails the Program with `ExpertMoveError`.
 - **Targets** (λ as in §17.4, same decay, prior and epoch): per codec, the top `P_c` records go to P,
   the next `|hot_c|` to the hot bank, and the rest to the cold bank. The one-unit deadband applies.
 - **P ↔ helper gate.** Today's busy-sum criticality gate, unchanged, for both helpers. No new wait
   gate is part of this plan.
-- **Copy budget per link.** Every in-flight bulk copy on a helper link slows that helper's packets
+- **Copy budget per link (two helpers only; §3.4).** Every in-flight bulk copy on a helper link
+  slows that helper's packets
   (1.9 µs idle against 14.5 µs beside a bulk copy per round trip). Copies are budgeted per link:
   at most one in flight, started only at a boundary whose previous round left that helper idle
   for at least the copy's expected duration (from `RoundSides` R9700 wait), and at most
@@ -365,18 +423,33 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 
 ### 8.1 Helper set and shared host ranges
 
-- `ExpertHelperSet`, owned by `Program`, holds the fixed two-entry helper array and every host range
-  that both helpers map: the 192 MiB startup read-slot block, the adaptive RAM slack and the mirror
-  staging record. With two helpers it registers each range once with
-  `hipHostRegisterMapped | hipHostRegisterPortable` (ROCm registration is process-wide; a second
-  registration of the same range fails), resolves the alias per device with
-  `hipHostGetDevicePointer` under that device, and verifies each alias in the nonce exchange. A new
-  RAII owner, `HipPortableHostRegistration`, unregisters once.
-- **Destruction order.** Helpers (graphs, streams, mailboxes, banks) are destroyed first, after both
-  have joined; the set's ranges after them.
-- **Failed join.** If any helper's runtime join fails, every helper's storage and every set range is
-  retained until process exit, extending the mailbox contract (`expert_mailbox.h:60-64,178`) from
-  one mailbox to the set.
+- `ExpertHelperSet`, owned by `Program`, holds the fixed two-entry helper array and the
+  registrations of the host ranges that both helpers map: the 192 MiB startup read-slot block and
+  the adaptive RAM slack. Mirror staging stays per helper (§4.3).
+- **Registration.** With two helpers the set registers each shared range once with
+  `hipHostRegisterMapped` (ROCm registration is process-wide and Portable "is always assumed
+  true", `hip_runtime_api.h:4853`; a second registration of the same range fails), resolves the
+  alias per device with `hipHostGetDevicePointer` under that device, and verifies each alias in
+  the nonce exchange. A new RAII owner, `HipSharedHostRegistration`, unregisters once. The RAM
+  slack registration moves from `ExpertMovementCudaHip`'s per-helper registration
+  (`expert_movement_cuda_hip.cpp:44-62`) to the set.
+- **VRAM charge.** A registration costs page tables on every device that maps it. The set makes
+  its registrations before either helper's placement measurement, as `place()` does today for the
+  upload source, samples each device's free VRAM around each one, and charges each registration's
+  measured cost to every helper's reserve (`registration_reserve_bytes`). Each helper's mailbox
+  registration is likewise charged to both devices. On ROCm 7.1 the R9700 probe measured 0 bytes
+  per registration; the accounting does not rely on that, and S6 measures the per-device cost.
+- **Backing memory.** The CUDA-pinned read-slot memory and the `ExpertHostStore` slack chunk are
+  owned outside the set and declared in `Program` before it, so they outlive the set; the set is
+  declared before `ExpertMovementCudaHip`, which takes the set and drains every helper's bulk
+  copies.
+- **Destruction order.** Movement owner, then helpers (graphs, streams, mailboxes, banks) after both
+  have joined, then the set's registrations, then the backing memory.
+- **Failed join or drain.** If any helper's runtime join or any bulk-copy drain fails, every helper's
+  storage, every set registration and the backing memory under them (read slots, host-store
+  chunks) are retained until process exit, extending the mailbox contract
+  (`expert_mailbox.h:60-64,178`) and today's movement retention (`expert_residency.cpp:239-245`)
+  from one helper to the set.
 - The two-instance test mode on one card uses the same single registration.
 
 ### 8.2 Failures
@@ -390,8 +463,22 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 
 ### 8.3 Startup
 
-- Construct each helper's CUDA link before capture. After capture, resolve roles (§3.2), place,
-  measure each device's reserve, and allocate both banks.
+- **Order.**
+  1. Validate options and resolve roles from sysfs (§3.2). Nothing is allocated.
+  2. Construct the hot helper, then the cold helper, one after the other, each with its role and
+     CUDA link. Each takes its `initial` free-VRAM sample, runs its registration probe and
+     instantiates its graphs inside its own window; the set samples every device around each
+     helper's steps and records them as foreign use on the other helper's device, so neither
+     helper's `measured_use_bytes` sees the other's allocations or its probe's
+     register/unregister as its own (`expert_helper.cpp:489-500`, `:617-623`).
+  3. The set registers the shared ranges (charged to both reserves, §8.1).
+  4. CUDA capture.
+  5. Place, measure each device's reserve net of foreign use, and allocate the banks.
+  Sequential construction costs a few seconds of startup.
+- **Two-instance test mode.** Both instances share one device, so free VRAM cannot split the bank:
+  each instance gets an explicit fixed bank budget of 14 GB, and the set hands each instance the
+  other's measured deltas as foreign use. The 64K complement of 26.1 GB splits into a 14 GB hot
+  bank and a 12.1 GB cold bank. S2 starts this mode as one of its gate cases.
 - The record pass dispatches each record to P, a bank or warm mirrors from the same read slot. A
   slot is reused only after the CUDA event and the HIP fences of every helper the chunk used.
 - Upload checksums and the nonce exchange run per helper (the nonce covers a split round per
@@ -412,7 +499,7 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
   against the container's view). The container must be recreated. The user's serve launcher and
   compose file are outside the repository and need the same change.
 - **Memory reporting.** `ProgramMemory` has one helper summary per helper (index, role, PCI, path
-  capacity, probe rate, shared flag, bank durable/free bytes, reserve). The `expert-helper tiers`
+  capacity, shared flag, bank durable/free bytes, reserve, foreign and registration charges). The `expert-helper tiers`
   line gains `hot=` and `cold=` fields.
 
 ## 9. Expected gains
@@ -437,7 +524,9 @@ low case. Terms, each in ms per round, with low/mid/high:
 - **Tail removal:** misses × 42 µs (one 2 MB F3 record at 48 GB/s), fully on the 5090's path (half in
   the low case).
 - **Cold-helper overhead:** a SKIP word or a small packet per layer (per half in split rounds):
-  −0.02 ms per round (−0.05 low, 0 high), doubled for split rounds.
+  −0.02 ms per round (−0.05 low, 0 high), doubled for split rounds. The cold import's polling uses
+  one mapped leader (§5.1); its read-completion stream is unmeasured and not in the model, and S6
+  measures it.
 - **Shared uplink (layout C):** the cold helper's packets (at most one row per cold lookup, 10.3 KB
   each) on the shared link at 6.75 GB/s, times the busy-to-round conversion (0.6/0.75/0.9 unsplit,
   0/0.15/0.3 split, from the import A/B in inv-r9700).
@@ -555,12 +644,12 @@ Until card 2 is installed only the existing R9700 lock applies; the lock for car
 |---|---|---|---|
 | **S0a** Riser probe (layout M only; user and agent; no code) | Move R9700 #1 to `00:01.2` through the riser; relocate the NM790 and record its filesystems. Record the trained link under a copy loop (`lspci -vv` LnkSta), 120 s of 1 GiB copy stress with PCIe advanced error reporting and replay counters, pinned H2D/D2H and mapped-read RTT; KV-tier restore and model-load read before and after the move. One-helper Engine real suite on the new slot; one serving block against the chipset baseline. | Gen5 x4 → layout M at Gen5; Gen4 x4 → layout M at Gen4; errors or no fit → card back on the chipset, layout C. | riser |
 | **S0b** Card 2 bring-up | Install. Record each card's path (§3.2), trained links under load, error counters under 120 s of concurrent copies, per-card and concurrent copy rates (layout C shows the sharing), `rocminfo` UUIDs, `hipDeviceCanAccessPeer`. The 5090 still trains at Gen5 x16. | Links as expected; zero errors; numbers recorded here. | card 2 |
-| **S1** Options, roles, placement (CPU) | Repeated flag, Engine vector, `--expert-helper-roles`, validation; role rule over sysfs with probe hook; generalized `plan_expert_helper`; side token `owner`. | Role tests over fake sysfs trees copied from this host (chipset chain above, M.2 chain, both on the chipset, idle-downtrained current speeds, missing file, `ordered` contradiction). Placement oracle: exact masks and bytes per tier and codec at 1M/8 lanes, maximum KV and the test-mode budget; T = ∅; empty-cold failure at 64K; one helper byte-identical in `static` and `adaptive`. Parser tests (valid, duplicate, three addresses, malformed, `ordered` with one address, OFF build). Fast units, clang-tidy. | — |
-| **S2** Helper set core | `ExpertHelperSet` with two helpers, portable registration and alias checks, coordination rules (§5.3), teardown order and failed-join retention. Two-instance test mode (parity tool and tests only): instances constructed and measured one after the other, each with half the bank bound; qualification-only holds on one instance (held import, delayed publish, held response, in the style of `BulkCopyFault::Hold`). | Mailbox suite and word-atomicity fuzz per instance; nonce exchange both; held cold instance: response after the hot helper's next layer, cold-only deadline expiry, cold seal mid-copy; each poisons the round and drains both; teardown and retention; one-helper `lanes-check` bit identity against a base binary. Never racecheck cross-device tests. | — |
-| **S3** Ops | Partition with owner bitset and per-helper outputs; per-helper-CTA publish and acquire; two-partial decode join; cold mapped import at every width; cold device-counted prefill (compaction, import, grouped Op with device count, mapped response, 5090 mapped join). | Exact oracle for the two-partial join (including absent partials and −0); FP64 oracles for per-helper restrictions at T = 1, 4, 20, 48, 72, 96 and prefill 49–4,096 rows, all-local, all-hot, all-cold and mixed; byte-exact cold import against the published rows, beside x4 copy loops; compaction exactness; one-helper dispatch bit identity; memcheck and racecheck of the CUDA Ops. **Rate check:** the cold prefill path at 4K with 2% and 10% rows costs under 25% of the hot round trip on the chipset link, else stop (§6 fallback). Prefill cold row share measured from the route census. | — |
-| **S4** Forward and scheduler | Decode, verify, split and prefill rounds with two helpers; begin, finish and cancel; graph seams; memory report. | On two instances: graph/eager exactness; `pipeline-check`; teacher-forced decode panel (two helpers, one helper and CUDA-only against the study reference, within the route floor, criterion of §5.2 frozen before the run); prefill-mode panel; state and tier exactness; Engine real suite `--with-helper` with two instances; short needle suite; one-helper fixed-work overhead check (C1 K5, C8 K3; within ±0.3%). | — |
-| **S5** Mirrors and adaptive residency | Mirror domain over both banks, one staging record; `Owner` side; directory locations hot and cold; hot ↔ cold exchange; per-link copy budget with the shared flag. | Simulated-device executor tests; CPU replay of `movement_replay.py` with two helpers; on two instances, the RM correctness plan (§17.6) extended to hot ↔ cold; `adaptive` with one helper unchanged. | — |
-| **S6** Real two-card qualification | Hardware-only gates: portable registration across devices, visibility and the startup error, roles on the real topology, nonce exchange, mailbox fuzz beside copy loops on both links, Engine suite, needle battery 8K–260K. Then serve step 1 against one helper (the hot card alone) on the same layout, alternating blocks, with `round-timing`, per-link copy time and route-profile telemetry. | Correctness gates pass. Speed against the §9.2 step-1 falsifier. | card 2 |
+| **S1** Options, roles, placement (CPU). **Ready to implement.** | Repeated flag, Engine vector, `--expert-helper-roles`, validation; role rule over sysfs, resolved before helper construction; generalized `plan_expert_helper` (hot bank order of §4.2, fixed test-mode budget); side token `owner`. | Role tests over fake sysfs trees copied from this host (chipset chain above, M.2 chain, both on the chipset, idle-downtrained current speeds, missing file, `ordered` contradiction, tie → first address). Placement oracle: exact masks and bytes per tier and codec at 1M/8 lanes, maximum KV and the 14 GB test-mode budget at 64K; hot bank equal to the one-helper H at the same P; T = ∅; empty-cold failure at 64K with the largest-P and smallest-KV figures; one helper byte-identical in `static` and `adaptive`. Parser tests (valid, duplicate, three addresses, malformed, `ordered` with one address, OFF build). Fast units, clang-tidy. | — |
+| **S2** Helper set core. **Ready to implement.** | `ExpertHelperSet` with two helpers: role-carrying construction, sequential construction with foreign-use attribution, shared registrations made before placement and charged to both reserves, alias checks, per-helper mirror staging, `ExpertMovementCudaHip` over the set, declaration order and failed-join retention of storage and backing memory (§8.1, §8.3); coordination rules (§5.3). Two-instance test mode (parity tool and tests only): 14 GB fixed bank budget per instance; qualification-only holds on one instance (held import, delayed publish, held response, in the style of `BulkCopyFault::Hold`). | Two-instance startup passes placement accounting at 64K (both banks allocated, no reserve or free-VRAM-growth throw); mailbox suite and word-atomicity fuzz per instance; nonce exchange both; held cold instance: response after the hot helper's next layer, cold-only deadline expiry, cold import that sees cancellation mid-wait, cold launch failure after graph A; hot seal mid-copy at 48 or more columns; each poisons the round and drains both; abandoned mirror readback on one helper beside a readback on the other; teardown and retention; one-helper `lanes-check` bit identity against a base binary. Never racecheck cross-device tests. | — |
+| **S3** Ops. **Ready to implement.** | Partition with owner bitset and per-helper VRAM panels; per-helper-CTA publish and acquire; two-partial decode join; `ExpertImportRoute` in both views; cold `Mapped` import at every width with one polling leader; wire v5 counted prefill header; cold device-counted prefill (compaction, import, grouped Op with device count, mapped response, core counted landing, three-input prefill join). | Exact oracles for the two-partial decode join and the three-input prefill join in the documented order (including absent partials and −0); FP64 oracles for per-helper restrictions at T = 1, 4, 20, 48, 72, 96 and prefill 49–4,096 rows, all-local, all-hot, all-cold and mixed; byte-exact cold import against the published rows, beside x4 copy loops; compaction exactness; one-helper dispatch bit identity; memcheck and racecheck of the CUDA Ops. **Round-trip check:** the cold prefill round trip at 4K with 2% and 10% rows is shorter than the hot round trip measured beside it, else stop (§6 fallback); two-instance numbers include compute sharing, so hot inflation on a shared uplink is measured in S6. Prefill cold row share measured from the route census. | — |
+| **S4** Forward and scheduler. **Ready to implement.** | Decode, verify, split and prefill rounds with two helpers; begin, finish and cancel; graph seams; memory report. | On two instances: graph/eager exactness; `pipeline-check`; teacher-forced decode panel (two helpers, one helper and CUDA-only against the study reference, within the route floor, criterion of §5.2 frozen before the run); prefill-mode panel; state and tier exactness; Engine real suite `--with-helper` with two instances; short needle suite; one-helper fixed-work overhead check (C1 K5, C8 K3; within ±0.3%). | — |
+| **S5** Mirrors and adaptive residency | Mirror domain over both banks, staging per helper; `Owner` side; directory locations hot and cold; hot ↔ cold exchange with host-mediated cross-device sequencing; owner-bitset device check; per-link copy budget (two helpers only) with the shared flag. | Simulated-device executor tests; CPU replay of `movement_replay.py` with two helpers; on two instances, the RM correctness plan (§17.6) extended to hot ↔ cold, with an injected owner/bank-table mismatch; `adaptive` with one helper unchanged. | — |
+| **S6** Real two-card qualification | Hardware-only gates: portable registration across devices, visibility and the startup error, roles on the real topology, nonce exchange, mailbox fuzz beside copy loops on both links, Engine suite, needle battery 8K–260K. Per-device registration cost. Then serve step 1 against one helper (the hot card alone) on the same layout, alternating blocks, with `round-timing`, per-link copy time, uplink busy time with the cold helper idle, hot prefill round-trip inflation, and route-profile telemetry. | Correctness gates pass. Speed against the §9.2 step-1 falsifier. | card 2 |
 | **S7** Close step 1 | Two-helper DFlash rows from the speculation log if they differ; remove the two-instance test mode (question 4); move stable content into the active documents and AGENTS.md; cut this plan to step 2. | Paired serving A/B for any retune; doc review and `git diff --check`. | card 2 |
 | **G2** Step-2 decision | From S6 telemetry, the §9.1 step-2 model with measured C2–C4 wait above the floor and measured link rates. | Proceed only if it predicts at least +0.3 points weighted (at today's shares, roughly C3 wait above the floor of at least 1.0 ms after step 1). Otherwise stop and delete this plan. | — |
 | **R1** Replicas and maps (CPU) | Replica placement, per-class maps and table, invariants. | Placement oracle with replicas; map determinism; one-helper and step-1 identity with all classes `hot-only`. | — |
@@ -568,9 +657,10 @@ Until card 2 is installed only the existing R9700 lock applies; the lock for car
 | **R3** Adaptive replicas | Replica add and drop, conversion on hot → cold, drop on other moves, device checks, budget and hysteresis. | CPU replay and two-instance RM plan with every replica transition, including P ↔ hot promotion and demotion with a stale bit injected. | — |
 | **R4** Qualify and enable | Per-class serving A/B (`balanced` against `hot-only`) for C2 and C3; `cost_ratio_cold` from per-helper round timing; split-rule thresholds only if a class changes. | Enable a class only on a win; §9.2 step-2 falsifier. | card 2 |
 
-- **Testing before card 2.** S1–S5 complete on the current host. The two-instance mode uses shapes
-  whose complement fits two half banks (2 × 16.7 GB): the 64K shape (complement 26.1 GB: hot 16.7 GB,
-  cold 9.4 GB) or an explicit fixed P budget. It never exercises a host tail with two helpers,
+- **Testing before card 2.** S1–S5 complete on the current host. S1–S4 are specified to implement
+  as written. The two-instance mode uses a fixed 14 GB bank budget per instance (§8.3) and shapes
+  whose complement fits both: the 64K shape (complement 26.1 GB: hot 14 GB, cold 12.1 GB) or an
+  explicit fixed P budget. It never exercises a host tail with two helpers,
   which the product cannot reach; step 3 of §4.2 still fails startup on overflow. Roles use
   `ordered` in this mode, since both instances report the same path.
 - **Not testable before card 2:** portable registration for two devices; true link asymmetry and
@@ -616,17 +706,17 @@ Correctness review (`out/sol/dual-helper/review-correctness.md`):
 
 | ID | Finding | Resolution |
 |---|---|---|
-| B1 | Role rule reads the card's internal link; current speed downtrains | Path minimum of max speed × trained width up to the root port, shared-segment detection, probe only on a tie, first address otherwise; validated `ordered`; fake-sysfs tests in S1 (§3.2). |
+| B1 | Role rule reads the card's internal link; current speed downtrains | Path minimum of max speed × trained width up to the root port, shared-segment detection, first address on a tie; validated `ordered`; resolved before construction; fake-sysfs tests in S1 (§3.2). |
 | B2 | Prefill compaction impossible on host-sized DMA | Cold helper uses device-counted mapped transfers (header count, mapped import, mapped response, 5090 kernel read); hot keeps today's ring. Prefill gain restated per layout from the hot link only; S3 rate check with a stop rule (§6, §9.3). |
 | H1 | Union rows published by another CTA | Shared region dropped. Each CTA writes and releases only its own helper's slot (§5.2). Preconditions for any future shared region recorded (§10). |
 | H2 | Writer guard and seal miss the second reader | Per-helper request copies; each slot's guard and seal are today's. The cold helper never uses prequeued DMA (§5.1). |
-| H3 | Shared range registration, ownership, failed-join retention | `ExpertHelperSet` owns shared ranges, registers once portable, verifies aliases per device, is destroyed after both helpers; any failed join retains all storage (§8.1). |
+| H3 | Shared range registration, ownership, failed-join retention | `ExpertHelperSet` owns the read-slot and RAM-slack registrations (one process-wide registration each, taken over from `ExpertMovementCudaHip`), verifies aliases per device, charges each registration to both reserves, and is destroyed after both helpers; mirror staging stays per helper; any failed join or drain retains all storage and backing memory (§4.3, §8.1). |
 | H4 | Replica bit and slot go stale under movement | Step 2 only. Two device-checked invariants; every durable move of a replicated record converts (hot → cold) or drops the replica in the same commit; R3 tests every transition (§10). |
 | M1 | F ↔ S move serves a hot record from mapped RAM | Hot ↔ cold exchange stages the promoted record while it stays durable; only the demoted record passes through RAM (§7). |
 | M2 | Ungated copies on x4 slow the slow helper | Per-link budget: one in flight, only after an idle boundary, bytes per epoch, one budget for a shared uplink; per-epoch copy time reported (§7). Replica churn draws on it (§10). |
 | M3 | Free-slot reservation oversized; replica count | No bank free slots; `K_c` slack only; replicas about 13,700 (28.2 GB); one-helper layout untouched (§4.2, §10). |
-| M4 | Test mode at 1M contradicts the algorithm | Test shapes whose complement fits two half banks; overflow still fails; no two-helper tail path (§11). |
-| M5 | Symmetric two-instance timing misses ordering bugs | Sequential construction; qualification-only holds on one instance; byte-exact import fuzz beside copy loops (S2, S3). |
+| M4 | Test mode at 1M contradicts the algorithm | Test shapes whose complement fits two fixed 14 GB test banks; overflow still fails; no two-helper tail path (§8.3, §11). |
+| M5 | Symmetric two-instance timing misses ordering bugs | Fixed 14 GB bank budget per instance with foreign-use attribution (sequential construction alone does not separate the windows); qualification-only holds on one instance covering the step-1 paths (cold cancellation mid-wait, cold launch failure, hot seal at 48+ columns); byte-exact import fuzz beside copy loops (§8.3, S2, S3). |
 | M6 | Shared-region wire underspecified, extra round trip | Per-helper request copies in both steps; v5 only after a measured A/B (§10). |
 | M7 | Mixed logs; routes per token; missing 5090 prefill legs | One log per class; 2.6–3.5 routes per token (factor 1.6–1.8); 5090 legs in every prefill round trip (§9). |
 | M8 | Envelope per partial; exact join oracle | Bound 2^-9 · (\|h_hot\| + \|h_cold\|) plus final rounding, frozen before S4; join checked exactly (§5.2, S3). |
@@ -634,9 +724,9 @@ Correctness review (`out/sol/dual-helper/review-correctness.md`):
 | M10 | Bifurcation regresses the default path | Does not apply: the 5090 keeps Gen5 x16. The remaining analogue, the NM790 relocation in layout M, is measured in S0a (§2). |
 | L1 | One-helper identity needs explicit gates | Listed in §3.4; S1 identity covers `static` and `adaptive`. |
 | L2 | Prefill request set must be static | A helper gets a layer's request exactly when it holds a record there in the round's snapshot; `begin_prefill(0)` otherwise (§6). |
-| L3 | P loss count; lock statement contradiction | Cold prefill needs no 5090 landing entries, so P loses about 25 F3 records (S1 reports the count); §11 no longer asserts the lock answer (§4.1, §11). |
+| L3 | P loss count; lock statement contradiction | Cold prefill uses one 21 MB counted landing, so P loses about 35 F3 records (S1 reports the count); §11 no longer asserts the lock answer (§4.1, §11). |
 | L4 | Wait gate floor and scope | The wait gate is removed from this plan; today's P ↔ H gate stays. If revived, it uses the 15 µs floor and per-class weighting (§7). |
-| L5 | Second graph launch on the host path; redundant staging | Cold graph launches after graph A; one set-owned staging record (§4.3, §5.3). |
+| L5 | Second graph launch on the host path; redundant staging | Cold graph launches after graph A (§5.3). Staging stays per helper: sharing it loses the per-helper drain state (delta N3). |
 | L6 | Missing AGENTS.md host-pool sentence | Added to §3.3. |
 
 Alternatives review (`out/sol/dual-helper/review-alternatives.md`):
@@ -659,3 +749,27 @@ Alternatives review (`out/sol/dual-helper/review-alternatives.md`):
 | Correction 5 (31 µs fixed part does not halve) | Built into the step-2 split term (§9.1). |
 | Correction 6 (C1 packets latency-bound) | No x8 response cost remains; C1 overhead is the small per-layer SKIP term. |
 | The 5090-bound slack stage (old S8) | Dropped: the one-helper stage-4a A/B lost 1.8% at C8 with the same kind of shift, and C1 has no convertible work. |
+
+Delta review (`out/sol/dual-helper/review-delta.md`, of 11ed07625):
+
+| ID | Finding | Resolution |
+|---|---|---|
+| N1 (HIGH) | Roles resolved after the graphs that bind them are captured; the probe allocates inside the helpers' sampling windows | Roles come from sysfs before any `ExpertHelper` is constructed and before capture; the role is a constructor argument choosing the import route and prefill protocol; the tie probe is dropped (§3.2, §8.3). |
+| N2 (HIGH) | Two instances on one card fail the helper's own VRAM accounting | Fixed 14 GB bank budget per instance; the set samples the device around each instance's steps and hands each the other's deltas as foreign use; S2 gates on a passing two-instance startup at 64K (§8.3, §11). |
+| N3 (HIGH) | One shared mirror staging loses per-helper drain state | Staging stays per helper, with today's state machine, drain rule and teardown retention; cost 2 MB pinned (§4.3, §3.4). |
+| N4 | Cold prefill join order and mapped-read ownership | Core `expert_mailbox_cuda_prefill_acquire_counted` copies `count` rows into a one-entry 21 MB VRAM landing in `collect_prefill`; a three-input prefill join computes `BF16((local + hot) + cold[map])` with an exact oracle; landing charged to P (§6, §4.1). |
+| N5 | Copy budget changes one-helper adaptive | Gated on two helpers in §3.4 and §7. |
+| N6 | Process-wide registration VRAM cost; parallel construction | Sequential construction in production; set registrations before placement measurement, charged to every helper's reserve, mailboxes charged to both devices; "registered only with its own device" removed; S6 measures per-device cost (§5.1, §8.1, §8.3). |
+| N7 | No step-1 check of owner bitset against bank tables | Commit Op checks owner = h ⇒ h's entry nonzero and equal to the directory, and the other entry is 0; mismatch injected in S5 (§7). |
+| N8 | Retention must keep backing memory and the movement owner | `ExpertMovementCudaHip` takes the set and drains every helper; retention covers read-slot memory and host-store chunks; `Program` declaration order fixed (§8.1). |
+| N9 | Cold import multiplies mapped pollers on the uplink | One polling leader per cold import, copy CTAs spin on a VRAM flag; static assert relaxed to 96 columns for `Mapped`; S6 reports idle-cold uplink busy time (§5.1, §9.1). |
+| L1 | Watchdog location; begin split; cold launch failure | Per-mailbox watchdogs stay, only the set's finish cross-aborts; `start_round` before graph A, cold `launch` after; a failed cold launch aborts the cold mailbox and poisons the round (§5.3). |
+| L2 | Drop the tie probe | Dropped; ties take the first address (§3.2). |
+| L3 | Hot ↔ cold exchange crosses devices | Host polls `bank_copy_done` on cold before `begin_bank_copy` on hot; bank-entry writes wait on same-device events (§7). |
+| L4 | "Cold seal mid-copy" tests an absent path | Replaced by a hot seal at 48+ columns and a cold import that sees cancellation mid-wait (S2). |
+| L5 | Wire unspecified | `ExpertImportRoute` enum per mailbox in both views; wire v5 for the counted prefill header; partition writes VRAM panels and the publish CTA copies them (§5.1). |
+| L6 | Bank order with two helpers | The one-helper rule is evaluated unchanged, so the hot bank is the one-helper H at the same P; NVFP4-first at 1M/8 lanes (§4.2). |
+| L7 | Startup failure at small KV | Message names the largest P and smallest `--kv-capacity` giving the cold helper records, notes the free-VRAM dependence, suggests dropping the second address (§3.1). |
+| L8 | S3 rate check measures the wrong thing | S3 gates on cold round trip < hot round trip; hot inflation on a shared uplink measured in S6 (§6, §11). |
+| H3 (partial) | Registration ownership, per-helper VRAM charge, mirror staging | See H3 above, N3, N6 and N8. |
+| M5 (unresolved) | Sequential construction does not separate measurement windows | See M5 above and N2. |
