@@ -184,7 +184,8 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
-| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default. Repeatable once with a distinct address; two addresses resolve roles and then fail startup ([expert helper](#experimental-flash-next-expert-helper)) | unset |
+| `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only: `auto` makes the helper with the faster PCIe path hot (first address on a tie); `ordered` makes the first address hot and fails if its path is slower | `auto` |
 | `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
 | `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
 | `--expert-residency-hysteresis RATIO` | adaptive only: an exchange needs the promoted record's rate at least `RATIO` times the demoted one's (plus 16 lookups); at least 1 | `1.25` |
@@ -296,7 +297,14 @@ Run `./build/apps/ninfer --help` for the exact option contract.
 
 `--expert-helper-pci 0000:13:00.0` selects a full PCI address (four hex domain digits, two bus,
 two device, one function; device 00–1f and function 0–7), normalized to lowercase. Empty,
-malformed or abbreviated addresses are rejected. Only `qwen3.8-flash-next` accepts the option;
+malformed or abbreviated addresses are rejected. The option may be repeated once with a distinct
+address; a duplicate or a third address is rejected. With two addresses, startup resolves the
+helpers' roles from sysfs before allocating any device state: `--expert-helper-roles auto` (the
+default) makes the helper whose PCIe path to its root port has the faster slowest link
+(maximum speed × trained width) hot and, on a tie, the first address; `ordered` makes the first
+address hot and fails startup if its path is slower. Startup then fails with the resolved roles,
+because two-helper execution is not implemented. `--expert-helper-roles` requires two
+addresses. Only `qwen3.8-flash-next` accepts the options;
 OFF builds report that `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` is required. Use the
 [dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container); the default
 CUDA-only build and execution remain unchanged.

@@ -191,6 +191,20 @@ parse_expert_prefill_activation_flag(std::string_view raw) {
     throw std::invalid_argument("--expert-prefill-activation must be a8 or a16");
 }
 
+// qwen3.8-flash-next with two expert helpers only: how startup picks the hot helper, the one that
+// holds the hottest records outside the RTX 5090. Auto ranks each helper's PCIe path to its root
+// port by its slowest link (maximum speed times trained width) and takes the first address on a
+// tie; Ordered makes the first address hot and fails startup when its path is slower than the
+// second's. The rule never runs with one helper.
+enum class ExpertHelperRoles : std::uint8_t { Auto, Ordered };
+
+// Parses `--expert-helper-roles`: auto or ordered.
+[[nodiscard]] inline ExpertHelperRoles parse_expert_helper_roles_flag(std::string_view raw) {
+    if (raw == "auto") { return ExpertHelperRoles::Auto; }
+    if (raw == "ordered") { return ExpertHelperRoles::Ordered; }
+    throw std::invalid_argument("--expert-helper-roles must be auto or ordered");
+}
+
 // qwen3.8-flash-next with an expert helper only: whether routed-expert records keep their startup
 // placement for the process lifetime (Static) or move between the RTX 5090, the helper and host
 // RAM while serving (Adaptive), and adaptive residency's startup parameters; an unset parameter
@@ -332,10 +346,13 @@ struct EngineOptions {
     std::filesystem::path expert_route_profile_path;
     // Flash-Next DFlash2 only. Numeric lane-round and request statistics, appended as JSONL.
     std::filesystem::path speculation_log_path;
-    // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
-    // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
-    std::optional<std::string> expert_helper_pci;
-    // Flash-Next with expert_helper_pci only: static or adaptive expert residency.
+    // Flash-Next only: zero, one or two startup-selected gfx1201 expert-compute helpers, each a
+    // full normalized PCI domain:bus:device.function, all distinct. Empty leaves ordinary CUDA-only
+    // execution unchanged.
+    std::vector<std::string> expert_helper_pcis;
+    // Flash-Next with two expert helpers only: the role rule (ExpertHelperRoles).
+    ExpertHelperRoles expert_helper_roles = ExpertHelperRoles::Auto;
+    // Flash-Next with an expert helper only: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.
     std::optional<QsaSelectBudget> qsa_select_budget;

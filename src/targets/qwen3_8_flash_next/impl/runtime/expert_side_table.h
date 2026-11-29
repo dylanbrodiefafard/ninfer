@@ -66,7 +66,7 @@ static_assert(sizeof(ops::MoeMirrorSide) == sizeof(std::int32_t));
  * Parses a side-table file, a JSON object
  *
  *   {"format": "flash-next-expert-sides", "version": 1,
- *    "classes": [{"rows": R, "width": W, "split": S, "side": "primary" | "helper0"}, ...]}
+ *    "classes": [{"rows": R, "width": W, "split": S, "side": "primary" | "owner"}, ...]}
  *
  * Each entry sets the side of every class it matches; an omitted rows, width or split matches every
  * value of that field. Entries apply in file order, so a later entry overrides an earlier one

@@ -114,17 +114,20 @@ struct ProgramOptions {
     // Optional calibration routing count per expert, layer-major [48,512], for the cache's warm
     // start (ExpertResidency).
     std::span<const std::uint64_t> calib_counts;
-    // Startup-fixed helper placement, forwarded by Engine or the target parity driver. OFF
-    // builds reject a supplied PCI address before allocating lane state; nullopt preserves the
-    // ordinary path.
-    std::optional<std::string> expert_helper_pci;
+    // Startup-fixed helpers, forwarded by Engine or the target parity driver: zero, one or two
+    // validated PCI addresses (validate_expert_helper_build) and, for two, the role rule. OFF
+    // builds reject a supplied address before allocating lane state; an empty list preserves the
+    // ordinary path. Two addresses resolve their roles from sysfs before any device state is
+    // allocated, then fail construction: two-helper execution is not implemented.
+    std::vector<std::string> expert_helper_pcis;
+    ExpertHelperRoles expert_helper_roles = ExpertHelperRoles::Auto;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // With a helper, whether decode and verification rounds the policy admits run as two
     // pipelined halves (helper_round_split.h). Disabled serves the unsplit comparison.
     HelperPipeline helper_pipeline = HelperPipeline::Enabled;
     // With a helper, the card that runs a decode or verification route whose record is mirrored
     // on the 5090, per round shape class (expert_side_table.h): startup-fixed, Primary everywhere
-    // by default. A table with any helper class requires expert_helper_pci.
+    // by default. A table with any helper class requires an expert helper.
     ExpertSideTable expert_sides;
     // With a helper, whether records move between the 5090's fixed slots, the helper's bank and
     // host RAM while serving (--expert-residency; Static keeps the startup placement), and the

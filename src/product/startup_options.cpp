@@ -5,21 +5,26 @@
 
 namespace ninfer::product {
 
-SpeculativeOptions
-resolve_speculative_startup(const std::filesystem::path& artifact_path,
-                            SpeculativeSelection selection, const SpeculativeOptions& requested,
-                            const std::optional<std::string>& expert_helper_pci) {
-    if (selection == SpeculativeSelection::Explicit && !expert_helper_pci) { return requested; }
+SpeculativeOptions resolve_speculative_startup(const std::filesystem::path& artifact_path,
+                                               SpeculativeSelection selection,
+                                               const SpeculativeOptions& requested,
+                                               std::span<const std::string> expert_helper_pcis,
+                                               ExpertHelperRoles expert_helper_roles) {
+    if (selection == SpeculativeSelection::Explicit && expert_helper_pcis.empty() &&
+        expert_helper_roles == ExpertHelperRoles::Auto) {
+        return requested;
+    }
     const artifact::Reader reader(artifact_path);
-    targets::validate_expert_helper_option(expert_helper_pci, reader.identity().model_id);
+    targets::validate_expert_helper_option(expert_helper_pcis, expert_helper_roles,
+                                           reader.identity().model_id);
     if (selection == SpeculativeSelection::Explicit) { return requested; }
     if (reader.find("dflash/feature_projection") == nullptr) { return requested; }
     if (reader.identity().model_id == "qwen3.8-flash-next" &&
         reader.identity().weights_id == "f3-fp8-nvfp4") {
         SpeculativeOptions resolved;
-        resolved.backend        = SpeculativeBackend::DFlash;
-        resolved.draft_tokens   = expert_helper_pci ? targets::kFlashNextHelperDraftCeiling
-                                                    : targets::kFlashNextPrimaryDraftCeiling;
+        resolved.backend      = SpeculativeBackend::DFlash;
+        resolved.draft_tokens = expert_helper_pcis.empty() ? targets::kFlashNextPrimaryDraftCeiling
+                                                           : targets::kFlashNextHelperDraftCeiling;
         resolved.adaptive_draft = true;
         return resolved;
     }

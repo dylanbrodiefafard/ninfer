@@ -119,10 +119,15 @@ R9700 #1's path is `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 → 
     `ROCR_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` cause.
   - Two helpers whose placement leaves the cold helper no durable record (a KV size whose
     complement of P fits the hot bank, for example 64K contexts) fail startup: the second card
-    would only add SKIP traffic. The message gives the tier sizes, the largest P (in records and
-    GB) and the smallest `--kv-capacity` that would give the cold helper records at the hot bank
-    measured in this start, notes that the bound depends on the hot card's free VRAM, and suggests
-    dropping the second address.
+    would only add SKIP traffic. The message gives the complement and hot-bank sizes and the P
+    bound (P must hold less than total − hot budget for the cold helper to receive a record),
+    says that a larger `--kv-capacity` shrinks P, notes that the bound moves with the hot card's
+    free VRAM, and suggests dropping the second address. `plan_expert_helper_pair` raises it as
+    `ExpertColdBankEmpty` (S1). The smallest `--kv-capacity` figure needs the Program's KV-to-P
+    mapping and joins the message in S2, where startup first reaches the planner.
+  - Until S4, Program construction with two addresses resolves the roles from sysfs (§3.2) and
+    then fails with the role line, so the option, the role rule and their errors are live while
+    two-helper execution is not.
   - No request-level toggle, automatic discovery or HTTP field is added.
 
 ### 3.2 Role rule (two helpers only)

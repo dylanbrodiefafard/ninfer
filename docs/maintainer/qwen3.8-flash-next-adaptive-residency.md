@@ -806,7 +806,7 @@ directory as it stands at its start (L2).
 **Side table (stage 4a, merged).** The startup-fixed per-class `MoeMirrorSide` word only chooses
 where a round runs routes of records that are resident in a flex slot while their durable copy is
 in H. The commit keeps that meaning exact: the mirror-domain bit is F3 ∧ H from the directory, a
-record leaving H loses its flex copy at the same commit, and with `Helper0` the partition reads
+record leaving H loses its flex copy at the same commit, and with `Owner` the partition reads
 only the local bits (P ∪ RAM), which the same commit sets. Neither the table nor its device word
 changes under movement.
 

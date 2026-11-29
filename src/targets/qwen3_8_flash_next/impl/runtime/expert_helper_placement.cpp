@@ -1,11 +1,12 @@
 #include "runtime/expert_helper_placement.h"
 
 #include <algorithm>
-#include <string>
 #include <cstring>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
@@ -14,17 +15,39 @@ constexpr std::size_t kEntries = 48 * 512;
 std::size_t record_bytes(ops::MoeExpertCodec codec) {
     return static_cast<std::size_t>(ops::moe_expert_record_bytes(codec));
 }
+
+bool bit_set(const std::vector<std::uint32_t>& mask, std::size_t index) {
+    return (mask[index / 32] >> (index % 32) & 1U) != 0;
+}
+
+std::string gigabytes(std::size_t bytes) {
+    const std::size_t centi = bytes / 10'000'000;
+    const std::size_t frac  = centi % 100;
+    return std::to_string(centi / 100) + (frac < 10 ? ".0" : ".") + std::to_string(frac) + " GB";
+}
 } // namespace
+
+ExpertColdBankEmpty::ExpertColdBankEmpty(std::size_t primary_bytes, std::size_t complement_bytes,
+                                         std::size_t hot_budget_bytes, std::size_t total_bytes)
+    : std::invalid_argument(
+          "two expert helpers leave the cold helper no record: the " + gigabytes(complement_bytes) +
+          " of routed records outside the 5090's fixed slots fit " + "the hot helper's " +
+          gigabytes(hot_budget_bytes) + " bank. The fixed slots hold " + gigabytes(primary_bytes) +
+          "; they must hold less than " + gigabytes(total_bytes - hot_budget_bytes) +
+          " for the cold helper to receive records, which a larger --kv-capacity gives, and the "
+          "bound moves with the hot card's free VRAM at startup. Otherwise drop the second "
+          "--expert-helper-pci."),
+      primary_bound_bytes_(total_bytes - hot_budget_bytes) {}
 
 ExpertPlacementTier ExpertHelperPlacement::tier(std::size_t index) const {
     if (index >= kEntries || local_eligibility.size() != kEntries / 32 ||
         primary_mask.size() != kEntries / 32) {
         throw std::out_of_range("helper ownership index");
     }
-    const auto bit = std::uint32_t{1} << (index % 32);
-    if ((primary_mask[index / 32] & bit) != 0) { return ExpertPlacementTier::Primary; }
-    return (local_eligibility[index / 32] & bit) == 0 ? ExpertPlacementTier::Helper
-                                                      : ExpertPlacementTier::Tail;
+    if (bit_set(primary_mask, index)) { return ExpertPlacementTier::Primary; }
+    if (bit_set(local_eligibility, index)) { return ExpertPlacementTier::Tail; }
+    return cold && bit_set(cold->mask, index) ? ExpertPlacementTier::ColdHelper
+                                              : ExpertPlacementTier::Helper;
 }
 
 bool ExpertHelperPlacement::helper_owns(std::size_t index) const {
@@ -37,26 +60,27 @@ void ExpertHelperPlacement::validate(std::span<const ops::MoeExpertCodec> codecs
     };
     if (codecs.size() != kEntries || primary_mask.size() != kEntries / 32 ||
         local_eligibility.size() != kEntries / 32 || admission_mask.size() != kEntries / 32 ||
-        primary_slot.size() != kEntries) {
+        mirror_mask.size() != kEntries / 32 || primary_slot.size() != kEntries ||
+        (cold && cold->mask.size() != kEntries / 32)) {
         fail("shapes are not [48,512]");
     }
-    const auto bit = [](const std::vector<std::uint32_t>& mask, std::size_t index) {
-        return (mask[index / 32] >> (index % 32) & 1U) != 0;
-    };
+    const auto bit = bit_set;
     std::array<std::vector<bool>, 2> slot_taken;
     for (std::size_t tag = 0; tag < 2; ++tag) {
         slot_taken[tag].assign(static_cast<std::size_t>(primary_counts[tag]), false);
     }
-    std::array<std::int32_t, 3> tiers{}; // P, H, T
-    std::int32_t admitted = 0;
+    std::array<std::int32_t, 4> tiers{}; // P, H, cold bank, T
+    std::int32_t admitted = 0, mirrored = 0;
     for (std::size_t i = 0; i < kEntries; ++i) {
         const auto tag     = static_cast<std::size_t>(codecs[i]);
         const bool primary = bit(primary_mask, i);
         const bool local   = bit(local_eligibility, i);
         if (tag >= 2) { fail("unsupported codec at record " + std::to_string(i)); }
         if (primary && !local) { fail("pinned record " + std::to_string(i) + " is not local"); }
-        const bool tail = local && !primary;
-        ++tiers[primary ? 0 : (tail ? 2 : 1)];
+        const bool tail    = local && !primary;
+        const bool in_cold = cold && bit(cold->mask, i);
+        if (in_cold && local) { fail("cold bank record " + std::to_string(i) + " is local"); }
+        ++tiers[primary ? 0 : (tail ? 3 : (in_cold ? 2 : 1))];
         if ((primary_slot[i] >= 0) != primary) {
             fail("record " + std::to_string(i) + " has a fixed slot exactly when it is not pinned");
         }
@@ -73,12 +97,19 @@ void ExpertHelperPlacement::validate(std::span<const ops::MoeExpertCodec> codecs
                  std::to_string(i));
         }
         admitted += admit ? 1 : 0;
+        const bool mirror = bit(mirror_mask, i);
+        if (mirror != (!local && codecs[i] == ops::MoeExpertCodec::F3G32)) {
+            fail("mirrors are not exactly the F3 records of the banks at record " +
+                 std::to_string(i));
+        }
+        mirrored += mirror ? 1 : 0;
     }
     const auto sum = [](const std::array<std::int32_t, 2>& counts) {
         return counts[0] + counts[1];
     };
     if (tiers[0] != sum(primary_counts) || tiers[1] != sum(helper_counts) ||
-        tiers[2] != sum(tail_counts) || admitted != admission_count) {
+        tiers[2] != (cold ? sum(cold->counts) : 0) || tiers[3] != sum(tail_counts) ||
+        admitted != admission_count || mirrored != mirror_count) {
         fail("tier counts do not match the masks");
     }
 }
@@ -207,6 +238,61 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
         result.helper_routes += counts[i];
     }
     result.full_coverage = result.tail_counts == std::array<std::int32_t, 2>{};
+    return result;
+}
+
+ExpertHelperPlacement plan_expert_helper_pair(std::span<const ops::MoeExpertCodec> codecs,
+                                              std::span<const std::uint64_t> counts,
+                                              std::array<std::int32_t, 2> fixed,
+                                              ExpertBankBudget hot, ExpertBankBudget cold,
+                                              std::size_t flex_f3_slots) {
+    if (cold.free_bytes < cold.reserve_bytes) {
+        throw std::invalid_argument(
+            "cold expert helper free VRAM is smaller than its non-record reserve");
+    }
+    ExpertHelperPlacement result =
+        plan_expert_helper(codecs, counts, fixed, hot.free_bytes, hot.reserve_bytes, flex_f3_slots);
+    const std::size_t tail_bytes = result.tail_bytes[0] + result.tail_bytes[1];
+    if (tail_bytes == 0) {
+        const std::size_t primary_bytes = result.primary_bytes[0] + result.primary_bytes[1];
+        const std::size_t hot_bytes     = result.helper_bytes[0] + result.helper_bytes[1];
+        throw ExpertColdBankEmpty(primary_bytes, hot_bytes, result.budget_bytes,
+                                  primary_bytes + hot_bytes);
+    }
+    ExpertColdBank bank;
+    bank.budget_bytes = (cold.free_bytes - cold.reserve_bytes) / 256 * 256;
+    if (tail_bytes > bank.budget_bytes) {
+        throw std::invalid_argument("the " + gigabytes(tail_bytes) +
+                                    " of records outside P and the hot bank exceed the cold "
+                                    "helper's " +
+                                    gigabytes(bank.budget_bytes) + " bank");
+    }
+    bank.mask.assign(kEntries / 32, 0);
+    for (std::size_t i = 0; i < kEntries; ++i) {
+        if (result.tier(i) != ExpertPlacementTier::Tail) { continue; }
+        const auto tag   = static_cast<std::size_t>(codecs[i]);
+        const auto bytes = record_bytes(codecs[i]);
+        const auto word  = std::uint32_t{1} << (i % 32);
+        bank.mask[i / 32] |= word;
+        ++bank.counts[tag];
+        bank.bytes[tag] += bytes;
+        bank.layer_bytes[i / 512] += bytes;
+        ++bank.layer_counts[i / 512][tag];
+        bank.routes += counts[i];
+        result.local_eligibility[i / 32] &= ~word;
+        --result.remaining_counts[tag];
+        if (codecs[i] == ops::MoeExpertCodec::F3G32) {
+            result.admission_mask[i / 32] &= ~word;
+            result.mirror_mask[i / 32] |= word;
+            ++result.mirror_count;
+        }
+    }
+    result.admission_count = 0;
+    result.tail_counts     = {};
+    result.tail_bytes      = {};
+    result.tail_routes     = 0;
+    result.full_coverage   = true;
+    result.cold            = std::move(bank);
     return result;
 }
 

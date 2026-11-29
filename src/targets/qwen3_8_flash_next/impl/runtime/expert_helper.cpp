@@ -394,7 +394,8 @@ struct ExpertHelper::Impl {
         }
         if (helper_classes > 0) {
             std::fprintf(stderr,
-                         "expert-side: mirrored routes run on helper0 in %d of %d round classes\n",
+                         "expert-side: mirrored routes run on their owning helper in %d of %d "
+                         "round classes\n",
                          helper_classes, reachable);
         }
         qualify_expert_mailbox(mailbox, cuda_queue, stream);

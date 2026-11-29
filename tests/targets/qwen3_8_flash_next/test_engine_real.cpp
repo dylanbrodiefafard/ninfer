@@ -160,10 +160,10 @@ ninfer::RequestOptions greedy(std::uint32_t outputs) {
 ninfer::EngineOptions engine_options(const Inputs& inputs, std::uint32_t lanes,
                                      std::uint32_t context, std::uint32_t kv_tokens) {
     ninfer::EngineOptions options;
-    options.artifact_path         = inputs.artifact;
-    options.ngram_table_path      = inputs.ngram_table;
-    options.speculative           = inputs.speculative;
-    options.expert_helper_pci     = inputs.expert_helper_pci;
+    options.artifact_path    = inputs.artifact;
+    options.ngram_table_path = inputs.ngram_table;
+    options.speculative      = inputs.speculative;
+    if (inputs.expert_helper_pci) { options.expert_helper_pcis = {*inputs.expert_helper_pci}; }
     options.expert_residency.mode = inputs.expert_residency;
     if (inputs.expert_residency == ninfer::ExpertResidency::Adaptive) {
         // §17.6 test 10: parameters that move records within a suite's traffic.
@@ -257,11 +257,11 @@ void flex_refill_parity(const Inputs& inputs) {
     options.context_tokens     = 32768;
     options.kv_capacity_tokens = (40 + 2 * 244) * 64;
     options.lanes              = 2;
-    options.expert_helper_pci  = inputs.expert_helper_pci;
+    if (inputs.expert_helper_pci) { options.expert_helper_pcis = {*inputs.expert_helper_pci}; }
     apply_residency(options, inputs);
     // With a helper, leave a real admitted tail even at this small KV capacity. After reclaim only
     // one extent returns, so the fixture still produces tail misses with weighted mirrors.
-    if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
+    if (!options.expert_helper_pcis.empty()) { options.expert_cache_bytes = std::size_t{5} << 30; }
     // Both runs share one Program and so one placement: a helper sizes its bank from the R9700's
     // free memory, which falls from one helper Program to the next in a process. Each run
     // reclaims every extent before its prefill, so its flex slots start empty. The refill run goes
@@ -340,7 +340,7 @@ void flex_refill_parity(const Inputs& inputs) {
                 miss_gate_exercised = true;
             }
             generated.push_back(next[0]);
-            if (!options.expert_helper_pci) {
+            if (options.expert_helper_pcis.empty()) {
                 const auto tensor = program.state().tail_logits(lane);
                 const auto offset = distributions.size();
                 distributions.resize(offset + fn::kTokenDomain);
@@ -357,7 +357,7 @@ void flex_refill_parity(const Inputs& inputs) {
         return std::pair{generated, distributions};
     };
     const auto refilled = execute(true);
-    if (options.expert_helper_pci) {
+    if (!options.expert_helper_pcis.empty()) {
         // Refill can change the mirror split even with a single extent. The miss-gate checks
         // above are exact; comparing logits across different splits would not be.
         std::cout << "helper flex refill: extent return and demand-miss gate checked\n";
@@ -1968,7 +1968,7 @@ void helper_residency_fault(const Inputs& inputs, std::string_view pci,
         options.context_tokens               = 32768;
         options.kv_capacity_tokens           = 4 * 32768;
         options.lanes                        = 8;
-        options.expert_helper_pci            = ninfer::normalize_helper_pci(pci);
+        options.expert_helper_pcis           = {ninfer::normalize_helper_pci(pci)};
         options.expert_cache_bytes           = std::size_t{5} << 30;
         options.expert_residency             = fn::ExpertResidencyMode::Adaptive;
         options.expert_movement.epoch_rounds = 1 << 30; // only the requested exchange runs
@@ -2049,7 +2049,7 @@ void helper_residency_schedule(const Inputs& inputs, std::string_view pci) {
     // needs the lent extents back once the long lane holds its reserve.
     options.kv_capacity_tokens       = (kScheduleLanes - 1) * 4096 + 2 * kContext;
     options.lanes                    = kScheduleLanes + 1;
-    options.expert_helper_pci        = ninfer::normalize_helper_pci(pci);
+    options.expert_helper_pcis       = {ninfer::normalize_helper_pci(pci)};
     options.expert_cache_bytes       = std::size_t{5} << 30;
     options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
     options.speculative.draft_tokens = 3;
@@ -2196,7 +2196,7 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
     // primary cache the bank takes all the R9700 memory the reserve leaves, and the two-lane
     // reserve is too small for the HIP runtime beside a full bank.
     options.lanes                    = 8;
-    options.expert_helper_pci        = ninfer::normalize_helper_pci(pci);
+    options.expert_helper_pcis       = {ninfer::normalize_helper_pci(pci)};
     options.expert_cache_bytes       = std::size_t{5} << 30;
     options.expert_residency         = fn::ExpertResidencyMode::Adaptive;
     fn::ExpertMovementParams& params = options.expert_movement;
@@ -2451,7 +2451,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     options.context_tokens     = kContext;
     options.lanes              = kReclaimLanes;
     options.kv_capacity_tokens = kCapacity;
-    options.expert_helper_pci  = ninfer::normalize_helper_pci(pci);
+    options.expert_helper_pcis = {ninfer::normalize_helper_pci(pci)};
     fn::Program program(model, options, device);
     auto& cache     = program.experts();
     const auto warm = program.verify_helper_mirrors();

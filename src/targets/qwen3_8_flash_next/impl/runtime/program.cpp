@@ -8,6 +8,7 @@
 #include "core/startup_phase.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper_profile.h"
+#    include "runtime/expert_helper_roles.h"
 #    include "runtime/expert_movement_cuda_hip.h"
 #endif
 
@@ -88,14 +89,22 @@ std::int32_t round_width(const ProgramOptions& options) {
 std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
                            const ProgramOptions& options) {
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (options.expert_helper_pci) {
+    if (!options.expert_helper_pcis.empty()) {
         throw std::invalid_argument(
             "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
     }
 #else
-    if (!options.expert_helper_pci && options.expert_sides.helper_classes() > 0) {
+    if (options.expert_helper_pcis.empty() && options.expert_sides.helper_classes() > 0) {
         throw std::invalid_argument("an expert side table with helper classes requires an "
                                     "expert helper");
+    }
+    if (options.expert_helper_pcis.size() == 2) {
+        // Roles come from sysfs alone, before any helper or lane state exists, so a topology
+        // error reports first.
+        const ExpertHelperRoleAssignment roles = resolve_expert_helper_roles(
+            "/sys", options.expert_helper_pcis, options.expert_helper_roles);
+        throw std::invalid_argument(describe(roles, options.expert_helper_pcis) +
+                                    "; two-helper execution is not implemented");
     }
 #endif
     const NgramHashConstants& stored          = table.constants();
@@ -180,7 +189,7 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
         static_cast<std::size_t>(options.expert_window_layers * static_cast<double>(largest)) /
         kAlignment * kAlignment;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (options.expert_helper_pci) {
+    if (!options.expert_helper_pcis.empty()) {
         // The fixed F3 slots are the pinned tier, which a streaming window must never borrow, and
         // flex slots are not contiguous. Helper mode therefore streams no windows: prefill reads
         // every record outside P and the resident tail through mapped host memory.
@@ -447,6 +456,10 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                     }
                     break;
                 }
+                case ExpertPlacementTier::ColdHelper:
+                    // This pass streams a one-helper placement, which has no cold bank.
+                    throw std::logic_error("record " + std::to_string(index) +
+                                           " is placed on a cold helper bank");
                 case ExpertPlacementTier::Tail:
                     if (tail == nullptr) {
                         // A copy per wait: concurrent get() calls on one shared_future object are
@@ -642,12 +655,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
               : nullptr),
       extents_(state_.pool(), options.kv_format, device.stream, device.copy_stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-      helper_(options.expert_helper_pci
+      helper_(!options.expert_helper_pcis.empty()
                   ? timed_startup_phase("expert-helper-ctor",
                                         [&] {
                                             return std::make_unique<ExpertHelper>(
-                                                model, *options.expert_helper_pci, options.lanes,
-                                                round_width(options),
+                                                model, options.expert_helper_pcis.front(),
+                                                options.lanes, round_width(options),
                                                 helper_prefill_tokens(options),
                                                 options.helper_pipeline, options.expert_sides,
                                                 options.expert_residency, device.stream);

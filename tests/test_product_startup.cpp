@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 int main() {
     using namespace ninfer;
@@ -125,7 +127,7 @@ int main() {
                 .backend != SpeculativeBackend::None) {
             throw std::runtime_error("base Flash-Next artifact enabled speculation");
         }
-        const std::optional<std::string> helper = "0000:13:00.0";
+        const std::vector<std::string> helper{"0000:13:00.0"};
         for (const auto selection :
              {SpeculativeSelection::ArtifactDefault, SpeculativeSelection::Explicit}) {
             bool wrong_target = false;
@@ -134,7 +136,7 @@ int main() {
             } catch (const std::invalid_argument& error) {
                 wrong_target =
                     std::string(error.what())
-                        .find("--expert-helper-pci applies only to qwen3.8-flash-next") !=
+                        .find("--expert-helper-roles apply only to qwen3.8-flash-next") !=
                     std::string::npos;
             }
             if (!wrong_target) { throw std::runtime_error("27B accepted an expert helper"); }
@@ -171,12 +173,42 @@ int main() {
             bool malformed = false;
             try {
                 (void)resolve_speculative_startup(flash_next.path, SpeculativeSelection::Explicit,
-                                                  {}, std::string(pci));
+                                                  {}, std::vector<std::string>{pci});
             } catch (const std::invalid_argument& error) {
                 malformed =
                     std::string(error.what()).find("--expert-helper-pci") != std::string::npos;
             }
             if (!malformed) { throw std::runtime_error("helper preflight accepted malformed PCI"); }
+        }
+        // Two distinct helpers and the role rule pass preflight in a HIP build; a duplicate, a
+        // third address, an unnormalized one and `ordered` with one helper never do.
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (resolve_speculative_startup(flash_next.path, SpeculativeSelection::ArtifactDefault, {},
+                                        std::vector<std::string>{"0000:13:00.0", "0000:2c:00.0"},
+                                        ninfer::ExpertHelperRoles::Ordered)
+                .draft_tokens != 5) {
+            throw std::runtime_error("two helpers changed the helper draft ceiling");
+        }
+#endif
+        for (const auto& [pcis, roles] :
+             {std::pair{std::vector<std::string>{"0000:13:00.0", "0000:13:00.0"},
+                        ninfer::ExpertHelperRoles::Auto},
+              std::pair{std::vector<std::string>{"0000:13:00.0", "0000:2c:00.0", "0000:2d:00.0"},
+                        ninfer::ExpertHelperRoles::Auto},
+              std::pair{std::vector<std::string>{"0000:2C:00.0"}, ninfer::ExpertHelperRoles::Auto},
+              std::pair{std::vector<std::string>{"0000:13:00.0"},
+                        ninfer::ExpertHelperRoles::Ordered},
+              std::pair{std::vector<std::string>{}, ninfer::ExpertHelperRoles::Ordered}}) {
+            bool rejected = false;
+            try {
+                (void)resolve_speculative_startup(flash_next.path, SpeculativeSelection::Explicit,
+                                                  {}, pcis, roles);
+            } catch (const std::invalid_argument& error) {
+                rejected = std::string(error.what()).find("--expert-helper-") != std::string::npos;
+            }
+            if (!rejected) {
+                throw std::runtime_error("helper preflight accepted an invalid list");
+            }
         }
         std::cout << "ok\n";
         return 0;

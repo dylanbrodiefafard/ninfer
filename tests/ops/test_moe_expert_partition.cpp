@@ -90,7 +90,7 @@ const char* name(MirrorArgument argument) {
 
 std::vector<std::int32_t> side_word(MirrorArgument argument) {
     return {static_cast<std::int32_t>(argument == MirrorArgument::HelperSide
-                                          ? ops::MoeMirrorSide::Helper0
+                                          ? ops::MoeMirrorSide::Owner
                                           : ops::MoeMirrorSide::Primary)};
 }
 

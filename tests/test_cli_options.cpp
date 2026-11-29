@@ -40,12 +40,42 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "CLI accepted an empty or missing speculation log path");
     }
-    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_pci,
-                      "CLI enabled an expert helper by default");
+    failures +=
+        check(parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_pcis.empty(),
+              "CLI enabled an expert helper by default");
     failures += check(
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci", "ABCD:EF:1F.7"})
-                .expert_helper_pci == "abcd:ef:1f.7",
+                .expert_helper_pcis == std::vector<std::string>{"abcd:ef:1f.7"},
         "CLI did not normalize the complete helper PCI address");
+    {
+        const auto two = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci",
+                                "0000:13:00.0", "--expert-helper-pci", "0000:2A:00.0",
+                                "--expert-helper-roles", "ordered"});
+        failures += check(two.expert_helper_pcis ==
+                                  std::vector<std::string>{"0000:13:00.0", "0000:2a:00.0"} &&
+                              two.expert_helper_roles == ninfer::ExpertHelperRoles::Ordered,
+                          "CLI lost the order of two helpers or their role rule");
+        failures += check(parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_roles ==
+                              ninfer::ExpertHelperRoles::Auto,
+                          "CLI role rule does not default to auto");
+    }
+    for (const auto& tail :
+         {std::vector<std::string>{"--expert-helper-pci", "0000:13:00.0", "--expert-helper-pci",
+                                   "0000:13:00.0"},
+          std::vector<std::string>{"--expert-helper-pci", "0000:2a:00.0", "--expert-helper-pci",
+                                   "0000:2A:00.0"},
+          std::vector<std::string>{"--expert-helper-pci", "0000:13:00.0", "--expert-helper-pci",
+                                   "0000:2a:00.0", "--expert-helper-pci", "0000:2b:00.0"},
+          std::vector<std::string>{"--expert-helper-roles", "fastest"},
+          std::vector<std::string>{"--expert-helper-roles"}}) {
+        bool rejected = false;
+        try {
+            std::vector<std::string> args{"ninfer", "model.ninfer", "--prompt", "hi"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            (void)parse(std::move(args));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "CLI accepted a duplicate or third helper or a bad role rule");
+    }
     for (const char* pci : {"", "13:00.0", "0000:13:20.0", "0000:13:00.8", "0000:gg:00.0",
                             "0000:13:00.00", " 0000:13:00.0", "0000:13:00.0x"}) {
         bool rejected = false;

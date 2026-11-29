@@ -38,9 +38,9 @@ ops::MoeMirrorSide parse_side(const nlohmann::json& entry, std::size_t index) {
     if (found != entry.end() && found->is_string()) {
         const auto& name = found->get_ref<const std::string&>();
         if (name == "primary") { return ops::MoeMirrorSide::Primary; }
-        if (name == "helper0") { return ops::MoeMirrorSide::Helper0; }
+        if (name == "owner") { return ops::MoeMirrorSide::Owner; }
     }
-    reject("classes[" + std::to_string(index) + "].side must be \"primary\" or \"helper0\"");
+    reject("classes[" + std::to_string(index) + "].side must be \"primary\" or \"owner\"");
 }
 
 } // namespace

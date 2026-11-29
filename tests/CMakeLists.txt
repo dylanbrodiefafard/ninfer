@@ -943,6 +943,16 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_placement_test>)
   set_tests_properties(ninfer_flash_next_helper_placement_test PROPERTIES LABELS cpu)
 
+  # The two-helper role rule over fake sysfs trees; no device runtime.
+  add_executable(ninfer_flash_next_helper_roles_test
+    targets/test_flash_next_helper_roles.cpp
+    ${helper_runtime_dir}/expert_helper_roles.cpp)
+  target_include_directories(ninfer_flash_next_helper_roles_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/include ${helper_runtime_dir}/..)
+  add_test(NAME ninfer_flash_next_helper_roles_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_roles_test>)
+  set_tests_properties(ninfer_flash_next_helper_roles_test PROPERTIES LABELS cpu)
+
   # This executable must remain runnable with the NVIDIA device unavailable: no CUDA archive or
   # runtime dependency, including transitively through the complete Flash-Next runtime.
   ninfer_add_test(ninfer_flash_next_helper_upload_test

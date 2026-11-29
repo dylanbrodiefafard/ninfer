@@ -151,10 +151,11 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     out.ngram_ram_capacity_bytes                    = options.ngram_ram_capacity_bytes;
     out.expert_route_profile_path                   = options.expert_route_profile_path;
     out.speculation_log_path                        = options.speculation_log_path;
-    out.expert_helper_pci                           = options.expert_helper_pci;
+    out.expert_helper_pcis                          = options.expert_helper_pcis;
+    out.expert_helper_roles                         = options.expert_helper_roles;
     const ninfer::ExpertResidencyOptions& residency = options.expert_residency;
     if ((residency.mode == ninfer::ExpertResidency::Adaptive || residency.tuned()) &&
-        !options.expert_helper_pci) {
+        options.expert_helper_pcis.empty()) {
         throw std::invalid_argument("--expert-residency needs --expert-helper-pci");
     }
     if (residency.tuned() && residency.mode != ninfer::ExpertResidency::Adaptive) {

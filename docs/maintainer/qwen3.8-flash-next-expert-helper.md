@@ -80,8 +80,25 @@ mailboxes/profile tensors/scratch, change slot planning, or insert partition/pub
 The existing CUDA arithmetic and launch sequence remain intact.
 
 Public startup flag: **`--expert-helper-pci 0000:13:00.0`**; owning Engine value
-`std::optional<std::string> expert_helper_pci`. Parse a full PCI domain:bus:device.function,
-normalize once, and reject malformed/empty values. The flag remains recognized in OFF builds
+`std::vector<std::string> expert_helper_pcis`. Parse a full PCI domain:bus:device.function,
+normalize once, and reject malformed/empty values. The flag may be repeated once with a distinct
+address (a duplicate or a third address is rejected); the Engine requires normalized, distinct
+addresses. With two addresses, `--expert-helper-roles auto|ordered`
+(`EngineOptions::expert_helper_roles`, default `auto`; rejected with fewer than two) selects the
+hot helper, the one that would hold the hottest records: for each address, sysfs is walked from
+the GPU function up to its root port, and the path capacity is the minimum over those devices of
+`max_link_speed` × `current_link_width` (`current_link_speed` downtrains at idle and is not read;
+each physical link is reported by both of its ends, both on the path). `auto` makes the larger
+capacity hot and the first address hot on a tie; `ordered` makes the first address hot and fails
+startup when its capacity is below the second's. Paths that share a device below the host bridge
+report `shared-uplink=yes`. A missing or unparsable link file fails startup with the file named
+(`runtime/expert_helper_roles.h`). The rule reads sysfs only and runs before any helper or lane
+state is allocated; with one address it never runs. Two-helper execution is not implemented:
+after resolving the roles, Program construction fails with the role line. The two-helper
+placement exists as a CPU function: `plan_expert_helper_pair` keeps P and the hot bank exactly as
+`plan_expert_helper` plans them for the hot budget, moves every record that would remain in T to
+the cold helper's bank (T empty), and refuses with `ExpertColdBankEmpty`, naming the P bound,
+when the complement of P fits the hot bank. The flag remains recognized in OFF builds
 only to report "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON";
 that is validation, not an execution stub. `src/targets/registry.cpp::reject_flash_next_options`
 rejects it on the 27B identity. Flash-Next `Package::validate_options` validates configuration;
@@ -1059,14 +1076,15 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
 - **Mirrored-route side.** A startup-fixed table (`runtime/expert_side_table.h`) names, per round
   shape class (rows, packed columns per row, split; the classes the round-timing ledger reports),
   the card that runs a route whose record is resident on both cards: `ops::MoeMirrorSide::Primary`
-  (the execution above, the default for every class) or `Helper0`, which leaves the partition's
+  (the execution above, the default for every class) or `Owner` (side-table token `owner`),
+  which runs the route on the helper that holds the record's master copy and leaves the partition's
   local set at P union T, so mirrored routes join the mailbox request and run on the R9700 from
   the master copy. The table is the parity tool's `--expert-side-table` file (format in the
   header), derived offline from the per-class coefficients `lanes-time` writes; the Engine always
   runs the default table. `ExpertHelper` uploads it once, before any graph is captured, as I32
   [192] beside the eligibility masks; each partition reads the word of its round's class, whose
   address the captured graph fixes, so the table adds one word read per layer and no feedback
-  loop. Admission is unchanged: it still protects and counts the mirrors a Helper0 round routes, so
+  loop. Admission is unchanged: it still protects and counts the mirrors an Owner round routes, so
   in such classes `mirror-hits` counts lookups the helper served and refill ranks mirrors by
   lookups that did not use them. A round's outputs are a pure function of its inputs, the
   residency at its start and the table; with the default table they are the base round's, bit for

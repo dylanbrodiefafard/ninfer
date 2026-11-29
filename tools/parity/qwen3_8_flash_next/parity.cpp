@@ -233,7 +233,14 @@ struct Options {
     std::filesystem::path artifact;
     std::filesystem::path ngram_table;
     std::uint64_t ngram_ram_capacity_bytes = 0;
+    // The tool drives at most one helper.
     std::optional<std::string> expert_helper_pci;
+
+    [[nodiscard]] std::vector<std::string> expert_helper_pcis() const {
+        return expert_helper_pci ? std::vector<std::string>{*expert_helper_pci}
+                                 : std::vector<std::string>{};
+    }
+
     std::filesystem::path tokens;
     std::filesystem::path out;
     std::int64_t sequences      = 1;
@@ -522,7 +529,8 @@ Options parse(std::span<char*> args) {
         options.out.empty()) {
         throw std::invalid_argument("--artifact, --ngram-table, --tokens and --out are required");
     }
-    ninfer::targets::validate_expert_helper_option(options.expert_helper_pci, "qwen3.8-flash-next");
+    ninfer::targets::validate_expert_helper_option(
+        options.expert_helper_pcis(), ninfer::ExpertHelperRoles::Auto, "qwen3.8-flash-next");
     if (options.expert_helper_pci &&
         (!options.calib_counts.empty() || options.trace_mode || options.lanes_trace_mode)) {
         throw std::invalid_argument(
@@ -760,7 +768,7 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
         .expert_window_layers = options.window,
         .expert_cache_bytes   = std::nullopt,
         .calib_counts         = calib_counts,
-        .expert_helper_pci    = options.expert_helper_pci,
+        .expert_helper_pcis   = options.expert_helper_pcis(),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         .helper_pipeline  = options.helper_pipeline,
         .expert_sides     = options.expert_sides,
