@@ -96,12 +96,22 @@ report `shared-uplink=yes`. A missing or unparsable link file fails startup with
 (`targets/expert_helper_roles.h`). The rule reads sysfs only and runs in host admission
 (`targets::validate_expert_helper_option`: product preflight and `Package::validate_options`),
 before the model load or any device state; with one address it never runs. The Engine hands the
-resolved assignment to Program through `ProgramOptions::expert_helper_roles`. Two-helper
-execution is not implemented: Program construction fails with the role line. The two-helper
-placement exists as a CPU function: `plan_expert_helper_pair` keeps P and the hot bank exactly as
-`plan_expert_helper` plans them for the hot budget, moves every record that would remain in T to
-the cold helper's bank (T empty), and refuses with `ExpertColdBankEmpty`, naming the P bound,
-when the complement of P fits the hot bank. The flag remains recognized in OFF builds
+resolved assignment to Program through `ProgramOptions::expert_helper_roles`. Program owns its
+helpers through `ExpertHelperSet` (`runtime/expert_helper_set.h`): it constructs them one after
+the other, hot first, each with its role, and around every construction and placement step of
+one helper samples the other helper's free VRAM, charging each drop to that helper as foreign
+use, which its measured use and bank budget exclude. The set plans the placement: one helper
+exactly as before (its measured budget and the RAM pool's registration fixed point), two with
+`plan_expert_helper_pair`, which keeps P and the hot bank exactly as `plan_expert_helper` plans
+them for the hot budget, moves every record that would remain in T to the cold helper's bank (T
+empty), and refuses with `ExpertColdBankEmpty`, naming the P bound, when the complement of P fits
+the hot bank. Each helper's `place()` allocates the bank of its role; the set registers the
+record pass's read slots with HIP once for every helper's uploader, and the record pass sends each
+record to P, the hot bank, the cold bank or a warm mirror. Two-helper execution is not
+implemented: after both banks are uploaded and verified, Program construction fails with the
+set's line. A qualification-only Program option (`ExpertHelperInstances::SharedDeviceTest`,
+the Flash-Next real test's `--helper-two-instance-startup`) runs two instances on the one device
+of a single address, each planned with a fixed 14 GB bank budget. The flag remains recognized in OFF builds
 only to report "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON";
 that is validation, not an execution stub. `src/targets/registry.cpp::reject_flash_next_options`
 rejects it on the 27B identity. Flash-Next `Package::validate_options` validates configuration;

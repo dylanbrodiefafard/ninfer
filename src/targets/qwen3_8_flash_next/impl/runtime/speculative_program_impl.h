@@ -30,7 +30,7 @@ void Program::flush_context(std::span<const Lane> lanes) {
 
 SpeculativePlacement Program::placement() const noexcept {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_) { return SpeculativePlacement::ExpertHelper; }
+    if (helpers_) { return SpeculativePlacement::ExpertHelper; }
 #endif
     return SpeculativePlacement::PrimaryOnly;
 }

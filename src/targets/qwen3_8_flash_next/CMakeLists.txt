@@ -35,6 +35,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_sources(ninfer_qwen3_8_flash_next PRIVATE
     impl/runtime/expert_helper.cpp
     impl/runtime/expert_helper_placement.cpp
+    impl/runtime/expert_helper_set.cpp
     impl/runtime/expert_helper_upload.cpp
     impl/runtime/expert_movement.cpp
     impl/runtime/expert_movement_cuda_hip.cpp)

@@ -303,7 +303,8 @@ resolves the helpers' roles from sysfs before loading the model or allocating an
 `--expert-helper-roles auto` (the default) makes the helper whose PCIe path to its root port has
 the faster slowest link (maximum speed × trained width) hot and, on a tie, the first address;
 `ordered` makes the first address hot and fails startup if its path is slower. Startup then
-fails with the resolved roles, because two-helper execution is not implemented.
+places and uploads both helpers' banks and fails with the resolved roles, because two-helper
+execution is not implemented.
 `--expert-helper-roles` is rejected with fewer than two addresses, `auto` included. Only
 `qwen3.8-flash-next` accepts the options;
 OFF builds report that `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` is required. Use the

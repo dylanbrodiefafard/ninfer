@@ -23,7 +23,9 @@ struct ExpertHelperUploadStats {
  * by DMA straight from the caller's host bytes.
  *
  * `source` is the host region every record handed to add() lies in (the loader's read slots). The
- * uploader registers it with HIP for its own lifetime, so the region must outlive the uploader.
+ * caller registers it with HIP (HipHostRegistration) before constructing the uploader and keeps
+ * the registration, and the region, until the uploader is destroyed; several uploaders may share
+ * one registration.
  * The uploader expects `records` records. add() takes record number `ordinal` < records, either
  * supported codec's exact span inside `source`, and its 256-byte-aligned destination offset in
  * the bank; each ordinal arrives exactly once. It computes the record's CPU checksum on the
@@ -39,9 +41,9 @@ struct ExpertHelperUploadStats {
  * A failed add() poisons the uploader: every later add() and finish() throws. settle() poisons it
  * and waits until the stream reads no source byte, for a caller that must release a borrowed span
  * on a failure path. The destination and the stream must outlive the uploader. Its destructor
- * joins every queued transfer before the registration ends, so a source is never unregistered or
- * freed while referenced, including on unwinds; a failed synchronization there or in settle()
- * terminates, since the borrowed memory could otherwise be freed under the DMA.
+ * joins every queued transfer, so the caller may end the registration and free the source once
+ * it returns, including on unwinds; a failed synchronization there or in settle() terminates,
+ * since the borrowed memory could otherwise be freed under the DMA.
  */
 class ExpertHelperUploader {
 public:
@@ -75,7 +77,6 @@ private:
     HipBuffer& destination_;
     const HipStream& stream_;
     std::span<std::byte> source_;
-    HipHostRegistration registration_;
     std::vector<HipEvent> fences_;
     mutable std::mutex mutex_;
     HipBuffer device_checksums_;

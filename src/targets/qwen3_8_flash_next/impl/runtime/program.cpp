@@ -97,14 +97,6 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
         throw std::invalid_argument("an expert side table with helper classes requires an "
                                     "expert helper");
     }
-    if (options.expert_helper_roles.has_value() != (options.expert_helper_pcis.size() == 2)) {
-        throw std::logic_error("expert helper roles are resolved exactly for two helpers");
-    }
-    if (options.expert_helper_roles) {
-        throw std::invalid_argument(
-            describe(*options.expert_helper_roles, options.expert_helper_pcis) +
-            "; two-helper execution is not implemented");
-    }
 #endif
     const NgramHashConstants& stored          = table.constants();
     const NgramHashConstants& model_constants = model.ngram_constants();
@@ -265,7 +257,7 @@ std::size_t tail_store_mapping_bytes(const LoadedModel& model,
 // as place() later does. Returns the plan and the tail mapping its reserve holds.
 std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel& model,
                                                                const ProgramOptions& options,
-                                                               const ExpertHelper& helper,
+                                                               const ExpertHelperSet& helpers,
                                                                std::size_t free_bytes,
                                                                std::size_t primary_flex_slots) {
     const auto codec_counts  = model.expert_records().codec_counts();
@@ -275,7 +267,7 @@ std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel
             helper_fixed_cache_budget(free_bytes, options.expert_cache_bytes, tail_mapping),
             codec_counts);
         const std::size_t needed = tail_store_mapping_bytes(
-            model, helper.plan(model, fixed, primary_flex_slots), options.expert_residency);
+            model, helpers.plan(model, fixed, primary_flex_slots), options.expert_residency);
         if (needed <= tail_mapping) { return {fixed, tail_mapping}; }
         tail_mapping = needed;
     }
@@ -309,20 +301,20 @@ std::vector<std::span<std::byte>> ram_chunks(const ExpertRecords& records) {
     return chunks;
 }
 
-// Ends the helper's record upload when the record pass's scope ends (ExpertHelper::release_upload):
-// nothing after finish_upload; otherwise it joins the upload and ends the registration of the read
-// slots, which must outlive this guard.
+// Ends the helpers' record upload when the record pass's scope ends
+// (ExpertHelperSet::release_upload): nothing after finish_upload; otherwise it joins every upload
+// and ends the registration of the read slots, which must outlive this guard.
 class UploadRelease {
 public:
-    explicit UploadRelease(ExpertHelper& helper) noexcept : helper_(helper) {}
+    explicit UploadRelease(ExpertHelperSet& helpers) noexcept : helpers_(helpers) {}
 
     UploadRelease(const UploadRelease&)            = delete;
     UploadRelease& operator=(const UploadRelease&) = delete;
 
-    ~UploadRelease() { helper_.release_upload(); }
+    ~UploadRelease() { helpers_.release_upload(); }
 
 private:
-    ExpertHelper& helper_;
+    ExpertHelperSet& helpers_;
 };
 
 // The tail store's host bytes for `placement`: the records outside P and H.
@@ -332,23 +324,22 @@ std::size_t tail_store_bytes(const LoadedModel& model, const ExpertHelperPlaceme
     return std::accumulate(chunks.begin(), chunks.end(), std::size_t{0});
 }
 
-// The helper variant of load_expert_records: stream the artifact once to P, H and T through the
-// slots of `staging`, which place() registered with the helper as its upload source. The tail
-// store's registration may take at most planned_tail_mapping_bytes of device memory
+// The helper variant of load_expert_records: stream the artifact once to P, the helper banks and T
+// through the slots of `staging`, which place() registered as every helper's upload source. The
+// tail store's registration may take at most planned_tail_mapping_bytes of device memory
 // (StartupMemoryError otherwise), the part of the reserve plan_helper_fixed_slots left for it.
 ExpertRecords load_helper_expert_records(const LoadedModel& model, const ProgramOptions& options,
-                                         const DeviceContext& device, ExpertHelper& helper,
+                                         const DeviceContext& device, ExpertHelperSet& helpers,
                                          std::span<const std::uint64_t> flex_addresses,
                                          std::size_t planned_tail_mapping_bytes,
                                          artifact::PinnedReadBuffers& staging) {
     const artifact::LoadProgress progress{.callback = options.load_progress};
     const artifact::LoadProgress* const report = options.load_progress ? &progress : nullptr;
     const ExpertRecordSource& source           = model.expert_records();
-    const ExpertHelperPlacement& placement     = helper.placement();
-    const ExpertSlotPlan& fixed                = helper.primary_plan();
-    placement.validate(source.codecs());
-    const auto setup_start = std::chrono::steady_clock::now();
-    const bool adaptive    = options.expert_residency == ExpertResidencyMode::Adaptive;
+    const ExpertHelperPlacement& placement     = helpers.placement(); // validated by place()
+    const ExpertSlotPlan& fixed                = helpers.primary_plan();
+    const auto setup_start                     = std::chrono::steady_clock::now();
+    const bool adaptive = options.expert_residency == ExpertResidencyMode::Adaptive;
     ExpertRecords records;
     records.warm_flex =
         plan_warm_flex(placement.admission_mask, placement.mirror_mask, kExpertHelperCalibCounts,
@@ -400,18 +391,20 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
             }
         }).share();
     report_startup_phase("record-pass-setup", setup_start);
-    std::atomic<std::size_t> pinned_written{0}, helper_written{0}, tail_written{0},
-        mirror_written{0};
+    std::atomic<std::size_t> pinned_written{0}, tail_written{0}, mirror_written{0};
+    std::array<std::atomic<std::size_t>, kMaxExpertHelpers> bank_written{};
     // Chunks run concurrently on the reader's workers. P and mirror copies (CUDA, load stream) and
-    // H uploads (HIP DMA) read straight from the chunk's slot, which stays borrowed until the
-    // returned completion has waited for both; a failing chunk settles both itself. Workers only
+    // bank uploads (HIP DMA, one stream per helper) read straight from the chunk's slot, which
+    // stays borrowed until the returned completion has waited for every runtime and helper that
+    // read it; a failing chunk settles them itself. Workers only
     // copy into storage allocated before the tail registration started, and must not allocate
     // device memory or load device code: the registration measures free device memory.
     const auto deliver = [&](std::span<const ExpertRecordView> chunk,
                              std::size_t slot) -> artifact::Reader::Completion {
         device.bind_to_current_thread();
-        bool copied           = false;
-        bool uploaded         = false;
+        bool copied = false;
+        // By role index: whether the chunk queued an upload to that helper's bank.
+        std::array<bool, kMaxExpertHelpers> uploaded{};
         ExpertHostStore* tail = nullptr;
         try {
             for (const ExpertRecordView& record : chunk) {
@@ -439,11 +432,16 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                     pinned_written.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
-                case ExpertPlacementTier::Helper: {
-                    uploaded                     = true;
-                    const std::uint64_t checksum = helper.upload_record(record.index, record.bytes);
+                case ExpertPlacementTier::Helper:
+                case ExpertPlacementTier::ColdHelper: {
+                    const bool hot         = placement.tier(index) == ExpertPlacementTier::Helper;
+                    const std::size_t bank = hot ? 0 : 1;
+                    uploaded[bank]         = true;
+                    const std::uint64_t checksum =
+                        helpers.helper(hot ? ExpertHelperRole::Hot : ExpertHelperRole::Cold)
+                            .upload_record(record.index, record.bytes);
                     if (adaptive) { records.checksums[index] = checksum; }
-                    helper_written.fetch_add(1, std::memory_order_relaxed);
+                    bank_written[bank].fetch_add(1, std::memory_order_relaxed);
                     if (mirror_destination[index] != 0) {
                         // NOLINTNEXTLINE(performance-no-int-to-ptr): a slot device address.
                         auto* destination = reinterpret_cast<void*>(mirror_destination[index]);
@@ -455,10 +453,6 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                     }
                     break;
                 }
-                case ExpertPlacementTier::ColdHelper:
-                    // This pass streams a one-helper placement, which has no cold bank.
-                    throw std::logic_error("record " + std::to_string(index) +
-                                           " is placed on a cold helper bank");
                 case ExpertPlacementTier::Tail:
                     if (tail == nullptr) {
                         // A copy per wait: concurrent get() calls on one shared_future object are
@@ -478,18 +472,31 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
             artifact::Reader::Completion cuda =
                 copied ? staging.release_after_copies(slot, device.load_stream)
                        : artifact::Reader::Completion{};
-            std::function<void()> hip =
-                uploaded ? helper.upload_fence(slot) : std::function<void()>{};
-            if (!cuda && !hip) { return {}; }
+            std::array<std::function<void()>, kMaxExpertHelpers> hip;
+            for (std::size_t bank = 0; bank < helpers.size(); ++bank) {
+                if (uploaded[bank]) {
+                    hip[bank] =
+                        helpers.helper(bank == 0 ? ExpertHelperRole::Hot : ExpertHelperRole::Cold)
+                            .upload_fence(slot);
+                }
+            }
+            if (!cuda && !hip[0] && !hip[1]) { return {}; }
             return [cuda = std::move(cuda), hip = std::move(hip)] {
-                // A CUDA failure aborts the process (CUDA_CHECK), so the HIP wait always runs.
+                // A CUDA failure aborts the process (CUDA_CHECK), so the HIP waits always run.
                 if (cuda) { cuda(); }
-                if (hip) { hip(); }
+                for (const auto& wait : hip) {
+                    if (wait) { wait(); }
+                }
             };
         } catch (...) {
-            // The failing call's error wins; both runtimes may still read the slot.
+            // The failing call's error wins; every runtime and helper may still read the slot.
             if (copied) { static_cast<void>(cudaStreamSynchronize(device.load_stream)); }
-            if (uploaded) { helper.settle_upload(); }
+            for (std::size_t bank = 0; bank < helpers.size(); ++bank) {
+                if (uploaded[bank]) {
+                    helpers.helper(bank == 0 ? ExpertHelperRole::Hot : ExpertHelperRole::Cold)
+                        .settle_upload();
+                }
+            }
             throw;
         }
     };
@@ -507,12 +514,16 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
     };
     expect("pinned", pinned_written.load(), placement.primary_counts[0],
            placement.primary_counts[1]);
-    expect("helper", helper_written.load(), placement.helper_counts[0], placement.helper_counts[1]);
+    expect("helper", bank_written[0].load(), placement.helper_counts[0],
+           placement.helper_counts[1]);
+    const std::array<std::int32_t, 2> cold =
+        placement.cold ? placement.cold->counts : std::array<std::int32_t, 2>{};
+    expect("cold helper", bank_written[1].load(), cold[0], cold[1]);
     expect("tail", tail_written.load(), placement.tail_counts[0], placement.tail_counts[1]);
     if (mirror_written.load() != warm_mirrors) {
         throw std::runtime_error("the record pass did not write every warm mirror");
     }
-    helper.finish_upload();
+    helpers.finish_upload();
     return records;
 }
 #endif
@@ -654,22 +665,30 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
               : nullptr),
       extents_(state_.pool(), options.kv_format, device.stream, device.copy_stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-      helper_(!options.expert_helper_pcis.empty()
-                  ? timed_startup_phase("expert-helper-ctor",
-                                        [&] {
-                                            return std::make_unique<ExpertHelper>(
-                                                model, options.expert_helper_pcis.front(),
-                                                options.lanes, round_width(options),
-                                                helper_prefill_tokens(options),
-                                                options.helper_pipeline, options.expert_sides,
-                                                options.expert_residency, device.stream);
-                                        })
-                  : nullptr),
-      records_(helper_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
-      residency_(helper_ ? ExpertResidency(*helper_, extents_.flex_addresses())
-                         : ExpertResidency(
-                               records_.host(), primary_only_slot_plan(model, options, state_),
-                               extents_.flex_addresses(), options.calib_counts, device.stream)),
+      helpers_(
+          !options.expert_helper_pcis.empty()
+              ? timed_startup_phase("expert-helper-ctor",
+                                    [&] {
+                                        return std::make_unique<ExpertHelperSet>(
+                                            model,
+                                            ExpertHelperSetOptions{
+                                                .pcis           = options.expert_helper_pcis,
+                                                .roles          = options.expert_helper_roles,
+                                                .instances      = options.expert_helper_instances,
+                                                .lanes          = options.lanes,
+                                                .round_width    = round_width(options),
+                                                .prefill_tokens = helper_prefill_tokens(options),
+                                                .pipeline       = options.helper_pipeline,
+                                                .sides          = options.expert_sides,
+                                                .residency      = options.expert_residency},
+                                            device.stream);
+                                    })
+              : nullptr),
+      records_(helpers_ ? ExpertRecords{} : load_primary_expert_records(model, options)),
+      residency_(helpers_ ? ExpertResidency(helpers_->hot(), extents_.flex_addresses())
+                          : ExpertResidency(
+                                records_.host(), primary_only_slot_plan(model, options, state_),
+                                extents_.flex_addresses(), options.calib_counts, device.stream)),
 #else
       records_(load_primary_expert_records(model, options)),
       residency_(records_.host(), primary_only_slot_plan(model, options, state_),
@@ -682,7 +701,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                                       device.stream, dflash_.get()
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
                                                                          ,
-                                                      helper_.get()
+                                                      helpers_ ? &helpers_->hot() : nullptr
 #endif
                                        );
                                    })),
@@ -696,7 +715,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                            : std::make_unique<SpeculationLog>(options.speculation_log_path)) {
     bool ngram_loaded = false;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_) {
+    if (helpers_) {
+        ExpertHelper& helper = helpers_->hot();
         // DFlash and the helper constructor read descriptors and initialize their own buffers.
         // Forward captures and uploads graphs without replaying them. Place is the first dense
         // reader (matrix_scales D2H); release the dense staging before sampling free memory.
@@ -712,7 +732,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const auto [fixed, tail_mapping_bytes] =
             timed_startup_phase("helper-plan-fixed-slots", [&] {
-                return plan_helper_fixed_slots(model, options, *helper_, free_bytes,
+                return plan_helper_fixed_slots(model, options, *helpers_, free_bytes,
                                                extents_.flex_addresses().size());
             });
         if (!options.expert_cache_bytes && fixed.bytes() == 0) {
@@ -720,35 +740,41 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                 "Flash-Next helper: no fixed expert slot fits after CUDA Graph capture");
         }
         const bool adaptive = options.expert_residency == ExpertResidencyMode::Adaptive;
-        // The record pass's read slots are the helper's upload source: place() registers them
-        // with HIP, and the guard ends that registration (after joining the upload) before the
+        // The record pass's read slots are every helper's upload source: place() registers them
+        // with HIP, and the guard ends that registration (after joining the uploads) before the
         // slots are freed, including on unwinds.
         artifact::PinnedReadBuffers staging;
-        const UploadRelease release_upload{*helper_};
+        const UploadRelease release_upload{*helpers_};
         timed_startup_phase("helper-place", [&] {
-            helper_->place(model, fixed, extents_.flex_addresses().size(), staging.block(),
-                           staging.slots().size());
+            helpers_->place(model, fixed, extents_.flex_addresses().size(), staging.block(),
+                            staging.slots().size());
         });
         // The n-gram resident scan reads its own SSD while the record pass reads the artifact;
         // nothing else touches the table until construction ends. Declared after the guard, so an
         // unwind stops and joins the scan first.
         NgramScan scan;
         if (options.ngram_ram_capacity_bytes != 0) {
-            const std::uint64_t pending_bytes = tail_store_bytes(model, helper_->placement()) +
+            const std::uint64_t pending_bytes = tail_store_bytes(model, helpers_->placement()) +
                                                 (adaptive ? kExpertRamSlackBytes : 0);
             scan.start(table_, options.ngram_ram_capacity_bytes, pending_bytes);
         }
         records_ = timed_startup_phase("expert-record-pass", [&] {
-            return load_helper_expert_records(model, options, device, *helper_,
+            return load_helper_expert_records(model, options, device, *helpers_,
                                               extents_.flex_addresses(), tail_mapping_bytes,
                                               staging);
         });
+        if (helpers_->size() == 2) {
+            // Both banks are allocated and their uploads verified; rounds over two helpers do
+            // not exist, so the start stops here.
+            throw std::invalid_argument(helpers_->describe() +
+                                        "; two-helper execution is not implemented");
+        }
         if (options.ngram_ram_capacity_bytes != 0) {
             scan.finish(table_, options.ngram_ram_capacity_bytes);
             ngram_loaded = true;
         }
-        const auto& placement                           = helper_->placement();
-        const std::vector<std::uint64_t> bank_addresses = helper_->bank_addresses();
+        const auto& placement                           = helpers_->placement();
+        const std::vector<std::uint64_t> bank_addresses = helper.bank_addresses();
         const auto slack_slots = records_.slack
                                      ? ram_slack_slots(*records_.slack)
                                      : std::array<std::vector<ExpertSlot>, kExpertCodecs>{};
@@ -758,7 +784,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                               .pinned_pools      = &records_.pinned_pools,
                                               .mirror_domain     = placement.mirror_mask,
                                               .warm_flex         = records_.warm_flex,
-                                              .helper            = helper_.get(),
+                                              .helper            = &helper,
                                               .warm_rows         = options.lanes,
                                               .bank_addresses    = bank_addresses,
                                               .ram_slack         = {slack_slots[0], slack_slots[1]},
@@ -768,7 +794,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             auto movement_device =
                 std::make_unique<ExpertMovementCudaHip>(ExpertMovementCudaHip::Resources{
                     .residency    = &residency_,
-                    .helper       = helper_.get(),
+                    .helper       = &helper,
                     .ram_chunks   = ram_chunks(records_),
                     .release_ram  = [this] { records_.release_on_teardown(); },
                     .route_counts = forward_.decode_route_counts(),
@@ -792,7 +818,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                   << " fixed-expert-bytes=" << fixed.bytes()
                   << " tail-mapping-bytes=" << tail_mapping_bytes
                   << " free-after-cache-bytes=" << settled_free_bytes << '\n';
-        std::cerr << "expert-helper mirrors domain-F3=" << helper_->placement().mirror_count
+        std::cerr << "expert-helper mirrors domain-F3=" << placement.mirror_count
                   << " warm=" << residency_.warm_mirrors() << " flex-F3=" << residency_.flex_slots()
                   << " tail-F3=" << residency_.admittable_f3_records() << '\n';
     }
@@ -815,7 +841,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 std::int32_t Program::verify_helper_mirrors() {
-    if (!helper_ || pending_batch_ || pending_speculative_) {
+    if (!helpers_ || pending_batch_ || pending_speculative_) {
         throw std::logic_error("mirror comparison requires an idle helper Program");
     }
     // The stream synchronization below also completes any mirror copy the join published, so
@@ -828,21 +854,22 @@ std::int32_t Program::verify_helper_mirrors() {
                                stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     // This diagnostic may wait for a readback whose reservation the join released.
-    static_cast<void>(helper_->settle_mirror_drain(MirrorReadback::Wait));
+    static_cast<void>(helpers_->hot().settle_mirror_drain(MirrorReadback::Wait));
     std::vector<std::byte> copy(ops::kMoeF3RecordBytes);
     std::int32_t compared = 0;
     for (std::size_t code = 0; code < addresses.size(); ++code) {
         const std::uint64_t address = addresses[code] & ~std::uint64_t{1};
         const auto record           = static_cast<std::int32_t>(code);
         if (address == 0 || !directory.mirror_record(record)) { continue; }
-        if (!helper_->begin_mirror_readback(directory.slot(directory.slot_of(record)).address)) {
+        if (!helpers_->hot().begin_mirror_readback(
+                directory.slot(directory.slot_of(record)).address)) {
             throw std::logic_error("mirror comparison requires settled readback staging");
         }
         // NOLINTNEXTLINE(performance-no-int-to-ptr): the table holds tagged device addresses.
         CUDA_CHECK(cudaMemcpy(copy.data(), reinterpret_cast<const void*>(address), copy.size(),
                               cudaMemcpyDeviceToHost));
-        if (std::memcmp(copy.data(), helper_->mirror_readback(MirrorReadback::Wait), copy.size()) !=
-            0) {
+        if (std::memcmp(copy.data(), helpers_->hot().mirror_readback(MirrorReadback::Wait),
+                        copy.size()) != 0) {
             throw std::logic_error("mirror bytes differ from helper bank at record " +
                                    std::to_string(code));
         }
@@ -915,7 +942,7 @@ std::int32_t Program::verify_bank_records(std::span<const std::int32_t> records)
         }
         const auto bytes =
             static_cast<std::size_t>(ops::moe_expert_record_bytes(directory.codec(record)));
-        if (helper_->bank_record_checksum(record, bytes) != movement_->checksum(record)) {
+        if (helpers_->hot().bank_record_checksum(record, bytes) != movement_->checksum(record)) {
             throw ExpertMoveError("expert residency: record " + std::to_string(record) +
                                   " reads stale or wrong bytes in a helper kernel");
         }
@@ -966,7 +993,7 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
     if (local != want_local || eligible != want_eligible || mirror != want_mirror) {
         throw ExpertMoveError("expert residency: a device bitset differs from the directory");
     }
-    const std::vector<std::uint64_t> bank = helper_->bank_table();
+    const std::vector<std::uint64_t> bank = helpers_->hot().bank_table();
     for (std::size_t code = 0; code < entries; ++code) {
         const auto record = static_cast<std::int32_t>(code);
         // Pool slots [0, fixed) hold pinned P records; flex slots follow.
@@ -1015,13 +1042,14 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
                                   cudaMemcpyDeviceToHost));
             data = {static_cast<const std::byte*>(buffer.data()), bytes};
         } else {
-            const auto copy = helper_->begin_bank_copy(ExpertHelper::BankCopy::ToHost, slot.address,
-                                                       buffer.data(), bytes);
-            while (!helper_->bank_copy_done(copy)) { std::this_thread::yield(); }
+            const auto copy = helpers_->hot().begin_bank_copy(ExpertHelper::BankCopy::ToHost,
+                                                              slot.address, buffer.data(), bytes);
+            while (!helpers_->hot().bank_copy_done(copy)) { std::this_thread::yield(); }
             data = {static_cast<const std::byte*>(buffer.data()), bytes};
             // The R9700's compute path reads the bank through its caches, which the DMA readback
             // bypasses: a reused slot's previous occupant must not be visible to a kernel.
-            if (helper_->bank_record_checksum(record, bytes) != movement_->checksum(record)) {
+            if (helpers_->hot().bank_record_checksum(record, bytes) !=
+                movement_->checksum(record)) {
                 throw ExpertMoveError("expert residency: record " + std::to_string(record) +
                                       " reads stale or wrong bytes in a helper kernel");
             }
@@ -1045,7 +1073,7 @@ Program::~Program() {
     try {
         write_route_profile(true);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) { report_helper_routes(); }
+        if (helpers_) { report_helper_routes(); }
 #endif
     } catch (const std::exception& error) {
         // Destruction cannot propagate; a failed final diagnostic is visible to the user.
@@ -1410,7 +1438,7 @@ ProgramMemory Program::memory() const noexcept {
         .state_bytes      = state_.device_bytes(),
         .activation_bytes = forward_.activation_bytes()
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-                            + (helper_ ? helper_->memory().cuda_device_bytes : 0)
+                            + (helpers_ ? helpers_->hot().memory().cuda_device_bytes : 0)
 #endif
             ,
         .workspace_bytes = forward_.workspace_bytes() + (dflash_ ? dflash_->workspace_bytes() : 0),
@@ -1420,7 +1448,8 @@ ProgramMemory Program::memory() const noexcept {
             static_cast<std::size_t>(residency_.flex_slots()) *
             static_cast<std::size_t>(ops::moe_expert_record_bytes(ops::MoeExpertCodec::F3G32)),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        .helper = helper_ ? std::optional<ExpertHelperMemory>(helper_->memory()) : std::nullopt,
+        .helper =
+            helpers_ ? std::optional<ExpertHelperMemory>(helpers_->hot().memory()) : std::nullopt,
 #endif
     };
 }

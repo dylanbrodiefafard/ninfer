@@ -98,6 +98,10 @@ struct ExpertHelperCudaView {
 
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 
+// A helper's share of the placement: Hot holds H, the bank of the hot or only helper; Cold holds
+// the second helper's bank (ExpertHelperPlacement::cold).
+enum class ExpertHelperRole : std::uint8_t { Hot, Cold };
+
 // Poll checks the HIP event without waiting. Wait sleeps between checks and is used by
 // diagnostics and helper teardown. If an abandoned readback is still in flight at teardown,
 // Wait uses the readback's original deadline rather than starting a new timeout.
@@ -105,21 +109,22 @@ inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 // deadline.
 enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
-// One immutable placement and one serialized round owner for this Program. Construct the link
-// before Forward captures its graphs; the addresses are final, but the graphs cannot run yet.
-// Construction allocates the HIP scratch, captures and uploads its per-shape graphs and executes
-// every helper kernel once without work, so the helper can measure non-record use, runtime
-// first-execution allocations included, before planning; construction and place throw HipError
-// when free VRAM shows that another process released device memory during that measurement.
-// The first completed prefill round and each wider decode round log the helper's free VRAM.
-// place allocates the HIP record bank and publishes eligibility once the primary fixed budget
-// is known. The Program streams records, then finish_upload licenses execution. round_width is the
-// startup-fixed packed columns per request of the widest round, in [1, kDflashWidth]: the DFlash2
-// chain width K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP stream
-// owners and the LoadedModel outlive it. Destruction cancels/joins before destroying graphs or any
-// GPU storage. Internal activation is startup-only; flag-off construction never calls this class.
-// The helper owns the round-split policy (round_split), fixed at construction, so the CUDA graphs
-// Forward captures before placement and the HIP graph a round launches always agree on it.
+// One helper bank of the Program's immutable placement and one serialized round owner. Construct
+// the link before Forward captures its graphs; the addresses are final, but the graphs cannot run
+// yet. Construction allocates the HIP scratch, captures and uploads its per-shape graphs and
+// executes every helper kernel once without work, so the helper can measure non-record use,
+// runtime first-execution allocations included, before planning; construction and place throw
+// HipError when free VRAM shows that another process released device memory during that
+// measurement. The first completed prefill round and each wider decode round log the helper's
+// free VRAM. ExpertHelperSet plans the placement from every helper's bank_budget and hands it to
+// place, which allocates this helper's bank (the tier of its role) and publishes eligibility. The
+// Program streams records, then finish_upload and begin_service license execution. round_width is
+// the startup-fixed packed columns per request of the widest round, in [1, kDflashWidth]: the
+// DFlash2 chain width K + 1 of the configured draft ceiling, or 1 without speculation. CUDA/HIP
+// stream owners and the LoadedModel outlive it. Destruction cancels/joins before destroying graphs
+// or any GPU storage. Internal activation is startup-only; flag-off construction never calls this
+// class. The helper owns the round-split policy (round_split), fixed at construction, so the CUDA
+// graphs Forward captures before placement and the HIP graph a round launches always agree on it.
 // Construction also uploads `sides`, the side of mirrored routes per round shape class
 // (ExpertHelperCudaView::mirror_sides), which never changes afterwards.
 class ExpertHelper {
@@ -128,28 +133,39 @@ public:
     // Construction measures the helper's non-record device memory; with adaptive residency it also
     // measures what registering host memory with HIP costs in helper VRAM (the RAM pool's
     // registration, register_host).
-    ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
-                 std::int32_t round_width, std::uint32_t prefill_tokens, HelperPipeline pipeline,
-                 const ExpertSideTable& sides, ExpertResidencyMode residency, void* cuda_stream);
-    // The placement place() makes for fixed_primary and primary_flex_slots (the 5090's F3 flex
-    // slots, which bound the F3 tail of the NVFP4-first bank order), without allocating device
-    // storage. The Program sizes the fixed pools with the same measured helper budget and the same
-    // primary_flex_slots it later passes to place(), so the sizing plans the placement that place()
-    // makes. The bank
-    // budget is the free VRAM less the non-record reserve and, with adaptive residency, less the
-    // registration of the RAM pool this placement implies (its tail plus the slack), and at most
-    // the device's total VRAM less a fixed 768 MiB (one allocation larger fails on the R9700).
-    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model,
-                                             const ExpertSlotPlan& fixed_primary,
-                                             std::size_t primary_flex_slots) const;
-    // Called once, after capture and before uploading any records. With adaptive residency the
-    // x4 copy stream exists even without mirrors. upload_source is the host region every
-    // upload_record span lies in (the record pass's read slots, upload_fences of them): it is
-    // registered with HIP here, before the helper's memory is measured, and stays registered until
-    // finish_upload or release_upload, so it must outlive both.
-    void place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-               std::size_t primary_flex_slots, std::span<std::byte> upload_source,
-               std::size_t upload_fences);
+    ExpertHelper(const LoadedModel& model, std::string_view pci, ExpertHelperRole role,
+                 std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
+                 HelperPipeline pipeline, const ExpertSideTable& sides,
+                 ExpertResidencyMode residency, void* cuda_stream);
+    [[nodiscard]] ExpertHelperRole role() const noexcept;
+    // This helper's bank budget for planning, with registration_bytes of helper VRAM held for
+    // the RAM pool's registration: the free VRAM at construction less foreign use and that
+    // registration, at most the device's total VRAM less a fixed 768 MiB (one allocation larger
+    // fails on the R9700) above the non-record reserve. nullopt when the free VRAM does not cover
+    // the reserve, the foreign use and the registration.
+    [[nodiscard]] std::optional<ExpertBankBudget> bank_budget(std::size_t registration_bytes) const;
+    // Helper VRAM the registration of a RAM pool of `pool_bytes` takes (its records plus the
+    // slack), from the probe construction ran with adaptive residency; 0 with static residency.
+    [[nodiscard]] std::size_t registration_bytes(std::size_t pool_bytes) const;
+    // The helper device's free VRAM now; binds the device. ExpertHelperSet samples it around
+    // another helper's startup steps.
+    [[nodiscard]] std::size_t free_device_bytes() const;
+    // Records `bytes` of this device's VRAM that another helper's startup step took since this
+    // helper's construction began; its measured use and bank budget exclude it.
+    void add_foreign_use(std::size_t bytes) noexcept;
+    // Makes the helper's device current for a caller's own HIP call.
+    void bind_device() const;
+    // Called once, after capture and before uploading any records, with the set's placement,
+    // validated against the model's codec map: allocates and uploads the metadata of the bank of
+    // this helper's role (H for Hot, placement.cold for Cold) and reserves
+    // registration_reserve_bytes for register_host. With adaptive residency the x4 copy stream
+    // exists even without mirrors. upload_source is the host region every upload_record span
+    // lies in (the record pass's read slots, upload_fences of them); the caller has registered it
+    // with HIP before this call and keeps it registered until finish_upload or release_upload, so
+    // the helper's memory measurement includes the registration.
+    void place(const LoadedModel& model, const ExpertHelperPlacement& placement,
+               std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
+               std::span<std::byte> upload_source, std::size_t upload_fences);
     ~ExpertHelper();
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
@@ -170,10 +186,9 @@ public:
     // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
     // lanes outside [1, kMaxLanes] or round_width outside [1, kDflashWidth].
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
-    [[nodiscard]] const ExpertSlotPlan& primary_plan() const noexcept;
-    [[nodiscard]] const ExpertHelperPlacement& placement() const noexcept;
     // The R9700 device address of every record's bank slot, layer-major [48 * 512], 0 for a record
-    // the startup placement does not give the helper: the H slots of the residency directory.
+    // the startup placement does not give this helper: for the hot helper, the H slots of the
+    // residency directory.
     // Requires place.
     [[nodiscard]] std::vector<std::uint64_t> bank_addresses() const;
     // Qualification only: the bank table the rounds read (address | codec, or 0), layer-major
@@ -199,15 +214,18 @@ public:
     // until a fence recorded after the call has completed: upload_fence(key) records fence `key`
     // (< upload_fences) after every queued copy and returns the wait for it. settle_upload, for a
     // failure path, poisons the upload and waits until no borrowed span is read. finish_upload
-    // joins the transfers, verifies every record against its CPU checksum once every helper-owned
-    // record was queued, and ends the source's registration. release_upload ends an unfinished
-    // upload: it waits for the transfers and ends the registration. A failed wait in settle_upload
-    // or release_upload terminates, since the borrowed memory could otherwise be freed under the
-    // DMA.
+    // joins the transfers and verifies every record against its CPU checksum once every
+    // helper-owned record was queued. release_upload ends an unfinished upload: it waits for the
+    // transfers. After either, the caller may end the source's registration. begin_service, after
+    // finish_upload and once the caller has ended that registration, licenses execution and takes
+    // the free-VRAM sample the service-memory diagnostic compares against. A failed wait in
+    // settle_upload or release_upload terminates, since the borrowed memory could otherwise be
+    // freed under the DMA.
     std::uint64_t upload_record(std::int32_t index, std::span<const std::byte> bytes);
     [[nodiscard]] std::function<void()> upload_fence(std::size_t key);
     void settle_upload() noexcept;
     void finish_upload();
+    void begin_service();
     void release_upload() noexcept;
     // Mirror readback: begin queues the D2H of the F3 record in the bank slot at bank_address (an
     // address bank_addresses or the residency directory names; std::logic_error for an address

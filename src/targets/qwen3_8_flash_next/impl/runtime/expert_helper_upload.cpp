@@ -14,13 +14,12 @@ namespace ninfer::targets::qwen3_8_flash_next {
 ExpertHelperUploader::ExpertHelperUploader(HipBuffer& destination, const HipStream& stream,
                                            std::size_t records, std::span<std::byte> source,
                                            std::size_t fences)
-    : destination_(destination), stream_(stream), source_(source),
-      registration_(source.data(), source.size()), fences_(fences),
+    : destination_(destination), stream_(stream), source_(source), fences_(fences),
       device_checksums_(device_bytes(records)), checksums_(records * sizeof(std::uint64_t)),
       expected_(records), placements_(records), started_(std::chrono::steady_clock::now()) {}
 
 ExpertHelperUploader::~ExpertHelperUploader() {
-    // A failed synchronization is not permission to unregister a source the DMA still reads.
+    // A failed synchronization is not permission to release a source the DMA still reads.
     try {
         stream_.synchronize();
     } catch (...) { std::terminate(); }

@@ -2433,6 +2433,39 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
               << " boundary bank reads, " << final_sweep << " records swept\n";
 }
 
+// Two helper instances on the one R9700 (ExpertHelperInstances::SharedDeviceTest) at a 64K-token
+// KV pool, with the residency `inputs` selects: the 26.1 GB complement of P splits into a 14 GB
+// hot bank and a nonempty cold bank. Construction must place both banks, upload and verify both,
+// and then refuse with the set's line, since two-helper execution is not implemented. Any other
+// failure (a reserve or free-VRAM growth error from the instances' shared device, an empty cold
+// bank, an overflow) fails the test.
+void helper_two_instance_startup(const Inputs& inputs, std::string_view pci) {
+    constexpr std::int32_t kContext = 65536;
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::ProgramOptions options;
+    options.ngram_table             = inputs.ngram_table;
+    options.context_tokens          = kContext;
+    options.lanes                   = 1;
+    options.kv_capacity_tokens      = kContext;
+    options.expert_helper_pcis      = {ninfer::normalize_helper_pci(pci)};
+    options.expert_helper_instances = fn::ExpertHelperInstances::SharedDeviceTest;
+    apply_residency(options, inputs);
+    bool refused = false;
+    try {
+        const fn::Program program(model, options, device);
+    } catch (const std::invalid_argument& error) {
+        const std::string message = error.what();
+        refused = message.find("two-instance test") != std::string::npos &&
+                  message.find("two-helper execution is not implemented") != std::string::npos;
+        if (!refused) { throw; }
+    }
+    require(refused, "a two-instance Program started");
+    std::cout << "helper two-instance startup: both banks placed and uploaded at " << kContext
+              << " KV tokens, then refused\n";
+}
+
 // A real startup and controlled refill: every warm mirror equals its bank record; then seed one
 // live frequency after KV has evicted every warm mirror, so copy timing cannot change the
 // identity of the selected bank record, and check the refilled bytes against the bank. Finally
@@ -2736,6 +2769,15 @@ int main(int argc, char** argv) {
             helper_residency(inputs, pci, mode == "--helper-residency");
             return 0;
         }
+        if (mode == "--helper-two-instance-startup") {
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_two_instance_startup(inputs, pci);
+            return 0;
+        }
         if (mode == "--helper-mirrors") {
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {
@@ -2818,7 +2860,9 @@ int main(int argc, char** argv) {
         } else {
             std::cerr
                 << "usage: " << argv[0]
-                << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
+                << " [--with-helper] "
+                   "[--helper-smoke|--helper-mirrors|--helper-two-instance-startup|"
+                   "--program-parity|"
                    "--reuse-parity|--verify-parity|--gdn-deferral|--gdn-deferral-engine|"
                    "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"

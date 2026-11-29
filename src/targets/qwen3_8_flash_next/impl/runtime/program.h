@@ -24,7 +24,7 @@
 
 #include "core/device.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_helper.h"
+#    include "runtime/expert_helper_set.h"
 #endif
 
 #include <cuda_runtime.h> // cudaStream_t
@@ -118,8 +118,9 @@ struct ProgramOptions {
     // Startup-fixed helpers, forwarded by Engine or the target parity driver: zero, one or two
     // admitted PCI addresses (validate_expert_helper_option) and, exactly with two, the role
     // assignment that admission resolved from sysfs. OFF builds reject a supplied address before
-    // allocating lane state; an empty list preserves the ordinary path. Two addresses fail
-    // construction with the role line: two-helper execution is not implemented.
+    // allocating lane state; an empty list preserves the ordinary path. Two helpers (two
+    // addresses, or ExpertHelperInstances::SharedDeviceTest) are constructed, placed and uploaded,
+    // then fail construction with the set's line: two-helper execution is not implemented.
     std::vector<std::string> expert_helper_pcis;
     std::optional<ExpertHelperRoleAssignment> expert_helper_roles;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -135,6 +136,9 @@ struct ProgramOptions {
     // movement policy's startup parameters (Adaptive only).
     ExpertResidencyMode expert_residency = ExpertResidencyMode::Static;
     ExpertMovementParams expert_movement;
+    // Qualification only: ExpertHelperInstances::SharedDeviceTest runs two helper instances on
+    // the device of the single expert_helper_pcis address (ExpertHelperSet).
+    ExpertHelperInstances expert_helper_instances = ExpertHelperInstances::PerDevice;
 #endif
     // Receives the startup record pass's "experts" phase (record bytes delivered so far, total)
     // from the constructing thread; empty for none.
@@ -372,7 +376,9 @@ public:
     [[nodiscard]] ExpertMovement* expert_movement() noexcept { return movement_.get(); }
 
     // Qualification only: the helper, null without one (fault injection).
-    [[nodiscard]] ExpertHelper* expert_helper() noexcept { return helper_.get(); }
+    [[nodiscard]] ExpertHelper* expert_helper() noexcept {
+        return helpers_ ? &helpers_->hot() : nullptr;
+    }
 
     // Qualification only, adaptive residency, at a settled boundary with no exchange in flight:
     // checks every record's device table entries (expert_table against its durable entry or its
@@ -455,12 +461,12 @@ private:
     // Withholds the pool's extents before residency_ writes warm records into them.
     KvExpertExtents extents_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    std::unique_ptr<ExpertHelper> helper_;
+    std::unique_ptr<ExpertHelperSet> helpers_;
 #endif
     ExpertRecords records_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Adaptive residency's executor: destroyed after residency_ (whose commits it drove) and
-    // before records_ and helper_, so it drains the x4 copies that touch the RAM pool first.
+    // before records_ and helpers_, so it drains the x4 copies that touch the RAM pool first.
     std::unique_ptr<ExpertMovement> movement_;
 #endif
     ExpertResidency residency_;

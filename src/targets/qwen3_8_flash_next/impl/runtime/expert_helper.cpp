@@ -23,7 +23,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -34,8 +33,9 @@ std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 // The reserve for the helper's non-record device memory is the use measured after graph setup,
 // kernel warm-up and the mapped prefill-response warm-up (Impl::measured_use_bytes), plus the
 // upload checksums of the largest possible bank, plus 32 MiB of headroom for allocator rounding
-// and what no startup step exercises. The upload source (the record pass's read slots, registered
-// in place() before the measurement) and the mirror staging are pinned host memory.
+// and what no startup step exercises. The upload source (the record pass's read slots, which
+// ExpertHelperSet registers before place() measures) and the mirror staging are pinned host
+// memory.
 // The first service rounds report any further device use (Impl::report_service_memory).
 constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
 constexpr std::size_t kHelperUploadDeviceBytes =
@@ -111,25 +111,17 @@ std::uint32_t checked_prefill_tokens(std::uint32_t tokens) {
     }
     return tokens;
 }
-
-std::vector<ops::MoeExpertCodec> codec_map(const ExpertRecordSource& records) {
-    if (records.layers() != 48) {
-        throw std::invalid_argument("expert helper needs all 48 expert layers");
-    }
-    return {records.codecs().begin(), records.codecs().end()};
-}
 } // namespace
 
 struct ExpertHelper::Impl {
     HipDevice device;
+    ExpertHelperRole role;
     HipDeviceInfo initial;
     HipStream stream, prefill_response_stream;
     void* const cuda_queue;
     HelperPipeline pipeline;
     // Columns of the split ring's packets; 0 when no round shape is pipelined.
     std::uint32_t split_tokens;
-    ExpertHelperPlacement placement;
-    ExpertSlotPlan primary;
     std::optional<HipBuffer> records, table, scales;
     const std::int32_t lanes, round_width;
     DeviceArena cuda_storage;
@@ -138,8 +130,11 @@ struct ExpertHelper::Impl {
     ExpertHelperCudaView cuda{};
     ExpertHelperMemory memory;
     // Startup measurement: the free VRAM of the latest sample, and the measured and requested
-    // device bytes before the record bank.
+    // device bytes before the record bank. foreign_bytes is what another helper's startup steps
+    // took on this helper's device since `initial` (ExpertHelperSet attributes it), which this
+    // helper's measured use excludes.
     std::size_t sampled_free_bytes = initial.free_bytes;
+    std::size_t foreign_bytes      = 0;
     std::size_t prepared_bytes = 0, prepared_requested_bytes = 0;
     ExpertResidencyMode residency;
     // The largest bank: total VRAM less kBankUnallocatableBytes.
@@ -200,6 +195,8 @@ struct ExpertHelper::Impl {
 
     std::vector<BankSlot> bank_slots;
     std::unique_ptr<ExpertHelperUploader> uploader;
+    // The verified upload's figures, from finish_upload until begin_service reports them.
+    std::optional<ExpertHelperUploadStats> finished_upload;
     std::unique_ptr<MirrorStaging> mirror_staging;
     // Queued bank copies in queue order; destroyed before mirror_staging and its stream.
     std::deque<std::unique_ptr<BulkCopy>> bulk_copies;
@@ -319,10 +316,12 @@ struct ExpertHelper::Impl {
         }
     }
 
-    Impl(const LoadedModel& model, std::string_view pci, std::int32_t lane_count,
-         std::int32_t width, std::uint32_t prefill_tokens, HelperPipeline round_pipeline,
-         const ExpertSideTable& sides, ExpertResidencyMode residency_mode, void* cuda_stream)
-        : device(pci), initial(device.info()), cuda_queue(cuda_stream), pipeline(round_pipeline),
+    Impl(const LoadedModel& model, std::string_view pci, ExpertHelperRole helper_role,
+         std::int32_t lane_count, std::int32_t width, std::uint32_t prefill_tokens,
+         HelperPipeline round_pipeline, const ExpertSideTable& sides,
+         ExpertResidencyMode residency_mode, void* cuda_stream)
+        : device(pci), role(helper_role), initial(device.info()), cuda_queue(cuda_stream),
+          pipeline(round_pipeline),
           split_tokens(ExpertHelper::split_capacity(round_pipeline, lane_count, width)),
           lanes(lane_count), round_width(width),
           cuda_storage(ExpertHelper::cuda_device_bytes(
@@ -453,44 +452,31 @@ struct ExpertHelper::Impl {
                registration_unit_bytes;
     }
 
-    // The placement for `fixed` and the registration reserve it implies: a fixed point, since a
-    // smaller bank leaves a larger tail to register. The reserve only grows, by a fraction of
-    // the bank it takes, so the iteration ends quickly.
-    [[nodiscard]] std::pair<ExpertHelperPlacement, std::size_t>
-    plan_with_registration(const LoadedModel& model, const ExpertSlotPlan& fixed,
-                           std::size_t primary_flex_slots) const {
-        const auto codecs        = codec_map(model.expert_records());
-        std::size_t registration = 0;
-        for (int iteration = 0; iteration < 32; ++iteration) {
-            if (initial.free_bytes < registration + memory.reserve_bytes) { break; }
-            const std::size_t free = std::min(initial.free_bytes - registration,
-                                              bank_limit_bytes + memory.reserve_bytes);
-            ExpertHelperPlacement candidate =
-                plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed.slots, free,
-                                   memory.reserve_bytes, primary_flex_slots);
-            if (residency != ExpertResidencyMode::Adaptive) { return {std::move(candidate), 0}; }
-            const std::size_t needed =
-                registration_bytes(candidate.tail_bytes[0] + candidate.tail_bytes[1]);
-            if (needed <= registration) { return {std::move(candidate), registration}; }
-            registration = needed;
+    [[nodiscard]] std::optional<ExpertBankBudget> bank_budget(std::size_t registration) const {
+        if (initial.free_bytes < foreign_bytes + registration + memory.reserve_bytes) {
+            return std::nullopt;
         }
-        throw HipError("expert helper " + initial.pci +
-                       " cannot reserve the RAM pool's "
-                       "registration beside its bank");
+        return ExpertBankBudget{.free_bytes =
+                                    std::min(initial.free_bytes - foreign_bytes - registration,
+                                             bank_limit_bytes + memory.reserve_bytes),
+                                .reserve_bytes = memory.reserve_bytes};
     }
 
-    // Device memory this helper has taken since construction began: the drop in HIP free VRAM.
-    // Only this process's allocations can lower free VRAM deterministically, so the measurement
-    // is refused, with a HipError, when free VRAM grew since the previous sample or the drop is
-    // below `requested_bytes`, the requested size of the helper's own live device buffers: both
-    // prove that another process released device memory and that the drop understates this
-    // helper's use. Another process's allocations can only overstate it, which keeps the reserve
-    // conservative. Every startup sample follows its predecessor's allocations, and no device
-    // memory sampled before is released between samples.
+    // Device memory this helper has taken since construction began: the drop in HIP free VRAM
+    // less the foreign use other helpers' startup steps took on this device. Only this process's
+    // allocations can lower free VRAM deterministically, so the measurement is refused, with a
+    // HipError, when free VRAM grew since the previous sample or this helper's share of the drop
+    // is below `requested_bytes`, the requested size of the helper's own live device buffers:
+    // both prove that another process released device memory and that the drop understates this
+    // helper's use. Another process's allocations can only overstate it (or, inside another
+    // helper's step, count as foreign), which keeps the reserve conservative. Every startup
+    // sample follows its predecessor's allocations, and no device memory sampled before is
+    // released between samples.
     [[nodiscard]] std::size_t measured_use_bytes(std::size_t requested_bytes,
                                                  std::string_view stage) {
         const auto free = device.info().free_bytes;
-        if (free > sampled_free_bytes || initial.free_bytes - free < requested_bytes) {
+        if (free > sampled_free_bytes || initial.free_bytes - free < foreign_bytes ||
+            initial.free_bytes - free - foreign_bytes < requested_bytes) {
             throw HipError("expert helper " + initial.pci + " free VRAM changed outside this " +
                            "process during " + std::string(stage) + " (free " +
                            std::to_string(sampled_free_bytes) + " -> " + std::to_string(free) +
@@ -498,7 +484,7 @@ struct ExpertHelper::Impl {
                            " bytes requested); restart with the helper device otherwise idle");
         }
         sampled_free_bytes = free;
-        return initial.free_bytes - free;
+        return initial.free_bytes - free - foreign_bytes;
     }
 
     // At the first completed prefill round and at each decode round wider than every earlier
@@ -528,22 +514,28 @@ struct ExpertHelper::Impl {
                          : "");
     }
 
-    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model, const ExpertSlotPlan& fixed,
-                                             std::size_t primary_flex_slots) const {
-        return plan_with_registration(model, fixed, primary_flex_slots).first;
-    }
-
-    void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
-               std::size_t primary_flex_slots, std::span<std::byte> upload_source,
-               std::size_t upload_fences) {
+    void place(const LoadedModel& model, const ExpertHelperPlacement& placement,
+               std::size_t primary_flex_slots, std::size_t registration_reserve,
+               std::span<std::byte> upload_source, std::size_t upload_fences) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
-        const auto max_t          = ExpertHelper::round_capacity(lanes, round_width);
-        const auto prefill_tokens = cuda.prefill_tokens;
-        const auto codecs         = codec_map(model.expert_records());
-        std::tie(placement, registration_reserve_bytes) =
-            plan_with_registration(model, fixed, primary_flex_slots);
-        primary                      = fixed;
-        const std::size_t bank_bytes = placement.helper_bytes[0] + placement.helper_bytes[1];
+        // This helper's bank: H for the hot or only helper, the cold bank for the cold helper.
+        ExpertPlacementTier tier               = ExpertPlacementTier::Helper;
+        std::array<std::int32_t, 2> counts     = placement.helper_counts;
+        std::array<std::size_t, 2> codec_bytes = placement.helper_bytes;
+        if (role == ExpertHelperRole::Cold) {
+            if (!placement.cold) {
+                throw std::logic_error("a cold expert helper needs a two-helper placement");
+            }
+            tier        = ExpertPlacementTier::ColdHelper;
+            counts      = placement.cold->counts;
+            codec_bytes = placement.cold->bytes;
+        }
+        device.bind();
+        const auto max_t             = ExpertHelper::round_capacity(lanes, round_width);
+        const auto prefill_tokens    = cuda.prefill_tokens;
+        const auto codecs            = model.expert_records().codecs();
+        registration_reserve_bytes   = registration_reserve;
+        const std::size_t bank_bytes = codec_bytes[0] + codec_bytes[1];
         try {
             records.emplace(bank_bytes);
         } catch (const HipError& error) {
@@ -565,14 +557,14 @@ struct ExpertHelper::Impl {
             throw HipError("expert helper record allocation is not 256-byte aligned");
         }
         for (std::size_t i = 0; i < addresses.size(); ++i) {
-            if (!placement.helper_owns(i)) { continue; }
+            if (placement.tier(i) != tier) { continue; }
             bank_slots[i] = {owned++, offset};
             addresses[i]  = (base + offset) | static_cast<std::uint64_t>(codecs[i]);
             offset += static_cast<std::size_t>(ops::moe_expert_record_bytes(codecs[i]));
         }
-        if (offset != bank.size() || static_cast<std::size_t>(owned) !=
-                                         static_cast<std::size_t>(placement.helper_counts[0]) +
-                                             static_cast<std::size_t>(placement.helper_counts[1])) {
+        if (offset != bank.size() ||
+            static_cast<std::size_t>(owned) !=
+                static_cast<std::size_t>(counts[0]) + static_cast<std::size_t>(counts[1])) {
             throw HipError("expert helper record inventory mismatch");
         }
         uploader = std::make_unique<ExpertHelperUploader>(
@@ -603,8 +595,9 @@ struct ExpertHelper::Impl {
             } catch (...) { std::terminate(); }
             throw;
         }
+        // F3 records of this bank are the ones the 5090's flex slots may mirror from it.
         if (residency == ExpertResidencyMode::Adaptive ||
-            (primary_flex_slots != 0 && placement.mirror_count != 0)) {
+            (primary_flex_slots != 0 && counts[1] != 0)) {
             mirror_staging = std::make_unique<MirrorStaging>();
             // One D2H on the readback's own stream, so the measurement below includes that
             // queue's first-copy allocations. The bank is not uploaded yet and the staging is
@@ -630,7 +623,7 @@ struct ExpertHelper::Impl {
                   .prefill_device_bytes   = execution->prefill_device_bytes(),
                   .cuda_device_bytes      = cuda_storage.capacity(),
                   .mailbox_host_bytes     = mailbox.bytes(),
-                  .record_counts          = placement.helper_counts};
+                  .record_counts          = counts};
         std::fprintf(
             stderr,
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
@@ -648,56 +641,38 @@ struct ExpertHelper::Impl {
                      "expert-helper memory bank-limit=%zu registration-unit=%zu "
                      "registration-reserve=%zu\n",
                      bank_limit_bytes, registration_unit_bytes, registration_reserve_bytes);
-        // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
-        // slots; the F3 records of T are admitted into the flex slots, and the F3 records of H
-        // (the mirror domain) can compete with the tail for cache-held flex slots.
-        std::fprintf(
-            stderr,
-            "expert-helper tiers P=%d/%d (%zu/%zu B, %llu routes) H=%d/%d (%zu/%zu B, %llu) "
-            "T=%d/%d (%zu/%zu B, %llu) of %llu routes; fixed-slots=%d/%d flex-slots-F3=%zu "
-            "admit-F3=%d mirror-domain-F3=%d full-coverage=%d bank-order=%s\n",
-            placement.primary_counts[0], placement.primary_counts[1], placement.primary_bytes[0],
-            placement.primary_bytes[1], static_cast<unsigned long long>(placement.primary_routes),
-            placement.helper_counts[0], placement.helper_counts[1], placement.helper_bytes[0],
-            placement.helper_bytes[1], static_cast<unsigned long long>(placement.helper_routes),
-            placement.tail_counts[0], placement.tail_counts[1], placement.tail_bytes[0],
-            placement.tail_bytes[1], static_cast<unsigned long long>(placement.tail_routes),
-            static_cast<unsigned long long>(placement.total_routes), primary.slots[0],
-            primary.slots[1], primary_flex_slots, placement.admission_count, placement.mirror_count,
-            placement.full_coverage,
-            placement.bank_order == ExpertBankOrder::Nvfp4First ? "nvfp4-first" : "ratio");
-        const auto toolchain = expert_helper_toolchain();
-        std::fprintf(stderr,
-                     "expert-helper HIP-clang=%.*s primary-flex-F3=%zu remaining-codecs=%d/%d\n",
-                     static_cast<int>(toolchain.size()), toolchain.data(), primary_flex_slots,
-                     placement.remaining_counts[0], placement.remaining_counts[1]);
-        for (std::size_t l = 0; l < 48; ++l) {
-            std::fprintf(
-                stderr, "expert-helper layer=%zu counts=%d/%d codec-bytes=%zu/%zu\n", l,
-                placement.layer_counts[l][0], placement.layer_counts[l][1],
-                static_cast<std::size_t>(placement.layer_counts[l][0]) * ops::kMoeNvfp4RecordBytes,
-                static_cast<std::size_t>(placement.layer_counts[l][1]) * ops::kMoeF3RecordBytes);
-        }
     }
 };
 
-ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
-                           std::int32_t round_width, std::uint32_t prefill_tokens,
-                           HelperPipeline pipeline, const ExpertSideTable& sides,
-                           ExpertResidencyMode residency, void* cuda_stream)
-    : impl_(std::make_unique<Impl>(model, pci, lanes, round_width, prefill_tokens, pipeline, sides,
-                                   residency, cuda_stream)) {}
+ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, ExpertHelperRole role,
+                           std::int32_t lanes, std::int32_t round_width,
+                           std::uint32_t prefill_tokens, HelperPipeline pipeline,
+                           const ExpertSideTable& sides, ExpertResidencyMode residency,
+                           void* cuda_stream)
+    : impl_(std::make_unique<Impl>(model, pci, role, lanes, round_width, prefill_tokens, pipeline,
+                                   sides, residency, cuda_stream)) {}
 
-ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
-                                         const ExpertSlotPlan& fixed_primary,
-                                         std::size_t primary_flex_slots) const {
-    return impl_->plan(model, fixed_primary, primary_flex_slots);
+ExpertHelperRole ExpertHelper::role() const noexcept { return impl_->role; }
+
+std::optional<ExpertBankBudget> ExpertHelper::bank_budget(std::size_t registration_bytes) const {
+    return impl_->bank_budget(registration_bytes);
 }
 
-void ExpertHelper::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
-                         std::size_t primary_flex_slots, std::span<std::byte> upload_source,
-                         std::size_t upload_fences) {
-    impl_->place(model, fixed_primary, primary_flex_slots, upload_source, upload_fences);
+std::size_t ExpertHelper::registration_bytes(std::size_t pool_bytes) const {
+    return impl_->registration_bytes(pool_bytes);
+}
+
+std::size_t ExpertHelper::free_device_bytes() const { return impl_->device.info().free_bytes; }
+
+void ExpertHelper::bind_device() const { impl_->device.bind(); }
+
+void ExpertHelper::add_foreign_use(std::size_t bytes) noexcept { impl_->foreign_bytes += bytes; }
+
+void ExpertHelper::place(const LoadedModel& model, const ExpertHelperPlacement& placement,
+                         std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
+                         std::span<std::byte> upload_source, std::size_t upload_fences) {
+    impl_->place(model, placement, primary_flex_slots, registration_reserve_bytes, upload_source,
+                 upload_fences);
 }
 
 ExpertHelper::~ExpertHelper() {
@@ -756,10 +731,6 @@ std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint3
            kExpertPrefillRing *
                (aligned(prefill * kExpertPartialBytes) + aligned(prefill * 4 * sizeof(float)));
 }
-
-const ExpertSlotPlan& ExpertHelper::primary_plan() const noexcept { return impl_->primary; }
-
-const ExpertHelperPlacement& ExpertHelper::placement() const noexcept { return impl_->placement; }
 
 ExpertHelperCudaView ExpertHelper::cuda_view() const noexcept { return impl_->cuda; }
 
@@ -850,10 +821,17 @@ void ExpertHelper::finish_upload() {
         throw std::logic_error("expert helper records uploaded twice");
     }
     impl_->device.bind();
-    const ExpertHelperUploadStats upload = impl_->uploader->finish();
+    impl_->finished_upload = impl_->uploader->finish();
     impl_->uploader.reset();
-    impl_->records_uploaded   = true;
-    impl_->serving_free_bytes = impl_->device.info().free_bytes;
+}
+
+void ExpertHelper::begin_service() {
+    if (impl_->records_uploaded || !impl_->finished_upload) {
+        throw std::logic_error("expert helper service before its upload finished");
+    }
+    impl_->records_uploaded               = true;
+    impl_->serving_free_bytes             = impl_->device.info().free_bytes;
+    const ExpertHelperUploadStats& upload = *impl_->finished_upload;
     std::fprintf(stderr,
                  "expert-helper upload records=%zu bytes=%zu record-pass-seconds=%.3f checksum=ok "
                  "free=%zu\n",
@@ -861,8 +839,8 @@ void ExpertHelper::finish_upload() {
 }
 
 void ExpertHelper::release_upload() noexcept {
-    // The uploader's destructor joins its stream before the source's registration ends; HIP
-    // owners rebind their device for both.
+    // The uploader's destructor joins its stream, so the caller may then end the source's
+    // registration; HIP owners rebind their device for the join.
     impl_->uploader.reset();
 }
 
