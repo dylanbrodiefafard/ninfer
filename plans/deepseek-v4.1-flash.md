@@ -1440,9 +1440,10 @@ the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700
 - Eager C1 throughput, including a full-vocabulary D2H per position: prefill 1,516 tok/s over
   40,960 tokens in 4,096-column sub-chunks (346 tok/s at 512), decode 29–38 tok/s, and 25–27
   tok/s while sampling with p-less 1.5.
-- P3 (exact FP64 and ref_fp8 references of 2 of the 8 panels so far, 2,048 positions). Mean
-  KL(oracle || ·): envelope E 0.0477 (p99 0.709, top-1 0.944). NInfer prefill: 0.0325 (p99 0.561,
-  top-1 0.960); NInfer decode: 0.0288 (0.596, 0.963). Both pass.
+- P3 (8 x 1,024 positions, exact FP64 and ref_fp8 references). Mean KL(oracle || ·): envelope E
+  0.0343 (p99 0.546, top-1 0.952). NInfer prefill: 0.0245 (p99 0.459, top-1 0.966); NInfer
+  decode: 0.0230 (0.427, 0.966). Both pass. Teacher-forced NLL: oracle 1.180, ref_fp8 1.180,
+  NInfer prefill 1.191, NInfer decode 1.180 nats.
 - Long context (the first 3,072 tokens of the P4 panel, both profiles in FP64): E 0.176 (p99 2.42,
   top-1 0.877). NInfer prefill: 0.130 (1.67, 0.896); decode: 0.134 (1.94, 0.890). Both pass.
   Every route, the ref_fp8 profile included, moves away from the oracle by about 10x once the
