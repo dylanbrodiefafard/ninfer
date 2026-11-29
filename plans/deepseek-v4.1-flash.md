@@ -3,9 +3,12 @@
 This plan is temporary. It belongs to branch `deepseek-v4.1-flash` (from `qwen3.8-flash-next` at
 `da9536d67`) and covers a third NInfer identity, `deepseek-v4.1-flash/gsq-rco-coder`:
 DeepSeek-V4.1-Flash-1017 as ISTA-DASLab ships it in `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF`,
-on the RTX 5090 with one R9700 expert helper now and two later. When the identity registers, its
-stable content moves into `AGENTS.md`, the user documents and two new maintainer references
-(§1.3); this file is then removed.
+on the RTX 5090, brought up first with a pinned host tail and then with one R9700 expert helper
+and later two. When the identity registers, its stable content moves into `AGENTS.md`, the user
+documents and two new maintainer references (§1.3); this file is then removed.
+
+This revision answers two reviews of the first version (`f900db85d`) and records the user's
+decisions on them; §10 maps every finding to its resolution.
 
 Inputs, read in full and cited by tag:
 
@@ -21,47 +24,80 @@ Inputs, read in full and cited by tag:
   `model.safetensors.index.json` and file tree at revision
   `08c8657f02291e11b6f6b63e0e16014f8e748518`, the safetensors headers of its shards 44 to 46
   (HTTP Range reads), and the file list of `neuralll/DeepSeek-V4.1-Flash-1017-GSQ-RCO-DSPARK-GGUF`.
+- **[RC]** `out/sol/deepseek-v41/review-correctness.md` and **[RA]**
+  `out/sol/deepseek-v41/review-alternatives.md`: the two reviews of `f900db85d`.
 
-GB means 10^9 bytes and GiB 2^30 bytes. "C" is the number of concurrent decoding requests and
-"T" the number of token columns in one forward.
+GB means 10^9 bytes and GiB 2^30 bytes. "C" is the number of concurrent decoding requests, "T" the
+number of token columns in one forward, and "W" the number of columns per lane (K drafts plus one).
 
 ## 0. Outcome and key decisions
 
-1. **Identity.** `deepseek-v4.1-flash/gsq-rco-coder`, text only. It is converted bit-exactly from the
-   GGUF. Every GSQ/RCO-learned value is in the stored bits ([FMT] §4 items 20–21), so exact ingest
-   preserves the published quality by construction.
-2. **Helpers are required.** The 66.04 GB of routed experts cannot run from the 5090 and host RAM
-   alone on this shared host. The identity therefore requires one or two `--expert-helper-pci`
-   R9700s in a HIP-enabled build, and has no primary-only placement.
-3. **Formats.** Four GGUF codecs become registered NInfer formats: `GGML_IQ1_M`, `GGML_IQ2_XXS`,
-   `GGML_IQ2_XS` and `GGML_Q5_K`. Q8_0 maps exactly onto the existing `W8G32_F16S`. The Engram table
-   becomes an external IQ4_NL row file, as Flash-Next's n-gram table is. The DSpark companion adds
-   the OCP formats `MXFP8_E4M3` and `MXFP4_E2M1`.
-4. **Arithmetic.** Every GGUF-coded matrix runs as exact integer weights with int8 activations
-   quantized per 32 (A8). This is the activation profile llama.cpp evaluated, and the reference
-   itself quantizes activations per 32 ([MODEL] §3 item 22). The kernels are int8 `mma.sync` on
-   sm_120a and int8 dot4 or iu8 WMMA on gfx1201.
-5. **Prefill.** The recommended prefill is the exact full forward of all 40 layers. DeepSeek's
-   decoder bounded replay is approximate and stays a user decision (§4.3, D1).
-6. **Speculation.** DSpark is the speculation path. Its weights come from the base checkpoint's
-   shards 44–46, which hold only `mtp.*` (7.93 GB), and it runs exactly on the 5090. Until DSpark
-   works, the identity runs **without speculation**; there is no throwaway fallback drafter.
-7. **State.** Request state is small: 890 B/token of global KV plus 5.6 MB per lane. v1 therefore
-   keeps retention in VRAM and defers every RAM and SSD KV tier.
-8. **Expected speed** (model, §7; final two-helper layout with DSpark at the middle acceptance
-   case): about 233 tok/s at C1 and 672 at C12, against Flash-Next's 250 and 1000. Weighted by
-   decode time share this is about 0.90 of Flash-Next. The interim one-helper layout reaches about
-   196 tok/s at C1, about 0.72 weighted. Without speculation C1 drops to about 158 (final) and 140
-   (interim), so DSpark is required for the goal. The interim figures assume 3% of lookups on the
-   pinned host tail. With uniform routing they fall below 125 tok/s at every C, so stage S0b measures
-   routing skew on real prompts first (§7.2a).
-9. **Shared machinery.** The helper, residency and paged-row-store code that DeepSeek shares with
-   Flash-Next moves out of the Flash-Next package into shared owners, and Flash-Next moves onto them
-   (§5.4). The Engine executor takes its frontend types from the target instance.
+1. **Identity.** `deepseek-v4.1-flash/gsq-rco-coder`, text only. Its weights are ingested
+   losslessly (value-exact) from the GGUF: the records are re-laid out and IQ1_M's scale is
+   extracted, but every decoded weight equals the GGUF's. Every GSQ/RCO-learned value is in the
+   stored bits ([FMT] §4 items 20–21), so lossless ingest preserves the published weights.
+2. **Measurement first.** Stage M0 (§8.1) measures the inputs that decide the speed case before
+   any production kernel is written: DSpark acceptance, routing skew and verify-column route
+   correlation from llama.cpp dumps (llama.cpp is a development and measurement tool only), the
+   fixed per-layer cost calibrated against Flash-Next,
+   prototype IQ and Q5_K kernels on both GPUs, and a p-less re-baseline of Flash-Next at C4 and
+   C8. Its exit criteria (§8.1) decide whether S1–S5 start.
+3. **Bring-up without a helper.** The first token stream runs on the 5090 alone with a static
+   placement: the hottest 24.7 GB of experts in 5090 fixed slots and the other 41.3 GB in a
+   pinned host tail. That is about 30–50 tok/s at C1 (§7.4), enough for the model gate, a CLI
+   stream and helper-off Engine, sanitizer and ASan runs, and it doubles as the second measurement
+   vehicle: it re-measures routing, acceptance and fixed cost on NInfer's own traffic (§8.1).
+   Helper rounds with the one R9700 follow (S7c). Whether a
+   helper-less start stays a supported product mode at registration is user decision D9.
+4. **Formats.** Four GGUF codecs become registered NInfer formats: `GGML_IQ1_M`, `GGML_IQ2_XXS`,
+   `GGML_IQ2_XS` and `GGML_Q5_K`. Q8_0 maps losslessly onto the existing `W8G32_F16S`. The Engram
+   table becomes an external IQ4_NL row file, as Flash-Next's n-gram table is. The DSpark
+   drafter's formats are decided by M0 (§3.2): the OCP formats `MXFP8_E4M3` and `MXFP4_E2M1` for
+   exact drafter ingest, or the registered `E2M1G16_E4M3FN` and `FP8_E4M3FN_ROW_BF16S`.
+5. **Arithmetic.** Every GGUF-coded matrix runs as exact integer weights with int8 activations
+   quantized per 32 (A8). A8 is NInfer's chosen implementation profile, qualified against the
+   exact oracle (§6). It is not known to be the profile of the published scores: the ISTA card
+   does not say which engine produced them (it gives llama.cpp run instructions and names Strata
+   as optimized together with the builds), llama.cpp itself mixes profiles (batched IQ1_M through
+   dequantize plus FP16 cuBLAS, CPU-resident experts against Q8_K activations), and [REF]
+   quantizes activations to FP8 E4M3 per 32 ([RC] H2).
+6. **Prefill (D1, decided).** v1 runs the full forward of all 40 layers: it is the faithful
+   forward of the reference model, while bounded replay is an approximation whose quality on this
+   pruned 2-bit build is unmeasured. Decoder bounded replay is revisited later as an opt-in mode,
+   qualified against the full forward on coding prompts; if it holds, it may become the default
+   for about 2× prefill throughput (§4.3).
+7. **Speculation.** DSpark is the speculation path. Its proposal law at each hop is the softmax at
+   the calibrated draft temperature over the 16 top candidates of its logits, recorded exactly in
+   the accept Op's selector layout, so block verification keeps the target distribution (§3.3).
+   Its weights come from the base checkpoint's shards 44–46 (7.93 GB of `mtp.*`). Its VRAM is a
+   budget against expert slots, not a fixed artifact: M0 ranks exact ingest, a pruned expert set,
+   registered formats and the Lucebox draft by acceptance per GB (§3.2). Until DSpark works, the
+   identity runs without speculation; there is no throwaway fallback drafter.
+8. **State.** Request state is small: 890 B/token of global KV plus 5.6 MB per lane. v1 keeps
+   retention in VRAM and defers every RAM and SSD KV tier. The identity's default context is
+   131,072 tokens, so `auto` capacity at C12 is 1,572,864 tokens (1.40 GB) and holds every
+   active completion reservation (§4.2).
+9. **Expected speed** (model, §7; final two-helper layout with time-balanced helpers, DSpark at
+   per-hop acceptance 0.70, +25 µs fixed cost per layer, against one provisional p-less Flash-Next
+   curve): about 219 tok/s at C1 and 737 at C12, **0.81** of Flash-Next weighted by decode time
+   share, in a range of **0.58 to 1.07** over acceptance 0.55–0.80 and fixed cost 0–65 µs per layer.
+   The interim one-helper layout is about 175 tok/s at C1 and 0.62 weighted. Without speculation
+   C1 is about 134–138 tok/s, so DSpark is required for the goal. The first version's 0.90 rested
+   on a fixed cost below Flash-Next's measured one, a lane-split policy Flash-Next does not use and
+   a mixed baseline; M0 replaces the central inputs with measurements.
+10. **Shared machinery.** Four pieces that DeepSeek shares with Flash-Next move out of the
+    Flash-Next and Qwen3.6 packages into shared owners, with their current users moved onto them:
+    the core paged row store, the executor frontend types, the expert-offload runtime and the
+    speculative policy and calibration (§5.4). The Engine executor takes its frontend types from
+    the target instance.
 
 ## 1. Contract changes
 
 ### 1.1 `AGENTS.md` product contract
+
+The text below assumes D9 keeps the helper requirement; if D9 accepts a helper-less mode, "requires
+one or two" becomes "may use one or two" and the placement sentence admits a static 5090-plus-tail
+placement.
 
 Replace the second sentence of the first paragraph ("Flash-Next alone may use one optional
 startup-selected gfx1201 expert-compute helper, ...") and the sentence "Two identities are
@@ -75,33 +111,43 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 
 > The third is `deepseek-v4.1-flash/gsq-rco-coder`, text only: DeepSeek-V4.1-Flash-1017 as
 > ISTA-DASLab's GSQ-RCO Coder GGUF quantized and pruned it (192 of 384 routed experts per layer),
-> converted bit-exactly, with GGUF IQ1_M, IQ2_XXS and IQ2_XS routed experts and Q5_K, Q8_0, BF16 and
-> FP32 dense tensors. It requires one or two `--expert-helper-pci` gfx1201 helpers in a HIP-enabled
-> build and its external IQ4_NL Engram table (`--ngram-table`), of which opt-in
-> `--ngram-ram-capacity` keeps a startup-loaded, priority-ranked subset of rows in unlocked host
-> RAM (default off). Each routed record has exactly one durable copy, in a primary fixed slot, a
-> helper bank slot or, when the banks cannot hold every record, a startup-pinned host tail;
-> `--expert-residency` behaves as for Flash-Next. The primary retains embedding, hyper-connection
-> mixing, attention, Engram injection, routing, shared experts, the head, drafting and all request
-> state; a helper returns its FP32 partial rounded to BF16, which the primary adds to its unrounded
-> local partial in FP32. Request state has model-defined formats: FP8 sliding-window rings and
-> compressor, Engram and drafter histories in per-lane slots, and FP4 compressed-KV and index-key
-> rows in its paged pool, sized by `--kv-capacity`; `--kv-dtype` is rejected. Prefill runs the exact
-> forward of all 40 layers in sub-chunks of at most 4,096 tokens and is interrupted only at
-> 16,384-token super-chunk boundaries. It serves one to twelve requests under the same Engine
-> scheduling, retains idle lanes in VRAM for exact-prefix reuse at the current frontier, and
-> supports disposable turns; it has no RAM or SSD continuation tier, idle-timeout eviction, live
-> suspension or context checkpoint, and reserves output KV to completion. Its optional DSpark
-> companion, converted from the base checkpoint's `mtp.*` tensors (MXFP8 matrices, MXFP4 experts,
-> BF16 Markov and confidence heads), enables chain-only K1–5 speculation with lossless verification
-> under the running placement's measured per-batch table; without it the identity runs without
-> speculation. Reasoning effort is the model's numeric budget (`low` 50, `high` 75, `max` 100;
-> `none` disables thinking). It rejects Vision, JSON-schema and grammar constraints, DFlash2, MTP,
+> ingested losslessly, with GGUF IQ1_M, IQ2_XXS and IQ2_XS routed experts and Q5_K, Q8_0, BF16 and
+> FP32 dense tensors, which run with int8 activations quantized per 32. It requires one or two
+> `--expert-helper-pci` gfx1201 helpers in a HIP-enabled build and its external IQ4_NL Engram table
+> (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the table's
+> highest-ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a
+> primary fixed slot, a helper bank slot or, when the banks cannot hold every record, a
+> startup-pinned host tail; the startup placement balances the sides' busy times, and
+> `--expert-residency` behaves as for Flash-Next. Mirrors are primary copies of helper-owned
+> records, and a mirrored route runs on the side a startup-fixed per-shape-class and per-helper
+> table selects. The primary retains embedding, hyper-connection mixing, attention, Engram
+> injection, routing, shared experts, the head, drafting and all request state; a helper returns
+> its FP32 partial rounded to BF16, which the primary adds to its unrounded local partial in FP32.
+> Request state has model-defined formats: FP8 sliding-window rings and compressor, Engram and
+> drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
+> sized by `--kv-capacity` (`auto` reserves `max_concurrency × max_context`, with a default context
+> of 131,072); `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
+> sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
+> boundaries. It serves one to twelve requests under the same Engine scheduling, retains idle
+> lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
+> has no RAM or SSD continuation tier, idle-timeout eviction, live suspension or context
+> checkpoint, and reserves output KV to completion. Its optional DSpark companion, converted from
+> the base checkpoint's `mtp.*` tensors, enables chain-only K1–5 speculation with block
+> verification of its recorded 16-candidate proposal law under the running placement's measured
+> per-batch table; without it the identity runs without speculation. Reasoning effort is the
+> model's numeric budget (`low` and `medium` 50, the default; `high` 75; `max` 100; `none`
+> disables thinking). Reasoning-token budgets apply, but cycle escape and framing repair do not
+> exist for this identity. It rejects Vision, JSON-schema and grammar constraints, DFlash2, MTP,
 > sparse or Sage attention and context-checkpoint options.
 
 In "The workload is one NVIDIA primary, at most that one startup-selected helper, ...", replace
 "at most that one startup-selected helper" with "at most the startup-selected helpers (one for
-Flash-Next, one or two for DeepSeek-V4.1-Flash)".
+Flash-Next, one or two for DeepSeek-V4.1-Flash)". In the reasoning-budget sentence ("Capped
+requests preserve analysis and disable clean retries, while cycle escape and framing repair remain
+active"), add "for the Qwen3.6-frontend identities" after "remain active".
+
+The DSpark format clause is added when M0 settles §3.2: "(MXFP8 matrices, MXFP4 experts, BF16
+Markov and confidence heads)" for exact ingest, or the registered formats otherwise.
 
 ### 1.2 Ownership table
 
@@ -109,7 +155,7 @@ Add a row:
 
 | Module | Owns | Must not own |
 |---|---|---|
-| `src/targets/deepseek_v4_1_flash` | the DeepSeek-V4.1-Flash identity, binder and `LoadedModel`; its frontend (byte-level BPE tokenizer with the `joyai-llm` pre-tokenizer, the `encoding.py` chat format, reasoning effort, DSML tool-call and reasoning output semantics); its Program (Forward, State, the compressed and indexed attention schedule with source/consumer layer roles, hyper-connection mixing, Engram reader and row feeder, placement inputs and helper round shapes, DSpark); and its `EngineProgram` | Qwen3.6 frontend or family Program types, the Engine scheduler, KV-tier machinery it does not run; Ops remain in `src/ops` |
+| `src/targets/deepseek_v4_1_flash` | the DeepSeek-V4.1-Flash identity, binder and `LoadedModel`; its frontend (byte-level BPE tokenizer with the `joyai-llm` pre-tokenizer, the `encoding.py` chat format, reasoning effort, DSML tool-call and reasoning output semantics); its Program (Forward, State, the compressed and indexed attention schedule with source/consumer layer roles, hyper-connection mixing, Engram reader and row feeder, placement inputs and helper round shapes, DSpark); and its `EngineProgram` | Qwen3.6 frontend or family Program types, the Engine scheduler, KV-tier machinery it does not run, speculative policy or calibration machinery; Ops remain in `src/ops` |
 
 Change these rows:
 
@@ -117,45 +163,50 @@ Change these rows:
   row cache and RAM tier, with no row codec)" to *Owns*.
 - New row `src/runtime/expert_offload`. *Owns*: the target-neutral expert-offload runtime, that is
   the helper set and its lifecycle, round submission and join, bank, slot and side directories,
-  adaptive residency movement and its policy, mirrors and flex refill, parameterized by per-layer
-  record byte classes and expert counts. *Must not own*: model mathematics, record codecs, routing
-  formulas, or a scheduler of its own.
+  adaptive residency movement and its policy, primary mirrors and flex refill, parameterized by
+  per-layer record byte classes, expert counts and a target-supplied record value. *Must not own*:
+  model mathematics, record codecs, routing formulas, a scheduler of its own, or Flash-Next's F3
+  tail weighting, flex value and KV-extent lending, which stay Flash-Next parameters and code.
+- New row `src/runtime/speculation`. *Owns*: the target-neutral speculative width policy (the
+  measured per-batch K table, request-local step-down), the p-less proposal calibration, and the
+  chain-commit helpers. *Must not own*: drafter mathematics or target state.
 - `src/runtime`: add "the ConcurrentExecutor's frontend, prepared-prompt and output-session types,
   taken from the target instance" to *Owns*.
 - `src/targets/qwen3_8_flash_next`: replace "expert residency, optional helper placement/round
   scheduling, n-gram reader" with "its expert placement inputs and helper round shapes over
   `src/runtime/expert_offload`, its n-gram row codec over the core row store".
+- `src/targets/qwen3_6`: its p-less draft calibration moves to `src/runtime/speculation`.
 
 ### 1.3 Documents that change
 
 | Document | Change |
 |---|---|
-| `README.md`, executable `--help` | the third identity, its artifact and companion sources, the required helpers and the Engram table |
+| `README.md`, executable `--help` | the third identity, its artifact and companion sources, the helpers and the Engram table |
 | `docs/README.md` | links to the two new maintainer references |
-| `docs/cli.md` | per-identity option tables (§1.4); repeatable `--expert-helper-pci`; `--spec dspark`; the identity's `--reasoning-effort` values |
-| `docs/serving.md` | identity-dependent rejections (`response_format` with a JSON schema, `grammar`, images), `reasoning_effort` values `none`/`low`/`high`/`max`, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
+| `docs/cli.md` | per-identity option tables (§1.4); repeatable `--expert-helper-pci`; `--spec dspark`; the identity's `--reasoning-effort` values and default |
+| `docs/serving.md` | identity-dependent rejections (`response_format` with a JSON schema, `grammar`, images), `reasoning_effort` values `none`/`low`/`medium`/`high`/`max` with `medium` mapped to 50, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
 | `docs/performance.md` | the methodology and results once S11 measures them |
-| `docs/maintainer/concurrent-inference-architecture.md` | frontend types taken from the instance; DSpark chain rounds; lanes with model-defined state |
-| `docs/maintainer/paged-kv-cache.md` | the DeepSeek pool planes, per-lane fixed slots and verify transactions (§4.2) |
-| `docs/maintainer/tensor-formats.md` | admission of `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `GGML_Q5_K`, `MXFP8_E4M3` and `MXFP4_E2M1` (§11 admission record); §10's exclusion of GGUF I- and K-quants narrows to "other GGUF types" |
-| `docs/maintainer/storage-layouts.md` | the IQ routed-expert record layout and the Q5_K dense layout |
-| new `docs/maintainer/deepseek-v4.1-flash-model.md` | the model mathematics, dimensions and state semantics (from [MODEL], with derived verify and chunk semantics) |
+| `docs/maintainer/concurrent-inference-architecture.md` | frontend types taken from the instance; DSpark chain rounds; lanes with model-defined state; the shared speculative policy owner |
+| `docs/maintainer/paged-kv-cache.md` | the DeepSeek pool planes, per-lane fixed slots and verify and prefill transactions (§4.2) |
+| `docs/maintainer/tensor-formats.md` | admission of `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `GGML_Q5_K` and, if M0 selects them, `MXFP8_E4M3` and `MXFP4_E2M1` (§11 admission record). In §10, the GGUF line narrows to "other GGUF types", the affine line excepts `GGML_Q5_K`'s min term, and the "other FP8, FP4, microscaling, or shared-exponent" line names any admitted MX format |
+| `docs/maintainer/storage-layouts.md` | the IQ routed-expert record layout, one contract for both devices, and the Q5_K dense layout |
+| new `docs/maintainer/deepseek-v4.1-flash-model.md` | the model mathematics, dimensions and state semantics (from [MODEL], with derived verify, prefill and chunk semantics) |
 | new `docs/maintainer/deepseek-v4.1-flash-artifact.md` | inventory, storage profiles, conversion, Engram tier file, DSpark companion, binding |
-| `docs/maintainer/qwen3.8-flash-next-expert-helper.md`, `-adaptive-residency.md` | the moved owners (`src/runtime/expert_offload`, the core row store) |
+| `docs/maintainer/qwen3.8-flash-next-expert-helper.md`, `-adaptive-residency.md` | the moved owners (`src/runtime/expert_offload`, the core row store, `src/runtime/speculation`) |
 | `include/ninfer/types.h` | `EngineOptions::expert_helper_pci` becomes a list of at most two addresses; the speculative backend enumeration gains `dspark` |
 
 ### 1.4 CLI and server options for the identity
 
 | Accepted | Notes |
 |---|---|
-| `--expert-helper-pci ADDR` (repeat once for a second helper) | required; at most two; distinct full PCI addresses |
+| `--expert-helper-pci ADDR` (repeat once for a second helper) | at most two; distinct full PCI addresses; required unless D9 accepts the helper-less mode |
 | `--expert-residency static\|adaptive` and its tuning options | as for Flash-Next, over the shared offload runtime |
 | `--ngram-table PATH` | required; the identity's Engram tier file, validated by its header |
-| `--ngram-ram-capacity BYTES` | opt-in RAM tier |
-| `--kv-capacity`, `--max-context` (at most 1,048,576), `--max-concurrency 1..12`, `--prefill-chunk` (at most 4,096) | the recommended serve configuration is a shared pool of 1,048,576 tokens, 0.93 GB |
+| `--ngram-ram-capacity BYTES` | default 4 GiB (D5); 0 disables |
+| `--kv-capacity`, `--max-context` (default 131,072, at most 1,048,576), `--max-concurrency 1..12`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context: 1,572,864 tokens (1.40 GB) at C12 |
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
-| `--reasoning-effort none\|low\|high\|max`, `--no-thinking`, `--thinking-token-budget` | `medium` and `xhigh` are rejected with `reasoning_effort_not_supported` |
+| `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is rejected with `reasoning_effort_not_supported` |
 | `--speculation-log`, `--expert-route-profile` | telemetry, unchanged |
 
 Rejected with a typed startup error that names the identity: `--kv-dtype`, `--vision`,
@@ -174,45 +225,51 @@ contract change (it brings the image span's `bias_vl` routing and Engram DEAD ru
 
 ### 2.1 Format admission
 
-`docs/maintainer/tensor-formats.md` §10 currently excludes GGUF I- and K-quants. The §11 admission
-trigger is met: the selected checkpoint's quality exists only in these exact codes, there is no
+`docs/maintainer/tensor-formats.md` §10 currently excludes GGUF I- and K-quants, affine
+quantization with zero points, and other microscaling formats. The §11 admission trigger is met for
+the GGUF codecs: the selected checkpoint's quality exists only in these exact codes, there is no
 lossless mapping onto a registered format (Q5_K is affine, and the IQ codes are E8-lattice
-codebooks), and requantization would discard the GSQ/RCO result.
+codebooks), and requantization would discard the GSQ/RCO result. The admission record amends all
+three exclusion lines (§1.3).
 
-| GGUF type | NInfer format | Roles | Reconstruction oracle ([FMT] §2) |
+| GGUF type | NInfer format | Roles | Normative value ([FMT] §2) |
 |---|---|---|---|
-| IQ1_M (29) | new `GGML_IQ1_M` | routed gate/up in 16 layers, down in 28 | `w = d·(2s+1)·(grid+δ)`, with d the FP16 scattered over `scales`, a 3-bit s per 16, δ = ±0.125; exactly `(d·(2s+1)/8)·q8`, q8 ∈ {±1, ±7, ±9} |
-| IQ2_XXS (16) | new `GGML_IQ2_XXS` | gate/up in 17, down in 8 | `w = d·(2·ls+1)/8·(±grid)`, grid bytes {8, 25, 43}, even-parity 7-bit signs |
-| IQ2_XS (17) | new `GGML_IQ2_XS` | gate/up in 7, down in 4 | 9-bit grid index, a 4-bit scale per 16 |
-| Q5_K (13) | new `GGML_Q5_K` | `attn_q_b`, `attn_output_a/b`, shared experts, `engram_kv`, `token_embd`, `output` | `w = d·sc·q − dmin·m`, q ∈ [0, 31], 6-bit sc and m per 32 |
-| Q8_0 (8) | existing `W8G32_F16S` | `attn_q_a`, `attn_kv` | `w = d·q`; the converter proves that no code is −128 and that every scale is a valid W8G32 scale, and fails otherwise |
+| IQ1_M (29) | new `GGML_IQ1_M` | routed gate/up in 16 layers, down in 28 | `w = d·(2s+1)·(grid+δ)`, with d the FP16 scattered over `scales`, a 3-bit s per 16, δ = ±0.125; exactly `(d·(2s+1)/8)·q8`, q8 ∈ {±1, ±7, ±9}; exact in FP32 |
+| IQ2_XXS (16) | new `GGML_IQ2_XXS` | gate/up in 17, down in 8 | `w = d·(2·ls+1)/8·(±grid)`, grid bytes {8, 25, 43}, even-parity 7-bit signs; exact in FP32 |
+| IQ2_XS (17) | new `GGML_IQ2_XS` | gate/up in 7, down in 4 | 9-bit grid index, a 4-bit scale per 16; exact in FP32 |
+| Q5_K (13) | new `GGML_Q5_K` | `attn_q_b`, `attn_output_a/b`, shared experts, `engram_kv`, `token_embd`, `output` | the correctly rounded FP32 value of `(d·sc)·q − (dmin·m)`, q ∈ [0, 31], 6-bit sc and m per 32, as ggml and gguf-py compute it |
+| Q8_0 (8) | existing `W8G32_F16S` | `attn_q_a`, `attn_kv` | `w = d·q`; canonicalized losslessly (below) |
 | BF16, F32 | `BF16`, `FP32` | router, compressor, indexer; norms, hyper-connection, sinks, biases, `engram_gate` | direct |
-| IQ4_NL (20) | not a `.ninfer` format: the target-owned `iq4nl_row` codec of the Engram tier file (§2.5), as `int8_row` is Flash-Next's | Engram table | `w = d·kvalues[nibble]` per 32 |
-| FP8 E4M3 with UE8M0 per 32×32 (DSpark) | new `MXFP8_E4M3` (one UE8M0 per 32 along K; the 32×32 block scale is replicated over its 32 rows) | DSpark dense matrices | `w = e4m3·2^(e−127)` |
-| FP4 E2M1 with UE8M0 per 32 (DSpark) | new `MXFP4_E2M1` | DSpark routed experts | `w = e2m1·2^(e−127)` |
+| IQ4_NL (20) | not a `.ninfer` format: the target-owned `iq4nl_row` codec of the Engram tier file (§2.5), as `int8_row` is Flash-Next's | Engram table | `w = d·kvalues[nibble]` per 32, kvalues ∈ [−127, 113] |
 
-The grids (`iq2xxs_grid`, `iq2xs_grid`, `iq1s_grid`, `ksigns`), the IQ1_M δ and `kvalues_iq4nl` are
-normative constants of these formats, copied into `tensor-formats.md` with the ggml revision they
-come from. Each format states its exact FP32 reconstruction: all products are exact in FP32 ([FMT]
-§2), and none of them is exact in BF16. The MX formats are the OCP Microscaling definitions, so
-sm_120a block-scaled MMA (`kind::mxf8f6f4`, UE8M0 scales) consumes them directly.
+The DSpark formats are in §3.2.
 
-DSpark experts in the existing `E2M1G16_E4M3FN` were rejected: they are exact only if each matrix's
-E8M0 exponents fit E4M3, which is unverified ([FMT] §8 item 7), and they cost 6% more bytes. DSpark
-dense matrices in BF16 were rejected: they are exact but cost twice the VRAM and draft bytes (1.13
-against 0.57 GB).
+- **Constants.** The grids (`iq2xxs_grid`, `iq2xs_grid`, `iq1s_grid`, `ksigns`), the IQ1_M δ and
+  `kvalues_iq4nl` are normative constants of these formats, copied into `tensor-formats.md` with
+  the ggml revision they come from.
+- **Exactness.** The IQ products are exact in FP32 ([FMT] §2), and none of the GGML values is exact
+  in BF16. The two Q5_K products are each exact in FP32, but their difference generally is not,
+  because d and dmin are independent FP16 values; the normative value is therefore the rounded
+  FP32 difference, which is what every consumer of the GGUF computes. The FP64 oracle evaluates
+  the same expression in FP64 and rounds once to FP32.
+- **Q8_0 canonicalization.** W8G32 forbids code −128, negative scales, −0 and NaN
+  (`tensor-formats.md` §5.2, §6.1). A group with a negative scale negates its codes and scale
+  together when no code is −128 (exact). A ±0 scale becomes +0 with zero codes. A code −128 with a
+  positive scale, or a negative scale with a −128 code, fails conversion.
+- **Non-finite scales** fail conversion in every codec, including IQ1_M's scattered d and Q5_K's d
+  and dmin.
 
 ### 2.2 Storage profiles
 
 | Tensor class | Format | Storage layout |
 |---|---|---|
-| Routed expert e of layer L | gate/up and down in the layer's codec pair (8 pairs, [FMT] §1.4) | one record per expert: the gate\|up plane, then the down plane, in lane-swizzled SoA chunks. The codes, signs and scales are separated into 16-byte-aligned streams, so the 66-, 74- and 56-byte GGUF blocks need no misaligned loads. The IQ1_M FP16 `d` is extracted from the `scales` nibbles, which removes it from those nibbles and keeps the record's byte count. Record bytes: 7,741,440 to 10,229,760 (mean 8,598,528). The chunk geometry is fixed by the S3 kernel and documented with the Op, as `moe_experts` documents F3 ([FN]) |
+| Routed expert e of layer L | gate/up and down in the layer's codec pair (8 pairs, [FMT] §1.4) | one record per expert: the gate\|up plane, then the down plane, in lane-swizzled SoA chunks. The codes, signs and scales are separated into 16-byte-aligned streams, so the 66-, 74- and 56-byte GGUF blocks need no misaligned loads. The IQ1_M FP16 `d` is extracted from the `scales` nibbles, which removes it from those nibbles and keeps the record's byte count. Record bytes: 7,741,440 to 10,229,760 (mean 8,598,528). The chunk geometry is one contract for the sm_120a and gfx1201 kernels, because residency moves records byte for byte between the devices; M0's prototypes on both devices choose it and `storage-layouts.md` records it before S1 writes records |
 | Dense Q5_K | `GGML_Q5_K` | row-major super-blocks (176 B, already 16-byte-aligned); `attn_output_a` as 8 group slices of [1024 rows × 4096 K] (the llama.cpp reshape, [FMT] §2.8 item 12) |
 | `attn_q_a`, `attn_kv` | `W8G32_F16S` | the existing W8 layout (separate code and scale planes) |
 | `token_embd` | `GGML_Q5_K` rows | row-major, read one row per token from mapped pinned host memory |
 | `output` (head) | `GGML_Q5_K` | row-major, VRAM |
 | Router, biases, hyper-connection, norms, sinks, compressor, indexer, `engram_gate` | `BF16` / `FP32` | direct |
-| Model constants | `I32`/`I64` tensors | `engram.token_map` [129280], multipliers [2, 4] I64, primes and offsets [48] I64, pad id, and `kept_experts` [40, 192] I32 as provenance |
+| Model constants | `I32`/`I64` tensors | `engram.token_map` [129280], multipliers [2, 4] I64, primes and offsets [48] I64, the Engram pad id 2, and `kept_experts` [40, 192] I32 as provenance |
 
 ### 2.3 Converter: `tools/convert/deepseek_v4_1_flash/`
 
@@ -240,32 +297,36 @@ against 0.57 GB).
 4. **Kept experts.** `kept_experts[L][j]` is the base expert of GGUF expert j in layer L. The JSON
    must have 40 sorted lists of 192 distinct ids in [0, 384). It is provenance only: the runtime does
    not read it, and it serves later per-expert requantization and route analysis.
-5. **Lossless re-layouts only**, as listed in §2.2. The conversion is offline; runtime repacking
-   stays forbidden.
-6. **Exactness proof.** Decode every value of every tensor from the `.ninfer` bytes and from the GGUF
-   bytes with the independent oracle decoder (§6.1), and require exact equality. This covers all 72
-   GB on the CPU in roughly an hour at 8 threads. Bit-exact codec agreement with gguf-py's numpy
-   dequantizers is tested on 10^5 random blocks per type, plus every block of 40 sampled tensors.
-7. **Output.** The artifact is about 72.1 GB, written to `ssdpool2nvme`. It is read once
-   sequentially at startup (§2.6).
+5. **Lossless re-layouts only**, as listed in §2.2, plus the Q8_0 canonicalization of §2.1. The
+   conversion is offline; runtime repacking stays forbidden.
+6. **Value-exactness proof.** Decode every value of every tensor from the `.ninfer` bytes and from
+   the GGUF bytes with the independent oracle decoder (§6.1), and require exact equality. The
+   `.ninfer` side of that decoder is written from the `storage-layouts.md` record contract and does
+   not import converter code. This covers all 72 GB on the CPU in roughly an hour at 8 threads.
+   Bit-exact codec agreement with gguf-py's numpy dequantizers is tested on 10^5 random blocks per
+   type, plus every block of 40 sampled tensors.
+7. **Output.** The artifact is about 72.1 GB, written to a configurable output path (§2.6). It is
+   read once sequentially at startup.
 
 ### 2.4 Tokenizer and chat encoding
 
 - **Tokenizer resources** come from the GGUF metadata, stored as owning frontend resources in the
   artifact:
   - 129,280 tokens, 127,741 merges and the token types;
-  - the specials: BOS 0, EOS 1, pad 2, `<｜User｜>` 128803, `<｜Assistant｜>` 128804, `<｜System｜>`
-    128799, `<｜latest_reminder｜>` 128828, `<think>` 128821, `</think>` 128822 and `｜DSML｜` 128825;
+  - the specials: BOS 0, EOS 1, the tokenizer pad id 1 ([FMT] §1.1 item 7), `<｜User｜>` 128803,
+    `<｜Assistant｜>` 128804, `<｜System｜>` 128799, `<｜latest_reminder｜>` 128828, `<think>` 128821,
+    `</think>` 128822 and `｜DSML｜` 128825;
   - the `joyai-llm` pre-tokenizer.
 
-  The pre-tokenizer regex is the one in the base `tokenizer.json` (6.4 MB, revision `08c8657f`).
-  llama.cpp's `llama-vocab.cpp` serves only as a cross-check. `add_bos` is false: the encoder
-  inserts BOS.
+  The tokenizer pad (1) and the Engram hash's `pad_token_id` (2, an artifact model constant, §2.2)
+  are separate values with separate owners. The pre-tokenizer regex is the one in the base
+  `tokenizer.json` (6.4 MB, revision `08c8657f`). llama.cpp's `llama-vocab.cpp` serves only as a
+  cross-check. `add_bos` is false: the encoder inserts BOS.
 - **Tokenizer oracle.** HF `tokenizers` on `tokenizer.json` must give exact id equality on a coding
   corpus. The corpus is the repository's source tree plus local agent transcripts, used locally
   only.
 - **Chat encoding.** A native C++ implementation of `encoding/encoding.py` is the normative format.
-  The GGUF's adapted Jinja template is not used. It covers:
+  It covers:
   - BOS, then `[<｜System｜>Reasoning Effort: {b} (range 1-100, the higher the value, the more thorough
     the reasoning)\n\n]{system}<｜User｜>{u}<｜Assistant｜>`;
   - `<think>` (thinking) or `</think>` (chat) to open the assistant turn, and EOS to end it;
@@ -276,10 +337,19 @@ against 0.57 GB).
   The product's `preserve_thinking` maps onto `drop_thinking`. The default (drop reasoning before
   the latest user turn unless tools are declared) is the encoder's own rule. The oracle is
   `encoding.py` itself, run on a fixture set of conversations; it must give exact token-id equality.
+- **The GGUF's Jinja template.** The card does not say which engine or template produced ISTA's
+  scores; its llama.cpp instructions would render the GGUF's Unsloth-adapted template. S0 renders the same fixtures through that template (with the
+  `jinja2` package, as llama.cpp's `--jinja` does) and through `encoding.py`, next to Q4. Any token
+  difference is reported to the user before S8 integration; `encoding.py` stays normative unless
+  the user decides otherwise.
+- **Reasoning effort.** The default is 50 (D2), the effort of the published Coder figures; `low`
+  and `medium` render 50, `high` 75 and `max` 100 ([MODEL] §9 item 48). `medium` is mapped rather
+  than rejected because it is the most common client default.
 - **Output semantics.** Reasoning runs between `<think>` and `</think>`. DSML tool calls become the
   existing `OutputDelta` tool-call values, so the serving schemas stay unchanged. EOS ends the turn.
-  A reasoning-budget cap emits 128822. Cycle escape and framing repair of the Qwen frontend are
-  deferred: they depend on Qwen's template recovery and have no DeepSeek design yet.
+  A reasoning-budget cap emits 128822. Cycle escape and framing repair of the Qwen frontend do not
+  exist for this identity: they depend on Qwen's template recovery, and the contract text says so
+  (§1.1).
 - **BPE engine.** The merge engine is shared with `qwen3_6` only if the merge loop is identical: it
   moves to a frontend-neutral owner in the same change. The DeepSeek pre-tokenizer and specials
   stay target-owned.
@@ -294,41 +364,45 @@ against 0.57 GB).
       384,006,168};
     - the 48 heads with their primes and offsets;
     - the SHA-256 of the `.ninfer` Engram constants, which binds the pair;
-    - the source shard name, size and SHA-256.
+    - the source shard name, size and SHA-256;
+    - the hot-row section's row count, the corpus it was ranked from and its SHA-256.
   - Then 27,429,388 pages: row r lives in page ⌊r/28⌋ at offset 144·(r mod 28). No row crosses a
     page, so each miss costs one page read.
-  - A priority section of one byte per row (768 MB) at the end.
-  - Total 113.1 GB.
-- **Converter.** It streams shard 6 sequentially and re-reads the result for an exhaustive
-  byte-equality check of every row.
-- **Priority.** v1 fills the priority byte from the row's magnitude, the quantized log2 of the sum
-  of its 8 FP16 block scales. Flash-Next's ranked tier uses the same kind of proxy. A corpus-count
-  priority replaces it in S11. Row ids depend only on token ids ([MODEL] §6 item 32), so a CPU pass
-  over local coding traffic can count real row popularity without running the model.
-- **RAM tier.** `--ngram-ram-capacity` loads the highest-priority rows by streaming the whole file
-  once at startup. That takes about 17 s on the SN850X and overlaps the expert upload, which reads
-  from the other disk. A row-sorted file would need a 3 GB index, so the stream is the better
-  trade. The capacity is split by module, with module 0 (layer 1) ranked first, because its rows
-  have one layer of slack and module 1's have 13 ([FMT] §5.3 item 30).
+  - Then the **hot-row section**: the 16 GiB of highest-ranked rows in rank order, each stored as
+    its 144 B row and its 4 B row id (about 116 M rows). A RAM tier of capacity N loads the
+    section's first N bytes sequentially, so startup reads only what the tier holds.
+  - Total about 130.3 GB (113.1 GB of pages plus 17.2 GB of hot rows).
+- **Ranking from corpus counts.** Row ids depend only on token ids ([MODEL] §6 item 32), so a CPU
+  pass over local coding traffic (the tokenizer and the S0 hash over the agent transcripts and the
+  repository's sources) counts real row popularity without running the model. The hot-row section
+  is built from those counts at the file's first write, with module 0 (layer 1) rows ranked ahead
+  of module 1 rows of equal count, because module 0's rows have one layer of slack and module 1's
+  have 13 ([FMT] §5.3 item 30). The same pass reports the hit-rate curve against capacity (Q7).
+  The scale-magnitude proxy of the first version is dropped: it has no evidence for IQ4_NL rows.
+- **Converter.** It streams shard 6 sequentially, writes pages and the hot-row section, and re-reads
+  the result for an exhaustive byte-equality check of every row and every hot-row copy.
+- **RAM tier.** `--ngram-ram-capacity` defaults to 4 GiB (D5), as Flash-Next's n-gram tier does.
+  S11 measures the hit rate and round time at 4 GiB against a 16 GiB tier once, and a larger
+  default is proposed only if the speedup is big.
 - **Reader.** The page reader, I/O pool, set-associative row cache and RAM tier move to the core
   row store (§5.4). The IQ4_NL decode and the hash are DeepSeek-owned.
 
-### 2.6 File placement
+### 2.6 File placement (D3, decided)
 
-The downloaded and verified GGUF (shards 1–5 72.13 GB, the Engram file 110.60 GB, mmproj 0.97 GB)
-is moving to `/home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf/` on the SN850X boot disk.
-Every tool in this plan reads the GGUF from that path. The SN850X had 336 GB free before the move,
-so about 152 GB remain after it.
-
-- **The tier file (113.1 GB) must live on the SN850X.** The Engram reads are random 4 KiB pages
-  (794K pages/s at 64 threads, [FN] plan "N-gram read budget"). The file goes to
-  `/home/battlefront/ai/deepseek-v4.1-flash-engram/` and leaves about 39 GB free.
-- **The artifact (72.1 GB) goes to `ssdpool2nvme`** (620 GB free). It is read sequentially once per
-  startup, which that pool serves at 5.9–6.7 GB/s with concurrent reads.
-- **Disk space.** After the tier file's exhaustive check, GGUF shard 6 (110.6 GB) is needed only by
-  the reference (§6.1) and llama.cpp (P6). Keeping it on the SN850X leaves the disk 98% full. Moving
-  it to `ssdpool2nvme` and pointing the shard-6 link there frees that space with no runtime effect
-  (D3).
+- **On the SN850X boot disk:** the verified GGUF (shards 1–5 72.13 GB, the Engram shard 110.60 GB,
+  mmproj 0.97 GB) at `/home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf/`, and the tier
+  file (130.3 GB) at `/home/battlefront/ai/deepseek-v4.1-flash-engram/`. The tier file must live on
+  the SN850X: Engram reads are random 4 KiB pages (794K pages/s at 64 threads, [FN] plan "N-gram
+  read budget"). The GGUF stays complete there, because the reference (§6.1) and llama.cpp (M0, P6)
+  read it.
+- **Disk space.** About 152 GB was free after the GGUF move. The user may free about 414 GB (the
+  BF16 checkpoint and an old GGUF), which gives about 566 GB before the tier file and about 436 GB
+  after it.
+- **The converted artifact (72.1 GB, about 80 GB with the DSpark companion)** goes to a configurable
+  path. The default is `/home/battlefront/ai/deepseek-v4.1-flash-ninfer/` on the SN850X if at least
+  100 GB stay free after it, otherwise `ssdpool2nvme`. On the SN850X its startup read shares the
+  disk with the tier's hot-row load; with a 4 GiB tier that adds under a second.
+- **The base checkpoint's shards 44–46 and its small files** (§3.1) go to `ssdpool2nvme`.
 
 ## 3. DSpark drafter
 
@@ -347,7 +421,7 @@ which hold nothing else ([HF]):
 | **Total** | **7,933,129,808** | 2,401 | |
 
 The download also needs `config.json`, `tokenizer.json`, `tokenizer_config.json`, `encoding/` and
-`inference/` from the same revision, a few MB in all. All of it goes to `ssdpool2nvme`.
+`inference/` from the same revision, a few MB in all. All of it goes to `ssdpool2nvme`, in M0.
 
 The tensor payload is 7,932,874,632 B ([HF] headers):
 
@@ -361,62 +435,87 @@ The tensor payload is 7,932,874,632 B ([HF] headers):
 | Stage 0 only: `main_proj` [5120, 15360] F8 with 32×32 E8M0; `main_norm` | | 78.7 MB |
 | Stage 2 only: `markov_head.embed` and `.head` [129280, 256] BF16; `confidence_head.proj` [1, 5376] BF16; `norm` | | 132.4 MB |
 
-### 3.2 Precision and placement
+### 3.2 The drafter as a VRAM budget
 
-- **Formats.** FP8 matrices become `MXFP8_E4M3`. Experts become `MXFP4_E2M1`. The Markov,
-  confidence, router and norm tensors stay BF16, and the hyper-connection tensors and sinks stay
-  FP32. All of it is exact. The append converter `tools/convert/deepseek_v4_1_flash/append_dspark.py`
-  adds a `dspark/` namespace to the artifact, following the 27B and Flash-Next companion
-  convention. A partial companion is rejected.
+Block verification keeps the output exactly the target distribution for any recorded proposal law,
+so exact ingest of `mtp.*` protects only acceptance. The drafter's 7.93 GB displaces about 920 hot
+expert slots on the 5090, and each 5 points of 5090 lookup share is worth about 6 points of
+weighted speed ([RA] §4.3). Its form is therefore chosen by acceptance per GB, measured in M0:
+
+| Candidate | 5090 bytes | Formats | Notes |
+|---|---|---|---|
+| Exact ingest | 7.93 GB | new `MXFP8_E4M3` (one UE8M0 per 32 along K; the 32×32 block scale replicated over its 32 rows) and `MXFP4_E2M1` (UE8M0 per 32) | `w = e4m3·2^(e−127)` and `w = e2m1·2^(e−127)`; sm_120a block-scaled MMA (`kind::mxf8f6f4`) consumes them directly; two admissions and two kernel families |
+| Registered formats | about 8.4 GB | `E2M1G16_E4M3FN` experts (exact where a matrix's E8M0 span fits E4M3, clamped otherwise) and `FP8_E4M3FN_ROW_BF16S` dense (requantized per row) | no new admission; the span check is a CPU scan of the three shards |
+| Pruned experts | about 4.3 GB | either of the above | keep only the drafter experts that coding drafts route to (about 64 of 128 per stage) with the router masked, as ISTA pruned the target; the route counts come from M0's numpy drafter |
+| `Lucebox-DSpark-draft-Q2K-Q4K` | 4.93 GB | its GGUF K-quants, through the §2.1 codecs where they match | third-party lossy re-quantization with renamed tensors; measured, not assumed |
+
+The decision rule: take the candidate with the highest modeled weighted speed (§7) at its measured
+acceptance, with ties going to registered formats. The choice is recorded as D4. The Markov,
+confidence, router and norm tensors stay BF16 and the hyper-connection tensors and sinks stay FP32
+in every candidate. The append converter `tools/convert/deepseek_v4_1_flash/append_dspark.py` adds a
+`dspark/` namespace to the artifact, following the 27B and Flash-Next companion convention. A
+partial companion is rejected.
+
 - **Shared tensors.** The drafter shares the target's embedding (Q5_K rows) and head (Q5_K) as
   [MODEL] §8 specifies. It reads the GGUF head, not the base FP32 head. That is the head the target
   verifies with, and the difference only moves acceptance.
-- **Placement.** All of DSpark sits on the 5090, 7.93 GB in VRAM, so drafting needs no helper
-  exchange.
-  - In the interim layout this displaces 7.9 GB of backbone experts to the pinned host tail (§4.5).
-  - In the final layout the cards have slack and it costs only primary-hot expert slots.
-  - The alternative, the third-party `Lucebox-DSpark-draft-Q2K-Q4K` GGUF (4.93 GB), was rejected
-    for v1: it is a lossy re-quantization without published acceptance evidence, with renamed
-    tensors. It is the candidate if the interim measurement shows DSpark's VRAM costing more than it
-    gains (D4).
+- **Placement.** All of DSpark sits on the 5090, so drafting needs no helper exchange. In the
+  interim layout it displaces backbone experts to the pinned host tail (§4.5); in the final layout
+  it costs primary-hot expert slots.
 - **Constants**, checked against `inference/model.py` and `config.json` at conversion:
   - block size 5 and noise token 128799;
   - target layers 37–39 (mean over the 4 copies of their inputs);
   - Markov rank 256, 128 experts top-3, θ 10000 without YaRN, SWA window 128;
   - the route scale 1.5, which is inferred from the shared `ModelArgs` and must be confirmed from
-    [REF] code before S9 (open question Q5).
+    [REF] code before M0's acceptance run (open question Q5).
 
 ### 3.3 Draft and verify semantics
 
-[MODEL] §8 items 41–43 govern the draft and verify semantics.
+[MODEL] §8 items 41–43 govern the drafter's mathematics; the proposal law and the verification rule
+are NInfer's, chosen to fit the existing accept Op exactly.
 
 - **Draft block.** It is one parallel forward of three V4.1 blocks over [x_{t+1}, noise×4].
   - Each stage's attention covers its 128-row ring of projected target features plus all 5 block
     positions, bidirectionally within the block.
-  - A sequential five-step sampler adds the Markov bias `B_i = W2·W1[y_i]` to `U_i = W_head·norm(h_i)`
-    and records the proposal distribution q_i.
+  - A sequential five-step sampler forms the hop logits `z_i = U_i + B_i` in FP32, with
+    `U_i = W_head·norm(h_i)` and the Markov bias `B_i = W2·W1[y_i]` of the previous hop's token.
   - The confidence logit `c_i` is computed and logged.
-- **Verification** is the existing `speculative_accept_greedy_drafts` Op: Leviathan acceptance
-  min(1, p/q) with the p-less target distribution, a residual draw on rejection and one bonus token,
-  so output stays exactly the target distribution. Draft temperature uses the existing per-request
-  p-less proposal calibration.
-- **Width policy.** v1 uses Flash-Next's measured per-batch K table with request-local step-down
-  over arms K1–K5, measured for each placement. DSpark's confidence scheduler ([MODEL] §8 item 43)
-  is an S11 candidate, measured against the table: Flash-Next measured and rejected a confidence
-  gate for DFlash2 ([FN] plan, 2026-11-17).
+- **Proposal law.** At hop i the sampler takes the 16 top candidates of z_i (lower id on an exact
+  tie), draws y_{i+1} from `softmax(z_i(c)/T_d)` over those 16, and records exactly those ids and
+  probabilities as `selector_ids`/`selector_q` [16, K, B], the layout of
+  `speculative_accept_greedy_drafts` (`include/ninfer/ops/speculative_round.h`). This is the
+  convention of DFlash2 and of the p-less calibration (`p_less_draft_calibration.h`). T_d is the
+  request's calibrated draft temperature; calibration uses the same recorded candidates (C ≤ 32).
+  The top-16 truncation can lower acceptance slightly against the full softmax, and M0's
+  acceptance measurement uses this exact law.
+- **Verification** is the existing `speculative_accept_greedy_drafts` Op. For p-less chains it
+  applies block verification (Sun et al. 2024, Algorithm 2) to the recorded q, draws the correction
+  from the block residual and one bonus token when every draft is accepted, so the output is
+  exactly the target's p-less distribution. The head accumulates in FP32 and writes BF16 logits,
+  the input type of `sample`, `token_logprobs` and the accept Op.
+- **Width policy.** v1 uses the measured per-batch K table with request-local step-down over arms
+  K1–K5, from the shared `src/runtime/speculation` owner (§5.4), measured for each placement.
+- **Confidence scheduler.** DSpark's scheduler ([MODEL] §8 item 43) is a planned experiment, not a
+  late candidate: a verify column costs about 15% of a K0 round here against 8% for Flash-Next, so
+  stopping early at low confidence is worth more than it was for DFlash2. S9 logs c_i with every
+  hop's acceptance, and S11 evaluates the scheduler offline from those logs against the table
+  before any code is written.
 - **Drafter state.** The state is the three 128-row rings, the last token and the policy and
-  calibration statistics. Rings are written only for committed positions: the verify forward keeps
-  the W columns of layer 37–39 features, and commit projects the accepted columns through `main_proj`
-  and each stage's `wkv`. A rejection therefore needs no rollback. Prefill seeds the rings from the
-  last 128 prompt positions.
+  calibration statistics. Every forward that commits a position of a DSpark-enabled lane, whatever
+  K the lane used in that round (K0 and plain decode rounds included), captures the `stream_mean`
+  of layers 37–39 for its columns. Commit then projects the committed positions through `main_proj`
+  and each stage's `wkv`, `kv_norm`, RoPE and FP8 codec into the rings. Rings are written only for
+  committed positions, so a rejection needs no rollback. Prefill seeds the rings from the last 128
+  prompt positions. The capture and projection cost about 0.06 ms per round, which the K0 rows of
+  §7 include.
 
 ### 3.4 Without DSpark until it works
 
 The identity runs without speculation (`--spec none` behavior) until S9 qualifies DSpark. An n-gram
 or prompt-lookup drafter would be a second, superseded path with no product future: AGENTS.md
 forbids building it, and its acceptance under p-less sampling at temperature 1.5 is low. Expected
-speed (§7): about 140 (interim) and 158 (final) tok/s at C1 without DSpark, and about 196 and 233
-with it at the middle acceptance case.
+C1 speed (§7): about 118 (interim) and 134–138 (final) tok/s without speculation, and about 175 and
+219 with DSpark at per-hop acceptance 0.70.
 
 ## 4. Program design
 
@@ -436,9 +535,13 @@ different T and per-column positions.
 Per layer L, for all T columns (the residual X is 4 copies × 5120, held in FP32 because its bytes
 are negligible):
 
-1. **Engram (L ∈ {1, 14}).** Gather the 24 IQ4_NL rows per column (host-hashed, §4.4), decode them to
-   e ∈ R^6144, then `[k_0..3, v] = engram_kv · e` (Q5_K, 6144 → 25,600). Apply the per-copy gate
-   g_j = σ(sign(dot)·√max(|dot|, 1e-6)) and set X_j += g_j·v.
+1. **Engram (L ∈ {1, 14}).** Gather the 24 IQ4_NL rows per column (host-hashed, §4.4). The
+   projection `[k_0..3, v] = engram_kv · e` (Q5_K, 6144 → 25,600) takes the rows' IQ4_NL codes
+   directly as its int8 activation operand, with each row block's FP16 d as the per-32 activation
+   scale: kvalues ∈ [−127, 113] are int8, and the 32-blocks align with the K steps. The activation
+   is therefore exact, with no decode pass and no requantization. Q5_K's min term uses the exact
+   integer block sums of the codes. Apply the per-copy gate g_j = σ(sign(dot)·√max(|dot|, 1e-6))
+   and set X_j += g_j·v.
 2. **H_attn(X).** The F32 GEMV 24 × 20,480 with the global RMS, then sigmoid pre/post and the
    20-pass Sinkhorn comb. It runs on a forked stream: only `post` and `comb` (after attention) and
    `a_pre` (for the FFN) consume it, so it leaves the critical path.
@@ -447,21 +550,24 @@ are negligible):
 4. **Projections.**
    - qr = q_norm(W_qa·x) with Q8_0, then q = W_qb·qr with Q5_K, as [64, 512]. Interleaved RoPE
      rotates dims 448–511.
-   - kv = kv_norm(W_kv·x) (Q8_0), with RoPE, then the FP8 E4M3/UE8M0-per-32 state codec. The row is
-     written to the lane's ring slot `p mod 256`.
+   - kv = kv_norm(W_kv·x) (Q8_0), with RoPE, then the FP8 E4M3/UE8M0-per-32 state codec. In decode
+     and verify (W ≤ 6 per lane) the row is written to the lane's ring slot `p mod 256`. Prefill
+     uses the staging transaction of §4.2.
 5. **Source layers (2, 8, 14, 20).**
    - The compressor runs at ratio 2 (FP32 per-channel softmax over the pair, with the pending
      half-group) or ratio 1, followed by `compressor.norm`.
    - The index key is `k_norm(W_k·latent)`, with RoPE at position i·r and the MXFP4 state codec.
    - The main KV gets RoPE at i·r and the E2M1/E4M3-per-16 state codec.
    - Both rows are written to the lane's page row ⌊p/r⌋.
-6. **Index layers (2, 8, 14, 20, 24, 28, 32, 36).**
+6. **Index layers (2, 8, 14, 20, 24, 28, 32, 36).** One fused `index_select` Op (§5.1):
    - iq = W_iqb·qr with RoPE and the MXFP4 codec. The weights are w = W_proj·x·128^−½·32^−½.
    - Scores are Σ_h ReLU(iq_h·ik_i)·w_h over the visible keys.
    - Layer 20 also selects 8-position blocks (block max, the newest block pinned, top 2,048) into a
      candidate pool of up to 16,384 positions. Layers 24–36 score only inside that pool.
    - Top-k is min(512, visible) and sorted. Consumer layers reuse the latest source's KV and the
      latest index layer's top-k.
+   - Scores never materialize beyond a CTA's tile; the workspace is bounded in T and the selection
+     sizes, not in the context (§5.1).
 7. **Sparse core.** 64 heads × 512 against [SWA rows ‖ top-k compressed rows] with K = V, the scale
    512^−½ and the learned sink in the denominator. The output gets the inverse RoPE at p.
 8. **Output projection.** `W_oa` as 8 groups of [1024 × 4096] (Q5_K), then `W_ob` (Q5_K). Then
@@ -474,24 +580,32 @@ are negligible):
     - The 5090 runs the shared expert (Q5_K, clamped SwiGLU) and its local and host-tail experts.
     - The join adds the helper partials (BF16) to the FP32 local partial.
     - X'' = hc_post(moe, X', f_post, f_comb).
-12. **DSpark features.** At L ∈ {37, 38, 39}, the mean of the 4 copies of the layer input (the
-    existing `stream_mean` Op) is captured per column when DSpark is active.
+12. **DSpark features.** At L ∈ {37, 38, 39}, the mean of the 4 FP32 copies of the layer input is
+    captured per committing column of every DSpark-enabled lane (a 5120-wide FP32-input instance of
+    `stream_mean`, §5.3).
 
-After layer 39 the head runs: logits = W_out·RMSNorm(hc_pre(X_40, f_pre of layer 39)), in FP32 over
-129,280 ids, followed by sampling, logprobs and acceptance.
+After layer 39 the head runs: logits = W_out·RMSNorm(hc_pre(X_40, f_pre of layer 39)), accumulated
+in FP32 over 129,280 ids and written as BF16, followed by sampling, logprobs and acceptance.
+
+**Fixed cost.** The round is dominated by fixed per-layer cost at C1 (§7.1): Flash-Next spends
+about 106 µs per layer outside weight bandwidth. S5 therefore designs for a per-layer budget of
+35 µs of non-bandwidth critical-path time at C1 (10 µs launch plus 25 µs compute, the central
+estimate of §7). The A8 activation quantizers are fused into their producers' epilogues (five per
+layer would otherwise be 200 standalone launches per round), and norms, RoPE and the state codecs
+are fused into neighbouring kernels. M0 calibrates the budget against Flash-Next's traces.
 
 **Graphs.** Decode and verify run as CUDA Graphs captured per (B, W) arm that the running
 placement's table measures. The helper rounds use prequeued HIP graphs per round shape, as in
-Flash-Next. A forward has about 32 nodes per layer, about 1,300 in all, so PDL and launch fusion
-matter: about 0.6 µs per node, per Flash-Next's measurement.
+Flash-Next. PDL and launch fusion keep the node count near the budget above (Flash-Next measured
+about 0.6 µs per node).
 
 **Chunked prefill.** It runs in 4,096-token sub-chunks inside a 16,384-token super-chunk.
-- SWA uses the sub-chunk's own rows plus the ring's previous 127 rows.
+- SWA follows the staging transaction of §4.2.
 - Ratio-2 groups complete inside the sub-chunk from the pending state. The index and main rows of
   the sub-chunk are written before its index scoring, so causal visibility is per column.
-- Indexer scoring at long context is the dominant prefill FLOP at 64K and above (about 1.8 GFLOP
-  per token at 64K, [MODEL] §11 item 56). It runs on the 5090's FP4 tensor cores exactly, because
-  index Q and K are both MXFP4 state values (§5.2).
+- Indexer scoring grows with context: about 1.8 GFLOP per token at 64K and about 21.5 GFLOP at 1M,
+  against 32 GFLOP of matmul per token ([MODEL] §11 item 56). It runs on the 5090's FP4 tensor
+  cores exactly, because index Q and K are both MXFP4 state values (§5.2).
 
 ### 4.2 State and KV layout
 
@@ -505,10 +619,14 @@ matter: about 0.6 µs per node, per Flash-Next's measurement.
 | Index K scales (UE8M0 per 32) | 3 × 32 + 64 | 4 | 640 |
 | **Page** | | | **56,960 B = 890 B/token** |
 
-The index codes and scales are separate planes, so every row stays 16-byte-aligned. A
-1,048,576-token shared pool is 0.93 GB. `auto` capacity keeps its contract
-(`max_concurrency × max_context`); the recommended serve setting is an explicit 1,048,576-token
-pool.
+The index codes and scales are separate planes, so every row stays 16-byte-aligned.
+
+**Capacity.** Output KV is reserved to completion (`prompt + effective_output − 1`,
+`concurrent-inference-architecture.md` §6.2), so the pool must hold every active lane's
+reservation plus retention. The identity's default `--max-context` is 131,072, so `auto`
+(`max_concurrency × max_context`) is 1,572,864 tokens, 1.40 GB, at C12: twelve agent requests of
+64K prompt plus 32K output (1.15M tokens) fit with about 420K tokens for retained lanes. Longer
+contexts are an explicit `--max-context` with a lower concurrency or an explicit `--kv-capacity`.
 
 **Per-lane fixed slots**, a lane-slot arena of max concurrency plus retained lanes, as Flash-Next's
 GDN/PLE slots are:
@@ -525,8 +643,18 @@ GDN/PLE slots are:
 columns of one lane writes slots p..p+W−1. After commit at frontier f, the next read of a slot
 s ≥ f occurs only after a later forward has rewritten it, while every read of the window
 [p−127, p] for p ≤ f touches slots that are still valid. A 256-slot ring therefore needs no
-rollback. The same holds for compressed rows: row i becomes visible only at p ≥ (i+1)·r − 1, so a
-row written by a rejected column is overwritten before it is ever read.
+rollback in decode and verify. The same holds for compressed rows: row i becomes visible only at
+p ≥ (i+1)·r − 1, so a row written by a rejected column is overwritten before it is ever read.
+
+**Prefill SWA transaction.** A prefill sub-chunk of up to 4,096 columns of one lane starting at
+position s cannot write the ring directly: positions p and p+256 share a slot, and the first 127
+columns read rows of the previous sub-chunk that later columns would overwrite.
+1. The sub-chunk's SWA rows, after the FP8 codec, go to a per-layer workspace of T rows (2.2 MB at
+   T = 4,096).
+2. Attention reads the ring for positions before s and the workspace for positions s and later.
+3. After the sub-chunk's attention completes, its last 128 rows are copied into their ring slots.
+
+The ring stays at 256 slots; 128 + W_max would save 2.7 MB per lane, which is not material.
 
 **Compressor transaction.** The forward writes the pending (kv, score) candidate after each even
 position into a per-column workspace. `commit_prefix(a)` copies the candidate of the frontier if the
@@ -537,38 +665,39 @@ stateless.
 **Retention and forks.** An idle lane keeps its slot and pages. Exact-prefix reuse at the current
 frontier needs nothing else, because the state is exactly the stream's. A disposable turn forks the
 slot (5.6 MB) and copies the pages into independent allocations, as Flash-Next forks. There are no
-rewrite or occupy checkpoints in v1.
+rewrite or occupy checkpoints. A post-v1 alternative to checkpoints is in §4.6.
 
-### 4.3 Prefill policy
+### 4.3 Prefill policy (D1, decided)
 
-| | Exact full forward (recommended) | Decoder bounded replay ([MODEL] §7 item 38) |
+| | Full forward (v1) | Decoder bounded replay ([MODEL] §7 item 38), later opt-in |
 |---|---|---|
 | What runs | all 40 layers for every prompt token | layers 0–19 plus layer 20's compressor and index K for all tokens; layers 20–39 only for the last 128 prompt tokens, with SWA truncated to the replay segment |
-| Exactness | equals the reference and llama.cpp | an approximation that [TR] says was adapted in post-training; [REF] does not implement it |
-| Prefill work | 16 B active params per token | about 8 B per token; up to about 1.8× prefill throughput |
+| Relation to the oracle | the faithful forward of the reference model, which the oracle evaluates | an approximation that [TR] says was adapted in post-training; [REF] does not implement it |
+| Prefill work | 16 B active params per token | about 8 B per token; about 2× prefill throughput |
 | Decode | unaffected | unaffected |
 | Retention and reuse | a lane's state equals the stream's; prefix reuse is exact | the state after replay differs from decode-only continuation; reuse semantics need their own definition |
-| Qualification | the oracle and the llama.cpp comparison apply directly | needs its own quality evidence (none is published for V4.1) |
+| Qualification | the oracle and the reference FP8 envelope apply directly | qualified against the full forward on coding prompts (KL and top-1 of the first generated positions, and the smoke prompts); none is published for V4.1 |
 
-**Recommendation: exact full forward in v1.**
-- It matches the oracle and llama.cpp, on which the published evaluations ran.
-- It keeps exact-prefix retention well defined.
-- Decode, which is the goal, is unaffected either way.
+v1 ships the full forward. Bounded replay is a later `--prefill-mode` (post-v1, §8.2). If its
+qualification holds, it may become the default; that is a contract change at that time.
 
-Bounded replay could later become an opt-in `--prefill-mode` with its own qualification. The
-choice is user decision D1.
-
-Estimated exact prefill (model, unmeasured): 4–7K tok/s at 4K–32K. The bounds are the 5090
-compute of 0.3–0.5 s per 4,096 sub-chunk and the interim x4 helper link: 23.6 MB of A8 activations
-up and 42 MB of BF16 partials down per layer and sub-chunk, 10 ms per layer at 6.5 GB/s. The link
-overlaps with the next sub-chunk, as Flash-Next's two-entry DMA ring does.
+Estimated full-forward prefill (model, unmeasured):
+- **Final layout:** 4–7K tok/s at 4K–32K. The bounds are the 5090 compute of 0.3–0.5 s per 4,096
+  sub-chunk and the x4 helper link: 23.6 MB of A8 activations up and 42 MB of BF16 partials down
+  per layer and sub-chunk, 10 ms per layer at 6.5 GB/s, about 0.4 s per sub-chunk, overlapped with
+  the next sub-chunk by the two-entry DMA ring.
+- **Interim layout:** add the host tail, which a 4,096-token sub-chunk touches almost entirely:
+  16.5 GB at 45 GB/s, about 0.37 s per sub-chunk. That gives about 4–6K tok/s.
+- **Bring-up:** one pass over the 41.3 GB tail per sub-chunk, about 0.9 s, bounds prefill near
+  4.5K tok/s.
 
 ### 4.4 Engram reader and RAM tier
 
 - **Hashing on the host** ([MODEL] §6 item 32). The host maps ids through `token_map` and applies
-  the DEAD/pad rule (pad = map[2] = 2 before the sequence start). It computes the rolling XOR products
-  in u64 with the layer multipliers, then `row = (r mod prime) + offset` for 24 columns per module.
-  The integer oracle is `engram.py`, and the result must be exactly equal.
+  the DEAD/pad rule (the Engram pad = map[2] = 2 before the sequence start; not the tokenizer pad).
+  It computes the rolling XOR products in u64 with the layer multipliers, then
+  `row = (r mod prime) + offset` for 24 columns per module. The integer oracle is `engram.py`, and
+  the result must be exactly equal.
 - **Gathering.** A row feeder over the core row store (§5.4), structured like Flash-Next's
   `PleRowFeeder`:
   - Prefill prefetches the next sub-chunk's rows while the current one computes, about 196,608 row
@@ -576,13 +705,16 @@ overlaps with the next sub-chunk, as Flash-Next's two-entry DMA ring does.
   - Decode gathers 48 rows per column after sampling, overlapped with layer 0.
   - Verify gathers the draft columns' rows between the draft graph and the verify graph, as
     Flash-Next's draft-column gather does (`plans/flash-next-ngram-gather.md`).
-  - Rows land in a pinned staging buffer that the graph's Engram kernels read; the kernels decode
-    IQ4_NL with a 16-entry table.
-- **Exposed latency.** Layer 1 needs module 0's 24 rows after about one layer (about 150 µs at C1).
-  The RAM tier and module-0 priority exist for that. Layer 14's rows have 13 layers of slack.
-- **RAM budget** (shared host, 124 GB, about 30 GB used by other services, and a 20 GB floor with a
-  helper): about 24 GiB in the interim layout, which pins about 16 GB of expert tail, and about 40
-  GiB in the final one, with no tail. The serve configuration is user decision D5.
+  - Rows land in a pinned staging buffer that the graph's Engram projection reads as int8 codes and
+    FP16 block scales (§4.1 step 1).
+- **Exposed latency.** Layer 1 needs module 0's 24 rows about one layer (about 150 µs at C1) after
+  the gather starts; one SSD page read is 80–100 µs. The exposed cost is at most 0.1–0.2 ms per
+  round without RAM hits, and under speculation the draft-column gather is about 1% of a cycle.
+  Layer 14's rows have 13 layers of slack. The RAM tier and module-0 ranking reduce the C1 cost;
+  that is why the default is small.
+- **RAM budget** (shared host, 124 GiB, about 30 GB used by other services): the 4 GiB tier
+  (D5) plus, in the interim layout, about 16.5 GB of pinned expert tail, and in the bring-up
+  layout 41.3 GB (§4.5).
 - **Link sharing.** The chipset uplink (Gen4 x4) carries both the SN850X and R9700 #1. Engram decode
   reads are about 0.12 GB/s at 600 tok/s; prefill reads reach about 0.8 GB/s. Both are small
   against the R9700's exchanges, but S11 measures the contention.
@@ -598,39 +730,56 @@ overlaps with the next sub-chunk, as Flash-Next's two-entry DMA ring does.
   byte classes from 7.74 to 10.23 MB, and slots are sized per layer class. Each record has one
   durable copy.
 
-**Placement.** The VRAM budget assumes the recommended 1M-token pool:
+**Placement.** The VRAM budget assumes the C12 `auto` pool of 1,572,864 tokens (§4.2). The 1.5 GB
+workspace line is an allowance that S7a replaces with a measured figure, with the difference going
+to expert slots; it holds the prefill workspace at T = 4,096, which the fused `index_select` keeps
+independent of context (about 60 MB for selection at any context, §5.1).
 
-| Item, GB | 5090 interim | R9700 #1 | Host (pinned) interim | 5090 final | R9700 #2 (x8) | R9700 #1 (x4) |
-|---|---|---|---|---|---|---|
-| Context and reserve | 1.0 | 1.0 | | 1.0 | 1.0 | 1.0 |
-| Dense (without `token_embd`) | 5.63 | | | 5.63 | | |
-| `token_embd` (mapped rows) | | | 0.46 | | | |
-| KV pool (1M tokens) + 24 lane slots | 1.06 | | | 1.06 | | |
-| Workspace and graphs | 1.5 | 0.5 | | 1.5 | 0.5 | 0.5 |
-| DSpark | 7.93 | | | 7.93 | | |
-| Routed experts | **17.2** | **32.8** | **16.0** | **17.2** | **32.8** | **32.8** (16.8 of slack over all records) |
+| Item, GB | 5090 bring-up | Host bring-up | 5090 interim | R9700 #1 interim | Host interim | 5090 final | R9700 #2 (x8) | R9700 #1 (x4) |
+|---|---|---|---|---|---|---|---|---|
+| Context and reserve | 1.0 | | 1.0 | 1.0 | | 1.0 | 1.0 | 1.0 |
+| Dense (without `token_embd`) | 5.63 | | 5.63 | | | 5.63 | | |
+| `token_embd` (mapped rows) | | 0.46 | | | 0.46 | | | |
+| KV pool (1.57M tokens) + 24 lane slots | 1.53 | | 1.53 | | | 1.53 | | |
+| Workspace and graphs | 1.5 | | 1.5 | 0.5 | | 1.5 | 0.5 | 0.5 |
+| DSpark (exact ingest; §3.2 may shrink it) | | | 7.93 | | | 7.93 | | |
+| Routed experts | **24.7** | **41.3** (pinned tail) | **16.8** | **32.8** | **16.5** (pinned tail) | **16.8** | **32.8** | **32.8** (16.3 of slack over all records) |
+| Engram RAM tier | | 4.3 | | | 4.3 | | | |
 
-- **Without DSpark,** the interim 5090 holds 25.1 GB of experts and the host tail falls to 8.1 GB.
-- **Initial placement.**
-  - The hottest experts by route profile go to the 5090's fixed slots, the next to the helper bank,
-    and the coldest to the tail. The two-helper layout puts the warmer half on the x8 card.
-  - The initial counts come from the S0b routing-skew measurement on real coding prompts and later from
-    `--expert-route-profile` traffic. DeepSeek's bias-balanced routing makes concentration lower
-    than Qwen's: risk R1.
+- **Bring-up host RAM.** 46 GB of pinned tail, embedding rows and Engram tier, on a host with about
+  103 GB left after other services: within the 45 GB helper-off floor only when the host is quiet.
+  Bring-up runs check `free -g` against that floor per step.
+- **Without DSpark,** the interim 5090 holds 24.7 GB of experts and the host tail falls to 8.5 GB.
+- **Initial placement.** A solver over measured rates chooses the shares: it minimizes the
+  largest per-side busy time per round (expert bytes ÷ the side's rate, plus exchange latency and
+  wire time), weighted over the decode time-share mix of §7.2, with the prefill link term of the
+  x4 card included. In the model this gives about 44% / 30% / 25% of lookups (5090 / x8 / x4) with
+  DSpark resident, against the first version's 45% / 35% / 20% (x8 warm, x4 cold). Placement
+  ranks records by distinct hits per round (a record read once per round however many columns
+  route to it), not by lookups. The initial counts come from M0's llama.cpp route dump on real
+  coding prompts and later from `--expert-route-profile` traffic. DeepSeek's bias-balanced routing
+  may make concentration lower than Qwen's: risk R1.
 - **Rounds.**
   - Per layer, the primary packs the columns that route to each helper. A column costs 5,760 B of
     int8 activations with FP32 scales per 32. The primary posts them through the existing mapped
     mailbox, and each helper returns BF16 partials of 10,240 B per column.
   - Decode and verify use the prequeued per-round HIP graphs. Prefill uses the two-entry DMA ring
     per 4,096 sub-chunk.
-  - From C4 up, rounds use Flash-Next's lane-split pipelining (expert-helper §12) to overlap one
-    half's helper work with the other half's attention.
+  - Lane-split pipelining follows Flash-Next's measured policy (`helper_round_split.h`): a split
+    only at rows ≥ 5, width W ≥ 3 and T ≤ 48. Each half runs the pre-MoE layer chain separately,
+    so a split round reads the pre-MoE dense weights twice (2.9 ms more 5090 busy time); the
+    speed model charges it.
   - Failures poison the Engine with no fallback, as in Flash-Next.
 - **Adaptive residency.** `--expert-residency adaptive` reuses Flash-Next's mechanism, moved into
   `src/runtime/expert_offload`: same-class exchanges at settled boundaries, driven by
-  volume-decayed counts.
-- **Mirrors.** Mirrors on the second R9700's slack and in the 5090's flex slots arrive with S10.
-  They balance the two helpers by routing a mirrored expert to the less-loaded side.
+  volume-decayed counts of distinct hits per round. It follows the first qualified release, which
+  uses the static solver placement.
+- **Mirrors.** Mirrors are primary copies of helper-owned records, held in the 5090's flex slots,
+  as in Flash-Next. A mirrored route runs on the side that a startup-fixed table per shape class
+  and per helper selects, so greedy output depends only on prior traffic, never on timing.
+  Helper-to-helper mirrors are not built: the time-balanced placement does the balancing they were
+  meant to do, and they would need a copy path through pinned host staging for a small gain. They
+  arrive with S10.
 
 ### 4.6 Retention, tiers and checkpoints in v1
 
@@ -640,13 +789,23 @@ overlaps with the next sub-chunk, as Flash-Next's two-entry DMA ring does.
 | Retained idle lanes, exact-prefix reuse at the current frontier | yes | 890 B/token: a 64K conversation is 58 MB |
 | Disposable turns (`cache_write: false`) | yes | fork is 5.6 MB plus page copies |
 | Reasoning-token budgets | yes | the close id 128822 |
-| Cycle escape, framing repair | deferred | Qwen-template-specific recovery |
-| Saved rewrite/occupy checkpoints | deferred | no DeepSeek design; full re-prefill is the fallback behavior |
-| RAM tier, SSD tier, idle-timeout eviction, live suspension, funded output windows | no | the 1M-token pool is 0.93 GB, so VRAM retention holds about 16 retained 64K conversations; revisit only if retained-lane slots, not KV, become the limit |
-| KV extents lent to the expert cache (flex slots) | deferred to S11 for the interim layout | records come in 8 byte classes; the final layout has no tail |
-| Adaptive residency | yes, after the offload extraction | shared mechanism |
-| Mirrors | S10 | value appears with two helpers |
+| Cycle escape, framing repair | absent | Qwen-template-specific recovery; the contract says so |
+| Saved rewrite/occupy checkpoints | no | full re-prefill is the behavior; exact truncation reuse (below) is the post-v1 alternative |
+| RAM tier, SSD tier, idle-timeout eviction, live suspension, funded output windows | no | the `auto` pool at C12 (1.40 GB) holds every active reservation plus about 420K retained tokens; revisit only if retained-lane slots or retained KV, measured in serving, become the limit |
+| KV extents lent to the expert cache (flex slots) | no | the interim layout is temporary and the final one has no tail |
+| Adaptive residency | after the first qualified release | shared mechanism; static solver placement first |
+| Mirrors (primary only) | S10 | value appears with two helpers |
 | Speculation log, route-profile telemetry | yes | unchanged contracts |
+
+**Exact truncation reuse (post-v1).** The global KV is append-only and indexed by position, so the
+rows below any earlier position p stay valid; only the SWA rings at p are lost. Layer l's ring
+over [p−127, p] needs layer l's inputs there, which need layer l−1's ring one window earlier, so
+recomputing layer l over [p − 127·(40−l), p] rebuilds every ring exactly: about 2,600
+token-layer-forwards, under a second, against 14–25 s to re-prefill 100K tokens. It also rebuilds
+the compressor pending state, the Engram history and the DSpark rings, and gives prefix sharing
+between lanes for the cost of a page copy. This derivation ([RA] §4.5) needs confirmation against
+the reference (P5 against fresh prefill) before it is designed; it argues against designing
+context checkpoints for this identity.
 
 ## 5. Ops and kernels
 
@@ -654,29 +813,30 @@ overlaps with the next sub-chunk, as Flash-Next's two-entry DMA ring does.
 
 Every Op follows `docs/maintainer/op-development.md`: a contract in `include/ninfer/ops/`, an
 implementation in `src/ops`, an independent naive FP64 oracle in its test (exact oracles for codecs
-and index transforms), and real model shapes.
+and index transforms), and real model shapes. Only the A8 routes are built: §1.4 fixes the profile,
+and an A16 route is added only where P3 attribution shows A8 failing for a tensor.
 
 | Op | Contract | Oracle and criterion |
 |---|---|---|
-| `linear` codec `GGML_Q5_K` (A8, A16) | y = W·x with Q5_K weights, K ∈ {1280, 2304, 4096, 5120, 6144, 8192}, all model N; FP32 or BF16 out | FP64 decode-and-matmul from the stored codes; relative error bound for the A8 profile (activation int8/32) and the A16 profile |
+| `linear` codec `GGML_Q5_K` (A8) | y = W·x with Q5_K weights, K ∈ {1280, 2304, 4096, 5120, 6144, 8192}, all model N; FP32 or BF16 out; the activation quantizer fused into the producer's epilogue | FP64 decode-and-matmul from the stored codes with FP64 activations; relative error bound for the A8 profile |
 | `linear` codec `W8G32_F16S` A8 at K = 5120, N ∈ {512, 1280} | existing format; the A8 route is added if missing | same |
 | `grouped_linear` | 8 independent [1024 × 4096] Q5_K blocks over 8 contiguous 4096-slices | FP64 per group |
 | `embedding` codec `GGML_Q5_K` | row gather from mapped host rows | exact FP32 decode |
-| `iq_clamped_experts` (CUDA) and `iq_clamped_experts_helper` (HIP, partial) | y_t = Σ_s W2_{e_s}(w_s·SiLU(min(G x, 10)) ⊙ clamp(U x, ±10)); d = 5120, i = 2304; codecs IQ1_M/IQ2_XXS/IQ2_XS per matrix; geometry instances (192 experts, top-6) and, for DSpark, (128, top-3) with `MXFP4_E2M1` | FP64 from the decoded codes; A8 criterion; helper partial against the same oracle after its BF16 rounding |
+| `engram_project` | `[k_0..3, v] = engram_kv · e` with Q5_K weights and the IQ4_NL row codes as exact int8 activations, FP16 d per 32 as activation scale | FP64 from the decoded rows |
+| `engram_gate_inject` | the per-copy gate update ([MODEL] §6 item 33) | FP64 |
+| `iq_clamped_experts` (CUDA) and `iq_clamped_experts_helper` (HIP, partial) | y_t = Σ_s W2_{e_s}(w_s·SiLU(min(G x, 10)) ⊙ clamp(U x, ±10)); d = 5120, i = 2304; codecs IQ1_M/IQ2_XXS/IQ2_XS per matrix; geometry (192 experts, top-6) and, for DSpark, (128, top-3) in its §3.2 format. Each block is decoded once and reused for every column routed to the expert | FP64 from the decoded codes; A8 criterion; helper partial against the same oracle after its BF16 rounding |
 | `mhc_coefficients` | m = (hc_fn·flat(X))·rsqrt(mean(flat(X)²) + 1e-20); pre = σ(m·s0 + b) + 1e-6; post = 2σ(...); comb = Sinkhorn(20) | FP64; criterion on pre/post/comb |
 | `mhc_pre_rmsnorm` | Σ_j a_j X_j then RMSNorm (eps 1e-20) to BF16 | FP64 |
 | `mhc_post` | X'_k = post_k·f + Σ_j comb[j,k]·X_j | FP64 |
 | `rope_interleaved_tail` (forward and inverse) | interleaved pairs on the trailing 64 dims; θ 160000 with the YaRN ramp (layers 2–39), θ 10000 without (0, 1, DSpark); position j·r for compressed rows | FP64 |
-| `swa_kv_append` | kv_norm, RoPE, FP8 E4M3/UE8M0-32 codec, ring write at p mod 256 | exact codec oracle (scale 2^⌈log2(max(amax, 1e-4)/448)⌉, RNE, saturation per Q1) |
+| `swa_kv_append` | kv_norm, RoPE, FP8 E4M3/UE8M0-32 codec; ring write at p mod 256 (decode, verify) or workspace write plus post-attention ring copy (prefill, §4.2) | exact codec oracle (scale 2^⌈log2(max(amax, 1e-4)/448)⌉, RNE, saturation per Q1) |
 | `kv_compress` | ratio-2 softmax pooling with pending state, or ratio 1; norm; index K (k_norm, RoPE, MXFP4 codec) and main KV (RoPE, E2M1/E4M3-16 codec); paged write; per-column pending candidates | FP64 latent, then exact codec oracle |
-| `index_scores` | Σ_h ReLU(iq_h·ik)·w_h over visible rows, MXFP4 inputs | FP64 on the decoded state values; exact for the FP4-MMA route up to FP32 accumulation order |
-| `index_topk` (adapted from `qsa_index_select`) | sorted top-k (k = min(512, visible)) per column, optionally restricted to a pool | set equality, with tolerance only where the oracle's k-th and (k+1)-th scores are within the route's score error |
-| `candidate_blocks` | block max over 8 positions, pinned newest block, top 2,048 | the same rule |
-| `sparse_mqa_attention` | 64 heads × 512, K = V rows from a per-column window segment plus an index list, scale 512^−½, sink in the denominator, invalid slots excluded; DSpark instance: ring rows plus 5 bidirectional block rows | FP64 from the dequantized state rows |
+| `index_select` (DeepSeek) | fused: index query projection epilogue, Σ_h ReLU(iq_h·ik)·w_h over the visible rows with MXFP4 inputs on FP4 MMA, and a streaming per-column radix select of the sorted top min(512, visible); an optional candidate-pool mask (layers 24–36); at layer 20 the 8-position block max, the pinned newest block and the top-2,048 block select fused into the same query-tiled pass. Two passes over the keys (histogram, then select above the threshold) recompute scores rather than store them. Workspace `index_select_workspace_bytes(columns, max_visible, mode)` is bounded by columns × (top-k ids, pool block ids and histogram), about 60 MB at T = 4,096 at any context | FP64 scores on the decoded state values; set equality, with tolerance only where the oracle's k-th and (k+1)-th scores are within the route's score error; the block stage by the same rule |
+| `sparse_mqa_attention` | 64 heads × 512, K = V rows from a per-column window segment (ring and, in prefill, the staging workspace) plus an index list, scale 512^−½, sink in the denominator, invalid slots excluded; DSpark instance: ring rows plus 5 bidirectional block rows | FP64 from the dequantized state rows |
 | `sqrt_softplus_route` | the score, bias top-6, normalization × 1.5 | FP64; selection compared outside near-tie margins |
-| `engram_inject` | the IQ4_NL row decode and the per-copy gate update ([MODEL] §6 item 33); the Q5_K `engram_kv` projection runs through `linear` | FP64 |
-| `dspark_draft_sample` | five sequential steps: logits_i = U_i + W2·W1[y_i]; p-less proposal at the calibrated temperature; records q_i and c_i | FP64 logits; sampling exact under a fixed RNG stream |
-| `linear` codec `MXFP8_E4M3` | DSpark dense; block-scaled A8 MMA (MXFP8 activations, the reference profile) and A16 decode | FP64 |
+| `stream_mean` 5120 FP32 instance | the mean of 4 FP32 copies of width 5120 | FP64 |
+| `dspark_draft_sample` | five sequential steps: z_i = U_i + W2·W1[y_i] in FP32; top-16 candidates; a draw from softmax(z/T_d) over them; emits `selector_ids`/`selector_q` [16, K, B] in the accept Op's layout, the drafts and c_i | FP64 logits; the recorded (ids, q) equal the oracle's law; under a fixed RNG stream each draft is the inverse-CDF draw from the recorded q; a distribution test over many draws |
+| DSpark dense `linear` (format per §3.2) | MXFP8 block-scaled A8 MMA (E4M3 activations with UE8M0 per 32, the reference profile), or the existing FP8 row-scaled route | FP64 |
 
 ### 5.2 Kernel strategy
 
@@ -684,36 +844,54 @@ All GGUF integer codes are exact as int8 (IQ1_M after the 8(g+δ) rewrite, IQ2 g
 43}, Q5_K q ∈ [0, 31]). FP8 cannot represent 25 and 43, and the block-scaled FP4 MMA cannot
 represent this alphabet ([FMT] §3.3). Int8 is therefore the exact tensor-core operand. Activations
 are quantized to int8 per 32 with an FP32 scale. Q5_K's min term also needs the per-32 activation
-sum. One kernel structure serves every T: weights are M, K steps are 32, tokens are N.
+sum. One kernel structure serves every T: weights are M, K steps are 32, tokens are N. The
+in-kernel grid decode stays: every exact layout that removes the grid lookup is 14–50% larger, and
+these kernels are bandwidth-bound at T = 1 on both devices ([RA] §4.2).
 
 | Codec | sm_120a decode band (T ≤ 16) | sm_120a wide T, prefill | gfx1201 T ≤ 4 | gfx1201 T > 4, prefill |
 |---|---|---|---|---|
-| IQ2_XXS | grid (2 KiB) in shared memory; register decode into s8 A fragments; `mma.sync m16n8k32 s8`, one scale per 32 per K step | same kernel, N tiles 64–128 | grid in LDS; `v_dot4_i32_iu8` with int8 activations (SIMT) | `wmma_i32_16x16x16_iu8` |
+| IQ2_XXS | grid (2 KiB) in shared memory; register decode into s8 A fragments; `mma.sync m16n8k32 s8`, one scale per 32 per K step | same kernel, N tiles 64–128 | grid in LDS; decode once per block, then `v_dot4_i32_iu8` per column (SIMT) | `wmma_i32_16x16x16_iu8` |
 | IQ2_XS | grid 4 KiB; scale per 16, so `m16n8k16 s8` or a split accumulator | same | SIMT dot4 | iu8 WMMA, two 16-K halves |
 | IQ1_M | `iq1s_grid_gpu` 8 KiB; exact q8 = 8(g+δ), so the δ correction disappears; scale per 16 | same | SIMT dot4 | iu8 WMMA |
-| Q5_K (dense, 5090 only) | q in s8 fragments; per-32 scale d·sc; min term dmin·m·Σa from precomputed activation sums; `m16n8k32 s8` | same | n/a | n/a |
+| Q5_K (dense, 5090 only) | q in s8 fragments; per-32 scale d·sc; min term dmin·m·Σa from activation sums computed in the quantizing epilogue; `m16n8k32 s8` | same | n/a | n/a |
 | Q8_0 as W8G32 | existing W8 route at A8, or the same int8 MMA | same | n/a | n/a |
 | BF16 router, compressor, indexer projections | existing BF16 projection, FP32 accumulation | same | n/a | n/a |
 | F32 `hc_fn` (24 × 20,480) | SIMT FP32 GEMV fused with the RMS and the Sinkhorn epilogue | the same per column | n/a | n/a |
 | Index Q·K (MXFP4 state) | `kind::mxf4nvf4` block-scaled MMA with UE8M0 per 32: exact products, FP32 accumulation | same | n/a | n/a |
 | Sparse core (FP4/FP8 state rows) | decode rows to BF16 in shared memory (exact); BF16 MMA, 64 heads as M, split-KV over 640 rows | prefill tiles over queries | n/a | n/a |
-| MXFP4 experts and MXFP8 dense (DSpark) | `kind::mxf8f6f4` block-scaled MMA, E4M3 activations with UE8M0 per 32 | same | n/a | n/a |
-| IQ4_NL Engram rows | 16-entry table in the gather kernel | same | n/a | n/a |
+| DSpark experts and dense | per §3.2: `kind::mxf8f6f4` block-scaled MMA, or the existing FP4 expert and FP8 row routes | same | n/a | n/a |
 
-Bandwidth targets. These are acceptance floors; the `tools.kdev` bound classifier confirms each one
-before code ([FMT] §3.3–3.4):
+**Device facts.** The R9700 has more int8 throughput per byte of DRAM bandwidth than the 5090
+(about 600 against 470 int8 TOPS per TB/s), and more FP32 and LDS throughput per byte. IQ decode is
+not structurally harder there. The R9700 risk is reaching those peaks: vector-ALU dual-issue in the
+decode loop, WMMA 16×16×16 tile shapes at per-expert T = 1–3, and LDS bank conflicts in the grid
+gathers (risk R2).
 
-| Kernel | Device | T = 1 | T ≥ 8 |
-|---|---|---|---|
-| IQ experts | 5090 (1,792 GB/s) | ≥ 65% (1.16 TB/s) | ≥ 80% |
-| Dense Q5_K and Q8_0 | 5090 | ≥ 80% (1.43 TB/s) | ≥ 85% |
-| IQ experts | R9700 (640 GB/s; 620 GB/s measured random-record roof) | ≥ 65% (415 GB/s) | ≥ 75% |
-| DSpark MXFP4 and MXFP8 | 5090 | ≥ 70% | ≥ 80% |
-| Sparse core | 5090 | ≤ 8 µs per layer at C1 | |
+**Per-expert T.** Decode rounds run the expert kernels at one to two columns per expert: a C1 K5
+verify routes 36 lookups per layer to about 23 distinct experts (1.6 columns each), and C12 K0
+gives about 1.2. The floors that matter are therefore at per-expert T = 1, 2 and 3 on both devices,
+not at T ≥ 8.
 
-Register pressure is the main kernel risk. Flash-Next's F3 C=16 gate|up schedule sits at 214
+**Bandwidth targets.** These are performance targets, not stage gates: M0's prototypes test them
+before any production kernel exists, and the S2–S4 correctness gates do not include them. The
+`tools.kdev` bound classifier confirms each kernel's recipe before code ([FMT] §3.3–3.4).
+
+| Kernel | Device | Per-expert T = 1 | T = 2–3 | T ≥ 8 |
+|---|---|---|---|---|
+| IQ experts | 5090 (1,792 GB/s) | ≥ 65% (1.16 TB/s) | time within 10% of T = 1 | ≥ 80% |
+| Dense Q5_K and Q8_0 | 5090 | ≥ 80% (1.43 TB/s) | ≥ 80% at T = 6 | ≥ 85% |
+| IQ experts | R9700 (640 GB/s; 620 GB/s measured random-record roof) | ≥ 65% (415 GB/s) | time within 10% of T = 1 | ≥ 75% |
+| DSpark experts and dense | 5090 | ≥ 70% | | ≥ 80% |
+| Sparse core | 5090 | ≤ 8 µs per layer at C1 | | |
+
+Register pressure is the main 5090 kernel risk. Flash-Next's F3 C=16 gate|up schedule sits at 214
 registers; the IQ grid gather adds about 4 per 8-weight group. S3 starts from the Flash-Next tile
 skeleton and re-tunes C.
+
+**Contingency.** If the R9700 prototype stays ALU- or LDS-bound below 55% after tuning, a
+helper-side record layout up to 1.3 times larger could live in the final layout's 16.3 GB of helper
+slack under static placement. It would break same-codec exchange between devices, so it is held
+only as the R2 contingency.
 
 ### 5.3 Flash-Next Ops: re-parameterized, not copied
 
@@ -723,30 +901,38 @@ Op ownership follows the mathematical contract, so no Flash-Next Op is copied.
 |---|---|
 | `moe_experts` grouping, job claim, persistent grid and deterministic merge (`moe_group_kernel`, the tile skeleton) | the target-neutral parts move to a shared kernel header in `src/ops/kernel/`, parameterized by expert count, top-k, d and i; both expert Ops use it. Flash-Next's `moe_experts` keeps its own contract (unclamped, its codecs) |
 | `moe_expert_cache` admit/fill, `moe_expert_partition`, the helper partial/join contract | re-parameterized by record byte class, expert count, top-k and hidden width |
-| `qsa_index_select` radix top-k (8-CTA cluster, budget 512) | becomes `index_topk` over positions with an optional pool mask; QSA keeps using it over its 4-token blocks |
-| `sample`, p-less, `speculative_prepare_verify_inputs`, `speculative_accept_greedy_drafts`, `token_logprobs` | reused with token domain 129,280 |
-| `stream_mean` | reused for DSpark features |
+| `qsa_index_select` | unchanged: QSA keeps its fused Op and its production path. Only the radix-select machinery moves to `src/ops/kernel/`, shared by `qsa_index_select` and DeepSeek's `index_select` |
+| `sample`, p-less, `speculative_prepare_verify_inputs`, `speculative_accept_greedy_drafts`, `token_logprobs` | reused with token domain 129,280 and BF16 logits |
+| `stream_mean` | a new registered geometry: 5120 wide with FP32 input (its registered geometry is BF16 [2560, 4, T]), with its own oracle |
 | `embed_gather`, `rmsnorm`, `bf16_projection`, `linear` | reused with new codec instances |
 | HIP mailbox, `hip_device`, `expert_mailbox*` in `src/core` | reused unchanged; packets are width-parameterized |
 | `ple_inject`, the GDN Ops, QSA attention, `hyper_connection` | not used (different mathematics) |
 
 ### 5.4 Extractions done with this target
 
-AGENTS.md forbids duplicated logic, and a second target needs the same mechanisms. Three
-extractions therefore land, each with Flash-Next moved onto it in the same series. Their gate is
-Flash-Next's helper Engine suite with exact output equality and no speed change beyond noise.
+AGENTS.md forbids duplicated logic, and a second target needs the same mechanisms. Four extractions
+therefore land, each with its current users moved onto it in the same series. Their gate is
+Flash-Next's helper Engine suite (and the Qwen3.6 Engine suite for the fourth) with exact output
+equality and no speed change beyond noise. They are ordered by first need (§8.2).
 
-1. **`src/runtime/expert_offload`.** Helper set, round submission and join, bank and slot
-   directories, residency movement and policy, mirrors and flex refill. It starts from Flash-Next's
-   `impl/runtime/expert_*` and from the dropped two-instance work on `flash-next-dual-helper` (17
-   commits: `ExpertHelperSet`, the shared HIP host registration, the helper-side join; for example
-   `0c4df0ac8`, `2ae8d9283`), which become the two-helper base.
-2. **Core paged row store.** It comes from Flash-Next's `impl/ngram_table.*` without the `int8_row`
-   codec.
-3. **Executor frontend types.** `ConcurrentExecutor` names `qwen3_6::Frontend` and `OutputSession`
-   directly (34 sites) and `Engine::Impl::frontend()` returns the Qwen type. Both take the types
-   from the target instance through a closed variant over the concrete frontends; there is no
-   virtual plugin interface. `src/serve` and `apps/cli` are already target-neutral.
+1. **Core paged row store** (S6a, before S7a, which needs the Engram reader). It comes from
+   Flash-Next's `impl/ngram_table.*` without the `int8_row` codec.
+2. **Executor frontend types** (S6a, before S7b). `ConcurrentExecutor` names `qwen3_6::Frontend` and
+   `OutputSession` directly (34 sites) and `Engine::Impl::frontend()` returns the Qwen type. Both
+   take the types from the target instance through a closed variant over the concrete frontends;
+   there is no virtual plugin interface. `src/serve` and `apps/cli` are already target-neutral.
+3. **`src/runtime/expert_offload`** (S6b, before S7c). Helper set, round submission and join, bank
+   and slot directories, residency movement and policy, primary mirrors and flex refill. It starts
+   from Flash-Next's `impl/runtime/expert_*` and from the dropped two-instance work on
+   `flash-next-dual-helper` (17 commits: `ExpertHelperSet`, the shared HIP host registration, the
+   helper-side join; for example `0c4df0ac8`, `2ae8d9283`), which become the two-helper base.
+   Flash-Next-specific policy (F3 tail weighting, flex value, KV-extent lending) stays in the
+   Flash-Next package as parameters or code; the shared owner takes a record value from the target.
+4. **`src/runtime/speculation`** (S6b, before S9). The per-batch K table and request-local
+   step-down (`speculative_policy.h`), the target-neutral chain-commit helpers of
+   `speculative_impl.h` and `verify_impl.h`, and the p-less proposal calibration
+   (`src/targets/qwen3_6/impl/runtime/p_less_draft_calibration.h` and its state in Flash-Next's
+   `state.h`). Flash-Next and the Qwen3.6 family move onto it.
 
 ## 6. Correctness
 
@@ -757,16 +943,20 @@ Flash-Next's helper Engine suite with exact output equality and no speed change 
   code with production.
   - `gguf_read.py` is the metadata and tensor index reader.
   - `codecs.py` holds exact decoders for IQ1_M, IQ2_XXS, IQ2_XS, Q5_K, Q8_0, IQ4_NL, MXFP4 and
-    MXFP8, cross-checked bit-exactly against gguf-py on random and sampled real blocks.
+    MXFP8, cross-checked bit-exactly against gguf-py on random and sampled real blocks. Its
+    `.ninfer` record decoder is written from `storage-layouts.md`.
   - `state_codecs.py` holds the FP8 SWA, E2M1/E4M3-16 and MXFP4 state quantizers.
   - `engram.py` hashes the rows; its cross-check is the GGUF's `ple.*` constants, already matched in
     [MODEL] §6 item 32.
-  - `forward.py` and `dspark.py` are the model and the drafter.
-- **Numerics.** The reference evaluates the logical formulas from the decoded weights in FP64, with
-  the persistent state codecs applied as specified state. It does not apply [REF]'s
-  activation-quantization profile (FP8 per 32 before every GEMM, FP8 before `wo_a`): that is an
-  implementation profile, not state ([MODEL] §3 item 22), and production and llama.cpp are each
-  measured against the exact formula.
+  - `forward.py` and `dspark.py` are the model and the drafter. `dspark.py` implements the §3.3
+    proposal law and serves M0's acceptance measurement.
+- **Two numerics profiles.**
+  - **Exact** (the oracle): the logical formulas from the decoded weights in FP64, with the
+    persistent state codecs applied as specified state.
+  - **Reference FP8 activations**: the same, with [REF]'s own activation profile switched on, FP8
+    E4M3 with UE8M0 per 32 before every GEMM and FP8 before `wo_a` ([MODEL] §3 item 22). Its KL
+    against the exact oracle is the publisher's own numerics envelope, which depends on no other
+    engine.
 - **Layer streaming.** Weights cannot be held: the kept experts alone are 54 GB per layer in FP64.
   The reference therefore runs one layer at a time for all panel tokens.
   1. It reads the layer's GGUF bytes (about 1.75 GB) and decodes the dense tensors to FP64 (about
@@ -779,143 +969,195 @@ Flash-Next's helper Engine suite with exact output equality and no speed change 
   Engram rows are read from shard 6 by offset. Host RAM is about 20 GB for a 32K-token panel,
   within the floors. It uses 8 threads at most, under the shared-host limit.
 - **Cost.** The matmul cost is 32 GFLOP per token. A 4 × 1,024-token FP64 panel is about 130 TFLOP,
-  roughly 15–30 minutes at 8 threads. The long panel of 40K tokens is about 1.3 PFLOP. It runs in
-  FP32 (numpy sgemm with FP64 reductions in norms, softmax and scores), which AGENTS.md allows for a
-  naive oracle: about 2–3 hours, once per qualification.
-- **Routes.** The reference also writes the routes per token and layer. They are the S0b route counts
-  that seed the initial placement.
+  roughly 15–30 minutes at 8 threads per profile. The long panel of 40K tokens is about 1.3 PFLOP.
+  It runs in FP32 (numpy sgemm with FP64 reductions in norms, softmax and scores), which AGENTS.md
+  allows for a naive oracle: about 2–3 hours, once per qualification.
+- **Routes.** The reference also writes the routes per token and layer, which confirm M0's
+  llama.cpp route counts on the P3 positions.
 
-### 6.2 Panels and gates
+### 6.2 Panels and gates (D8, decided)
+
+ISTA already benchmarked this quant (SWE-bench Verified 77.0, LiveCodeBench v6 88.57, reasoning
+effort 50). The card does not say which engine produced the scores: it gives llama.cpp (b11870 or
+later) run instructions and names Strata as optimized together with the builds. NInfer runs no
+task benchmark: the gates show that NInfer computes the published model within the numerics
+envelope of the publisher's own activation profile. llama.cpp is a secondary comparator for
+attribution, not a gate.
 
 | Panel | Content | Gate |
 |---|---|---|
 | P1 codec | every tensor of the artifact decoded from both files (§2.3 item 6); the tier file byte check | exact |
-| P2 Op | each Op of §5.1 against its oracle at the real shapes, T ∈ {1, 2, 4, 6, 8, 12, 16, 24, 36, 48, 72, 4096}, every codec pair; compute-sanitizer memcheck and racecheck on kernels with shared-memory staging; HIP numerical tests on the R9700 | each Op's named criterion; sanitizer clean |
-| P3 model, short | teacher-forced 8 × 1,024 tokens of coding text (agent transcript slices and source code) against the FP64 reference | below |
-| P4 model, long | one 40K-token coding sequence (exercises ratio-2 groups, the 16,384-position candidate pool restriction at layers 24–36 and the 512 top-k) against the FP32 reference | below |
-| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 12 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; helper on one card against mirrors on the other; retained-lane reuse and fork against fresh prefill | Flash-Next's rules: bit-identity where the route is the same, route-floor envelope otherwise |
-| P6 llama.cpp | the same P3/P4 token streams through llama.cpp ≥ b11870 (CUDA build, experts in host RAM via `--n-cpu-moe`, the same six shards), logits saved with `llama-perplexity --kl-divergence-base` | it sets the comparison KL |
-| P7 DSpark | drafter Ops against `dspark.py`; the lossless test of the accept Op (the existing distribution test); acceptance per hop on P3 under p-less 1.5 | exact distribution test; acceptance recorded |
-| P8 task check | LiveCodeBench v6, a 100–200 problem subset at effort 50, served through the HTTP server | within the binomial interval of the card's 88.57 (D8) |
+| P2 Op | each Op of §5.1 against its FP64 oracle at the real shapes, T ∈ {1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 48, 72, 4096}, every codec pair; compute-sanitizer memcheck and racecheck on kernels with shared-memory staging; HIP numerical tests on the R9700 | each Op's named criterion; sanitizer clean |
+| P3 model, short | teacher-forced 8 × 1,024 tokens of coding text (agent transcript slices and source code) against the exact FP64 reference, with the reference FP8-activation profile, the primary comparator, against the same | the model gate |
+| P4 model, long | one 40K-token coding sequence (exercises ratio-2 groups, the 16,384-position candidate pool restriction at layers 24–36 and the 512 top-k) against the FP32 reference, both profiles | the model gate |
+| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 12 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; helper against primary-only placement and primary mirrors against helper routes; retained-lane reuse and fork against fresh prefill | Flash-Next's rules: bit-identity where the route is the same, route-floor envelope otherwise |
+| P6 llama.cpp (secondary) | the same P3/P4 token streams through llama.cpp b11870 or later (CUDA build, the same six shards), logits saved with `llama-perplexity --kl-divergence-base`. The record documents llama.cpp's real per-op numerics: the build and flags (`--n-cpu-moe`, `--no-op-offload` or not), which expert matmuls run on the CPU (Q8_K activations, int8 per 256) and which on the GPU (Q8_1 MMVQ, int8 MMQ, or IQ1_M's dequantize plus FP16 cuBLAS beyond the MMVQ batch), and its KV state types (whether it applies the FP8 SWA, FP4 compressed-KV and MXFP4 index codecs or stores BF16/F16) | recorded, not a gate: llama.cpp's KL against the oracle and NInfer-against-llama.cpp KL and top-1, beside the gate result; a NInfer KL above llama.cpp's triggers per-layer attribution before merge |
+| P7 DSpark | drafter Ops against `dspark.py`; the existing lossless distribution test of the accept Op with 16-candidate recorded laws; acceptance per hop on P3 under p-less 1.5 | exact distribution test; acceptance recorded |
+| P8 smoke prompts | a few coding prompts through the HTTP server at effort 50: a code-generation task, a multi-turn DSML tool-call exchange (OpenAI and Anthropic), a reasoning-budget cap and a `none` effort turn | well-formed tool calls and reasoning framing, correct code on the generation task |
 | Engine and serving | Engine tests with the real artifact; OpenAI and Anthropic schema tests for DSML tool calls, effort values and rejections | pass |
 
-**Model gate** (P3 and P4). Pass when NInfer's mean KL(oracle‖NInfer) ≤ 1.10 × llama.cpp's mean
-KL(oracle‖llama.cpp), its p99 ≤ 1.25 × llama.cpp's p99, and its top-1 agreement ≥ llama.cpp's
-minus 0.5 points. Where llama.cpp's KL is below the panel's resolution, the gate is the route-floor
-envelope instead: KL against the oracle within the KL between NInfer's own prefill and decode
-routes. Flash-Next adopted that rule after a threshold set below panel resolution failed (phase C,
-2026-11-18). Comparison with the published base numbers (SWE-bench Verified 81.20 base and 77.00
-Coder; LiveCodeBench v6 89.71 and 88.57, at effort 50) is P8 only. NInfer does not run SWE-bench:
-AGENTS.md relies on publisher evidence for model quality.
+**Model gate** (P3 and P4). The envelope E is the reference FP8-activation profile's mean
+KL(oracle‖ref-FP8), with its p99 and top-1. Pass when NInfer's mean KL(oracle‖NInfer) ≤ 1.10 × E,
+its p99 ≤ 1.25 × the profile's p99, and its top-1 agreement with the oracle ≥ the profile's minus
+0.5 points. llama.cpp's KL is not part of the gate: its numerics mix profiles, and its KV state
+types may differ from the reference codecs, which P6 records. Where E is below the panel's
+resolution, the gate is the route-floor envelope instead: KL
+against the oracle within the KL between NInfer's own prefill and decode routes. Flash-Next adopted
+that rule after a threshold set below panel resolution failed (phase C, 2026-11-18).
 
 ## 7. Speed model
 
+All values are model outputs, not measurements. M0 measures the decisive inputs (§8.1) and the
+model is re-evaluated with them before S1–S5.
+
 ### 7.1 Assumptions
 
-All values are estimates from the round model below, which the tables evaluate; S0b measures the
-routing skew and S2–S4 measure every rate before S7 relies on them.
-
 - **Dense.** 5.63 GB per round (every dense tensor except `token_embd`, read once at any T) at 1.43
-  TB/s: 3.93 ms, of which 2.70 ms is before the MoE (attention projections, `hc_fn`, router) and
-  the rest is the shared expert and the head.
+  TB/s. Before the MoE: attention projections, `hc_fn` and the router (3.86 GB) plus the indexer,
+  compressor and `engram_kv` weights (0.34 GB), 2.94 ms. After it: the shared expert (0.97 GB,
+  0.68 ms) and the head with sampling (0.37 ms).
 - **Experts.** Records average 8.6 MB. The distinct experts per layer are 192(1 − (1 − d_lane/192)^C),
-  where d_lane = 192(1 − (1 − 6/192)^(1+0.6(W−1))), which assumes uniform routing with correlated
-  verify columns. This is pessimistic if coding traffic concentrates.
+  where d_lane = 192(1 − (1 − 6/192)^(1+ρ(W−1))) and ρ = 0.6 is the verify-column route
+  independence (1 = independent columns). This assumes uniform routing apart from ρ, which is
+  pessimistic if coding traffic concentrates.
 - **Rates.** 5090 experts run at 1.2 TB/s, R9700 experts at 0.45 TB/s and host-mapped reads at 45
   GB/s (Gen5 x16).
-- **Lookup shares** (5090 / helpers / host). Interim with DSpark: 50% / 47% / 3%. Interim without:
-  55% / 43% / 2%. Final with DSpark: 45% / 35% (x8) + 20% (x4). Final without: 52% / 30% + 18%.
-- **Exchange.** 25 µs per layer exchange on x8 and 30 µs on x4 (Flash-Next measured 17–37 µs on
-  x4). The payload is 5.76 KB up and 10.24 KB down per column that touches the helper. Links run at
-  6.5 GB/s on x4 and 26 GB/s on x8.
-- **Overlap.** From C4 up, lane-split pipelining gives a round of max(5090 busy, helper busy) ×
-  1.07. Below C4 the per-layer critical path is serial.
-- **Fixed costs.** 10 µs per layer of launch overhead, 20 µs per column of attention core, mHC and
-  sampling compute, and 18 MB per lane of KV and indexer reads at 32K context.
-- **DSpark draft.** 3 stages × (127 MB attention + 35 MB shared + distinct experts of 18.8 MB) +
-  `main_proj` + the head + 5 Markov steps, at 1.43 TB/s, plus 0.4 ms latency.
-- **Acceptance.** Per-hop α = 0.55 / 0.70 / 0.80, so τ(K5) = 2.1 / 2.9 / 3.7 tokens per verify. The
-  low case reflects p-less sampling at 1.5 and a drafter trained against the unpruned target.
-  [DSPARK] reports τ 3.1–6.2 at temperature 1 with block 7 on Qwen3. The best arm per C is taken,
-  including K0 with DSpark resident.
-- **Flash-Next reference.** C1 250 and C12 1000 tok/s (the user's p-less figures). C4 and C8 are
-  554 and 612, from the 2026-11-20 helper-placement table (greedy, an older build).
+- **Lookup shares** (5090 / helpers / host). Bring-up: 38–70% / none / the rest. Interim with
+  DSpark: 50% / 47% / 3%; without: 55% / 43% / 2%. Final with DSpark: 44% / 30% (x8) + 25% (x4);
+  without: 51% / 27% + 22%. The final shares are the time-balanced solver's at the model's rates
+  (§4.5); the 5090 share is set by its VRAM.
+- **Exchange.** 25 µs per layer on x8 and 30 µs on x4 (Flash-Next measured 17–37 µs on x4). The
+  payload is 5.76 KB up and 10.24 KB down per column. Links run at 6.5 GB/s on x4 and 26 GB/s on
+  x8.
+- **Overlap.** Flash-Next's lane-split policy: a split only at C ≥ 5, W ≥ 3 and T ≤ 48. A split round
+  is max(5090 busy with the pre-MoE dense read twice, busiest helper) × 1.07 plus the fixed cost.
+  Every other round is serial per layer: pre-MoE dense, then max(5090 MoE branch, busiest helper),
+  then the head.
+- **Fixed cost per round.** 40 layers × (10 µs launch + f) + 20 µs per column (attention core, mHC,
+  sampling) + 18 MB per lane of KV and indexer reads at 32K context + 0.19 ms of exposed Engram
+  latency + 0.06 ms of DSpark ring maintenance when DSpark is resident. f is the fixed per-layer
+  compute beyond launch, **25 µs central**, range 0–65 µs:
+  - Flash-Next's measured C1 K0 is 129.5 tok/s, a 7.72 ms round over 48 layers for at most about
+    3.5 GB of bytes (a 2 ms floor): about 106 µs per layer is not weight bandwidth, against 41 µs
+    in the first version's model (fixed cost plus exchange latency). f = 65 µs is Flash-Next's rate.
+  - DeepSeek has more small Ops per layer (two mHC coefficient passes, the A8 quantizers, RoPE
+    forward and inverse, the state codecs), so f = 0 needs everything fused. The 25 µs central
+    assumes the §4.1 fusion budget; M0 calibrates it.
+- **DSpark draft.** 3 stages × (127 MB attention + 35 MB shared + distinct experts of 18.8 MB over
+  5C draft positions) + `main_proj` (79 MB) + the head (455 MB) + 5 Markov steps reading
+  `markov_head.head` (330 MB), at 1.43 TB/s, plus 0.4 ms latency and 3f. That is 1.98 ms at C1.
+  This assumes exact ingest (7.93 GB resident); §3.2's smaller candidates raise the 5090 share.
+- **Acceptance.** Per-hop α = 0.55 / 0.70 / 0.80, so τ(K5) = 2.2 / 2.9 / 3.7 tokens per verify. The
+  0.70 prior is DFlash2's measured 69–74% on Flash-Next, a different drafter and target; DSpark
+  was trained against the unpruned FP8/FP4 model. [DSPARK] reports τ 3.1–6.2 at temperature 1 with
+  block 7 on Qwen3. The best arm per C is taken, including K0 with DSpark resident.
+- **Flash-Next baseline, one curve.** p-less 1.5 on the current build: C1 250 and C12 1000 tok/s
+  (the user's figures). C4 and C8 are provisional at about 665 and 795: the 2026-11-20
+  helper-placement table's greedy 554 and 612 raised by 20% and 30%, the gain the current build
+  shows at C12 scaled down. M0 measures both under p-less and replaces them.
+- **Weights.** Decode time share C1 62%, C2–C4 22% (the C4 row), C5–C10 12% (the C8 row) and
+  C11–C12 4%. The weighted figure is the share-weighted mean of the per-C ratios.
 
-### 7.2 Decode throughput (aggregate tok/s)
+### 7.2 Decode throughput, final two-helper layout (aggregate tok/s)
 
-| C | Flash-Next | Interim K0, no DSpark loaded | Interim DSpark (α .55 / .70 / .80) | Final K0, no DSpark loaded | Final DSpark (α .55 / .70 / .80) |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 250 | 144 | 159 / **196** / 238 | 164 | 185 / **233** / 288 |
-| 4 | ≈554 | 324 | 294 / **335** / 391 | 477 | 475 / **475** / 541 |
-| 8 | ≈612 | 417 | 375 / **422** / 502 | 633 | 555 / **572** / 683 |
-| 12 | 1000 | 476 | 425 / **498** / 611 | 697 | 608 / **672** / 832 |
+Central assumptions (f = 25 µs, ρ = 0.6, time-balanced helpers, the provisional baseline). The
+best arm is in parentheses.
 
-- **Weighted by decode time share** (C1 62%, C2–C4 22% at the C4 row, C5–C10 12% at the C8 row,
-  C11–C12 4%) at α = 0.70: the final layout with DSpark is about **0.90** of Flash-Next and the
-  interim layout with DSpark about **0.72**.
-- **Without speculation:** final 0.63 and interim 0.58 at C1, which is not acceptable for the C1-heavy
-  traffic.
-- **DSpark's VRAM matters at high C.** At C8 and C12 the final layout without DSpark (633 and 697)
-  beats DSpark at α ≤ 0.70, because DSpark's 7.9 GB displaces hot expert slots. C1–C4 carry 84% of
-  the decode time, so DSpark stays resident by default.
+| C | Flash-Next (provisional p-less) | K0, DSpark resident | No DSpark loaded | DSpark α .55 / .70 / .80 | Ratio at α .70 |
+|---:|---:|---:|---:|---|---:|
+| 1 | 250 | 134 | 138 | 170 (K3) / **219** (K4) / 274 (K5) | 0.88 |
+| 4 | ≈665 | 350 | 369 | 360 (K2) / **436** (K3) / 528 (K5) | 0.66 |
+| 8 | ≈795 | 491 | 525 | 518 (K2) / **618** (K3) / 745 (K5) | 0.78 |
+| 12 | 1000 | 583 | 627 | 609 (K2) / **737** (K3) / 903 (K5) | 0.74 |
+| Weighted | 1.00 | 0.55 | 0.57 | 0.64 / **0.81** / 1.00 | **0.81** |
 
-### 7.2a DeepSeek with two helpers against today's Flash-Next with one
+**Central estimate 0.81, range 0.58–1.07.** The range combines the two largest unknowns:
 
-This is the comparison the user asked for: the final DeepSeek layout (5090 at Gen5 x8, R9700 #2 at
-Gen5 x8, R9700 #1 on the chipset x4, DSpark resident) against Flash-Next as it serves today (5090
-at Gen5 x16, one R9700, DFlash2, p-less 1.5).
+| f per layer | α 0.55 | α 0.70 | α 0.80 |
+|---:|---:|---:|---:|
+| 0 µs | 0.70 | 0.87 | 1.07 |
+| 25 µs (central) | 0.64 | **0.81** | 1.00 |
+| 50 µs | 0.60 | 0.76 | 0.94 |
+| 65 µs (Flash-Next's rate) | 0.58 | 0.73 | 0.91 |
 
-| C | Flash-Next, one helper | DeepSeek, two helpers, DSpark α .55 / .70 / .80 | Ratio at α .70 | DeepSeek, two helpers, no speculation |
-|---:|---:|---:|---:|---:|
-| 1 | 250 | 185 / 233 / 288 | 0.93 | 158 |
-| 4 | ≈554 | 475 / 475 / 541 | 0.86 | 475 |
-| 8 | ≈612 | 555 / 572 / 683 | 0.93 | 555 |
-| 12 | 1000 | 608 / 672 / 832 | 0.67 | 608 |
-| Time-share weighted | 1.00 | 0.78 / 0.90 / 1.10 | **0.90** | 0.71 |
+One-at-a-time sensitivity at the central point:
 
-The weights are C1 62%, C2–C4 22% (the C4 row), C5–C10 12% (the C8 row) and C11–C12 4%. The C4 and
-C8 Flash-Next cells are older greedy figures, so their ratios are optimistic; S11 re-measures both
-engines with the same `serve_bench.py` panel. The C12 gap is structural. The R9700s must stream
-about three quarters of a round's distinct experts, at a combined 0.9 TB/s, while Flash-Next's
-records are a quarter of the size.
+| Input | Values | Weighted |
+|---|---|---|
+| Verify-column route independence ρ | 0.3 / 1.0 | 0.95 / 0.70 |
+| R9700 expert rate | 0.35 / 0.52 TB/s | 0.72 / 0.86 |
+| Helper shares | the first version's 35% / 20% instead of 30% / 25% | 0.75 |
+| Baseline | the first version's greedy C4 554 and C8 612 | 0.87 |
 
-**The interim numbers depend on routing skew.** The table below gives the interim one-helper layout
-with DSpark (tok/s at K0 / best arm at α = 0.70), by the share of lookups that falls on the coldest
-24% of expert bytes, which sit in the pinned host tail. The 5090 and helper shares move with it.
+What changed against the first version's 0.90: the fixed cost (−0.06 at 25 µs), Flash-Next's split
+policy with the doubled pre-MoE read and the omitted 0.34 GB of pre-MoE dense (about −0.04),
+DSpark's Markov bytes and ring maintenance (about −0.01), time-balanced helpers (+0.06) and the
+consistent baseline (−0.06).
+
+Two consequences:
+
+- **Speculation makes the round helper-bound.** At C1 the K4 verify round reads 7 GB of experts
+  against 5.6 GB of dense, so a verify column costs about 0.8–0.95 ms against 0.6 ms for
+  Flash-Next. DSpark gives about +63% at C1 at α 0.70, where DFlash2 doubles Flash-Next's C1, and
+  the best C1 arm is K4 below α 0.75.
+- **DSpark's VRAM matters at high C.** Without DSpark loaded, the 5090 holds 7.9 GB more experts,
+  so K0 at C8–C12 is 7% faster than K0 with DSpark resident. C1–C4 carry 84% of the decode time,
+  so DSpark stays resident; §3.2's budget candidates recover part of the difference.
+
+### 7.3 Interim one-helper layout
+
+With DSpark resident, 3% of lookups on the 16.5 GB host tail, central f and α 0.70: C1 175 (K4),
+C4 316, C8 381, C12 484 tok/s, **0.62** weighted (0.46–0.79 over α 0.55–0.80 and f 0–65 µs). K0 is
+118 / 268 / 353 / 406 (0.45). A single x4 R9700 carries 47% of the lookups and bounds every C.
+The host tail costs 1.4 ms per round at C1 (62 MB at 45 GB/s) and 13.9 ms at C12 (628 MB); at C1
+it hides under the helper branch, and from C4 up it is the largest interim term.
+
+The interim numbers depend on routing skew (K0 / best arm at α 0.70, central f):
 
 | Tail share of lookups | 5090 / R9700 share | C1 | C4 | C8 | C12 |
 |---:|---|---:|---:|---:|---:|
-| 1% (strong skew) | 55% / 44% | 143 / 202 | 377 / 377 | 435 / 452 | 474 / 523 |
-| 3% (assumed in §7.2) | 50% / 47% | 140 / 196 | 294 / 335 | 375 / 422 | 425 / 498 |
-| 8% | 40% / 52% | 114 / 141 | 190 / 210 | 223 / 254 | 245 / 298 |
-| 24% (uniform routing) | 30% / 46% | 63 / 71 | 83 / 90 | 92 / 105 | 99 / 120 |
+| 1% (strong skew) | 55% / 44% | 120 / 181 | 278 / 329 | 369 / 437 | 426 / 509 |
+| 3% (assumed) | 50% / 47% | 118 / 175 | 268 / 316 | 353 / 381 | 406 / 484 |
+| 8% | 40% / 52% | 100 / 129 | 179 / 203 | 215 / 238 | 239 / 293 |
+| 24% (uniform routing) | 30% / 46% | 58 / 67 | 80 / 88 | 90 / 102 | 98 / 119 |
 
-Uniform routing would make the one-helper interim layout unusable: every C would run below 125
-tok/s. That is why stage S0b measures the skew before any interim placement work. If S0b finds a
-tail share above 6%, the interim layout drops DSpark, which halves the tail to 8.1 GB, and the DSpark
-work waits for the second card (D4).
+Uniform routing would make the one-helper interim layout unusable. If M0 finds a tail share above
+6%, the interim layout drops DSpark, which shrinks the tail to 8.5 GB, and DSpark waits for the
+second card (D4).
 
-### 7.3 Where the time goes
+### 7.4 Bring-up layout (5090 and pinned host tail, no helper)
 
-Final layout, K0 rounds, ms per round:
+K0 only, central f. The hottest 24.7 GB of experts are on the 5090 and the other 41.3 GB are read
+in place from pinned host memory at 45 GB/s.
+
+| 5090 share of lookups | C1 | C4 | C8 | C12 |
+|---:|---:|---:|---:|---:|
+| 38% (uniform: the byte share) | 29 | 34 | 37 | 40 |
+| 55% | 37 | 45 | 50 | 53 |
+| 70% | 49 | 64 | 71 | 76 |
+
+This is a bring-up and qualification layout. Whether it stays a product mode is D9.
+
+### 7.5 Where the time goes
+
+Final layout, K0 rounds with DSpark resident, central f, ms per round:
 
 | | C1 | C4 | C8 | C12 |
 |---|---:|---:|---:|---:|
-| Dense before the MoE (attention projections, `hc_fn`, router) | 2.70 | 2.70 | 2.70 | 2.70 |
-| 5090 MoE branch (shared expert plus local experts) | 1.45 | 3.63 | 6.24 | 8.53 |
-| Busiest helper branch (exchange, wire, R9700 experts) | 2.63 | 7.21 | 12.70 | 17.54 |
+| Dense before the MoE (attention projections, indexer, compressor, `engram_kv`, `hc_fn`, router) | 2.94 | 2.94 | 2.94 | 2.94 |
+| 5090 MoE branch (shared expert plus local experts) | 1.44 | 3.57 | 6.11 | 8.35 |
+| R9700 #2 branch, x8 (exchange, wire, experts) | 2.40 | 6.35 | 11.07 | 15.25 |
+| R9700 #1 branch, x4 | 2.45 | 5.97 | 10.22 | 14.01 |
 | Head and sampling | 0.37 | 0.37 | 0.37 | 0.37 |
-| **Round** | **6.32** | **8.42** | **14.42** | **19.73** |
-| DSpark draft (when speculating) | 1.74 | 3.03 | 4.32 | 5.27 |
-| Distinct expert bytes per round | 2.06 GB | 8.0 GB | 14.8 GB | 21.0 GB |
+| Fixed cost (launch, f, per-column compute, KV reads, Engram, ring) | 1.68 | 1.78 | 1.91 | 2.04 |
+| **Round** (K0 rounds never split) | **7.44** | **11.44** | **16.29** | **20.59** |
+| DSpark draft (when speculating) | 1.98 | 3.33 | 4.51 | 5.25 |
+| Distinct expert bytes per round | 2.1 GB | 7.9 GB | 14.8 GB | 20.9 GB |
 
-- **Dense bytes** (5.63 GB) dominate C1, where 70% of the bytes are dense ([FMT] §3.1). From C4 up
-  the round is bound by R9700 bandwidth: both helpers together give 0.9 TB/s against the 5090's
-  1.2. The 5090 can hold only 26% of the expert bytes, so the helpers must stream about three
-  quarters of a round's distinct experts.
-- **Engram.** 48 rows per column (6.9 KB device side). With RAM-tier hits it is about 0.1 ms
-  exposed at C1, and without a tier up to about 0.2 ms (an SSD read lies between sampling and layer
-  1).
+- **Dense bytes** (5.63 GB) dominate C1, where 70% of the bytes are dense ([FMT] §3.1), and the
+  fixed cost is the second term. From C4 up the round is bound by R9700 bandwidth: both helpers
+  together give 0.9 TB/s against the 5090's 1.2, and the 5090 holds only 25% of the expert bytes.
+- **Engram.** 48 rows per column (6.9 KB device side); about 0.1–0.2 ms exposed at C1 (§4.4).
 - **Indexer and KV per lane** (key-scan reads plus the 8.3 MB of SWA and selected rows; [MODEL] §7
   item 37):
 
@@ -926,33 +1168,21 @@ Final layout, K0 rounds, ms per round:
   | 128K | 35 MB | 25 µs |
   | 1M | 191 MB | 0.13 ms |
 
-  At 1M the indexer also costs 22 GFLOP per column on FP4 tensor cores (about 0.03 ms each).
-  Long context is therefore cheap per lane, and it matters only at 1M and C12.
-- **Interim specifics.** In the interim layout the host tail costs about 0.4 ms per round at C1 and
-  about 5 ms at C12 (3% of lookups at 45 GB/s). A single x4 R9700 carries 47% of the lookups, and
-  its branch (3.45–24.2 ms) is the bound at every C.
+  At 1M the indexer also costs 22 GFLOP per column on FP4 tensor cores (about 0.03 ms each). Long
+  context is cheap per lane in decode, and it matters only at 1M and C12.
 
-### 7.4 Levers, ranked by expected value at the C1-weighted mix
+### 7.6 Levers, ranked by expected value at the C1-weighted mix
 
-1. **DSpark (S9).** +40–75% at C1.
-2. **L2 prefetch of the next layer's attention weights while the 5090 waits for the helper at
+1. **DSpark (S9).** About +63% at C1 at α 0.70.
+2. **Fixed-cost fusion (S5).** Each 25 µs per layer is worth about 0.05–0.06 weighted.
+3. **The drafter budget (§3.2, decided in M0).** Each 5 points of 5090 lookup share is about +0.06.
+4. **Time-balanced placement from measured route profiles (S7c, S10)**, then adaptive residency.
+5. **L2 prefetch of the next layer's attention weights while the 5090 waits for the helper at
    C1–C3.** The 96 MB L2 holds one layer's 90 MB of attention projections. This could hide up to
-   about 1 ms of the 2.70 ms; to be measured in S11.
-3. **Placement balance from real route profiles and adaptive residency** (S7, S10). The shares above
-   are assumptions.
-4. **R9700 kernel efficiency.** Each 5 points above 70% gives about +4% at C ≥ 4.
-5. **Dense re-quantization of Q5_K to NVFP4 (lossy, D6).** About −1.0 GB per round, so −0.7 ms at
+   about 1 ms of the 2.94 ms; measured in S11.
+6. **Confidence scheduler** (S11, from S9 logs). A few percent at C1 when acceptance is uneven.
+7. **Dense re-quantization of Q5_K to NVFP4 (lossy, D6).** About −1.0 GB per round, so −0.7 ms at
    every C. It needs quality evidence that does not exist yet.
-
-### 7.5 Falsifiers
-
-Re-plan before S7 if any of these holds:
-
-- the 5090 IQ expert kernel is below 55% at T = 1;
-- the R9700 IQ kernel is below 55%;
-- the dense Q5_K kernel is below 70%;
-- S0b puts less than 35% of lookups in the hottest 26% of expert bytes, or more than 6% in the coldest
-  24% (the interim tail with DSpark).
 
 ## 8. Staged implementation order
 
@@ -966,28 +1196,91 @@ Rules for every stage:
   GB free with a helper, 45 GB without) first.
 - **Builds.** At most 8 jobs (`NINFER_DEV_JOBS=8`) in the `ninfer-builder-dylan` container. One build
   and one GPU job run at a time.
+- **Gates.** Stage gates are correctness gates. Speed is measured in M0 (prototypes) and S11 (the
+  finished feature in serving).
 - **Timing.** The user's merge train has GPU priority. Kernel stages use short slots between its
   steps.
 
+### 8.1 Stage M0: measurement (first, about one week)
+
+M0 builds nothing that ships, and no user-facing llama.cpp serving is planned: agents use
+llama.cpp only as a development and measurement tool. Its llama.cpp is a build of b11870 or later with CUDA (and HIP only if
+a route needs it), made in its own container from a stock CUDA 13.1 devel image, or in a session
+scratchpad, with source and build tree outside the repository; the shared `ninfer-builder` images
+are not changed. It builds with `-j 8` while no other build runs. Its GPU runs take the 5090 or
+R9700 lock per step, and its CPU-resident expert runs (`--n-cpu-moe`) need about 40 GB of host page
+cache (R7), so they run when `free -g` shows the helper-off floor plus that.
+
+| Item | Method | Output | Cost |
+|---|---|---|---|
+| M0.1 Route dump | a small tool over llama.cpp's eval callback (`cb_eval`) that writes, per token and layer, the MoE top-k ids and weights, the inputs of layers 37–39 (mean over the 4 copies) and the final BF16 logits; run teacher-forced on about 16 local coding-agent conversations (2K–8K tokens, about 64K in all) and on text generated by llama.cpp at the model's recommended sampling | the dump that M0.2–M0.4 read | 1 day; 5090 lock for the runs |
+| M0.2 Routing skew | from M0.1: the lookup share of the hottest 16.8 and 24.7 GB of expert bytes (by distinct hits per round) and of the coldest 8.5 and 16.5 GB, per layer and per conversation; per layer, the experts covering 90%, 99% and 99.9% of lookups; a placement trained on half the conversations against hindsight on the other half (Flash-Next's offline counts mispredicted live traffic by 26 points); distinct experts per round at C = 4, 8, 12 from random conversation mixes against the §7.1 formula | the §7 shares; per-layer 5090 slot counts; whether a per-layer kept count below 192 would remove the interim tail (recorded only: a router mask is a model change outside lossless ingest) | CPU, hours |
+| M0.3 Verify-column correlation | from M0.1: distinct experts per layer over W consecutive positions, W = 2..6, per side of the M0.2 placement; fit ρ | ρ for the §7 model and the K table's shape | CPU, hours |
+| M0.4 DSpark acceptance | download shards 44–46 and the small base files (§3.1); `dspark.py` (from S0's codecs and the §3.3 law) fed the M0.1 layer 37–39 means and target logits; per hop, Σ_c min(p'(c), q(c)) with p' the p-less 1.5 target law and q the 16-candidate law at the calibrated T_d; every §3.2 candidate (exact, registered formats after the span scan, pruned experts with routes counted by the same run, the Lucebox draft through its GGUF); c_i logged with each hop. A llama.cpp `--spec-type draft-dspark` run gives a quick token-match lower bound | α per candidate and per hop; acceptance per GB; the confidence data for S11; the drafter route counts for pruning | 2–3 days, mostly CPU |
+| M0.5 Fixed-cost calibration | apply the §7.1 model to Flash-Next's measured rounds (C1 K0 129.5 tok/s and the helper-placement table); price DeepSeek's critical-path kernels per layer from Flash-Next's existing graph node traces, and from one nsys capture of a Flash-Next C1 K0 decode if the traces lack per-node times | f for §7, and the per-layer budget S5 must design to | half a day; at most one short 5090 run |
+| M0.6 Kernel prototypes | prototype kernels on synthetic codes at the real record sizes and the candidate record layout: IQ experts for all three codecs at per-expert T = 1, 2, 3, 6 on the 5090 (register decode into s8 MMA) and on the R9700 (decode once, dot4 per column; iu8 WMMA at T = 6); dense Q5_K at T = 1 and 6 on the 5090 | achieved bandwidths against §5.2; the joint record layout (M6) | 3–4 days; short 5090 and R9700 slots |
+| M0.7 Flash-Next re-baseline | one `serve_bench.py` run under p-less 1.5 at C4 and C8 on the current Flash-Next build, as the user serves it | the §7 baseline's C4 and C8 cells | about 30 minutes of 5090 + R9700 |
+
+**Exit criteria.** M0 ends with §7 re-evaluated on its measured inputs. S1–S5 start when all of
+these hold:
+
+1. **Drafter.** The best §3.2 candidate reaches a mean per-hop acceptance α ≥ 0.60 on coding text
+   under p-less 1.5.
+2. **Routing.** The hottest 25% of expert bytes take at least 35% of lookups, and ρ ≤ 0.8. For the
+   interim layout only: the coldest 16.5 GB take at most 6% of lookups (otherwise D4's no-DSpark
+   interim applies; this does not stop the project).
+3. **Fixed cost.** The calibrated f is at most 50 µs per layer with the §4.1 fusion plan.
+4. **Kernels.** The 5090 IQ prototype reaches 55% of 1,792 GB/s at per-expert T = 1 and the R9700
+   prototype 55% of 640 GB/s, both with T = 2–3 within 15% of their T = 1 time; the Q5_K prototype
+   reaches 70% at T = 1 and 6.
+5. **Overall.** The re-evaluated final-layout weighted ratio against the measured p-less
+   Flash-Next curve is at least 0.75, with C1 at least 190 tok/s.
+
+If an item fails, M0 reports the re-evaluated estimate and the failing input, and the user decides
+between a re-plan (another drafter, a helper-side layout, more fusion) and stopping. These
+thresholds are proposals (D11).
+
+**The bring-up as the second measurement vehicle.** The user allows running the model on the 5090
+alone or with the one R9700 during development. Each measurement comes from whichever source gives
+it sooner: M0's llama.cpp dumps and prototypes come first, because they need no NInfer kernel; the
+NInfer bring-up (S7a on the 5090 with the host tail, S7c with the one R9700) then re-measures on
+its own traffic and replaces M0's figures in §7:
+
+| Measurement | First source | Re-measured by the bring-up |
+|---|---|---|
+| Routing skew, verify-column correlation | M0.1–M0.3 (llama.cpp route dump) | S7a's `--expert-route-profile` on generated coding traffic, including NInfer's own p-less 1.5 generations |
+| DSpark acceptance | M0.4 (`dspark.py` on llama.cpp dumps) | S9's speculation log on the 5090 placement, before S7c's helper tables |
+| Fixed per-layer cost | M0.5 (Flash-Next calibration) | S7b's graph-captured C1 K0 round on the 5090, measured directly |
+| Kernel rates | M0.6 prototypes | S2–S4 kernels inside the S7a/S7c rounds |
+| Helper exchange and split behavior | the model | S7c with the one R9700 |
+
+If a bring-up figure moves the re-evaluated weighted ratio below the M0 exit bar, the plan stops
+for a user decision before S7c (helper work) or S9 (DSpark integration), whichever comes next.
+
+### 8.2 Stages after M0
+
 | Stage | Content | Correctness gate | GPU | Can start |
 |---|---|---|---|---|
-| **S0** reference and oracles | `tools/reference/deepseek_v4_1_flash/` (§6.1); download the base `tokenizer.json`, `encoding/`, `inference/` and `config.json`; codec decoders against gguf-py; Engram hash; tokenizer and encoding fixtures; quantizer rounding answered from [REF]/tilelang (Q1); panel token streams | bit-exact codec cross-checks; hash equality; tokenizer and encoding exact on fixtures | none | **now** (CPU); weight-dependent parts once the GGUF move to `/home/battlefront/ai/` completes |
-| **S0b** routing skew (early, decides the interim layout) | Real prompts: about 16 local coding-agent conversations, 2K–8K tokens each, about 64K tokens in all. Run them teacher-forced through the CPU reference in FP32, logging routes per token and layer; Flash-Next found that teacher-forced routes predict generated-text routes within 0.4 points. Report: the lookup share of the hottest 17.2 GB (the 5090) and of the coldest 16.0 GB and 8.1 GB of expert bytes (the interim tails with and without DSpark), per layer and per conversation; the per-conversation hindsight placement against a global placement trained on the other half (Flash-Next's offline counts mispredicted live traffic by 26 points); and the distinct experts per round at C = 4, 8 and 12 against the §7.1 uniform formula. If llama.cpp exposes route counts, a llama.cpp run on the same prompts cross-checks them. | the route oracle's router matches the reference on P3 positions; the report fills the §7.2a sensitivity row | none (CPU, 8 threads, about 2–4 h) | **right after S0's codec and forward pieces**, before S7 placement work |
-| **S1** formats and converter | §2.1 admission text in `tensor-formats.md`; storage layouts; GGUF converter with closed validation; the Engram tier file writer and its priority section; the artifact reference document | P1 exact on all 72 GB; tier file exact | none | **now** (CPU); the expert record chunk layout is final only after S3 fixes it, so the converter writes it last |
-| **S2** dense kernels (5090) | `linear` Q5_K (A8/A16), the W8G32 A8 route at the model shapes, `grouped_linear`, Q5_K embedding rows, the Q5_K head with FP32 logits; `tools.kdev` Layer 0–3 | P2 at every dense shape; sanitizer | 5090, short slots | **now**, on GPU availability |
-| **S3** IQ expert kernel (5090) | `iq_clamped_experts` for the three codecs and the 8 codec pairs; record layout; re-parameterized grouping, cache admit/fill and partition | P2 at T = 1–4,096; memcheck/racecheck; bandwidth ≥ §5.2 floors | 5090 | **now**, after S2's linear harness |
-| **S4** IQ expert kernel (R9700) | `iq_clamped_experts_helper` (SIMT dot4, iu8 WMMA), the BF16 partial contract, the packet width at 5120 | P2 on the R9700; HIP sanitizer where available; bandwidth floor | R9700 (coordination lock) | **now**, in parallel with S2/S3 (a different GPU, but one build at a time) |
-| **S5** attention, state, mHC, router, Engram Ops (5090) | every remaining §5.1 Op except DSpark's | P2; exact state codecs; sanitizer | 5090 | after S2 (shared harness); Op by Op |
-| **S6** extractions | `src/runtime/expert_offload` (with the `flash-next-dual-helper` base), core row store, executor frontend types; Flash-Next moved onto them | Flash-Next helper Engine suite: exact output equality, speed within noise | 5090 + R9700 (Flash-Next regression) | after the user's current merge train, to avoid conflicts on the Flash-Next files |
-| **S7** Program, one helper | target package, binder, Forward (decode, chunked prefill, verify W), State (§4.2), Engram feeder and RAM tier, interim placement with host tail, helper rounds (decode mailbox, prefill DMA ring), graphs, parity tool | P3, P4, P5, P6 model gate | 5090 + R9700, about 1–2 h per qualification | after S1–S6 |
-| **S8** frontend and Engine | tokenizer, encoding, DSML and reasoning output, effort; `EngineProgram`; CLI and server options (§1.4); `AGENTS.md` and documents (§1.3) | Engine tests; schema tests; tokenizer and encoding oracles | 5090 + R9700 | frontend code **now** (CPU, against the S0 fixtures); integration after S7 |
-| **S9** DSpark | download shards 44–46 (7.93 GB); `MXFP8_E4M3`/`MXFP4_E2M1` admission; append converter; MXFP8 `linear`, MXFP4 expert instance, `dspark_draft_sample`, the DSpark instance of `sparse_mqa_attention`; drafter Program, chain verify, the K table for the interim placement | P2; P7; P5 for verify against decode | 5090 + R9700 | download **now**; kernels after S5; integration after S8 |
-| **S10** two helpers | second `--expert-helper-pci`, three-side placement (x8 warm, x4 cold), mirrors on the slack, link classes, the 5090 at Gen5 x8 (mapped reads halve, with no tail left to read) | P5 helper invariants; Engine suite with two helpers | 5090 + both R9700s | **waits for the second card and the bifurcation cable** |
-| **S11** speed qualification and levers | per-batch K tables per placement under p-less 1.5 at C1–C12; L2 prefetch; balance; corpus Engram priorities; confidence scheduler candidate; KV lending if the interim tail warrants it | no regression of P3–P5; speed at the claimed scope | per the qualification time budget (1–2 h per run) | after S9 (interim), again after S10 |
+| **S0** reference and oracles | `tools/reference/deepseek_v4_1_flash/` (§6.1) with both numerics profiles; the base small files; codec decoders against gguf-py; Engram hash; tokenizer, `encoding.py` and GGUF-Jinja fixtures; quantizer rounding answered from [REF]/tilelang (Q1); panel token streams; the Engram corpus counts and hit-rate curve (§2.5) | bit-exact codec cross-checks; hash equality; tokenizer and encoding exact on fixtures | none | **now** (CPU), in parallel with M0; its codecs and `dspark.py` feed M0.4 |
+| **S1** formats and converter | §2.1 admission text in `tensor-formats.md`; storage layouts (the joint record layout from M0.6); GGUF converter with closed validation; the Engram tier file writer with the corpus-ranked hot-row section; the artifact reference document | P1 exact on all 72 GB; tier file exact | none | after M0's exit (CPU); the record writer after the layout is recorded |
+| **S2** dense kernels (5090) | `linear` Q5_K A8 with fused activation quantizer, the W8G32 A8 route at the model shapes, `grouped_linear`, Q5_K embedding rows, the Q5_K head with BF16 logits; `tools.kdev` Layer 0–3 | P2 at every dense shape; sanitizer | 5090, short slots | after M0 |
+| **S3** IQ expert kernel (5090) | `iq_clamped_experts` for the three codecs and the 8 codec pairs, from the M0.6 prototype and layout; re-parameterized grouping, cache admit/fill and partition | P2 at T = 1–4,096; memcheck/racecheck | 5090 | after S2's linear harness |
+| **S4** IQ expert kernel (R9700) | `iq_clamped_experts_helper` (decode-once SIMT dot4, iu8 WMMA), the BF16 partial contract, the packet width at 5120, on the same record layout | P2 on the R9700; HIP sanitizer where available | R9700 (coordination lock) | after M0, in parallel with S2/S3 (one build at a time) |
+| **S5** attention, state, mHC, router, Engram Ops (5090) | every remaining §5.1 Op except DSpark's, including the fused `index_select` and the prefill SWA transaction, designed to the per-layer fixed-cost budget | P2; exact state codecs; sanitizer | 5090 | after S2 (shared harness); Op by Op |
+| **S6a** row store and frontend extractions | §5.4 items 1 and 2, Flash-Next and the Engine moved onto them | Flash-Next helper Engine suite: exact output equality, speed within noise | 5090 + R9700 (Flash-Next regression) | after the user's current merge train |
+| **S7a** Program bring-up | target package, binder, eager Forward at C1 (decode and chunked prefill), State (§4.2), Engram feeder with the 4 GiB tier, the static 5090-plus-tail placement, parity tool; measured workspace | P3, P4 model gate (P6 recorded); P5 chunked prefill against decode; the route-profile re-measurement (§8.1) | 5090 only | after S1–S3, S5, S6a |
+| **S7b** batching, verify and Engine | B > 1, verify W, CUDA Graphs, `EngineProgram`, the S8 frontend integration, CLI and server options (§1.4) | P5; Engine tests; helper-off sanitizer and ASan; schema tests | 5090 only | after S7a and the S8 frontend code |
+| **S6b** offload and speculation extractions | §5.4 items 3 and 4, Flash-Next and Qwen3.6 moved onto them | Flash-Next helper Engine suite and Qwen3.6 Engine suite: exact output equality, speed within noise | 5090 + R9700 | after S6a |
+| **S7c** one helper | helper rounds (decode mailbox, prefill DMA ring), the interim placement from the solver, the split policy | P5 helper invariants; the model gate repeated on the helper route | 5090 + R9700, about 1–2 h per qualification | after S4, S6b, S7b |
+| **S8** frontend | tokenizer, encoding, DSML and reasoning output, effort mapping; `AGENTS.md` and documents (§1.3) | tokenizer and encoding oracles; P8 smoke prompts once integrated | none, then with S7b | frontend code **now** (CPU, against the S0 fixtures); integration in S7b |
+| **S9** DSpark | the §3.2 candidate M0 chose; its format admission if any; append converter; drafter Ops, `dspark_draft_sample`, the DSpark instance of `sparse_mqa_attention`; drafter Program, chain verify, ring maintenance in every committing forward, the K table per placement; c_i logging | P2; P7; P5 for verify against decode | 5090 (bring-up placement), then + R9700 | kernels after S5; integration after S7b and S6b |
+| **S10** two helpers | second `--expert-helper-pci`, three-side time-balanced placement, primary mirrors with the per-helper side table, link classes, the 5090 at Gen5 x8 | P5 helper invariants; Engine suite with two helpers | 5090 + both R9700s | **waits for the second card and the bifurcation cable** |
+| **S11** speed qualification and levers | per-batch K tables per placement under p-less 1.5 at C1–C12; L2 prefetch; the confidence-scheduler evaluation from S9 logs; the Engram 4 GiB against 16 GiB measurement; adaptive residency | no regression of P3–P5; speed at the claimed scope | per the qualification time budget (1–2 h per run) | after S9 (interim), again after S10 |
+| **Post-v1** | decoder bounded replay as an opt-in `--prefill-mode`, qualified against the full forward on coding prompts (D1); exact truncation reuse (§4.6) after the reference confirms it | its own qualification | | after S11 |
 
-**Immediately startable:** S0, S0b (once the GGUF move completes), S1 and the S8 frontend on the CPU; S2, S3 and S5 kernels on the 5090
-in slots the merge train leaves; S4 on the R9700; the S9 download. **Waits:** S6 for the end of the
-current merge train, S7 for S1–S6, S10 for the second R9700 and the cable.
+**Immediately startable:** M0 (the llama.cpp build and dumps, the base-file download, the
+prototypes) and, on the CPU, S0 and the S8 frontend code. **Waits:** S1–S5 for M0's exit, S6a for
+the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700 and the cable.
 
 ## 9. Risks, open questions and user decisions
 
@@ -995,16 +1288,19 @@ current merge train, S7 for S1–S6, S10 for the second R9700 and the cable.
 
 | # | Risk | Effect | Mitigation |
 |---|---|---|---|
-| R1 | Coding traffic routes uniformly (DeepSeek's bias-balanced routing over a code-selected expert set) | the 5090 share falls toward its 26% byte share; the interim host tail costs several ms per round | S0b measures the skew before any interim placement work; adaptive residency; the final layout has no tail |
-| R2 | IQ decode is ALU-bound on gfx1201 below the 65% floor | every C ≥ 4 slows in proportion | S4 measures first; WMMA from T ≥ 4; LDS grids |
-| R3 | x4 chipset link latency and bandwidth for R9700 #1, shared with the SN850X | C1 per-layer exchange of about 30 µs; wire time at high T | x4 card holds the coldest experts in the final layout; lane-split pipelining |
-| R4 | DSpark acceptance is low under p-less 1.5 with a drafter trained on the unpruned target | C1 gain falls toward the α = 0.55 column (+13–17% instead of +40–48%) | measured in S9 before tables; Lucebox draft or no DSpark as D4 alternatives |
+| R1 | Coding traffic routes uniformly (DeepSeek's bias-balanced routing over a code-selected expert set) | the 5090 share falls toward its 25% byte share; the interim host tail costs several ms per round | M0.2 measures the skew before any kernel; adaptive residency; the final layout has no tail |
+| R2 | The R9700 IQ kernel does not reach its peaks (vector-ALU dual-issue in the decode loop, WMMA tile shapes at per-expert T = 1–3, LDS bank conflicts in grid gathers) | every C ≥ 4 slows in proportion | M0.6 prototypes first; decode once per block; the helper-side layout contingency (§5.2) |
+| R3 | x4 chipset link latency and bandwidth for R9700 #1, shared with the SN850X | per-layer exchange of about 30 µs; wire time at high T and in prefill | the solver includes link terms; lane-split pipelining where Flash-Next's policy admits it |
+| R4 | DSpark acceptance is low under p-less 1.5 with a drafter trained on the unpruned target | weighted ratio falls toward 0.64 | M0.4 measures it before kernels; §3.2 candidates; D4 |
 | R5 | Quantizer rounding details of [REF] (tilelang casts) differ from RNE/saturation assumptions | state codec oracle mismatch | Q1 answered in S0 from the code |
-| R6 | The extractions touch Flash-Next while its merge train runs | conflicts and regressions in the production target | S6 waits for the train; exact-output gate |
-| R7 | llama.cpp comparison needs about 40 GB of host page cache for experts | displaces other services during P6 | run P6 when the host is quiet; once per qualification |
-| R8 | Disk space on the SN850X | the GGUF and tier file leave about 39 GB free | artifact on `ssdpool2nvme`; shard 6 moved there after conversion (D3) |
-| R9 | Frontend scope (DSML parsing, `drop_thinking`, effort) | tool-call regressions | `encoding.py` fixtures, schema tests |
-| R10 | Seven new or reused formats grow the registry | maintenance | admission record; formats retire with the target |
+| R6 | The extractions touch Flash-Next and Qwen3.6 while the merge train runs | conflicts and regressions in the production targets | S6a/S6b wait for the train; exact-output gates |
+| R7 | llama.cpp with CPU-resident experts needs about 40 GB of host page cache | displaces other services during M0 and P6 | run when the host is quiet; per-step `free -g` |
+| R8 | Disk space on the SN850X | the GGUF, the 130 GB tier file and possibly the artifact on one disk | the user's 414 GB cleanup; the artifact path falls back to `ssdpool2nvme` (D3) |
+| R9 | Frontend scope (DSML parsing, `drop_thinking`, effort, the GGUF-Jinja difference) | tool-call regressions | `encoding.py` and Jinja fixtures, schema tests, P8 smoke prompts |
+| R10 | Four to six new formats grow the registry | maintenance | admission record; §3.2 may use registered formats; formats retire with the target |
+| R11 | The R9700s are shared: Flash-Next serving and other sessions use them under the coordination lock, and a DeepSeek serve holds its helpers for its whole lifetime | DeepSeek and Flash-Next helper serving cannot run at once; development queues behind serving | bring-up and S7a–S7b run on the 5090 alone; helper qualification runs are scheduled per step |
+| R12 | The shared offload owner absorbs Flash-Next-specific policy | DeepSeek inherits F3 tail weighting, flex value and KV lending it does not use | those stay Flash-Next parameters or code (§5.4) |
+| R13 | The bring-up layout pins 41.3 GB of host RAM | it fits the 45 GB helper-off floor only on a quiet host | per-step `free -g`; bring-up runs are short |
 
 ### 9.2 Open questions (answered in the stage named)
 
@@ -1013,23 +1309,110 @@ current merge train, S7 for S1–S6, S10 for the second R9700 and the cable.
   oracle comparisons use near-tie margins either way.
 - **Q3 (S0).** Whether the GGUF `token_map` equals `build_compressed_token_map` on the base
   tokenizer.
-- **Q4 (S0).** Whether the base repository's `chat_template.jinja` and `encoding.py` agree. The
-  answer is informative only: `encoding.py` is normative.
-- **Q5 (S9).** The DSpark MoE route scale (1.5 inferred) and whether DSpark uses `bias` only for text.
-- **Q6 (S2–S4).** The achieved kernel bandwidths and the §7.5 falsifiers.
-- **Q7 (S11).** Engram RAM-tier hit rates against capacity, from local traffic counts.
+- **Q4 (S0).** Whether the base repository's `chat_template.jinja`, the GGUF's adapted template and
+  `encoding.py` agree on the fixtures.
+- **Q5 (M0).** The DSpark MoE route scale (1.5 inferred) and whether DSpark uses `bias` only for text.
+- **Q6 (M0).** Whether llama.cpp's eval callback exposes the MoE top-k and the layer-37–39 inputs
+  under selectable names, and whether the Lucebox DSpark GGUF loads against the Coder.
+- **Q7 (S0, S11).** Engram RAM-tier hit rates against capacity, from local traffic counts and then
+  from serving.
 
 ### 9.3 User decisions
 
+Decided (these replace the first version's D-items):
+
+| # | Decision |
+|---|---|
+| D1 | Prefill: the full forward in v1, the faithful forward of the reference model; bounded replay is an approximation whose quality on this pruned 2-bit build is unmeasured. Decoder bounded replay is revisited later as an opt-in mode, qualified against the full forward on coding prompts; if it holds, it may become the default for about 2× prefill |
+| D2 | Default reasoning effort 50; `medium` maps to 50 rather than being rejected |
+| D3 | The GGUF and the Engram tier file stay on the SN850X; the user may free about 414 GB there (the BF16 checkpoint and an old GGUF); the converted artifact's location is configurable, defaulting to the SN850X if space allows and otherwise `ssdpool2nvme` |
+| D5 | Engram RAM tier 4 GiB by default, like Flash-Next's n-gram tier; measure hit rate and round time at 4 GiB against a larger tier once, and propose more only if the speedup is big; the ranking comes from corpus counts |
+| D8 | No LiveCodeBench gate: ISTA benchmarked this quant (SWE-bench Verified 77.0, LiveCodeBench v6 88.57, effort 50; the card names llama.cpp instructions and Strata but not the scoring engine). The quality gates are the per-Op FP64 oracles, the FP64 reference with the reference's own FP8 activation profile as the primary model-level comparator, and a few coding smoke prompts. llama.cpp on the same GGUF is a secondary comparator (KL and top-1, its mixed per-op numerics documented). The user does not try the model through llama.cpp, and no llama.cpp serving is planned |
+| — | Bring-up runs on the 5090 plus a pinned host tail first (§7.4, S7a) |
+
+Open:
+
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | Prefill: exact full forward or decoder bounded replay | exact full forward in v1; bounded replay as a later opt-in mode with its own qualification |
-| D2 | Default reasoning effort | 50, the effort the published Coder figures used (DeepSeek's own default is 75) |
-| D3 | File placement | GGUF at `/home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf/` (as moved) with the Engram tier file beside it; artifact on `ssdpool2nvme`; after conversion move GGUF shard 6 to `ssdpool2nvme` to free 110 GB on the SN850X |
-| D4 | DSpark on the 5090 in the interim layout (it costs 7.9 GB of expert slots) | keep it, and decide from the S9 interim measurement; alternatives are no DSpark until the second card or the 4.9 GB Lucebox draft |
-| D5 | Engram RAM tier in the serve configuration | 24 GiB interim, 40 GiB final |
+| D4 | The drafter form (§3.2) and DSpark in the interim layout | decide from M0.4's acceptance per GB; drop DSpark from the interim layout if M0.2 finds a tail share above 6% |
 | D6 | Lossy NVFP4 re-quantization of the dense Q5_K tensors (about −0.7 ms per round) | no, unless quality evidence appears |
-| D7 | Structured output (JSON schema, grammar) in v1 | rejected in v1; port the token grammar later if needed |
-| D8 | P8 task check (LiveCodeBench v6 subset, about 1–2 h of serving) as a merge gate | yes, at the S8 milestone |
-| D9 | The identity requires a helper (no primary-only placement) | accept |
-| D10 | The three extractions touch Flash-Next (S6) | accept, scheduled after the current merge train |
+| D7 | Structured output (JSON schema, grammar) in v1 | rejected in v1; worth a second look, since current Flash-Next work includes grammar features that a target-neutral port could reuse |
+| D9 | A 5090-only product mode (the bring-up placement, about 30–50 tok/s at C1) at registration, or a required helper | keep the helper required; the mode exists for bring-up and testing either way |
+| D10 | The four extractions touch Flash-Next and Qwen3.6 (S6a, S6b) | accept, scheduled after the current merge train |
+| D11 | M0's exit thresholds (§8.1) | accept as proposed, or set the bar the identity must reach against Flash-Next |
+
+## 10. Review resolution
+
+### 10.1 Correctness review [RC]
+
+| Finding | Resolution | Where |
+|---|---|---|
+| H1 DSpark's proposal law does not fit the accept Op | Design change. The proposal is the softmax at T_d over the top-16 candidates of z_i, recorded exactly as `selector_ids`/`selector_q` [16, K, B]; `dspark_draft_sample` emits that layout and its oracle checks that the recorded law is the sampled one; verification is the Op's block verification for p-less chains, not per-hop min(1, p/q); the head writes BF16 logits | §3.3, §5.1, §4.1, P7 |
+| H2 The llama.cpp bar does not use the numerics the plan said | Design change. A8 is NInfer's chosen profile, not "the evaluated profile" (the card does not name the scoring engine); the reference gains a second profile with [REF]'s FP8 activations, which is the gate's only envelope; llama.cpp becomes a secondary comparator whose real per-op profile (CPU Q8_K, GPU Q8_1/MMQ, IQ1_M dequantize plus FP16 cuBLAS, op offload) and KV state types P6 documents; LiveCodeBench is dropped (D8) | §0 item 5, §6.1, §6.2 |
+| H3 Materialized index scores cannot fit prefill workspace | Design change. DeepSeek's `index_select` is one fused Op (score, ReLU head reduction, streaming two-pass radix select, optional pool mask, layer-20 block stage in the same query-tiled pass) with a workspace bound in columns and selection sizes, about 60 MB at T = 4,096 at any context; `qsa_index_select` is unchanged and only radix-select machinery is shared in `src/ops/kernel/`; the placement budget states the prefill workspace | §4.1 step 6, §5.1, §5.3, §4.5 |
+| M1 Prefill SWA ring write unspecified | Design change: staging workspace, attention over ring plus workspace, post-attention copy of the last 128 rows; decode and verify keep the direct write; the ring stays 256 slots | §4.2, §4.1 step 4, §5.1 |
+| M2 DSpark ring stale in non-drafting rounds | Design change: every committing forward of a DSpark-enabled lane captures layers 37–39 and commit projects them, at any K; 0.06 ms per round in the model | §3.3, §4.1 step 12, §7.1 |
+| M3 `engram_kv` requantizes int8 activations | Design change: `engram_project` takes the IQ4_NL codes as exact int8 activations with d as the activation scale; no decode pass. The reference's BF16 cast of e was exact for the base FP8 table, so the decoded IQ4_NL value is the semantic activation | §4.1 step 1, §5.1 |
+| M4 Completion reservation, `auto` and the 1M pool do not fit | Design change: default `--max-context` 131,072, so `auto` at C12 is 1,572,864 tokens (1.40 GB), holding C12 × (64K + 32K) plus about 420K retained tokens; §4.6 restated against active reservations | §4.2, §1.4, §4.5, §4.6 |
+| M5 Two-helper placement unbalanced | Design change: a solver minimizes the largest per-side busy time, with the prefill link term; about 30% / 25% in the model, +0.06 weighted | §4.5, §7.1, §7.2 |
+| M6 Record layout fixed by S3 alone | Design change: one record contract for both devices, chosen by M0.6's prototypes on both, recorded in `storage-layouts.md` before S1 writes records | §2.2, §8.1, §8.2 |
+| M7 Shared speculative machinery has no owner | Design change: a fourth extraction, `src/runtime/speculation` (K table, step-down, p-less calibration, chain-commit helpers), with Flash-Next and Qwen3.6 moved onto it | §1.2, §5.4, S6b |
+| M8 Load-balanced mirrors contradict the contract; no helper-to-helper copy path | Design change: mirrors are primary-only, with a startup-fixed side table per shape class and per helper, so output depends only on prior traffic; helper-to-helper mirrors are not built, because time-balanced placement does that balancing | §4.5, §1.1 |
+| M9 A8 and exactness wording | Fixed: "lossless (value-exact) ingest", "full forward", A8 and MXFP8 as implementation profiles, [REF] quantizes to FP8 | §0, §1.1, §2.3, §4.3 |
+| L1 Q5_K not exact in FP32; MX formats exact in BF16 | Fixed: the normative Q5_K value is the correctly rounded FP32 `(d·sc)·q − (dmin·m)`; the BF16 statement is limited to the GGML formats | §2.1 |
+| L2 Q8_0 converter fails where it could canonicalize | Design change: negate code and scale together when exact, canonicalize ±0 scales, reject −128 cases and every non-finite scale in every codec | §2.1 |
+| L3 Admission amends half the exclusions | Fixed: the admission record amends the GGUF, affine and microscaling lines | §1.3, §2.1 |
+| L4 `stream_mean` not reusable as is | Design change: a 5120-wide FP32-input instance with its own oracle | §5.1, §5.3 |
+| L5 Indexer FLOP | Fixed: 1.8 GFLOP at 64K and 21.5 at 1M against 32 GFLOP of matmul; not dominant | §4.1 |
+| L5 Missing dense bytes | Fixed: the 0.34 GB of indexer, compressor and `engram_kv` weights are in the pre-MoE term (2.94 ms) | §7.1, §7.5 |
+| L5 Missing tail in prefill | Fixed: the interim prefill bound includes about 0.37 s per sub-chunk of tail reads; the bring-up bound is stated | §4.3 |
+| L5 Inconsistent no-speculation figures | Fixed: the tables give "K0, DSpark resident" and "no DSpark loaded" separately, and the text names which | §0, §3.4, §7.2 |
+| L5 Uniform-routing shares | The 30% / 46% row keeps the first version's interim shares, which assume the 5090 keeps its hottest records under any skew; at uniform routing the byte-proportional 25% / 50% is slightly worse, and either value makes the interim unusable, which is the row's point | §7.3 |
+| L5 S0b runtime | Does not apply any more: the CPU-reference route pass is replaced by M0.1's llama.cpp route dump; the reference only confirms routes on the P3 positions | §8.1, §6.1 |
+| L6 Pad id | Fixed: tokenizer pad 1 and Engram pad 2 are separate values | §2.4, §2.2, §4.4 |
+| L6 Chat template | Design change: S0 compares the GGUF's Jinja template with `encoding.py` on the fixtures and reports any difference to the user before S8 integration | §2.4, Q4 |
+| L6 Contract text on cycle escape and framing repair | Fixed: the identity's contract says they do not exist, and the general sentence is scoped to the Qwen3.6-frontend identities | §1.1, §2.4 |
+| L6 `medium` effort | Design change (D2): `medium` maps to 50 | §1.1, §1.4, §2.4 |
+| L7 Shared R9700s | Added as R11; bring-up and S7a–S7b need no helper | §9.1 |
+| L7 Flash-Next policy in the shared owner | Added as R12; F3 tail weighting, flex value and KV lending stay Flash-Next code | §1.2, §5.4 |
+| L7 Artifact decode check from the layout document | Design change: the `.ninfer` record decoder is written from `storage-layouts.md` | §2.3, §6.1 |
+
+### 10.2 Alternatives review [RA]: ranked changes
+
+| # | Change | Resolution | Where |
+|---:|---|---|---|
+| 1 | Measurement stage first | Adopted as M0 with the user's item list, a llama.cpp b11870+ CUDA build outside the shared images (a measurement tool only), and exit criteria; the NInfer bring-up re-measures on its own traffic as soon as it runs | §8.1 |
+| 2 | Correct the speed model | Adopted: fixed per-layer cost (25 µs central, 0–65 µs), Flash-Next's split policy with the doubled pre-MoE read, one provisional p-less baseline, the tail text; central 0.81, range 0.58–1.07 | §7 |
+| 3 | Balance the helpers by time | Adopted: solver over measured rates, about 30% / 25% | §4.5, §7 |
+| 4 | Drafter as a VRAM budget | Adopted: four candidates ranked by acceptance per GB in M0.4, ties to registered formats (D4) | §3.2 |
+| 5 | Bring up on the 5090 plus host tail | Adopted as the bring-up path (S7a, S7b); a 5090-only product mode stays D9 | §0 item 3, §7.4, §8.2 |
+| 6 | Per-expert T = 1–3 floors, decode once on the helper, rank by distinct hits | Adopted | §5.1, §5.2, §4.5 |
+| 7 | Design for fixed cost in S5 | Adopted: fused quantizers, norms, RoPE and codecs; a 35 µs per-layer budget calibrated in M0.5 | §4.1, S5 |
+| 8 | Free 5090 VRAM: smaller default pool, measured workspace | The measured workspace is adopted (S7a). A smaller pool is not: completion reservation needs C12 × (prompt + output) plus retention, so the `auto` pool grows to 1.40 GB (M4); the cost is about 55 slots, about −1 point of 5090 share, which the model includes | §4.2, §4.5 |
+| 9 | Confidence-scheduler experiment from the first DSpark logs | Adopted: S9 logs c_i per hop, S11 evaluates offline; M0.4 already yields data | §3.3, S11 |
+| 10 | Engram corpus-count priority, small RAM tier | Adopted (D5): 4 GiB default, corpus-ranked hot-row section at first write, one 4 against 16 GiB measurement. The hot-row section also lets a small tier load in under a second instead of streaming the 113 GB file | §2.5, §4.4 |
+| 11 | Drop the A16 routes and interim lending | Adopted | §5.1, §4.6 |
+| 12 | Exact truncation reuse by triangular SWA replay | Recorded as post-v1, to be confirmed against the reference; no checkpoints are designed | §4.6, §8.2 |
+| 13 | Keep the in-kernel IQ decode | Kept; a helper-side layout is the R2 contingency only | §5.2 |
+| 14 | Keep the full forward and DSpark as the only drafter | Kept (D1) | §4.3, §3.4 |
+
+### 10.3 Alternatives review [RA]: speed-model corrections and other points
+
+| Point | Resolution | Where |
+|---|---|---|
+| §2.1 tail cost text (0.4 / 5 ms) | Fixed: 1.4 ms at C1 and 13.9 ms at C12 | §7.3 |
+| §2.1 fixed costs against §4.1 and §5.2 | Fixed: the fixed term is 10 µs launch plus f per layer, with f central 25 µs calibrated against Flash-Next's 106 µs | §7.1 |
+| §2.1 DSpark Markov bytes | Fixed: 330 MB more per draft, 1.98 ms at C1 | §7.1 |
+| §2.2 A fixed per-layer cost | Adopted (range table) | §7.2 |
+| §2.2 B lane-split policy and doubled dense read | Adopted: K0 rounds and C4 never split | §7.1, §7.5, §4.5 |
+| §2.2 C one baseline | Adopted: one provisional p-less curve, measured in M0.7 | §7.1 |
+| §2.2 D helper shares | Adopted (change 3) | §4.5 |
+| §2.3 speculation makes the round helper-bound; best C1 arm K4 | Adopted; the model gives K4 at α 0.70 | §7.2 |
+| §2.3 per-expert T = 1–3 | Adopted (change 6) | §5.2 |
+| §3 cheaper measurements | Adopted in M0; the x4 latency probe is left out (its whole range is 0.87–0.93 in [RA]'s model), and "serve the GGUF from llama.cpp" is not needed for model worth after D8 | §8.1 |
+| §4.4 per-layer 90/99/99.9% counts and a kept count below 192 | Measured in M0.2 and recorded; a router mask is not built in v1 | §8.1 |
+| §4.4 prefer x8 for prefill | The solver includes the x4 prefill link term; mirrors are primary-only, so there is no x8 mirror choice | §4.5 |
+| §4.7 mirrors and adaptive residency not gating the first release | Adopted: static solver placement first | §4.5, §4.6 |
+| §4.7 graph capture after eager C1 | Adopted: S7a is eager C1, S7b adds graphs | §8.2 |
+| §4.7 D7 second look | Recorded in D7 | §9.3 |
+| Corrected fact: R9700 int8 throughput per byte | The R9700 has about 600 int8 TOPS per TB/s against the 5090's 470, and more FP32 and LDS per byte; no claim of a structural IQ-decode deficit remains, and R2 is about reaching its peaks | §5.2, §9.1 |
