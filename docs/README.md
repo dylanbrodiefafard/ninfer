@@ -64,6 +64,7 @@ Artifact and model references:
 - [Qwen3.6-family 27B model semantics and family/Variant structure](maintainer/qwen3.6-27b-model.md)
 - [Qwen3.8-27B artifact contract: inventory, formats, conversion, and binding](maintainer/qwen3.8-27b-artifact.md)
 - [Qwen3.8-Flash-Next artifact: inventory, formats, routed-expert records, and conversion](maintainer/qwen3.8-flash-next-artifact.md)
+- [DeepSeek-V4.1-Flash artifact: inventory, GGUF formats, conversion, and the Engram tier file](maintainer/deepseek-v4.1-flash-artifact.md)
 
 Pending plans:
 

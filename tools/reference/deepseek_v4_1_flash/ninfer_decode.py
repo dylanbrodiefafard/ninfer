@@ -1,0 +1,160 @@
+"""Exact value decoders for the stored tensors of a `deepseek-v4.1-flash/gsq-rco-coder` artifact.
+
+Written from `docs/maintainer/storage-layouts.md` (Sections 3, 7 and 8) and the format formulas
+of `docs/maintainer/tensor-formats.md` (Sections 3.6 and 6.2), not from the converter or the
+layout codec: each decoder reads the stored fields where the layout places them and evaluates the
+normative weight formula. They return float32 values, exact for every format here (IQ values in
+FP64 before the exact cast, Q5_K through `codecs.decode_q5_k` on the unchanged GGUF blocks).
+"""
+
+import numpy as np
+
+from .codecs import _IQ1S, _IQ2XS, _IQ2XXS, _KSIGNS, decode_q5_k
+
+TILE_ROWS = 16
+LANES = 32
+CHUNK_BYTES = {"GGML_IQ2_XXS": 1056, "GGML_IQ2_XS": 1184, "GGML_IQ1_M": 896}
+Q5K_BLOCK = 176
+
+
+def _f16(raw: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(raw).view("<f2").astype(np.float64)
+
+
+def _assemble(w: np.ndarray, tiles: int, k_blocks: int) -> np.ndarray:
+    """[tiles, k_blocks, r, g, ib, t, j] values -> [rows, K] with row 16 m + 8 r + g and
+    K 256 q + 32 ib + 8 t + j."""
+    return (
+        w.transpose(0, 2, 3, 1, 4, 5, 6)
+        .reshape(tiles * TILE_ROWS, k_blocks * 256)
+        .astype(np.float32)
+    )
+
+
+def _by_lane(stream: np.ndarray, tiles: int, k_blocks: int, per_lane: int) -> np.ndarray:
+    """A per-lane stream [tiles, k_blocks, 32 * per_lane] as [tiles, k_blocks, g, t, per_lane]."""
+    return stream.reshape(tiles, k_blocks, 8, 4, per_lane)
+
+
+def _entries(stream: np.ndarray) -> np.ndarray:
+    """Per-lane entry values [..., g, t, e] (e = 2 ib + r) as [..., r, g, ib, t]."""
+    lead = stream.shape[:-3]
+    return stream.reshape(*lead, 8, 4, 8, 2).transpose(
+        *range(len(lead)), len(lead) + 3, len(lead), len(lead) + 2, len(lead) + 1
+    )
+
+
+def _row_d(chunks: np.ndarray, offset: int) -> np.ndarray:
+    """The FP16 d of rows g + 8 r (u16 at offset + 4 g + 2 r) as [tiles, k_blocks, r, g]."""
+    d = _f16(chunks[..., offset : offset + 32]).reshape(*chunks.shape[:2], 8, 2)
+    return d.transpose(0, 1, 3, 2)
+
+
+def decode_iq2_xxs_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
+    tiles, k_blocks = rows // TILE_ROWS, k // 256
+    c = np.ascontiguousarray(plane).reshape(tiles, k_blocks, CHUNK_BYTES["GGML_IQ2_XXS"])
+    idx = _entries(_by_lane(c[..., 0:512], tiles, k_blocks, 16)).astype(np.int64)
+    words = _by_lane(c[..., 512:1024].copy().view("<u8"), tiles, k_blocks, 2)  # [..., g, t, h]
+    ib = np.arange(8)
+    r = np.arange(2)
+    # sign index of (r, ib) in word ib // 4 at bit 7 (2 (ib % 4) + r): [..., r, g, ib, t]
+    word_of_ib = words[..., ib // 4]  # [..., g, t, ib]
+    shift = (7 * (2 * (ib % 4)[None, :] + r[:, None])).astype(np.uint64)  # [r, ib]
+    signs = (word_of_ib[..., None, :] >> shift[None, None, None, :, :]) & np.uint64(127)
+    signs = signs.transpose(0, 1, 4, 2, 5, 3).astype(np.int64)  # [..., r, g, ib, t]
+    # ls of sub-block 2 t + h, row (g, r) in word h of lane (g, t) at bit 56 + 4 r
+    ls = (words[..., None] >> (56 + 4 * r).astype(np.uint64)) & np.uint64(15)  # [..., g, t, h, r]
+    ls = ls.reshape(tiles, k_blocks, 8, 8, 2).transpose(0, 1, 4, 2, 3).astype(np.float64)
+    scale = _row_d(c, 1024)[..., None] * (2 * ls + 1) / 8  # [..., r, g, ib]
+    values = _IQ2XXS[idx] * _KSIGNS[signs]  # [..., r, g, ib, t, j]
+    return _assemble(scale[..., None, None] * values, tiles, k_blocks)
+
+
+def decode_iq2_xs_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
+    tiles, k_blocks = rows // TILE_ROWS, k // 256
+    c = np.ascontiguousarray(plane).reshape(tiles, k_blocks, CHUNK_BYTES["GGML_IQ2_XS"])
+    low = _by_lane(c[..., 0:512].copy().view("<u2"), tiles, k_blocks, 8)
+    high = _by_lane(c[..., 512:1024].copy().view("<u2"), tiles, k_blocks, 8)
+    codes = _entries(np.concatenate((low, high), axis=-1)).astype(np.int64)  # e = 2 ib + r
+    # byte 2 h + r of lane (g, t): scales[2 t + h] of row (g, r); low nibble half 0, high half 1
+    sc = _by_lane(c[..., 1024:1152], tiles, k_blocks, 4).reshape(tiles, k_blocks, 8, 4, 2, 2)
+    sc = sc.reshape(tiles, k_blocks, 8, 8, 2).transpose(0, 1, 4, 2, 3).astype(np.int64)  # r, g, ib
+    halves = np.stack((sc & 15, sc >> 4), axis=-1)  # [..., r, g, ib, half]
+    s = halves[..., np.array([0, 0, 1, 1])].astype(np.float64)  # [..., r, g, ib, t]
+    scale = _row_d(c, 1152)[..., None, None] * (2 * s + 1) / 8
+    values = _IQ2XS[codes & 511] * _KSIGNS[codes >> 9]
+    return _assemble(scale[..., None] * values, tiles, k_blocks)
+
+
+def decode_iq1_m_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
+    tiles, k_blocks = rows // TILE_ROWS, k // 256
+    c = np.ascontiguousarray(plane).reshape(tiles, k_blocks, CHUNK_BYTES["GGML_IQ1_M"])
+    qs = _entries(_by_lane(c[..., 0:512], tiles, k_blocks, 16)).astype(np.int64)
+    qh_word = _by_lane(c[..., 512:768].copy().view("<u8"), tiles, k_blocks, 1)[..., 0]
+    e = np.arange(16, dtype=np.uint64)
+    nibbles = ((qh_word[..., None] >> (4 * e)) & np.uint64(15)).astype(np.int64)  # [..., g, t, e]
+    nibbles = _entries(nibbles)
+    grid_index = qs | ((nibbles & 7) << 8)
+    delta = np.where((nibbles & 8) != 0, -0.125, 0.125)
+    words = c[..., 768:864].copy().view("<u4").reshape(tiles, k_blocks, 8, 3).astype(np.uint64)
+    low = words[..., 0] | (words[..., 1] << np.uint64(32))
+    high = words[..., 2]
+    s = np.empty((tiles, k_blocks, 2, 8, 8, 2), dtype=np.float64)  # [..., r, g, ib, h]
+    for r in range(2):
+        for ib in range(8):
+            for h in range(2):
+                p = 3 * (16 * r + 2 * ib + h)
+                if p + 3 <= 64:
+                    field = low >> np.uint64(p)
+                elif p >= 64:
+                    field = high >> np.uint64(p - 64)
+                else:
+                    field = (low >> np.uint64(p)) | (high << np.uint64(64 - p))
+                s[:, :, r, :, ib, h] = field & np.uint64(7)
+    s = s[..., np.array([0, 0, 1, 1])]  # [..., r, g, ib, t]: groups 0, 1 half 0, groups 2, 3 half 1
+    scale = _row_d(c, 864)[..., None, None] * (2 * s + 1) / 8
+    q8 = 8 * (_IQ1S[grid_index] + delta[..., None])  # exact: in {+-1, +-7, +-9}
+    return _assemble(scale[..., None] * q8, tiles, k_blocks)
+
+
+PLANE_DECODERS = {
+    "GGML_IQ2_XXS": decode_iq2_xxs_plane,
+    "GGML_IQ2_XS": decode_iq2_xs_plane,
+    "GGML_IQ1_M": decode_iq1_m_plane,
+}
+
+
+def iq_plane_bytes(format_name: str, rows: int, k: int) -> int:
+    return rows // TILE_ROWS * (k // 256) * CHUNK_BYTES[format_name]
+
+
+def decode_q5k_rows(payload: np.ndarray, rows: int, k: int) -> np.ndarray:
+    """`ggml-block-rows-v1`: the unchanged Q5_K blocks of each row, decoded to [rows, K]."""
+    return decode_q5_k(payload).reshape(rows, k)
+
+
+def decode_w8_row_split(payload: np.ndarray, rows: int, k: int) -> np.ndarray:
+    """`row-split-k128-v1` W8G32_F16S with K % 128 == 0 (no physical padding): the int8 code plane
+    [rows, K], then the binary16 scale plane [rows, K / 32] at the next 256-byte boundary;
+    w = binary32(s) * q."""
+    if k % 128:
+        raise ValueError("this decoder covers unpadded K only")
+    base = rows * k
+    scale_offset = -(-base // 256) * 256
+    payload = np.ascontiguousarray(payload).reshape(-1)
+    if payload.size != scale_offset + rows * (k // 32) * 2:
+        raise ValueError("W8G32 payload size differs from the row-split geometry")
+    codes = payload[:base].view(np.int8).reshape(rows, k // 32, 32)
+    scale_words = payload[scale_offset:].copy().view("<u2").reshape(rows, k // 32)
+    scales = _f16(payload[scale_offset:]).reshape(rows, k // 32, 1)
+    # W8G32_F16S validity (tensor-formats.md Sections 5.2, 6.1): codes in [-127, 127]; scales
+    # finite and nonnegative without negative zero; a +0 scale only with zero codes.
+    zero_scale = scale_words == 0
+    if (
+        (codes == -128).any()
+        or (scale_words & 0x8000).any()
+        or not np.isfinite(scales).all()
+        or codes[zero_scale].any()
+    ):
+        raise ValueError("W8G32_F16S payload violates the code or scale domain")
+    return (scales * codes.astype(np.float64)).reshape(rows, k).astype(np.float32)
