@@ -113,7 +113,8 @@ weight_tests() {
       echo "27B real tests (ordinary and DFlash), including load-plan and serve-prepend"
       ;;
     NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS|NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
-      echo "ninfer_qwen3_8_flash_next_engine_real_test, program-parity"
+      echo "ninfer_qwen3_8_flash_next_engine_real_test, program-parity, helper (HIP builds);" \
+        "ninfer_artifact_direct_stream_real_test (weights only)"
       ;;
   esac
 }

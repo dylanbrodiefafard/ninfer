@@ -215,7 +215,11 @@ concurrent greedy requests are compared with solo runs by the near-tie/logprob c
 pool wait and still equal their solo runs, a short prompt finishes inside a long prompt's prefill,
 and decode and mid-prefill cancellation leave a later request unchanged. The second compares greedy
 Engine output with the target Program's own prefill and decode on a two-super-chunk prompt.
-The same executable's `--reuse-parity` mode measures default versus independently shifted cold
+In a HIP-enabled build, `ninfer_qwen3_8_flash_next_helper_real_test` runs the same executable's
+`--helper-smoke` mode with both variables and `NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI`.
+`ninfer_artifact_direct_stream_real_test` needs only `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS`: it
+streams every routed record of that artifact and compares each with a direct read, without a GPU.
+The engine executable's `--reuse-parity` mode measures default versus independently shifted cold
 routes and requires retained/restored logits to match the shifted route byte-for-byte. Its
 `--ram-tiers` and `--disk-tiers` modes check fresh-lane checkpoint restore, exact-prefix and
 suffix/decode behavior, source-preserving disposable turns and exact system-prefix logits.
