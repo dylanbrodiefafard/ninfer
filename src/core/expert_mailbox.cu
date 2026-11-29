@@ -1,6 +1,7 @@
 #include "core/expert_mailbox.cuh"
 #include "core/expert_mailbox.h"
 
+#include <chrono>
 #include <stdexcept>
 #include <string>
 
@@ -56,15 +57,24 @@ __device__ void copy_bytes(void* destination, const void* source, std::uint32_t 
 // the ingress line and claims the writer guard (claim_writer) before any payload store, and clears
 // it after publication. Every writer's stores precede its system fence and the CTA barrier, which
 // precede the leader's release store of the publication word. No payload access for SKIP.
+// kHeld (qualification only) makes a writable leader spin for hold_ns of the global timer after it
+// has read the ingress line and, on the request-DMA route, claimed the guard, before any payload
+// store: a writer stalled mid-copy. The production instantiation has no hold.
+template <bool kHeld>
 __global__ void __launch_bounds__(kCopyThreads)
     publish(ExpertMailboxView view, std::uint32_t layer, const void* x, const void* ids,
-            const void* weights, const std::uint32_t* count, std::uint32_t tokens) {
+            const void* weights, const std::uint32_t* count, std::uint32_t tokens,
+            std::uint64_t hold_ns) {
     __shared__ bool writable;
     const bool guarded = tokens >= kExpertMailboxDmaTokens;
     expert_wire_cuda::Ingress round{};
     if (threadIdx.x == 0) {
         round    = expert_wire_cuda::ingress(view);
         writable = !guarded || expert_wire_cuda::claim_writer(view, layer, round.sequence);
+        if constexpr (kHeld) {
+            const std::uint64_t start = expert_wire_cuda::now_ns();
+            while (writable && expert_wire_cuda::now_ns() - start < hold_ns) { __nanosleep(1000); }
+        }
     }
     __syncthreads();
     if (!writable) { return; }
@@ -165,17 +175,35 @@ void checked_copy(cudaError_t status) {
         throw HipError(std::string("expert mailbox CUDA copy: ") + cudaGetErrorString(status));
     }
 }
+
+void check_packet(const ExpertMailboxView& view, std::uint32_t layer, std::uint32_t tokens) {
+    check_layer(layer);
+    if (tokens == 0 || tokens > view.capacity) {
+        throw std::invalid_argument("expert mailbox packet columns outside the ring's capacity");
+    }
+}
 } // namespace
 
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
                                  const void* ids, const void* weights, const std::uint32_t* count,
                                  std::uint32_t tokens, void* stream) {
-    check_layer(layer);
-    if (tokens == 0 || tokens > view.capacity) {
-        throw std::invalid_argument("expert mailbox packet columns outside the ring's capacity");
+    check_packet(view, layer, tokens);
+    publish<false><<<1, kCopyThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        view, layer, x, ids, weights, count, tokens, 0);
+    checked_launch();
+}
+
+void expert_mailbox_cuda_publish_held(ExpertMailboxView view, std::uint32_t layer, const void* x,
+                                      const void* ids, const void* weights,
+                                      const std::uint32_t* count, std::uint32_t tokens,
+                                      std::chrono::microseconds hold, void* stream) {
+    check_packet(view, layer, tokens);
+    if (hold.count() < 1 || hold.count() > 1'000'000) {
+        throw std::invalid_argument("expert mailbox publish hold must be 1 to 1,000,000 us");
     }
-    publish<<<1, kCopyThreads, 0, static_cast<cudaStream_t>(stream)>>>(view, layer, x, ids, weights,
-                                                                       count, tokens);
+    publish<true><<<1, kCopyThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        view, layer, x, ids, weights, count, tokens,
+        static_cast<std::uint64_t>(hold.count()) * 1000);
     checked_launch();
 }
 

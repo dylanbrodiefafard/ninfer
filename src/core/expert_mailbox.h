@@ -3,6 +3,7 @@
 #include "core/expert_mailbox_protocol.h"
 #include "core/hip_device.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -139,6 +140,15 @@ void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, co
                                  std::uint32_t tokens, void* stream);
 void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
                                  const std::uint32_t* count, void* partial, void* stream);
+// Qualification only: expert_mailbox_cuda_publish whose writer, once it has read the ingress line
+// and, from kExpertMailboxDmaTokens columns on, claimed the writer guard, waits `hold` (1 to
+// 1,000,000 us, std::invalid_argument otherwise) on the global timer before its first payload
+// store. On the request-DMA route the guard stays claimed meanwhile, so a helper import that stops
+// in that window (cancellation, deadline) seals the slot and waits for the writer to finish.
+void expert_mailbox_cuda_publish_held(ExpertMailboxView view, std::uint32_t layer, const void* x,
+                                      const void* ids, const void* weights,
+                                      const std::uint32_t* count, std::uint32_t tokens,
+                                      std::chrono::microseconds hold, void* stream);
 
 // HIP side of a round, in stream order per layer L and ring: expert_mailbox_hip_import(L) acquires
 // request L of the view's ring, whose packet must have `tokens` columns, into caller-owned VRAM
