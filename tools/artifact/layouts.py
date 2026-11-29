@@ -19,10 +19,17 @@ from typing import TypeAlias
 
 import torch
 
+from .ggml_layouts import (
+    BLOCK_ROW_FORMATS,
+    IQ_TILE_FORMATS,
+    ggml_block_rows_geometry,
+    iq_lane_tiles_geometry,
+)
 from .numeric import (
     DirectFormat,
     ExpertCodeFormat,
     Fp8RowFormat,
+    GgmlBlockFormat,
     NumericFormat,
     Nvfp4Format,
     QuantFormat,
@@ -139,6 +146,9 @@ MOE_EXPERT_TILES_V1 = Layout(
     frozenset(("F3G32_E4M3FN", "E2M1G16_E4M3FN")),
 )
 
+IQ_LANE_TILES_V1 = Layout("iq-lane-tiles-v1", 256, IQ_TILE_FORMATS)
+GGML_BLOCK_ROWS_V1 = Layout("ggml-block-rows-v1", 256, BLOCK_ROW_FORMATS)
+
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -148,6 +158,8 @@ LAYOUTS = MappingProxyType(
             BLOCKSCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
             MOE_EXPERT_TILES_V1,
+            IQ_LANE_TILES_V1,
+            GGML_BLOCK_ROWS_V1,
         )
     }
 )
@@ -366,6 +378,14 @@ def encoded_size(
         if not isinstance(numeric_spec, ExpertCodeFormat):
             raise ValueError("moe-expert-tiles-v1 requires an expert code format")
         return expert_tiles_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is IQ_LANE_TILES_V1:
+        if not isinstance(numeric_spec, GgmlBlockFormat):
+            raise ValueError("iq-lane-tiles-v1 requires a GGML IQ format")
+        return iq_lane_tiles_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is GGML_BLOCK_ROWS_V1:
+        if not isinstance(numeric_spec, GgmlBlockFormat):
+            raise ValueError("ggml-block-rows-v1 requires GGML_Q5_K")
+        return ggml_block_rows_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")
 
 

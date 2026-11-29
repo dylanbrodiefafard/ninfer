@@ -34,6 +34,10 @@ enum class NumericFormat {
     FP8_E4M3FN_ROW_BF16S,
     F3G32_E4M3FN,
     E2M1G16_E4M3FN,
+    GGML_IQ1_M,
+    GGML_IQ2_XXS,
+    GGML_IQ2_XS,
+    GGML_Q5_K,
 };
 
 enum class StorageLayout {
@@ -42,6 +46,8 @@ enum class StorageLayout {
     BlockScaleK16M128x4V1,
     RowScaleV1,
     MoeExpertTilesV1,
+    IqLaneTilesV1,
+    GgmlBlockRowsV1,
 };
 
 enum class ResourceEncoding {
@@ -115,6 +121,35 @@ struct ExpertTilesGeometry {
 
 ExpertTilesGeometry expert_tiles_geometry(NumericFormat format,
                                           std::span<const std::uint64_t> shape);
+
+// iq-lane-tiles-v1 over [experts, rows, K] (GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS): per expert, a
+// plane of chunks (16 rows by one 256-K super-block), chunk (m, q) at (m * k_blocks + q) *
+// chunk_bytes, each the bits of its 16 GGUF blocks rearranged into lane streams; no padding.
+struct IqLaneTilesGeometry {
+    std::uint64_t experts       = 0;
+    std::uint64_t rows          = 0;
+    std::uint64_t columns       = 0;
+    std::uint64_t tiles         = 0;
+    std::uint64_t k_blocks      = 0;
+    std::uint64_t chunk_bytes   = 0;
+    std::uint64_t plane_bytes   = 0;
+    std::uint64_t encoded_bytes = 0;
+};
+
+IqLaneTilesGeometry iq_lane_tiles_geometry(NumericFormat format,
+                                           std::span<const std::uint64_t> shape);
+
+// ggml-block-rows-v1 over [rows, K] or [groups, rows, K] (GGML_Q5_K): the GGUF super-blocks of each
+// row in K order, rows in C order, with no padding.
+struct GgmlBlockRowsGeometry {
+    std::uint64_t rows          = 0; // product of every dimension except K
+    std::uint64_t columns       = 0;
+    std::uint64_t row_bytes     = 0;
+    std::uint64_t encoded_bytes = 0;
+};
+
+GgmlBlockRowsGeometry ggml_block_rows_geometry(NumericFormat format,
+                                               std::span<const std::uint64_t> shape);
 
 struct TensorDescriptor {
     std::string name;

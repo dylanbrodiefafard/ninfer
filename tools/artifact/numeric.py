@@ -56,8 +56,19 @@ class ExpertCodeFormat:
     group_size: int
 
 
+@dataclass(frozen=True, slots=True)
+class GgmlBlockFormat:
+    """A GGUF weight codec admitted exactly: fixed-size blocks of ``block_elems`` K-consecutive
+    weights, each ``block_bytes`` long, whose bit fields and normative values are those of ggml
+    (``tensor-formats.md`` Section 3.6)."""
+
+    name: str
+    block_bytes: int
+    block_elems: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | ExpertCodeFormat
+    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | ExpertCodeFormat | GgmlBlockFormat
 )
 
 
@@ -73,6 +84,10 @@ NVFP4 = Nvfp4Format("NVFP4", 16)
 FP8_E4M3FN_ROW_BF16S = Fp8RowFormat("FP8_E4M3FN_ROW_BF16S")
 F3G32_E4M3FN = ExpertCodeFormat("F3G32_E4M3FN", 3, 32)
 E2M1G16_E4M3FN = ExpertCodeFormat("E2M1G16_E4M3FN", 4, 16)
+GGML_IQ1_M = GgmlBlockFormat("GGML_IQ1_M", 56, 256)
+GGML_IQ2_XXS = GgmlBlockFormat("GGML_IQ2_XXS", 66, 256)
+GGML_IQ2_XS = GgmlBlockFormat("GGML_IQ2_XS", 74, 256)
+GGML_Q5_K = GgmlBlockFormat("GGML_Q5_K", 176, 256)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, I32)})
@@ -82,6 +97,9 @@ QUANT_FORMATS = MappingProxyType(
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16S.name: FP8_E4M3FN_ROW_BF16S})
 EXPERT_CODE_FORMATS = MappingProxyType({item.name: item for item in (F3G32_E4M3FN, E2M1G16_E4M3FN)})
+GGML_BLOCK_FORMATS = MappingProxyType(
+    {item.name: item for item in (GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_Q5_K)}
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -89,6 +107,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **EXPERT_CODE_FORMATS,
+        **GGML_BLOCK_FORMATS,
     }
 )
 
@@ -170,6 +189,11 @@ __all__ = [
     "FP8_E4M3FN_ROW_BF16S",
     "FP8_ROW_FORMATS",
     "FP32",
+    "GGML_BLOCK_FORMATS",
+    "GGML_IQ1_M",
+    "GGML_IQ2_XS",
+    "GGML_IQ2_XXS",
+    "GGML_Q5_K",
     "I32",
     "NUMERIC_FORMATS",
     "NVFP4",
@@ -182,6 +206,7 @@ __all__ = [
     "DirectFormat",
     "ExpertCodeFormat",
     "Fp8RowFormat",
+    "GgmlBlockFormat",
     "NumericFormat",
     "Nvfp4Format",
     "QuantFormat",
