@@ -298,6 +298,11 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_frontend_test
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
+# The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
+  SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_deepseek_v4_1_flash_engram)
 set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4_1_flash_grammar_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
