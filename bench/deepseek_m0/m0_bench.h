@@ -1,6 +1,6 @@
 #pragma once
 
-// Host helpers shared by the M0.6 GPU prototype benches (sm_120a CUDA and gfx1201 HIP): command
+// Host helpers shared by the M0.6 GPU prototype benches (sm_120a CUDA): command
 // lines, synthetic expert sets, the per-expert check against the m0_host.h reference, and the
 // bandwidth summary against plan §8.1 exit criterion 4.
 

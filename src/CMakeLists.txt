@@ -343,8 +343,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     core/expert_mailbox.cu)
   target_link_libraries(ninfer_core PRIVATE ninfer_hip_core)
 
-  # gfx1201 HIP Ops of the Flash-Next expert helper (cmake/hip_expert_helper.cmake).
+  # gfx1201 HIP Ops of the second-GPU expert helpers (cmake/hip_expert_helper.cmake): Flash-Next's
+  # moe_helper_experts and DeepSeek-V4.1-Flash's iq_clamped_experts_helper.
   add_library(ninfer_hip_ops STATIC
+    ops/r9700/iq_clamped_experts_helper.hip
     ops/r9700/moe_helper_experts.hip
     ops/r9700/moe_helper_experts_grouped.hip)
   ninfer_hip_target(ninfer_hip_ops)

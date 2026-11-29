@@ -4,12 +4,13 @@
 // ggml/src/ggml-common.h of llama.cpp b11998 (78feec0) (MIT license, Copyright (c) 2023-2024 The
 // ggml authors). Entry i is eight weights, byte j (little-endian) holding weight j:
 // kIq2xxsGrid and kIq2xsGrid bytes are magnitudes in {8, 25, 43}; kIq1sGrid bytes are int8 values
-// in {-1, 0, +1}. The ksigns_iq2xs entries are computed from their definition (ksign_byte in
-// m0_codecs.h), not stored.
+// in {-1, 0, +1}. The ksigns_iq2xs entries are computed from their definition (bit 7 makes the
+// number of negative signs of a group even), not stored. Host and device code read these tables;
+// device code stages derived forms of them.
 
 #include <cstdint>
 
-namespace m0 {
+namespace ninfer::ops::iq {
 
 inline constexpr std::uint64_t kIq2xxsGrid[256] = {
     0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
@@ -724,4 +725,4 @@ inline constexpr std::uint64_t kIq1sGrid[2048] = {
     0x010101010101ffffULL, 0x010101010101ff01ULL, 0x01010101010101ffULL, 0x0101010101010101ULL,
 };
 
-} // namespace m0
+} // namespace ninfer::ops::iq
