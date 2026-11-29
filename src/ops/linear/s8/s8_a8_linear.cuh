@@ -16,7 +16,7 @@
 // Two routes share this arithmetic: the decode band below (T <= 16, every token in one CTA) and
 // the activation-staged route of s8_a8_staged.cuh for wider T.
 //
-// Decode-band mapping. A CTA has KSplit warps over the 16-row tile blockIdx.x; warp kw owns
+// Decode-band mapping. A CTA has KSplit warps over one 16-row tile; warp kw owns
 // super-blocks [kw KB / KSplit, (kw + 1) KB / KSplit) of its K (KB = K / 256), for all T <=
 // 8 NTiles tokens. Lane (g, t) =
 // (lane / 4, lane % 4) loads its share of rows g and g + 8 one super-block ahead (register double
@@ -26,6 +26,12 @@
 // fragment, so one B load reads eight consecutive columns of one group (256 contiguous bytes of
 // the group-major activation). The D fragment gives rows g, g + 8 at tokens 2 t, 2 t + 1 of each
 // 8-token tile.
+//
+// Pairs (`linear_pair`): one launch covers two weights of the same format and K over the same
+// activation. Tiles [0, first_tiles) are the first weight's row tiles and the rest the second's;
+// each part keeps its own weight, output and N, and both share KSplit, so every output is
+// computed exactly as a single call of its weight computes it. A single call passes the same
+// arguments twice with first_tiles = N / 16.
 //
 // Grouped weights (`grouped_linear`) read the K slice (row / group_rows) of the activation; a
 // 16-row tile never straddles groups because group_rows is a multiple of 16.
@@ -153,19 +159,24 @@ __device__ __forceinline__ void s8_a8_store(void* out, std::int64_t index, float
 
 // The decode band reads every weight byte once, so its weight loads stream (evict-first).
 template <class Weights, int NTiles, int MaxKSplit, class Out>
-__global__ void __launch_bounds__(32 * MaxKSplit) s8_a8_linear_kernel(const S8A8LinearArgs a) {
+__global__ void __launch_bounds__(32 * MaxKSplit)
+    s8_a8_linear_kernel(const S8A8LinearArgs first, const S8A8LinearArgs second,
+                        const std::int32_t first_tiles) {
     extern __shared__ float partial[]; // [k_split][16][8 NTiles] when k_split > 1
     constexpr int kTileTokens = 8 * NTiles;
 
-    const int warp     = static_cast<int>(threadIdx.x) >> 5;
-    const int lane     = static_cast<int>(threadIdx.x) & 31;
-    const int g        = lane >> 2;
-    const int t        = lane & 3;
-    const int kw       = warp;
-    const int kb_total = a.k / kS8A8SuperK;
-    const int kb0      = kw * kb_total / a.k_split;
-    const int kb1      = (kw + 1) * kb_total / a.k_split;
-    const int row0     = static_cast<int>(blockIdx.x) * 16;
+    const int tile         = static_cast<int>(blockIdx.x);
+    const bool second_part = tile >= first_tiles;
+    const S8A8LinearArgs a = second_part ? second : first;
+    const int warp         = static_cast<int>(threadIdx.x) >> 5;
+    const int lane         = static_cast<int>(threadIdx.x) & 31;
+    const int g            = lane >> 2;
+    const int t            = lane & 3;
+    const int kw           = warp;
+    const int kb_total     = a.k / kS8A8SuperK;
+    const int kb0          = kw * kb_total / a.k_split;
+    const int kb1          = (kw + 1) * kb_total / a.k_split;
+    const int row0         = (second_part ? tile - first_tiles : tile) * 16;
     // The first 32-K activation group of this row tile's slice (grouped weights read slice
     // row0 / group_rows).
     const int group0 = (row0 / a.group_rows) * (a.k / kS8A8SubK);

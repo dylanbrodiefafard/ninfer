@@ -27,4 +27,11 @@ struct ProblemCase {
 int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
                 std::span<const std::int32_t> bf16_tokens, bool graph_replay);
 
+// Runs the I8G32 `linear_pair` of two ungrouped problems of one format and K at every T of
+// `tokens` (FP32 output, plus BF16 at T = 1 and the first T above the decode band), comparing
+// sampled rows and columns of both outputs against the FP64 oracle and every output byte against
+// the corresponding single `linear` call. Returns the failure count.
+int run_pair(const ProblemCase& first, const ProblemCase& second,
+             std::span<const std::int32_t> tokens);
+
 } // namespace ninfer::test::s8_a8

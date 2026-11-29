@@ -1,5 +1,6 @@
 #include "ninfer/ops/linear_pair.h"
 
+#include "ops/linear/s8/s8_a8_plan.h"
 #include "ops/linear_pair/w8/w8_pair_plan.h"
 
 #include <array>
@@ -89,6 +90,16 @@ void linear_pair(const Tensor& x, const Weight& first_weight, const Weight& seco
     require_nonoverlap(x, first_weight, second_weight, first_out, second_out);
 
     detail::w8_pair_dispatch(x, first_weight, second_weight, first_out, second_out, stream);
+}
+
+void linear_pair(const I8G32Activation& x, const Weight& first_weight, const Weight& second_weight,
+                 Tensor& first_out, Tensor& second_out, cudaStream_t stream) {
+    const detail::S8A8Problem first{first_weight.qtype, first_weight.n, first_weight.k, 1};
+    const detail::S8A8Problem second{second_weight.qtype, second_weight.n, second_weight.k, 1};
+    detail::validate_s8_a8_pair(first, first_weight, first_out, second, second_weight, second_out,
+                                x, "linear_pair");
+    detail::s8_a8_linear_pair_launch(first, first_weight, first_out, second, second_weight,
+                                     second_out, x, stream);
 }
 
 } // namespace ninfer::ops

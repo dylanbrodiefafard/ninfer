@@ -17,14 +17,18 @@ static_assert(static_cast<std::size_t>(kS8A8DecodeMaxKSplit) * 16 * 8 * kS8A8Dec
                   sizeof(float) <=
               48 * 1024);
 
+// `second` is null for a single call.
 template <class Weights, int NTiles, class Out>
-void launch_decode(const S8A8LinearArgs& args, const S8A8Launch& launch, cudaStream_t stream) {
+void launch_decode(const S8A8LinearArgs& args, const S8A8LinearArgs* second,
+                   const S8A8Launch& launch, cudaStream_t stream) {
     const std::size_t shared = launch.k_split > 1 ? static_cast<std::size_t>(launch.k_split) * 16 *
                                                         8 * NTiles * sizeof(float)
                                                   : 0;
+    const std::int32_t first_tiles = args.n / 16;
+    const std::int32_t tiles       = first_tiles + (second != nullptr ? second->n / 16 : 0);
     s8_a8_linear_kernel<Weights, NTiles, kS8A8DecodeMaxKSplit, Out>
-        <<<static_cast<unsigned>(args.n / 16), static_cast<unsigned>(32 * launch.k_split), shared,
-           stream>>>(args);
+        <<<static_cast<unsigned>(tiles), static_cast<unsigned>(32 * launch.k_split), shared,
+           stream>>>(args, second != nullptr ? *second : args, first_tiles);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -47,14 +51,14 @@ void launch_staged(const S8A8LinearArgs& args, cudaStream_t stream) {
 }
 
 template <class Weights, class Out, int NTiles>
-void launch_decode_tiles(const S8A8LinearArgs& args, const S8A8Launch& launch,
-                         cudaStream_t stream) {
+void launch_decode_tiles(const S8A8LinearArgs& args, const S8A8LinearArgs* second,
+                         const S8A8Launch& launch, cudaStream_t stream) {
     if constexpr (NTiles <= kS8A8DecodeMaxTokenTiles) {
         if (launch.token_tiles == NTiles) {
-            launch_decode<Weights, NTiles, Out>(args, launch, stream);
+            launch_decode<Weights, NTiles, Out>(args, second, launch, stream);
             return;
         }
-        launch_decode_tiles<Weights, Out, NTiles + 1>(args, launch, stream);
+        launch_decode_tiles<Weights, Out, NTiles + 1>(args, second, launch, stream);
     } else {
         throw std::logic_error("s8_a8_linear: unselected decode-band token tile");
     }
@@ -80,33 +84,39 @@ void launch_staged_tiles(const S8A8LinearArgs& args, const S8A8Launch& launch,
     }
 }
 
+// A pair (`second` non-null) runs as one decode-band launch, or as one staged launch per weight
+// with each weight's own staged configuration (the staged route is bandwidth bound at its widths,
+// so a shared launch would gain nothing there).
 template <class Weights, class Out>
-void launch_typed(const S8A8LinearArgs& args, const S8A8Launch& launch, cudaStream_t stream) {
+void launch_typed(const S8A8LinearArgs& args, const S8A8Launch& launch,
+                  const S8A8LinearArgs* second, const S8A8Launch* second_launch,
+                  cudaStream_t stream) {
     if (launch.route == S8A8Route::DecodeBand) {
-        launch_decode_tiles<Weights, Out, 1>(args, launch, stream);
-    } else {
-        // The staged route starts above the decode band's widest tile.
-        launch_staged_tiles<Weights, Out, kS8A8DecodeMaxTokenTiles + 1>(args, launch, stream);
+        launch_decode_tiles<Weights, Out, 1>(args, second, launch, stream);
+        return;
+    }
+    // The staged route starts above the decode band's widest tile.
+    launch_staged_tiles<Weights, Out, kS8A8DecodeMaxTokenTiles + 1>(args, launch, stream);
+    if (second != nullptr) {
+        launch_staged_tiles<Weights, Out, kS8A8DecodeMaxTokenTiles + 1>(*second, *second_launch,
+                                                                        stream);
     }
 }
 
 template <class Weights>
-void launch_weights(const S8A8LinearArgs& args, const S8A8Launch& launch, DType out,
+void launch_weights(const S8A8LinearArgs& args, const S8A8Launch& launch,
+                    const S8A8LinearArgs* second, const S8A8Launch* second_launch, DType out,
                     cudaStream_t stream) {
     if (out == DType::FP32) {
-        launch_typed<Weights, float>(args, launch, stream);
+        launch_typed<Weights, float>(args, launch, second, second_launch, stream);
     } else {
-        launch_typed<Weights, __nv_bfloat16>(args, launch, stream);
+        launch_typed<Weights, __nv_bfloat16>(args, launch, second, second_launch, stream);
     }
 }
 
-} // namespace
-
-void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
-                         Tensor& out, cudaStream_t stream) {
-    const std::int32_t tokens = x.codes.ne[1];
-    const S8A8Launch launch   = select_s8_a8_launch(problem, tokens);
-    const S8A8LinearArgs args{
+S8A8LinearArgs make_args(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
+                         Tensor& out, const S8A8Launch& launch) {
+    return {
         static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales),
         static_cast<const std::int8_t*>(x.codes.data),
@@ -118,13 +128,39 @@ void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const
         problem.n,
         problem.n / problem.groups,
         launch.k_split,
-        tokens,
+        x.codes.ne[1],
     };
+}
+
+void launch_any(const S8A8Problem& problem, const S8A8LinearArgs& args, const S8A8Launch& launch,
+                const S8A8LinearArgs* second, const S8A8Launch* second_launch, DType out,
+                cudaStream_t stream) {
     if (problem.qtype == QType::GGML_Q5_K) {
-        launch_weights<S8A8Q5kWeights>(args, launch, out.dtype, stream);
+        launch_weights<S8A8Q5kWeights>(args, launch, second, second_launch, out, stream);
     } else {
-        launch_weights<S8A8W8Weights>(args, launch, out.dtype, stream);
+        launch_weights<S8A8W8Weights>(args, launch, second, second_launch, out, stream);
     }
+}
+
+} // namespace
+
+void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
+                         Tensor& out, cudaStream_t stream) {
+    const S8A8Launch launch = select_s8_a8_launch(problem, x.codes.ne[1]);
+    launch_any(problem, make_args(problem, weight, x, out, launch), launch, nullptr, nullptr,
+               out.dtype, stream);
+}
+
+void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weight,
+                              Tensor& first_out, const S8A8Problem& second,
+                              const Weight& second_weight, Tensor& second_out,
+                              const I8G32Activation& x, cudaStream_t stream) {
+    const S8A8Launch first_launch  = select_s8_a8_launch(first, x.codes.ne[1]);
+    const S8A8Launch second_launch = select_s8_a8_launch(second, x.codes.ne[1]);
+    const S8A8LinearArgs second_args =
+        make_args(second, second_weight, x, second_out, second_launch);
+    launch_any(first, make_args(first, first_weight, x, first_out, first_launch), first_launch,
+               &second_args, &second_launch, first_out.dtype, stream);
 }
 
 } // namespace ninfer::ops::detail

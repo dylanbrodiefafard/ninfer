@@ -641,6 +641,10 @@ ninfer_add_op_test(ninfer_linear_s8_a8_test
   SOURCES ops/linear/test_s8_a8.cpp ops/linear/s8_a8_test_common.cpp
   LIBRARIES ninfer_ops)
 set_property(TEST ninfer_linear_s8_a8_test APPEND PROPERTY LABELS slow)
+ninfer_add_op_test(ninfer_linear_pair_s8_a8_test
+  SOURCES ops/linear_pair/test_s8_a8.cpp ops/linear/s8_a8_test_common.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_linear_pair_s8_a8_test)
 ninfer_add_op_test(ninfer_grouped_linear_test
   SOURCES ops/test_grouped_linear.cpp ops/linear/s8_a8_test_common.cpp
   LIBRARIES ninfer_ops)

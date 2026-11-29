@@ -4,6 +4,7 @@
 #include "ninfer/ops/grouped_linear.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_pair.h"
 #include "ops/op_tester.h"
 #include "ops/s8_a8_reference.h"
 
@@ -330,6 +331,92 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     for (const std::int32_t t : {1, 73}) { run(kSliceFirst, t, DType::FP32); }
     if (graph_replay) {
         failures += run_graph_replay(p, x.columns(input_rows, max_t, 0, 1), weight, stream);
+    }
+    cuda_check(cudaStreamDestroy(stream), "stream destroy");
+    return failures;
+}
+
+int run_pair(const ProblemCase& first, const ProblemCase& second,
+             std::span<const std::int32_t> tokens) {
+    std::int32_t max_t = 1;
+    for (const std::int32_t t : tokens) { max_t = std::max(max_t, t); }
+
+    struct Part {
+        const ProblemCase& p;
+        HostWeight host;
+        DeviceBuffer storage;
+        Weight weight;
+        std::vector<std::int32_t> rows;
+        std::vector<OracleRow> oracle;
+    };
+
+    const auto make_part = [](const ProblemCase& p) {
+        HostWeight host = make_weight(p);
+        DeviceBuffer storage(host.payload.size());
+        storage.copy_from_host(host.payload.data(), host.payload.size());
+        const Weight weight            = device_weight(p, host, storage.p);
+        std::vector<std::int32_t> rows = sample_rows(p);
+        std::vector<OracleRow> oracle;
+        oracle.reserve(rows.size());
+        for (const std::int32_t row : rows) { oracle.push_back(decode_row(p, host, row)); }
+        return Part{p,      std::move(host), std::move(storage),
+                    weight, std::move(rows), std::move(oracle)};
+    };
+    Part parts[2] = {make_part(first), make_part(second)};
+
+    const i8g32::HostActivation x_host = make_activation(first.k, max_t, first.seed + 1);
+    DeviceActivation x{DeviceBuffer(x_host.codes.size()),
+                       DeviceBuffer(x_host.params.size() * sizeof(float))};
+    x.codes.copy_from_host(x_host.codes.data(), x_host.codes.size());
+    x.params.copy_from_host(x_host.params.data(), x_host.params.size() * sizeof(float));
+
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    int failures   = 0;
+    const auto run = [&](std::int32_t t, DType dtype) {
+        const ops::I8G32Activation columns = x.columns(first.k, max_t, 0, t);
+        const auto bytes_of                = [&](const Part& part) {
+            return static_cast<std::size_t>(part.p.n) * t * dtype_size(dtype);
+        };
+        GuardedDeviceBuffer paired[2] = {GuardedDeviceBuffer(bytes_of(parts[0])),
+                                         GuardedDeviceBuffer(bytes_of(parts[1]))};
+        GuardedDeviceBuffer single[2] = {GuardedDeviceBuffer(bytes_of(parts[0])),
+                                         GuardedDeviceBuffer(bytes_of(parts[1]))};
+        for (std::size_t i = 0; i < 2; ++i) {
+            paired[i].fill(0x7f);
+            single[i].fill(0x3c);
+        }
+        Tensor paired_first(paired[0].data(), dtype, {parts[0].p.n, t});
+        Tensor paired_second(paired[1].data(), dtype, {parts[1].p.n, t});
+        Tensor single_first(single[0].data(), dtype, {parts[0].p.n, t});
+        Tensor single_second(single[1].data(), dtype, {parts[1].p.n, t});
+        ops::linear_pair(columns, parts[0].weight, parts[1].weight, paired_first, paired_second,
+                         stream);
+        ops::linear(columns, parts[0].weight, single_first, stream);
+        ops::linear(columns, parts[1].weight, single_second, stream);
+        cuda_check(cudaStreamSynchronize(stream), "pair");
+        for (std::size_t i = 0; i < 2; ++i) {
+            const Part& part        = parts[i];
+            const std::size_t count = static_cast<std::size_t>(part.p.n) * t;
+            failures += check_case(part.p, part.oracle, part.rows, x_host, 0, t, dtype,
+                                   read_output(paired[i], dtype, count));
+            const std::size_t bytes = count * dtype_size(dtype);
+            std::vector<std::uint8_t> a(bytes);
+            std::vector<std::uint8_t> b(bytes);
+            paired[i].copy_to_host(a.data(), bytes);
+            single[i].copy_to_host(b.data(), bytes);
+            const std::string label =
+                std::string(part.p.label) + " pair T=" + std::to_string(t) + " vs linear";
+            failures += verify_exact(label.c_str(), a, b) + paired[i].verify_guards(label);
+        }
+    };
+    bool bf16_wide = false;
+    for (const std::int32_t t : tokens) {
+        run(t, DType::FP32);
+        if (t == 1 || (t > 16 && !bf16_wide)) {
+            run(t, DType::BF16);
+            bf16_wide = bf16_wide || t > 16;
+        }
     }
     cuda_check(cudaStreamDestroy(stream), "stream destroy");
     return failures;

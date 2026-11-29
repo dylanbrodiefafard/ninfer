@@ -60,8 +60,22 @@ struct S8A8Launch {
 void validate_s8_a8_call(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
                          const Tensor& out, const char* op);
 
+// Validates a `linear_pair` call: each projection as validate_s8_a8_call, plus one weight format
+// and K for both, one output dtype, disjoint outputs and one decode-band configuration (the
+// pair's single launch shares the K split). Throws std::invalid_argument naming `op`.
+void validate_s8_a8_pair(const S8A8Problem& first, const Weight& first_weight,
+                         const Tensor& first_out, const S8A8Problem& second,
+                         const Weight& second_weight, const Tensor& second_out,
+                         const I8G32Activation& x, const char* op);
+
 // Enqueues y = W x for a validated call.
 void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
                          Tensor& out, cudaStream_t stream);
+
+// Enqueues both projections of a validated pair.
+void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weight,
+                              Tensor& first_out, const S8A8Problem& second,
+                              const Weight& second_weight, Tensor& second_out,
+                              const I8G32Activation& x, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
