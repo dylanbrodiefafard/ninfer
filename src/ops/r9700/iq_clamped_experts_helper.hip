@@ -1,0 +1,1858 @@
+// iq_clamped_experts_helper (ninfer/ops/iq_clamped_experts_helper.h) on the R9700 (gfx1201,
+// wave32), over the joint IQ expert record (ninfer/ops/iq_expert_record.h).
+//
+// --- Call structure -------------------------------------------------------------------------------
+//
+// Three launches per call, each over a grid fixed by max_tokens (a captured graph keeps it):
+//
+//   group    one workgroup: counts the active route entries per expert and per token, lays the
+//            entries out grouped by expert (`order`, positions in [0, 6N)), and splits each
+//            expert's entries into *items* of at most k = item_cap(max_tokens) columns (1 to 5, 7, 8
+//            or 32; evenly: an expert of c entries gets ceil(c / k) items whose sizes differ by at
+//            most one).
+//   gate_up  grid (36 row blocks, S slots, S = min(kItemSlots, max_items(max_tokens))):
+//            workgroup (r, s) computes row block r (64 intermediate rows, eight tiles) of items
+//            s, s + S, ...; its epilogue applies the clamped SwiGLU and the A8 quantizer and
+//            writes the down input by sorted position.
+//   down     grid (80 row blocks, S slots): row block r (64 output rows, four tiles) of the
+//            same items; each column's FP32 contribution w_j E_e(x_t) is stored by entry
+//            e = 6 t + j. The workgroup that completes a token's last active contribution for its
+//            row block sums them in slot order and writes the BF16 output (merge counters, no
+//            float atomics); tokens with no active entry get zero rows; the last workgroup to
+//            finish publishes the completion signal.
+//
+// --- Paths ----------------------------------------------------------------------------------------
+//
+// Every item runs one of three paths, chosen by its column count T, all over the same chunk
+// decode (column ownership, below), which happens once per chunk per wave:
+//
+//   Simt   T = 1: four v_dot4_i32_iu8 per sub-block and lane; the two lanes of a row exchange
+//          their exact integer partial (v_permlanex16), so both hold the sub-block's full sum.
+//   W8     2 <= T <= 8: two iu8 WMMA 16x16x16 per sub-block with the columns as A rows (staged in
+//          LDS) and the decoded registers as B; D rows 0..T-1 (lanes 0..15) hold the results.
+//   Wb     9 <= T <= 32: per wave one block of 16 columns (wave w of the workgroup takes tile
+//          w % Tiles and block w / Tiles) over the full K, with the columns' activations staged
+//          per super-block in an LDS ring that all waves advance in lock step; D rows 8 kh + v
+//          of lane (c, kh) hold columns 16 b + 8 kh + v.
+//
+// Simt and W8 split each tile's K over KSplit waves (gate|up 8 tiles x 2, down 4 tiles x 3,
+// equal super-block ranges) and add the partial sums through LDS; Wb keeps one accumulator per
+// the same super-block range and adds them in the same order. So every path evaluates the same
+// FP32 operations for a column: per sub-block the exact integer sum e (per-16-scale codecs:
+// e = level0 d0 + level1 d1), sb = fma(e, xs, sb) over the eight sub-blocks of a super-block from
+// sb = 0, acc = fma(sb, d / 8, acc) over the range's super-blocks from acc = 0, and the ranges'
+// sums added in range order. A column's result therefore depends only on its own inputs, which
+// makes the order of entries within an expert (the group launch's LDS atomics) irrelevant: the
+// output is bit-identical for identical inputs. |e| <= 32 x 43 x 128 x 31 < 2^23: the integer
+// products are exact 24-bit multiplies and e is exact in FP32.
+//
+// --- Column ownership -----------------------------------------------------------------------------
+//
+// The kernels read the record's quad-lane streams with a different lane mapping: lane
+// L = 16 kh + c owns tile row c (row r = c / 8 of quad g = c % 8) in the two groups t_s = 2 s + kh,
+// s = 0, 1, i.e. K offsets 32 ib + 16 s + 8 kh .. + 7 of every sub-block ib. This is the B operand
+// layout of the 16x16x16 iu8 WMMA (column c, K half kh of K step s), so the WMMA paths consume the
+// decoded registers directly, and a Simt lane holds one row over 16 K. The lane loads the per-lane
+// streams of its two source lanes 4 g + t_s (two 16-byte loads where the quad mapping has one;
+// lanes c and c + 8 load the same addresses) and keeps row r's entries. Per-16-scale codecs: group
+// t_s lies in 16-K half s.
+//
+// Record streams use non-temporal loads through global-address-space pointers (flat loads would
+// also count on the LDS wait counter); a call reads each record byte once per item.
+
+#include "ninfer/ops/iq_clamped_experts_helper.h"
+
+#include "ops/kernel/iq_expert_common.h"
+#include "ops/kernel/iq_grids.h"
+#include "ops/r9700/moe_helper_common.h"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+namespace ninfer::ops {
+namespace {
+
+using detail::bf16_round;
+using detail::lds_barrier;
+using iq::a8_code;
+using iq::a8_scale;
+using iq::apply_signs;
+using iq::bits3;
+using iq::clamped_swiglu;
+using iq::half_to_float;
+using iq::ksign_byte;
+using iq::sign_mask4;
+
+// --- Geometry ------------------------------------------------------------------------------------
+
+constexpr int kWave         = 32;
+constexpr int kRoutes       = kIqExpertRoutesPerToken;
+constexpr int kExperts      = kIqExpertsPerLayer;
+constexpr int kHidden       = kIqExpertHidden;
+constexpr int kInter        = kIqExpertIntermediate;
+constexpr int kTileRows     = kIqTileRows;
+constexpr int kSuperK       = kIqSuperK;
+constexpr int kSubK         = iq::kSubK;
+constexpr int kSubBlocks    = kSuperK / kSubK; // 8 per super-block
+constexpr int kInterGroups  = kInter / kSubK;  // 72 A8 groups of the down input
+constexpr int kHiddenGroups = kIqActivationGroups;
+
+// Columns of one item; Wb runs them as two blocks of 16 (the WMMA M extent).
+constexpr int kItemMaxTokens = 32;
+constexpr int kBlockTokens   = 16;
+constexpr int kW8MaxTokens   = 8;
+
+// Calls of at most this many columns (the helper mailbox's decode and verification rounds) keep
+// items of at most kW8MaxTokens columns; wider calls (prefill sub-chunks) take Wb items.
+constexpr int kW8CallTokens = 96;
+
+// The item cap of a call, the widest item its kernels carry: max_tokens itself up to 8 (Simt
+// and W8 up to that width) except 6, which takes 8 (its down kernel keeps a 36-byte private
+// stack object at every occupancy target), 8 up to kW8CallTokens (per-expert counts in decode and verification
+// rounds are mostly 1 to 3; the few wider experts take several items and reread their records),
+// else 32 (Wb). The kernels are specialized by it, so a call does not pay the registers and LDS
+// of paths it cannot take: a kernel's allocation is the maximum over its paths (about 90 VGPRs
+// and 13-21 KB of LDS with Simt alone, about 190 and 58 KB with every path). A token naming one
+// expert several times can give an expert more columns than max_tokens; its items stay capped.
+constexpr int item_cap(int max_tokens) {
+    return max_tokens <= kW8MaxTokens && max_tokens != 6
+               ? max_tokens
+               : (max_tokens <= kW8CallTokens ? kW8MaxTokens : kItemMaxTokens);
+}
+
+// The occupancy target (waves per SIMD, so at most 1536 / waves VGPRs) of each kernel per item
+// cap. Without it the allocator's choice varies by codec and cap (from 86 to 163 VGPRs for the
+// same Simt code). Each is the highest target at which no codec's kernel spills and its LDS
+// allows (the down kernel's 12-wave workgroups reach at most 12; the gate|up LDS of caps 7, 8 and
+// 32 bounds it to 8), and the down Wb path takes 7 (IQ1_M spills at 8).
+constexpr int gate_up_waves(int cap) {
+    return cap <= 2 ? 16 : (cap <= 4 ? 12 : (cap <= 5 ? 10 : 8));
+}
+constexpr int down_waves(int cap) {
+    return cap <= 2 ? 12 : (cap <= 5 ? 10 : (cap <= kW8MaxTokens ? 8 : 7));
+}
+template <int Cap>
+inline constexpr int kGateUpWaves = gate_up_waves(Cap);
+template <int Cap>
+inline constexpr int kDownWaves = down_waves(Cap);
+// Most workgroups per row block (fewer when a call's extent bounds its items lower): each takes
+// every S-th item. Eight keep a decode call's workgroups (at most 36 x 8 gate|up, 80 x 8 down)
+// within about two waves of the R9700's 64 CUs at the kernels' occupancy, while a prefill call's
+// hundreds of items loop in each.
+constexpr int kItemSlots = 8;
+
+static_assert(kHidden % (8 * kTileRows) == 0 && kInter % 64 == 0);
+
+// The kernel shapes: Tiles tiles of 16 rows x KSplit K ranges (one wave each in Simt and W8).
+template <int Tiles_, int KSplit_, int Kb_>
+struct Shape {
+    static constexpr int kTiles   = Tiles_;
+    static constexpr int kKSplit  = KSplit_;
+    static constexpr int kKb      = Kb_;
+    static constexpr int kK       = Kb_ * kSuperK;
+    static constexpr int kWaves   = Tiles_ * KSplit_;
+    static constexpr int kThreads = kWaves * kWave;
+    // First super-block of K range ks (equal ranges; KB divides evenly in both shapes).
+    static constexpr int kb_begin(int ks) { return ks * Kb_ / KSplit_; }
+    // Wb: waves per tile (column blocks per wave group).
+    static constexpr int kWbBlocks = kItemMaxTokens / kBlockTokens;
+    static_assert(Kb_ % KSplit_ == 0 && kWbBlocks <= KSplit_);
+};
+
+// gate|up: 8 tiles (64 intermediate rows, two A8 groups) x 2 K ranges of 10 super-blocks.
+using GateUpShape = Shape<8, 2, kIqGateUpKb>;
+// down: 4 tiles (64 output rows) x 3 K ranges of 3 super-blocks.
+using DownShape = Shape<4, 3, kIqDownKb>;
+
+constexpr int kGateUpRowBlocks = kInter / (GateUpShape::kTiles * 8);   // 36
+constexpr int kDownRowBlocks   = kHidden / (DownShape::kTiles * 16);   // 80
+static_assert(GateUpShape::kTiles % 4 == 0); // whole A8 groups of 32 intermediate rows
+
+// An upper bound on the items of a call of max_tokens columns with cap k = item_cap(M):
+// sum_e ceil(c_e / k) is at most the 6 M entries and at most floor(6 M / k) + (experts with an
+// entry). It sizes a call's launch; it is not monotone in M (the cap grows with M), so the
+// workspace, which serves every call up to its own max_tokens, sizes items by the 6 M entries.
+constexpr int max_items(int max_tokens) {
+    const int entries = kRoutes * max_tokens;
+    return std::min(entries, entries / item_cap(max_tokens) + std::min(kExperts, entries));
+}
+
+// --- Device types ---------------------------------------------------------------------------------
+
+using GlobalBytes = const __attribute__((address_space(1))) std::uint8_t*;
+using V4          = std::uint32_t __attribute__((ext_vector_type(4)));
+using V2          = std::uint32_t __attribute__((ext_vector_type(2)));
+using WmmaI8      = int __attribute__((ext_vector_type(2)));
+using WmmaI32     = int __attribute__((ext_vector_type(8)));
+
+struct alignas(16) U32x4 {
+    std::uint32_t x, y, z, w;
+};
+
+struct alignas(8) U32x2 {
+    std::uint32_t x, y;
+};
+
+__device__ __forceinline__ std::uint64_t low64(const U32x4& v) {
+    return static_cast<std::uint64_t>(v.x) | (static_cast<std::uint64_t>(v.y) << 32);
+}
+
+__device__ __forceinline__ std::uint64_t high64(const U32x4& v) {
+    return static_cast<std::uint64_t>(v.z) | (static_cast<std::uint64_t>(v.w) << 32);
+}
+
+__device__ __forceinline__ GlobalBytes global_bytes(const void* p) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): device allocations are global-address-space
+    return reinterpret_cast<GlobalBytes>(reinterpret_cast<std::uintptr_t>(p));
+}
+
+// The constant address space: loads are invariant for the kernel's lifetime, so wave-uniform
+// addresses become scalar loads (a global pointer read after a barrier, which clobbers memory for
+// the compiler, stays a vector load and waits behind the record prefetch on the in-order load
+// counter). For data written before the launch only: operands and the outputs of the call's
+// earlier launches, which every dispatch's acquire (scalar and vector cache invalidation, also for
+// graph kernel nodes) makes visible.
+template <class T>
+using Constant = const __attribute__((address_space(4))) T*;
+
+template <class T>
+__device__ __forceinline__ Constant<T> constant(const T* p) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): device allocations are addressable as constant
+    return reinterpret_cast<Constant<T>>(reinterpret_cast<std::uintptr_t>(p));
+}
+
+struct DeviceLoader {
+    GlobalBytes base;
+
+    __device__ U32x4 stream16(int offset) const {
+        const V4 v = __builtin_nontemporal_load(
+            reinterpret_cast<const __attribute__((address_space(1))) V4*>(base + offset));
+        return U32x4{v.x, v.y, v.z, v.w};
+    }
+
+    __device__ U32x2 stream8(int offset) const {
+        const V2 v = __builtin_nontemporal_load(
+            reinterpret_cast<const __attribute__((address_space(1))) V2*>(base + offset));
+        return U32x2{v.x, v.y};
+    }
+
+    __device__ std::uint32_t word(int offset) const {
+        return *reinterpret_cast<const __attribute__((address_space(1))) std::uint32_t*>(base +
+                                                                                         offset);
+    }
+};
+
+__device__ __forceinline__ int dot4(std::uint32_t a, std::uint32_t b, int c) {
+    return __builtin_amdgcn_sudot4(true, static_cast<int>(a), true, static_cast<int>(b), c, false);
+}
+
+// Bytes `select` (v_perm_b32 selectors 0..7) of the 64-bit value {high, low}.
+__device__ __forceinline__ std::uint32_t perm(std::uint32_t high, std::uint32_t low,
+                                              std::uint32_t select) {
+    return __builtin_amdgcn_perm(high, low, select);
+}
+
+// The value of lane L ^ 16 (the same lane of the other 16-lane row): one v_permlanex16_b32 with
+// the identity lane selects.
+__device__ __forceinline__ int other_row(int value) {
+    return static_cast<int>(__builtin_amdgcn_permlanex16(
+        static_cast<unsigned>(value), static_cast<unsigned>(value), 0x76543210U, 0xFEDCBA98U,
+        false, false));
+}
+
+// Hides a register's value from the optimizer at this point: work feeding it cannot move below
+// the point (volatile asm keeps program order). The WMMA paths place one after every four
+// sub-blocks' accumulation; without them the compiler issues all eight sub-blocks' WMMAs first and
+// holds their results.
+__device__ __forceinline__ void launder(float& value) {
+    // NOLINTNEXTLINE(portability-no-assembler): an empty asm with a read-write VGPR operand
+    asm volatile("" : "+v"(value));
+}
+
+// --- Codec decode tables --------------------------------------------------------------------------
+//
+// The LDS form of each codec's grid, built on the device from the constant-memory tables below,
+// and for the IQ2 codecs the byte masks of the 128 GGUF sign indices (byte b = 0xFF where weight b
+// of the group is negative, the parity bit included), which replace sign_mask4's multiplies per
+// group with one 8-byte LDS read. IQ1_M has two forms. Wide (8 bytes per entry, the kernels with
+// WMMA paths, whose decode issue rate matters): eight biased bytes 8 (g + 1) + 0x79, weights 0..3
+// in .x and 4..7 in .y, so a group decodes with one subtraction and one XOR per word. Compact
+// (4 bytes per entry, the Simt-only kernels of max_tokens = 1, bound by DRAM: half the LDS and
+// staging, and one 4-byte LDS read per group): byte b holds 8 (g + 1) of weight b in bits 3..4 and
+// (g + 1) of weight b + 4 in bits 0..1.
+
+template <std::size_t N>
+struct GridTable {
+    std::uint64_t word[N];
+};
+
+template <std::size_t N>
+constexpr GridTable<N> copy_grid(const std::uint64_t (&source)[N]) {
+    GridTable<N> table{};
+    for (std::size_t i = 0; i < N; ++i) { table.word[i] = source[i]; }
+    return table;
+}
+
+constexpr GridTable<2048> iq1m_biased_grid() {
+    GridTable<2048> table{};
+    for (std::size_t i = 0; i < 2048; ++i) {
+        std::uint64_t word = 0;
+        for (int b = 0; b < 8; ++b) {
+            const int g = static_cast<std::int8_t>(static_cast<std::uint8_t>(iq::kIq1sGrid[i] >> (8 * b)));
+            word |= static_cast<std::uint64_t>(8 * (g + 1) + 0x79) << (8 * b);
+        }
+        table.word[i] = word;
+    }
+    return table;
+}
+
+__constant__ GridTable<256> kIq2XxsGrid = copy_grid(iq::kIq2xxsGrid);
+__constant__ GridTable<512> kIq2XsGrid  = copy_grid(iq::kIq2xsGrid);
+constexpr GridTable<1024> iq1m_compact_grid() {
+    GridTable<1024> table{}; // two 32-bit entries per word, entry i in word i / 2
+    for (std::size_t i = 0; i < 2048; ++i) {
+        std::uint64_t entry = 0;
+        for (int b = 0; b < 4; ++b) {
+            const auto byte = [&](int j) {
+                return static_cast<std::int8_t>(static_cast<std::uint8_t>(iq::kIq1sGrid[i] >> (8 * j))) + 1;
+            };
+            entry |= static_cast<std::uint64_t>((byte(b) << 3) | byte(b + 4)) << (8 * b);
+        }
+        table.word[i / 2] |= entry << (32 * (i % 2));
+    }
+    return table;
+}
+
+__constant__ GridTable<2048> kIq1MGrid        = iq1m_biased_grid();
+__constant__ GridTable<1024> kIq1MCompactGrid = iq1m_compact_grid();
+
+template <IqExpertCodec C>
+struct Codec;
+
+template <>
+struct Codec<IqExpertCodec::Iq2Xxs> : iq::Iq2XxsChunk {
+    static constexpr bool kScalePer16 = false;
+    static constexpr bool kSignTable  = true;
+    static constexpr int kGridWords   = 256;
+    template <bool Wide>
+    using GridWord = std::uint64_t;
+    static __device__ const void* grid(bool /*wide*/) { return &kIq2XxsGrid; }
+};
+
+template <>
+struct Codec<IqExpertCodec::Iq2Xs> : iq::Iq2XsChunk {
+    static constexpr bool kScalePer16 = true;
+    static constexpr bool kSignTable  = true;
+    static constexpr int kGridWords   = 512;
+    template <bool Wide>
+    using GridWord = std::uint64_t;
+    static __device__ const void* grid(bool /*wide*/) { return &kIq2XsGrid; }
+};
+
+template <>
+struct Codec<IqExpertCodec::Iq1M> : iq::Iq1MChunk {
+    static constexpr bool kScalePer16 = true;
+    static constexpr bool kSignTable  = false;
+    static constexpr int kGridWords   = 2048;
+    template <bool Wide>
+    using GridWord = std::conditional_t<Wide, uint2, std::uint32_t>;
+    static __device__ const void* grid(bool wide) {
+        return wide ? static_cast<const void*>(&kIq1MGrid) : static_cast<const void*>(&kIq1MCompactGrid);
+    }
+};
+
+// Wide selects IQ1_M's grid form (the IQ2 codecs have one form).
+template <class C, bool Wide>
+struct DecodeTables {
+    typename C::template GridWord<Wide> grid[C::kGridWords];
+    uint2 signs[C::kSignTable ? 128 : 1];
+};
+
+// Stages the tables with Threads threads in two steps, so a workgroup issues its first record loads
+// between them: load() reads the grid words into registers, store() writes them and the computed
+// sign masks to LDS.
+template <class C, int Threads, bool Wide>
+struct TableStage {
+    static constexpr int kWords =
+        C::kGridWords * static_cast<int>(sizeof(typename C::template GridWord<Wide>)) / 4;
+    static constexpr int kIters = (kWords + Threads - 1) / Threads;
+
+    std::uint32_t words[kIters];
+
+    __device__ void load() {
+        const auto* source = static_cast<const std::uint32_t*>(C::grid(Wide));
+        const int tid      = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            if (tid + j * Threads < kWords) { words[j] = source[tid + j * Threads]; }
+        }
+    }
+
+    __device__ void store(DecodeTables<C, Wide>& tables) const {
+        auto* target  = reinterpret_cast<std::uint32_t*>(tables.grid);
+        const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            if (tid + j * Threads < kWords) { target[tid + j * Threads] = words[j]; }
+        }
+        if constexpr (C::kSignTable) {
+            static_assert(Threads >= 128);
+            if (tid < 128) {
+                const std::uint32_t signs = ksign_byte(static_cast<std::uint32_t>(tid));
+                tables.signs[tid]         = make_uint2(sign_mask4(signs), sign_mask4(signs >> 4));
+            }
+        }
+    }
+};
+
+// --- Column ownership decode ----------------------------------------------------------------------
+//
+// Column<C>::Raw is the lane's loaded chunk share, Column<C>::Rows its row-r entries prepared once
+// per super-block; decode() yields w[s][0..1] (weights 0..3, 4..7 of group t_s) and level(ib, h)
+// the integer scale 2 s + 1 of sub-block ib, half h, of row c (the FP32 scale is d level / 8).
+
+// v_perm_b32 selector of bytes r, 2 + r, 4 + r, 6 + r of {high, low}: row r's entries of four
+// sub-blocks from two words of interleaved (row 0, row 1) byte entries.
+__device__ __forceinline__ std::uint32_t row_bytes_selector(int r) {
+    return r != 0 ? 0x07050301U : 0x06040200U;
+}
+
+template <IqExpertCodec C>
+struct Column;
+
+// IQ2_XXS (per-32 scales): the 4-bit scales of sub-blocks 2 t and 2 t + 1 live in the sign stream
+// of quad lane (g, t), so the lane holds four of the row's eight and takes the other four from
+// lane L ^ 16 (the other kh).
+template <>
+struct Column<IqExpertCodec::Iq2Xxs> {
+    using C = Codec<IqExpertCodec::Iq2Xxs>;
+
+    struct Raw {
+        U32x4 idx[2];
+        U32x4 sgn[2];
+        std::uint32_t d;
+    };
+
+    struct Rows {
+        std::uint32_t idx[2][2]; // [s][ib / 4]: byte ib % 4 = grid index of sub-block ib
+        std::uint64_t sgn[2][2]; // [s][ib / 4]: sign index of sub-block ib at bit 14 (ib % 4)
+        std::uint32_t scales;    // nibble ib: 4-bit scale of sub-block ib
+        float d8;                // d / 8
+    };
+
+    __device__ static Raw load(const DeviceLoader& loader, int g, int kh) {
+        Raw raw;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int source = 4 * g + 2 * s + kh;
+            raw.idx[s]       = loader.stream16(16 * source);
+            raw.sgn[s]       = loader.stream16(C::kSignOffset + 16 * source);
+        }
+        raw.d = loader.word(C::kDOffset + 4 * g);
+        return raw;
+    }
+
+    __device__ static Rows prepare(const Raw& raw, int r, int kh) {
+        Rows rows;
+        const std::uint32_t select = row_bytes_selector(r);
+        std::uint32_t own          = 0; // nibbles: sub-blocks 2 kh, 2 kh + 1, 4 + 2 kh, 5 + 2 kh
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            rows.idx[s][0] = perm(raw.idx[s].y, raw.idx[s].x, select);
+            rows.idx[s][1] = perm(raw.idx[s].w, raw.idx[s].z, select);
+            rows.sgn[s][0] = low64(raw.sgn[s]) >> (7 * r);
+            rows.sgn[s][1] = high64(raw.sgn[s]) >> (7 * r);
+            own |= ((raw.sgn[s].y >> (24 + 4 * r)) & 15U) << (8 * s);
+            own |= ((raw.sgn[s].w >> (24 + 4 * r)) & 15U) << (8 * s + 4);
+        }
+        const auto other       = static_cast<std::uint32_t>(other_row(static_cast<int>(own)));
+        const std::uint32_t lo = kh != 0 ? other : own; // sub-blocks 0, 1, 4, 5
+        const std::uint32_t hi = kh != 0 ? own : other; // sub-blocks 2, 3, 6, 7
+        rows.scales            = (lo & 0xFFU) | ((hi & 0xFFU) << 8) | ((lo & 0xFF00U) << 8) |
+                      ((hi & 0xFF00U) << 16);
+        rows.d8 = half_to_float(raw.d >> (16 * r)) * 0.125F;
+        return rows;
+    }
+
+    template <bool Wide>
+    __device__ static void decode(const Rows& rows, int ib, const DecodeTables<C, Wide>& tables,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const std::uint32_t idx = (rows.idx[s][ib >> 2] >> (8 * (ib & 3))) & 0xFFU;
+            const auto s7 =
+                static_cast<std::uint32_t>(rows.sgn[s][ib >> 2] >> (14 * (ib & 3))) & 0x7FU;
+            const std::uint64_t value = tables.grid[idx];
+            const uint2 mask          = tables.signs[s7];
+            w[s][0]                   = apply_signs(static_cast<std::uint32_t>(value), mask.x);
+            w[s][1] = apply_signs(static_cast<std::uint32_t>(value >> 32), mask.y);
+        }
+    }
+
+    __device__ static int level(const Rows& rows, int ib, int /*h*/) {
+        return static_cast<int>(2 * ((rows.scales >> (4 * ib)) & 15U) + 1);
+    }
+};
+
+// IQ2_XS (per-16 scales): the quad's four scale words are contiguous (one 16-byte load).
+template <>
+struct Column<IqExpertCodec::Iq2Xs> {
+    using C = Codec<IqExpertCodec::Iq2Xs>;
+
+    struct Raw {
+        U32x4 low[2];  // codes of sub-blocks 0..3
+        U32x4 high[2]; // codes of sub-blocks 4..7
+        U32x4 sc;      // scale words of quad lanes 4 g .. 4 g + 3
+        std::uint32_t d;
+    };
+
+    struct Rows {
+        std::uint32_t code[2][4]; // [s][ib / 2]: halfword ib % 2 = 16-bit code of sub-block ib
+        std::uint32_t scales[2];  // [ib / 4]: byte ib % 4 = scale byte (half 0 low nibble)
+        float d8;
+    };
+
+    __device__ static Raw load(const DeviceLoader& loader, int g, int kh) {
+        Raw raw;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int source = 4 * g + 2 * s + kh;
+            raw.low[s]       = loader.stream16(16 * source);
+            raw.high[s]      = loader.stream16(C::kCodeHighOffset + 16 * source);
+        }
+        raw.sc = loader.stream16(C::kScaleOffset + 16 * g);
+        raw.d  = loader.word(C::kDOffset + 4 * g);
+        return raw;
+    }
+
+    __device__ static Rows prepare(const Raw& raw, int r, int /*kh*/) {
+        Rows rows;
+        // Halfword r of words 2 j and 2 j + 1.
+        const std::uint32_t halves = r != 0 ? 0x07060302U : 0x05040100U;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            rows.code[s][0] = perm(raw.low[s].y, raw.low[s].x, halves);
+            rows.code[s][1] = perm(raw.low[s].w, raw.low[s].z, halves);
+            rows.code[s][2] = perm(raw.high[s].y, raw.high[s].x, halves);
+            rows.code[s][3] = perm(raw.high[s].w, raw.high[s].z, halves);
+        }
+        // Sub-block ib's byte is byte 2 (ib % 2) + r of word ib / 2.
+        const std::uint32_t select = row_bytes_selector(r);
+        rows.scales[0]             = perm(raw.sc.y, raw.sc.x, select);
+        rows.scales[1]             = perm(raw.sc.w, raw.sc.z, select);
+        rows.d8                    = half_to_float(raw.d >> (16 * r)) * 0.125F;
+        return rows;
+    }
+
+    template <bool Wide>
+    __device__ static void decode(const Rows& rows, int ib, const DecodeTables<C, Wide>& tables,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const std::uint32_t code  = (rows.code[s][ib >> 1] >> (16 * (ib & 1))) & 0xFFFFU;
+            const std::uint64_t value = tables.grid[code & 511U];
+            const uint2 mask          = tables.signs[code >> 9];
+            w[s][0] = apply_signs(static_cast<std::uint32_t>(value), mask.x);
+            w[s][1] = apply_signs(static_cast<std::uint32_t>(value >> 32), mask.y);
+        }
+    }
+
+    __device__ static int level(const Rows& rows, int ib, int h) {
+        return static_cast<int>(2 * ((rows.scales[ib >> 2] >> (8 * (ib & 3) + 4 * h)) & 15U) +
+                                1);
+    }
+};
+
+// IQ1_M (per-16 scales): the quad's 96-bit scale field is read whole; row r's 48 bits start at
+// bit 48 r.
+template <>
+struct Column<IqExpertCodec::Iq1M> {
+    using C = Codec<IqExpertCodec::Iq1M>;
+
+    struct Raw {
+        U32x4 qs[2];
+        U32x2 qh[2];
+        std::uint32_t sc[3];
+        std::uint32_t d;
+    };
+
+    struct Rows {
+        std::uint32_t index[2][4]; // [s][ib / 2]: halfword ib % 2 = LDS byte offset of the entry
+        std::uint32_t delta[2][2]; // [s][ib / 4]: byte ib % 4 = 2 (delta < 0) or 0
+        std::uint32_t sc[3];       // 3-bit field (ib, h) at bit 3 (2 ib + h)
+        float d8;
+    };
+
+    __device__ static Raw load(const DeviceLoader& loader, int g, int kh) {
+        Raw raw;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int source = 4 * g + 2 * s + kh;
+            raw.qs[s]        = loader.stream16(16 * source);
+            raw.qh[s]        = loader.stream8(C::kQhOffset + 8 * source);
+        }
+#pragma unroll
+        for (int i = 0; i < 3; ++i) { raw.sc[i] = loader.word(C::kScaleOffset + 12 * g + 4 * i); }
+        raw.d = loader.word(C::kDOffset + 4 * g);
+        return raw;
+    }
+
+    // Per source: row r's index bytes (entry e = 2 ib + r) and qh nibbles to bytes ib % 4 of two
+    // words each, then each sub-block's grid index (low | (nibble & 7) << 8) times 4, the byte
+    // offset of a compact entry (at most 8188, a halfword; a wide entry is at twice it), and its
+    // delta byte.
+    __device__ static Rows prepare(const Raw& raw, int r, int /*kh*/) {
+        Rows rows;
+        const std::uint32_t select = row_bytes_selector(r);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const std::uint32_t low[2] = {perm(raw.qs[s].y, raw.qs[s].x, select),
+                                          perm(raw.qs[s].w, raw.qs[s].z, select)};
+            // Nibble e = 2 ib + r of each word: nibbles r, 2 + r, 4 + r, 6 + r to bytes 0..3.
+            const std::uint32_t nib[2] = {(raw.qh[s].x >> (4 * r)) & 0x0F0F0F0FU,
+                                          (raw.qh[s].y >> (4 * r)) & 0x0F0F0F0FU};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const std::uint32_t high = nib[j] & 0x07070707U;
+                // Bytes {low_i, high_i, low_i+1, high_i+1}: two 11-bit indices as halfwords.
+                rows.index[s][2 * j]     = perm(high, low[j], 0x05010400U) << 2;
+                rows.index[s][2 * j + 1] = perm(high, low[j], 0x07030602U) << 2;
+                rows.delta[s][j]         = (nib[j] >> 2) & 0x02020202U;
+            }
+        }
+        rows.sc[0] = r != 0 ? ((raw.sc[1] >> 16) | (raw.sc[2] << 16)) : raw.sc[0];
+        rows.sc[1] = r != 0 ? (raw.sc[2] >> 16) : (raw.sc[1] & 0xFFFFU);
+        rows.sc[2] = 0;
+        rows.d8    = half_to_float(raw.d >> (16 * r)) * 0.125F;
+        return rows;
+    }
+
+    template <bool Wide>
+    __device__ static void decode(const Rows& rows, int ib, const DecodeTables<C, Wide>& tables,
+                                  std::uint32_t (&w)[2][2]) {
+        // v_perm_b32 selector replicating byte ib % 4.
+        const std::uint32_t replicate = 0x01010101U * static_cast<std::uint32_t>(ib & 3);
+        const auto* grid              = reinterpret_cast<const std::uint8_t*>(tables.grid);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const std::uint32_t offset = (rows.index[s][ib >> 1] >> (16 * (ib & 1))) & 0xFFFFU;
+            const std::uint32_t delta =
+                perm(rows.delta[s][ib >> 2], rows.delta[s][ib >> 2], replicate);
+            // Per byte 8 (g + 1) + 0x79 - delta lies in [0x77, 0x89] (no borrows), and ^ 0x80 maps
+            // it to 8 (g + 1) - 7 - delta = 8 (g + delta / 8) in two's complement: 8 g + 1 for
+            // delta = +1/8 (delta byte 0), 8 g - 1 for delta = -1/8 (delta byte 2). The compact
+            // form adds 8 (g + 1) to 0x79 - delta.
+            if constexpr (Wide) {
+                const uint2 value = *reinterpret_cast<const uint2*>(grid + 2 * offset);
+                w[s][0]           = (value.x - delta) ^ 0x80808080U;
+                w[s][1]           = (value.y - delta) ^ 0x80808080U;
+            } else {
+                const std::uint32_t value = *reinterpret_cast<const std::uint32_t*>(grid + offset);
+                const std::uint32_t bias  = 0x79797979U - delta;
+                w[s][0]                   = ((value & 0x18181818U) + bias) ^ 0x80808080U;
+                w[s][1]                   = (((value & 0x03030303U) << 3) + bias) ^ 0x80808080U;
+            }
+        }
+    }
+
+    __device__ static int level(const Rows& rows, int ib, int h) {
+        return static_cast<int>(2 * bits3(rows.sc, 3 * (2 * ib + h)) + 1);
+    }
+};
+
+// --- Activation staging ---------------------------------------------------------------------------
+//
+// LDS copies of int8 activation rows have the two middle eight-byte words of every 32-byte
+// sub-block swapped: byte 32 j + 16 (t % 2) + 8 (t / 2) + i holds activation k = 32 j + 8 t + i,
+// so a column lane's two groups t = kh and 2 + kh of sub-block j are one 16-byte read at
+// 32 j + 16 kh. A row stride of K + 16 keeps those reads 16-byte aligned and puts the columns of
+// a WMMA A read in different banks.
+
+__device__ __forceinline__ void load_sub_block(GlobalBytes p, uint4& lo_pair, uint4& hi_pair) {
+    const auto* v = reinterpret_cast<const __attribute__((address_space(1))) V4*>(p);
+    const V4 lo   = v[0];
+    const V4 hi   = v[1];
+    lo_pair       = make_uint4(lo.x, lo.y, hi.x, hi.y); // groups 0, 2
+    hi_pair       = make_uint4(lo.z, lo.w, hi.z, hi.w); // groups 1, 3
+}
+
+// Simt and W8: the item's T rows of K activations, whole, into x[T][K + 16], with Threads threads
+// in two steps (load(): every global load of the thread, store(): the permuted LDS stores), so the
+// caller can issue its first record loads between them.
+template <int KTotal, int T, int Threads>
+struct RowStage {
+    static constexpr int kUnits  = KTotal / kSubK; // sub-blocks per row
+    static constexpr int kStride = KTotal + 16;
+    static constexpr int kIters  = (T * kUnits + Threads - 1) / Threads;
+
+    uint4 words[kIters][2];
+
+    // row_of(n): the activation row of column n.
+    template <class RowOf>
+    __device__ void load(const std::int8_t* rows, RowOf row_of) {
+        const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            const int i = tid + j * Threads;
+            if (i < T * kUnits) {
+                const std::int8_t* row =
+                    rows + static_cast<std::size_t>(row_of(i / kUnits)) * KTotal;
+                load_sub_block(global_bytes(row + kSubK * (i % kUnits)), words[j][0],
+                               words[j][1]);
+            }
+        }
+    }
+
+    __device__ void store(std::uint8_t* x) const {
+        const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            const int i = tid + j * Threads;
+            if (i < T * kUnits) {
+                auto* dst = reinterpret_cast<uint4*>(x + (i / kUnits) * kStride + kSubK * (i % kUnits));
+                dst[0]    = words[j][0];
+                dst[1]    = words[j][1];
+            }
+        }
+    }
+};
+
+// Wb: one super-block of every column's activations and scales into a ring entry: a[32][272]
+// (permuted rows of 256 K) and scales[8][32] (sub-block-major, so the eight columns of a lane's D
+// rows are two 16-byte reads). Columns at or past T are not staged (their D rows are discarded).
+constexpr int kWbRowStride = kSuperK + 16;
+
+struct WbStage {
+    std::uint8_t a[kItemMaxTokens][kWbRowStride];
+    float scales[kSubBlocks][kItemMaxTokens];
+};
+
+template <int KTotal, int Threads>
+struct WbStageLoad {
+    static constexpr int kUnits = kItemMaxTokens * kSubBlocks; // 256 sub-block units
+    static constexpr int kIters = (2 * kUnits + Threads - 1) / Threads;
+
+    uint4 words[kIters][2];
+    float scale[kIters];
+
+    // Super-block kb of the columns' rows; unit i < 256 is (column i / 8, sub-block i % 8) of the
+    // activations, unit 256 + i the same pair's scale.
+    __device__ void load(const std::int8_t* rows, const float* row_scales, const int* row_index,
+                         int tokens, int kb) {
+        const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            const int i      = tid + j * Threads;
+            const int unit   = i % kUnits;
+            const int column = unit / kSubBlocks;
+            const int ib     = unit % kSubBlocks;
+            if (i < 2 * kUnits && column < tokens) {
+                const auto row = static_cast<std::size_t>(row_index[column]);
+                if (i < kUnits) {
+                    load_sub_block(global_bytes(rows + row * KTotal + kSuperK * kb + kSubK * ib),
+                                   words[j][0], words[j][1]);
+                } else {
+                    scale[j] = row_scales[row * (KTotal / kSubK) + kSubBlocks * kb + ib];
+                }
+            }
+        }
+    }
+
+    __device__ void store(WbStage& stage, int tokens) const {
+        const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            const int i      = tid + j * Threads;
+            const int unit   = i % kUnits;
+            const int column = unit / kSubBlocks;
+            const int ib     = unit % kSubBlocks;
+            if (i < 2 * kUnits && column < tokens) {
+                if (i < kUnits) {
+                    auto* dst = reinterpret_cast<uint4*>(&stage.a[column][kSubK * ib]);
+                    dst[0]    = words[j][0];
+                    dst[1]    = words[j][1];
+                } else {
+                    stage.scales[ib][column] = scale[j];
+                }
+            }
+        }
+    }
+};
+
+// --- Wave K loops ---------------------------------------------------------------------------------
+
+enum class Path { Simt, W8, Wb };
+
+// One sub-block's integer sums of a WMMA path: d0 (and d1 for the per-16 codecs) per D row.
+template <class C>
+__device__ __forceinline__ void wmma_sub_block(const uint4& a, const std::uint32_t (&w)[2][2],
+                                               WmmaI32& d0, WmmaI32& d1) {
+    const WmmaI8 a0{static_cast<int>(a.x), static_cast<int>(a.y)};
+    const WmmaI8 a1{static_cast<int>(a.z), static_cast<int>(a.w)};
+    const WmmaI8 b0{static_cast<int>(w[0][0]), static_cast<int>(w[0][1])};
+    const WmmaI8 b1{static_cast<int>(w[1][0]), static_cast<int>(w[1][1])};
+    d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, WmmaI32{}, false);
+    if constexpr (C::kScalePer16) {
+        d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, WmmaI32{},
+                                                              false);
+    } else {
+        d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, d0, false);
+    }
+}
+
+// The exact sub-block sum of D row v: level0 d0 + level1 d1 (per-16) or level0 d0 (per-32).
+template <class C>
+__device__ __forceinline__ int sub_block_sum(const WmmaI32& d0, const WmmaI32& d1, int v,
+                                             int level0, int level1) {
+    if constexpr (C::kScalePer16) { return __mul24(d0[v], level0) + __mul24(d1[v], level1); }
+    return __mul24(d0[v], level0);
+}
+
+// Simt and W8: one wave's K range of a tile, `kb_count` chunks from `chunks` (super-blocks
+// kb_first..), against the LDS rows x (T rows of stride K + 16) and the columns' scale rows
+// (wave-uniform pointers, scalar loads). acc[v] is column v's range sum (lanes 0..15, row c; Simt
+// also lanes 16..31 with the same value).
+template <IqExpertCodec CodecId, int KTotal, int T, Path P, bool Wide>
+__device__ __forceinline__ void wave_range(const typename Column<CodecId>::Raw& first,
+                                           GlobalBytes chunks, int kb_first, int kb_count,
+                                           const std::uint8_t* x, const Constant<float> (&xs)[T],
+                                           const DecodeTables<Codec<CodecId>, Wide>& tables, int lane,
+                                           float (&acc)[T]) {
+    using Col               = Column<CodecId>;
+    using C                 = Codec<CodecId>;
+    constexpr int kStride   = KTotal + 16;
+    const int c             = lane & 15;
+    const int kh            = lane >> 4;
+    const int g             = c & 7;
+    const int r             = c >> 3;
+    // WMMA A row c is column c; rows c >= T feed only D rows >= T, which are discarded, so they
+    // read column 0.
+    const std::uint8_t* xa = x + (P == Path::W8 && c < T ? c : 0) * kStride + 16 * kh;
+#pragma unroll
+    for (int n = 0; n < T; ++n) { acc[n] = 0.0F; }
+    typename Col::Raw cur = first;
+    for (int q = 0; q < kb_count; ++q) {
+        typename Col::Raw next = cur;
+        if (q + 1 < kb_count) {
+            next = Col::load(DeviceLoader{chunks + (q + 1) * C::kBytes}, g, kh);
+        }
+        const typename Col::Rows rows = Col::prepare(cur, r, kh);
+        const int kb                  = kb_first + q;
+        float xsb[T][kSubBlocks];
+#pragma unroll
+        for (int n = 0; n < T; ++n) {
+#pragma unroll
+            for (int ib = 0; ib < kSubBlocks; ++ib) { xsb[n][ib] = xs[n][kSubBlocks * kb + ib]; }
+        }
+        float sb[T] = {};
+#pragma unroll
+        for (int ib = 0; ib < kSubBlocks; ++ib) {
+            std::uint32_t w[2][2];
+            Col::decode(rows, ib, tables, w);
+            const int level0 = Col::level(rows, ib, 0);
+            const int level1 = C::kScalePer16 ? Col::level(rows, ib, 1) : 0;
+            const int koff   = kSuperK * kb + kSubK * ib;
+            if constexpr (P == Path::W8) {
+                const uint4 a = *reinterpret_cast<const uint4*>(xa + koff);
+                WmmaI32 d0;
+                WmmaI32 d1;
+                wmma_sub_block<C>(a, w, d0, d1);
+#pragma unroll
+                for (int v = 0; v < T; ++v) {
+                    const int e = sub_block_sum<C>(d0, d1, v, level0, level1);
+                    sb[v]       = fmaf(static_cast<float>(e), xsb[v][ib], sb[v]);
+                }
+                // Every fourth sub-block (see launder): bounds the WMMA results in flight.
+                if (ib % 4 == 3) {
+#pragma unroll
+                    for (int v = 0; v < T; ++v) { launder(sb[v]); }
+                }
+            } else {
+                static_assert(T == 1);
+                const uint4 a = *reinterpret_cast<const uint4*>(x + 16 * kh + koff);
+                int e         = 0;
+                if constexpr (C::kScalePer16) {
+                    const int s0 = dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0));
+                    const int s1 = dot4(w[1][0], a.z, dot4(w[1][1], a.w, 0));
+                    e            = __mul24(s0, level0) + __mul24(s1, level1);
+                } else {
+                    e = __mul24(dot4(w[1][0], a.z, dot4(w[1][1], a.w, dot4(w[0][0], a.x,
+                                                                           dot4(w[0][1], a.y, 0)))),
+                                level0);
+                }
+                // The other K half of the row's sub-block lives in lane L ^ 16; the sum is the
+                // sub-block's exact integer total in both lanes.
+                e += other_row(e);
+                sb[0] = fmaf(static_cast<float>(e), xsb[0][ib], sb[0]);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < T; ++n) { acc[n] = fmaf(sb[n], rows.d8, acc[n]); }
+        cur = next;
+    }
+}
+
+// Wb: one wave's tile over the full K for one block of 16 columns, against the ring of staged
+// super-blocks, which every wave of the workgroup (also those without a block) advances in lock
+// step: before super-block kb's compute, entry kb % 2 holds it; the loads of super-block kb + 1
+// are issued before the compute and stored to entry (kb + 1) % 2 after it, then one LDS barrier.
+// acc[ks][v] is the range-ks sum of column 16 b + 8 kh + v (lane (c, kh), row c).
+template <IqExpertCodec CodecId, class Sh, bool Wide>
+__device__ __forceinline__ void wave_blocks(GlobalBytes chunks, bool computes, int block,
+                                            WbStage (&ring)[2], const std::int8_t* rows,
+                                            const float* row_scales, const int* row_index,
+                                            int tokens, const DecodeTables<Codec<CodecId>, Wide>& tables,
+                                            int lane, float (&acc)[Sh::kKSplit][8]) {
+    using Col     = Column<CodecId>;
+    using C       = Codec<CodecId>;
+    const int c   = lane & 15;
+    const int kh  = lane >> 4;
+    const int g   = c & 7;
+    const int r   = c >> 3;
+    const int col = kBlockTokens * block + c; // WMMA A row c (rows past T are discarded)
+#pragma unroll
+    for (int ks = 0; ks < Sh::kKSplit; ++ks) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) { acc[ks][v] = 0.0F; }
+    }
+    WbStageLoad<Sh::kK, Sh::kThreads> stage;
+    typename Col::Raw cur{};
+    if (computes) { cur = Col::load(DeviceLoader{chunks}, g, kh); }
+#pragma unroll
+    for (int ks = 0; ks < Sh::kKSplit; ++ks) {
+        for (int kb = Sh::kb_begin(ks); kb < Sh::kb_begin(ks + 1); ++kb) {
+            const bool more = kb + 1 < Sh::kKb;
+            if (more) { stage.load(rows, row_scales, row_index, tokens, kb + 1); }
+            if (computes) {
+                typename Col::Raw next = cur;
+                if (more) { next = Col::load(DeviceLoader{chunks + (kb + 1) * C::kBytes}, g, kh); }
+                const typename Col::Rows rr = Col::prepare(cur, r, kh);
+                const WbStage& entry        = ring[kb % 2];
+                const std::uint8_t* xa      = entry.a[col < tokens ? col : 0] + 16 * kh;
+                float sb[8]                 = {};
+#pragma unroll
+                for (int ib = 0; ib < kSubBlocks; ++ib) {
+                    std::uint32_t w[2][2];
+                    Col::decode(rr, ib, tables, w);
+                    const int level0 = Col::level(rr, ib, 0);
+                    const int level1 = C::kScalePer16 ? Col::level(rr, ib, 1) : 0;
+                    const uint4 a    = *reinterpret_cast<const uint4*>(xa + kSubK * ib);
+                    const float* sc  = &entry.scales[ib][kBlockTokens * block + 8 * kh];
+                    const float4 s03 = *reinterpret_cast<const float4*>(sc);
+                    const float4 s47 = *reinterpret_cast<const float4*>(sc + 4);
+                    const float s[8] = {s03.x, s03.y, s03.z, s03.w, s47.x, s47.y, s47.z, s47.w};
+                    WmmaI32 d0;
+                    WmmaI32 d1;
+                    wmma_sub_block<C>(a, w, d0, d1);
+#pragma unroll
+                    for (int v = 0; v < 8; ++v) {
+                        const int e = sub_block_sum<C>(d0, d1, v, level0, level1);
+                        sb[v]       = fmaf(static_cast<float>(e), s[v], sb[v]);
+                    }
+                    if (ib % 4 == 3) {
+#pragma unroll
+                        for (int v = 0; v < 8; ++v) { launder(sb[v]); }
+                    }
+                }
+#pragma unroll
+                for (int v = 0; v < 8; ++v) { acc[ks][v] = fmaf(sb[v], rr.d8, acc[ks][v]); }
+                cur = next;
+            }
+            if (more) { stage.store(ring[(kb + 1) % 2], tokens); }
+            lds_barrier();
+        }
+    }
+}
+
+// --- Shared item machinery ------------------------------------------------------------------------
+
+// One item: `tokens` columns at sorted positions [first, first + tokens) of `expert`.
+struct alignas(16) Item {
+    std::int32_t expert;
+    std::int32_t first;
+    std::int32_t tokens;
+    std::int32_t pad;
+};
+
+// Device workspace for max_tokens M (offsets from the base, 256-byte aligned):
+//   control        U32 [4]: item count, finished down workgroups
+//   active         U32 [M]: active entries per token
+//   merge          U32 [M][80]: completed contributions per (token, down row block)
+//   items          Item [6 M]
+//   order          I32 [6 M]: entry index e = 6 t + j by sorted position
+//   gated          int8 [6 M][2304]: the A8 down input by sorted position
+//   gated_scales   FP32 [6 M][72]
+//   contributions  FP32 [6 M][5120]: route contributions by entry index
+struct WorkspaceLayout {
+    std::size_t active, merge, items, order, gated, gated_scales, contributions, bytes;
+};
+
+constexpr std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+constexpr WorkspaceLayout workspace_layout(std::int32_t max_tokens) {
+    const auto m       = static_cast<std::size_t>(max_tokens);
+    const auto entries = m * kRoutes;
+    WorkspaceLayout l{};
+    l.active        = 256;
+    l.merge         = l.active + align256(m * 4);
+    l.items         = l.merge + align256(m * kDownRowBlocks * 4);
+    l.order         = l.items + align256(entries * sizeof(Item));
+    l.gated         = l.order + align256(entries * 4);
+    l.gated_scales  = l.gated + align256(entries * kInter);
+    l.contributions = l.gated_scales + align256(entries * kInterGroups * 4);
+    l.bytes         = l.contributions + align256(entries * kHidden * 4);
+    return l;
+}
+
+struct Params {
+    const std::int32_t* tokens;
+    std::int32_t max_tokens;
+    std::int32_t item_tokens; // item_cap(max_tokens)
+    const std::int8_t* x_codes;
+    const float* x_scales;
+    const std::int32_t* experts;
+    const float* weights;
+    const std::uint64_t* records;
+    std::int64_t down_offset; // bytes of the gate|up plane
+    std::uint16_t* y;
+    std::uint64_t* signal_flag; // null: no completion signal
+    const std::uint64_t* signal_value;
+    std::uint32_t* control;
+    std::uint32_t* active;
+    std::uint32_t* merge;
+    Item* items;
+    std::int32_t* order;
+    std::int8_t* gated;
+    float* gated_scales;
+    float* contributions;
+};
+
+__device__ __forceinline__ int call_tokens(const Params& p) {
+    return min(max(*constant(p.tokens), 0), p.max_tokens);
+}
+
+__device__ __forceinline__ bool entry_active(std::int32_t expert) {
+    return expert >= 0 && expert < kExperts;
+}
+
+// --- group ----------------------------------------------------------------------------------------
+
+constexpr int kGroupThreads = 1024;
+
+// One workgroup. Counts per expert and per token, then wave 0 scans the experts' counts and item
+// counts (lane l owns experts 6 l .. 6 l + 5) and each expert's thread writes its items; finally
+// every active entry takes a position in its expert's range from an LDS cursor. The order of
+// entries within an expert is arbitrary (see "Paths").
+__global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
+    __shared__ int s_count[kExperts];
+    __shared__ int s_base[kExperts];
+    __shared__ int s_item_base[kExperts];
+    __shared__ int s_cursor[kExperts];
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int n       = call_tokens(p);
+    const int entries = kRoutes * n;
+    for (int e = tid; e < kExperts; e += kGroupThreads) {
+        s_count[e]  = 0;
+        s_cursor[e] = 0;
+    }
+    __syncthreads();
+    for (int e = tid; e < entries; e += kGroupThreads) {
+        const std::int32_t expert = p.experts[e];
+        if (entry_active(expert)) { atomicAdd(&s_count[expert], 1); }
+    }
+    for (int t = tid; t < n; t += kGroupThreads) {
+        std::uint32_t active = 0;
+#pragma unroll
+        for (int j = 0; j < kRoutes; ++j) {
+            active += entry_active(p.experts[kRoutes * t + j]) ? 1U : 0U;
+        }
+        p.active[t] = active;
+    }
+    __syncthreads();
+    if (tid < kWave) {
+        constexpr int kPerLane = kExperts / kWave;
+        static_assert(kExperts % kWave == 0);
+        int entries_sum = 0;
+        int items_sum   = 0;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int count = s_count[kPerLane * tid + i];
+            entries_sum += count;
+            items_sum += (count + p.item_tokens - 1) / p.item_tokens;
+        }
+        // Inclusive wave scans of both sums, then the lane's exclusive bases.
+        int entries_scan = entries_sum;
+        int items_scan   = items_sum;
+#pragma unroll
+        for (int offset = 1; offset < kWave; offset *= 2) {
+            const int e_up = __shfl_up(entries_scan, offset, kWave);
+            const int i_up = __shfl_up(items_scan, offset, kWave);
+            if (tid >= offset) {
+                entries_scan += e_up;
+                items_scan += i_up;
+            }
+        }
+        int entry_base = entries_scan - entries_sum;
+        int item_base  = items_scan - items_sum;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int expert     = kPerLane * tid + i;
+            const int count      = s_count[expert];
+            s_base[expert]       = entry_base;
+            s_item_base[expert]  = item_base;
+            entry_base += count;
+            item_base += (count + p.item_tokens - 1) / p.item_tokens;
+        }
+        if (tid == kWave - 1) { p.control[0] = static_cast<std::uint32_t>(items_scan); }
+    }
+    __syncthreads();
+    if (tid < kExperts) {
+        // ceil(c / cap) items of floor or ceil(c / items) columns, the larger ones first.
+        const int count = s_count[tid];
+        const int items = (count + p.item_tokens - 1) / p.item_tokens;
+        int first       = s_base[tid];
+        for (int k = 0; k < items; ++k) {
+            const int size = count / items + (k < count % items ? 1 : 0);
+            p.items[s_item_base[tid] + k] = Item{tid, first, size, 0};
+            first += size;
+        }
+    }
+    for (int e = tid; e < entries; e += kGroupThreads) {
+        const std::int32_t expert = p.experts[e];
+        if (entry_active(expert)) {
+            p.order[s_base[expert] + atomicAdd(&s_cursor[expert], 1)] = e;
+        }
+    }
+}
+
+// --- gate|up --------------------------------------------------------------------------------------
+
+// The Wb ring of a kernel with item cap Cap, or a placeholder where Wb is not compiled.
+template <int Cap>
+using WbRing = std::conditional_t<(Cap > kW8MaxTokens), WbStage[2], std::uint8_t[16]>;
+
+template <class C, int Cap>
+struct GateUpLds {
+    using Sh                = GateUpShape;
+    static constexpr int kX = Cap < kW8MaxTokens ? Cap : kW8MaxTokens; // Simt and W8 rows
+    DecodeTables<C, (Cap > 1)> tables;
+    int row_index[Cap]; // the column's token (activation row)
+    float amax[Sh::kTiles][Cap];
+    // The item's inputs during its K loop, then the K-split partial sums (W8, Simt) in the same
+    // bytes (the workgroup synchronizes between).
+    union {
+        alignas(16) std::uint8_t x[kX][Sh::kK + 16];
+        WbRing<Cap> ring;
+        float partial[Sh::kKSplit - 1][Sh::kTiles][kTileRows][kX];
+    } u;
+};
+
+// The gate|up epilogue of one holder wave of tile `tile`: lane (c, kh) holds total[v], v < V,
+// the full sum of tile row c for column col0 + v (valid when below `tokens`, and `holder`), whose
+// sorted position is first + col0 + v. Lanes c < 8 hold gate rows and c >= 8 the matching up
+// rows. Writes h's A8 codes and the group scales. Every wave of the workgroup calls it (it
+// contains a barrier).
+template <int V, class C, int Cap>
+__device__ __forceinline__ void gate_up_epilogue(GateUpLds<C, Cap>& lds, const Params& p, bool holder,
+                                                 int tile, int col0, int first, int tokens,
+                                                 int row_block, const float (&total)[8]) {
+    using Sh          = GateUpShape;
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int c       = lane & 15;
+    float h[V];
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const float up = __shfl_xor(total[v], 8, kWave);
+        h[v]           = clamped_swiglu(total[v], up);
+        float amax     = c < 8 ? fabsf(h[v]) : 0.0F;
+        amax           = fmaxf(amax, __shfl_xor(amax, 1, kWave));
+        amax           = fmaxf(amax, __shfl_xor(amax, 2, kWave));
+        amax           = fmaxf(amax, __shfl_xor(amax, 4, kWave));
+        const int col  = col0 + v;
+        if (holder && c == 0 && col < tokens) { lds.amax[tile][col] = amax; }
+    }
+    lds_barrier();
+    if (holder && c < 8) {
+        const int group = tile / 4;
+#pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const int col = col0 + v;
+            if (col < tokens) {
+                float amax = lds.amax[4 * group][col];
+#pragma unroll
+                for (int i = 1; i < 4; ++i) { amax = fmaxf(amax, lds.amax[4 * group + i][col]); }
+                const float scale     = a8_scale(amax);
+                const auto position   = static_cast<std::size_t>(first + col);
+                const int inter_row   = Sh::kTiles * 8 * row_block + 8 * tile + c;
+                p.gated[position * kInter + inter_row] = static_cast<std::int8_t>(a8_code(h[v], scale));
+                if (c == 0 && tile % 4 == 0) {
+                    p.gated_scales[position * kInterGroups + inter_row / kSubK] = scale;
+                }
+            }
+        }
+    }
+}
+
+// Simt or W8 over one gate|up item of T columns at sorted positions [first, first + T). The wave's
+// first record chunk is loaded before the column lookup and the activation staging, so its
+// latency overlaps them; the table store of a workgroup's first item and one LDS barrier follow.
+template <IqExpertCodec CodecId, int Cap, int T, Path P>
+__device__ __forceinline__ void gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Cap>& lds,
+                                                    const Params& p, int row_block, int first,
+                                                    GlobalBytes plane,
+                                                    const TableStage<Codec<CodecId>, GateUpShape::kThreads, (Cap > 1)>& tables, bool store_tables) {
+    using Sh        = GateUpShape;
+    using Col       = Column<CodecId>;
+    using C         = Codec<CodecId>;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int wave  = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane  = tid & 31;
+    const int local = wave % Sh::kTiles;
+    const int ks    = wave / Sh::kTiles;
+    const int tile  = row_block * Sh::kTiles + local;
+    const int kb0   = Sh::kb_begin(ks);
+    const int kb1   = Sh::kb_begin(ks + 1);
+    const GlobalBytes chunks =
+        plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
+    const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
+
+    // The columns' tokens: order (written by the group launch) through scalar loads.
+    int token[T];
+    Constant<float> xs[T];
+#pragma unroll
+    for (int n = 0; n < T; ++n) {
+        token[n] = constant(p.order)[first + n] / kRoutes;
+        xs[n]    = constant(p.x_scales) + static_cast<std::size_t>(token[n]) * kHiddenGroups;
+    }
+    RowStage<Sh::kK, T, Sh::kThreads> stage;
+    stage.load(p.x_codes, [&](int n) {
+        int row = token[0];
+#pragma unroll
+        for (int m = 1; m < T; ++m) { row = n == m ? token[m] : row; }
+        return row;
+    });
+    if (store_tables) { tables.store(lds.tables); }
+    stage.store(&lds.u.x[0][0]);
+    lds_barrier();
+
+    float acc[T];
+    wave_range<CodecId, Sh::kK, T, P, (Cap > 1)>(raw, chunks, kb0, kb1 - kb0, &lds.u.x[0][0], xs,
+                                      lds.tables, lane, acc);
+    lds_barrier(); // the last activation read precedes the first (aliased) partial write
+    const int c  = lane & 15;
+    const int kh = lane >> 4;
+    if (ks > 0 && kh == 0) {
+#pragma unroll
+        for (int v = 0; v < T; ++v) { lds.u.partial[ks - 1][local][c][v] = acc[v]; }
+    }
+    lds_barrier();
+    float total[8] = {};
+    if (ks == 0) {
+#pragma unroll
+        for (int v = 0; v < T; ++v) {
+            total[v] = acc[v];
+#pragma unroll
+            for (int s = 1; s < Sh::kKSplit; ++s) { total[v] += lds.u.partial[s - 1][local][c][v]; }
+        }
+    }
+    // Column v of lane (c, kh) is col0 + v = 8 kh + v: lanes 16..31 name columns >= 8 >= T.
+    gate_up_epilogue<T>(lds, p, ks == 0, local, 8 * kh, first, T, row_block, total);
+}
+
+// Wb over one gate|up item of 9..32 columns.
+template <IqExpertCodec CodecId, int Cap>
+__device__ __forceinline__ void gate_up_item_blocks(GateUpLds<Codec<CodecId>, Cap>& lds,
+                                                    const Params& p, int row_block, int first,
+                                                    int tokens, GlobalBytes plane,
+                                                    const TableStage<Codec<CodecId>, GateUpShape::kThreads, (Cap > 1)>& tables, bool store_tables) {
+    using Sh        = GateUpShape;
+    using C         = Codec<CodecId>;
+    const int wave  = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) >> 5);
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int local = wave % Sh::kTiles;
+    const int block = wave / Sh::kTiles;
+    const int tile  = row_block * Sh::kTiles + local;
+    const bool computes = kBlockTokens * block < tokens;
+    const GlobalBytes chunks = plane + static_cast<std::size_t>(tile) * Sh::kKb * C::kBytes;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < tokens) { lds.row_index[tid] = p.order[first + tid] / kRoutes; }
+    if (store_tables) { tables.store(lds.tables); }
+    lds_barrier();
+    {
+        WbStageLoad<Sh::kK, Sh::kThreads> stage;
+        stage.load(p.x_codes, p.x_scales, lds.row_index, tokens, 0);
+        stage.store(lds.u.ring[0], tokens);
+    }
+    lds_barrier();
+    float acc[Sh::kKSplit][8];
+    wave_blocks<CodecId, Sh, true>(chunks, computes, block, lds.u.ring, p.x_codes, p.x_scales,
+                             lds.row_index, tokens, lds.tables, lane, acc);
+    float total[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        total[v] = acc[0][v];
+#pragma unroll
+        for (int s = 1; s < Sh::kKSplit; ++s) { total[v] += acc[s][v]; }
+    }
+    const int kh = lane >> 4;
+    gate_up_epilogue<8>(lds, p, computes, local, kBlockTokens * block + 8 * kh, first, tokens,
+                     row_block, total);
+}
+
+// W8 over an item of 2 .. min(Cap, 8) columns: one instantiation per column count.
+template <IqExpertCodec CodecId, int Cap, int T = 2>
+__device__ __forceinline__ void gate_up_w8(GateUpLds<Codec<CodecId>, Cap>& lds, const Params& p,
+                                        int row_block, int first, int tokens, GlobalBytes plane,
+                                        const TableStage<Codec<CodecId>, GateUpShape::kThreads, (Cap > 1)>& tables,
+                                        bool store_tables) {
+    constexpr int kWidest = Cap < kW8MaxTokens ? Cap : kW8MaxTokens;
+    if constexpr (T < kWidest) {
+        if (tokens != T) {
+            gate_up_w8<CodecId, Cap, T + 1>(lds, p, row_block, first, tokens, plane, tables, store_tables);
+            return;
+        }
+    }
+    gate_up_item_ksplit<CodecId, Cap, T, Path::W8>(lds, p, row_block, first, plane, tables, store_tables);
+}
+
+template <IqExpertCodec CodecId, int Cap>
+__global__ void __launch_bounds__(GateUpShape::kThreads)
+    __attribute__((amdgpu_waves_per_eu(kGateUpWaves<Cap>, kGateUpWaves<Cap>))) gate_up_kernel(const Params p) {
+    using C = Codec<CodecId>;
+    __shared__ GateUpLds<C, Cap> lds;
+
+    const int row_block = static_cast<int>(blockIdx.x);
+    // The tables' loads are issued first and stored by the first item after its first record
+    // loads; a workgroup without items never stores them.
+    const int items = static_cast<int>(*constant(p.control));
+    TableStage<C, GateUpShape::kThreads, (Cap > 1)> tables;
+    if (static_cast<int>(blockIdx.y) < items) { tables.load(); }
+    bool pending = true;
+    for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
+        const Constant<Item> item = constant(p.items) + i;
+        const int expert          = item->expert;
+        const int first           = item->first;
+        const int tokens          = item->tokens;
+        const GlobalBytes plane   = global_bytes(reinterpret_cast<const void*>(
+            static_cast<std::uintptr_t>(constant(p.records)[expert])));
+        // Item sizes are at most Cap (the group launch splits by it).
+        if (tokens == 1) {
+            gate_up_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, plane, tables, pending);
+        } else if constexpr (Cap > 1) {
+            if (tokens <= kW8MaxTokens) {
+                gate_up_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
+            } else if constexpr (Cap > kW8MaxTokens) {
+                gate_up_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
+            }
+        }
+        pending = false;
+        lds_barrier(); // the item's LDS reads precede the next item's writes
+    }
+}
+
+// --- down -----------------------------------------------------------------------------------------
+
+template <class C, int Cap>
+struct DownLds {
+    using Sh                = DownShape;
+    static constexpr int kX = Cap < kW8MaxTokens ? Cap : kW8MaxTokens;
+    DecodeTables<C, (Cap > 1)> tables;
+    int row_index[Cap]; // Wb: the column's sorted position (activation row)
+    int entry[Cap];     // the column's route entry e = 6 t + j
+    int merge[Cap];     // nonzero: this workgroup merges the column's token
+    int last;
+    union {
+        alignas(16) std::uint8_t x[kX][Sh::kK + 16];
+        WbRing<Cap> ring;
+        float partial[Sh::kKSplit - 1][Sh::kTiles][kTileRows][kX];
+    } u;
+};
+
+__device__ __forceinline__ std::uint32_t atomic_add_agent(std::uint32_t* p, int order) {
+    return __hip_atomic_fetch_add(p, 1U, order, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+// Contribution store of one holder wave of local tile `local`: lane (c, kh) holds total[v], v < V,
+// the full down sum of tile row c for column col0 + v (valid below `tokens` and when `holder`).
+template <int V, class C, int Cap>
+__device__ __forceinline__ void down_store(const DownLds<C, Cap>& lds, const Params& p, bool holder,
+                                           int local, int col0, int tokens, int row_block,
+                                           const float (&total)[8]) {
+    using Sh       = DownShape;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int c    = lane & 15;
+    if (!holder) { return; }
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const int col = col0 + v;
+        if (col < tokens) {
+            const auto e   = static_cast<std::size_t>(lds.entry[col]);
+            const int row  = Sh::kTiles * kTileRows * row_block + kTileRows * local + c;
+            p.contributions[e * kHidden + row] = total[v] * p.weights[e];
+        }
+    }
+}
+
+// Merge of the item's columns for this row block (64 output rows): every thread fences its
+// contribution stores (release, agent scope), the workgroup synchronizes, and thread n counts
+// column n on its token's merge counter (acq_rel). The arrival that completes the token's active
+// entries (on any workgroup of the row block) merges: after the workgroup synchronizes, every
+// thread fences (acquire, agent scope), so the other workgroups' contributions are visible, and
+// sums them per output element in slot order. The counter returns to zero for the next call.
+//
+// Correctness of the fence-barrier-RMW publication relies on the gfx12 lowering: the agent-scope
+// release fence makes each wave wait for its own stores (s_wait_storecnt 0) before the barrier, so
+// the RMW follows every wave's stores, and the acquire fence lowers to global_inv, so no merging
+// wave reads a stale cache line (checked in this kernel's gfx1201 ISA, ROCm core-10.0, AMD clang 23:
+// s_wait_storecnt 0 before the barrier, global_inv scope:SCOPE_DEV after the RMW and after the
+// second barrier; a toolchain that weakens either breaks the publication).
+template <class C, int Cap>
+__device__ __forceinline__ void down_merge(DownLds<C, Cap>& lds, const Params& p, int tokens,
+                                           int row_block) {
+    using Sh             = DownShape;
+    constexpr int kRows  = Sh::kTiles * kTileRows; // 64
+    constexpr int kQuads = kRows / 4;
+    const int tid        = static_cast<int>(threadIdx.x);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (tid < tokens) {
+        const int token        = lds.entry[tid] / kRoutes;
+        std::uint32_t* counter = p.merge + static_cast<std::size_t>(token) * kDownRowBlocks + row_block;
+        const std::uint32_t arrived = atomic_add_agent(counter, __ATOMIC_ACQ_REL) + 1U;
+        const bool completes        = arrived == p.active[token];
+        lds.merge[tid]              = completes ? 1 : 0;
+        if (completes) { __hip_atomic_store(counter, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    for (int i = tid; i < tokens * kQuads; i += Sh::kThreads) {
+        const int col = i / kQuads;
+        if (lds.merge[col] == 0) { continue; }
+        const int token = lds.entry[col] / kRoutes;
+        const int row   = kRows * row_block + 4 * (i % kQuads);
+        float4 sum      = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+#pragma unroll
+        for (int j = 0; j < kRoutes; ++j) {
+            const std::size_t e = static_cast<std::size_t>(kRoutes) * token + j;
+            if (entry_active(p.experts[e])) {
+                const float4 v = *reinterpret_cast<const float4*>(p.contributions + e * kHidden + row);
+                sum.x += v.x;
+                sum.y += v.y;
+                sum.z += v.z;
+                sum.w += v.w;
+            }
+        }
+        const std::uint32_t lo = bf16_round(sum.x) | (static_cast<std::uint32_t>(bf16_round(sum.y)) << 16);
+        const std::uint32_t hi = bf16_round(sum.z) | (static_cast<std::uint32_t>(bf16_round(sum.w)) << 16);
+        *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(token) * kHidden + row) =
+            make_uint2(lo, hi);
+    }
+}
+
+// Simt or W8 over one down item of T columns at sorted positions [first, first + T) (also their
+// activation rows), with the record load first as for gate|up.
+template <IqExpertCodec CodecId, int Cap, int T, Path P>
+__device__ __forceinline__ void down_item_ksplit(DownLds<Codec<CodecId>, Cap>& lds, const Params& p,
+                                                 int row_block, int first, GlobalBytes plane,
+                                                 const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables, bool store_tables) {
+    using Sh        = DownShape;
+    using Col       = Column<CodecId>;
+    using C         = Codec<CodecId>;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int wave  = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane  = tid & 31;
+    const int local = wave % Sh::kTiles;
+    const int ks    = wave / Sh::kTiles;
+    const int tile  = row_block * Sh::kTiles + local;
+    const int kb0   = Sh::kb_begin(ks);
+    const int kb1   = Sh::kb_begin(ks + 1);
+    const GlobalBytes chunks =
+        plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
+    const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
+
+    RowStage<Sh::kK, T, Sh::kThreads> stage;
+    stage.load(p.gated, [first](int n) { return first + n; });
+    Constant<float> xs[T];
+#pragma unroll
+    for (int n = 0; n < T; ++n) {
+        xs[n] = constant(p.gated_scales) + static_cast<std::size_t>(first + n) * kInterGroups;
+    }
+    if (tid < T) { lds.entry[tid] = p.order[first + tid]; }
+    if (store_tables) { tables.store(lds.tables); }
+    stage.store(&lds.u.x[0][0]);
+    lds_barrier();
+
+    float acc[T];
+    wave_range<CodecId, Sh::kK, T, P, (Cap > 1)>(raw, chunks, kb0, kb1 - kb0, &lds.u.x[0][0], xs,
+                                      lds.tables, lane, acc);
+    lds_barrier();
+    const int c  = lane & 15;
+    const int kh = lane >> 4;
+    if (ks > 0 && kh == 0) {
+#pragma unroll
+        for (int v = 0; v < T; ++v) { lds.u.partial[ks - 1][local][c][v] = acc[v]; }
+    }
+    lds_barrier();
+    float total[8] = {};
+    if (ks == 0) {
+#pragma unroll
+        for (int v = 0; v < T; ++v) {
+            total[v] = acc[v];
+#pragma unroll
+            for (int s = 1; s < Sh::kKSplit; ++s) { total[v] += lds.u.partial[s - 1][local][c][v]; }
+        }
+    }
+    down_store<T>(lds, p, ks == 0, local, 8 * kh, T, row_block, total);
+}
+
+// Wb over one down item of 9..32 columns: waves 0..7 compute (tile w % 4, block w / 4); waves
+// 8..11 only stage.
+template <IqExpertCodec CodecId, int Cap>
+__device__ __forceinline__ void down_item_blocks(DownLds<Codec<CodecId>, Cap>& lds, const Params& p,
+                                                 int row_block, int first, int tokens, GlobalBytes plane,
+                                                 const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables, bool store_tables) {
+    using Sh        = DownShape;
+    using C         = Codec<CodecId>;
+    const int wave  = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) >> 5);
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int local = wave % Sh::kTiles;
+    const int block = wave / Sh::kTiles;
+    const int tile  = row_block * Sh::kTiles + local;
+    const bool computes = block < Sh::kWbBlocks && kBlockTokens * block < tokens;
+    const GlobalBytes chunks = plane + static_cast<std::size_t>(tile) * Sh::kKb * C::kBytes;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < tokens) {
+        lds.row_index[tid] = first + tid;
+        lds.entry[tid]     = p.order[first + tid];
+    }
+    if (store_tables) { tables.store(lds.tables); }
+    lds_barrier();
+    {
+        WbStageLoad<Sh::kK, Sh::kThreads> stage;
+        stage.load(p.gated, p.gated_scales, lds.row_index, tokens, 0);
+        stage.store(lds.u.ring[0], tokens);
+    }
+    lds_barrier();
+    float acc[Sh::kKSplit][8];
+    wave_blocks<CodecId, Sh, true>(chunks, computes, block, lds.u.ring, p.gated, p.gated_scales,
+                             lds.row_index, tokens, lds.tables, lane, acc);
+    float total[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        total[v] = acc[0][v];
+#pragma unroll
+        for (int s = 1; s < Sh::kKSplit; ++s) { total[v] += acc[s][v]; }
+    }
+    const int kh = lane >> 4;
+    down_store<8>(lds, p, computes, local, kBlockTokens * block + 8 * kh, tokens, row_block, total);
+}
+
+// W8 over an item of 2 .. min(Cap, 8) columns: one instantiation per column count.
+template <IqExpertCodec CodecId, int Cap, int T = 2>
+__device__ __forceinline__ void down_w8(DownLds<Codec<CodecId>, Cap>& lds, const Params& p,
+                                        int row_block, int first, int tokens, GlobalBytes plane,
+                                        const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables,
+                                        bool store_tables) {
+    constexpr int kWidest = Cap < kW8MaxTokens ? Cap : kW8MaxTokens;
+    if constexpr (T < kWidest) {
+        if (tokens != T) {
+            down_w8<CodecId, Cap, T + 1>(lds, p, row_block, first, tokens, plane, tables, store_tables);
+            return;
+        }
+    }
+    down_item_ksplit<CodecId, Cap, T, Path::W8>(lds, p, row_block, first, plane, tables, store_tables);
+}
+
+template <IqExpertCodec CodecId, int Cap>
+__global__ void __launch_bounds__(DownShape::kThreads)
+    __attribute__((amdgpu_waves_per_eu(kDownWaves<Cap>, kDownWaves<Cap>))) down_kernel(const Params p) {
+    using C = Codec<CodecId>;
+    __shared__ DownLds<C, Cap> lds;
+
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int row_block = static_cast<int>(blockIdx.x);
+    // As in gate_up_kernel: the tables' stores follow the first item's record loads.
+    const int items = static_cast<int>(*constant(p.control));
+    TableStage<C, DownShape::kThreads, (Cap > 1)> tables;
+    if (static_cast<int>(blockIdx.y) < items) { tables.load(); }
+    bool pending = true;
+    for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
+        const Constant<Item> item = constant(p.items) + i;
+        const int expert          = item->expert;
+        const int first           = item->first;
+        const int tokens          = item->tokens;
+        const GlobalBytes plane   = global_bytes(reinterpret_cast<const void*>(
+            static_cast<std::uintptr_t>(constant(p.records)[expert] +
+                                        static_cast<std::uint64_t>(p.down_offset))));
+        // Item sizes are at most Cap (the group launch splits by it).
+        if (tokens == 1) {
+            down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, plane, tables, pending);
+        } else if constexpr (Cap > 1) {
+            if (tokens <= kW8MaxTokens) {
+                down_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
+            } else if constexpr (Cap > kW8MaxTokens) {
+                down_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
+            }
+        }
+        pending = false;
+        down_merge(lds, p, tokens, row_block);
+        lds_barrier(); // the item's LDS reads precede the next item's writes
+    }
+
+    // Zero rows of tokens without an active entry: token t by slot t mod S.
+    constexpr int kRows = DownShape::kTiles * kTileRows;
+    const int n         = call_tokens(p);
+    for (int t = static_cast<int>(blockIdx.y); t < n; t += static_cast<int>(gridDim.y)) {
+        if (p.active[t] == 0 && tid < kRows / 4) {
+            *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(t) * kHidden +
+                                      kRows * row_block + 4 * tid) = make_uint2(0U, 0U);
+        }
+    }
+
+    // Exit: the last workgroup to count itself publishes the completion signal and resets the
+    // count. The barrier orders every thread's stores of this workgroup, y included, before thread
+    // 0's agent-scope acq_rel count; the counter's release sequence carries every workgroup's
+    // stores to the last one, whose system-scope release store of the signal then follows all of
+    // them and every store that preceded the call in stream order. In the gfx1201 lowering the
+    // release store is global_wb scope:SCOPE_SYS, s_wait_storecnt 0, then the store, so the
+    // writeback of the device L2 that mapped y stores may occupy precedes the flag.
+    __syncthreads();
+    if (tid == 0) {
+        const std::uint32_t done = atomic_add_agent(p.control + 1, __ATOMIC_ACQ_REL) + 1U;
+        lds.last                 = done == gridDim.x * gridDim.y ? 1 : 0;
+    }
+    __syncthreads();
+    if (lds.last != 0 && tid == 0) {
+        __hip_atomic_store(p.control + 1, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (p.signal_flag != nullptr) {
+            __hip_atomic_store(p.signal_flag, *p.signal_value, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+// --- Host -----------------------------------------------------------------------------------------
+
+[[noreturn]] void reject(const std::string& what) {
+    throw std::invalid_argument("iq_clamped_experts_helper: " + what);
+}
+
+void check(hipError_t status, const char* what) {
+    if (status != hipSuccess) {
+        throw std::runtime_error(std::string("iq_clamped_experts_helper: ") + what + ": " +
+                                 hipGetErrorString(status));
+    }
+}
+
+void check_extent(std::int32_t max_tokens, const char* what) {
+    if (max_tokens < 1 || max_tokens > kIqHelperMaxTokens) {
+        reject(std::string(what) + " must be in [1, " + std::to_string(kIqHelperMaxTokens) + "]");
+    }
+}
+
+bool aligned(const void* p, std::size_t alignment) {
+    return reinterpret_cast<std::uintptr_t>(p) % alignment == 0;
+}
+
+struct Span {
+    const void* base;
+    std::size_t bytes;
+};
+
+bool overlaps(const Span& a, const Span& b) {
+    if (a.base == nullptr || b.base == nullptr || a.bytes == 0 || b.bytes == 0) { return false; }
+    const auto a0 = reinterpret_cast<std::uintptr_t>(a.base);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(b.base);
+    return a0 < b0 + b.bytes && b0 < a0 + a.bytes;
+}
+
+bool valid_codec(IqExpertCodec codec) {
+    return codec == IqExpertCodec::Iq1M || codec == IqExpertCodec::Iq2Xxs ||
+           codec == IqExpertCodec::Iq2Xs;
+}
+
+template <IqExpertCodec CodecId>
+const void* gate_up_entry(int cap) {
+    switch (cap) {
+    case 1: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 1>);
+    case 2: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 2>);
+    case 3: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 3>);
+    case 4: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 4>);
+    case 5: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 5>);
+    case 7: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 7>);
+    case 8: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 8>);
+    default: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, kItemMaxTokens>);
+    }
+}
+
+template <IqExpertCodec CodecId>
+const void* down_entry(int cap) {
+    switch (cap) {
+    case 1: return reinterpret_cast<const void*>(&down_kernel<CodecId, 1>);
+    case 2: return reinterpret_cast<const void*>(&down_kernel<CodecId, 2>);
+    case 3: return reinterpret_cast<const void*>(&down_kernel<CodecId, 3>);
+    case 4: return reinterpret_cast<const void*>(&down_kernel<CodecId, 4>);
+    case 5: return reinterpret_cast<const void*>(&down_kernel<CodecId, 5>);
+    case 7: return reinterpret_cast<const void*>(&down_kernel<CodecId, 7>);
+    case 8: return reinterpret_cast<const void*>(&down_kernel<CodecId, 8>);
+    default: return reinterpret_cast<const void*>(&down_kernel<CodecId, kItemMaxTokens>);
+    }
+}
+
+const void* gate_up_kernel_for(IqExpertCodec codec, int cap) {
+    switch (codec) {
+    case IqExpertCodec::Iq1M: return gate_up_entry<IqExpertCodec::Iq1M>(cap);
+    case IqExpertCodec::Iq2Xxs: return gate_up_entry<IqExpertCodec::Iq2Xxs>(cap);
+    case IqExpertCodec::Iq2Xs: return gate_up_entry<IqExpertCodec::Iq2Xs>(cap);
+    }
+    return nullptr;
+}
+
+const void* down_kernel_for(IqExpertCodec codec, int cap) {
+    switch (codec) {
+    case IqExpertCodec::Iq1M: return down_entry<IqExpertCodec::Iq1M>(cap);
+    case IqExpertCodec::Iq2Xxs: return down_entry<IqExpertCodec::Iq2Xxs>(cap);
+    case IqExpertCodec::Iq2Xs: return down_entry<IqExpertCodec::Iq2Xs>(cap);
+    }
+    return nullptr;
+}
+
+} // namespace
+
+IqClampedExpertsHelperWorkspace::IqClampedExpertsHelperWorkspace(std::int32_t max_tokens)
+    : max_tokens_(max_tokens) {
+    check_extent(max_tokens, "workspace max_tokens");
+    check(hipGetDevice(&device_), "hipGetDevice");
+    void* base = nullptr;
+    check(hipMalloc(&base, workspace_layout(max_tokens).bytes), "workspace allocation");
+    base_ = static_cast<std::byte*>(base);
+    try {
+        reset(nullptr);
+        check(hipStreamSynchronize(nullptr), "workspace zeroing");
+    } catch (...) {
+        static_cast<void>(hipFree(base_));
+        throw;
+    }
+}
+
+IqClampedExpertsHelperWorkspace::~IqClampedExpertsHelperWorkspace() {
+    // A failed free surfaces at the owner's next checked call; a destructor cannot propagate it.
+    static_cast<void>(hipFree(base_));
+}
+
+std::size_t IqClampedExpertsHelperWorkspace::device_bytes(std::int32_t max_tokens) {
+    check_extent(max_tokens, "workspace max_tokens");
+    return workspace_layout(max_tokens).bytes;
+}
+
+void IqClampedExpertsHelperWorkspace::reset(hipStream_t stream) {
+    // control, active and merge are contiguous from the base, ending where the items start.
+    check(hipMemsetAsync(base_, 0, workspace_layout(max_tokens_).items, stream),
+          "workspace counter reset");
+}
+
+void iq_clamped_experts_helper(const IqClampedExpertsHelperArgs& args,
+                               IqClampedExpertsHelperWorkspace& workspace, hipStream_t stream) {
+    const std::int32_t max_tokens = args.max_tokens;
+    check_extent(max_tokens, "max_tokens");
+    if (max_tokens > workspace.max_tokens()) {
+        reject("max_tokens " + std::to_string(max_tokens) + " exceeds the workspace's " +
+               std::to_string(workspace.max_tokens()));
+    }
+    if (args.tokens == nullptr || args.x.codes == nullptr || args.x.scales == nullptr ||
+        args.routes.experts == nullptr || args.routes.weights == nullptr ||
+        args.bank.records == nullptr || args.y == nullptr) {
+        reject("null operand");
+    }
+    if (!valid_codec(args.bank.codecs.gate_up) || !valid_codec(args.bank.codecs.down)) {
+        reject("invalid codec");
+    }
+    if (!aligned(args.tokens, 4) || !aligned(args.x.codes, 16) || !aligned(args.x.scales, 16) ||
+        !aligned(args.routes.experts, 4) || !aligned(args.routes.weights, 4) ||
+        !aligned(args.bank.records, 8) || !aligned(args.y, 16)) {
+        reject("misaligned operand");
+    }
+    if (args.completion.flag != nullptr &&
+        (args.completion.value == nullptr || !aligned(args.completion.flag, 8) ||
+         !aligned(args.completion.value, 8))) {
+        reject("a completion signal requires an aligned flag and value");
+    }
+    const auto rows = static_cast<std::size_t>(max_tokens);
+    const Span y{args.y, rows * kHidden * sizeof(std::uint16_t)};
+    const Span inputs[] = {
+        {args.tokens, sizeof(std::int32_t)},
+        {args.x.codes, rows * kHidden},
+        {args.x.scales, rows * kHiddenGroups * sizeof(float)},
+        {args.routes.experts, rows * kRoutes * sizeof(std::int32_t)},
+        {args.routes.weights, rows * kRoutes * sizeof(float)},
+        {args.bank.records, kExperts * sizeof(std::uint64_t)},
+    };
+    for (const Span& input : inputs) {
+        if (overlaps(y, input)) { reject("y overlaps an input"); }
+    }
+    if (args.completion.flag != nullptr) {
+        const Span flag{args.completion.flag, sizeof(std::uint64_t)};
+        const Span value{args.completion.value, sizeof(std::uint64_t)};
+        if (overlaps(value, y)) { reject("the completion value overlaps y"); }
+        if (overlaps(flag, y) || overlaps(flag, value)) {
+            reject("the completion flag overlaps an operand");
+        }
+        for (const Span& input : inputs) {
+            if (overlaps(flag, input)) { reject("the completion flag overlaps an operand"); }
+        }
+    }
+    int device = 0;
+    check(hipGetDevice(&device), "hipGetDevice");
+    if (device != workspace.device()) { reject("workspace belongs to another device"); }
+
+    const WorkspaceLayout layout = workspace_layout(workspace.max_tokens());
+    std::byte* base              = workspace.base();
+    Params params{};
+    params.tokens        = args.tokens;
+    params.max_tokens    = max_tokens;
+    params.item_tokens   = item_cap(max_tokens);
+    params.x_codes       = args.x.codes;
+    params.x_scales      = args.x.scales;
+    params.experts       = args.routes.experts;
+    params.weights       = args.routes.weights;
+    params.records       = args.bank.records;
+    params.down_offset   = iq_gate_up_plane_bytes(args.bank.codecs.gate_up);
+    params.y             = args.y;
+    params.signal_flag   = args.completion.flag;
+    params.signal_value  = args.completion.value;
+    params.control       = reinterpret_cast<std::uint32_t*>(base);
+    params.active        = reinterpret_cast<std::uint32_t*>(base + layout.active);
+    params.merge         = reinterpret_cast<std::uint32_t*>(base + layout.merge);
+    params.items         = reinterpret_cast<Item*>(base + layout.items);
+    params.order         = reinterpret_cast<std::int32_t*>(base + layout.order);
+    params.gated         = reinterpret_cast<std::int8_t*>(base + layout.gated);
+    params.gated_scales  = reinterpret_cast<float*>(base + layout.gated_scales);
+    params.contributions = reinterpret_cast<float*>(base + layout.contributions);
+
+    const auto slots = static_cast<unsigned>(std::min(kItemSlots, max_items(max_tokens)));
+    // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
+    // runtime's last-error state.
+    void* kernel_args[] = {&params};
+    check(hipLaunchKernel(reinterpret_cast<const void*>(&group_kernel), dim3(1),
+                          dim3(kGroupThreads), kernel_args, 0, stream),
+          "group launch");
+    check(hipLaunchKernel(gate_up_kernel_for(args.bank.codecs.gate_up, params.item_tokens),
+                          dim3(kGateUpRowBlocks, slots), dim3(GateUpShape::kThreads), kernel_args,
+                          0, stream),
+          "gate|up launch");
+    check(hipLaunchKernel(down_kernel_for(args.bank.codecs.down, params.item_tokens),
+                          dim3(kDownRowBlocks, slots),
+                          dim3(DownShape::kThreads), kernel_args, 0, stream),
+          "down launch");
+}
+
+} // namespace ninfer::ops

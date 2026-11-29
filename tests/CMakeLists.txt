@@ -878,6 +878,23 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   set_tests_properties(ninfer_flash_next_helper_graph_test PROPERTIES LABELS "cuda;hip" TIMEOUT 120)
 
   # Runs on the R9700 (the first gfx1201 device); labelled `hip` so CUDA-only runs can exclude it.
+  add_executable(ninfer_iq_clamped_experts_helper_test ops/r9700/test_iq_clamped_experts_helper.hip)
+  ninfer_hip_target(ninfer_iq_clamped_experts_helper_test)
+  target_include_directories(ninfer_iq_clamped_experts_helper_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(ninfer_iq_clamped_experts_helper_test PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_iq_clamped_experts_helper_test PRIVATE ninfer_hip_ops ninfer_artifact Threads::Threads)
+  add_test(NAME ninfer_iq_clamped_experts_helper_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test>)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+  # The same criteria over eight records of one layer per codec pair of the real artifact
+  # (NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS), which must repack to their stored bytes.
+  add_test(NAME ninfer_iq_clamped_experts_helper_real_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --real)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_real_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 1800 SKIP_RETURN_CODE 77)
+
+  # Runs on the R9700 (the first gfx1201 device); labelled `hip` so CUDA-only runs can exclude it.
   add_executable(ninfer_moe_helper_experts_test ops/r9700/test_moe_helper_experts.hip)
   ninfer_hip_target(ninfer_moe_helper_experts_test)
   target_include_directories(ninfer_moe_helper_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
