@@ -55,6 +55,8 @@ allowed-confusables = [
     "，",
     "：",
     "；",
+    # The fullwidth vertical line of DeepSeek-V4.1's special tokens (`<｜User｜>`, `｜DSML｜`).
+    "｜",
 ]
 
 [lint.per-file-ignores]

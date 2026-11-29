@@ -1,0 +1,208 @@
+{
+ "provenance": {
+  "base_repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "base_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+  "gguf": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF (IQ2_XXS shards, embedded template)",
+  "generator": "tools/reference/deepseek_v4_1_flash/make_fixtures.py"
+ },
+ "cases": [
+  {
+   "name": "single_user_thinking_default_effort",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "system_user_thinking_effort_50",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "effort_alias_low",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "effort_alias_max",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "chat_mode",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "multi_turn_drop_thinking",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "multi_turn_keep_thinking",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "multi_turn_chat_mode",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "completed_assistant_turn",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "tool_declaration",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "tool_call_and_result",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "tool_call_result_final_answer",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "parallel_tool_calls",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "namespaced_tool",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "mid_conversation_system",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "latest_reminder",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "unicode_and_code",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  },
+  {
+   "name": "special_token_text_in_content",
+   "gguf": {
+    "equal_text": true,
+    "equal_tokens": true
+   },
+   "base": {
+    "equal_text": true,
+    "equal_tokens": true
+   }
+  }
+ ]
+}

@@ -460,6 +460,7 @@ run_python_suite() {
     tests/artifact \
     tests/targets/qwen3_6_27b \
     tests/targets/qwen3_8_flash_next \
+    tests/targets/deepseek_v4_1_flash \
     tests/test_bench_matrix.py \
     tests/test_serve_corpus.py)
 }

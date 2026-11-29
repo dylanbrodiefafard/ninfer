@@ -1,0 +1,353 @@
+{
+ "provenance": {
+  "base_repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "base_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+  "gguf": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF (IQ2_XXS shards, embedded template)",
+  "generator": "tools/reference/deepseek_v4_1_flash/make_fixtures.py"
+ },
+ "cases": [
+  {
+   "text": "",
+   "token_ids": []
+  },
+  {
+   "text": "Hello, world!",
+   "token_ids": [
+    19923,
+    14,
+    2058,
+    3
+   ]
+  },
+  {
+   "text": "  leading and trailing spaces  ",
+   "token_ids": [
+    223,
+    6646,
+    305,
+    52964,
+    13564,
+    262
+   ]
+  },
+  {
+   "text": "tabs\tand\nnewlines\r\n\r\n",
+   "token_ids": [
+    86,
+    10284,
+    200,
+    458,
+    201,
+    2839,
+    12678,
+    204,
+    201,
+    204,
+    201
+   ]
+  },
+  {
+   "text": "1234567890 3.14159 -42 1e10 0x7fff",
+   "token_ids": [
+    6895,
+    18009,
+    25744,
+    18,
+    223,
+    21,
+    16,
+    9926,
+    3318,
+    565,
+    3180,
+    223,
+    19,
+    71,
+    553,
+    223,
+    18,
+    90,
+    25,
+    52396
+   ]
+  },
+  {
+   "text": "naïve café résumé Ångström",
+   "token_ids": [
+    2720,
+    91223,
+    57664,
+    21538,
+    90902,
+    28000,
+    992,
+    68967
+   ]
+  },
+  {
+   "text": "中文分词测试，日本語のテキスト、カタカナ。",
+   "token_ids": [
+    21134,
+    121402,
+    10251,
+    303,
+    88768,
+    1576,
+    17383,
+    20367,
+    24552,
+    410,
+    15961,
+    11767,
+    15961,
+    27071,
+    320
+   ]
+  },
+  {
+   "text": "😀🚀 emoji 👩‍💻",
+   "token_ids": [
+    28927,
+    225,
+    74287,
+    225,
+    980,
+    82644,
+    52780,
+    105,
+    46088,
+    23903,
+    122
+   ]
+  },
+  {
+   "text": "def f(x):\n    return x**2  # square\n",
+   "token_ids": [
+    3465,
+    285,
+    4042,
+    3395,
+    361,
+    1354,
+    1527,
+    666,
+    20,
+    223,
+    1823,
+    5080,
+    201
+   ]
+  },
+  {
+   "text": "#include <cstdio>\nint main(){printf(\"%d\\n\", 1<<20);}\n",
+   "token_ids": [
+    6201,
+    818,
+    69,
+    21968,
+    1018,
+    650,
+    1840,
+    65524,
+    15626,
+    13692,
+    70,
+    5809,
+    1760,
+    223,
+    19,
+    9878,
+    397,
+    3171,
+    1778
+   ]
+  },
+  {
+   "text": "std::vector<std::pair<int, float>> v; v.emplace_back(1, 2.0f);",
+   "token_ids": [
+    8017,
+    2366,
+    10689,
+    30363,
+    2366,
+    56928,
+    11699,
+    14,
+    12249,
+    5957,
+    374,
+    29,
+    374,
+    95472,
+    4205,
+    19271,
+    10,
+    19,
+    14,
+    223,
+    20,
+    16,
+    18,
+    72,
+    3171
+   ]
+  },
+  {
+   "text": "    \n        \n\n\n   x",
+   "token_ids": [
+    5191,
+    385,
+    6328,
+    262,
+    1527
+   ]
+  },
+  {
+   "text": "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜><think>ok</think>done<｜end▁of▁sentence｜>",
+   "token_ids": [
+    0,
+    128803,
+    6366,
+    128804,
+    128821,
+    633,
+    128822,
+    44629,
+    1
+   ]
+  },
+  {
+   "text": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+   "token_ids": [
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    72,
+    3816,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32
+   ]
+  },
+  {
+   "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "token_ids": [
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    89086,
+    39535
+   ]
+  },
+  {
+   "text": "!!!???...,,,;;;:::",
+   "token_ids": [
+    34513,
+    50640,
+    27658,
+    18005,
+    25074,
+    29,
+    110564
+   ]
+  },
+  {
+   "text": "https://example.com/path?query=1&x=y#frag",
+   "token_ids": [
+    5395,
+    2272,
+    30357,
+    2193,
+    9391,
+    901,
+    33,
+    12066,
+    31,
+    19,
+    8,
+    90,
+    60763,
+    5,
+    72,
+    3174
+   ]
+  },
+  {
+   "text": " non-breaking thin　ideographic spaces",
+   "token_ids": [
+    2162,
+    15379,
+    72657,
+    98362,
+    117072,
+    18524,
+    681,
+    8566,
+    13564
+   ]
+  },
+  {
+   "text": "Ελληνικά Кириллица עברית العربية हिन्दी",
+   "token_ids": [
+    40435,
+    43595,
+    20975,
+    67641,
+    1558,
+    31700,
+    9667,
+    6166,
+    15773,
+    8170,
+    55595,
+    17278,
+    112789,
+    8714
+   ]
+  }
+ ]
+}
