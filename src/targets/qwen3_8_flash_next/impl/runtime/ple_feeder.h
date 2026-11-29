@@ -105,7 +105,7 @@ public:
     // Gathers request-major chains [width,lanes.size()] using independent copies of each lane's
     // history. width is in [1,8]. Preserves committed histories, including on failure; distinct
     // lanes and no pending gather of a named lane are required, as for gather_now(). This and
-    // gather_now() defer the row cache's recency replay (NgramReplay::Deferred); the caller
+    // gather_now() defer the row cache's recency replay (RowReplay::Deferred); the caller
     // calls settle() once the device work that consumes the rows is enqueued, and a later table
     // read applies it otherwise.
     void gather_proposals(std::span<const std::int32_t> lanes, std::span<const std::int32_t> tokens,

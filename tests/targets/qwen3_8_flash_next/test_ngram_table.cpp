@@ -1,11 +1,12 @@
-// Qwen3.8-Flash-Next n-gram table: exact row addressing against vectors produced by the study's
-// validated reference (study/fnstudy/ngram.py), on the checkpoint's constants and on multipliers
-// whose products wrap and set the sign bit; direct-I/O gathering against synthetic tables whose
-// records encode their row, with page reads checked against an independent LRU model, immediate
-// and deferred replay (including a freed caller buffer), and batches large enough to split
-// across the pool; the scale-ranked resident tier against its admission rule; and failed reads
-// and loads followed by reuse of the table. Set TMPDIR to an ext4 directory to run the reads
-// truly asynchronously (O_DIRECT on ZFS completes inside the call).
+// Qwen3.8-Flash-Next n-gram table over the core paged row store: exact row addressing against
+// vectors produced by the study's validated reference (study/fnstudy/ngram.py), on the
+// checkpoint's constants and on multipliers whose products wrap and set the sign bit; direct-I/O
+// gathering against synthetic tables whose records encode their row, with page reads checked
+// against an independent LRU model, immediate and deferred replay (including a freed caller
+// buffer), and batches large enough to split across the pool; the scale-ranked resident tier
+// against its admission rule; and failed reads and loads followed by reuse of the table. Set TMPDIR
+// to an ext4 directory to run the reads truly asynchronously (O_DIRECT on ZFS completes inside the
+// call).
 
 #include "ngram_table.h"
 
@@ -128,13 +129,13 @@ int check_row_ids(const char* label, const std::array<std::int32_t, N>& tokens,
 class LruModel {
 public:
     LruModel(std::size_t cache_rows, const fn::NgramTable& table)
-        : sets_(cache_rows / fn::kNgramCacheWays), table_(table) {}
+        : sets_(cache_rows / ninfer::kRowStoreCacheWays), table_(table) {}
 
     // Pages a gather of `rows` must read: those holding a row absent from the cache.
     [[nodiscard]] std::set<std::int64_t> absent_pages(const std::vector<std::int64_t>& rows) {
         std::set<std::int64_t> pages;
         for (const std::int64_t row : rows) {
-            if (table_.resident(row)) { continue; }
+            if (table_.store().resident(row)) { continue; }
             const auto& set = set_of(row);
             if (std::find(set.begin(), set.end(), row) == set.end()) {
                 pages.insert(row / fn::kNgramRowsPerPage);
@@ -146,11 +147,11 @@ public:
     std::uint64_t gather(const std::vector<std::int64_t>& rows) {
         const std::size_t pages = absent_pages(rows).size();
         for (const std::int64_t row : rows) {
-            if (table_.resident(row)) { continue; }
+            if (table_.store().resident(row)) { continue; }
             auto& set = set_of(row);
             set.erase(std::remove(set.begin(), set.end(), row), set.end());
             set.insert(set.begin(), row);
-            if (set.size() > fn::kNgramCacheWays) { set.pop_back(); }
+            if (set.size() > ninfer::kRowStoreCacheWays) { set.pop_back(); }
         }
         return pages;
     }
@@ -206,18 +207,18 @@ SyntheticTable make_table(const std::filesystem::path& directory, const std::str
                                 {"dim", fn::kNgramRowWidth},
                                 {"row_bytes", fn::kNgramRecordBytes},
                                 {"rows_per_page", fn::kNgramRowsPerPage},
-                                {"page_bytes", fn::kNgramPageBytes},
-                                {"body_offset", fn::kNgramPageBytes},
+                                {"page_bytes", ninfer::kRowStorePageBytes},
+                                {"body_offset", ninfer::kRowStorePageBytes},
                                 {"layer_multipliers", table.constants.multipliers},
                                 {"ngram_heads_offsets", table.constants.head_offsets},
                                 {"ngram_heads_vocab_sizes", table.constants.head_sizes}};
-    table.bytes.assign(static_cast<std::size_t>(fn::kNgramPageBytes * (pages + 1)), 0);
+    table.bytes.assign(static_cast<std::size_t>(ninfer::kRowStorePageBytes * (pages + 1)), 0);
     const std::string text = header.dump();
     std::memcpy(table.bytes.data(), text.data(), text.size());
     for (std::int64_t row = 0; row < table.rows; ++row) {
         const auto record = synthetic_record(row);
-        std::memcpy(table.bytes.data() + fn::kNgramPageBytes +
-                        (row / fn::kNgramRowsPerPage) * fn::kNgramPageBytes +
+        std::memcpy(table.bytes.data() + ninfer::kRowStorePageBytes +
+                        (row / fn::kNgramRowsPerPage) * ninfer::kRowStorePageBytes +
                         (row % fn::kNgramRowsPerPage) * fn::kNgramRecordBytes,
                     record.data(), record.size());
     }
@@ -276,11 +277,11 @@ int check_bytes(std::span<const std::uint8_t> out, std::span<const std::int32_t>
 // Gathers `tokens` from a fresh history and compares the bytes and the page-read count with the
 // model; returns the failures.
 int gather_round(fn::NgramTable& table, std::span<const std::int32_t> tokens,
-                 const fn::NgramHashConstants& constants, LruModel& model, fn::NgramReplay replay,
+                 const fn::NgramHashConstants& constants, LruModel& model, ninfer::RowReplay replay,
                  const std::string& label) {
     fn::NgramHistory history;
     std::vector<std::uint8_t> out(tokens.size() * fn::kNgramTokenBytes);
-    const std::uint64_t pages_before = table.pages_read();
+    const std::uint64_t pages_before = table.store().pages_read();
     table.gather(tokens, history, out, replay);
     std::vector<std::int64_t> accessed;
     int failures = check_bytes(out, tokens, constants, accessed, label);
@@ -294,9 +295,9 @@ int gather_round(fn::NgramTable& table, std::span<const std::int32_t> tokens,
     }
     // pages_read() counts when the reads finish, before any deferred replay.
     const std::uint64_t expected_pages = model.gather(accessed);
-    if (table.pages_read() - pages_before != expected_pages) {
-        std::cerr << label << ": read " << table.pages_read() - pages_before << " pages, expected "
-                  << expected_pages << '\n';
+    if (table.store().pages_read() - pages_before != expected_pages) {
+        std::cerr << label << ": read " << table.store().pages_read() - pages_before
+                  << " pages, expected " << expected_pages << '\n';
         ++failures;
     }
     return failures;
@@ -310,8 +311,8 @@ std::vector<std::int32_t> random_tokens(std::size_t count, std::uint32_t seed) {
     return tokens;
 }
 
-std::string replay_name(fn::NgramReplay replay) {
-    return replay == fn::NgramReplay::Immediate ? "immediate" : "deferred";
+std::string replay_name(ninfer::RowReplay replay) {
+    return replay == ninfer::RowReplay::Immediate ? "immediate" : "deferred";
 }
 
 int check_small_table(const std::filesystem::path& directory) {
@@ -320,7 +321,8 @@ int check_small_table(const std::filesystem::path& directory) {
     int failures = 0;
     // Two sets force evictions within a round; 32 sets keep some rows across rounds; 4096 rows
     // hold the whole access set, so the second round is all hits and reads nothing.
-    for (const fn::NgramReplay replay : {fn::NgramReplay::Immediate, fn::NgramReplay::Deferred}) {
+    for (const ninfer::RowReplay replay :
+         {ninfer::RowReplay::Immediate, ninfer::RowReplay::Deferred}) {
         for (const std::size_t cache_rows :
              {std::size_t{16}, std::size_t{256}, std::size_t{4096}}) {
             fn::NgramTable table({.path = synthetic.path, .cache_rows = cache_rows});
@@ -336,7 +338,8 @@ int check_small_table(const std::filesystem::path& directory) {
     // A gather that fails part-way queues no replay and leaves the pool usable: warm the cache,
     // truncate the body so the next gather's misses hit both readable and missing pages, then
     // restore the file; the following rounds must match the model that never saw the failure.
-    for (const fn::NgramReplay replay : {fn::NgramReplay::Immediate, fn::NgramReplay::Deferred}) {
+    for (const ninfer::RowReplay replay :
+         {ninfer::RowReplay::Immediate, ninfer::RowReplay::Deferred}) {
         const std::string label = replay_name(replay);
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 256, .io_threads = 3});
         LruModel model(256, table);
@@ -353,7 +356,7 @@ int check_small_table(const std::filesystem::path& directory) {
             shifted.insert(shifted.end(), ids.begin(), ids.end());
         }
         const std::int64_t body_pages =
-            static_cast<std::int64_t>(synthetic.bytes.size()) / fn::kNgramPageBytes - 1;
+            static_cast<std::int64_t>(synthetic.bytes.size()) / ninfer::kRowStorePageBytes - 1;
         const std::int64_t kept_pages = body_pages / 2;
         const auto absent             = model.absent_pages(shifted);
         if (absent.empty() || *absent.begin() >= kept_pages || *absent.rbegin() < kept_pages) {
@@ -361,7 +364,8 @@ int check_small_table(const std::filesystem::path& directory) {
             ++failures;
         }
         std::filesystem::resize_file(
-            synthetic.path, static_cast<std::uintmax_t>(fn::kNgramPageBytes * (1 + kept_pages)));
+            synthetic.path,
+            static_cast<std::uintmax_t>(ninfer::kRowStorePageBytes * (1 + kept_pages)));
         bool threw = false;
         try {
             fn::NgramHistory history;
@@ -392,8 +396,8 @@ int check_large_table(const SyntheticTable& synthetic) {
     LruModel model(kCacheRows, table);
     const std::vector<std::int32_t> repeated = random_tokens(96, 7);
     for (std::uint32_t round = 0; round < 8; ++round) {
-        const fn::NgramReplay replay =
-            round % 2 == 0 ? fn::NgramReplay::Deferred : fn::NgramReplay::Immediate;
+        const ninfer::RowReplay replay =
+            round % 2 == 0 ? ninfer::RowReplay::Deferred : ninfer::RowReplay::Immediate;
         const std::vector<std::int32_t> tokens =
             round % 3 == 2 ? repeated : random_tokens(96, round);
         failures +=
@@ -408,11 +412,11 @@ int check_large_table(const SyntheticTable& synthetic) {
         auto buffer =
             std::make_unique<std::vector<std::uint8_t>>(repeated.size() * fn::kNgramTokenBytes);
         fn::NgramHistory history;
-        const std::uint64_t pages_before = table.pages_read();
-        table.gather(repeated, history, *buffer, fn::NgramReplay::Deferred);
+        const std::uint64_t pages_before = table.store().pages_read();
+        table.gather(repeated, history, *buffer, ninfer::RowReplay::Deferred);
         std::vector<std::int64_t> accessed;
         failures += check_bytes(*buffer, repeated, synthetic.constants, accessed, "freed buffer");
-        if (table.pages_read() - pages_before != model.gather(accessed)) {
+        if (table.store().pages_read() - pages_before != model.gather(accessed)) {
             std::cerr << "freed buffer: page count differs from the model\n";
             ++failures;
         }
@@ -420,9 +424,9 @@ int check_large_table(const SyntheticTable& synthetic) {
         buffer.reset();
         // The next gather applies the pending replay first; the one after hits its rows.
         for (int round = 0; round < 2; ++round) {
-            failures +=
-                gather_round(table, repeated, synthetic.constants, model, fn::NgramReplay::Deferred,
-                             "after freed buffer " + std::to_string(round));
+            failures += gather_round(table, repeated, synthetic.constants, model,
+                                     ninfer::RowReplay::Deferred,
+                                     "after freed buffer " + std::to_string(round));
         }
     }
     return failures;
@@ -467,7 +471,7 @@ int check_admission(const fn::NgramTable& table, const SyntheticTable& synthetic
                     std::uint64_t capacity, const fn::NgramResidency& residency,
                     const std::string& label, double fill_tolerance = -1.0) {
     int failures     = 0;
-    const auto slots = static_cast<std::int64_t>((capacity - table.resident_index_bytes()) /
+    const auto slots = static_cast<std::int64_t>((capacity - table.store().resident_index_bytes()) /
                                                  fn::kNgramRecordBytes);
     const std::int64_t bigrams  = synthetic.constants.head_offsets[fn::kNgramHeads / 2];
     const std::int64_t trigrams = synthetic.rows - bigrams;
@@ -493,7 +497,7 @@ int check_admission(const fn::NgramTable& table, const SyntheticTable& synthetic
         const bool expected =
             synthetic_magnitude(row) >= thresholds[kind] && admitted[kind] < quotas[kind];
         if (expected) { ++admitted[kind]; }
-        if (table.resident(row) != expected) {
+        if (table.store().resident(row) != expected) {
             std::cerr << label << ": row " << row << " residency differs from the rule\n";
             ++failures;
             break;
@@ -521,7 +525,7 @@ int check_resident(const SyntheticTable& synthetic) {
     {
         // The full capacity makes every row resident: correct bytes and no page read.
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
-        const std::uint64_t limit          = table.resident_capacity_limit();
+        const std::uint64_t limit          = table.store().resident_capacity_limit();
         const fn::NgramResidency residency = table.load_resident(limit).value();
         failures += check_admission(table, synthetic, limit, residency, "full tier");
         if (residency.bigram_threshold != 0 || residency.trigram_threshold != 0) {
@@ -534,7 +538,7 @@ int check_resident(const SyntheticTable& synthetic) {
         }
         LruModel model(64, table);
         failures += gather_round(table, tokens, synthetic.constants, model,
-                                 fn::NgramReplay::Deferred, "full tier");
+                                 ninfer::RowReplay::Deferred, "full tier");
         bool rejected = false;
         try {
             static_cast<void>(table.load_resident(limit));
@@ -547,7 +551,7 @@ int check_resident(const SyntheticTable& synthetic) {
     for (const std::uint64_t percent : {std::uint64_t{15}, std::uint64_t{45}, std::uint64_t{80}}) {
         // Partial tiers: resident and SSD rows mixed within pages and words.
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 512, .io_threads = 4});
-        const std::uint64_t index          = table.resident_index_bytes();
+        const std::uint64_t index          = table.store().resident_index_bytes();
         const std::uint64_t capacity       = index + static_cast<std::uint64_t>(synthetic.rows) *
                                                          percent / 100 * fn::kNgramRecordBytes;
         const std::string label            = "tier " + std::to_string(percent) + "%";
@@ -557,7 +561,7 @@ int check_resident(const SyntheticTable& synthetic) {
         fn::NgramTable again({.path = synthetic.path, .cache_rows = 64, .io_threads = 2});
         static_cast<void>(again.load_resident(capacity));
         for (std::int64_t row = 0; row < synthetic.rows; ++row) {
-            if (again.resident(row) != table.resident(row)) {
+            if (again.store().resident(row) != table.store().resident(row)) {
                 std::cerr << label << ": a second load selects row " << row << " differently\n";
                 ++failures;
                 break;
@@ -569,14 +573,14 @@ int check_resident(const SyntheticTable& synthetic) {
                 table,
                 round == 2 ? tokens : random_tokens(96, static_cast<std::uint32_t>(20 + round)),
                 synthetic.constants, model,
-                round == 1 ? fn::NgramReplay::Immediate : fn::NgramReplay::Deferred,
+                round == 1 ? ninfer::RowReplay::Immediate : ninfer::RowReplay::Deferred,
                 label + " round " + std::to_string(round));
         }
     }
     {
         // One slot: the bigram share rounds to nothing (threshold 0x8000), one trigram row.
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
-        const std::uint64_t capacity       = table.resident_index_bytes() + fn::kNgramRecordBytes;
+        const std::uint64_t capacity = table.store().resident_index_bytes() + fn::kNgramRecordBytes;
         const fn::NgramResidency residency = table.load_resident(capacity).value();
         failures += check_admission(table, synthetic, capacity, residency, "one slot");
         if (residency.bigram_threshold != 0x8000 || residency.bigram_rows != 0 ||
@@ -591,30 +595,30 @@ int check_resident(const SyntheticTable& synthetic) {
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
         std::stop_source stop;
         stop.request_stop();
-        if (table.load_resident(table.resident_capacity_limit(), stop.get_token()) ||
-            table.resident(0)) {
+        if (table.load_resident(table.store().resident_capacity_limit(), stop.get_token()) ||
+            table.store().resident(0)) {
             std::cerr << "a stopped resident load loaded a tier\n";
             ++failures;
         }
         LruModel model(64, table);
         failures += gather_round(table, tokens, synthetic.constants, model,
-                                 fn::NgramReplay::Immediate, "after stopped resident load");
+                                 ninfer::RowReplay::Immediate, "after stopped resident load");
         const fn::NgramResidency residency =
-            table.load_resident(table.resident_capacity_limit()).value();
-        failures += check_admission(table, synthetic, table.resident_capacity_limit(), residency,
-                                    "after stop");
+            table.load_resident(table.store().resident_capacity_limit()).value();
+        failures += check_admission(table, synthetic, table.store().resident_capacity_limit(),
+                                    residency, "after stop");
     }
     {
         // Sizes outside [index + one record, limit] are rejected without loading a tier.
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 64});
-        const std::uint64_t index = table.resident_index_bytes();
+        const std::uint64_t index = table.store().resident_index_bytes();
         for (const std::uint64_t capacity :
-             {index + fn::kNgramRecordBytes - 1, table.resident_capacity_limit() + 1}) {
+             {index + fn::kNgramRecordBytes - 1, table.store().resident_capacity_limit() + 1}) {
             bool rejected = false;
             try {
                 static_cast<void>(table.load_resident(capacity));
             } catch (const std::invalid_argument&) { rejected = true; }
-            if (!rejected || table.resident(0)) {
+            if (!rejected || table.store().resident(0)) {
                 std::cerr << "resident capacity " << capacity << " was accepted\n";
                 ++failures;
             }
@@ -624,20 +628,21 @@ int check_resident(const SyntheticTable& synthetic) {
         // A load over a truncated body throws, loads no tier and leaves the table usable.
         fn::NgramTable table({.path = synthetic.path, .cache_rows = 64, .io_threads = 4});
         std::filesystem::resize_file(
-            synthetic.path, static_cast<std::uintmax_t>(synthetic.bytes.size() / 2 /
-                                                        fn::kNgramPageBytes * fn::kNgramPageBytes));
+            synthetic.path,
+            static_cast<std::uintmax_t>(synthetic.bytes.size() / 2 / ninfer::kRowStorePageBytes *
+                                        ninfer::kRowStorePageBytes));
         bool threw = false;
         try {
-            static_cast<void>(table.load_resident(table.resident_capacity_limit()));
+            static_cast<void>(table.load_resident(table.store().resident_capacity_limit()));
         } catch (const std::runtime_error&) { threw = true; }
         write_file(synthetic.path, synthetic.bytes);
-        if (!threw || table.resident(0)) {
+        if (!threw || table.store().resident(0)) {
             std::cerr << "a resident load from a truncated file did not fail cleanly\n";
             ++failures;
         }
         LruModel model(64, table);
         failures += gather_round(table, tokens, synthetic.constants, model,
-                                 fn::NgramReplay::Immediate, "after failed resident load");
+                                 ninfer::RowReplay::Immediate, "after failed resident load");
     }
     return failures;
 }
