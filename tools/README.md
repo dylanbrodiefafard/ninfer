@@ -15,6 +15,7 @@ for the selected tool.
 | Extend or re-encode a Qwen3.8-27B NVFP4 artifact | [`convert/qwen3_8_27b/`](convert/qwen3_8_27b/), over the shared family helpers in [`convert/qwen3_6_27b/`](convert/qwen3_6_27b/) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |
 | Artifact-native Python Vision reference | [`reference/qwen3_6_27b/`](reference/qwen3_6_27b/) |
+| DeepSeek-V4.1-Flash CPU reference forward, GGUF codec oracles, Engram hash, frontend fixtures and Engram corpus counts | [`reference/deepseek_v4_1_flash/`](reference/deepseek_v4_1_flash/) |
 | Compare 27B artifact/source Vision activations | [`parity/qwen3_6_27b/`](parity/qwen3_6_27b/README.md) |
 | Kernel iteration (bound / MMA probe / Op loop) | [`kdev/`](kdev/README.md) |
 | Run benchmark matrices | [`bench/`](bench/README.md) |
