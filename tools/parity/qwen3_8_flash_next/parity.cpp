@@ -51,7 +51,7 @@
 namespace {
 
 namespace fn  = ninfer::targets::qwen3_8_flash_next;
-namespace fnt = ninfer::tools::flash_next;
+namespace fnt = ninfer::tools;
 
 constexpr std::string_view kUsage = R"(usage: ninfer_qwen3_8_flash_next_parity [options]
 

@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::tools::flash_next {
+namespace ninfer::tools {
 namespace {
 
 constexpr std::string_view kMagic = "\x93NUMPY";
@@ -108,4 +108,4 @@ void NpyWriter::write(std::span<const std::byte> bytes) {
     if (!file_) { throw std::runtime_error("cannot write " + path_.string()); }
 }
 
-} // namespace ninfer::tools::flash_next
+} // namespace ninfer::tools

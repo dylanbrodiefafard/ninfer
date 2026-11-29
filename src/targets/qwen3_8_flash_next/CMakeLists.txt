@@ -53,9 +53,9 @@ if(BUILD_TESTING)
   # Teacher-forced parity and chunking self-consistency driver; tools/parity/qwen3_8_flash_next.
   add_executable(ninfer_qwen3_8_flash_next_parity
     ${PROJECT_SOURCE_DIR}/tools/parity/qwen3_8_flash_next/parity.cpp
-    ${PROJECT_SOURCE_DIR}/tools/parity/qwen3_8_flash_next/npy.cpp)
+    ${PROJECT_SOURCE_DIR}/tools/parity/npy.cpp)
   target_link_libraries(ninfer_qwen3_8_flash_next_parity PRIVATE ninfer_qwen3_8_flash_next ninfer_engine)
   target_include_directories(ninfer_qwen3_8_flash_next_parity PRIVATE
-    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export ${PROJECT_SOURCE_DIR}/tools/parity)
   ninfer_internal_includes(ninfer_qwen3_8_flash_next_parity)
 endif()
