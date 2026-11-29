@@ -593,9 +593,10 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
         std::copy_n(pool.begin(), kRoutes, fixed.begin());
     }
     // At max_tokens = T the items are Simt or W8 (T > 8 splits into items of at most 8); at the
-    // wide extent (N = T of kWideTokens, item cap 32) T > 8 takes Wb, T > 32 in several items.
+    // wide extent (N = T of kWideTokens, item cap 64) T > 8 takes Wb (T > 32 in two passes), T > 64
+    // in several items.
     DeviceCall wide(kWideTokens);
-    for (const int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 33, 64}) {
+    for (const int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 33, 64, 65}) {
         DeviceCall dev(t);
         Call call;
         call.tokens = t;
@@ -634,21 +635,31 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
         report(totals, "max_tokens=96 on a workspace of " + std::to_string(kWideTokens), v);
     }
 
-    // Repeated experts in a token: slots 0 and 1 name the same expert (2 T entries for it), within
-    // one item (T = 5) and split over items (T = 20: 40 entries, two items of 20).
-    for (const int t : {5, 20}) {
-        DeviceCall dev(t);
+    // Repeated experts in a token: slots 0 and 1 name the same expert (2 T entries for it), in W8
+    // items (T = 5: cap 5, two items of 5; T = 20: cap 8, five items of 8) and, at the wide extent,
+    // in Wb items in which a token can fill two columns (T = 20: one item of 40; T = 40: two of 40).
+    for (const int t : {5, 20, 40}) {
         Call call;
         call.tokens = t;
         fill_activations(call, rng);
         std::array<int, kRoutes> twice = fixed;
         twice[1]                       = twice[0];
         fill_uniform_routes(call, rng, twice);
-        const std::vector<std::uint16_t> y = run(bank, dev, call, t, nullptr);
-        Verdict v;
-        check_rows(call, y, t, v);
-        check_numeric(bank, call, y, sample_tokens(t, 8), v);
-        report(totals, "repeated expert T=" + std::to_string(t), v);
+        if (t <= 20) {
+            DeviceCall dev(t);
+            const std::vector<std::uint16_t> y = run(bank, dev, call, t, nullptr);
+            Verdict v;
+            check_rows(call, y, t, v);
+            check_numeric(bank, call, y, sample_tokens(t, 8), v);
+            report(totals, "repeated expert T=" + std::to_string(t), v);
+        }
+        if (t >= 20) {
+            const std::vector<std::uint16_t> y = run(bank, wide, call, kWideTokens, nullptr);
+            Verdict v;
+            check_rows(call, y, kWideTokens, v);
+            check_numeric(bank, call, y, sample_tokens(t, 8), v);
+            report(totals, "repeated expert T=" + std::to_string(t) + " of " + std::to_string(kWideTokens), v);
+        }
     }
 
     // Inactive ids other than -1, token counts outside [0, max_tokens], and calls without items.
@@ -812,7 +823,7 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
     std::array<int, kRoutes> fixed{};
     for (int j = 0; j < kRoutes; ++j) { fixed[j] = 31 * j + 5; }
     DeviceCall wide(kWideTokens);
-    for (const int t : {1, 2, 3, 7, 8, 9, 32}) {
+    for (const int t : {1, 2, 3, 7, 8, 9, 32, 33, 64}) {
         DeviceCall dev(t);
         Call call;
         call.tokens = t;

@@ -1,13 +1,17 @@
-// iq_clamped_experts_helper throughput on the R9700: per call (the Op's three launches replayed as
-// one captured HIP graph, as the helper's round graphs run them), the time and the GB/s of the
-// distinct record bytes it reads, against the device's 640 GB/s.
+// iq_clamped_experts_helper throughput on the R9700: per call, the time and the percent of
+// 640 GB/s that its distinct record bytes take at that time, in two forms (each the median of
+// kRepeats timings of kIterations calls):
+//   call     one graph launch per call (the Op's three launches captured as one HIP graph);
+//   chained  kIterations calls captured in one graph, so host launch overhead is excluded and
+//            only the device's work and kernel boundaries remain; also its integer TOPS (two
+//            operations per weight per active route entry).
 //
 // One layer bank holds 192 distinct records of the codec pair (random bytes: every bit pattern is
 // a valid code, and the values do not change the work). Each timed call uses one of kRouteSets
 // route sets naming different experts, rotating between calls, so neither the L2 nor the 64 MiB
 // last-level cache carries a call's records into the next. Routing modes:
 //   uniform  E experts (--experts, default 6) at exactly T columns each: N = T tokens all route
-//            slots 0..E-1 to the set's E experts (the prototype's layer at per-expert T).
+//            slots 0..E-1 to the set's E experts (one layer at per-expert T).
 //   routed   router-like decode or verification rounds: N = T tokens, six distinct experts per
 //            token by Zipf-like popularity, the helper owning --owned percent of the experts (the
 //            other entries inactive).
@@ -38,7 +42,11 @@ using namespace ninfer::ops;
 constexpr int kRouteSets    = 8;
 constexpr int kIterations   = 48;
 constexpr int kWarmupRounds = 3;
+constexpr int kRepeats      = 5;
 constexpr double kPeakGbps  = 640.0;
+// Integer operations of one route entry (two per multiply-add): gate and up [2304][5120], down
+// [5120][2304].
+constexpr double kOpsPerEntry = 2.0 * 3.0 * kIqExpertIntermediate * kIqExpertHidden;
 
 void hip_check(hipError_t status, const char* what) {
     if (status != hipSuccess) {
@@ -99,6 +107,7 @@ struct RouteSet {
     std::vector<std::int32_t> experts;
     std::vector<float> weights;
     std::size_t record_bytes = 0; // distinct record bytes the set reads
+    std::size_t entries      = 0; // active route entries
 };
 
 RouteSet uniform_set(int tokens, int experts, int set, IqExpertCodecPair pair) {
@@ -112,6 +121,7 @@ RouteSet uniform_set(int tokens, int experts, int set, IqExpertCodecPair pair) {
         }
     }
     r.record_bytes = static_cast<std::size_t>(experts) * static_cast<std::size_t>(iq_expert_record_bytes(pair));
+    r.entries      = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(experts);
     return r;
 }
 
@@ -135,7 +145,10 @@ RouteSet routed_set(int tokens, int owned_percent, std::mt19937_64& rng, IqExper
             p[e]        = 0.0;
             r.experts.push_back(owned[e] ? e : kIqHelperInactiveExpert);
             r.weights.push_back(0.25F);
-            if (owned[e]) { distinct.insert(e); }
+            if (owned[e]) {
+                distinct.insert(e);
+                ++r.entries;
+            }
         }
     }
     r.record_bytes = distinct.size() * static_cast<std::size_t>(iq_expert_record_bytes(pair));
@@ -246,42 +259,69 @@ int main_impl(int argc, char** argv) {
                 set_weights.push_back(std::make_unique<DeviceBuffer>(n * kIqExpertRoutesPerToken * 4));
                 set_experts.back()->upload(sets.back().experts.data(), n * kIqExpertRoutesPerToken * 4);
                 set_weights.back()->upload(sets.back().weights.data(), n * kIqExpertRoutesPerToken * 4);
-                hipGraph_t graph = nullptr;
-                hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture");
+            }
+            const auto call = [&](int s) {
                 iq_clamped_experts_helper(
                     IqClampedExpertsHelperArgs{
                         .tokens     = tokens.as<std::int32_t>(),
                         .max_tokens = t,
                         .x          = {.codes = codes.as<std::int8_t>(), .scales = scales.as<float>()},
-                        .routes     = {.experts = set_experts.back()->as<std::int32_t>(),
-                                       .weights = set_weights.back()->as<float>()},
+                        .routes     = {.experts = set_experts[static_cast<std::size_t>(s)]->as<std::int32_t>(),
+                                       .weights = set_weights[static_cast<std::size_t>(s)]->as<float>()},
                         .bank       = {.records = table_device.as<std::uint64_t>(), .codecs = pair},
                         .y          = y.as<std::uint16_t>()},
                     workspace, stream);
+            };
+            const auto capture = [&](int first, int calls) {
+                hipGraph_t graph = nullptr;
+                hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture");
+                for (int i = 0; i < calls; ++i) { call((first + i) % kRouteSets); }
                 hip_check(hipStreamEndCapture(stream, &graph), "capture end");
                 hipGraphExec_t exec = nullptr;
                 hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
                 hip_check(hipGraphDestroy(graph), "graph destroy");
-                graphs.push_back(exec);
+                return exec;
+            };
+            for (int s = 0; s < kRouteSets; ++s) { graphs.push_back(capture(s, 1)); }
+            hipGraphExec_t chain = capture(0, kIterations);
+            std::size_t bytes   = 0;
+            std::size_t entries = 0;
+            for (int i = 0; i < kIterations; ++i) {
+                bytes += sets[i % kRouteSets].record_bytes;
+                entries += sets[i % kRouteSets].entries;
             }
+            // Median microseconds per call of kRepeats timings of `body` (kIterations calls).
+            const auto time_us = [&](const auto& body) {
+                std::vector<double> us;
+                for (int r = 0; r < kRepeats; ++r) {
+                    hip_check(hipEventRecord(start, stream), "record");
+                    body();
+                    hip_check(hipEventRecord(stop, stream), "record");
+                    hip_check(hipEventSynchronize(stop), "synchronize");
+                    float ms = 0.0F;
+                    hip_check(hipEventElapsedTime(&ms, start, stop), "elapsed");
+                    us.push_back(1000.0 * ms / kIterations);
+                }
+                std::sort(us.begin(), us.end());
+                return us[us.size() / 2];
+            };
             for (int w = 0; w < kWarmupRounds; ++w) {
                 for (hipGraphExec_t exec : graphs) { hip_check(hipGraphLaunch(exec, stream), "launch"); }
+                hip_check(hipGraphLaunch(chain, stream), "launch");
             }
-            hip_check(hipEventRecord(start, stream), "record");
-            std::size_t bytes = 0;
-            for (int i = 0; i < kIterations; ++i) {
-                hip_check(hipGraphLaunch(graphs[i % kRouteSets], stream), "launch");
-                bytes += sets[i % kRouteSets].record_bytes;
-            }
-            hip_check(hipEventRecord(stop, stream), "record");
-            hip_check(hipEventSynchronize(stop), "synchronize");
-            float ms = 0.0F;
-            hip_check(hipEventElapsedTime(&ms, start, stop), "elapsed");
-            const double us   = 1000.0 * ms / kIterations;
-            const double gbps = static_cast<double>(bytes) / kIterations / (us * 1e3);
-            std::printf("  T=%-5d call %9.2f us  %6.1f GB/s  %5.1f%%  (%.1f MB of records)\n", t, us,
-                        gbps, 100.0 * gbps / kPeakGbps,
-                        static_cast<double>(bytes) / kIterations / 1e6);
+            const double call_us = time_us([&] {
+                for (int i = 0; i < kIterations; ++i) {
+                    hip_check(hipGraphLaunch(graphs[i % kRouteSets], stream), "launch");
+                }
+            });
+            const double chain_us = time_us([&] { hip_check(hipGraphLaunch(chain, stream), "launch"); });
+            const double mb       = static_cast<double>(bytes) / kIterations / 1e6;
+            const auto percent    = [&](double us) { return 100.0 * mb / us / (kPeakGbps / 1e3); };
+            // Integer operations per call: two per weight per route entry.
+            const double ops = static_cast<double>(entries) / kIterations * kOpsPerEntry;
+            std::printf("  T=%-5d call %8.2f us %5.1f%%  chained %8.2f us %5.1f%% %6.1f TOPS  (%.1f MB of records)\n",
+                        t, call_us, percent(call_us), chain_us, percent(chain_us), ops / chain_us / 1e6, mb);
+            hip_check(hipGraphExecDestroy(chain), "exec destroy");
             for (hipGraphExec_t exec : graphs) { hip_check(hipGraphExecDestroy(exec), "exec destroy"); }
         }
     }

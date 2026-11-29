@@ -57,13 +57,13 @@ struct IqHelperRoutes {
  * One layer's helper-owned experts, resident in the helper's device memory.
  *
  *   records  U64 [192], 8-byte aligned: for each expert the helper owns, the
- *            kIqRecordAlignment-aligned device address of its record
- * (ninfer/ops/iq_expert_record.h) in the layer's codec pair. Entries of experts no active route
- * names are not read. codecs   the layer's codec pair; passed by value, so a captured graph keeps
- * it.
+ *            kIqRecordAlignment-aligned device address of its record in the layer's codec
+ *            pair (ninfer/ops/iq_expert_record.h). Entries of experts that no active route
+ *            names are not read.
+ *   codecs   the layer's codec pair; passed by value, so a captured graph keeps it.
  *
- * Records and table are read on the device when the call executes and must not change until it
- * completes.
+ * The record table and the records are read on the device when the call executes and must not
+ * change until it completes.
  */
 struct IqHelperExpertBank {
     const std::uint64_t* records = nullptr;
