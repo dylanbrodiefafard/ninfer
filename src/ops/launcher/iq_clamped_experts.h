@@ -16,9 +16,10 @@ inline constexpr std::int32_t kIqSlots = kIqExpertRoutesPerToken;
 // route takes jobs of up to four tokens (T <= 4, where a per-16-scale codec splits one MMA's eight
 // columns into four tokens times two K halves) or eight (T <= kIqDecodeRouteMaxTokens), with
 // every weight read straight into registers; wider calls take the activation-staged route of
-// 64-token jobs. An expert with more tokens than the tile has several jobs, each reading its
-// record.
-inline constexpr std::int32_t kIqDecodeRouteMaxTokens = 128;
+// 64-token jobs. The crossover at 48 is measured on the RTX 5090 (router-like routing over 192
+// experts: the routes tie between 48 and 64 columns, and the staged route is faster above). An
+// expert with more tokens than the tile has several jobs, each reading its record.
+inline constexpr std::int32_t kIqDecodeRouteMaxTokens = 48;
 inline constexpr std::int32_t kIqWideTokenTile        = 64;
 
 [[nodiscard]] constexpr std::int32_t iq_experts_token_tile(std::int32_t tokens) {

@@ -26,8 +26,8 @@
 // output element is written.
 //
 // The extents cover each route and its boundaries: the decode route's four-column jobs (T <= 4)
-// and eight-column jobs (T <= 128, with experts of more than eight columns split over several
-// jobs), the wide route's 64-column jobs (T >= 129, an expert of more than 64 columns split),
+// and eight-column jobs (T <= 48, with experts of more than eight columns split over several
+// jobs), the wide route's 64-column jobs (T >= 49, an expert of more than 64 columns split),
 // the FP32/BF16 contribution boundary at 48/49, records in device-mapped pinned host memory, and
 // 4096 columns with one expert holding half of them.
 //
@@ -784,7 +784,7 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
     const auto seed = static_cast<std::uint64_t>(layer) + 1;
     const Bank bank = make_bank(planes.pair, seed, artifact_experts(planes));
     std::mt19937_64 rng(seed ^ 0xA77ULL);
-    for (const int n : {1, 3, 8, 48, 129, ops::kIqExpertsMaxTokens}) {
+    for (const int n : {1, 3, 8, 48, 49, ops::kIqExpertsMaxTokens}) {
         Call call;
         call.tokens = n;
         fill_activations(call, rng);
@@ -834,7 +834,7 @@ int main(int argc, char** argv) {
             for (const IqExpertCodecPair& pair : pairs) {
                 const Bank bank = make_bank(pair, seed, random_experts(pair, seed));
                 std::mt19937_64 rng(seed++);
-                for (const int n : {1, 8, 129}) {
+                for (const int n : {1, 8, 49}) {
                     Call call;
                     call.tokens = n;
                     fill_activations(call, rng);
@@ -851,9 +851,9 @@ int main(int argc, char** argv) {
         } else {
             const std::vector<int> full     = {1,  2,  3,  4,  5,   6,   8,   12,  16,   24,  36,
                                                48, 49, 64, 96, 128, 129, 200, 512, 1000, 4096};
-            const std::vector<int> brief    = {1, 4, 8, 49, 129, 4096};
-            const std::vector<int> splits   = {1, 3, 4, 5, 8, 9, 17, 64, 65, 129, 300};
-            const std::vector<int> few_cuts = {9, 129};
+            const std::vector<int> brief    = {1, 4, 8, 48, 49, 4096};
+            const std::vector<int> splits   = {1, 3, 4, 5, 8, 9, 17, 48, 49, 64, 65, 300};
+            const std::vector<int> few_cuts = {9, 49};
             std::uint64_t seed              = 20261129;
             for (const IqExpertCodecPair& pair : kPairs) {
                 const bool pure = pair.gate_up == pair.down;

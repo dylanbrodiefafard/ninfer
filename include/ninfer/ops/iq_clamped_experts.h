@@ -70,8 +70,8 @@ struct IqExpertTable {
  * every GGUF-coded matrix of the target): each 32-K sub-block's products of the int8 weight codes
  * and the activation codes are summed exactly in int32 (IQ2_XS and IQ1_M, whose levels are per
  * 16 K, sum each half separately and combine the halves with their integer levels 2 s + 1 in
- * int32; IQ2_XXS multiplies its sum by its level), and that exact integer times the FP32 product
- * of the row's d / 8 and the activation's group scale is accumulated in FP32. SiLU, the clamps and
+ * int32; IQ2_XXS multiplies its sum by its level), and that exact integer, scaled by the row's
+ * d / 8 and the activation's group scale, is accumulated in FP32. SiLU, the clamps and
  * the product are FP32. The product h is quantized per (route entry, 32 intermediate rows) by the
  * I8G32 codec (scale amax / 127, codes rint(h / scale)), which dominates the error against the
  * oracle (about 1e-2 relative L2), and the down projection takes those codes the same way. Each

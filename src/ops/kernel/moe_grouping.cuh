@@ -14,6 +14,7 @@
 // expert and in ascending a within an expert. Contributions are stored by assignment id, row a of
 // a [S T][H] array, so the merge reads a token's slots in slot order whatever the job order.
 
+#include "core/pdl.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
@@ -113,6 +114,9 @@ __global__ void __launch_bounds__(G::kThreads)
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid % kWarpSize;
     const int warp = tid / kWarpSize;
+    // A programmatic dependent launched after this grid waits for its completion before reading
+    // the job table, so it may be scheduled at once.
+    pdl::trigger_dependents();
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) { counts[w][tid] = 0; }
     __syncthreads();
@@ -214,6 +218,9 @@ __global__ void __launch_bounds__(kMoeMergeThreads)
                      const std::uint32_t* __restrict__ local_experts, std::uint16_t* __restrict__ y,
                      float* __restrict__ partial) {
     static_assert(Hidden % kMoeMergeRowsPerBlock == 0);
+    // Launched as a programmatic dependent of the contributions' producer, or ordinarily (then
+    // the wait returns at once).
+    pdl::wait_for_dependencies();
     const int token = static_cast<int>(blockIdx.y);
     const int row =
         static_cast<int>(blockIdx.x) * kMoeMergeRowsPerBlock + static_cast<int>(threadIdx.x) * 4;
