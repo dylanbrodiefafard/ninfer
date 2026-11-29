@@ -27,10 +27,11 @@
 // Why this ownership. An int8 MMA sums its K step exactly in int32, so one K step must not mix
 // weight scales: the sm_120 m16n8k32 step covers one sub-block (32 K) of 16 rows, and a lane's A
 // fragment holds rows g and g + 8 at eight K, which (after a K permutation applied to A and B
-// alike) is exactly one grid group of each row. The gfx1201 SIMT path dots the same decoded
-// bytes per token, and its WMMA path restages them through LDS (a WMMA lane holds one row at eight
-// K per instruction, 16 K over a sub-block's two instructions). Flash-Next's 32-K-per-lane layout
-// would mix four sub-blocks in one int8 K step.
+// alike) is exactly one grid group of each row. The gfx1201 kernels read the same chunks with
+// column ownership (lane 16 kh + c takes row c in groups kh and 2 + kh from two source lanes'
+// streams), which is the 16x16x16 iu8 WMMA B layout, so decoded registers feed the WMMA directly;
+// each WMMA K step is one 16-K half. Flash-Next's 32-K-per-lane layout would mix four sub-blocks
+// in one int8 K step.
 //
 // --- Numerics -----------------------------------------------------------------------------------
 //

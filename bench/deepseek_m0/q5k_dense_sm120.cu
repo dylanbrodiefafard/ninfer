@@ -9,8 +9,10 @@
 // of m0_codecs.h), and accumulates
 //   acc += float(sum_k q a) (d sc) s_a - (dmin m) (s_a sum_k a)
 // per sub-block, where s_a sum_k a is the quantizer's per-group sum (Activations::sum). The K split
-// is reduced in shared memory. Grouped tensors (attn_output_a: 8 groups of 1024 rows x 4096 K)
-// read group (row / group_rows)'s K slice of x.
+// is reduced in shared memory; KSplit is set per shape from a sweep (--ksplit overrides it).
+// Grouped tensors (attn_output_a: 8 groups of 1024 rows x 4096 K) read group (row / group_rows)'s K
+// slice of x. A launch may cover two tensors with the same K stacked along N (the shared expert's
+// gate and up).
 //
 // Bench. Each shape is replicated over a pool of copies larger than the L2 and cycled; rates count
 // weight bytes. Unless --no-check is given, the bench compares rows [0, 2048) and the last 512 rows
@@ -43,8 +45,12 @@ using m0::cuda::mma_s8;
 namespace {
 
 struct Q5kArgs {
-    const std::uint8_t* weights; // [N][K / 256] Q5_K blocks
-    int k;                       // K of one group
+    // Two row-major Q5_K tensors (blocks [rows][K / 256]) stacked along N: rows [0, split_rows)
+    // from `weights`, rows [split_rows, N) from `weights_high` (a single tensor: split_rows = N).
+    const std::uint8_t* weights;
+    const std::uint8_t* weights_high;
+    int split_rows; // a multiple of 16
+    int k;          // K of one group
     int n;
     int group_rows;       // rows per group (N for an ungrouped tensor)
     const std::int8_t* x; // [T][groups K]
@@ -71,8 +77,11 @@ __global__ void __launch_bounds__(32 * KSplit) q5k_kernel(Q5kArgs a) {
     const int s_stride          = x_stride / kSubK; // scales per token
     const int x_offset          = group * a.k;
     const std::size_t row_bytes = static_cast<std::size_t>(kb_total) * Q5k::kBlockBytes;
-    const std::uint8_t* rows[2] = {a.weights + static_cast<std::size_t>(row0 + g) * row_bytes,
-                                   a.weights + static_cast<std::size_t>(row0 + g + 8) * row_bytes};
+    const std::uint8_t* tensor  = row0 < a.split_rows ? a.weights : a.weights_high;
+    const int tensor_row0       = row0 < a.split_rows ? row0 : row0 - a.split_rows;
+    const std::uint8_t* rows[2] = {tensor + static_cast<std::size_t>(tensor_row0 + g) * row_bytes,
+                                   tensor +
+                                       static_cast<std::size_t>(tensor_row0 + g + 8) * row_bytes};
     const int d_token[2]        = {2 * t, 2 * t + 1};
 
     float acc[2][2] = {};
@@ -177,41 +186,59 @@ struct Shape {
     int n;
     int group_rows;
     int layer_count; // occurrences in one decode step (40 layers; 2 for engram_kv; 1 for the head)
+    int split_rows;  // rows of the first of two stacked tensors (n for a single tensor)
+    int ksplit;      // warps per CTA along K (the fastest of the M0 sweep over 1..10 at T = 1, 6)
 };
 
 // The model's dense Q5_K tensors (formats README §1.2); token_embd is a row gather, not a GEMV.
+// The shared expert's gate and up GEMVs read the same activations and run as one launch over
+// both tensors (2 x 2304 rows): separately each has 144 tiles for 170 SMs.
 const Shape kShapes[] = {
-    {"attn_q_b", 1280, 32768, 32768, 40},    {"attn_output_a", 4096, 8192, 1024, 40},
-    {"attn_output_b", 8192, 5120, 5120, 40}, {"shexp_gate", 5120, 2304, 2304, 40},
-    {"shexp_up", 5120, 2304, 2304, 40},      {"shexp_down", 2304, 5120, 5120, 40},
-    {"engram_kv", 6144, 25600, 25600, 2},    {"output", 5120, 129280, 129280, 1},
+    {"attn_q_b", 1280, 32768, 32768, 40, 32768, 5},
+    {"attn_output_a", 4096, 8192, 1024, 40, 8192, 8},
+    {"attn_output_b", 8192, 5120, 5120, 40, 5120, 8},
+    {"shexp_gate_up", 5120, 4608, 4608, 40, 2304, 3},
+    {"shexp_down", 2304, 5120, 5120, 40, 5120, 3},
+    {"engram_kv", 6144, 25600, 25600, 2, 25600, 2},
+    {"output", 5120, 129280, 129280, 1, 129280, 1},
 };
 
-int default_ksplit(const Shape& s) {
-    const int kb    = s.k / kSuperK;
-    const int tiles = s.n / kTileRows;
-    int want        = (170 * 16 + tiles - 1) / tiles; // about 16 warps per SM
-    int ks          = 1;
-    while (ks < want && ks < 8 && 2 * ks <= kb) { ks *= 2; }
-    return ks;
+template <int KSplit>
+void launch_ksplit(int tiles, cudaStream_t stream, const Q5kArgs& a) {
+    q5k_kernel<KSplit><<<tiles, 32 * KSplit, 0, stream>>>(a);
 }
 
 void launch(int ksplit, int tiles, cudaStream_t stream, const Q5kArgs& a) {
     switch (ksplit) {
     case 1:
-        q5k_kernel<1><<<tiles, 32, 0, stream>>>(a);
+        launch_ksplit<1>(tiles, stream, a);
         break;
     case 2:
-        q5k_kernel<2><<<tiles, 64, 0, stream>>>(a);
+        launch_ksplit<2>(tiles, stream, a);
+        break;
+    case 3:
+        launch_ksplit<3>(tiles, stream, a);
         break;
     case 4:
-        q5k_kernel<4><<<tiles, 128, 0, stream>>>(a);
+        launch_ksplit<4>(tiles, stream, a);
+        break;
+    case 5:
+        launch_ksplit<5>(tiles, stream, a);
+        break;
+    case 6:
+        launch_ksplit<6>(tiles, stream, a);
         break;
     case 8:
-        q5k_kernel<8><<<tiles, 256, 0, stream>>>(a);
+        launch_ksplit<8>(tiles, stream, a);
+        break;
+    case 9:
+        launch_ksplit<9>(tiles, stream, a);
+        break;
+    case 10:
+        launch_ksplit<10>(tiles, stream, a);
         break;
     default:
-        throw std::invalid_argument("--ksplit: 1, 2, 4 or 8");
+        throw std::invalid_argument("--ksplit: 1, 2, 3, 4, 5, 6, 8, 9 or 10");
     }
     cuda::check(cudaGetLastError(), "q5k_kernel launch");
 }
@@ -223,7 +250,7 @@ int main(int argc, char** argv) {
         const Options opt(argc, argv);
         if (opt.flag("help")) {
             std::printf(
-                "usage: %s [--tokens 1,6] [--shapes all|name,...] [--ksplit 0 (auto)|1|2|4|8]\n"
+                "usage: %s [--tokens 1,6] [--shapes all|name,...] [--ksplit 0 (auto)|1..10]\n"
                 "          [--pool-mb 512] [--iterations 50] [--repeats 5] [--peak-gbps 1792]\n"
                 "          [--no-check] [--seed N] [--device 0]\n",
                 argv[0]);
@@ -263,7 +290,7 @@ int main(int argc, char** argv) {
             const std::size_t bytes = static_cast<std::size_t>(s.n) * kb * Q5k::kBlockBytes;
             const int copies =
                 static_cast<int>(std::max<std::size_t>(2, (pool_bytes + bytes - 1) / bytes));
-            const int ksplit = ksplit_option > 0 ? ksplit_option : default_ksplit(s);
+            const int ksplit = ksplit_option > 0 ? ksplit_option : s.ksplit;
             // A base of up to 4096 distinct rows, replicated over all rows and copies.
             const int base_rows             = std::min(s.n, 4096);
             const GgufMatrix<BlockQ5K> base = random_matrix<BlockQ5K>(base_rows, kb, rng);
@@ -300,7 +327,11 @@ int main(int argc, char** argv) {
                                        cudaMemcpyHostToDevice),
                             "xsum");
                 const auto args = [&](int copy) {
-                    return Q5kArgs{as<std::uint8_t>(pool) + bytes * (copy % copies),
+                    const std::uint8_t* tensor = as<std::uint8_t>(pool) + bytes * (copy % copies);
+                    return Q5kArgs{tensor,
+                                   tensor + static_cast<std::size_t>(s.split_rows) * kb *
+                                                Q5k::kBlockBytes,
+                                   s.split_rows,
                                    s.k,
                                    s.n,
                                    s.group_rows,
