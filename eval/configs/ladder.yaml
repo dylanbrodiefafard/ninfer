@@ -1,0 +1,91 @@
+schema_version: 1
+
+# Ladder benchmark: sampler-setting and model quality from difficulty-scalable, instantly graded
+# tasks, with performance by concurrency captured from the same trials. See
+# eval/README.md#ladder-benchmark and docs/maintainer/ladder-benchmark.md.
+#
+# One server process serves one job. Start ninfer-serve with --max-concurrency 12; the sampler
+# mode (p-less, or --no-p-less-sampling) is a server flag and is recorded with the job.
+
+targets:
+  ninfer:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18080/v1
+    model: ninfer
+    max_concurrency: 12
+    request:
+      timeout_seconds: 3600
+      retries: 2
+      retry_interval_seconds: 10
+
+suites:
+  # A few minutes: checks the server, the request fields, and the graders end to end.
+  smoke:
+    jobs:
+      - id: smoke
+        backend: ladder
+        dataset: core
+        target: ninfer
+        # Every arm shares one reasoning cap, so a trial has a bounded cost and placement puts
+        # each family where the model solves about half the items within that cap.
+        generation: &generation
+          max_tokens: 6144
+          extra_body:
+            thinking_token_budget: 4096
+        backend_args:
+          seed: 1
+          families:
+            trace: {levels: [2, 4]}
+            mult: {levels: [3, 5]}
+            hampath: {levels: [2, 4]}
+            subset: {levels: [2, 4]}
+            sat: {levels: [1, 2]}
+          items_per_family: 8
+          arms:
+            - {id: t15, temperature: 1.5}
+
+  # First contact with a model: placement, a p-less temperature sweep with racing, and the
+  # concurrency ladder. The job stops dispatching after two hours and ends `partial`; `resume`
+  # continues it for another two hours from the trial log. Its report prints the placed levels,
+  # which a per-model campaign configuration such as ladder-qwen3_8_27b.yaml then pins.
+  sweep:
+    jobs:
+      - id: sweep
+        backend: ladder
+        dataset: core
+        target: ninfer
+        generation: *generation
+        backend_args:
+          seed: 20261122
+          families:
+            trace: {}
+            mult: {}
+            hampath: {}
+            subset: {}
+            sat: {}
+          items_per_family: 240
+          reference_arm: t15
+          arms:
+            - {id: t07, temperature: 0.7}
+            - {id: t10, temperature: 1.0}
+            - {id: t125, temperature: 1.25}
+            - {id: t15, temperature: 1.5}
+            - {id: t20, temperature: 2.0}
+          racing:
+            enabled: true
+            round_items: 20
+          performance:
+            concurrency: [1, 2, 4, 8]
+            window_seconds: 90
+            settle_seconds: 20
+          max_wall_seconds: 7200
+
+runtime:
+  max_parallel_jobs: 1
+  runs_dir: eval/runs
+  progress:
+    enabled: true
+    refresh_seconds: 1
+    heartbeat_seconds: 30
+  samples:
+    retention: all

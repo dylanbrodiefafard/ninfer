@@ -275,9 +275,11 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
             media.source_name = std::move(part.media.source_name);
             media.media_type  = std::move(part.media.media_type);
             media.bytes       = std::move(part.media.bytes);
-            target.parts.push_back(part.media.kind == MediaKind::Image
-                                       ? fi::ChatPart::image(std::move(media))
-                                       : fi::ChatPart::video(std::move(media)));
+            if (part.media.kind == MediaKind::Image) {
+                target.parts.push_back(fi::ChatPart::image(std::move(media)));
+            } else {
+                target.parts.push_back(fi::ChatPart::video(std::move(media)));
+            }
         }
         result.push_back(std::move(target));
     }

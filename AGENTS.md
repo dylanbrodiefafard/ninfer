@@ -186,6 +186,9 @@ routing map, not a mandatory reading list:
   performance-evidence rules;
 - `docs/maintainer/kernel-iteration.md`: Layer 0-3 CUDA speed procedure (`tools.kdev`
   bound/mma/Op sweep/production path);
+- `docs/maintainer/ladder-benchmark.md` and `eval/README.md`: the sampler and model quality
+  benchmark (task families, placement, statistics, temperature recommendation) and the
+  evaluation commands;
 - `docs/maintainer/merging-to-master.md`: the gates every merge into `master` must pass, their
   commands, and how the result is recorded;
 - `docs/maintainer/code-quality.md`: compiler-warning, clang-tidy, formatter, linter, spelling,
