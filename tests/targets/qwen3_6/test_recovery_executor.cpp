@@ -929,6 +929,7 @@ private:
 
 struct ProbePackage {
     using Program         = ProbeProgram;
+    using Frontend        = ninfer::targets::qwen3_6::Frontend;
     using RequestBasePlan = ProbePlan;
     using RequestPlan     = ProbePlan;
 };
@@ -1868,6 +1869,7 @@ private:
 
 struct DeferPackage {
     using Program         = DeferProgram;
+    using Frontend        = ninfer::targets::qwen3_6::Frontend;
     using RequestBasePlan = ProbePlan;
     using RequestPlan     = ProbePlan;
 };
@@ -4100,6 +4102,7 @@ private:
 
 struct ChunkedPackage {
     using Program         = ChunkedProgram;
+    using Frontend        = ninfer::targets::qwen3_6::Frontend;
     using RequestBasePlan = ProbePlan;
     using RequestPlan     = ProbePlan;
 };

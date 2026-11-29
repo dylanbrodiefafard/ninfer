@@ -36,7 +36,7 @@ namespace {
 using Frontend          = ninfer::targets::qwen3_6::Frontend;
 using FrontendFactory   = ninfer::targets::qwen3_6::FrontendTestAccess;
 using FrontendResources = ninfer::targets::qwen3_6::FrontendResources;
-using PublishedOutput   = ninfer::targets::qwen3_6::PublishedOutput;
+using PublishedOutput   = ninfer::runtime::PublishedOutput;
 namespace fi            = ninfer::targets::qwen3_6::frontend_internal;
 
 int check(bool condition, const char* message) {
@@ -3419,15 +3419,15 @@ int test_declared_tool_publication() {
                           nlohmann::json::parse(
                               embedded_output.tool_calls()[0].arguments_json)["value"] == literal,
                       "streamed XML-looking string was lost or split into another call");
-    failures += check(ninfer::targets::qwen3_6::unconstrained_tool_call_names(
+    failures += check(Frontend::unconstrained_tool_call_names(
                           "prefix<tool_call><function=f><parameter=x>true</parameter>"
                           "</function></tool_call>",
                           64) == std::vector<std::string>{"f"},
                       "undeclared complete envelope lost its diagnostic name");
-    failures += check(ninfer::targets::qwen3_6::unconstrained_tool_call_names(
-                          "<tool_call><function=f></function></tool_call", 64)
-                          .empty(),
-                      "malformed envelope produced an undeclared-tool diagnostic");
+    failures += check(
+        Frontend::unconstrained_tool_call_names("<tool_call><function=f></function></tool_call", 64)
+            .empty(),
+        "malformed envelope produced an undeclared-tool diagnostic");
     return failures;
 }
 

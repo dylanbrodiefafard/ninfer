@@ -1,5 +1,6 @@
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
 #include "runtime/contract/reasoning_recovery.h"
+#include "runtime/engine/recovery_prefill.h"
 #include <algorithm>
 #include <iostream>
 #include <span>
@@ -8,15 +9,15 @@
 
 using namespace ninfer;
 using ninfer::targets::qwen3_6::GenerationRecoveryContext;
-using ninfer::targets::qwen3_6::RecoveryPrefillInput;
-using ninfer::targets::qwen3_6::RecoveryPrefillRoute;
-using ninfer::targets::qwen3_6::kRecoveryBudgetExhausted;
-using ninfer::targets::qwen3_6::kRecoveryLaneExhausted;
-using ninfer::targets::qwen3_6::kRecoveryPrologueExhausted;
-using ninfer::targets::qwen3_6::recovery_output_budget_preserved;
-using ninfer::targets::qwen3_6::recovery_splice_prefix;
+using ninfer::runtime::RecoveryPrefillInput;
+using ninfer::runtime::RecoveryPrefillRoute;
+using ninfer::runtime::kRecoveryBudgetExhausted;
+using ninfer::runtime::kRecoveryLaneExhausted;
+using ninfer::runtime::kRecoveryPrologueExhausted;
+using ninfer::runtime::recovery_output_budget_preserved;
+using ninfer::runtime::recovery_splice_prefix;
 using ninfer::targets::qwen3_6::recovery_suffix_tokens_ok;
-using ninfer::targets::qwen3_6::route_recovery_prefill;
+using ninfer::runtime::route_recovery_prefill;
 
 int main() {
     std::string reasoning;

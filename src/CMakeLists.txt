@@ -330,8 +330,10 @@ endif()
 # directories contribute their sources directly to this single compile owner below.
 add_library(ninfer_engine STATIC
   targets/registry.cpp
+  runtime/contract/published_output.cpp
   runtime/contract/sampling.cpp
-  runtime/engine/engine.cpp)
+  runtime/engine/engine.cpp
+  runtime/engine/recovery_prefill.cpp)
 target_link_libraries(ninfer_engine PRIVATE ninfer_target_startup)
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
