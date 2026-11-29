@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -65,15 +66,15 @@ struct Options {
     fs::path tier;
     std::uint64_t engram_ram_bytes = std::uint64_t{4} << 30;
     fs::path out;
-    ds::AppendRoute route     = ds::AppendRoute::Prefill;
-    std::int32_t chunk        = 4096;
-    std::int32_t logit_stride = 1;
-    bool logits               = true;
-    bool routes               = false;
-    std::int32_t generate     = 0;
-    double temperature        = 1.5;
-    std::uint64_t seed        = 1;
-    std::int32_t max_context  = 65536;
+    ds::Program::AppendRoute route = ds::Program::AppendRoute::Prefill;
+    std::int32_t chunk             = 4096;
+    std::int32_t logit_stride      = 1;
+    bool logits                    = true;
+    bool routes                    = false;
+    std::int32_t generate          = 0;
+    double temperature             = 1.5;
+    std::uint64_t seed             = 1;
+    std::int32_t max_context       = 65536;
     std::vector<fs::path> panels;
 };
 
@@ -111,7 +112,8 @@ Options parse(int argc, char** argv) {
             if (r != "prefill" && r != "decode") {
                 throw std::invalid_argument("--route must be prefill or decode");
             }
-            o.route = r == "prefill" ? ds::AppendRoute::Prefill : ds::AppendRoute::Decode;
+            o.route = r == "prefill" ? ds::Program::AppendRoute::Prefill
+                                     : ds::Program::AppendRoute::Decode;
         } else if (a == "--chunk") {
             o.chunk = static_cast<std::int32_t>(integer_argument(a, next));
             ++i;
@@ -268,22 +270,24 @@ int run(const Options& o) {
           {"expert_device_bytes", memory.expert_device_bytes},
           {"expert_host_bytes", memory.expert_host_bytes},
           {"engram_resident_rows", memory.engram_resident_rows}}},
-        {"route", o.route == ds::AppendRoute::Prefill ? "prefill" : "decode"},
+        {"route", o.route == ds::Program::AppendRoute::Prefill ? "prefill" : "decode"},
         {"chunk", o.chunk},
         {"panels", nlohmann::json::array()},
     };
     const std::string tag = o.generate > 0 ? "gen"
-                            : o.route == ds::AppendRoute::Prefill
+                            : o.route == ds::Program::AppendRoute::Prefill
                                 ? "prefill" + std::to_string(o.chunk)
                                 : std::string("decode");
     std::mt19937_64 rng(o.seed);
     for (const fs::path& panel : o.panels) {
-        const std::vector<std::int32_t> ids = read_panel(panel);
-        const std::string stem              = panel.stem().string();
-        const std::int32_t lane             = program.open_lane();
-        const auto kept    = static_cast<std::int64_t>((ids.size() + o.logit_stride - 1) /
-                                                       static_cast<std::size_t>(o.logit_stride));
-        std::string prefix = stem;
+        const std::vector<std::int32_t> ids  = read_panel(panel);
+        const std::string stem               = panel.stem().string();
+        const std::optional<ds::Lane> opened = program.open_lane(o.max_context, ds::LaneSampling{});
+        if (!opened) { throw std::runtime_error("no lane or pages free for the panel"); }
+        const ds::Lane lane = *opened;
+        const auto kept     = static_cast<std::int64_t>((ids.size() + o.logit_stride - 1) /
+                                                        static_cast<std::size_t>(o.logit_stride));
+        std::string prefix  = stem;
         prefix += '.';
         prefix += tag;
         std::unique_ptr<ninfer::tools::NpyWriter> logits;
@@ -319,7 +323,7 @@ int run(const Options& o) {
                 const std::int32_t token = p_less_sample(last, o.temperature, rng);
                 generated.push_back(token);
                 program.append(lane, std::span(&token, 1),
-                               {.route      = ds::AppendRoute::Decode,
+                               {.route      = ds::Program::AppendRoute::Decode,
                                 .all_logits = false,
                                 .logits     = &logits_sink,
                                 .routes     = &route_sink});

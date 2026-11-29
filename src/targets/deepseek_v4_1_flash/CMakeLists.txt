@@ -14,8 +14,8 @@ add_library(ninfer_deepseek_v4_1_flash_engram STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/engram/hash.cpp)
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash_engram)
 
-# The target's own Program at bring-up: binder and LoadedModel, request state, the Engram feeder,
-# the static expert placement and the eager Forward. The parity driver links it.
+# The target's own Program: binder and LoadedModel, request state, the Engram feeder, the static
+# expert placement and the Forward with its decode and verify graphs. The parity drivers link it.
 add_library(ninfer_deepseek_v4_1_flash STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/model.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/engram_feeder.cpp
@@ -36,4 +36,10 @@ if(BUILD_TESTING)
   target_include_directories(ninfer_deepseek_v4_1_flash_parity PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/parity)
   ninfer_internal_includes(ninfer_deepseek_v4_1_flash_parity)
+
+  # P5 route invariants (batched, graph, verify) and Program decode speed.
+  add_executable(ninfer_deepseek_v4_1_flash_p5
+    ${PROJECT_SOURCE_DIR}/tools/parity/deepseek_v4_1_flash/p5.cpp)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_p5 PRIVATE ninfer_deepseek_v4_1_flash)
+  ninfer_internal_includes(ninfer_deepseek_v4_1_flash_p5)
 endif()

@@ -17,6 +17,8 @@
 #include "ninfer/ops/sqrt_softplus_route.h"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <stdexcept>
 #include <vector>
 
@@ -26,6 +28,7 @@ namespace {
 constexpr std::int32_t kCopies    = ops::kMhcCopies;
 constexpr std::int32_t kWindowRow = 528;
 constexpr std::int32_t kCombMixes = kCopies * kCopies;
+constexpr auto kEngramBlocks      = static_cast<std::int32_t>(kEngramLayerIds.size());
 
 // Elements between consecutive layers' route ids: six per column, rounded up to whole 16-byte
 // units so every layer's I32 [6, T] block is 16-byte aligned (the router and expert Ops require
@@ -55,21 +58,21 @@ std::size_t attention_op_workspace_bytes(State& state, std::int32_t t) {
 template <class Allocator>
 ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops) {
     ForwardBuffers b;
-    b.token_ids       = a.alloc(DType::I32, {t});
-    b.positions       = a.alloc(DType::I32, {t});
-    b.lanes           = a.alloc(DType::I32, {t});
-    b.commit_column   = a.alloc(DType::I32, {1});
-    b.engram_rows[0]  = a.alloc(DType::U8, {ops::kEngramRowsPerColumn * ops::kEngramRowBytes, t});
-    b.engram_rows[1]  = a.alloc(DType::U8, {ops::kEngramRowsPerColumn * ops::kEngramRowBytes, t});
-    b.residual        = a.alloc(DType::FP32, {kHidden, kCopies, t});
-    b.first_pre       = a.alloc(DType::FP32, {kCopies, t});
-    b.attention_pre   = a.alloc(DType::FP32, {kCopies, t});
-    b.attention_post  = a.alloc(DType::FP32, {kCopies, t});
-    b.attention_comb  = a.alloc(DType::FP32, {kCombMixes, t});
-    b.ffn_pre         = a.alloc(DType::FP32, {kCopies, t});
-    b.ffn_post        = a.alloc(DType::FP32, {kCopies, t});
-    b.ffn_comb        = a.alloc(DType::FP32, {kCombMixes, t});
-    b.attention_input = a.alloc(DType::BF16, {kHidden, t});
+    b.inputs         = a.alloc(DType::I32, {t, 3});
+    b.engram_block   = a.alloc(DType::U8, {kEngramColumnBytes, t, kEngramBlocks});
+    b.commit_columns = a.alloc(DType::I32, {kMaxLanes});
+    b.iota_columns   = a.alloc(DType::I32, {kMaxLanes});
+    for (Tensor& kv : b.compressor_kv) { kv = a.alloc(DType::FP32, {kKvDim, t}); }
+    for (Tensor& score : b.compressor_score) { score = a.alloc(DType::FP32, {kKvDim, t}); }
+    b.residual           = a.alloc(DType::FP32, {kHidden, kCopies, t});
+    b.first_pre          = a.alloc(DType::FP32, {kCopies, t});
+    b.attention_pre      = a.alloc(DType::FP32, {kCopies, t});
+    b.attention_post     = a.alloc(DType::FP32, {kCopies, t});
+    b.attention_comb     = a.alloc(DType::FP32, {kCombMixes, t});
+    b.ffn_pre            = a.alloc(DType::FP32, {kCopies, t});
+    b.ffn_post           = a.alloc(DType::FP32, {kCopies, t});
+    b.ffn_comb           = a.alloc(DType::FP32, {kCombMixes, t});
+    b.attention_input    = a.alloc(DType::BF16, {kHidden, t});
     b.attention_input_i8 = ops::allocate_i8g32_activation(a, kHidden, t);
     b.ffn_input          = a.alloc(DType::BF16, {kHidden, t});
     b.ffn_input_i8       = ops::allocate_i8g32_activation(a, kHidden, t);
@@ -77,6 +80,13 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     b.topk               = a.alloc(DType::I32, {ops::kIndexTopK, t});
     b.pool               = a.alloc(DType::I32, {ops::kCandidateBlocks, t});
     b.route_ids = a.alloc(DType::I32, {static_cast<std::int32_t>(route_elements(t) * kLayers)});
+    b.sampling_configs =
+        a.alloc_bytes(sizeof(ops::SamplingConfig) * static_cast<std::size_t>(h), 16);
+    b.logprob_rows    = a.alloc(DType::I32, {h});
+    b.sampled         = a.alloc(DType::I32, {h});
+    b.sampled_logprob = a.alloc(DType::FP32, {1, h});
+    b.top_ids         = a.alloc(DType::I32, {ops::kMaximumTopLogprobs, 1, h});
+    b.top_logprobs    = a.alloc(DType::FP32, {ops::kMaximumTopLogprobs, 1, h});
     {
         const auto phase = a.scope();
         b.q_a            = a.alloc(DType::FP32, {kQueryRank, t});
@@ -84,10 +94,8 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.query_rank_i8  = ops::allocate_i8g32_activation(a, kQueryRank, t);
         b.query_rank     = a.alloc(DType::BF16, {kQueryRank, t});
         b.query          = a.alloc(DType::BF16, {ops::kSparseMqaHeadDim, ops::kSparseMqaHeads, t});
-        b.compressor_kv  = a.alloc(DType::FP32, {kKvDim, t});
-        b.compressor_score    = a.alloc(DType::FP32, {kKvDim, t});
-        b.index_query         = a.alloc(DType::FP32, {kIndexDim, ops::kIndexHeads, t});
-        b.index_weights       = a.alloc(DType::FP32, {ops::kIndexHeads, t});
+        b.index_query    = a.alloc(DType::FP32, {kIndexDim, ops::kIndexHeads, t});
+        b.index_weights  = a.alloc(DType::FP32, {ops::kIndexHeads, t});
         b.attention_output_i8 = ops::allocate_i8g32_activation(a, kQueryDim, t);
         b.output_latent       = a.alloc(DType::FP32, {kOutputLatent, t});
         b.output_latent_i8    = ops::allocate_i8g32_activation(a, kOutputLatent, t);
@@ -116,8 +124,10 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.embedding      = a.alloc(DType::FP32, {kHidden, t});
     }
     {
-        const auto phase = a.scope();
-        b.logits         = a.alloc(DType::FP32, {kVocab, h});
+        const auto phase     = a.scope();
+        b.logits             = a.alloc(DType::BF16, {kVocab, h});
+        b.sampling_workspace = a.alloc_bytes(
+            std::max<std::size_t>(ops::sampling_workspace_capacity_bytes(kVocab, 1, h), 256));
     }
     return b;
 }
@@ -148,13 +158,40 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     }
     buffers_ =
         layout(arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens));
+    ForwardBuffers& b = buffers_;
+    // The input rows and the Engram layers' row blocks are views of their upload blocks.
+    auto* words = static_cast<std::int32_t*>(b.inputs.data);
+    b.token_ids = Tensor(words, DType::I32, {max_tokens});
+    b.positions = Tensor(words + max_tokens, DType::I32, {max_tokens});
+    b.lanes     = Tensor(words + std::ptrdiff_t{2} * max_tokens, DType::I32, {max_tokens});
+    for (std::int32_t e = 0; e < kEngramBlocks; ++e) {
+        b.engram_rows.at(static_cast<std::size_t>(e)) =
+            Tensor(static_cast<std::uint8_t*>(b.engram_block.data) +
+                       static_cast<std::ptrdiff_t>(e) * kEngramColumnBytes * max_tokens,
+                   DType::U8, {kEngramColumnBytes, max_tokens});
+    }
+    const auto offset = [&](const Tensor& tensor) {
+        return static_cast<std::size_t>(static_cast<const std::byte*>(tensor.data) -
+                                        static_cast<const std::byte*>(b.sampled.data));
+    };
+    sampled_layout_ = SampledLayout{
+        .logprob      = offset(b.sampled_logprob),
+        .top_ids      = offset(b.top_ids),
+        .top_logprobs = offset(b.top_logprobs),
+        .bytes = offset(b.top_logprobs) + static_cast<std::size_t>(ops::kMaximumTopLogprobs) *
+                                              static_cast<std::size_t>(head_columns) *
+                                              sizeof(float),
+    };
     // The read of the embedding takes copy 0 of the four identical copies.
     std::vector<float> first(static_cast<std::size_t>(kCopies) * max_tokens, 0.0F);
     for (std::int32_t t = 0; t < max_tokens; ++t) {
         first[static_cast<std::size_t>(kCopies) * t] = 1.0F;
     }
-    CUDA_CHECK(cudaMemcpy(buffers_.first_pre.data, first.data(), first.size() * sizeof(float),
+    CUDA_CHECK(cudaMemcpy(b.first_pre.data, first.data(), first.size() * sizeof(float),
                           cudaMemcpyHostToDevice));
+    std::array<std::int32_t, kMaxLanes> iota{};
+    for (std::int32_t i = 0; i < kMaxLanes; ++i) { iota.at(static_cast<std::size_t>(i)) = i; }
+    CUDA_CHECK(cudaMemcpy(b.iota_columns.data, iota.data(), sizeof(iota), cudaMemcpyHostToDevice));
 }
 
 std::size_t Forward::workspace_bytes(State& state, std::int32_t max_tokens,
@@ -167,11 +204,10 @@ std::int64_t Forward::route_stride() const noexcept { return route_elements(max_
 void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
                      cudaStream_t stream) {
     const std::int32_t t = tokens;
-    if (t < 1 || t > max_tokens_ || (window == WindowWrite::Append && t > ops::kSparseMqaWindow)) {
+    if (t < 1 || t > max_tokens_) {
         throw std::invalid_argument("DeepSeek forward: column count outside the workspace");
     }
     ForwardBuffers& b                       = buffers_;
-    last_tokens_                            = t;
     const Tensor positions                  = columns(b.positions, 0, t);
     const Tensor lanes                      = columns(b.lanes, 0, t);
     Tensor x                                = columns(b.residual, 2, t);
@@ -245,18 +281,15 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             const std::int32_t source          = kv_source_index(layer);
             ops::CompressedKvState& compressed = state_.compressed(source);
             if (is_kv_source(layer)) {
-                Tensor ckv   = columns(b.compressor_kv, 1, t);
-                Tensor score = columns(b.compressor_score, 1, t);
+                Tensor ckv = columns(b.compressor_kv.at(static_cast<std::size_t>(source)), 1, t);
                 ops::bf16_projection(attention_input, w.compressor.kv, ckv, stream);
                 if (ratio == 2) {
+                    Tensor score =
+                        columns(b.compressor_score.at(static_cast<std::size_t>(source)), 1, t);
                     ops::bf16_projection(attention_input, w.compressor.gate, score, stream);
                     ops::kv_compress(ckv, score, state_.pending(source), w.compressor.norm,
                                      w.compressor.index_key, w.compressor.index_key_norm, positions,
                                      lanes, rope, compressed, stream);
-                    // The half-group the next forward completes: the last column, when its
-                    // position is even.
-                    ops::kv_compress_commit(ckv, score, positions, lanes, b.commit_column,
-                                            state_.pending(source), stream);
                 } else {
                     ops::kv_compress(ckv, Tensor(), Tensor(), w.compressor.norm,
                                      w.compressor.index_key, w.compressor.index_key_norm, positions,
@@ -333,13 +366,60 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
     }
 }
 
+void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
+                     cudaStream_t stream) {
+    if (tokens < 1 || tokens > max_tokens_ || count < 1 || count > kMaxLanes) {
+        throw std::invalid_argument("DeepSeek forward: commit of 1 to 12 of 1..max_tokens columns");
+    }
+    const std::int32_t t   = tokens;
+    const Tensor list      = column_list.slice(0, 0, count);
+    const Tensor positions = columns(buffers_.positions, 0, t);
+    const Tensor lanes     = columns(buffers_.lanes, 0, t);
+    for (std::int32_t source = 0; source < kPendingSources; ++source) {
+        const auto s = static_cast<std::size_t>(source);
+        ops::kv_compress_commit(columns(buffers_.compressor_kv.at(s), 1, t),
+                                columns(buffers_.compressor_score.at(s), 1, t), positions, lanes,
+                                list, state_.pending(source), stream);
+    }
+}
+
 void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) {
-    if (first < 0 || count < 1 || count > head_columns_ || first > last_tokens_ - count) {
+    if (first < 0 || count < 1 || count > head_columns_ || first > max_tokens_ - count) {
         throw std::invalid_argument("DeepSeek forward: head columns outside the workspace");
     }
     Tensor logits = columns(buffers_.logits, 1, count);
     ops::linear(ops::i8g32_activation_columns(buffers_.head_input_i8, first, count), model_.head,
                 logits, stream);
+}
+
+void Forward::sample(std::int32_t first, std::int32_t count, std::int32_t purpose,
+                     cudaStream_t stream) {
+    if (first < 0 || count < 1 || count > head_columns_ || first > max_tokens_ - count) {
+        throw std::invalid_argument("DeepSeek forward: sampled columns outside the workspace");
+    }
+    ForwardBuffers& b      = buffers_;
+    const std::int32_t n   = count;
+    const Tensor logits    = columns(b.logits, 1, n);
+    const Tensor positions = b.positions.slice(0, first, n);
+    Tensor sampled         = columns(b.sampled, 0, n);
+    DeviceArena workspace(b.sampling_workspace);
+    ops::sample(logits, sampled, kVocab,
+                static_cast<const ops::SamplingConfig*>(b.sampling_configs.data), positions,
+                purpose, workspace, stream);
+}
+
+void Forward::logprobs(std::int32_t count, cudaStream_t stream) {
+    if (count < 1 || count > head_columns_) {
+        throw std::invalid_argument("DeepSeek forward: logprobs rows outside the sampler");
+    }
+    ForwardBuffers& b    = buffers_;
+    const std::int32_t n = count;
+    Tensor token_logprob = columns(b.sampled_logprob, 1, n);
+    Tensor top_ids       = columns(b.top_ids, 2, n);
+    Tensor top_logprobs  = columns(b.top_logprobs, 2, n);
+    ops::token_logprobs(columns(b.logits, 1, n).view({kVocab, 1, n}),
+                        columns(b.sampled, 0, n).view({1, n}), columns(b.logprob_rows, 0, n),
+                        nullptr, nullptr, kVocab, token_logprob, top_ids, top_logprobs, stream);
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

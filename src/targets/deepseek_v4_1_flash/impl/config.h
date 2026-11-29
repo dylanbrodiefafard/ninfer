@@ -44,6 +44,8 @@ inline constexpr float kRouteScale          = 1.5F;
 // per-copy keys and one value of 5120).
 inline constexpr std::array<std::int32_t, 2> kEngramLayerIds{1, 14};
 inline constexpr std::int32_t kEngramOutputs = (ops::kMhcCopies + 1) * kHidden;
+// Bytes of one column's 24 rows of one Engram layer.
+inline constexpr std::int32_t kEngramColumnBytes = ops::kEngramRowsPerColumn * ops::kEngramRowBytes;
 
 // Compression ratio of each layer's attention: 0 (window only) for layers 0 and 1, 2 for 2..19,
 // 1 for 20..39.

@@ -3,6 +3,8 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -10,17 +12,20 @@
 namespace ninfer::targets::deepseek_v4_1_flash {
 namespace {
 
-// Input words per column: token id, position, lane; plus the one commit column.
-constexpr std::size_t kInputWords = 3;
+// Input words per column: token id, position, lane.
+constexpr std::int32_t kInputRows = 3;
 
 ProgramOptions validated(const ProgramOptions& options) {
-    if (options.lanes < 1 || options.prefill_chunk < 1 ||
+    if (options.lanes < 1 || options.lanes > kMaxLanes || options.prefill_chunk < 1 ||
         options.prefill_chunk > kMaxForwardTokens || options.head_columns < 1 ||
         options.head_columns > options.prefill_chunk || options.max_context < 1 ||
-        options.max_context > kMaxContext || options.kv_capacity_tokens < options.max_context) {
+        options.max_context > kMaxContext || options.kv_capacity_tokens < options.max_context ||
+        options.max_verify_width < 1 || options.max_verify_width > ops::kSparseMqaWindow ||
+        std::int64_t{options.lanes} * options.max_verify_width > options.prefill_chunk) {
         throw std::invalid_argument(
-            "DeepSeek program: lanes, prefill chunk (1..4096), head columns (1..prefill chunk), "
-            "max context (1..1048576) and a KV capacity of at least one max context are required");
+            "DeepSeek program: lanes (1..12), prefill chunk (1..4096, at least lanes x verify "
+            "width), head columns (1..prefill chunk), verify width (1..128), max context "
+            "(1..1048576) and a KV capacity of at least one max context are required");
     }
     return options;
 }
@@ -34,163 +39,569 @@ std::int32_t pages_for(std::int64_t positions) {
     return static_cast<std::int32_t>(pages);
 }
 
-} // namespace
-
-Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
-    : model_(model), options_(validated(options)), device_(device),
-      inputs_((kInputWords * static_cast<std::size_t>(options_.prefill_chunk) + 1) *
-              sizeof(std::int32_t)),
-      logits_(static_cast<std::size_t>(kVocab) * static_cast<std::size_t>(options_.head_columns) *
-              sizeof(float)),
-      routes_(static_cast<std::size_t>(kLayers) * kRoutes *
-              static_cast<std::size_t>(options_.prefill_chunk) * sizeof(std::int32_t)),
-      lanes_(static_cast<std::size_t>(options_.lanes)) {
-    device_.bind_to_current_thread();
-    feeder_ = std::make_unique<EngramFeeder>(options.engram_tier, model.engram_binding(),
-                                             model.engram_hash(), options.engram_ram_bytes,
-                                             options.prefill_chunk);
-    state_  = std::make_unique<State>(options.lanes, pages_for(options.kv_capacity_tokens),
-                                      pages_for(options.max_context));
-
-    std::size_t free_bytes  = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const std::uint64_t other =
-        Forward::workspace_bytes(*state_, options.prefill_chunk, options.head_columns) +
-        options.device_reserve_bytes;
-    const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
-    experts_                   = std::make_unique<ExpertPlacement>(
-        model.expert_records(), plan_expert_placement(kExpertRouteCounts, budget), device);
-    forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options.prefill_chunk,
-                                         options.head_columns);
-}
-
-std::int32_t Program::open_lane() {
-    for (std::size_t i = 0; i < lanes_.size(); ++i) {
-        if (!lanes_[i].open) {
-            lanes_[i] = Lane{.open = true, .position = 0, .history = {}};
-            return static_cast<std::int32_t>(i);
+void validate_sampling(const LaneSampling& sampling) {
+    if (!std::isfinite(sampling.temperature) || !std::isfinite(sampling.top_p) ||
+        !std::isfinite(sampling.min_p) || !std::isfinite(sampling.presence_penalty) ||
+        !std::isfinite(sampling.frequency_penalty) ||
+        sampling.suppressed_tokens.size() >
+            static_cast<std::size_t>(ops::SamplingConfig::kMaximumSuppressedTokens)) {
+        throw std::invalid_argument("DeepSeek program: invalid lane sampling");
+    }
+    for (const std::int32_t token : sampling.suppressed_tokens) {
+        if (token < 0 || token >= kVocab) {
+            throw std::invalid_argument(
+                "DeepSeek program: suppressed token outside the vocabulary");
         }
     }
-    throw std::runtime_error("DeepSeek program: every lane is open");
-}
-
-void Program::close_lane(std::int32_t lane) {
-    Lane& l = lanes_.at(static_cast<std::size_t>(lane));
-    if (!l.open) { throw std::invalid_argument("DeepSeek program: the lane is not open"); }
-    state_->release(lane, device_.stream);
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    l = Lane{};
-}
-
-std::int64_t Program::position(std::int32_t lane) const {
-    return lanes_.at(static_cast<std::size_t>(lane)).position;
-}
-
-void Program::append(std::int32_t lane, std::span<const std::int32_t> tokens,
-                     const Append& append) {
-    if (lane < 0 || lane >= options_.lanes || !lanes_[static_cast<std::size_t>(lane)].open) {
-        throw std::invalid_argument("DeepSeek program: append to a lane that is not open");
+    if (sampling.typical_exclude < -1 || sampling.typical_exclude >= kVocab) {
+        throw std::invalid_argument("DeepSeek program: typical exclusion outside the vocabulary");
     }
-    Lane& l = lanes_[static_cast<std::size_t>(lane)];
-    if (tokens.empty() ||
-        static_cast<std::int64_t>(tokens.size()) > options_.max_context - l.position) {
-        throw std::invalid_argument("DeepSeek program: the append is empty or exceeds the context");
-    }
+}
+
+void validate_tokens(std::span<const std::int32_t> tokens) {
     for (const std::int32_t token : tokens) {
         if (token < 0 || token >= kVocab) {
             throw std::invalid_argument("DeepSeek program: token id outside the vocabulary");
         }
     }
-    if (!state_->reserve(lane, l.position + static_cast<std::int64_t>(tokens.size()),
-                         device_.stream)) {
-        throw std::runtime_error("DeepSeek program: the KV pool cannot hold the append");
-    }
-    const std::size_t step =
-        append.route == AppendRoute::Decode ? 1 : static_cast<std::size_t>(options_.prefill_chunk);
-    for (std::size_t first = 0; first < tokens.size(); first += step) {
-        const std::size_t count = std::min(step, tokens.size() - first);
-        Append part             = append;
-        // Only the last forward of an append owes the last position's logits.
-        if (!append.all_logits && first + count < tokens.size()) { part.logits = nullptr; }
-        forward(lane, tokens.subspan(first, count),
-                append.route == AppendRoute::Decode ? WindowWrite::Append : WindowWrite::Stage,
-                part);
+}
+
+// BF16 bits to FP32 (exact).
+float widen(std::uint16_t bits) {
+    const std::uint32_t word = static_cast<std::uint32_t>(bits) << 16U;
+    float value              = 0.0F;
+    std::memcpy(&value, &word, sizeof(value));
+    return value;
+}
+
+} // namespace
+
+Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
+    : model_(model), options_(validated(options)), device_(device),
+      token_counts_(static_cast<std::size_t>(kVocab) * static_cast<std::size_t>(options_.lanes) *
+                    sizeof(std::int32_t)),
+      inputs_(
+          (static_cast<std::size_t>(kInputRows) * static_cast<std::size_t>(options_.prefill_chunk) +
+           kMaxLanes) *
+          sizeof(std::int32_t)),
+      configs_(static_cast<std::size_t>(options_.prefill_chunk) *
+               (sizeof(ops::SamplingConfig) + sizeof(std::int32_t))),
+      sampled_(1), logits_(1),
+      routes_(static_cast<std::size_t>(kLayers) * kRoutes *
+              static_cast<std::size_t>(options_.prefill_chunk) * sizeof(std::int32_t)),
+      lanes_(static_cast<std::size_t>(options_.lanes)) {
+    device_.bind_to_current_thread();
+    feeder_ = std::make_unique<EngramFeeder>(options_.engram_tier, model.engram_binding(),
+                                             model.engram_hash(), options_.engram_ram_bytes,
+                                             options_.prefill_chunk);
+    state_  = std::make_unique<State>(options_.lanes, pages_for(options_.kv_capacity_tokens),
+                                      pages_for(options_.max_context));
+    // The head and sampler cover the widest of a prefill head call and a verify of every lane.
+    const std::int32_t head_columns =
+        std::max(options_.head_columns, options_.lanes * options_.max_verify_width);
+
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const std::uint64_t other =
+        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns) +
+        options_.device_reserve_bytes;
+    const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
+    experts_                   = std::make_unique<ExpertPlacement>(
+        model.expert_records(), plan_expert_placement(kExpertRouteCounts, budget), device);
+    forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
+                                         head_columns);
+    sampled_ = PinnedHostBuffer(forward_->sampled_layout().bytes);
+    logits_  = PinnedHostBuffer(static_cast<std::size_t>(kVocab) *
+                                static_cast<std::size_t>(head_columns) * sizeof(std::uint16_t));
+
+    decode_graphs_.resize(static_cast<std::size_t>(options_.lanes));
+    if (options_.execution == DecodeExecution::Graph) {
+        // Capture reads no input contents: every shape is fixed by the batch, so lane 0 at
+        // position 0 stands in for the batch's inputs, and the commit and sampling read only
+        // their device lists and configurations.
+        for (std::int32_t b = 1; b <= options_.lanes; ++b) {
+            Graph& graph = decode_graphs_[static_cast<std::size_t>(b - 1)];
+            graph.definition.capture(device_.stream, [this, b] {
+                forward_->layers(b, 0, 0, WindowWrite::Append, device_.stream);
+                forward_->commit(b, forward_->buffers().iota_columns, b, device_.stream);
+                forward_->head(0, b, device_.stream);
+                forward_->sample(0, b, ops::kSamplePurposeDecode, device_.stream);
+            });
+            graph.executable.instantiate(graph.definition);
+            graph.executable.upload(device_.stream);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     }
 }
 
-void Program::forward(std::int32_t lane, std::span<const std::int32_t> tokens, WindowWrite window,
-                      const Append& append) {
-    Lane& l               = lanes_[static_cast<std::size_t>(lane)];
+std::int64_t Program::kv_capacity_tokens() const noexcept {
+    return std::int64_t{options_.kv_capacity_tokens};
+}
+
+std::int64_t Program::kv_free_tokens() const noexcept {
+    return std::int64_t{state_->free_pages()} * ops::kCompressedPageTokens;
+}
+
+bool Program::can_admit(std::int64_t reserve_tokens) const noexcept {
+    if (reserve_tokens < 1 || reserve_tokens > options_.max_context) { return false; }
+    const bool lane_free =
+        std::any_of(lanes_.begin(), lanes_.end(), [](const LaneControl& l) { return !l.open; });
+    // reserve_tokens <= max_context, so the page count fits the pool's page index range.
+    const std::int64_t pages =
+        (reserve_tokens + ops::kCompressedPageTokens - 1) / ops::kCompressedPageTokens;
+    return lane_free && pages <= state_->free_pages();
+}
+
+std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSampling& sampling) {
+    validate_sampling(sampling);
+    if (!can_admit(reserve_tokens)) { return std::nullopt; }
+    const auto it =
+        std::find_if(lanes_.begin(), lanes_.end(), [](const LaneControl& l) { return !l.open; });
+    const auto lane = static_cast<Lane>(it - lanes_.begin());
+    if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return std::nullopt; }
+    CUDA_CHECK(cudaMemsetAsync(
+        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
+        static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    *it = LaneControl{.open     = true,
+                      .position = 0,
+                      .reserved = reserve_tokens,
+                      .sampling = sampling,
+                      .history  = {}};
+    return lane;
+}
+
+void Program::close_lane(Lane lane) {
+    require_no_pending_verify();
+    static_cast<void>(open_control(lane));
+    state_->release(lane, device_.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    lanes_[static_cast<std::size_t>(lane)] = LaneControl{};
+}
+
+void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
+    validate_sampling(sampling);
+    open_control(lane).sampling = sampling;
+}
+
+std::int64_t Program::position(Lane lane) const {
+    return lanes_.at(static_cast<std::size_t>(lane)).position;
+}
+
+std::int64_t Program::reserved(Lane lane) const {
+    return lanes_.at(static_cast<std::size_t>(lane)).reserved;
+}
+
+void Program::require_no_pending_verify() const {
+    if (verify_width_ != 0) {
+        throw std::logic_error("DeepSeek program: a verify awaits commit_verify()");
+    }
+}
+
+Program::LaneControl& Program::open_control(Lane lane) {
+    if (lane < 0 || lane >= options_.lanes || !lanes_[static_cast<std::size_t>(lane)].open) {
+        throw std::invalid_argument("DeepSeek program: the lane is not open");
+    }
+    return lanes_[static_cast<std::size_t>(lane)];
+}
+
+ops::SamplingConfig Program::sampling_config(Lane lane) const {
+    const LaneSampling& s = lanes_[static_cast<std::size_t>(lane)].sampling;
+    ops::SamplingConfig config{};
+    config.temperature       = s.temperature;
+    config.top_k             = s.top_k;
+    config.top_p             = s.top_p;
+    config.min_p             = s.min_p;
+    config.presence_penalty  = s.presence_penalty;
+    config.frequency_penalty = s.frequency_penalty;
+    config.p_less            = s.p_less ? 1 : 0;
+    config.seed              = s.seed;
+    config.token_counts =
+        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab;
+    config.suppressed_token_count = static_cast<std::int32_t>(s.suppressed_tokens.size());
+    for (std::size_t i = 0; i < s.suppressed_tokens.size(); ++i) {
+        config.suppressed_tokens[i] = s.suppressed_tokens[i];
+    }
+    config.typical_exclude = s.typical_exclude;
+    return config;
+}
+
+void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t) {
+    cudaStream_t s    = device_.stream;
+    ForwardBuffers& b = forward_->buffers();
+    // The previous forward has completed, so neither staging is still being read.
+    feeder_->gather(segments);
+    const auto max_tokens  = static_cast<std::size_t>(forward_->max_tokens());
+    const auto column_size = static_cast<std::size_t>(t) * sizeof(std::int32_t);
+    CUDA_CHECK(cudaMemcpy2DAsync(b.inputs.data, max_tokens * sizeof(std::int32_t), inputs_.data(),
+                                 column_size, column_size, kInputRows, cudaMemcpyHostToDevice, s));
+    // The staging holds the rows of both Engram layers, layer-major.
+    const std::span<const std::uint8_t> rows = feeder_->staging();
+    const std::size_t layer_bytes            = static_cast<std::size_t>(t) * kEngramColumnBytes;
+    CUDA_CHECK(cudaMemcpy2DAsync(b.engram_block.data, max_tokens * kEngramColumnBytes, rows.data(),
+                                 layer_bytes, layer_bytes, kEngramLayerIds.size(),
+                                 cudaMemcpyHostToDevice, s));
+}
+
+bool Program::upload_sampling(std::span<const Lane> rows) {
+    ForwardBuffers& b = forward_->buffers();
+    auto* configs     = static_cast<ops::SamplingConfig*>(configs_.data());
+    auto* enabled     = reinterpret_cast<std::int32_t*>(configs + rows.size());
+    bool any          = false;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        configs[i]        = sampling_config(rows[i]);
+        const bool report = lanes_[static_cast<std::size_t>(rows[i])].sampling.top_logprobs;
+        enabled[i]        = report ? 1 : 0;
+        any               = any || report;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(b.sampling_configs.data, configs,
+                               rows.size() * sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice,
+                               device_.stream));
+    if (any) {
+        CUDA_CHECK(cudaMemcpyAsync(b.logprob_rows.data, enabled, rows.size() * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, device_.stream));
+    }
+    return any;
+}
+
+void Program::read_sampled(std::int32_t count, bool logprobs, std::span<SampledToken> out) {
+    const ForwardBuffers& b      = forward_->buffers();
+    const SampledLayout& layout  = forward_->sampled_layout();
+    const std::size_t copy_bytes = logprobs ? layout.bytes : count * sizeof(std::int32_t);
+    CUDA_CHECK(cudaMemcpyAsync(sampled_.data(), b.sampled.data, copy_bytes, cudaMemcpyDeviceToHost,
+                               device_.stream));
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    const auto* base   = static_cast<const std::byte*>(sampled_.data());
+    const auto* tokens = reinterpret_cast<const std::int32_t*>(base);
+    const auto* lp     = reinterpret_cast<const float*>(base + layout.logprob);
+    const auto* ids    = reinterpret_cast<const std::int32_t*>(base + layout.top_ids);
+    const auto* top    = reinterpret_cast<const float*>(base + layout.top_logprobs);
+    for (std::int32_t j = 0; j < count; ++j) {
+        SampledToken& token = out[static_cast<std::size_t>(j)];
+        token               = SampledToken{};
+        token.token         = tokens[j];
+        if (logprobs) {
+            token.logprob = lp[j];
+            for (std::int32_t k = 0; k < kTopLogprobs; ++k) {
+                const auto at = static_cast<std::size_t>(j) * kTopLogprobs + k;
+                token.top_ids.at(static_cast<std::size_t>(k))      = ids[at];
+                token.top_logprobs.at(static_cast<std::size_t>(k)) = top[at];
+            }
+        }
+    }
+}
+
+void Program::run(Graph& graph, const std::function<void()>& enqueue) {
+    if (options_.execution == DecodeExecution::Eager) {
+        enqueue();
+        return;
+    }
+    if (!graph.executable.ready()) {
+        graph.definition.capture(device_.stream, enqueue);
+        graph.executable.instantiate(graph.definition);
+        graph.executable.upload(device_.stream);
+    }
+    graph.executable.launch(device_.stream);
+}
+
+void Program::advance(LaneControl& control, std::span<const std::int32_t> tokens) {
+    control.position += static_cast<std::int64_t>(tokens.size());
+    control.history.insert(control.history.end(), tokens.begin(), tokens.end());
+    constexpr auto kHistory = static_cast<std::size_t>(kEngramMaxNgram - 1);
+    if (control.history.size() > kHistory) {
+        control.history.erase(control.history.begin(),
+                              control.history.end() - static_cast<std::ptrdiff_t>(kHistory));
+    }
+}
+
+void Program::emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink) {
+    // Layer L's ids lie at element L * route_stride() of the route buffer.
+    const std::size_t width = static_cast<std::size_t>(kRoutes) * t * sizeof(std::int32_t);
+    CUDA_CHECK(
+        cudaMemcpy2DAsync(routes_.data(), width, forward_->buffers().route_ids.data,
+                          static_cast<std::size_t>(forward_->route_stride()) * sizeof(std::int32_t),
+                          width, kLayers, cudaMemcpyDeviceToHost, device_.stream));
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    sink(first, t,
+         {static_cast<const std::int32_t*>(routes_.data()),
+          static_cast<std::size_t>(kLayers) * kRoutes * t});
+}
+
+void Program::emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink) {
+    CUDA_CHECK(cudaMemcpyAsync(logits_.data(), forward_->buffers().logits.data,
+                               static_cast<std::size_t>(kVocab) * count * sizeof(std::uint16_t),
+                               cudaMemcpyDeviceToHost, device_.stream));
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    const auto* bits = static_cast<const std::uint16_t*>(logits_.data());
+    std::vector<float> row(static_cast<std::size_t>(kVocab));
+    for (std::int32_t j = 0; j < count; ++j) {
+        const std::uint16_t* column = bits + static_cast<std::size_t>(j) * kVocab;
+        std::transform(column, column + kVocab, row.begin(), widen);
+        sink(first + j, row);
+    }
+}
+
+void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
+                              bool last_logits, SampledToken* sample) {
+    LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
     const auto t          = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s        = device_.stream;
-    ForwardBuffers& b     = forward_->buffers();
     const std::int64_t p0 = l.position;
     const auto start      = static_cast<std::int32_t>(p0);
 
-    // Engram rows, then the inputs, from pinned host memory. The previous forward has completed,
-    // so neither staging is still being read.
-    feeder_->gather(l.history, tokens);
     auto* words = static_cast<std::int32_t*>(inputs_.data());
     for (std::int32_t i = 0; i < t; ++i) {
         words[i]                         = tokens[static_cast<std::size_t>(i)];
         words[t + i]                     = start + i;
         words[std::ptrdiff_t{2} * t + i] = lane;
     }
-    words[std::ptrdiff_t{3} * t]   = t - 1;
-    const std::size_t column_bytes = static_cast<std::size_t>(t) * sizeof(std::int32_t);
-    CUDA_CHECK(cudaMemcpyAsync(b.token_ids.data, words, column_bytes, cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(
-        cudaMemcpyAsync(b.positions.data, words + t, column_bytes, cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(b.lanes.data, words + std::ptrdiff_t{2} * t, column_bytes,
-                               cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(b.commit_column.data, words + std::ptrdiff_t{3} * t,
-                               sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
-    const std::span<const std::uint8_t> rows = feeder_->staging();
-    const std::size_t layer_bytes            = rows.size() / 2;
-    CUDA_CHECK(cudaMemcpyAsync(b.engram_rows[0].data, rows.data(), layer_bytes,
-                               cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(b.engram_rows[1].data, rows.data() + layer_bytes, layer_bytes,
+    const EngramFeeder::Segment segment{l.history, tokens};
+    upload_columns(std::span(&segment, 1), t);
+    // The commit column is the last one: the frontier the sub-chunk leaves.
+    std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
+    *commit              = t - 1;
+    ForwardBuffers& b    = forward_->buffers();
+    CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit, sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
 
-    forward_->layers(t, lane, start, window, s);
+    forward_->layers(t, lane, start, WindowWrite::Stage, s);
+    forward_->commit(t, b.commit_columns, 1, s);
 
-    if (append.routes != nullptr) {
-        // Layer L's ids lie at element L * route_stride() of the route buffer.
-        const std::size_t width = static_cast<std::size_t>(kRoutes) * t * sizeof(std::int32_t);
-        CUDA_CHECK(cudaMemcpy2DAsync(routes_.data(), width, b.route_ids.data,
-                                     static_cast<std::size_t>(forward_->route_stride()) *
-                                         sizeof(std::int32_t),
-                                     width, kLayers, cudaMemcpyDeviceToHost, s));
-    }
-    if (append.logits != nullptr) {
+    if (append.routes != nullptr) { emit_routes(p0, t, *append.routes); }
+    if (append.logits != nullptr && (append.all_logits || last_logits)) {
         const std::int32_t first = append.all_logits ? 0 : t - 1;
-        for (std::int32_t c = first; c < t; c += forward_->head_columns()) {
-            const std::int32_t count = std::min(forward_->head_columns(), t - c);
+        for (std::int32_t c = first; c < t; c += options_.head_columns) {
+            const std::int32_t count = std::min(options_.head_columns, t - c);
             forward_->head(c, count, s);
-            CUDA_CHECK(cudaMemcpyAsync(logits_.data(), b.logits.data,
-                                       static_cast<std::size_t>(kVocab) * count * sizeof(float),
-                                       cudaMemcpyDeviceToHost, s));
-            CUDA_CHECK(cudaStreamSynchronize(s));
-            const auto* host = static_cast<const float*>(logits_.data());
-            for (std::int32_t j = 0; j < count; ++j) {
-                (*append.logits)(p0 + c + j, {host + static_cast<std::size_t>(j) * kVocab,
-                                              static_cast<std::size_t>(kVocab)});
-            }
+            last_head_columns_ = count;
+            emit_logits(p0 + c, count, *append.logits);
         }
     }
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    if (append.routes != nullptr) {
-        (*append.routes)(p0, t,
-                         {static_cast<const std::int32_t*>(routes_.data()),
-                          static_cast<std::size_t>(kLayers) * kRoutes * t});
+    if (sample != nullptr) {
+        forward_->head(t - 1, 1, s);
+        last_head_columns_ = 1;
+        const Lane rows[]  = {lane};
+        const bool report  = upload_sampling(rows);
+        forward_->sample(t - 1, 1, ops::kSamplePurposePrefill, s);
+        if (report) { forward_->logprobs(1, s); }
+        read_sampled(1, report, std::span(sample, 1));
     }
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    advance(l, tokens);
+}
 
-    l.position = p0 + t;
-    for (const std::int32_t token : tokens) { l.history.push_back(token); }
-    constexpr auto kHistory = static_cast<std::size_t>(kEngramMaxNgram - 1);
-    if (l.history.size() > kHistory) {
-        l.history.erase(l.history.begin(), l.history.end() - static_cast<std::ptrdiff_t>(kHistory));
+PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    if (remaining.empty()) {
+        throw std::invalid_argument("DeepSeek program: prefill_step without prompt tokens");
+    }
+    const std::size_t n = std::min(remaining.size(), static_cast<std::size_t>(kSuperChunkTokens));
+    if (static_cast<std::int64_t>(n) > l.reserved - l.position) {
+        throw std::invalid_argument("DeepSeek program: the prompt exceeds the lane's reservation");
+    }
+    validate_tokens(remaining.first(n));
+    PrefillStep step;
+    step.consumed    = static_cast<std::int32_t>(n);
+    step.complete    = n == remaining.size();
+    const auto chunk = static_cast<std::size_t>(options_.prefill_chunk);
+    for (std::size_t first = 0; first < n; first += chunk) {
+        const std::size_t count = std::min(chunk, n - first);
+        const bool last         = first + count == n;
+        prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
+                        last && step.complete ? &step.next : nullptr);
+    }
+    return step;
+}
+
+void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
+                     std::span<SampledToken> next) {
+    require_no_pending_verify();
+    const auto b = static_cast<std::int32_t>(lanes.size());
+    if (b < 1 || b > options_.lanes || tokens.size() != lanes.size() ||
+        next.size() != lanes.size()) {
+        throw std::invalid_argument(
+            "DeepSeek program: decode of 1..lanes rows with one token each");
+    }
+    validate_tokens(tokens);
+    std::array<EngramFeeder::Segment, kMaxLanes> segments{};
+    auto* words = static_cast<std::int32_t*>(inputs_.data());
+    for (std::int32_t i = 0; i < b; ++i) {
+        const Lane lane = lanes[static_cast<std::size_t>(i)];
+        LaneControl& l  = open_control(lane);
+        if (l.position >= l.reserved || std::count(lanes.begin(), lanes.begin() + i, lane) != 0) {
+            throw std::invalid_argument(
+                "DeepSeek program: decode rows must be distinct lanes below their reservation");
+        }
+        words[i]                         = tokens[static_cast<std::size_t>(i)];
+        words[b + i]                     = static_cast<std::int32_t>(l.position);
+        words[std::ptrdiff_t{2} * b + i] = lane;
+        segments.at(static_cast<std::size_t>(i)) =
+            EngramFeeder::Segment{l.history, tokens.subspan(static_cast<std::size_t>(i), 1)};
+    }
+    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), b);
+    const bool report = upload_sampling(lanes);
+    cudaStream_t s    = device_.stream;
+    run(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b, s] {
+        forward_->layers(b, 0, 0, WindowWrite::Append, s);
+        forward_->commit(b, forward_->buffers().iota_columns, b, s);
+        forward_->head(0, b, s);
+        forward_->sample(0, b, ops::kSamplePurposeDecode, s);
+    });
+    last_head_columns_ = b;
+    if (report) { forward_->logprobs(b, s); }
+    read_sampled(b, report, next);
+    for (std::int32_t i = 0; i < b; ++i) {
+        advance(lanes_[static_cast<std::size_t>(lanes[static_cast<std::size_t>(i)])],
+                tokens.subspan(static_cast<std::size_t>(i), 1));
+    }
+}
+
+void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
+                     std::int32_t width) {
+    require_no_pending_verify();
+    const auto b = static_cast<std::int32_t>(lanes.size());
+    if (b < 1 || b > options_.lanes || width < 1 || width > options_.max_verify_width ||
+        tokens.size() != lanes.size() * static_cast<std::size_t>(width)) {
+        throw std::invalid_argument(
+            "DeepSeek program: verify of 1..lanes rows of 1..max_verify_width tokens each");
+    }
+    validate_tokens(tokens);
+    const std::int32_t t = b * width;
+    std::array<EngramFeeder::Segment, kMaxLanes> segments{};
+    auto* words = static_cast<std::int32_t*>(inputs_.data());
+    for (std::int32_t i = 0; i < b; ++i) {
+        const Lane lane = lanes[static_cast<std::size_t>(i)];
+        LaneControl& l  = open_control(lane);
+        if (l.position + width > l.reserved ||
+            std::count(lanes.begin(), lanes.begin() + i, lane) != 0) {
+            throw std::invalid_argument(
+                "DeepSeek program: verify rows must be distinct lanes with room for the width");
+        }
+        const std::span<const std::int32_t> row =
+            tokens.subspan(static_cast<std::size_t>(i) * width, static_cast<std::size_t>(width));
+        for (std::int32_t j = 0; j < width; ++j) {
+            const std::int32_t c             = i * width + j;
+            words[c]                         = row[static_cast<std::size_t>(j)];
+            words[t + c]                     = static_cast<std::int32_t>(l.position) + j;
+            words[std::ptrdiff_t{2} * t + c] = lane;
+        }
+        segments.at(static_cast<std::size_t>(i)) = EngramFeeder::Segment{l.history, row};
+    }
+    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t);
+    cudaStream_t s = device_.stream;
+    run(verify_graphs_[{b, width}], [this, t, s] {
+        forward_->layers(t, 0, 0, WindowWrite::Append, s);
+        forward_->head(0, t, s);
+    });
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    last_head_columns_ = t;
+    verify_lanes_.assign(lanes.begin(), lanes.end());
+    verify_tokens_.assign(tokens.begin(), tokens.end());
+    verify_width_ = width;
+}
+
+void Program::commit_verify(std::span<const std::int32_t> accepted) {
+    if (verify_width_ == 0 || accepted.size() != verify_lanes_.size()) {
+        throw std::invalid_argument("DeepSeek program: commit_verify needs one count per row");
+    }
+    const auto b = static_cast<std::int32_t>(accepted.size());
+    auto* list   = static_cast<std::int32_t*>(inputs_.data()) +
+                   std::ptrdiff_t{kInputRows} * forward_->max_tokens();
+    for (std::int32_t i = 0; i < b; ++i) {
+        const std::int32_t a = accepted[static_cast<std::size_t>(i)];
+        if (a < 1 || a > verify_width_) {
+            throw std::invalid_argument("DeepSeek program: accepted columns outside 1..width");
+        }
+        list[i] = i * verify_width_ + a - 1;
+    }
+    cudaStream_t s = device_.stream;
+    CUDA_CHECK(cudaMemcpyAsync(forward_->buffers().commit_columns.data, list,
+                               static_cast<std::size_t>(b) * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice, s));
+    forward_->commit(b * verify_width_, forward_->buffers().commit_columns, b, s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    for (std::int32_t i = 0; i < b; ++i) {
+        const auto row =
+            std::span<const std::int32_t>(verify_tokens_)
+                .subspan(static_cast<std::size_t>(i) * verify_width_,
+                         static_cast<std::size_t>(accepted[static_cast<std::size_t>(i)]));
+        advance(lanes_[static_cast<std::size_t>(verify_lanes_[static_cast<std::size_t>(i)])], row);
+    }
+    verify_width_ = 0;
+}
+
+void Program::copy_logits(std::int32_t columns, std::span<float> out) {
+    if (columns < 1 || columns > last_head_columns_ ||
+        out.size() != static_cast<std::size_t>(kVocab) * static_cast<std::size_t>(columns)) {
+        throw std::invalid_argument("DeepSeek program: copy_logits outside the head buffer");
+    }
+    std::size_t at = 0;
+    emit_logits(0, columns, [&](std::int64_t, std::span<const float> row) {
+        std::copy(row.begin(), row.end(), out.begin() + static_cast<std::ptrdiff_t>(at));
+        at += row.size();
+    });
+}
+
+std::vector<float> Program::score(std::span<const std::int32_t> tokens) {
+    if (tokens.size() < 2) {
+        throw std::invalid_argument("DeepSeek program: score needs at least two tokens");
+    }
+    const auto reserve             = static_cast<std::int64_t>(tokens.size());
+    const std::optional<Lane> lane = open_lane(reserve, LaneSampling{});
+    if (!lane) { throw std::runtime_error("DeepSeek program: no lane or pages free to score"); }
+    std::vector<float> result;
+    result.reserve(tokens.size() - 1);
+    const LogitsSink sink = [&](std::int64_t position, std::span<const float> logits) {
+        const auto next = static_cast<std::size_t>(position) + 1;
+        if (next >= tokens.size()) { return; }
+        double peak = -std::numeric_limits<double>::infinity();
+        for (const float z : logits) { peak = std::max(peak, static_cast<double>(z)); }
+        double sum = 0.0;
+        for (const float z : logits) { sum += std::exp(static_cast<double>(z) - peak); }
+        result.push_back(
+            static_cast<float>(static_cast<double>(logits[static_cast<std::size_t>(tokens[next])]) -
+                               peak - std::log(sum)));
+    };
+    try {
+        append(*lane, tokens.first(tokens.size() - 1),
+               Append{.route = AppendRoute::Prefill, .all_logits = true, .logits = &sink});
+    } catch (...) {
+        close_lane(*lane);
+        throw;
+    }
+    close_lane(*lane);
+    return result;
+}
+
+void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Append& append) {
+    require_no_pending_verify();
+    LaneControl& l = open_control(lane);
+    if (tokens.empty() || static_cast<std::int64_t>(tokens.size()) > l.reserved - l.position) {
+        throw std::invalid_argument(
+            "DeepSeek program: the append is empty or exceeds the lane's reservation");
+    }
+    validate_tokens(tokens);
+    if (append.route == AppendRoute::Prefill) {
+        const auto chunk = static_cast<std::size_t>(options_.prefill_chunk);
+        for (std::size_t first = 0; first < tokens.size(); first += chunk) {
+            const std::size_t count = std::min(chunk, tokens.size() - first);
+            prefill_forward(lane, tokens.subspan(first, count), append,
+                            first + count == tokens.size(), nullptr);
+        }
+        return;
+    }
+    // Teacher-forced decode rounds: the sampled token is discarded.
+    const Lane rows[] = {lane};
+    SampledToken next[1];
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::int64_t position = l.position;
+        decode(rows, tokens.subspan(i, 1), next);
+        if (append.routes != nullptr) { emit_routes(position, 1, *append.routes); }
+        if (append.logits != nullptr && (append.all_logits || i + 1 == tokens.size())) {
+            emit_logits(position, 1, *append.logits);
+        }
     }
 }
 
@@ -199,6 +610,7 @@ Program::Memory Program::memory() const noexcept {
         .workspace_bytes      = forward_->workspace_bytes(),
         .state_slot_bytes     = state_->slot_bytes(),
         .state_pool_bytes     = state_->pool_bytes(),
+        .lane_bytes           = token_counts_.bytes,
         .expert_device_bytes  = experts_->plan().device_bytes,
         .expert_host_bytes    = experts_->plan().host_bytes,
         .engram_resident_rows = feeder_->resident_rows(),

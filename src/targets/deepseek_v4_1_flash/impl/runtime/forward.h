@@ -1,7 +1,10 @@
 #pragma once
 
-// The eager DeepSeek-V4.1-Flash forward (plans/deepseek-v4.1-flash.md Section 4.1): the 40 layers
-// over T columns of one lane at consecutive positions, and the head over any of those columns.
+// The DeepSeek-V4.1-Flash forward (plans/deepseek-v4.1-flash.md Section 4.1): the 40 layers over T
+// columns, each of its own lane and position, the compressor commit, the head over any of those
+// columns, and on-device sampling and log probabilities of the head's columns. Every Op is
+// graph-capturable and every buffer address is fixed, so the decode and verify enqueues are
+// captured once per shape (Program) and replayed.
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
 #include "targets/deepseek_v4_1_flash/impl/model_view.h"
@@ -10,6 +13,8 @@
 
 #include "core/arena.h"
 #include "ninfer/ops/i8g32_activation.h"
+#include "ninfer/ops/sampling.h"
+#include "ninfer/ops/token_logprobs.h"
 
 #include <cuda_runtime.h>
 
@@ -20,9 +25,13 @@
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
-// How a forward writes the sliding-window rows (Section 4.2): ring appends (decode; at most 128
-// columns of the lane) or the prefill staging transaction (any T up to the workspace's).
+// How a forward writes the sliding-window rows (Section 4.2): ring appends (decode and verify; at
+// most 128 columns of each lane) or the prefill staging transaction (one lane, any T up to the
+// workspace's).
 enum class WindowWrite : std::uint8_t { Append, Stage };
+
+// Most lanes one forward or sampling call covers (the Engine's --max-concurrency bound).
+inline constexpr std::int32_t kMaxLanes = 12;
 
 /**
  * The device buffers of one forward of up to `max_tokens` columns. Cross-phase buffers persist;
@@ -31,13 +40,25 @@ enum class WindowWrite : std::uint8_t { Append, Stage };
  * construction.
  */
 struct ForwardBuffers {
-    // Inputs: token ids, positions and lanes I32 [T]; the compressor commit column I32 [1]; the
-    // Engram rows U8 [3456, T] of each Engram layer.
+    // Inputs, each uploaded by one copy: `inputs` I32 [T, 3] holds the token ids, positions and
+    // lanes I32 [T] (views of its three rows, each max_tokens apart); engram_block U8 [3456, T, 2]
+    // holds the Engram rows U8 [3456, T] of each Engram layer (views engram_rows, max_tokens
+    // columns apart).
+    Tensor inputs;
     Tensor token_ids;
     Tensor positions;
     Tensor lanes;
-    Tensor commit_column;
+    Tensor engram_block;
     std::array<Tensor, 2> engram_rows;
+    // The compressor commit's column lists, I32 [kMaxLanes] each: `commit_columns` is uploaded per
+    // commit, `iota_columns` holds 0, 1, ... (decode commits every column).
+    Tensor commit_columns;
+    Tensor iota_columns;
+    // The compressor projections of the four KV sources, FP32 [512, T] (the gate scores of the
+    // three ratio-2 sources): they outlive the forward so that a verify commit after acceptance
+    // reads the accepted column's pair.
+    std::array<Tensor, kKvSources> compressor_kv;
+    std::array<Tensor, kPendingSources> compressor_score;
     // Residual FP32 [5120, 4, T] and the hyper-connection mixes ([4, T] pre/post, [16, T] comb);
     // first_pre is the read of the embedding, (1, 0, 0, 0) per column.
     Tensor residual;
@@ -63,7 +84,6 @@ struct ForwardBuffers {
     ops::I8G32Activation query_rank_i8;
     Tensor query_rank;                        // BF16 [1280, T]
     Tensor query;                             // BF16 [512, 64, T]
-    Tensor compressor_kv, compressor_score;   // FP32 [512, T]
     Tensor index_query;                       // FP32 [128, 32, T]
     Tensor index_weights;                     // FP32 [32, T]
     ops::I8G32Activation attention_output_i8; // [32768, T]
@@ -87,15 +107,36 @@ struct ForwardBuffers {
     ops::I8G32Activation engram_input_i8; // [6144, T]
     Tensor engram_kv;                     // FP32 [25600, T]
 
-    // Embedding and head phases.
+    // Embedding and head phases. The head phase's buffers stay valid until the next layers().
     Tensor embedding; // FP32 [5120, T]
-    Tensor logits;    // FP32 [129280, head_columns]
+    Tensor logits;    // BF16 [129280, head_columns]
+    DeviceSpan sampling_workspace;
+
+    // Sampling of up to head_columns columns: the device configurations, the rows whose log
+    // probabilities are reported (I32 [H], 1 or 0), and the outputs, which lie in one block from
+    // sampled.data in this order, so one copy returns all of them (SampledLayout).
+    DeviceSpan sampling_configs; // ops::SamplingConfig [H]
+    Tensor logprob_rows;         // I32 [H]
+    Tensor sampled;              // I32 [H]
+    Tensor sampled_logprob;      // FP32 [1, H]
+    Tensor top_ids;              // I32 [20, 1, H]
+    Tensor top_logprobs;         // FP32 [20, 1, H]
+};
+
+// Byte offsets of the sampling outputs from ForwardBuffers::sampled, and the bytes one copy of the
+// whole block moves.
+struct SampledLayout {
+    std::size_t logprob      = 0;
+    std::size_t top_ids      = 0;
+    std::size_t top_logprobs = 0;
+    std::size_t bytes        = 0;
 };
 
 /**
- * Runs the layers and the head on one stream. The model, placement and state are borrowed and
- * must outlive the object. Construction allocates the workspace for `max_tokens` columns
- * (1..kMaxForwardTokens) and a head of up to `head_columns` columns per call.
+ * Runs the layers, the commit, the head and sampling on one stream. The model, placement and state
+ * are borrowed and must outlive the object. Construction allocates the workspace for `max_tokens`
+ * columns (1..kMaxForwardTokens) and a head and sampler of up to `head_columns` columns per call
+ * (1..max_tokens).
  */
 class Forward {
 public:
@@ -111,6 +152,8 @@ public:
 
     [[nodiscard]] std::int32_t head_columns() const noexcept { return head_columns_; }
 
+    [[nodiscard]] const SampledLayout& sampled_layout() const noexcept { return sampled_layout_; }
+
     // Device bytes of the workspace, and of the workspace a Forward of these bounds allocates.
     [[nodiscard]] std::size_t workspace_bytes() const noexcept { return arena_.capacity(); }
 
@@ -122,18 +165,44 @@ public:
     [[nodiscard]] std::int64_t route_stride() const noexcept;
 
     /**
-     * Enqueues the 40 layers for columns 0..tokens-1 of lane `lane` at positions start..start +
-     * tokens - 1. The inputs in buffers() (token ids, positions, lanes, commit column, Engram
-     * rows) must already hold the columns, and the lane's pages must map every position up to
-     * start + tokens. Afterwards the head input of every column and the route ids are in
-     * buffers(). Append requires tokens <= 128.
+     * Enqueues the 40 layers for columns 0..tokens-1. Column t is token token_ids[t] of lane
+     * lanes[t] at position positions[t]; the inputs in buffers() (token ids, positions, lanes,
+     * Engram rows) must already hold the columns, and every lane's pages must map its positions.
+     * Append: columns of one lane hold consecutive positions after the lane's frontier, at most
+     * 128 per lane (the caller guarantees it). Stage: every column belongs to lane `lane` at
+     * positions start..start + tokens - 1. Afterwards the head input of every column, the route
+     * ids and the compressor projections are in buffers(); no compressor pending pair changes
+     * until commit(). Shapes depend only on the arguments, and no call keeps host state for a
+     * later one, so every enqueue is graph-capturable and replays as captured.
      */
     void layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
                 cudaStream_t stream);
 
-    // Enqueues the head over columns [first, first + count) of the last layers() call,
-    // count <= head_columns, into buffers().logits [129280, count] (FP32).
+    /**
+     * Enqueues the compressor commit of a layers() call of `tokens` columns: for each of the first
+     * `count` entries c >= 0 of `column_list` (device I32, at most one column per lane, the lane's
+     * committed frontier minus one), the ratio-2 sources' pending pairs of lane lanes[c] take
+     * column c's projections when its position is even (kv_compress_commit). 1 <= count <=
+     * kMaxLanes. The projections must still be those of that call.
+     */
+    void commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
+                cudaStream_t stream);
+
+    // Enqueues the head over forward columns [first, first + count), count <= head_columns, into
+    // buffers().logits [129280, count] (BF16).
     void head(std::int32_t first, std::int32_t count, cudaStream_t stream);
+
+    /**
+     * Enqueues ops::sample over the `count` logits columns of a head(first, count) call (row j is
+     * forward column first + j) with the device configurations sampling_configs[j], keyed by that
+     * column's position and `purpose`, into buffers().sampled.
+     */
+    void sample(std::int32_t first, std::int32_t count, std::int32_t purpose, cudaStream_t stream);
+
+    // Enqueues ops::token_logprobs of the first `count` sampled ids against their logits columns
+    // for the rows that buffers().logprob_rows enables, into buffers().sampled_logprob, top_ids
+    // and top_logprobs.
+    void logprobs(std::int32_t count, cudaStream_t stream);
 
 private:
     const ModelView& model_;
@@ -141,9 +210,9 @@ private:
     State& state_;
     std::int32_t max_tokens_;
     std::int32_t head_columns_;
-    std::int32_t last_tokens_ = 0;
     DeviceArena arena_;
     ForwardBuffers buffers_;
+    SampledLayout sampled_layout_;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

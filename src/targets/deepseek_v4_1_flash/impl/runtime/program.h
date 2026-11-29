@@ -1,9 +1,10 @@
 #pragma once
 
-// The DeepSeek-V4.1-Flash lane Program at bring-up (plans/deepseek-v4.1-flash.md Sections 4.1 to
-// 4.4 and 7.4): the eager forward over one lane at a time, the request state, the Engram feeder
-// and the static RTX 5090 plus pinned host tail expert placement. Prefill is the full 40-layer
-// forward in sub-chunks; decode appends one token per forward.
+// The DeepSeek-V4.1-Flash lane Program (plans/deepseek-v4.1-flash.md Sections 4.1 to 4.4 and 7.4):
+// 1..12 lanes over one paged KV pool, the Forward with its decode and verify CUDA Graphs, on-device
+// sampling, the Engram feeder and the static RTX 5090 plus pinned host tail expert placement.
+// Prefill is the full 40-layer forward of one lane in sub-chunks; decode appends one token to each
+// lane of a compact batch per forward; verify appends W columns to each lane of a batch.
 
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/engram_feeder.h"
@@ -12,55 +13,125 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/state.h"
 
 #include "core/arena.h"
+#include "core/decode_graph.h"
 #include "core/device.h"
+#include "ninfer/ops/sampling.h"
+#include "ninfer/ops/token_logprobs.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
+
+// How decode and verify forwards run: replays of their captured CUDA Graphs, or the same enqueue
+// issued eagerly (the graph's bit-identity reference).
+enum class DecodeExecution : std::uint8_t { Graph, Eager };
 
 struct ProgramOptions {
     std::filesystem::path engram_tier;
     // The Engram RAM tier: the tier file's highest-ranked rows, 0 for none.
     std::uint64_t engram_ram_bytes = std::uint64_t{4} << 30;
-    std::int32_t lanes             = 1;
+    // Lanes 0 .. lanes - 1 (1..kMaxLanes); decode graphs are captured for every batch 1 .. lanes.
+    std::int32_t lanes = 1;
     // Positions the paged pool holds over all lanes, and the most one lane may hold.
     std::int64_t kv_capacity_tokens = 131072;
     std::int32_t max_context        = 131072;
-    // Columns of one prefill forward (1..4096).
+    // Columns of one prefill forward (1..4096); at least lanes * max_verify_width.
     std::int32_t prefill_chunk = 4096;
-    // Columns one head call produces: 1 serves the last position of every append; more let an
-    // append return the logits of all its positions in fewer calls.
+    // Columns one prefill head call produces (1..prefill_chunk): 1 serves the last position of
+    // every prompt; more let all-logits appends and score() return many positions per call.
     std::int32_t head_columns = 1;
+    // Columns per lane of one verify forward (1..128); verify graphs are captured per (batch,
+    // width) on first use.
+    std::int32_t max_verify_width = 1;
+    DecodeExecution execution     = DecodeExecution::Graph;
     // Device memory left free after the expert slots are allocated.
     std::uint64_t device_reserve_bytes = std::uint64_t{1} << 30;
 };
 
-// How an append writes its positions: prefill forwards of up to prefill_chunk columns through
-// the window staging transaction, or one decode forward per token appending to the rings.
-enum class AppendRoute : std::uint8_t { Prefill, Decode };
+// A lane: one request's slot, in [0, lanes).
+using Lane = std::int32_t;
+
+// Ranked alternatives a sampled token reports when LaneSampling::top_logprobs is set.
+inline constexpr std::int32_t kTopLogprobs = ops::kMaximumTopLogprobs;
 
 /**
- * Owns the request state of `lanes` lanes, the forward workspace, the Engram feeder and the
- * expert placement, all on `device` (its stream runs every forward). Construction validates the
- * options (std::invalid_argument), opens the Engram tier (std::runtime_error on a mismatch),
- * allocates the state and workspace, and then places the experts: the device slots take the
- * device memory still free less device_reserve_bytes, every other record goes to the pinned host
- * tail. The model must outlive the Program. Calls come from one thread.
+ * A lane's sampling of the tokens prefill_step and decode produce, applied by ops::sample over the
+ * whole vocabulary with the Program's per-lane token counts (penalties count the tokens the lane
+ * sampled at positive temperature since open_lane). temperature <= 0 is greedy (lowest id on
+ * ties).
+ */
+struct LaneSampling {
+    float temperature       = 0.0F;
+    std::int32_t top_k      = 0;
+    float top_p             = 1.0F;
+    float min_p             = 0.0F;
+    float presence_penalty  = 0.0F;
+    float frequency_penalty = 0.0F;
+    bool p_less             = false;
+    std::uint64_t seed      = 0;
+    // Tokens never sampled (at most ops::SamplingConfig::kMaximumSuppressedTokens).
+    std::vector<std::int32_t> suppressed_tokens;
+    // Cycle-exit continuation excluded from the typical set, or -1.
+    std::int32_t typical_exclude = -1;
+    // Whether the sampled token reports its log probability and kTopLogprobs alternatives.
+    bool top_logprobs = false;
+};
+
+/** A sampled token; the log probabilities are of the unmodified distribution (temperature 1, no
+ *  truncation or mask) and are filled only when the lane's sampling sets top_logprobs. */
+struct SampledToken {
+    std::int32_t token = -1;
+    float logprob      = 0.0F;
+    // The kTopLogprobs most probable ids, descending (lower id on ties), and their log
+    // probabilities.
+    std::array<std::int32_t, kTopLogprobs> top_ids{};
+    std::array<float, kTopLogprobs> top_logprobs{};
+};
+
+/** Result of one prefill_step: the prompt tokens it appended, and the first sampled token once the
+ *  whole prompt is in. */
+struct PrefillStep {
+    std::int32_t consumed = 0;
+    bool complete         = false;
+    SampledToken next; // valid when complete
+};
+
+/**
+ * Owns the request state of `lanes` lanes, the forward workspace and graphs, the Engram feeder and
+ * the expert placement, all on `device` (its stream runs every forward). Construction validates
+ * the options (std::invalid_argument), opens the Engram tier (std::runtime_error on a mismatch),
+ * allocates the state and workspace, places the experts (the device slots take the device memory
+ * still free less device_reserve_bytes, every other record goes to the pinned host tail) and, in
+ * Graph execution, captures the decode graphs. The model must outlive the Program. Calls come
+ * from one thread; every call returns with its device work complete.
  */
 class Program {
 public:
-    // Logits of one position: FP32 [129280] in host memory, valid during the call.
+    // Prompt tokens one prefill_step appends at most: the unit at which the Engine may run other
+    // lanes' decode rounds between two steps of a long prompt.
+    static constexpr std::int32_t kSuperChunkTokens = 16384;
+
+    // Logits of one position: FP32 [129280] in host memory (the BF16 head output, widened), valid
+    // during the call.
     using LogitsSink = std::function<void(std::int64_t position, std::span<const float> logits)>;
     // Route ids of the forward's columns: I32 [40][tokens][6] (layer, column, route slot) in host
     // memory for positions first .. first + tokens - 1, valid during the call.
     using RouteSink = std::function<void(std::int64_t first, std::int32_t tokens,
                                          std::span<const std::int32_t> ids)>;
+
+    // How a tooling append writes its positions: prefill sub-chunks through the window staging
+    // transaction, or one single-lane decode forward per token.
+    enum class AppendRoute : std::uint8_t { Prefill, Decode };
 
     struct Append {
         AppendRoute route = AppendRoute::Prefill;
@@ -74,6 +145,7 @@ public:
         std::size_t workspace_bytes       = 0;
         std::size_t state_slot_bytes      = 0;
         std::size_t state_pool_bytes      = 0;
+        std::size_t lane_bytes            = 0; // per-lane token counts
         std::uint64_t expert_device_bytes = 0;
         std::uint64_t expert_host_bytes   = 0;
         std::int64_t engram_resident_rows = 0;
@@ -84,37 +156,129 @@ public:
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
 
-    // A free lane at position 0; throws std::runtime_error when every lane is open.
-    [[nodiscard]] std::int32_t open_lane();
-    // Releases the lane's pages; the lane may be opened again.
-    void close_lane(std::int32_t lane);
+    [[nodiscard]] std::int32_t lanes() const noexcept { return options_.lanes; }
 
-    // Positions the lane holds.
-    [[nodiscard]] std::int64_t position(std::int32_t lane) const;
+    [[nodiscard]] const ProgramOptions& options() const noexcept { return options_; }
+
+    // Tooling: switches later decode and verify forwards between graph replay (graphs not yet
+    // captured are captured on first use) and the same enqueue issued eagerly.
+    void set_decode_execution(DecodeExecution execution) noexcept {
+        options_.execution = execution;
+    }
+
+    // Positions the pool holds, and those no open lane reserves.
+    [[nodiscard]] std::int64_t kv_capacity_tokens() const noexcept;
+    [[nodiscard]] std::int64_t kv_free_tokens() const noexcept;
+
+    // Whether open_lane(reserve_tokens) would succeed now: a free lane and enough free pages.
+    [[nodiscard]] bool can_admit(std::int64_t reserve_tokens) const noexcept;
+
+    // Opens a free lane at position 0 with pages for reserve_tokens positions (1..max_context),
+    // or nullopt when can_admit is false. Throws std::invalid_argument for invalid sampling.
+    [[nodiscard]] std::optional<Lane> open_lane(std::int64_t reserve_tokens,
+                                                const LaneSampling& sampling);
+
+    // Releases the lane and its pages; valid at any point after open_lane.
+    void close_lane(Lane lane);
+
+    // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
+    // invalid parameters.
+    void set_sampling(Lane lane, const LaneSampling& sampling);
+
+    // Positions the lane holds (prompt and output so far), and its reservation.
+    [[nodiscard]] std::int64_t position(Lane lane) const;
+    [[nodiscard]] std::int64_t reserved(Lane lane) const;
 
     /**
-     * Appends `tokens` to an open lane. Each forward's logits (all positions or the last of the
-     * append) and route ids go to the sinks before the next forward starts; the call returns when
-     * the device work has completed. Throws std::invalid_argument for a closed lane, an empty
-     * append, a token outside the vocabulary, or a lane longer than max_context;
-     * std::runtime_error when the pool cannot map the positions (the lane is then unchanged).
+     * Appends the first min(remaining.size(), kSuperChunkTokens) tokens of `remaining` (the
+     * prompt tokens not yet appended, non-empty) to the lane in prefill sub-chunks; when that
+     * completes the prompt, samples the first output token. Throws std::invalid_argument for a
+     * closed lane, a token outside the vocabulary or an append beyond the reservation.
      */
-    void append(std::int32_t lane, std::span<const std::int32_t> tokens, const Append& append);
+    [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining);
+
+    /**
+     * One decode round: lanes[i] (distinct, open, below its reservation) appends tokens[i], and
+     * next[i] receives the token sampled from the resulting distribution. 1 <= lanes.size() <=
+     * lanes(); one forward of lanes.size() columns (a graph replay in Graph execution).
+     */
+    void decode(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
+                std::span<SampledToken> next);
+
+    /**
+     * One verify forward: lane lanes[b] appends the `width` columns tokens[b width .. (b + 1)
+     * width) at its next positions (1 <= width <= max_verify_width, every lane distinct, open,
+     * with room for width positions). Leaves the logits of every column in the head buffer
+     * (copy_logits) and commits nothing: the lanes' positions, Engram histories and compressor
+     * pending pairs stay as they were until commit_verify(), which must follow before any other
+     * forward or close_lane (std::logic_error otherwise). Verify samples nothing, so its tokens
+     * do not enter the penalty counts.
+     */
+    void verify(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
+                std::int32_t width);
+
+    // Commits the first accepted[b] columns (1..width) of lane b of the last verify().
+    void commit_verify(std::span<const std::int32_t> accepted);
+
+    // Copies the first `columns` logits columns of the last head call (a decode round's lanes, a
+    // verify's columns lane-major, a prefill's sampled or last head chunk) into `out` (FP32
+    // [129280, columns]); `columns` at most that call's. Tooling.
+    void copy_logits(std::int32_t columns, std::span<float> out);
+
+    // Teacher-forced log p(tokens[i] | tokens[0..i)) for i >= 1 (result[i - 1]), computed on a
+    // free lane that is closed again; std::runtime_error when no lane or pages are free.
+    [[nodiscard]] std::vector<float> score(std::span<const std::int32_t> tokens);
+
+    /**
+     * Tooling: appends `tokens` to an open lane through `append.route` (teacher-forced decode
+     * rounds of one column, or prefill sub-chunks). Each forward's logits (all positions or the
+     * last of the append) and route ids go to the sinks before the next forward starts. Throws
+     * std::invalid_argument for a closed lane, an empty append, a token outside the vocabulary,
+     * or an append beyond the reservation.
+     */
+    void append(Lane lane, std::span<const std::int32_t> tokens, const Append& append);
 
     [[nodiscard]] Memory memory() const noexcept;
 
     [[nodiscard]] const ExpertPlacement& experts() const noexcept { return *experts_; }
 
 private:
-    struct Lane {
+    struct LaneControl {
         bool open             = false;
         std::int64_t position = 0;
+        std::int64_t reserved = 0;
+        LaneSampling sampling;
         // The last three tokens (the Engram n-gram history), oldest first.
         std::vector<std::int32_t> history;
     };
 
-    void forward(std::int32_t lane, std::span<const std::int32_t> tokens, WindowWrite window,
-                 const Append& append);
+    struct Graph {
+        DecodeGraphDefinition definition;
+        DecodeGraphExecutable executable;
+    };
+
+    // std::logic_error while a verify awaits commit_verify().
+    void require_no_pending_verify() const;
+    // The lane's control after checking that it is open; std::invalid_argument otherwise.
+    [[nodiscard]] LaneControl& open_control(Lane lane);
+    [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane) const;
+    // Gathers the Engram rows of `segments` and uploads them and the column inputs of `t`
+    // columns from the pinned input words (filled by the caller).
+    void upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t);
+    // Uploads the configurations of the next sampling call's rows (the lanes, in row order), and
+    // returns whether any row reports log probabilities.
+    bool upload_sampling(std::span<const Lane> rows);
+    // Copies the sampling outputs of `count` rows to host memory and synchronizes.
+    void read_sampled(std::int32_t count, bool logprobs, std::span<SampledToken> out);
+    // Runs `enqueue` as the graph `graph` (captured on first use) or eagerly.
+    void run(Graph& graph, const std::function<void()>& enqueue);
+    // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
+    // all-position logits to the sinks; samples the next token when `sample` is set.
+    void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
+                         bool last_logits, SampledToken* sample);
+    void advance(LaneControl& control, std::span<const std::int32_t> tokens);
+    void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
+    void emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink);
 
     const LoadedModel& model_;
     ProgramOptions options_;
@@ -123,11 +287,24 @@ private:
     std::unique_ptr<State> state_;
     std::unique_ptr<ExpertPlacement> experts_;
     std::unique_ptr<Forward> forward_;
-    // Pinned inputs (token ids, positions, lanes, commit column) and outputs (logits, route ids).
+    // Per-lane penalty counts, I32 [129280, lanes].
+    DeviceBuffer token_counts_;
+    // Pinned inputs (token ids, positions and lanes I32 [3, T]; commit columns), sampling
+    // configurations and logprob row flags, the sampled block and widened logits.
     PinnedHostBuffer inputs_;
+    PinnedHostBuffer configs_;
+    PinnedHostBuffer sampled_;
     PinnedHostBuffer logits_;
     PinnedHostBuffer routes_;
-    std::vector<Lane> lanes_;
+    std::vector<LaneControl> lanes_;
+    std::vector<Graph> decode_graphs_;
+    std::map<std::pair<std::int32_t, std::int32_t>, Graph> verify_graphs_;
+    // The last verify's lanes, width and tokens, until commit_verify().
+    std::vector<Lane> verify_lanes_;
+    std::vector<std::int32_t> verify_tokens_;
+    std::int32_t verify_width_ = 0;
+    // Logits columns the last head call left (copy_logits).
+    std::int32_t last_head_columns_ = 0;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash
