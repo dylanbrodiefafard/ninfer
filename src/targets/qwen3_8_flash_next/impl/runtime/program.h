@@ -19,6 +19,7 @@
 #include "runtime/ple_feeder.h"
 #include "runtime/dflash.h"
 #include "ninfer/types.h"
+#include "targets/expert_helper_roles.h"
 #include "runtime/state.h"
 
 #include "core/device.h"
@@ -115,12 +116,12 @@ struct ProgramOptions {
     // start (ExpertResidency).
     std::span<const std::uint64_t> calib_counts;
     // Startup-fixed helpers, forwarded by Engine or the target parity driver: zero, one or two
-    // validated PCI addresses (validate_expert_helper_build) and, for two, the role rule. OFF
-    // builds reject a supplied address before allocating lane state; an empty list preserves the
-    // ordinary path. Two addresses resolve their roles from sysfs before any device state is
-    // allocated, then fail construction: two-helper execution is not implemented.
+    // admitted PCI addresses (validate_expert_helper_option) and, exactly with two, the role
+    // assignment that admission resolved from sysfs. OFF builds reject a supplied address before
+    // allocating lane state; an empty list preserves the ordinary path. Two addresses fail
+    // construction with the role line: two-helper execution is not implemented.
     std::vector<std::string> expert_helper_pcis;
-    ExpertHelperRoles expert_helper_roles = ExpertHelperRoles::Auto;
+    std::optional<ExpertHelperRoleAssignment> expert_helper_roles;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // With a helper, whether decode and verification rounds the policy admits run as two
     // pipelined halves (helper_round_split.h). Disabled serves the unsplit comparison.

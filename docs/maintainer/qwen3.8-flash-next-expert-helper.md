@@ -84,7 +84,8 @@ Public startup flag: **`--expert-helper-pci 0000:13:00.0`**; owning Engine value
 normalize once, and reject malformed/empty values. The flag may be repeated once with a distinct
 address (a duplicate or a third address is rejected); the Engine requires normalized, distinct
 addresses. With two addresses, `--expert-helper-roles auto|ordered`
-(`EngineOptions::expert_helper_roles`, default `auto`; rejected with fewer than two) selects the
+(`std::optional<ExpertHelperRoles> EngineOptions::expert_helper_roles`, `auto` when unset; any
+value is rejected with fewer than two addresses) selects the
 hot helper, the one that would hold the hottest records: for each address, sysfs is walked from
 the GPU function up to its root port, and the path capacity is the minimum over those devices of
 `max_link_speed` × `current_link_width` (`current_link_speed` downtrains at idle and is not read;
@@ -92,9 +93,11 @@ each physical link is reported by both of its ends, both on the path). `auto` ma
 capacity hot and the first address hot on a tie; `ordered` makes the first address hot and fails
 startup when its capacity is below the second's. Paths that share a device below the host bridge
 report `shared-uplink=yes`. A missing or unparsable link file fails startup with the file named
-(`runtime/expert_helper_roles.h`). The rule reads sysfs only and runs before any helper or lane
-state is allocated; with one address it never runs. Two-helper execution is not implemented:
-after resolving the roles, Program construction fails with the role line. The two-helper
+(`targets/expert_helper_roles.h`). The rule reads sysfs only and runs in host admission
+(`targets::validate_expert_helper_option`: product preflight and `Package::validate_options`),
+before the model load or any device state; with one address it never runs. The Engine hands the
+resolved assignment to Program through `ProgramOptions::expert_helper_roles`. Two-helper
+execution is not implemented: Program construction fails with the role line. The two-helper
 placement exists as a CPU function: `plan_expert_helper_pair` keeps P and the hot bank exactly as
 `plan_expert_helper` plans them for the hot budget, moves every record that would remain in T to
 the cold helper's bank (T empty), and refuses with `ExpertColdBankEmpty`, naming the P bound,

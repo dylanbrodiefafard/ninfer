@@ -323,6 +323,8 @@ endif()
 add_library(ninfer_target_startup STATIC targets/startup_options.cpp)
 ninfer_internal_includes(ninfer_target_startup)
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # The two-helper role rule reads sysfs only, so admission resolves it before any device work.
+  target_sources(ninfer_target_startup PRIVATE targets/expert_helper_roles.cpp)
   target_compile_definitions(ninfer_target_startup PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
 endif()
 

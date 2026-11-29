@@ -50,8 +50,8 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 void Package::validate_options(const EngineOptions& options) {
-    validate_expert_helper_option(options.expert_helper_pcis, options.expert_helper_roles,
-                                  model_id);
+    static_cast<void>(validate_expert_helper_option(options.expert_helper_pcis,
+                                                    options.expert_helper_roles, model_id));
     validate_speculative_options(options.speculative);
     (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes, model_id);
     (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,

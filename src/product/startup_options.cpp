@@ -5,18 +5,18 @@
 
 namespace ninfer::product {
 
-SpeculativeOptions resolve_speculative_startup(const std::filesystem::path& artifact_path,
-                                               SpeculativeSelection selection,
-                                               const SpeculativeOptions& requested,
-                                               std::span<const std::string> expert_helper_pcis,
-                                               ExpertHelperRoles expert_helper_roles) {
+SpeculativeOptions
+resolve_speculative_startup(const std::filesystem::path& artifact_path,
+                            SpeculativeSelection selection, const SpeculativeOptions& requested,
+                            std::span<const std::string> expert_helper_pcis,
+                            std::optional<ExpertHelperRoles> expert_helper_roles) {
     if (selection == SpeculativeSelection::Explicit && expert_helper_pcis.empty() &&
-        expert_helper_roles == ExpertHelperRoles::Auto) {
+        !expert_helper_roles) {
         return requested;
     }
     const artifact::Reader reader(artifact_path);
-    targets::validate_expert_helper_option(expert_helper_pcis, expert_helper_roles,
-                                           reader.identity().model_id);
+    static_cast<void>(targets::validate_expert_helper_option(
+        expert_helper_pcis, expert_helper_roles, reader.identity().model_id));
     if (selection == SpeculativeSelection::Explicit) { return requested; }
     if (reader.find("dflash/feature_projection") == nullptr) { return requested; }
     if (reader.identity().model_id == "qwen3.8-flash-next" &&

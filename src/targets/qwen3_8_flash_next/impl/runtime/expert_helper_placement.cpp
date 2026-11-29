@@ -27,21 +27,38 @@ std::string gigabytes(std::size_t bytes) {
 }
 } // namespace
 
+namespace {
+// The P bound of ExpertColdBankEmpty: P must hold fewer bytes than this for the cold helper to
+// receive a record. 0 when the hot bank alone could hold every record, so that no P suffices.
+std::size_t primary_bound(std::size_t hot_budget_bytes, std::size_t total_bytes) {
+    return total_bytes - std::min(hot_budget_bytes, total_bytes);
+}
+
+std::string primary_bound_advice(std::size_t primary_bytes, std::size_t bound_bytes) {
+    if (bound_bytes == 0) {
+        return " The hot bank alone can hold every record, so no fixed-slot size gives the cold "
+               "helper one.";
+    }
+    return " The fixed slots hold " + gigabytes(primary_bytes) + "; they must hold less than " +
+           gigabytes(bound_bytes) +
+           " for the cold helper to receive records, which a larger --kv-capacity gives, and the "
+           "bound moves with the hot card's free VRAM at startup.";
+}
+} // namespace
+
 ExpertColdBankEmpty::ExpertColdBankEmpty(std::size_t primary_bytes, std::size_t complement_bytes,
                                          std::size_t hot_budget_bytes, std::size_t total_bytes)
     : std::invalid_argument(
           "two expert helpers leave the cold helper no record: the " + gigabytes(complement_bytes) +
-          " of routed records outside the 5090's fixed slots fit " + "the hot helper's " +
-          gigabytes(hot_budget_bytes) + " bank. The fixed slots hold " + gigabytes(primary_bytes) +
-          "; they must hold less than " + gigabytes(total_bytes - hot_budget_bytes) +
-          " for the cold helper to receive records, which a larger --kv-capacity gives, and the "
-          "bound moves with the hot card's free VRAM at startup. Otherwise drop the second "
-          "--expert-helper-pci."),
-      primary_bound_bytes_(total_bytes - hot_budget_bytes) {}
+          " of routed records outside the 5090's fixed slots fit the hot helper's " +
+          gigabytes(hot_budget_bytes) + " bank." +
+          primary_bound_advice(primary_bytes, primary_bound(hot_budget_bytes, total_bytes)) +
+          " Otherwise drop the second --expert-helper-pci."),
+      primary_bound_bytes_(primary_bound(hot_budget_bytes, total_bytes)) {}
 
 ExpertPlacementTier ExpertHelperPlacement::tier(std::size_t index) const {
     if (index >= kEntries || local_eligibility.size() != kEntries / 32 ||
-        primary_mask.size() != kEntries / 32) {
+        primary_mask.size() != kEntries / 32 || (cold && cold->mask.size() != kEntries / 32)) {
         throw std::out_of_range("helper ownership index");
     }
     if (bit_set(primary_mask, index)) { return ExpertPlacementTier::Primary; }

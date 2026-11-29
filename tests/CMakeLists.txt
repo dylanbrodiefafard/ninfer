@@ -944,11 +944,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   set_tests_properties(ninfer_flash_next_helper_placement_test PROPERTIES LABELS cpu)
 
   # The two-helper role rule over fake sysfs trees; no device runtime.
-  add_executable(ninfer_flash_next_helper_roles_test
-    targets/test_flash_next_helper_roles.cpp
-    ${helper_runtime_dir}/expert_helper_roles.cpp)
+  add_executable(ninfer_flash_next_helper_roles_test targets/test_flash_next_helper_roles.cpp)
+  target_link_libraries(ninfer_flash_next_helper_roles_test PRIVATE ninfer_target_startup)
   target_include_directories(ninfer_flash_next_helper_roles_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/include ${helper_runtime_dir}/..)
+    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
   add_test(NAME ninfer_flash_next_helper_roles_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_roles_test>)
   set_tests_properties(ninfer_flash_next_helper_roles_test PROPERTIES LABELS cpu)

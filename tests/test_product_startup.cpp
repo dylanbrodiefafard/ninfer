@@ -180,25 +180,41 @@ int main() {
             }
             if (!malformed) { throw std::runtime_error("helper preflight accepted malformed PCI"); }
         }
-        // Two distinct helpers and the role rule pass preflight in a HIP build; a duplicate, a
-        // third address, an unnormalized one and `ordered` with one helper never do.
+        // In a HIP build, preflight resolves two distinct helpers' roles from this host's sysfs
+        // before any device work: an address with no PCI device fails there, naming it.
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (resolve_speculative_startup(flash_next.path, SpeculativeSelection::ArtifactDefault, {},
-                                        std::vector<std::string>{"0000:13:00.0", "0000:2c:00.0"},
-                                        ninfer::ExpertHelperRoles::Ordered)
-                .draft_tokens != 5) {
-            throw std::runtime_error("two helpers changed the helper draft ceiling");
+        {
+            bool topology_rejected = false;
+            try {
+                (void)resolve_speculative_startup(
+                    flash_next.path, SpeculativeSelection::ArtifactDefault, {},
+                    std::vector<std::string>{"0000:13:00.0", "fffe:ff:1f.7"},
+                    ninfer::ExpertHelperRoles::Ordered);
+            } catch (const std::invalid_argument&) {
+                throw;
+            } catch (const std::runtime_error& error) {
+                topology_rejected =
+                    std::string(error.what()).find("fffe:ff:1f.7") != std::string::npos;
+            }
+            if (!topology_rejected) {
+                throw std::runtime_error("helper preflight did not resolve the two helpers' roles");
+            }
         }
 #endif
+        // A duplicate, a third address, an unnormalized one, and a role rule, `auto` included,
+        // with fewer than two helpers never pass.
+        using Roles = std::optional<ninfer::ExpertHelperRoles>;
         for (const auto& [pcis, roles] :
-             {std::pair{std::vector<std::string>{"0000:13:00.0", "0000:13:00.0"},
-                        ninfer::ExpertHelperRoles::Auto},
+             {std::pair{std::vector<std::string>{"0000:13:00.0", "0000:13:00.0"}, Roles{}},
               std::pair{std::vector<std::string>{"0000:13:00.0", "0000:2c:00.0", "0000:2d:00.0"},
-                        ninfer::ExpertHelperRoles::Auto},
-              std::pair{std::vector<std::string>{"0000:2C:00.0"}, ninfer::ExpertHelperRoles::Auto},
+                        Roles{}},
+              std::pair{std::vector<std::string>{"0000:2C:00.0"}, Roles{}},
               std::pair{std::vector<std::string>{"0000:13:00.0"},
-                        ninfer::ExpertHelperRoles::Ordered},
-              std::pair{std::vector<std::string>{}, ninfer::ExpertHelperRoles::Ordered}}) {
+                        Roles{ninfer::ExpertHelperRoles::Ordered}},
+              std::pair{std::vector<std::string>{"0000:13:00.0"},
+                        Roles{ninfer::ExpertHelperRoles::Auto}},
+              std::pair{std::vector<std::string>{}, Roles{ninfer::ExpertHelperRoles::Ordered}},
+              std::pair{std::vector<std::string>{}, Roles{ninfer::ExpertHelperRoles::Auto}}}) {
             bool rejected = false;
             try {
                 (void)resolve_speculative_startup(flash_next.path, SpeculativeSelection::Explicit,

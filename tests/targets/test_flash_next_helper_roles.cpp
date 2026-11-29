@@ -2,7 +2,7 @@
 // development host (R9700 #1 behind two chipset switches on the Gen4 x4 uplink). The production
 // layout bifurcates the 5090's CPU x16 slot into two Gen5 x8 root ports, the 5090 on one and
 // R9700 #2 on the other. No device runtime is used.
-#include "runtime/expert_helper_roles.h"
+#include "targets/expert_helper_roles.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-using namespace ninfer::targets::qwen3_8_flash_next;
+using namespace ninfer::targets;
 using ninfer::ExpertHelperRoles;
 
 namespace {
@@ -141,13 +141,13 @@ int main() {
             for (const auto rule : {ExpertHelperRoles::Auto, ExpertHelperRoles::Ordered}) {
                 const std::vector<std::string> order{cpu, chipset};
                 const auto roles = resolve_expert_helper_roles(tree.path(), order, rule);
-                check(roles.hot == 0 && roles.cold == 1 && !roles.shared_uplink,
+                check(roles.hot == 0 && roles.cold() == 1 && !roles.shared_uplink,
                       "the CPU Gen5 x8 helper is not hot");
             }
             const std::vector<std::string> reversed{chipset, cpu};
             const auto roles =
                 resolve_expert_helper_roles(tree.path(), reversed, ExpertHelperRoles::Auto);
-            check(roles.hot == 1 && roles.cold == 0, "auto depends on the address order");
+            check(roles.hot == 1 && roles.cold() == 0, "auto depends on the address order");
             check(describe(roles, reversed)
                           .find("helper1=0000:2c:00.0 role=hot path-capacity=2560") !=
                       std::string::npos,

@@ -1,4 +1,4 @@
-#include "runtime/expert_helper_roles.h"
+#include "targets/expert_helper_roles.h"
 
 #include <algorithm>
 #include <charconv>
@@ -9,7 +9,7 @@
 #include <string_view>
 #include <system_error>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::targets {
 namespace {
 // Whether a sysfs directory name is a PCI function address, domain:bus:device.function in hex.
 // The host bridge directory (pci<domain>:<bus>) is not, which ends the walk at the root port.
@@ -128,10 +128,7 @@ ExpertHelperRoleAssignment resolve_expert_helper_roles(const std::filesystem::pa
                                     " deci-GT/s x lanes) is slower than " + addresses[1] + "'s (" +
                                     std::to_string(second) + ")");
     }
-    if (second > first) {
-        roles.hot  = 1;
-        roles.cold = 0;
-    }
+    if (second > first) { roles.hot = 1; }
     return roles;
 }
 
@@ -155,4 +152,4 @@ std::string describe(const ExpertHelperRoleAssignment& roles,
     out << " shared-uplink=" << (roles.shared_uplink ? "yes" : "no");
     return out.str();
 }
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::targets

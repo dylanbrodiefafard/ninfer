@@ -8,7 +8,6 @@
 #include "core/startup_phase.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_helper_profile.h"
-#    include "runtime/expert_helper_roles.h"
 #    include "runtime/expert_movement_cuda_hip.h"
 #endif
 
@@ -98,13 +97,13 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
         throw std::invalid_argument("an expert side table with helper classes requires an "
                                     "expert helper");
     }
-    if (options.expert_helper_pcis.size() == 2) {
-        // Roles come from sysfs alone, before any helper or lane state exists, so a topology
-        // error reports first.
-        const ExpertHelperRoleAssignment roles = resolve_expert_helper_roles(
-            "/sys", options.expert_helper_pcis, options.expert_helper_roles);
-        throw std::invalid_argument(describe(roles, options.expert_helper_pcis) +
-                                    "; two-helper execution is not implemented");
+    if (options.expert_helper_roles.has_value() != (options.expert_helper_pcis.size() == 2)) {
+        throw std::logic_error("expert helper roles are resolved exactly for two helpers");
+    }
+    if (options.expert_helper_roles) {
+        throw std::invalid_argument(
+            describe(*options.expert_helper_roles, options.expert_helper_pcis) +
+            "; two-helper execution is not implemented");
     }
 #endif
     const NgramHashConstants& stored          = table.constants();

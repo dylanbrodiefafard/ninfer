@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8_flash_next {
+namespace ninfer::targets {
 // One device on a helper's PCIe path, as sysfs reports the link that device terminates.
 struct PciPathDevice {
     std::string address;             // domain:bus:device.function
@@ -41,14 +41,13 @@ struct PciLinkPath {
 // Whether two paths share an upstream link: some device below the host bridge is on both.
 [[nodiscard]] bool paths_share_uplink(const PciLinkPath& a, const PciLinkPath& b);
 
-enum class ExpertHelperRole : std::uint8_t { Hot, Cold };
-
 // The two helpers' roles. Indices refer to the command-line order of the addresses.
 struct ExpertHelperRoleAssignment {
-    std::size_t hot  = 0;
-    std::size_t cold = 1;
+    std::size_t hot = 0;              // 0 or 1
     std::array<PciLinkPath, 2> paths; // by command-line index
     bool shared_uplink = false;
+
+    [[nodiscard]] std::size_t cold() const noexcept { return 1 - hot; }
 };
 
 // The role rule for two helpers. Auto: the larger path capacity is hot, and on a tie the first
@@ -64,4 +63,4 @@ resolve_expert_helper_roles(const std::filesystem::path& sysfs_root,
 // slowest link, and the shared-uplink flag.
 [[nodiscard]] std::string describe(const ExpertHelperRoleAssignment& roles,
                                    std::span<const std::string> addresses);
-} // namespace ninfer::targets::qwen3_8_flash_next
+} // namespace ninfer::targets

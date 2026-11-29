@@ -3,8 +3,8 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ninfer {

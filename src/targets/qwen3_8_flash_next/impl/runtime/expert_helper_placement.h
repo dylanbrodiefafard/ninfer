@@ -42,7 +42,8 @@ public:
     ExpertColdBankEmpty(std::size_t primary_bytes, std::size_t complement_bytes,
                         std::size_t hot_budget_bytes, std::size_t total_bytes);
 
-    // P must hold fewer bytes than this for the cold helper to receive a record.
+    // P must hold fewer bytes than this for the cold helper to receive a record; 0 when the hot
+    // budget alone covers every record, so that no P does.
     [[nodiscard]] std::size_t primary_bound_bytes() const noexcept { return primary_bound_bytes_; }
 
 private:
@@ -113,7 +114,9 @@ plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
 // Two-helper placement. P and the hot bank are exactly plan_expert_helper's P and H for the hot
 // budget (its bank order rule unchanged, with the records it leaves outside counted against
 // flex_f3_slots), so the hot helper holds the bank one helper would hold at the same P. The cold
-// bank takes every record that leaves, so T is empty. Throws ExpertColdBankEmpty when the
+// bank takes every record that leaves, so T is empty. The order rule's flex test therefore no
+// longer measures an F3 tail here; keeping it is deliberate, since it makes the hot bank the
+// one-helper bank record for record. Throws ExpertColdBankEmpty when the
 // complement of P fits the hot bank, std::invalid_argument when the leftover exceeds the cold
 // budget, and plan_expert_helper's errors for invalid inputs.
 [[nodiscard]] ExpertHelperPlacement

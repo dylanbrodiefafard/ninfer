@@ -113,9 +113,7 @@ pending features and calibration; live suspension also preserves request statist
 context checkpoints, the optimized proposal head, explicit verify widths, Vision, INT8 KV and
 sparse or Sage attention. Its experimental `--expert-helper-pci` option selects one gfx1201 R9700
 in an opt-in HIP-enabled build for expert ownership in decode, verification and prefill, static or
-adaptive; a second distinct address is accepted, from which startup resolves hot and cold roles
-(`--expert-helper-roles auto|ordered`, from each PCIe path's slowest link) before refusing,
-because two-helper execution is not implemented. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state. In
+adaptive. The NVIDIA primary retains routing, shared experts, drafting and all request/KV state. In
 helper mode each routed record has exactly one durable copy, in a primary fixed slot, a helper bank
 slot or a startup-pinned host pool; with `--expert-residency adaptive`, same-codec exchanges
 between these locations at settled boundaries follow volume-decayed decode/verification lookup

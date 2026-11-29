@@ -49,7 +49,7 @@ struct Options {
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
     std::vector<std::string> expert_helper_pcis;
-    ExpertHelperRoles expert_helper_roles = ExpertHelperRoles::Auto;
+    std::optional<ExpertHelperRoles> expert_helper_roles;
     ExpertResidencyOptions expert_residency;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;

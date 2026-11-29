@@ -195,7 +195,7 @@ parse_expert_prefill_activation_flag(std::string_view raw) {
 // holds the hottest records outside the RTX 5090. Auto ranks each helper's PCIe path to its root
 // port by its slowest link (maximum speed times trained width) and takes the first address on a
 // tie; Ordered makes the first address hot and fails startup when its path is slower than the
-// second's. The rule never runs with one helper.
+// second's. The rule never runs with one helper, and naming it with fewer than two is rejected.
 enum class ExpertHelperRoles : std::uint8_t { Auto, Ordered };
 
 // Parses `--expert-helper-roles`: auto or ordered.
@@ -350,8 +350,9 @@ struct EngineOptions {
     // full normalized PCI domain:bus:device.function, all distinct. Empty leaves ordinary CUDA-only
     // execution unchanged.
     std::vector<std::string> expert_helper_pcis;
-    // Flash-Next with two expert helpers only: the role rule (ExpertHelperRoles).
-    ExpertHelperRoles expert_helper_roles = ExpertHelperRoles::Auto;
+    // Flash-Next with two expert helpers only: the role rule (ExpertHelperRoles); unset selects
+    // Auto. A value with fewer than two helpers is rejected.
+    std::optional<ExpertHelperRoles> expert_helper_roles;
     // Flash-Next with an expert helper only: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.

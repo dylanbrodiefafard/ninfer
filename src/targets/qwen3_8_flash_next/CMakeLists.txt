@@ -35,13 +35,13 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_sources(ninfer_qwen3_8_flash_next PRIVATE
     impl/runtime/expert_helper.cpp
     impl/runtime/expert_helper_placement.cpp
-    impl/runtime/expert_helper_roles.cpp
     impl/runtime/expert_helper_upload.cpp
     impl/runtime/expert_movement.cpp
     impl/runtime/expert_movement_cuda_hip.cpp)
   # Every includer of Program/Forward must see the same optional member layout.
   target_compile_definitions(ninfer_qwen3_8_flash_next PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
-  target_link_libraries(ninfer_qwen3_8_flash_next PRIVATE ninfer_flash_next_helper_hip)
+  target_link_libraries(ninfer_qwen3_8_flash_next PRIVATE ninfer_flash_next_helper_hip
+    ninfer_target_startup)
 endif()
 
 target_sources(ninfer_engine PRIVATE

@@ -429,6 +429,9 @@ Options parse(std::span<char*> args) {
         } else if (flag == "--expert-route-profile") {
             options.expert_route_profile = std::filesystem::path(value());
         } else if (flag == "--expert-helper-pci") {
+            if (options.expert_helper_pci) {
+                throw std::invalid_argument("--expert-helper-pci is accepted once by this tool");
+            }
             options.expert_helper_pci = ninfer::normalize_helper_pci(value());
         } else if (flag == "--profile-decode") {
             options.profile_decode = true;
@@ -529,8 +532,8 @@ Options parse(std::span<char*> args) {
         options.out.empty()) {
         throw std::invalid_argument("--artifact, --ngram-table, --tokens and --out are required");
     }
-    ninfer::targets::validate_expert_helper_option(
-        options.expert_helper_pcis(), ninfer::ExpertHelperRoles::Auto, "qwen3.8-flash-next");
+    static_cast<void>(ninfer::targets::validate_expert_helper_option(
+        options.expert_helper_pcis(), std::nullopt, "qwen3.8-flash-next"));
     if (options.expert_helper_pci &&
         (!options.calib_counts.empty() || options.trace_mode || options.lanes_trace_mode)) {
         throw std::invalid_argument(

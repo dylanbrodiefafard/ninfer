@@ -55,9 +55,8 @@ int main() {
                                   std::vector<std::string>{"0000:13:00.0", "0000:2a:00.0"} &&
                               two.expert_helper_roles == ninfer::ExpertHelperRoles::Ordered,
                           "CLI lost the order of two helpers or their role rule");
-        failures += check(parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_roles ==
-                              ninfer::ExpertHelperRoles::Auto,
-                          "CLI role rule does not default to auto");
+        failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_roles,
+                          "CLI set a role rule by default");
     }
     for (const auto& tail :
          {std::vector<std::string>{"--expert-helper-pci", "0000:13:00.0", "--expert-helper-pci",

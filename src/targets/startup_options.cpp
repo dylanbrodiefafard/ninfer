@@ -33,7 +33,8 @@ std::int64_t resolve_kv_idle_headroom(std::optional<std::uint32_t> headroom,
     return headroom.value_or(kDefaultKvIdleHeadroomTokens);
 }
 
-void validate_expert_helper_build(std::span<const std::string> pcis, ExpertHelperRoles roles) {
+void validate_expert_helper_build(std::span<const std::string> pcis,
+                                  std::optional<ExpertHelperRoles> roles) {
     if (pcis.size() > kMaxExpertHelpers) {
         throw std::invalid_argument("--expert-helper-pci is accepted at most twice");
     }
@@ -47,7 +48,7 @@ void validate_expert_helper_build(std::span<const std::string> pcis, ExpertHelpe
             }
         }
     }
-    if (roles == ExpertHelperRoles::Ordered && pcis.size() != kMaxExpertHelpers) {
+    if (roles && pcis.size() != kMaxExpertHelpers) {
         throw std::invalid_argument(
             "--expert-helper-roles needs two --expert-helper-pci addresses");
     }
@@ -58,14 +59,21 @@ void validate_expert_helper_build(std::span<const std::string> pcis, ExpertHelpe
 #endif
 }
 
-void validate_expert_helper_option(std::span<const std::string> pcis, ExpertHelperRoles roles,
-                                   std::string_view model_id) {
-    if (pcis.empty() && roles == ExpertHelperRoles::Auto) { return; }
+std::optional<ExpertHelperRoleAssignment>
+validate_expert_helper_option(std::span<const std::string> pcis,
+                              std::optional<ExpertHelperRoles> roles, std::string_view model_id) {
+    if (pcis.empty() && !roles) { return std::nullopt; }
     if (model_id != "qwen3.8-flash-next") {
         throw std::invalid_argument("--expert-helper-pci and --expert-helper-roles apply only to "
                                     "qwen3.8-flash-next, not '" +
                                     std::string(model_id) + "'");
     }
     validate_expert_helper_build(pcis, roles);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pcis.size() == kMaxExpertHelpers) {
+        return resolve_expert_helper_roles("/sys", pcis, roles.value_or(ExpertHelperRoles::Auto));
+    }
+#endif
+    return std::nullopt;
 }
 } // namespace ninfer::targets
