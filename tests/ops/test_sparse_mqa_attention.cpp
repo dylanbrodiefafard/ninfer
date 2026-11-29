@@ -50,8 +50,9 @@ struct Scenario {
     int ratio    = 2; // 0: no selection
     bool yarn    = true;
     bool staged  = false;
-    int stage_at = 0; // staging start position (staged only)
-    int lanes    = 0; // ring lanes; 0: one more than the largest column lane
+    int stage_at = 0;     // staging start position (staged only)
+    int lanes    = 0;     // ring lanes; 0: one more than the largest column lane
+    int selected = kTopK; // selection entries per column
     std::vector<Column> columns;
 };
 
@@ -65,7 +66,7 @@ struct State {
     int logical_pages = 0;
     std::vector<int> tables;
     std::vector<std::uint8_t> main;
-    std::vector<int> topk; // [T][512]
+    std::vector<int> topk; // [T][selected]
 };
 
 const std::uint8_t* window_row(const Scenario& sc, const State& st, int lane, int key) {
@@ -122,20 +123,20 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
         for (std::size_t r = 0; r < static_cast<std::size_t>(st.pages) * st.rows_per_page; ++r) {
             ref::encode_main_row(rows.data() + r * kDim, st.main.data() + r * 288);
         }
-        st.topk.assign(static_cast<std::size_t>(t) * kTopK, -1);
+        st.topk.assign(static_cast<std::size_t>(t) * sc.selected, -1);
         for (int c = 0; c < t; ++c) {
             const int visible = std::max(sc.columns[c].position + 1, 0) / sc.ratio;
             std::vector<int> rows_of(static_cast<std::size_t>(visible));
             std::iota(rows_of.begin(), rows_of.end(), 0);
             std::shuffle(rows_of.begin(), rows_of.end(), rng);
-            const int take = std::min(visible, kTopK - 8);
+            const int take = std::min(visible, sc.selected - 8);
             for (int j = 0; j < take; ++j) {
-                st.topk[static_cast<std::size_t>(c) * kTopK + j] =
+                st.topk[static_cast<std::size_t>(c) * sc.selected + j] =
                     rows_of[static_cast<std::size_t>(j)];
             }
             // Entries the Op must skip: rows not yet visible.
-            st.topk[static_cast<std::size_t>(c) * kTopK + kTopK - 3] = visible;
-            st.topk[static_cast<std::size_t>(c) * kTopK + kTopK - 2] = visible + 1000;
+            st.topk[static_cast<std::size_t>(c) * sc.selected + sc.selected - 3] = visible;
+            st.topk[static_cast<std::size_t>(c) * sc.selected + sc.selected - 2] = visible + 1000;
         }
     }
 
@@ -158,8 +159,8 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
         }
         if (sc.ratio > 0) {
             const int visible = (col.position + 1) / sc.ratio;
-            for (int j = 0; j < kTopK; ++j) {
-                const int row = st.topk[static_cast<std::size_t>(c) * kTopK + j];
+            for (int j = 0; j < sc.selected; ++j) {
+                const int row = st.topk[static_cast<std::size_t>(c) * sc.selected + j];
                 if (row < 0 || row >= visible) { continue; }
                 const int page = st.tables[static_cast<std::size_t>(col.lane) * st.logical_pages +
                                            row / st.rows_per_page];
@@ -230,7 +231,7 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
                      Tensor(d_index.p, DType::U8, {64, st.rows_per_page, st.pages}),
                      Tensor(d_index_scales.p, DType::U8, {4, st.rows_per_page, st.pages}),
                      Tensor(d_tables.p, DType::I32, {st.logical_pages, st.lanes})};
-        selection = {&state, Tensor(d_topk.p, DType::I32, {kTopK, t})};
+        selection = {&state, Tensor(d_topk.p, DType::I32, {sc.selected, t})};
     }
     Tensor q_t(d_q.p, DType::BF16, {kDim, kHeads, t});
     Tensor pos_t(d_pos.p, DType::I32, {t});
@@ -241,13 +242,15 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
     const ops::SwaStaging* staging_ptr           = sc.staged ? &staging : nullptr;
     const ops::SparseMqaSelection* selection_ptr = sc.ratio > 0 ? &selection : nullptr;
 
+    WorkspaceArena workspace(std::max<std::size_t>(
+        ops::sparse_mqa_attention_workspace_bytes(t, sc.ratio > 0 ? sc.selected : 0), 256));
     const std::size_t outputs = static_cast<std::size_t>(t) * kHeads * kDim;
     int failures              = 0;
     if (!quantized) {
         GuardedDeviceBuffer out(outputs * 2);
         Tensor out_t(out.data(), DType::BF16, {kDim, kHeads, t});
         ops::sparse_mqa_attention(q_t, pos_t, lanes_t, ring, staging_ptr, selection_ptr, sinks_t,
-                                  rope, out_t, nullptr);
+                                  rope, out_t, workspace, nullptr);
         cuda_synchronize();
         const std::vector<double> got = from_device_bf16(out.data(), outputs);
         failures += verify_reduction(label + " BF16", got, expected, kBf16Criterion);
@@ -259,7 +262,7 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
         ops::I8G32Activation out{Tensor(codes.data(), DType::I8, {32, t, kGroups}),
                                  Tensor(params.data(), DType::FP32, {2, t, kGroups})};
         ops::sparse_mqa_attention(q_t, pos_t, lanes_t, ring, staging_ptr, selection_ptr, sinks_t,
-                                  rope, out, nullptr);
+                                  rope, out, workspace, nullptr);
         cuda_synchronize();
         std::vector<std::int8_t> got_codes(static_cast<std::size_t>(t) * kGroups * 32);
         codes.copy_to_host(got_codes.data(), got_codes.size());
@@ -315,6 +318,14 @@ int main(int argc, char** argv) {
         decode.columns = {{0, 2000}, {1, 50}, {2, 9000}, {0, -1}, {1, 3}, {7, 100}};
         failures += run_scenario(decode, false, 11U, "sparse_mqa_attention decode r2");
         failures += run_scenario(decode, true, 12U, "sparse_mqa_attention decode r2 I8G32");
+        // T = 1 and 4 (the widest splits) and a selection whose slots end in a partial chunk.
+        Scenario single;
+        single.columns  = {{0, 30000}};
+        single.selected = 300;
+        failures += run_scenario(single, true, 21U, "sparse_mqa_attention T=1 n=300 I8G32");
+        Scenario four;
+        four.columns = {{0, 6000}, {0, 6001}, {1, 200}, {1, 201}};
+        failures += run_scenario(four, false, 22U, "sparse_mqa_attention T=4");
         if (!sanitizer) {
             Scenario ratio1 = decode;
             ratio1.ratio    = 1;
@@ -325,11 +336,11 @@ int main(int argc, char** argv) {
             window_only.columns = {{0, 0}, {1, 126}, {1, 127}, {0, 40000}};
             failures += run_scenario(window_only, false, 14U, "sparse_mqa_attention window only");
         }
-        // Verify-like block of one lane past the split band (T = 70).
+        // Verify-like block of one lane wide enough for one CTA per head group (T = 70).
         Scenario verify;
         for (int j = 0; j < 70; ++j) { verify.columns.push_back({1, 3000 + j}); }
         failures += run_scenario(verify, true, 15U, "sparse_mqa_attention T=70 I8G32");
-        // Prefill chunk with staged window rows, in both bands.
+        // Prefill chunks with staged window rows, with and without splits.
         for (const int width : {10, 96}) {
             Scenario prefill;
             prefill.staged   = true;

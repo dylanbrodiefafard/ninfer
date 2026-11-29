@@ -4,6 +4,7 @@
 #include "ops/common/i8g32_activation_check.h"
 #include "ops/launcher/sparse_mqa.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -200,10 +201,18 @@ void kv_compress_commit(const Tensor& kv, const Tensor& score, const Tensor& pos
     detail::kv_compress_commit_launch(kv, score, positions, lanes, columns, pending, stream);
 }
 
+std::size_t index_select_workspace_bytes(std::int32_t columns, const CompressedKvState& state,
+                                         IndexSelectMode mode) {
+    constexpr const char* kOp = "index_select_workspace_bytes";
+    if (columns <= 0 || columns > kMaxColumns) { fail(kOp, "column count out of range"); }
+    require_compressed(state, kOp);
+    return detail::index_select_plan(columns, state, mode).workspace_bytes();
+}
+
 void index_select(const Tensor& index_query, const Tensor& head_weights, const Tensor& positions,
                   const Tensor& lanes, const CompressedKvState& state, TailRope rope,
                   IndexSelectMode mode, const Tensor& pool_in, Tensor& topk, Tensor& pool_out,
-                  cudaStream_t stream) {
+                  WorkspaceArena& workspace, cudaStream_t stream) {
     constexpr const char* kOp = "index_select";
     const std::int32_t t      = require_columns(positions, kOp);
     require_dense(lanes, DType::I32, t, 1, 1, kOp, "lanes");
@@ -221,8 +230,18 @@ void index_select(const Tensor& index_query, const Tensor& head_weights, const T
     } else if (pool_out.data != nullptr) {
         fail(kOp, "pool_out must be empty unless FullWithPool");
     }
+    const detail::IndexSelectPlan plan = detail::index_select_plan(t, state, mode);
+    auto scope                         = workspace.scope();
+    detail::IndexSelectWorkspace scratch{};
+    const auto take = [&](std::size_t bytes) {
+        return bytes != 0 ? workspace.alloc_bytes(bytes, 256).data : nullptr;
+    };
+    scratch.keys      = static_cast<std::uint32_t*>(take(plan.keys_bytes));
+    scratch.rows      = static_cast<std::int32_t*>(take(plan.rows_bytes));
+    scratch.counts    = static_cast<std::int32_t*>(take(plan.counts_bytes));
+    scratch.unit_keys = static_cast<std::uint32_t*>(take(plan.unit_keys_bytes));
     detail::index_select_launch(index_query, head_weights, positions, lanes, state, rope, mode,
-                                pool_in, topk, pool_out, stream);
+                                pool_in, topk, pool_out, plan, scratch, stream);
 }
 
 namespace {
@@ -251,30 +270,55 @@ void validate_attention(const Tensor& q, const Tensor& lanes, const SwaRing& rin
 
 } // namespace
 
-void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor& lanes,
-                          const SwaRing& ring, const SwaStaging* staging,
-                          const SparseMqaSelection* selection, const Tensor& sinks, TailRope rope,
-                          Tensor& out, cudaStream_t stream) {
-    constexpr const char* kOp = "sparse_mqa_attention";
-    const std::int32_t t      = require_columns(positions, kOp);
-    validate_attention(q, lanes, ring, staging, selection, sinks, t, kOp);
-    require_dense(out, DType::BF16, kSparseMqaHeadDim, kSparseMqaHeads, t, kOp, "out");
-    detail::sparse_mqa_attention_launch(q, positions, lanes, ring, staging, selection, sinks, rope,
-                                        &out, nullptr, stream);
+namespace {
+
+// The merge partials of a split call, from `workspace` (null when the call does not split).
+float* attention_partials(const Tensor& positions, const SparseMqaSelection* selection,
+                          WorkspaceArena& workspace) {
+    const std::size_t bytes = detail::attention_workspace_bytes(
+        positions.ne[0], selection != nullptr ? selection->topk.ne[0] : 0);
+    return bytes != 0 ? static_cast<float*>(workspace.alloc_bytes(bytes, 256).data) : nullptr;
+}
+
+} // namespace
+
+std::size_t sparse_mqa_attention_workspace_bytes(std::int32_t columns, std::int32_t selected) {
+    constexpr const char* kOp = "sparse_mqa_attention_workspace_bytes";
+    if (columns <= 0 || columns > kMaxColumns) { fail(kOp, "column count out of range"); }
+    if (selected < 0 || selected > kIndexTopK) { fail(kOp, "selected must lie in [0, 512]"); }
+    const std::size_t bytes = detail::attention_workspace_bytes(columns, selected);
+    // The slack covers an unaligned arena top.
+    return bytes != 0 ? bytes + 256 : 0;
 }
 
 void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor& lanes,
                           const SwaRing& ring, const SwaStaging* staging,
                           const SparseMqaSelection* selection, const Tensor& sinks, TailRope rope,
-                          I8G32Activation& out, cudaStream_t stream) {
+                          Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
+    constexpr const char* kOp = "sparse_mqa_attention";
+    const std::int32_t t      = require_columns(positions, kOp);
+    validate_attention(q, lanes, ring, staging, selection, sinks, t, kOp);
+    require_dense(out, DType::BF16, kSparseMqaHeadDim, kSparseMqaHeads, t, kOp, "out");
+    auto scope = workspace.scope();
+    detail::sparse_mqa_attention_launch(
+        q, positions, lanes, ring, staging, selection, sinks, rope, &out, nullptr,
+        attention_partials(positions, selection, workspace), stream);
+}
+
+void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor& lanes,
+                          const SwaRing& ring, const SwaStaging* staging,
+                          const SparseMqaSelection* selection, const Tensor& sinks, TailRope rope,
+                          I8G32Activation& out, WorkspaceArena& workspace, cudaStream_t stream) {
     constexpr const char* kOp = "sparse_mqa_attention";
     const std::int32_t t      = require_columns(positions, kOp);
     validate_attention(q, lanes, ring, staging, selection, sinks, t, kOp);
     if (detail::validate_i8g32_activation(out, kSparseMqaHeads * kSparseMqaHeadDim, kOp) != t) {
         fail(kOp, "out must have T columns");
     }
-    detail::sparse_mqa_attention_launch(q, positions, lanes, ring, staging, selection, sinks, rope,
-                                        nullptr, &out, stream);
+    auto scope = workspace.scope();
+    detail::sparse_mqa_attention_launch(
+        q, positions, lanes, ring, staging, selection, sinks, rope, nullptr, &out,
+        attention_partials(positions, selection, workspace), stream);
 }
 
 } // namespace ninfer::ops

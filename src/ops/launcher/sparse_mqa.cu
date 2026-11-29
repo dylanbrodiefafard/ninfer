@@ -1,7 +1,7 @@
 #include "ops/launcher/sparse_mqa.h"
 
 #include "core/device.h"
-#include "ops/common/cluster_launch.cuh"
+#include "core/pdl.cuh"
 #include "ops/common/math.h"
 #include "ops/common/tail_rope.cuh"
 #include "ops/kernel/index_select.cuh"
@@ -10,6 +10,7 @@
 #include "ops/kernel/sparse_mqa_state.cuh"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -18,14 +19,48 @@ namespace {
 constexpr int kEncodeThreads  = 256;
 constexpr int kEncodeGridCap  = 4096;
 constexpr int kRowWarpsPerCta = 8;
-// Columns up to this count split each column's keys over a cluster of CTAs.
-constexpr int kAttentionSplitColumns = 64;
-constexpr int kAttentionSplits       = 8;
+// Attention CTAs a decode-width call aims for: one per SM (a CTA's registers, 160 per thread,
+// leave room for one per SM).
+constexpr int kAttentionCtaTarget = 170;
 
 template <class Kernel>
 void allow_dynamic_smem(Kernel kernel, std::size_t bytes) {
     CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(bytes)));
+}
+
+template <bool QuantizedOut>
+void configure_attention() {
+    static const bool configured = [] {
+        constexpr auto kernel = sparse_mqa_attention_kernel<QuantizedOut>;
+        allow_dynamic_smem(kernel, kAttnSmemBytes);
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        return true;
+    }();
+    (void)configured;
+}
+
+// Launches the attention kernel as a programmatic dependent with clusters of args.splits CTAs
+// along x (more than 8 is a non-portable cluster size).
+template <bool QuantizedOut>
+void launch_attention(const SparseMqaArgs& args, cudaStream_t stream) {
+    configure_attention<QuantizedOut>();
+    cudaLaunchAttribute attributes[2]{};
+    attributes[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attributes[0].val.programmaticStreamSerializationAllowed = 1;
+    attributes[1].id                                         = cudaLaunchAttributeClusterDimension;
+    attributes[1].val.clusterDim.x                           = static_cast<unsigned>(args.splits);
+    attributes[1].val.clusterDim.y                           = 1;
+    attributes[1].val.clusterDim.z                           = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim          = dim3(static_cast<unsigned>(args.columns) * kAttnHeadGroups *
+                                   static_cast<unsigned>(args.splits));
+    config.blockDim         = dim3(kAttnThreads);
+    config.dynamicSmemBytes = kAttnSmemBytes;
+    config.stream           = stream;
+    config.attrs            = attributes;
+    config.numAttrs         = args.splits > 1 ? 2 : 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&config, sparse_mqa_attention_kernel<QuantizedOut>, args));
 }
 
 const std::uint8_t* bytes_of(const Tensor& t) { return static_cast<const std::uint8_t*>(t.data); }
@@ -149,54 +184,133 @@ void kv_compress_commit_launch(const Tensor& kv, const Tensor& score, const Tens
 
 namespace {
 
+// Slice CTAs a decode-width call aims for: one per SM of the 170 with a little slack (a slice CTA
+// holds most of an SM's shared memory).
+constexpr std::int64_t kIndexTargetCtas = 160;
+// Slice-columns per launch; wider calls run several launches so the workspace stays bounded.
+constexpr std::int64_t kIndexLaunchSlices  = 4096;
+constexpr std::size_t kIndexWorkspaceAlign = 256;
+
+std::size_t align_up(std::size_t bytes) {
+    return (bytes + kIndexWorkspaceAlign - 1) / kIndexWorkspaceAlign * kIndexWorkspaceAlign;
+}
+
 template <IndexSelectMode Mode>
-void launch_index_select(const IndexSelectArgs& args, std::int32_t columns, cudaStream_t stream) {
-    constexpr std::size_t kSmem  = sizeof(IndexSelectSmem);
-    static const bool configured = [] {
-        allow_dynamic_smem(index_select_kernel<Mode>, kSmem);
+void launch_index_select_group(const IndexSelectArgs& args, std::int32_t columns,
+                               cudaStream_t stream) {
+    constexpr std::size_t kSliceSmem = sizeof(IndexSliceSmem);
+    constexpr std::size_t kMergeSmem = sizeof(IndexMergeSmem);
+    static const bool configured     = [] {
+        allow_dynamic_smem(index_slice_kernel<Mode, true>, kSliceSmem);
+        allow_dynamic_smem(index_slice_kernel<Mode, false>, kSliceSmem);
+        allow_dynamic_smem(index_merge_kernel<Mode>, kMergeSmem);
         return true;
     }();
     (void)configured;
-    launch_cluster(index_select_kernel<Mode>, dim3(static_cast<unsigned>(columns) * kIndexCtas),
-                   dim3(kIndexThreads), kSmem, kIndexCtas, stream, args);
+    const dim3 slice_grid(static_cast<unsigned>(columns) * static_cast<unsigned>(args.slices));
+    if (args.slices == 1) {
+        CUDA_CHECK(pdl::launch_dependent(
+            pdl::LaunchConfig{slice_grid, dim3(kIndexSliceThreads), kSliceSmem, stream},
+            index_slice_kernel<Mode, true>, args));
+        return;
+    }
+    CUDA_CHECK(pdl::launch_dependent(
+        pdl::LaunchConfig{slice_grid, dim3(kIndexSliceThreads), kSliceSmem, stream},
+        index_slice_kernel<Mode, false>, args));
+    const dim3 merge_grid(static_cast<unsigned>(columns),
+                          Mode == IndexSelectMode::FullWithPool ? 2U : 1U);
+    CUDA_CHECK(pdl::launch_dependent(
+        pdl::LaunchConfig{merge_grid, dim3(kIndexMergeThreads), kMergeSmem, stream},
+        index_merge_kernel<Mode>, args));
 }
 
 } // namespace
+
+IndexSelectPlan index_select_plan(std::int32_t columns, const CompressedKvState& state,
+                                  IndexSelectMode mode) {
+    const std::int64_t capacity_rows =
+        static_cast<std::int64_t>(state.block_tables.ne[0]) * (kCompressedPageTokens / state.ratio);
+    const std::int64_t capacity_units = mode == IndexSelectMode::PoolMasked
+                                            ? kCandidateBlocks
+                                            : div_up<std::int64_t>(capacity_rows, 8);
+    const std::int64_t fit =
+        std::max<std::int64_t>(div_up<std::int64_t>(capacity_units, kIndexSliceUnits), 1);
+    const std::int64_t useful =
+        std::max<std::int64_t>(div_up<std::int64_t>(capacity_units, kIndexSliceMinUnits), 1);
+    const std::int64_t target = div_up<std::int64_t>(kIndexTargetCtas, columns);
+    const std::int64_t slices = std::max(fit, std::min(target, useful));
+    IndexSelectPlan plan;
+    plan.slices        = static_cast<std::int32_t>(slices);
+    plan.group_columns = slices == 1 ? columns
+                                     : static_cast<std::int32_t>(std::clamp<std::int64_t>(
+                                           kIndexLaunchSlices / slices, 1, columns));
+    if (slices > 1) {
+        const auto group = static_cast<std::size_t>(plan.group_columns);
+        const auto slots = group * static_cast<std::size_t>(slices) * kIndexTopK;
+        plan.keys_bytes  = align_up(slots * sizeof(std::uint32_t));
+        plan.rows_bytes  = align_up(slots * sizeof(std::int32_t));
+        plan.counts_bytes =
+            align_up(group * static_cast<std::size_t>(slices) * sizeof(std::int32_t));
+        if (mode == IndexSelectMode::FullWithPool) {
+            plan.unit_keys_bytes = align_up(group * static_cast<std::size_t>(slices) *
+                                            kIndexSliceUnits * sizeof(std::uint32_t));
+        }
+    }
+    return plan;
+}
 
 void index_select_launch(const Tensor& index_query, const Tensor& head_weights,
                          const Tensor& positions, const Tensor& lanes,
                          const CompressedKvState& state, TailRope rope, IndexSelectMode mode,
                          const Tensor& pool_in, Tensor& topk, Tensor& pool_out,
+                         const IndexSelectPlan& plan, const IndexSelectWorkspace& workspace,
                          cudaStream_t stream) {
-    IndexSelectArgs args{};
-    args.query                 = static_cast<const float*>(index_query.data);
-    args.head_weights          = static_cast<const float*>(head_weights.data);
-    args.positions             = static_cast<const std::int32_t*>(positions.data);
-    args.lanes                 = static_cast<const std::int32_t*>(lanes.data);
-    args.codes                 = bytes_of(state.index_codes);
-    args.scales                = bytes_of(state.index_scales);
-    args.codes_page_stride     = state.index_codes.nb[2];
-    args.scales_page_stride    = state.index_scales.nb[2];
-    args.tables                = static_cast<const std::int32_t*>(state.block_tables.data);
-    args.logical_pages         = state.block_tables.ne[0];
-    args.physical_pages        = state.index_codes.ne[2];
-    args.table_lanes           = state.block_tables.ne[1];
-    args.ratio                 = state.ratio;
-    args.freqs                 = tail_rope_freqs(rope);
-    args.pool_in               = static_cast<const std::int32_t*>(pool_in.data);
-    args.topk                  = static_cast<std::int32_t*>(topk.data);
-    args.pool_out              = static_cast<std::int32_t*>(pool_out.data);
+    IndexSelectArgs base{};
+    base.codes                 = bytes_of(state.index_codes);
+    base.scales                = bytes_of(state.index_scales);
+    base.codes_page_stride     = state.index_codes.nb[2];
+    base.scales_page_stride    = state.index_scales.nb[2];
+    base.tables                = static_cast<const std::int32_t*>(state.block_tables.data);
+    base.logical_pages         = state.block_tables.ne[0];
+    base.physical_pages        = state.index_codes.ne[2];
+    base.table_lanes           = state.block_tables.ne[1];
+    base.ratio                 = state.ratio;
+    base.freqs                 = tail_rope_freqs(rope);
+    base.slices                = plan.slices;
+    base.candidate_keys        = workspace.keys;
+    base.candidate_rows        = workspace.rows;
+    base.candidate_counts      = workspace.counts;
+    base.unit_keys             = workspace.unit_keys;
+    const auto* query          = static_cast<const float*>(index_query.data);
+    const auto* weights        = static_cast<const float*>(head_weights.data);
+    const auto* position       = static_cast<const std::int32_t*>(positions.data);
+    const auto* lane           = static_cast<const std::int32_t*>(lanes.data);
+    const auto* pool           = static_cast<const std::int32_t*>(pool_in.data);
+    auto* selected             = static_cast<std::int32_t*>(topk.data);
+    auto* blocks               = static_cast<std::int32_t*>(pool_out.data);
     const std::int32_t columns = positions.ne[0];
-    switch (mode) {
-    case IndexSelectMode::Full:
-        launch_index_select<IndexSelectMode::Full>(args, columns, stream);
-        break;
-    case IndexSelectMode::FullWithPool:
-        launch_index_select<IndexSelectMode::FullWithPool>(args, columns, stream);
-        break;
-    case IndexSelectMode::PoolMasked:
-        launch_index_select<IndexSelectMode::PoolMasked>(args, columns, stream);
-        break;
+    for (std::int32_t first = 0; first < columns; first += plan.group_columns) {
+        const std::int32_t count = std::min(plan.group_columns, columns - first);
+        const auto offset        = static_cast<std::int64_t>(first);
+        IndexSelectArgs args     = base;
+        args.query               = query + offset * kIndexHeads * kIndexKeyDim;
+        args.head_weights        = weights + offset * kIndexHeads;
+        args.positions           = position + offset;
+        args.lanes               = lane + offset;
+        args.pool_in             = pool != nullptr ? pool + offset * kCandidateBlocks : nullptr;
+        args.topk                = selected + offset * kIndexTopK;
+        args.pool_out            = blocks != nullptr ? blocks + offset * kCandidateBlocks : nullptr;
+        switch (mode) {
+        case IndexSelectMode::Full:
+            launch_index_select_group<IndexSelectMode::Full>(args, count, stream);
+            break;
+        case IndexSelectMode::FullWithPool:
+            launch_index_select_group<IndexSelectMode::FullWithPool>(args, count, stream);
+            break;
+        case IndexSelectMode::PoolMasked:
+            launch_index_select_group<IndexSelectMode::PoolMasked>(args, count, stream);
+            break;
+        }
     }
 }
 
@@ -204,7 +318,7 @@ void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions, const
                                  const SwaRing& ring, const SwaStaging* staging,
                                  const SparseMqaSelection* selection, const Tensor& sinks,
                                  TailRope rope, Tensor* out_bf16, I8G32Activation* out_i8g32,
-                                 cudaStream_t stream) {
+                                 float* partials, cudaStream_t stream) {
     SparseMqaArgs args{};
     args.q                = static_cast<const __nv_bfloat16*>(q.data);
     args.positions        = static_cast<const std::int32_t*>(positions.data);
@@ -241,26 +355,51 @@ void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions, const
     } else {
         args.out_bf16 = static_cast<__nv_bfloat16*>(out_bf16->data);
     }
-    const std::int32_t columns = args.columns;
-    const bool split           = columns <= kAttentionSplitColumns;
-    const int splits           = split ? kAttentionSplits : 1;
-    const dim3 grid(static_cast<unsigned>(columns) * kAttnHeadGroups *
-                    static_cast<unsigned>(splits));
-    const dim3 block(kAttnThreads);
-    const bool quantized = out_i8g32 != nullptr;
-    if (split && quantized) {
-        launch_cluster(sparse_mqa_attention_kernel<kAttentionSplits, true>, grid, block,
-                       kAttnSmemBytes, kAttentionSplits, stream, args);
-    } else if (split) {
-        launch_cluster(sparse_mqa_attention_kernel<kAttentionSplits, false>, grid, block,
-                       kAttnSmemBytes, kAttentionSplits, stream, args);
-    } else if (quantized) {
-        launch_cluster(sparse_mqa_attention_kernel<1, true>, grid, block, kAttnSmemBytes, 1, stream,
-                       args);
+    args.splits   = attention_splits(args.columns, args.selected);
+    args.partials = partials;
+    if (out_i8g32 != nullptr) {
+        launch_attention<true>(args, stream);
     } else {
-        launch_cluster(sparse_mqa_attention_kernel<1, false>, grid, block, kAttnSmemBytes, 1,
-                       stream, args);
+        launch_attention<false>(args, stream);
     }
+}
+
+int attention_splits(std::int32_t columns, std::int32_t selected) {
+    // resident[s]: clusters of s CTAs the device runs at once (both instantiations share their
+    // launch shape and resources).
+    static const std::array<int, kAttnMaxSplits + 1> resident = [] {
+        configure_attention<true>();
+        std::array<int, kAttnMaxSplits + 1> counts{};
+        for (int splits = 1; splits <= kAttnMaxSplits; ++splits) {
+            cudaLaunchAttribute cluster{};
+            cluster.id               = cudaLaunchAttributeClusterDimension;
+            cluster.val.clusterDim.x = static_cast<unsigned>(splits);
+            cluster.val.clusterDim.y = 1;
+            cluster.val.clusterDim.z = 1;
+            cudaLaunchConfig_t config{};
+            config.gridDim          = dim3(static_cast<unsigned>(splits));
+            config.blockDim         = dim3(kAttnThreads);
+            config.dynamicSmemBytes = kAttnSmemBytes;
+            config.attrs            = &cluster;
+            config.numAttrs         = 1;
+            CUDA_CHECK(cudaOccupancyMaxActiveClusters(&counts[static_cast<std::size_t>(splits)],
+                                                      sparse_mqa_attention_kernel<true>, &config));
+        }
+        return counts;
+    }();
+    const std::int64_t groups = static_cast<std::int64_t>(columns) * kAttnHeadGroups;
+    const int chunks          = div_up(kSparseMqaWindow + selected, kAttnChunk);
+    int splits = static_cast<int>(std::clamp<std::int64_t>(kAttentionCtaTarget / groups, 1,
+                                                           std::min(chunks, kAttnMaxSplits)));
+    while (splits > 1 && groups > resident[static_cast<std::size_t>(splits)]) { --splits; }
+    return splits;
+}
+
+std::size_t attention_workspace_bytes(std::int32_t columns, std::int32_t selected) {
+    const int splits = attention_splits(columns, selected);
+    if (splits == 1) { return 0; }
+    return static_cast<std::size_t>(columns) * kAttnHeadGroups * static_cast<std::size_t>(splits) *
+           kAttnPartialFloats * sizeof(float);
 }
 
 } // namespace ninfer::ops::detail
