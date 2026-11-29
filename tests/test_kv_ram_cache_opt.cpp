@@ -4,6 +4,7 @@
 #include "core/paged_kv_cache.h"
 #include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+#include "throughput_floor.h"
 
 #include <cuda_runtime.h>
 
@@ -234,9 +235,8 @@ int main() {
     std::cerr << "kv_ram_opt pages=" << kPages << " image_bytes=" << image_bytes
               << " fragmented=" << fragmented << " pack_unpack=" << pack_gbs
               << " GB/s memcpy=" << memcpy_gbs << " GB/s\n";
-    if (pack_gbs < kMinFractionOfPinnedMemcpy * memcpy_gbs) {
-        std::cerr << "paged KV host pack/unpack is below " << kMinFractionOfPinnedMemcpy
-                  << " of pinned memcpy (" << pack_gbs << " vs " << memcpy_gbs << " GB/s)\n";
+    if (!ninfer::test::throughput_floor_met("fragmented paged KV host pack/unpack", pack_gbs,
+                                            kMinFractionOfPinnedMemcpy * memcpy_gbs)) {
         return 1;
     }
 
@@ -256,8 +256,9 @@ int main() {
     CUDA_CHECK(cudaEventSynchronize(stop));
     const double contig_gbs = gbs(image_bytes, elapsed_ms(start, stop) / kIters, 2);
     std::cerr << "kv_ram_opt contiguous_pack_unpack=" << contig_gbs << " GB/s\n";
-    if (contig_gbs < kMinFractionOfPinnedMemcpy * memcpy_gbs) {
-        return fail("contiguous PageMajor pack/unpack fell below pinned memcpy floor");
+    if (!ninfer::test::throughput_floor_met("contiguous PageMajor pack/unpack", contig_gbs,
+                                            kMinFractionOfPinnedMemcpy * memcpy_gbs)) {
+        return 1;
     }
 
     const auto prompt = text_prompt({1, 2, 3, 4});
@@ -287,9 +288,8 @@ int main() {
     const double restore_ms  = elapsed_ms(start, stop);
     const double restore_gbs = gbs(image_bytes, restore_ms, 1);
     std::cerr << "kv_ram_opt restore=" << restore_gbs << " GB/s (" << restore_ms << " ms)\n";
-    if (restore_gbs < kMinFractionOfPinnedMemcpy * memcpy_gbs / 2.0) {
-        std::cerr << "RAM restore is far below pinned memcpy (" << restore_gbs << " vs "
-                  << memcpy_gbs << " GB/s)\n";
+    if (!ninfer::test::throughput_floor_met("RAM restore", restore_gbs,
+                                            kMinFractionOfPinnedMemcpy * memcpy_gbs / 2.0)) {
         return 1;
     }
     if (expect_logical_pages(pool, dest, 23) != 0) {
