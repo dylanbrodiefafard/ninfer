@@ -1,7 +1,7 @@
 #pragma once
 
-// Host driver of the IQ expert prototype benches, shared by the sm_120a (CUDA) and gfx1201 (HIP)
-// executables. A Backend supplies device memory and the two kernel launches:
+// Host driver of the sm_120a (CUDA) IQ expert prototype bench. A Backend supplies device memory
+// and the two kernel launches:
 //
 //   struct Backend {
 //       using Buffer = ...;                                  // owning device allocation

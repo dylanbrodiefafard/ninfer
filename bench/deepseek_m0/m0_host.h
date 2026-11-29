@@ -2,7 +2,7 @@
 
 // Host side of the M0.6 prototypes: synthetic GGUF codes, the record packer (m0_codecs.h layout),
 // the independent dequantize-then-dot reference with its acceptance criteria, and the CPU
-// emulation of the sm_120a and gfx1201 kernel decompositions.
+// emulation of the sm_120a kernel decomposition.
 //
 // The reference decodes the GGUF blocks with the ggml formulas (ggml-quants.c dequantize_row_*)
 // straight from the canonical tables in ops/kernel/iq_grids.h; it shares no code with the lane
@@ -173,10 +173,8 @@ Activations down_inputs(const GateUpOutputs& got, int tokens);
 // and an exact model of the matrix instruction, returning out[rho * 8 + t] (FP32 accumulation
 // in the kernel's order up to the K split).
 
-enum class Device { Sm120, Gfx1201 };
-
 template <class Codec>
-void emulate_tile(Device device, const std::uint8_t* tile_chunks, int kb, const Activations& a,
+void emulate_tile(const std::uint8_t* tile_chunks, int kb, const Activations& a,
                   const typename Codec::GridWord* grid, float (&out)[kTileRows * 8]);
 
 void emulate_q5k_tile(const std::uint8_t* matrix, int kb, int tile, const Activations& a,
@@ -185,11 +183,10 @@ void emulate_q5k_tile(const std::uint8_t* matrix, int kb, int tile, const Activa
 // Whole planes from emulated tiles; the gate|up epilogue (clamped SwiGLU, A8 quantizer) is the
 // kernels' shared math.
 template <class Codec>
-GateUpOutputs emulate_gate_up(Device device, const std::vector<std::uint8_t>& plane,
-                              const Activations& x);
+GateUpOutputs emulate_gate_up(const std::vector<std::uint8_t>& plane, const Activations& x);
 template <class Codec>
-std::vector<float> emulate_down(Device device, const std::vector<std::uint8_t>& plane,
-                                const Activations& h, const std::vector<float>& weights);
+std::vector<float> emulate_down(const std::vector<std::uint8_t>& plane, const Activations& h,
+                                const std::vector<float>& weights);
 
 // The gate|up epilogue of the kernels for token-major gate/up sums.
 void gate_up_epilogue(GateUpOutputs& out, int tokens);
