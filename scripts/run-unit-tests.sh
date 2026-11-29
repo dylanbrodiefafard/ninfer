@@ -99,7 +99,7 @@ weight_filenames() {
         qwen3_8_27b_nvfp4_dflash_nvfp4_codebook.ninfer
       ;;
     NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS)
-      printf '%s\n' qwen3.8-flash-next-f3-fp8-nvfp4.ninfer
+      printf '%s\n' qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer
       ;;
     NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
       printf '%s\n' ngram_table.int8.bin
@@ -113,7 +113,8 @@ weight_tests() {
       echo "27B real tests (ordinary and DFlash), including load-plan and serve-prepend"
       ;;
     NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS|NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE)
-      echo "ninfer_qwen3_8_flash_next_engine_real_test, program-parity"
+      echo "ninfer_qwen3_8_flash_next_engine_real_test, program-parity, helper (HIP builds);" \
+        "ninfer_artifact_direct_stream_real_test (weights only)"
       ;;
   esac
 }
