@@ -1,8 +1,11 @@
 #pragma once
 
+#include "text/byte_level_bpe.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -53,17 +56,6 @@ struct EncodedText {
     std::optional<std::uint32_t> prefix_tokens;
 };
 
-struct BpePairSlot {
-    std::uint64_t key = ~std::uint64_t{0};
-    int rank          = 0;
-    int result        = -1;
-};
-
-struct BpePairTable {
-    std::vector<BpePairSlot> slots;
-    std::size_t mask = 0;
-};
-
 struct AddedTrieNode {
     std::array<int, 256> next{};
     int token_index = -1;
@@ -109,11 +101,8 @@ private:
     std::vector<std::uint8_t> valid_token_ids_;
     std::vector<std::uint8_t> special_token_ids_;
     std::vector<std::uint8_t> added_token_ids_;
-    BpePairTable bpe_pair_table_;
-    std::vector<int> intern_emit_ids_;
-    std::vector<std::size_t> intern_emit_offsets_;
-    std::array<int, 256> byte_to_intern_id_{};
-    bool has_bpe_merges_ = true;
+    // Shared, immutable: copies of a Tokenizer encode with the same engine.
+    std::shared_ptr<const text::ByteLevelBpe> bpe_;
     std::vector<AddedToken> added_tokens_;
     std::vector<AddedTrieNode> added_trie_;
     std::array<std::uint8_t, 256> added_start_bytes_{};

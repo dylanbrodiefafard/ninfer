@@ -945,8 +945,8 @@ public:
                     bool completed = false;
                     while (close != std::string::npos) {
                         const auto end = close + kToolClose.size();
-                        if (auto call =
-                                grammar.decode_call(std::string_view(pending).substr(0, end))) {
+                        if (auto call = decode_tool_call(
+                                grammar, std::string_view(pending).substr(0, end))) {
                             calls.push_back(std::move(*call));
                             pending.erase(0, end);
                             completed = true;
@@ -1704,14 +1704,14 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                                              ? std::span<const std::uint8_t>(reasoning_closes)
                                              : std::span<const std::uint8_t>{});
     } else {
-        if (words.size() != tokens.size() * fi::TokenGrammarState::mask_words) {
+        if (words.size() != tokens.size() * fi::kTokenMaskWords) {
             throw std::invalid_argument("invalid replay token mask shape");
         }
         std::fill(words.begin(), words.end(), ~std::uint32_t{0});
         const auto token = static_cast<std::size_t>(impl_->reasoning_end_token);
         for (std::size_t node = 0; node < nodes.size(); ++node) {
             if (!nodes[node].decoder.in_reasoning && !allowed[node]) {
-                words[node * fi::TokenGrammarState::mask_words + token / 32] &=
+                words[node * fi::kTokenMaskWords + token / 32] &=
                     ~(std::uint32_t{1} << (token % 32));
             }
         }
@@ -1723,8 +1723,7 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
             state.reasoning_limit.used_tokens < state.reasoning_limit.budget_tokens) {
             continue;
         }
-        auto row = words.subspan(node * fi::TokenGrammarState::mask_words,
-                                 fi::TokenGrammarState::mask_words);
+        auto row = words.subspan(node * fi::kTokenMaskWords, fi::kTokenMaskWords);
         if ((row[close / 32] & (std::uint32_t{1} << (close % 32))) == 0) {
             throw RequestError(RequestErrorKind::InvalidOutputConstraint,
                                "reasoning-limit close conflicts with output grammar");

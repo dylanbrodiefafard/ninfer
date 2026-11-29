@@ -267,10 +267,17 @@ target_link_libraries(ninfer_ops PUBLIC ninfer_core PRIVATE ninfer_nvfp4_tma)
 
 # Product-independent text and media mechanisms.
 add_library(ninfer_text STATIC
+  text/byte_level_bpe.cpp
   text/json_input.cpp
   text/unicode.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c)
 ninfer_internal_includes(ninfer_text)
+
+# Target-neutral token grammars over a tokenizer vocabulary: schema admission, compilation and
+# packed-mask matching. CPU only.
+add_library(ninfer_runtime_grammar STATIC runtime/grammar/token_grammar.cpp)
+ninfer_internal_includes(ninfer_runtime_grammar)
+target_link_libraries(ninfer_runtime_grammar PUBLIC ninfer_token_grammar PRIVATE ninfer_text)
 
 add_library(ninfer_media_decode STATIC
   media/decode/decode.cpp)
@@ -353,6 +360,7 @@ target_link_libraries(ninfer_engine
     ninfer_core
     ninfer_ops
     ninfer_text
+    ninfer_runtime_grammar
     ninfer_media_decode
     ${ZSTD_LIBRARIES})
 add_library(ninfer::engine ALIAS ninfer_engine)

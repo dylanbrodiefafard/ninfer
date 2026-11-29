@@ -1762,7 +1762,7 @@ int test_single_reasoning_close(const Frontend& frontend) {
 int check_chain_masks(ninfer::targets::qwen3_6::OutputSession& hypothetical,
                       ninfer::targets::qwen3_6::OutputSession& committed,
                       std::span<const ninfer::TokenId> nodes) {
-    const auto words = fi::TokenGrammarState::mask_words;
+    const auto words = fi::kTokenMaskWords;
     std::vector<std::int32_t> parents(nodes.size());
     for (std::size_t node = 0; node < nodes.size(); ++node) {
         parents[node] = static_cast<std::int32_t>(node) - 1;
@@ -1805,10 +1805,9 @@ int test_reasoning_token_limit(const Frontend& frontend) {
     failures += check(session.has_token_masks(), "reasoning cap did not enable framing masks");
     const std::array<TokenId, 4> nodes{0, 1, 248069, 15};
     const std::array<std::int32_t, 4> parents{-1, 0, 1, 2};
-    std::vector<std::uint32_t> masks(nodes.size() * fi::TokenGrammarState::mask_words);
+    std::vector<std::uint32_t> masks(nodes.size() * fi::kTokenMaskWords);
     const auto permits = [&](std::size_t node, TokenId token) {
-        return ((masks[node * fi::TokenGrammarState::mask_words +
-                       static_cast<std::size_t>(token) / 32] >>
+        return ((masks[node * fi::kTokenMaskWords + static_cast<std::size_t>(token) / 32] >>
                  (static_cast<unsigned>(token) % 32)) &
                 1U) != 0;
     };
@@ -1853,7 +1852,7 @@ int test_reasoning_token_limit(const Frontend& frontend) {
         (void)failing.preview(std::array<TokenId, 1>{1}, 100, FinishReason::OutputLimit);
         (void)failing.commit_preview();
         const std::array<TokenId, 4> chain{0, 1, 1, 1};
-        std::vector<std::uint32_t> filled(chain.size() * fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> filled(chain.size() * fi::kTokenMaskWords);
         ninfer::ops::SamplingConfig suppressed;
         suppressed.suppressed_token_count = 1;
         suppressed.suppressed_tokens[0]   = 248069;
@@ -1862,12 +1861,12 @@ int test_reasoning_token_limit(const Frontend& frontend) {
         failures += check(result.error && result.safe_columns == failed_node,
                           "mask failure was not attributed to its first hypothetical node");
         failures += check(
-            std::all_of(filled.begin() + static_cast<std::ptrdiff_t>(
-                                             failed_node * fi::TokenGrammarState::mask_words),
+            std::all_of(filled.begin() +
+                            static_cast<std::ptrdiff_t>(failed_node * fi::kTokenMaskWords),
                         filled.end(), [](std::uint32_t word) { return word == ~std::uint32_t{0}; }),
             "failed hypothesis tail did not receive safe device fallback masks");
         if (failed_node != 0) {
-            std::vector<std::uint32_t> expected(failed_node * fi::TokenGrammarState::mask_words);
+            std::vector<std::uint32_t> expected(failed_node * fi::kTokenMaskWords);
             failing.fill_token_masks(std::span(chain).first(failed_node),
                                      std::span(parents).first(failed_node), expected);
             failures += check(std::equal(expected.begin(), expected.end(), filled.begin()),
@@ -1885,8 +1884,7 @@ int test_reasoning_token_limit(const Frontend& frontend) {
         const std::array<TokenId, 1> root{0};
         const std::array<std::int32_t, 1> root_parent{-1};
         const auto at_root = ninfer::targets::qwen3_6::fill_token_mask_row(
-            failing, suppressed, root, root_parent,
-            std::span(filled).first(fi::TokenGrammarState::mask_words));
+            failing, suppressed, root, root_parent, std::span(filled).first(fi::kTokenMaskWords));
         failures +=
             check(at_root.error && at_root.safe_columns == 0,
                   "hypothetical constraint failure did not resurface at the committed root");
@@ -1923,7 +1921,7 @@ int test_reasoning_token_limit(const Frontend& frontend) {
         (void)constrained.commit_preview();
         const std::array<TokenId, 1> root{0};
         const std::array<std::int32_t, 1> root_parent{-1};
-        std::vector<std::uint32_t> mask(fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> mask(fi::kTokenMaskWords);
         constrained.fill_token_masks(root, root_parent, mask);
         failures += check((mask[248069 / 32] & (1U << (248069 % 32))) != 0,
                           "pending reasoning fragment made constrained close ineligible");
@@ -2088,10 +2086,9 @@ int test_reasoning_replay_publication() {
                           "replay masks were overridden by static reasoning-close suppression");
         const std::array<TokenId, 4> nodes{0, 0, 248069, 15};
         const std::array<std::int32_t, 4> parents{-1, 0, 1, 2};
-        std::vector<std::uint32_t> masks(nodes.size() * fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> masks(nodes.size() * fi::kTokenMaskWords);
         const auto permits = [&](std::size_t node, TokenId token) {
-            return (masks[node * fi::TokenGrammarState::mask_words +
-                          static_cast<std::size_t>(token) / 32] >>
+            return (masks[node * fi::kTokenMaskWords + static_cast<std::size_t>(token) / 32] >>
                     (static_cast<unsigned>(token) % 32)) &
                    1U;
         };
@@ -2919,7 +2916,7 @@ int test_constrained_output() {
     failures += check(output.has_token_grammar(), "response constraint has no token grammar");
     // With thinking off, both whitespace and EOS must be unavailable before the
     // root starts. Check the sampling mask, not just whether a document can finish.
-    std::vector<std::uint32_t> initial_mask(fi::TokenGrammarState::mask_words);
+    std::vector<std::uint32_t> initial_mask(fi::kTokenMaskWords);
     output.fill_token_masks(std::array<ninfer::TokenId, 1>{0}, std::array<std::int32_t, 1>{-1},
                             initial_mask);
     const auto initial_allows = [&](ninfer::TokenId id) {
@@ -3052,16 +3049,16 @@ int test_constrained_output() {
     const auto first   = tokenizer.encode("{");
     const std::array<ninfer::TokenId, 3> nodes{0, first.front(), 15};
     const std::array<std::int32_t, 3> parents{-1, 0, 0};
-    std::vector<std::uint32_t> masks(3 * fi::TokenGrammarState::mask_words);
+    std::vector<std::uint32_t> masks(3 * fi::kTokenMaskWords);
     transactional.fill_token_masks(nodes, parents, masks);
-    const auto root_masks = std::vector<std::uint32_t>(
-        masks.begin(), masks.begin() + fi::TokenGrammarState::mask_words);
+    const auto root_masks =
+        std::vector<std::uint32_t>(masks.begin(), masks.begin() + fi::kTokenMaskWords);
     (void)transactional.preview(first, 100, ninfer::FinishReason::OutputLimit);
     transactional.discard_preview();
     transactional.fill_token_masks(nodes, parents, masks);
     failures += check(std::equal(root_masks.begin(), root_masks.end(), masks.begin()),
                       "discarded constrained prefix advanced the matcher");
-    const auto invalid_node = std::span(masks).subspan(2 * fi::TokenGrammarState::mask_words);
+    const auto invalid_node = std::span(masks).subspan(2 * fi::kTokenMaskWords);
     failures += check(std::all_of(invalid_node.begin(), invalid_node.end(),
                                   [](std::uint32_t word) { return word == ~std::uint32_t{0}; }),
                       "unreachable speculative branch did not use the inactive mask");
@@ -3161,7 +3158,7 @@ int test_constrained_output() {
     const auto check_byte_masks = [&](const PreparedPrompt& prepared, const std::string& text,
                                       bool valid) {
         auto session = frontend.make_output_session(prepared, {});
-        std::vector<std::uint32_t> byte_mask(fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> byte_mask(fi::kTokenMaskWords);
         bool accepted = true;
         std::string published;
         // One vocabulary token per byte forces UTF-8 validation across token boundaries.

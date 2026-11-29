@@ -1,21 +1,19 @@
 #include "targets/qwen3_6/impl/frontend/tokenizer.h"
 
+#include "text/byte_level_bpe.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
-#include <tuple>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -325,74 +323,12 @@ std::vector<int> load_default_stop_token_ids(std::string_view contents) {
         "field eos_token_id must be integer or array in generation_config.json");
 }
 
-constexpr std::uint64_t kEmptyBpeKey = ~std::uint64_t{0};
-
-[[nodiscard]] constexpr std::uint64_t pack_bpe_pair(int left, int right) noexcept {
-    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(left)) << 32U) |
-           static_cast<std::uint32_t>(right);
-}
-
-[[nodiscard]] constexpr std::uint64_t hash_bpe_key(std::uint64_t key) noexcept {
-    key ^= key >> 30U;
-    key *= 0xbf58476d1ce4e5b9ULL;
-    key ^= key >> 27U;
-    key *= 0x94d049bb133111ebULL;
-    key ^= key >> 31U;
-    return key;
-}
-
-std::size_t bpe_table_size(std::size_t pair_count) {
-    std::size_t size         = 8;
-    const std::size_t needed = pair_count * 2 + 1;
-    while (size < needed) { size *= 2; }
-    return size;
-}
-
-void insert_bpe_pair(BpePairTable& table, std::uint64_t key, int rank, int result) {
-    std::size_t index = hash_bpe_key(key) & table.mask;
-    for (std::size_t probe = 0; probe < table.slots.size(); ++probe) {
-        BpePairSlot& slot = table.slots[index];
-        if (slot.key == kEmptyBpeKey) {
-            slot.key    = key;
-            slot.rank   = rank;
-            slot.result = result;
-            return;
-        }
-        if (slot.key == key) {
-            throw std::invalid_argument("duplicate merge pair in model.merges");
-        }
-        index = (index + 1) & table.mask;
-    }
-    throw std::logic_error("BPE pair table is full");
-}
-
-const BpePairSlot* find_bpe_pair(const BpePairTable& table, int left, int right) noexcept {
-    if (table.slots.empty()) { return nullptr; }
-    const std::uint64_t key = pack_bpe_pair(left, right);
-    std::size_t index       = hash_bpe_key(key) & table.mask;
-    for (std::size_t probe = 0; probe < table.slots.size(); ++probe) {
-        const BpePairSlot& slot = table.slots[index];
-        if (slot.key == key) { return &slot; }
-        if (slot.key == kEmptyBpeKey) { return nullptr; }
-        index = (index + 1) & table.mask;
-    }
-    return nullptr;
-}
-
-struct BpeMergeSpec {
-    std::string left;
-    std::string right;
-    int rank = 0;
-};
-
-std::vector<BpeMergeSpec> load_bpe_merges(const Json& model, std::string_view label) {
+std::vector<text::BpeMerge> load_bpe_merges(const Json& model, std::string_view label) {
     const Json& merges = require_array_field(model, "merges", label);
-    std::vector<BpeMergeSpec> specs;
+    std::vector<text::BpeMerge> specs;
     specs.reserve(merges.size());
-    int rank = 0;
     for (const Json& item : merges) {
-        BpeMergeSpec spec;
-        spec.rank = rank++;
+        text::BpeMerge spec;
         if (item.is_array() && item.size() == 2 && item[0].is_string() && item[1].is_string()) {
             spec.left  = item[0].get<std::string>();
             spec.right = item[1].get<std::string>();
@@ -413,31 +349,6 @@ std::vector<BpeMergeSpec> load_bpe_merges(const Json& model, std::string_view la
         specs.push_back(std::move(spec));
     }
     return specs;
-}
-
-std::unordered_map<std::uint32_t, char> build_byte_level_decoder() {
-    std::unordered_map<std::uint32_t, char> decoder;
-    std::uint32_t next = 256;
-    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                             (byte >= 174 && byte <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(byte) : next++;
-        decoder.emplace(codepoint, static_cast<char>(static_cast<unsigned char>(byte)));
-    }
-    return decoder;
-}
-
-std::unordered_map<unsigned char, std::string> build_byte_level_encoder() {
-    std::unordered_map<unsigned char, std::string> encoder;
-    std::uint32_t next = 256;
-    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                             (byte >= 174 && byte <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(byte) : next++;
-        encoder.emplace(static_cast<unsigned char>(byte),
-                        uni::codepoint_to_utf8(static_cast<std::int32_t>(codepoint)));
-    }
-    return encoder;
 }
 
 bool is_newline(std::int32_t codepoint) noexcept { return codepoint == '\r' || codepoint == '\n'; }
@@ -679,143 +590,10 @@ bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
     return std::find(stop_token_ids.begin(), stop_token_ids.end(), id) != stop_token_ids.end();
 }
 
-// Per-encode scratch keeps concurrent calls independent and amortizes word allocations.
-struct BpeScratch {
-    struct Node {
-        int intern_id          = -1;
-        int prev               = -1;
-        int next               = -1;
-        std::size_t generation = 0;
-    };
-
-    struct Candidate {
-        int rank;
-        int left;
-        int right;
-        int result;
-        std::size_t left_generation;
-        std::size_t right_generation;
-    };
-
-    struct Later {
-        bool operator()(const Candidate& a, const Candidate& b) const noexcept {
-            return a.rank > b.rank || (a.rank == b.rank && a.left > b.left);
-        }
-    };
-
-    std::vector<Node> nodes;
-    std::vector<Candidate> candidates;
-};
-
-void append_bpe_word(std::vector<int>& ids, std::string_view word, const BpePairTable& pair_table,
-                     const std::array<int, 256>& byte_to_intern_id,
-                     const std::vector<int>& intern_emit_ids,
-                     const std::vector<std::size_t>& intern_emit_offsets, BpeScratch& scratch) {
-    if (word.empty()) return;
-    auto& nodes      = scratch.nodes;
-    auto& candidates = scratch.candidates;
-    nodes.clear();
-    candidates.clear();
-    nodes.reserve(word.size());
-    for (const unsigned char byte : word) {
-        const int intern_id = byte_to_intern_id[byte];
-        if (intern_id < 0) {
-            throw std::invalid_argument("Tokenizer::encode produced byte outside vocabulary");
-        }
-        const int index = static_cast<int>(nodes.size());
-        nodes.push_back({intern_id, index - 1, -1, 0});
-        if (index > 0) nodes[static_cast<std::size_t>(index - 1)].next = index;
-    }
-    // Short words fit in cache; a linear rank scan avoids heap bookkeeping. Long
-    // words use a heap so merge selection cannot become quadratic in prompt length.
-    if (word.size() <= 64U) {
-        for (;;) {
-            int best_left           = -1;
-            int best_rank           = std::numeric_limits<int>::max();
-            const BpePairSlot* best = nullptr;
-            for (int index = 0; index >= 0; index = nodes[static_cast<std::size_t>(index)].next) {
-                const auto& left = nodes[static_cast<std::size_t>(index)];
-                if (left.next < 0) break;
-                const auto* pair =
-                    find_bpe_pair(pair_table, left.intern_id,
-                                  nodes[static_cast<std::size_t>(left.next)].intern_id);
-                if (pair != nullptr && pair->rank < best_rank) {
-                    best_rank = pair->rank;
-                    best      = pair;
-                    best_left = index;
-                }
-            }
-            if (best == nullptr) break;
-            auto& left     = nodes[static_cast<std::size_t>(best_left)];
-            left.intern_id = best->result;
-            left.next      = nodes[static_cast<std::size_t>(left.next)].next;
-            if (left.next >= 0) nodes[static_cast<std::size_t>(left.next)].prev = best_left;
-        }
-    } else {
-        candidates.reserve(word.size());
-        const auto candidate = [&](int left) {
-            if (left < 0) return;
-            const auto& a   = nodes[static_cast<std::size_t>(left)];
-            const int right = a.next;
-            if (right < 0) return;
-            const auto& b = nodes[static_cast<std::size_t>(right)];
-            if (const auto* pair = find_bpe_pair(pair_table, a.intern_id, b.intern_id)) {
-                candidates.push_back(
-                    {pair->rank, left, right, pair->result, a.generation, b.generation});
-            }
-        };
-        for (std::size_t index = 0; index + 1 < nodes.size(); ++index)
-            candidate(static_cast<int>(index));
-        std::make_heap(candidates.begin(), candidates.end(), BpeScratch::Later{});
-        while (!candidates.empty()) {
-            std::pop_heap(candidates.begin(), candidates.end(), BpeScratch::Later{});
-            const auto merge = candidates.back();
-            candidates.pop_back();
-            auto& left  = nodes[static_cast<std::size_t>(merge.left)];
-            auto& right = nodes[static_cast<std::size_t>(merge.right)];
-            if (left.next != merge.right || left.generation != merge.left_generation ||
-                right.generation != merge.right_generation)
-                continue;
-            left.intern_id = merge.result;
-            left.next      = right.next;
-            ++left.generation;
-            ++right.generation;
-            if (left.next >= 0) nodes[static_cast<std::size_t>(left.next)].prev = merge.left;
-            const auto append = [&](int index) {
-                const auto before = candidates.size();
-                candidate(index);
-                if (candidates.size() != before)
-                    std::push_heap(candidates.begin(), candidates.end(), BpeScratch::Later{});
-            };
-            append(left.prev);
-            append(merge.left);
-        }
-    }
-    for (int index = 0; index >= 0; index = nodes[static_cast<std::size_t>(index)].next) {
-        const int intern_id = nodes[static_cast<std::size_t>(index)].intern_id;
-        if (intern_id < 0 ||
-            static_cast<std::size_t>(intern_id) + 1 >= intern_emit_offsets.size()) {
-            throw std::invalid_argument("Tokenizer::encode produced a symbol outside vocabulary");
-        }
-        const std::size_t emit_begin = intern_emit_offsets[static_cast<std::size_t>(intern_id)];
-        const std::size_t emit_end   = intern_emit_offsets[static_cast<std::size_t>(intern_id) + 1];
-        if (emit_begin >= emit_end || emit_end > intern_emit_ids.size()) {
-            throw std::invalid_argument("Tokenizer::encode produced a symbol outside vocabulary");
-        }
-        ids.insert(ids.end(), intern_emit_ids.begin() + static_cast<std::ptrdiff_t>(emit_begin),
-                   intern_emit_ids.begin() + static_cast<std::ptrdiff_t>(emit_end));
-    }
-}
-
-void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_merges,
-                    const BpePairTable& pair_table, const std::array<int, 256>& byte_to_intern_id,
-                    const std::vector<int>& intern_emit_ids,
-                    const std::vector<std::size_t>& intern_emit_offsets, BpeScratch& scratch) {
+// Qwen normalizes non-ASCII text to NFC before pre-tokenization.
+void append_bpe_ids(std::vector<int>& ids, std::string_view text, const text::ByteLevelBpe& bpe,
+                    text::ByteLevelBpe::Scratch& scratch) {
     if (text.empty()) { return; }
-    if (!has_bpe_merges) {
-        throw std::invalid_argument(
-            "Tokenizer::encode ordinary BPE text requires embedded merges.txt");
-    }
 
     std::string normalized_storage;
     std::string_view normalized = text;
@@ -823,10 +601,8 @@ void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_m
         normalized_storage = uni::normalize_nfc(text);
         normalized         = normalized_storage;
     }
-    for_each_qwen_word(normalized, [&](std::string_view word) {
-        append_bpe_word(ids, word, pair_table, byte_to_intern_id, intern_emit_ids,
-                        intern_emit_offsets, scratch);
-    });
+    for_each_qwen_word(normalized,
+                       [&](std::string_view word) { bpe.encode_word(word, scratch, ids); });
 }
 
 } // namespace
@@ -872,68 +648,8 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         valid_token_ids_.at(static_cast<std::size_t>(token.id)) = 1;
     }
 
-    const std::vector<BpeMergeSpec> merges = load_bpe_merges(model, tokenizer_label);
-    std::unordered_map<std::string, int> intern_ids;
-    intern_ids.reserve(merges.size() + 256);
-    std::vector<std::string> intern_str;
-    intern_str.reserve(merges.size() + 256);
-    std::vector<int> intern_to_vocab;
-    intern_to_vocab.reserve(merges.size() + 256);
-    auto intern_symbol = [&](const std::string& symbol) {
-        const auto existing = intern_ids.find(symbol);
-        if (existing != intern_ids.end()) { return existing->second; }
-        const int intern_id = static_cast<int>(intern_str.size());
-        intern_str.push_back(symbol);
-        const auto vocab = vocab_token_to_id.find(symbol);
-        intern_to_vocab.push_back(vocab == vocab_token_to_id.end() ? -1 : vocab->second);
-        intern_ids.emplace(symbol, intern_id);
-        return intern_id;
-    };
-    std::vector<std::tuple<int, int, int, int>> interned_pairs;
-    interned_pairs.reserve(merges.size());
-    for (const BpeMergeSpec& spec : merges) {
-        interned_pairs.emplace_back(intern_symbol(spec.left), intern_symbol(spec.right),
-                                    intern_symbol(spec.left + spec.right), spec.rank);
-    }
-    bpe_pair_table_.slots.assign(bpe_table_size(interned_pairs.size()), BpePairSlot{});
-    bpe_pair_table_.mask = bpe_pair_table_.slots.empty() ? 0 : bpe_pair_table_.slots.size() - 1;
-    for (const auto& [left, right, result, rank] : interned_pairs) {
-        insert_bpe_pair(bpe_pair_table_, pack_bpe_pair(left, right), rank, result);
-    }
-    has_bpe_merges_ = true;
-
-    const auto byte_encoder = build_byte_level_encoder();
-    byte_to_intern_id_.fill(-1);
-    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        byte_to_intern_id_[static_cast<std::size_t>(byte)] =
-            intern_symbol(byte_encoder.at(static_cast<unsigned char>(byte)));
-    }
-
-    intern_emit_offsets_.reserve(intern_str.size() + 1);
-    intern_emit_offsets_.push_back(0);
-    for (std::size_t intern_id = 0; intern_id < intern_str.size(); ++intern_id) {
-        const std::size_t emit_begin = intern_emit_ids_.size();
-        if (intern_to_vocab[intern_id] >= 0) {
-            intern_emit_ids_.push_back(intern_to_vocab[intern_id]);
-        } else {
-            const std::vector<uni::CodepointSpan> pieces =
-                uni::utf8_codepoints(intern_str[intern_id], "Tokenizer intern emit");
-            if (pieces.size() > 1) {
-                bool ok = true;
-                for (const uni::CodepointSpan& piece : pieces) {
-                    const auto vocab = vocab_token_to_id.find(
-                        intern_str[intern_id].substr(piece.offset, piece.length));
-                    if (vocab == vocab_token_to_id.end()) {
-                        ok = false;
-                        break;
-                    }
-                    intern_emit_ids_.push_back(vocab->second);
-                }
-                if (!ok) { intern_emit_ids_.resize(emit_begin); }
-            }
-        }
-        intern_emit_offsets_.push_back(intern_emit_ids_.size());
-    }
+    bpe_ = std::make_shared<const text::ByteLevelBpe>(vocab_token_to_id,
+                                                      load_bpe_merges(model, tokenizer_label));
 
     special_token_ids_.assign(id_to_token.size(), 0);
     added_token_ids_.assign(id_to_token.size(), 0);
@@ -964,7 +680,6 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         if (first < 0) { first = static_cast<int>(token_index); }
     }
 
-    const auto byte_decoder = build_byte_level_decoder();
     decoded_bytes_.clear();
     decoded_offsets_.assign(id_to_token.size() + 1, 0);
     for (std::size_t id = 0; id < id_to_token.size(); ++id) {
@@ -974,16 +689,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
             decoded_bytes_.append(id_to_token[id]);
             continue;
         }
-        const std::vector<uni::CodepointSpan> codepoints =
-            uni::utf8_codepoints(id_to_token[id], "Tokenizer decode table");
-        for (const uni::CodepointSpan& codepoint : codepoints) {
-            const auto byte = byte_decoder.find(static_cast<std::uint32_t>(codepoint.value));
-            if (byte == byte_decoder.end()) {
-                throw std::invalid_argument(
-                    "Tokenizer vocabulary contains a character outside the byte-level alphabet");
-            }
-            decoded_bytes_.push_back(byte->second);
-        }
+        text::append_byte_level_bytes(decoded_bytes_, id_to_token[id]);
     }
     decoded_offsets_.back() = decoded_bytes_.size();
 
@@ -1077,7 +783,7 @@ bool Tokenizer::is_encode_loop_pos(std::string_view text, std::size_t n, EncodeO
 EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> prefix_byte_end,
                               EncodeOptions options,
                               std::span<const ByteSpan> literal_spans) const {
-    BpeScratch scratch;
+    text::ByteLevelBpe::Scratch scratch;
     EncodedText encoded;
     if (text.empty()) { return encoded; }
     auto mark_prefix = [&](std::size_t byte_pos) {
@@ -1087,8 +793,7 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
     };
     mark_prefix(0);
     if (!options.parse_added_tokens) {
-        append_bpe_ids(encoded.ids, text, has_bpe_merges_, bpe_pair_table_, byte_to_intern_id_,
-                       intern_emit_ids_, intern_emit_offsets_, scratch);
+        append_bpe_ids(encoded.ids, text, *bpe_, scratch);
         mark_prefix(text.size());
         return encoded;
     }
@@ -1098,8 +803,7 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
     while (pos < text.size()) {
         const auto match = find_leftmost_added(text, pos, literal_spans);
         if (!match) {
-            append_bpe_ids(encoded.ids, text.substr(pos), has_bpe_merges_, bpe_pair_table_,
-                           byte_to_intern_id_, intern_emit_ids_, intern_emit_offsets_, scratch);
+            append_bpe_ids(encoded.ids, text.substr(pos), *bpe_, scratch);
             mark_prefix(text.size());
             break;
         }
@@ -1107,9 +811,7 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
         const int match_index         = match->second;
         const AddedToken& match_token = added_tokens_[static_cast<std::size_t>(match_index)];
         if (match_pos > pos) {
-            append_bpe_ids(encoded.ids, text.substr(pos, match_pos - pos), has_bpe_merges_,
-                           bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_,
-                           intern_emit_offsets_, scratch);
+            append_bpe_ids(encoded.ids, text.substr(pos, match_pos - pos), *bpe_, scratch);
             mark_prefix(match_pos);
         }
 

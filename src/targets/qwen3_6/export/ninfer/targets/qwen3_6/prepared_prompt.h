@@ -9,9 +9,13 @@
 #include <span>
 #include <vector>
 
+namespace ninfer::runtime::grammar {
+struct TokenGrammarData;
+} // namespace ninfer::runtime::grammar
+
 namespace ninfer::targets::qwen3_6 {
 
-struct TokenGrammarData;
+using TokenGrammarData = runtime::grammar::TokenGrammarData;
 
 enum class PromptModality : std::uint8_t {
     Image = 1,

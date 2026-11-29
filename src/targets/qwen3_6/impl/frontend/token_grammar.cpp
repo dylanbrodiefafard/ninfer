@@ -1,424 +1,37 @@
 #include "targets/qwen3_6/impl/frontend/token_grammar.h"
-#include "text/json_input.h"
-#include "ninfer/targets/qwen3_6/frontend.h"
 
 #include <algorithm>
-#include <cmath>
-#include <future>
 #include <cctype>
 #include <set>
-#include <limits>
-#include <stdexcept>
-#include <string_view>
+#include <string>
 #include <utility>
-
-#if defined(__GLIBC__)
-#    include <malloc.h>
-#endif
+#include <vector>
 
 namespace ninfer::targets::qwen3_6::frontend_internal {
 namespace {
 using Json = nlohmann::ordered_json;
 
-bool annotation(std::string_view key) {
-    return key == "$schema" || key == "$id" || key == "title" || key == "description" ||
-           key == "default" || key == "examples" || key == "deprecated" || key == "readOnly" ||
-           key == "writeOnly" || key == "$comment";
+// Qwen closes reasoning with </think> and two framing line feeds. A tool envelope belongs to the
+// content/call phase; without excluding its opener, the model could rehearse complete calls
+// indefinitely inside reasoning, where they must never be published as calls.
+runtime::grammar::ReasoningPrologue qwen_reasoning_prologue() {
+    return {.close = "</think>", .framing_line_feeds = 2, .tool_excludes = {"<tool_call"}};
 }
 
-// Rewrites a client schema into one the grammar compiler enforces, accepting a superset of the
-// client's instances so a valid call is never masked out; the client still validates the
-// arguments it receives. `format` and the content keywords are annotations in JSON Schema 2020-12.
-// Assertions that only narrow the instance set are dropped, `oneOf` widens to `anyOf`, and a
-// single-branch `allOf` with annotation-only siblings is inlined. Keywords that grant instances
-// (`patternProperties`, a multi-branch `allOf`) stay and are rejected by check_schema.
-void relax_schema(Json& schema) {
-    if (!schema.is_object()) { return; }
-    // Inline first so the inlined keywords are relaxed below.
-    if (schema.contains("allOf") && schema["allOf"].is_array() && schema["allOf"].size() == 1 &&
-        schema["allOf"][0].is_object()) {
-        const bool annotation_siblings =
-            std::all_of(schema.items().begin(), schema.items().end(), [](const auto& item) {
-                return item.key() == "allOf" || annotation(item.key());
-            });
-        if (annotation_siblings) {
-            Json inner = std::move(schema["allOf"][0]);
-            schema.erase("allOf");
-            for (auto it = inner.begin(); it != inner.end(); ++it) {
-                schema[it.key()] = it.value();
-            }
-        }
-    }
-    for (const char* key : {"format", "contentEncoding", "contentMediaType", "contentSchema",
-                            "uniqueItems", "multipleOf", "propertyNames", "not", "contains",
-                            "minContains", "maxContains", "dependentRequired", "dependentSchemas",
-                            "if", "then", "else", "unevaluatedProperties", "unevaluatedItems"}) {
-        schema.erase(key);
-    }
-    if (schema.contains("oneOf") && !schema.contains("anyOf")) {
-        schema["anyOf"] = std::move(schema["oneOf"]);
-        schema.erase("oneOf");
-    }
-    for (const char* map : {"properties", "$defs", "definitions"}) {
-        if (schema.contains(map) && schema[map].is_object()) {
-            for (auto& child : schema[map]) { relax_schema(child); }
-        }
-    }
-    for (const char* child : {"items", "additionalProperties"}) {
-        if (schema.contains(child)) { relax_schema(schema[child]); }
-    }
-    for (const char* list : {"prefixItems", "anyOf", "allOf"}) {
-        if (schema.contains(list) && schema[list].is_array()) {
-            for (auto& child : schema[list]) { relax_schema(child); }
-        }
-    }
-}
-
-void check_schema(const Json& schema) {
-    if (schema.is_boolean()) { return; }
-    if (!schema.is_object()) {
-        throw std::invalid_argument("tool schema must be an object or boolean");
-    }
-    // XGrammar warns and ignores several JSON Schema assertions. Reject them at
-    // admission instead of claiming that a successful grammar compile enforces them.
-    static const std::set<std::string_view> supported{"type",
-                                                      "properties",
-                                                      "required",
-                                                      "additionalProperties",
-                                                      "items",
-                                                      "prefixItems",
-                                                      "minItems",
-                                                      "maxItems",
-                                                      "minProperties",
-                                                      "maxProperties",
-                                                      "minimum",
-                                                      "maximum",
-                                                      "exclusiveMinimum",
-                                                      "exclusiveMaximum",
-                                                      "minLength",
-                                                      "maxLength",
-                                                      "pattern",
-                                                      "enum",
-                                                      "const",
-                                                      "$ref",
-                                                      "$defs",
-                                                      "definitions",
-                                                      "anyOf"};
-    for (auto it = schema.begin(); it != schema.end(); ++it) {
-        if (!annotation(it.key()) && !supported.contains(it.key())) {
-            throw std::invalid_argument("unsupported tool schema assertion: " + it.key());
-        }
-    }
-    if (schema.contains("pattern") &&
-        (schema.contains("minLength") || schema.contains("maxLength"))) {
-        throw std::invalid_argument(
-            "unsupported tool schema combination: pattern with string length bounds");
-    }
-    // These converter branches take precedence over sibling assertions. Only
-    // annotations/definitions may accompany them; silently dropping siblings
-    // would accept data that the client's schema rejects.
-    for (const char* branch : {"$ref", "enum", "const", "anyOf"}) {
-        if (!schema.contains(branch)) { continue; }
-        for (auto it = schema.begin(); it != schema.end(); ++it) {
-            if (it.key() != branch && it.key() != "$defs" && it.key() != "definitions" &&
-                !annotation(it.key())) {
-                // Common typed enums are checked independently before compilation.
-                if ((std::string_view(branch) == "enum" || std::string_view(branch) == "const") &&
-                    it.key() == "type") {
-                    continue;
-                }
-                throw std::invalid_argument("unsupported tool schema assertion sibling of " +
-                                            std::string(branch) + ": " + it.key());
-            }
-        }
-    }
-    if (schema.contains("$ref") &&
-        (!schema["$ref"].is_string() || !schema["$ref"].get<std::string>().starts_with("#"))) {
-        throw std::invalid_argument("tool schema references must be local");
-    }
-    auto matches_type = [&](const Json& value) {
-        const auto& type = schema.at("type");
-        auto one         = [&](const std::string& name) {
-            return (name == "string" && value.is_string()) ||
-                   (name == "integer" &&
-                    (value.is_number_integer() ||
-                     (value.is_number_float() &&
-                      std::floor(value.get<double>()) == value.get<double>()))) ||
-                   (name == "number" && value.is_number()) ||
-                   (name == "boolean" && value.is_boolean()) ||
-                   (name == "null" && value.is_null()) || (name == "object" && value.is_object()) ||
-                   (name == "array" && value.is_array());
-        };
-        if (type.is_string()) { return one(type.get<std::string>()); }
-        if (!type.is_array()) { return false; }
-        return std::any_of(type.begin(), type.end(), [&](const Json& t) {
-            return t.is_string() && one(t.get<std::string>());
-        });
-    };
-    if (schema.contains("type")) {
-        if (schema.contains("const") && !matches_type(schema["const"])) {
-            throw std::invalid_argument("tool schema const conflicts with type");
-        }
-        if (schema.contains("enum")) {
-            if (!schema["enum"].is_array() || schema["enum"].empty()) {
-                throw std::invalid_argument("tool schema enum must be a nonempty array");
-            }
-            for (const auto& value : schema["enum"]) {
-                if (!matches_type(value)) {
-                    throw std::invalid_argument("tool schema enum conflicts with type");
-                }
-            }
-        }
-    }
-    for (const char* map : {"properties", "$defs", "definitions"}) {
-        if (!schema.contains(map)) { continue; }
-        if (!schema[map].is_object()) {
-            throw std::invalid_argument("tool schema map must be an object");
-        }
-        for (const auto& child : schema[map]) { check_schema(child); }
-    }
-    for (const char* child : {"items", "additionalProperties"}) {
-        if (schema.contains(child)) { check_schema(schema[child]); }
-    }
-    for (const char* list : {"prefixItems", "anyOf"}) {
-        if (!schema.contains(list)) { continue; }
-        if (!schema[list].is_array()) {
-            throw std::invalid_argument("tool schema list must be an array");
-        }
-        for (const auto& child : schema[list]) { check_schema(child); }
-    }
-}
-
-// The converter only evaluates type-specific assertions on an explicit/inferred type.
-// Reject untyped assertions instead of silently compiling an unrestricted JSON value.
-void check_response_schema(const Json& schema) {
-    check_schema(schema);
-    if (!schema.is_object()) { return; }
-    if (schema.contains("pattern")) {
-        throw std::invalid_argument(
-            "output schema pattern is unsupported: JSON escaping is not enforced by the converter");
-    }
-    if (schema.contains("$ref")) {
-        const auto reference = schema["$ref"].get<std::string>();
-        if (reference != "#" && !reference.starts_with("#/")) {
-            throw std::invalid_argument("output schema references must use local JSON pointers");
-        }
-    }
-    for (const char* key :
-         {"minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"}) {
-        if (schema.contains(key) && (!schema[key].is_number_integer() || schema[key] < 0 ||
-                                     schema[key] > std::numeric_limits<int>::max())) {
-            throw std::invalid_argument(
-                std::string("output schema bound must be a nonnegative 32-bit integer: ") + key);
-        }
-    }
-    if (schema.contains("minProperties") && schema["minProperties"] > 1 &&
-        schema.value("additionalProperties", Json(true)) != Json(false)) {
-        const auto required = schema.value("required", Json::array());
-        if (!required.is_array() || required.size() < schema["minProperties"].get<std::size_t>()) {
-            throw std::invalid_argument(
-                "minProperties with additional keys requires enough distinct required properties");
-        }
-    }
-    if (schema.contains("required") && schema["required"].is_array()) {
-        std::set<std::string> required;
-        for (const auto& key : schema["required"]) {
-            if (!key.is_string() || !required.insert(key.get<std::string>()).second) {
-                throw std::invalid_argument("required must contain distinct string property names");
-            }
-        }
-    }
-    if (!schema.contains("type")) {
-        for (const char* key : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
-                                "minLength", "maxLength", "pattern", "minItems", "maxItems",
-                                "minProperties", "maxProperties", "required"}) {
-            if (schema.contains(key)) {
-                throw std::invalid_argument(std::string("output schema assertion requires type: ") +
-                                            key);
-            }
-        }
-    }
-    for (const char* map : {"properties", "$defs", "definitions"}) {
-        if (schema.contains(map)) {
-            for (const auto& child : schema[map]) { check_response_schema(child); }
-        }
-    }
-    for (const char* child : {"items", "additionalProperties"}) {
-        if (schema.contains(child)) { check_response_schema(schema[child]); }
-    }
-    for (const char* list : {"prefixItems", "anyOf"}) {
-        if (schema.contains(list)) {
-            for (const auto& child : schema[list]) { check_response_schema(child); }
-        }
-    }
-}
-
-// A required key need not also occur in properties. Give the grammar an
-// explicit named transition for it using its additional-property schema.
-// Otherwise even an unordered converter can mistake another key for it.
-void name_required_properties(Json& schema) {
-    if (!schema.is_object()) { return; }
-    for (const char* map : {"properties", "$defs", "definitions"}) {
-        if (schema.contains(map)) {
-            for (auto& child : schema[map]) { name_required_properties(child); }
-        }
-    }
-    for (const char* child : {"items", "additionalProperties"}) {
-        if (schema.contains(child)) { name_required_properties(schema[child]); }
-    }
-    for (const char* list : {"prefixItems", "anyOf"}) {
-        if (schema.contains(list)) {
-            for (auto& child : schema[list]) { name_required_properties(child); }
-        }
-    }
-    if (!schema.contains("required")) { return; }
-    if (!schema["required"].is_array()) {
-        throw std::invalid_argument("tool schema required must be an array");
-    }
-    // Inserting properties can reallocate ordered_json's parent object. Keep
-    // the iteration independent of that object's storage.
-    const auto required = schema["required"];
-    for (const auto& value : required) {
-        if (!value.is_string()) {
-            throw std::invalid_argument("tool schema required keys must be strings");
-        }
-        const auto key = value.get<std::string>();
-        if (schema.contains("properties") && schema["properties"].contains(key)) { continue; }
-        const auto additional = schema.value("additionalProperties", Json(true));
-        if (additional == Json(false)) {
-            throw std::invalid_argument("required tool property is forbidden: " + key);
-        }
-        schema["properties"][key] = additional;
-    }
-}
 } // namespace
 
-TokenGrammarState::TokenGrammarState(std::shared_ptr<const TokenGrammarData> grammar,
-                                     std::vector<TokenId> ignored_model_stops)
-    : grammar_(std::move(grammar)), ignored_model_stops_(std::move(ignored_model_stops)),
-      committed_(grammar_->compiled) {}
-
-bool TokenGrammarState::accept(xgrammar::GrammarMatcher& matcher, TokenId token) const {
-    if (std::find(ignored_model_stops_.begin(), ignored_model_stops_.end(), token) !=
-        ignored_model_stops_.end()) {
-        // Preserve the caller's disabled model-stop semantics. Such a token is
-        // still forbidden inside an incomplete envelope, but an eligible EOS
-        // must not permanently terminate the grammar while generation continues.
-        auto probe = matcher.Fork();
-        return probe.AcceptToken(token);
-    }
-    return matcher.AcceptToken(token);
-}
-
-void TokenGrammarState::preview(std::span<const TokenId> tokens,
-                                std::span<const std::uint8_t> ignored_framing,
-                                std::span<const std::uint8_t> reasoning_closes) {
-    if (preview_) { throw std::logic_error("token grammar already has a preview"); }
-    if (!ignored_framing.empty() && ignored_framing.size() != tokens.size()) {
-        throw std::invalid_argument("token grammar framing shape mismatch");
-    }
-    if (!reasoning_closes.empty() && reasoning_closes.size() != tokens.size()) {
-        throw std::invalid_argument("token grammar reasoning-close shape mismatch");
-    }
-    auto candidate = committed_.Fork();
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-        if (!ignored_framing.empty() && ignored_framing[i]) { continue; }
-        if (!reasoning_closes.empty() && reasoning_closes[i]) {
-            if (!grammar_->starts_in_reasoning) {
-                throw std::logic_error("reasoning close requires an initial reasoning grammar");
-            }
-            // The already qualified any_text body may end in a byte/marker prefix.
-            // Finish that semantic phase with the actual committed close token.
-            candidate = xgrammar::GrammarMatcher(grammar_->compiled);
-        }
-        if (!accept(candidate, tokens[i])) {
-            throw std::logic_error("generated token violates the declared token grammar");
-        }
-    }
-    preview_.emplace(std::move(candidate));
-}
-
-void TokenGrammarState::commit_preview() noexcept {
-    if (!preview_) { std::terminate(); }
-    committed_ = std::move(*preview_);
-    preview_.reset();
-}
-
-void TokenGrammarState::discard_preview() noexcept { preview_.reset(); }
-
-void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
-                                   std::span<const std::int32_t> parents,
-                                   std::span<std::uint32_t> words, TokenId replay_close,
-                                   std::span<const std::uint8_t> replay_close_allowed,
-                                   std::span<const std::uint8_t> reasoning_close_allowed) const {
-    if (tokens.empty() || tokens.size() != parents.size() ||
-        words.size() != tokens.size() * mask_words) {
-        throw std::invalid_argument("invalid token grammar verification mask shape");
-    }
-    if (!replay_close_allowed.empty() &&
-        (replay_close_allowed.size() != tokens.size() || replay_close < 0 ||
-         static_cast<std::size_t>(replay_close) >= mask_words * 32)) {
-        throw std::invalid_argument("invalid replay framing mask shape");
-    }
-    if (!reasoning_close_allowed.empty() &&
-        (reasoning_close_allowed.size() != tokens.size() || replay_close < 0 ||
-         static_cast<std::size_t>(replay_close) >= mask_words * 32 ||
-         !grammar_->starts_in_reasoning)) {
-        throw std::invalid_argument("invalid semantic reasoning-close mask shape");
-    }
-    std::vector<std::optional<xgrammar::GrammarMatcher>> nodes(tokens.size());
-    nodes[0].emplace(committed_.Fork());
-    for (std::size_t node = 0; node < nodes.size(); ++node) {
-        if (node != 0) {
-            const auto parent = parents[node];
-            if (parent < 0 || static_cast<std::size_t>(parent) >= node) {
-                throw std::invalid_argument("token grammar tree parent must precede child");
-            }
-            const auto& parent_node = nodes[static_cast<std::size_t>(parent)];
-            if (parent_node) {
-                auto child         = parent_node->Fork();
-                const bool framing = !replay_close_allowed.empty() &&
-                                     replay_close_allowed[parent] && tokens[node] == replay_close;
-                if (!reasoning_close_allowed.empty() && reasoning_close_allowed[parent] &&
-                    tokens[node] == replay_close) {
-                    child = xgrammar::GrammarMatcher(grammar_->compiled);
-                }
-                if ((framing || accept(child, tokens[node])) && !child.IsTerminated()) {
-                    nodes[node].emplace(std::move(child));
-                }
-            }
-        }
-        auto output = words.subspan(node * mask_words, mask_words);
-        if (!nodes[node]) {
-            std::fill(output.begin(), output.end(), ~std::uint32_t{0});
-            continue;
-        }
-        std::int64_t shape = mask_words;
-        DLTensor mask{.data        = output.data(),
-                      .device      = {kDLCPU, 0},
-                      .ndim        = 1,
-                      .dtype       = {kDLInt, 32, 1},
-                      .shape       = &shape,
-                      .strides     = nullptr,
-                      .byte_offset = 0};
-        (void)nodes[node]->FillNextTokenBitmask(&mask);
-        if (!reasoning_close_allowed.empty() && reasoning_close_allowed[node]) {
-            auto closed = xgrammar::GrammarMatcher(grammar_->compiled);
-            if (!closed.AcceptToken(replay_close)) {
-                throw std::logic_error("initial reasoning grammar rejects its canonical close");
-            }
-            output[static_cast<std::size_t>(replay_close) / 32] |=
-                std::uint32_t{1} << (static_cast<unsigned>(replay_close) % 32);
-        }
-        if (!replay_close_allowed.empty() && replay_close_allowed[node]) {
-            output[static_cast<std::size_t>(replay_close) / 32] |=
-                std::uint32_t{1} << (static_cast<unsigned>(replay_close) % 32);
-        }
-    }
-}
-
 TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer)
-    : tokenizer_(std::move(tokenizer)) {}
+    : compiler_(kTokenDomain, [tokenizer = std::move(tokenizer)] {
+          runtime::grammar::GrammarVocabulary vocabulary;
+          vocabulary.token_bytes.resize(kTokenDomain);
+          for (std::size_t id = 0; id < kTokenDomain; ++id) {
+              if (tokenizer->is_valid_token(static_cast<int>(id))) {
+                  vocabulary.token_bytes[id] = tokenizer->decode_token_bytes(static_cast<int>(id));
+              }
+          }
+          vocabulary.stop_token_ids = tokenizer->default_stop_token_ids();
+          return vocabulary;
+      }) {}
 
 std::shared_ptr<const TokenGrammarData>
 TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in_reasoning,
@@ -428,196 +41,42 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         throw RequestError(RequestErrorKind::InvalidOutputConstraint,
                            "output constraints cannot be combined with tools");
     }
-    std::vector<TokenGrammarData::Definition> definitions;
+    std::optional<runtime::grammar::ReasoningPrologue> prologue;
+    if (starts_in_reasoning) { prologue = qwen_reasoning_prologue(); }
+    if (constraint) { return compiler_.compile_response(*constraint, prologue); }
+
+    std::vector<runtime::grammar::ToolDefinition> definitions;
     auto tags = Json::array();
     std::set<std::string> names;
     for (const auto& text : tools) {
-        try {
-            const auto parsed = text::parse_json_numbers(text);
-            if (const auto location = text::inexact_schema_number(parsed, "/function/parameters")) {
-                throw std::invalid_argument("schema numeric value cannot be preserved at " +
-                                            *location);
-            }
-            const auto& tool     = parsed.value;
-            const auto& function = tool.at("function");
-            const auto name      = function.at("name").get<std::string>();
-            if (name.empty() || name.find_first_of("<>\r\n") != std::string::npos ||
-                !names.insert(name).second) {
-                throw std::invalid_argument("invalid or duplicate tool name: " + name);
-            }
-            Json schema = function.value("parameters", Json{{"type", "object"}});
-            relax_schema(schema);
-            check_schema(schema);
-            name_required_properties(schema);
-            definitions.push_back({name, schema, std::nullopt});
-            tags.push_back(Json{{"type", "tag"},
-                                {"begin", "<tool_call>\n<function=" + name + ">\n"},
-                                {"content", Json{{"type", "json_schema"},
-                                                 {"style", "qwen_xml"},
-                                                 {"any_order", true},
-                                                 {"json_schema", schema}}},
-                                {"end", "\n</function>\n</tool_call>"}});
-        } catch (const Json::exception& error) {
+        auto definition  = runtime::grammar::parse_tool_declaration(text);
+        const auto& name = definition.name;
+        if (name.empty() || name.find_first_of("<>\r\n") != std::string::npos ||
+            !names.insert(name).second) {
             throw RequestError(RequestErrorKind::InvalidToolSchema,
-                               std::string("invalid tool declaration: ") + error.what());
-        } catch (const std::invalid_argument& error) {
-            throw RequestError(RequestErrorKind::InvalidToolSchema, error.what());
+                               "invalid or duplicate tool name: " + name);
         }
+        tags.push_back(Json{{"type", "tag"},
+                            {"begin", "<tool_call>\n<function=" + name + ">\n"},
+                            {"content", Json{{"type", "json_schema"},
+                                             {"style", "qwen_xml"},
+                                             {"any_order", true},
+                                             {"json_schema", definition.parameters}}},
+                            {"end", "\n</function>\n</tool_call>"}});
+        definitions.push_back(std::move(definition));
     }
-    // After a complete call, triggered_tags returns to free text. Reserve
-    // protocol prefixes, not only complete tags: otherwise malformed variants
-    // such as </invoke\n or </function = null> escape as "prose". Exclusions apply only to
-    // the dispatch/free-text region, not to schema-constrained argument values
-    // or to a call's actual closing frame. The captured legacy </invoke> tail
-    // is also protocol debris, not a supported Qwen invocation envelope.
-    Json format{{"type", "triggered_tags"},
-                {"triggers", {"<tool_call"}},
-                {"tags", tags},
-                {"excludes",
-                 {"</invoke", "</parameter", "</function", "</tool_call", "<invoke", "<parameter",
-                  "<function", "</think>"}}};
-    if (constraint) {
-        try {
-            if (constraint->kind == OutputConstraintKind::Grammar) {
-                if (constraint->source.empty()) {
-                    throw std::invalid_argument("grammar must not be empty");
-                }
-                format = Json{{"type", "grammar"}, {"grammar", constraint->source}};
-            } else {
-                Json schema =
-                    constraint->kind == OutputConstraintKind::JsonObject
-                        ? Json{{"type", "object"}, {"additionalProperties", true}}
-                        : [&] {
-                              const auto parsed = text::parse_json_numbers(constraint->source);
-                              if (const auto location = text::inexact_schema_number(parsed)) {
-                                  throw std::invalid_argument(
-                                      "schema numeric value cannot be preserved at " + *location);
-                              }
-                              return parsed.value;
-                          }();
-                // Response constraints enforce assertions; tool-schema relaxation does not apply.
-                check_response_schema(schema);
-                name_required_properties(schema);
-                format =
-                    Json{{"type", "json_schema"}, {"json_schema", schema}, {"any_order", false}};
-            }
-        } catch (const Json::exception& error) {
-            throw RequestError(RequestErrorKind::InvalidOutputConstraint, error.what());
-        } catch (const std::invalid_argument& error) {
-            throw RequestError(RequestErrorKind::InvalidOutputConstraint, error.what());
-        }
-    }
-    if (starts_in_reasoning) {
-        format = Json{
-            {"type", "sequence"},
-            {"elements",
-             Json::array(
-                 {// A tool envelope belongs to the content/call phase. Without this
-                  // exclusion, the model can rehearse complete calls indefinitely
-                  // inside reasoning, where they must never be published as calls.
-                  Json{{"type", "tag"},
-                       {"begin", ""},
-                       {"content", Json{{"type", "any_text"},
-                                        {"excludes", constraint ? Json::array()
-                                                                : Json::array({"<tool_call"})}}},
-                       {"end", "</think>"}},
-                  format})}};
-    }
-    std::scoped_lock lock(mutex_);
-
-    // Compile temporaries are freed before this returns, including a rejected
-    // schema. malloc_trim releases the free space at the top of each glibc
-    // arena and leaves the compiler cache in place.
-    struct ReleaseCompileHeap {
-        ~ReleaseCompileHeap() noexcept {
-#if defined(__GLIBC__)
-            ::malloc_trim(0);
-#endif
-        }
-    } release_compile_heap;
-
-    std::future<std::vector<TokenGrammarData::Definition>> arguments;
-    if (!definitions.empty()) {
-        if (!arguments_compiler_) {
-            arguments_compiler_.emplace(xgrammar::TokenizerInfo({}, xgrammar::VocabType::RAW, 0), 1,
-                                        true, 32 * 1024 * 1024);
-        }
-        // The byte validators and vocabulary masks have independent compilers.
-        // One joined worker overlaps their cold builds; the outer lock bounds
-        // compilation to one request and protects both caches until it joins.
-        arguments =
-            std::async(std::launch::async, [this, definitions = std::move(definitions)]() mutable {
-                for (auto& definition : definitions) {
-                    definition.arguments_validator = arguments_compiler_->CompileJSONSchema(
-                        definition.parameters.dump(), true, std::nullopt, std::nullopt, false,
-                        std::nullopt, true);
-                }
-                return std::move(definitions);
-            });
-    }
-
-    if (!compiler_) {
-        std::vector<std::string> vocab(kTokenDomain);
-        for (std::size_t id = 0; id < kTokenDomain; ++id) {
-            if (tokenizer_->is_valid_token(static_cast<int>(id))) {
-                vocab[id] = tokenizer_->decode_token_bytes(static_cast<int>(id));
-            }
-        }
-        xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, kTokenDomain,
-                                     tokenizer_->default_stop_token_ids());
-        // Cold vocabulary preprocessing uses the target host's sixteen physical cores.
-        compiler_.emplace(info, 16, true, 128 * 1024 * 1024);
-    }
-    try {
-        if (constraint) {
-            const auto& content = starts_in_reasoning ? format.at("elements").at(1) : format;
-            auto compiled       = [&] {
-                if (constraint->kind == OutputConstraintKind::Grammar) {
-                    return compiler_->CompileGrammar(constraint->source);
-                }
-                // Leave room for a newline plus sixteen levels of four-space indentation,
-                // and keep space-plus-quote tokens at free-form string boundaries.
-                constexpr int max_gap_chars = 65;
-                const auto json             = xgrammar::Grammar::FromJSONSchema(
-                    content.at("json_schema").dump(), true, std::nullopt, std::nullopt, false,
-                    max_gap_chars);
-                // Allow tokens that fuse the document close with a short whitespace suffix.
-                const auto tail = xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]{0,4})");
-                if (starts_in_reasoning) {
-                    // The Qwen template frames the reasoning close with two following LFs.
-                    // Constrained publication preserves them; a direct close-to-JSON token
-                    // can also omit the framing.
-                    const auto framing = xgrammar::Grammar::FromEBNF(R"(root ::= "\n"{0,2})");
-                    return compiler_->CompileGrammar(
-                        xgrammar::Grammar::Concat({framing, json, tail}));
-                }
-                return compiler_->CompileGrammar(xgrammar::Grammar::Concat({json, tail}));
-            }();
-            if (starts_in_reasoning) {
-                auto reasoning = compiler_->CompileStructuralTag(Json{
-                    {"type", "structural_tag"},
-                    {"format", format.at("elements").at(0)}}.dump());
-                compiled       = compiler_->CompileGrammar(
-                    xgrammar::Grammar::Concat({reasoning.GetGrammar(), compiled.GetGrammar()}));
-            }
-            return std::make_shared<const TokenGrammarData>(
-                TokenGrammarData{{}, std::move(compiled), starts_in_reasoning});
-        }
-        auto compiled = compiler_->CompileStructuralTag(
-            Json{{"type", "structural_tag"}, {"format", format}}.dump());
-        return std::make_shared<const TokenGrammarData>(
-            TokenGrammarData{arguments.get(), std::move(compiled), starts_in_reasoning});
-    } catch (const std::runtime_error& error) {
-        // This pinned compiler reports malformed patterns/references through
-        // runtime_error, including its non-public LogFatalError. Translate only
-        // the client-schema compilation boundary; allocation failures and
-        // runtime matcher/initialization failures retain their original type.
-        throw RequestError(constraint ? RequestErrorKind::InvalidOutputConstraint
-                                      : RequestErrorKind::InvalidToolSchema,
-                           std::string("invalid or unsupported ") +
-                               (constraint ? "output constraint: " : "tool schema: ") +
-                               error.what());
-    }
+    // After a complete call, triggered_tags returns to free text. Reserve protocol prefixes, not
+    // only complete tags: otherwise malformed variants such as </invoke\n or </function = null>
+    // escape as "prose". Exclusions apply only to the dispatch/free-text region, not to
+    // schema-constrained argument values or to a call's actual closing frame. The captured legacy
+    // </invoke> tail is also protocol debris, not a supported Qwen invocation envelope.
+    Json dispatch{{"type", "triggered_tags"},
+                  {"triggers", {"<tool_call"}},
+                  {"tags", tags},
+                  {"excludes",
+                   {"</invoke", "</parameter", "</function", "</tool_call", "<invoke", "<parameter",
+                    "<function", "</think>"}}};
+    return compiler_.compile_tools(std::move(definitions), std::move(dispatch), prologue);
 }
 
 } // namespace ninfer::targets::qwen3_6::frontend_internal
@@ -659,8 +118,9 @@ Json parse_parameter_json(std::string_view text) {
 
 } // namespace
 
-std::optional<ToolCall> TokenGrammarData::decode_call(std::string_view text) const {
-    auto consume = [&](std::string_view literal) {
+std::optional<ToolCall> decode_tool_call(const TokenGrammarData& grammar, std::string_view text) {
+    const auto& definitions = grammar.definitions;
+    auto consume            = [&](std::string_view literal) {
         if (!text.starts_with(literal)) { return false; }
         text.remove_prefix(literal.size());
         return true;
@@ -672,8 +132,9 @@ std::optional<ToolCall> TokenGrammarData::decode_call(std::string_view text) con
     auto end = text.find('>');
     if (end == std::string_view::npos) { return std::nullopt; }
     const std::string name(text.substr(0, end));
-    auto definition = std::find_if(definitions.begin(), definitions.end(),
-                                   [&](const Definition& item) { return item.name == name; });
+    auto definition = std::find_if(
+        definitions.begin(), definitions.end(),
+        [&](const runtime::grammar::ToolDefinition& item) { return item.name == name; });
     if (definition == definitions.end()) { return std::nullopt; }
     text.remove_prefix(end + 1);
     // Qwen strings are raw; other values use JSON. The compiled argument

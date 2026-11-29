@@ -85,12 +85,15 @@ int real_tokenizer_probe(const char* directory, const char* fixture_path) {
         }
     }
     failures += !rejected;
-    failures += !grammar->decode_call(text.substr(text.find("<tool_call>"))).has_value();
+    failures +=
+        !ninfer::targets::qwen3_6::decode_tool_call(*grammar, text.substr(text.find("<tool_call>")))
+             .has_value();
     const std::string unordered =
         "Think.</think>\n" + envelope("read", {{"limit", "64"}, {"filePath", "/tmp/example.cpp"}});
     xgrammar::GrammarMatcher reverse(grammar->compiled);
     if (!reverse.AcceptString(unordered) ||
-        !grammar->decode_call(unordered.substr(unordered.find("<tool_call>")))) {
+        !ninfer::targets::qwen3_6::decode_tool_call(
+            *grammar, unordered.substr(unordered.find("<tool_call>")))) {
         std::cerr << "real read schema rejected limit before filePath\n";
         ++failures;
     }
@@ -116,13 +119,12 @@ int real_tokenizer_probe(const char* directory, const char* fixture_path) {
             }
             branches.emplace_back(start, tree.size());
         }
-        std::vector<std::uint32_t> tree_mask(tree.size() * fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> tree_mask(tree.size() * fi::kTokenMaskWords);
         state.fill_masks(tree, parents, tree_mask);
         for (std::size_t branch = 0; branch < branches.size(); ++branch) {
             bool branch_rejected = false;
             for (auto node = branches[branch].first; node < branches[branch].second; ++node) {
-                if (!(tree_mask[parents[node] * fi::TokenGrammarState::mask_words +
-                                tree[node] / 32] &
+                if (!(tree_mask[parents[node] * fi::kTokenMaskWords + tree[node] / 32] &
                       (1u << (tree[node] % 32)))) {
                     branch_rejected = true;
                     break;
@@ -143,9 +145,8 @@ int real_tokenizer_probe(const char* directory, const char* fixture_path) {
         }
         state.preview(tokenizer->encode(valid_suffix));
         state.commit_preview();
-        state.fill_masks(
-            std::vector<ninfer::TokenId>{0}, std::vector<std::int32_t>{-1},
-            std::span<std::uint32_t>(repeated_mask).first(fi::TokenGrammarState::mask_words));
+        state.fill_masks(std::vector<ninfer::TokenId>{0}, std::vector<std::int32_t>{-1},
+                         std::span<std::uint32_t>(repeated_mask).first(fi::kTokenMaskWords));
         for (int stop : tokenizer->default_stop_token_ids()) {
             if (!(repeated_mask[stop / 32] & (1u << (stop % 32)))) {
                 std::cerr << "committed unordered call cannot stop\n";
@@ -464,11 +465,10 @@ int main(int argc, char** argv) {
                                   piece_id("\"}"),       piece_id(std::string(64, ' ')),
                                   piece_id(" \"")};
             const std::array<std::int32_t, tree.size()> parents{-1, 0, 1, 2, 3, 0, 5};
-            std::vector<std::uint32_t> words(tree.size() * fi::TokenGrammarState::mask_words);
+            std::vector<std::uint32_t> words(tree.size() * fi::kTokenMaskWords);
             state.fill_masks(tree, parents, words);
             const auto allowed = [&](std::size_t row, ninfer::TokenId id) {
-                return (words[row * fi::TokenGrammarState::mask_words + id / 32] &
-                        (1u << (id % 32))) != 0;
+                return (words[row * fi::kTokenMaskWords + id / 32] & (1u << (id % 32))) != 0;
             };
             for (std::size_t node = 1; node < tree.size(); ++node) {
                 check(allowed(parents[node], tree[node]),
@@ -500,14 +500,17 @@ int main(int argc, char** argv) {
         const auto second_call    = envelope("alternate", {{"limit", "3"}, {"filePath", "other"}});
         xgrammar::GrammarMatcher first_matcher(first_grammar->compiled);
         xgrammar::GrammarMatcher second_matcher(second_grammar->compiled);
-        check(first_matcher.AcceptString(first_call) && first_matcher.AcceptToken(7) &&
-                  first_grammar->decode_call(first_call).has_value(),
-              "concurrent cold compilation lost the first request's tool validators");
+        check(
+            first_matcher.AcceptString(first_call) && first_matcher.AcceptToken(7) &&
+                ninfer::targets::qwen3_6::decode_tool_call(*first_grammar, first_call).has_value(),
+            "concurrent cold compilation lost the first request's tool validators");
         check(second_matcher.AcceptString("Reasoning.</think>\n" + second_call) &&
                   second_matcher.AcceptToken(7) &&
-                  second_grammar->decode_call(second_call).has_value(),
+                  ninfer::targets::qwen3_6::decode_tool_call(*second_grammar, second_call)
+                      .has_value(),
               "concurrent cold compilation mixed request grammars or validators");
-        check(!first_grammar->decode_call(second_call) && !second_grammar->decode_call(first_call),
+        check(!ninfer::targets::qwen3_6::decode_tool_call(*first_grammar, second_call) &&
+                  !ninfer::targets::qwen3_6::decode_tool_call(*second_grammar, first_call),
               "concurrent compilation published another request's tool");
     }
     {
@@ -536,7 +539,8 @@ int main(int argc, char** argv) {
             const auto text = reasoning ? "Reasoning.</think>\n" + call : call;
             check((matcher.AcceptString(text) && matcher.AcceptToken(7)) == expected,
                   "assembled tool grammar mixed local definition constraints");
-            check(grammar->decode_call(call).has_value() == expected,
+            check(ninfer::targets::qwen3_6::decode_tool_call(*grammar, call).has_value() ==
+                      expected,
                   "cached tool validator mixed local definition constraints");
         };
         left["function"]["parameters"]["$defs"]["node"]["properties"]["value"]["const"] = 3;
@@ -592,7 +596,8 @@ int main(int argc, char** argv) {
                 xgrammar::GrammarMatcher matcher(grammar->compiled);
                 const bool accepted = matcher.AcceptString(text) && matcher.AcceptToken(7);
                 check(accepted == valid, "unordered generation differs from finite-domain oracle");
-                check(grammar->decode_call(text).has_value() == valid,
+                check(ninfer::targets::qwen3_6::decode_tool_call(*grammar, text).has_value() ==
+                          valid,
                       "unordered typed decoding differs from finite-domain oracle");
                 ++order_cases;
             }
@@ -610,7 +615,7 @@ int main(int argc, char** argv) {
                       << '\n';
         }
         check(accepted == expected, "unordered schema generation mismatch");
-        check(grammar->decode_call(text).has_value() == expected,
+        check(ninfer::targets::qwen3_6::decode_tool_call(*grammar, text).has_value() == expected,
               "unordered schema decoding mismatch");
     };
     // The pi subagent schema has thirteen optional properties. Its unordered
@@ -639,7 +644,8 @@ int main(int argc, char** argv) {
         xgrammar::GrammarMatcher matcher(subagent_grammar->compiled);
         check((matcher.AcceptString(text) && matcher.AcceptToken(7)) == expected,
               "large optional-property generation changed its argument constraints");
-        check(subagent_grammar->decode_call(text).has_value() == expected,
+        check(ninfer::targets::qwen3_6::decode_tool_call(*subagent_grammar, text).has_value() ==
+                  expected,
               "large optional-property validation changed its argument constraints");
     };
     check_subagent({}, true);
@@ -668,7 +674,7 @@ int main(int argc, char** argv) {
         xgrammar::GrammarMatcher matcher(grammar->compiled);
         check((matcher.AcceptString(text) && matcher.AcceptToken(7)) == expected,
               "packed subset keys changed bounded-object generation");
-        check(grammar->decode_call(text).has_value() == expected,
+        check(ninfer::targets::qwen3_6::decode_tool_call(*grammar, text).has_value() == expected,
               "packed subset keys changed bounded-object validation");
     };
     for (int first : {0, 7, 8, 63, 64, 69}) {
@@ -723,7 +729,8 @@ int main(int argc, char** argv) {
     xgrammar::GrammarMatcher extra_string_matcher(extra_string_grammar->compiled);
     check(extra_string_matcher.AcceptString(extra_string_text),
           "additional string framing rejected");
-    const auto extra_string_call = extra_string_grammar->decode_call(extra_string_text);
+    const auto extra_string_call =
+        ninfer::targets::qwen3_6::decode_tool_call(*extra_string_grammar, extra_string_text);
     check(extra_string_call &&
               Json::parse(extra_string_call->arguments_json)["extra"] == "  indented\n\n",
           "additional string lost represented whitespace");
@@ -779,13 +786,14 @@ int main(int argc, char** argv) {
     auto escaped_grammar                             = schema_grammar(escaped);
     const auto escaped_duplicate                     = envelope(
         "check", {{"array", R"([{"y":2,"x":1}])"}, {"object", R"({"y":1,"x":1,"\u0078":2})"}});
-    check(!escaped_grammar->decode_call(escaped_duplicate),
+    check(!ninfer::targets::qwen3_6::decode_tool_call(*escaped_grammar, escaped_duplicate),
           "escaped duplicate nested key was published after lossy canonicalization");
     escaped["$defs"]["pair"]["additionalProperties"] = Json{{"const", 9}};
     escaped["$defs"]["pair"]["required"]             = {"y"};
     escaped_grammar                                  = schema_grammar(escaped);
-    check(!escaped_grammar->decode_call(envelope(
-              "check", {{"array", R"([{"y":2,"x":1}])"}, {"object", R"({"y":1,"\u0078":9})"}})),
+    check(!ninfer::targets::qwen3_6::decode_tool_call(
+              *escaped_grammar, envelope("check", {{"array", R"([{"y":2,"x":1}])"},
+                                                   {"object", R"({"y":1,"\u0078":9})"}})),
           "escaped named key bypassed its value bound during final validation");
     const Json branch1{{"type", "object"},
                        {"properties", Json{{"a", Json{{"const", 1}}}, {"b", Json{{"const", 2}}}}},
@@ -852,7 +860,7 @@ int main(int argc, char** argv) {
         check(literal_argument.AcceptString(reasoning_prefix + literal_raw) &&
                   literal_argument.AcceptToken(7),
               "protocol prefix exclusion affected a schema-valid string argument");
-        const auto literal_call = grammar->decode_call(literal_raw);
+        const auto literal_call = ninfer::targets::qwen3_6::decode_tool_call(*grammar, literal_raw);
         check(literal_call && Json::parse(literal_call->arguments_json)["filePath"] == literal,
               "protocol prefix literal was not preserved in the decoded argument");
         xgrammar::GrammarMatcher prose_only(grammar->compiled);
@@ -871,20 +879,20 @@ int main(int argc, char** argv) {
             check(reasoning_exit.AcceptString("Let me use the tool.</think>\n" + raw),
                   "reasoning cannot exit into a legitimate tool call");
             fi::TokenGrammarState thinking_state(grammar);
-            std::vector<std::uint32_t> thinking_words(2 * fi::TokenGrammarState::mask_words);
+            std::vector<std::uint32_t> thinking_words(2 * fi::kTokenMaskWords);
             thinking_state.fill_masks(std::vector<ninfer::TokenId>{0, 1},
                                       std::vector<std::int32_t>{-1, 0}, thinking_words);
-            check((thinking_words[fi::TokenGrammarState::mask_words] & (1u << 2)) == 0,
+            check((thinking_words[fi::kTokenMaskWords] & (1u << 2)) == 0,
                   "speculative child can complete a tool opener inside reasoning");
             thinking_state.preview(std::vector<ninfer::TokenId>{1});
             thinking_state.commit_preview();
             thinking_state.fill_masks(
                 std::vector<ninfer::TokenId>{0}, std::vector<std::int32_t>{-1},
-                std::span<std::uint32_t>(thinking_words).first(fi::TokenGrammarState::mask_words));
+                std::span<std::uint32_t>(thinking_words).first(fi::kTokenMaskWords));
             check((thinking_words[0] & (1u << 2)) == 0,
                   "next committed round can complete a tool opener inside reasoning");
         }
-        const auto call = grammar->decode_call(raw);
+        const auto call = ninfer::targets::qwen3_6::decode_tool_call(*grammar, raw);
         check(call.has_value(), "valid complete tool failed typed decoding");
         if (call) {
             const auto args = Json::parse(call->arguments_json);
@@ -895,10 +903,11 @@ int main(int argc, char** argv) {
         }
         auto bad = raw;
         bad.replace(bad.find("64"), 2, "65");
-        check(!grammar->decode_call(bad), "completed-call validation missed numeric bound");
+        check(!ninfer::targets::qwen3_6::decode_tool_call(*grammar, bad),
+              "completed-call validation missed numeric bound");
         auto whitespace = raw;
         whitespace.replace(whitespace.find("true"), 4, "  indented\n\n");
-        const auto preserved = grammar->decode_call(whitespace);
+        const auto preserved = ninfer::targets::qwen3_6::decode_tool_call(*grammar, whitespace);
         check(preserved && Json::parse(preserved->arguments_json)["filePath"] == "  indented\n\n",
               "tool string lost indentation or trailing newlines");
         xgrammar::GrammarMatcher matcher(grammar->compiled);
@@ -949,10 +958,10 @@ int main(int argc, char** argv) {
         // column adjacency, determines which grammar state licenses sampling.
         const std::vector<ninfer::TokenId> draft{0, 8, 5, 9, 6};
         const std::vector<std::int32_t> parents{-1, 0, 0, 2, 2};
-        std::vector<std::uint32_t> tree_words(draft.size() * fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> tree_words(draft.size() * fi::kTokenMaskWords);
         auto tree_allows = [&](int node, int token) {
-            return (tree_words[node * fi::TokenGrammarState::mask_words + token / 32] &
-                    (1u << (token % 32))) != 0;
+            return (tree_words[node * fi::kTokenMaskWords + token / 32] & (1u << (token % 32))) !=
+                   0;
         };
         state.fill_masks(draft, parents, tree_words);
         check(tree_allows(0, 5) && !tree_allows(0, 8), "root grammar state was not applied");
@@ -977,7 +986,7 @@ int main(int argc, char** argv) {
         check(bad_preview, "invalid preview was accepted");
         state.preview(suffix);
         state.commit_preview();
-        std::vector<std::uint32_t> root_words(fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> root_words(fi::kTokenMaskWords);
         state.fill_masks(std::vector<ninfer::TokenId>{0}, std::vector<std::int32_t>{-1},
                          root_words);
         check((root_words[0] & (1u << 7)) != 0, "committed tool cannot terminate");
@@ -997,10 +1006,10 @@ int main(int argc, char** argv) {
         state.commit_preview();
         state.preview(suffix);
         state.commit_preview();
-        std::vector<std::uint32_t> stopped_words(3 * fi::TokenGrammarState::mask_words);
+        std::vector<std::uint32_t> stopped_words(3 * fi::kTokenMaskWords);
         state.fill_masks(std::vector<ninfer::TokenId>{0, 7, 8}, std::vector<std::int32_t>{-1, 0, 1},
                          stopped_words);
-        check((stopped_words[fi::TokenGrammarState::mask_words] & (1u << 8)) != 0,
+        check((stopped_words[fi::kTokenMaskWords] & (1u << 8)) != 0,
               "post-EOS speculative column tried to continue a terminated matcher");
         fi::TokenGrammarState ignored_stop(grammar, {7});
         ignored_stop.preview(prefix);
@@ -1014,7 +1023,7 @@ int main(int argc, char** argv) {
         ignored_stop.commit_preview();
         ignored_stop.fill_masks(std::vector<ninfer::TokenId>{0, 7, 1},
                                 std::vector<std::int32_t>{-1, 0, 1}, stopped_words);
-        check((stopped_words[fi::TokenGrammarState::mask_words] & (1u << 1)) != 0,
+        check((stopped_words[fi::kTokenMaskWords] & (1u << 1)) != 0,
               "disabled EOS prevented a subsequent tool call");
         ignored_stop.preview(std::vector<ninfer::TokenId>{1, 2, 3, 4, 5, 6, 7});
         ignored_stop.commit_preview();
@@ -1109,7 +1118,7 @@ int main(int argc, char** argv) {
         const auto valid_call = envelope("read", {{"limit", "2"}, {"filePath", "notes"}});
         xgrammar::GrammarMatcher recovered_matcher(recovered->compiled);
         check(recovered_matcher.AcceptString(valid_call) && recovered_matcher.AcceptToken(7) &&
-                  recovered->decode_call(valid_call).has_value(),
+                  ninfer::targets::qwen3_6::decode_tool_call(*recovered, valid_call).has_value(),
               "rejected schema left asynchronous compiler caches unusable");
     }
     for (const char* bound : {"minLength", "maxLength"}) {
@@ -1136,7 +1145,8 @@ int main(int argc, char** argv) {
     xgrammar::GrammarMatcher union_matcher(union_grammar->compiled);
     check(union_matcher.AcceptString(union_call),
           "root alternative rejected a valid Qwen envelope");
-    const auto decoded_union = union_grammar->decode_call(union_call);
+    const auto decoded_union =
+        ninfer::targets::qwen3_6::decode_tool_call(*union_grammar, union_call);
     check(decoded_union && Json::parse(decoded_union->arguments_json)["filePath"] == "true",
           "root schema alternatives lost the declared string type");
     auto scalar_union = Json::parse(tools[0]);
@@ -1147,11 +1157,12 @@ int main(int argc, char** argv) {
     scalar_call.replace(scalar_call.find("true"), 4, "1");
     xgrammar::GrammarMatcher scalar_matcher(scalar_grammar->compiled);
     check(scalar_matcher.AcceptString(scalar_call), "valid scalar-alternative envelope rejected");
-    const auto scalar = scalar_grammar->decode_call(scalar_call);
+    const auto scalar = ninfer::targets::qwen3_6::decode_tool_call(*scalar_grammar, scalar_call);
     check(scalar && Json::parse(scalar->arguments_json)["filePath"] == "1",
           "scalar union decoded a disallowed integer instead of its valid string alternative");
     scalar_call.replace(scalar_call.find("\n1\n"), 3, "\n3\n");
-    const auto decoded_numeric = scalar_grammar->decode_call(scalar_call);
+    const auto decoded_numeric =
+        ninfer::targets::qwen3_6::decode_tool_call(*scalar_grammar, scalar_call);
     check(decoded_numeric && Json::parse(decoded_numeric->arguments_json)["filePath"] == 3,
           "scalar union did not retain the valid numeric alternative");
     auto embedded             = Json::parse(tools[0]);
@@ -1164,7 +1175,8 @@ int main(int argc, char** argv) {
     xgrammar::GrammarMatcher embedded_matcher(embedded_grammar->compiled);
     check(embedded_matcher.AcceptString(embedded_call),
           "declared XML-looking string was not generatable");
-    const auto embedded_value = embedded_grammar->decode_call(embedded_call);
+    const auto embedded_value =
+        ninfer::targets::qwen3_6::decode_tool_call(*embedded_grammar, embedded_call);
     check(embedded_value && Json::parse(embedded_value->arguments_json)["filePath"] == literal,
           "literal XML-looking argument was truncated or interpreted as another parameter");
     std::cout << "tool grammar failures=" << failures << '\n';
