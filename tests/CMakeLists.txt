@@ -639,6 +639,20 @@ set_property(TEST ninfer_linear_s8_a8_test APPEND PROPERTY LABELS slow)
 ninfer_add_op_test(ninfer_grouped_linear_test
   SOURCES ops/test_grouped_linear.cpp ops/linear/s8_a8_test_common.cpp
   LIBRARIES ninfer_ops)
+# iq_clamped_experts: the DeepSeek-V4.1-Flash routed experts on the RTX 5090 against an FP64
+# oracle for every layer codec pair; the --real case binds eight records per codec pair of the
+# artifact named by NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and skips without it.
+ninfer_add_op_test(ninfer_iq_clamped_experts_test
+  SOURCES ops/test_iq_clamped_experts.cpp
+  LIBRARIES ninfer_ops ninfer_artifact)
+set_property(TEST ninfer_iq_clamped_experts_test APPEND PROPERTY LABELS slow)
+add_test(NAME ninfer_iq_clamped_experts_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --real)
+set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
+  LABELS "kernel;slow" SKIP_RETURN_CODE 77)
+ninfer_add_op_test(ninfer_iq_expert_partition_test
+  SOURCES ops/test_iq_expert_partition.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)

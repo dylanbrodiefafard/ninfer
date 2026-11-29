@@ -1,0 +1,397 @@
+#pragma once
+
+// ninfer::ops::detail - sm_120 lane decode of the DeepSeek-V4.1-Flash IQ expert record
+// (ninfer/ops/iq_expert_record.h, storage-layouts.md Section 8) into int8 m16n8k32 A fragments,
+// and the per-16-scale token mapping of the MMA. The portable stream offsets, sign and scale
+// primitives are in ops/kernel/iq_expert_common.h; this header adds the CUDA register forms.
+//
+// Fragment ownership. Lane L = 4 g + t of a warp owns local rows g (r = 0) and g + 8 (r = 1) of a
+// chunk and, in every 32-K sub-block ib, the eight-weight group t (K offsets 32 ib + 8 t .. + 7).
+// m16n8k32 s8 takes A slots 4 t + i and 16 + 4 t + i of rows g and g + 8 from lane (g, t); with the
+// K permutation slot 4 t + i -> 8 t + i, slot 16 + 4 t + i -> 8 t + 4 + i applied to A and B alike
+// (every product still pairs a weight with the activation of its own K) a lane's A registers are
+// its decoded group: w[r][0] weights 0..3 and w[r][1] weights 4..7 of row r. The B operand of
+// lane (g, t) is then column g's eight activation bytes at the same K offsets, one 8-byte load,
+// and the D fragment holds rows g, g + 8 at columns 2 t and 2 t + 1.
+//
+// Every decoded code is the exact int8 of the GGUF weight divided by its scale d (2 s + 1) / 8:
+// IQ2 magnitudes {8, 25, 43} with their signs, IQ1_M 8 (g + delta) in {+-1, +-7, +-9}.
+
+#include "ops/kernel/iq_expert_common.h"
+#include "ops/kernel/iq_grids.h"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace ninfer::ops::detail::iq_mma {
+
+using ninfer::ops::iq::apply_signs;
+using ninfer::ops::iq::bits3;
+using ninfer::ops::iq::half_to_float;
+using ninfer::ops::iq::ksign_byte;
+using ninfer::ops::iq::sign_mask4;
+
+inline constexpr int kSubBlocks = 8; // 32-K sub-blocks per 256-K super-block
+
+// --- Device grid tables ---------------------------------------------------------------------
+//
+// IQ2_XXS and IQ2_XS use the GGUF magnitude grids unchanged (byte j = weight j). IQ1_M stores
+// g + 1 in {0, 1, 2} of weight b in the low nibble of byte b and of weight b + 4 in its high
+// nibble, so one 32-bit word gives all eight weights. Each CTA copies its table into shared
+// memory (iq_stage_grid) before decoding.
+
+template <class Word, int N>
+struct IqGridTable {
+    Word words[N];
+};
+
+constexpr IqGridTable<std::uint64_t, 256> iq2xxs_grid_table() {
+    IqGridTable<std::uint64_t, 256> table{};
+    for (int i = 0; i < 256; ++i) { table.words[i] = ops::iq::kIq2xxsGrid[i]; }
+    return table;
+}
+
+constexpr IqGridTable<std::uint64_t, 512> iq2xs_grid_table() {
+    IqGridTable<std::uint64_t, 512> table{};
+    for (int i = 0; i < 512; ++i) { table.words[i] = ops::iq::kIq2xsGrid[i]; }
+    return table;
+}
+
+constexpr IqGridTable<std::uint32_t, 2048> iq1m_grid_table() {
+    IqGridTable<std::uint32_t, 2048> table{};
+    for (int i = 0; i < 2048; ++i) {
+        std::uint32_t word = 0;
+        for (int b = 0; b < 4; ++b) {
+            // A grid byte is 0xFF, 0x00 or 0x01 (-1, 0, +1); + 1 maps it to 0, 1, 2.
+            const auto low =
+                static_cast<std::uint32_t>((ops::iq::kIq1sGrid[i] >> (8 * b)) + 1U) & 0xFFU;
+            const auto high =
+                static_cast<std::uint32_t>((ops::iq::kIq1sGrid[i] >> (8 * (b + 4))) + 1U) & 0xFFU;
+            word |= (low | (high << 4)) << (8 * b);
+        }
+        table.words[i] = word;
+    }
+    return table;
+}
+
+// Constant initialization from constexpr functions: nothing runs, so nothing can throw.
+// NOLINTBEGIN(bugprone-throwing-static-initialization)
+__device__ const IqGridTable<std::uint64_t, 256> kIq2XxsDeviceGrid = iq2xxs_grid_table();
+__device__ const IqGridTable<std::uint64_t, 512> kIq2XsDeviceGrid  = iq2xs_grid_table();
+__device__ const IqGridTable<std::uint32_t, 2048> kIq1MDeviceGrid  = iq1m_grid_table();
+
+// NOLINTEND(bugprone-throwing-static-initialization)
+
+// --- Lane codecs ----------------------------------------------------------------------------
+//
+// Each codec provides, for one chunk and one lane:
+//   Raw                       the lane's chunk bytes in registers;
+//   load<Stream>(chunk, lane) reads them (Stream: evict-first loads for records read once);
+//   scale_word / quad_scales  the lane's share of its quad's sub-block scales and their gather
+//                             from the four lanes t = 0..3 of the quad (kQuadScales codecs);
+//   level(raw, q, r, ib, h)   the integer level 2 s + 1 of row r, sub-block ib, 16-K half h;
+//   d8(raw, r)                the row's FP16 d / 8, exact in FP32;
+//   decode(raw, ib, grid, w)  the lane's group of sub-block ib as int8 (w[r][0] weights 0..3,
+//                             w[r][1] weights 4..7 of row r, byte i = weight i).
+
+template <bool Stream, class V>
+__device__ __forceinline__ V iq_record_load(const std::uint8_t* address) {
+    if constexpr (Stream) {
+        return __ldcs(reinterpret_cast<const V*>(address));
+    } else {
+        return __ldg(reinterpret_cast<const V*>(address));
+    }
+}
+
+__device__ __forceinline__ std::uint32_t iq_word(const std::uint8_t* address) {
+    return __ldg(reinterpret_cast<const unsigned int*>(address));
+}
+
+__device__ __forceinline__ std::uint32_t word_at(const uint4& v, int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
+// IQ2_XXS chunk: [0, 512) grid indices, lane L's 16 bytes at 16 L, byte e = 2 ib + r;
+// [512, 1024) signs and scales, lane L's 16 bytes as two 64-bit halves: half ib / 4 holds the
+// 7-bit sign index of entry (r, ib) at bit 7 (2 (ib % 4) + r), and its byte 7 the 4-bit scales of
+// sub-block 2 t (low half) or 2 t + 1 (high half), row r in nibble r; [1024, 1056) FP16 d of rows
+// g, g + 8 as one word at 1024 + 4 g. Level per 32 K.
+struct IqLaneIq2Xxs {
+    using Layout                      = ops::iq::Iq2XxsChunk;
+    static constexpr int kChunkBytes  = Layout::kBytes;
+    static constexpr bool kPer16      = false;
+    static constexpr bool kQuadScales = true;
+    static constexpr int kGridWords   = 256;
+    using GridWord                    = std::uint64_t;
+    using QuadScales                  = std::uint64_t; // nibble (r, ib) at bit 8 ib + 4 r
+
+    struct Raw {
+        uint4 idx;
+        uint4 sgn;
+        std::uint32_t d;
+    };
+
+    __device__ static const GridWord* device_grid() { return kIq2XxsDeviceGrid.words; }
+
+    template <bool Stream>
+    __device__ static Raw load(const std::uint8_t* chunk, int lane) {
+        Raw raw;
+        raw.idx = iq_record_load<Stream, uint4>(chunk + 16 * lane);
+        raw.sgn = iq_record_load<Stream, uint4>(chunk + Layout::kSignOffset + 16 * lane);
+        raw.d   = iq_word(chunk + Layout::kDOffset + 4 * (lane >> 2));
+        return raw;
+    }
+
+    __device__ static std::uint32_t scale_word(const Raw& raw) {
+        return (raw.sgn.y >> 24) | ((raw.sgn.w >> 24) << 8);
+    }
+
+    __device__ static QuadScales quad_scales(const std::uint32_t (&words)[4]) {
+        return static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1]) << 16) |
+               (static_cast<std::uint64_t>(words[2]) << 32) |
+               (static_cast<std::uint64_t>(words[3]) << 48);
+    }
+
+    __device__ static int level(const Raw& /*raw*/, QuadScales q, int r, int ib, int /*h*/) {
+        return 2 * static_cast<int>((q >> (8 * ib + 4 * r)) & 15U) + 1;
+    }
+
+    __device__ static float d8(const Raw& raw, int r) {
+        return half_to_float(raw.d >> (16 * r)) * 0.125F;
+    }
+
+    __device__ static void decode(const Raw& raw, int ib, const GridWord* grid,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int e             = 2 * ib + r;
+            const std::uint32_t idx = (word_at(raw.idx, e >> 2) >> (8 * (e & 3))) & 0xFFU;
+            const std::uint32_t lo  = ib < 4 ? raw.sgn.x : raw.sgn.z;
+            const std::uint32_t hi  = ib < 4 ? raw.sgn.y : raw.sgn.w;
+            const std::uint64_t half =
+                static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32);
+            const auto s7 = static_cast<std::uint32_t>(half >> (7 * (2 * (ib & 3) + r))) & 0x7FU;
+            const std::uint32_t signs = ksign_byte(s7);
+            const std::uint64_t value = grid[idx];
+            w[r][0] = apply_signs(static_cast<std::uint32_t>(value), sign_mask4(signs));
+            w[r][1] = apply_signs(static_cast<std::uint32_t>(value >> 32), sign_mask4(signs >> 4));
+        }
+    }
+};
+
+// IQ2_XS chunk: [0, 512) and [512, 1024) the GGUF 16-bit codes (9-bit grid index, 7-bit sign
+// index) of entries with ib < 4 and ib >= 4, lane L's 16 bytes at 16 L of each, halfword e % 8;
+// [1024, 1152) scales, lane L's word at 1024 + 4 L holding the GGUF scale bytes of sub-blocks 2 t
+// and 2 t + 1 (byte 2 (ib % 2) + r; low nibble half 0, high nibble half 1); [1152, 1184) FP16 d as
+// for IQ2_XXS. Level per 16 K.
+struct IqLaneIq2Xs {
+    using Layout                      = ops::iq::Iq2XsChunk;
+    static constexpr int kChunkBytes  = Layout::kBytes;
+    static constexpr bool kPer16      = true;
+    static constexpr bool kQuadScales = true;
+    static constexpr int kGridWords   = 512;
+    using GridWord                    = std::uint64_t;
+
+    struct QuadScales {
+        std::uint32_t w[4]; // word of lane t of the quad
+    };
+
+    struct Raw {
+        uint4 code_low;
+        uint4 code_high;
+        std::uint32_t sc;
+        std::uint32_t d;
+    };
+
+    __device__ static const GridWord* device_grid() { return kIq2XsDeviceGrid.words; }
+
+    template <bool Stream>
+    __device__ static Raw load(const std::uint8_t* chunk, int lane) {
+        Raw raw;
+        raw.code_low  = iq_record_load<Stream, uint4>(chunk + 16 * lane);
+        raw.code_high = iq_record_load<Stream, uint4>(chunk + Layout::kCodeHighOffset + 16 * lane);
+        raw.sc        = iq_word(chunk + Layout::kScaleOffset + 4 * lane);
+        raw.d         = iq_word(chunk + Layout::kDOffset + 4 * (lane >> 2));
+        return raw;
+    }
+
+    __device__ static std::uint32_t scale_word(const Raw& raw) { return raw.sc; }
+
+    __device__ static QuadScales quad_scales(const std::uint32_t (&words)[4]) {
+        return QuadScales{{words[0], words[1], words[2], words[3]}};
+    }
+
+    __device__ static int level(const Raw& /*raw*/, const QuadScales& q, int r, int ib, int h) {
+        return 2 * static_cast<int>((q.w[ib >> 1] >> (16 * (ib & 1) + 8 * r + 4 * h)) & 15U) + 1;
+    }
+
+    __device__ static float d8(const Raw& raw, int r) {
+        return half_to_float(raw.d >> (16 * r)) * 0.125F;
+    }
+
+    __device__ static void decode(const Raw& raw, int ib, const GridWord* grid,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int e               = (2 * ib + r) & 7;
+            const uint4& codes        = ib < 4 ? raw.code_low : raw.code_high;
+            const std::uint32_t code  = (word_at(codes, e >> 1) >> (16 * (e & 1))) & 0xFFFFU;
+            const std::uint32_t signs = ksign_byte(code >> 9);
+            const std::uint64_t value = grid[code & 511U];
+            w[r][0] = apply_signs(static_cast<std::uint32_t>(value), sign_mask4(signs));
+            w[r][1] = apply_signs(static_cast<std::uint32_t>(value >> 32), sign_mask4(signs >> 4));
+        }
+    }
+};
+
+// IQ1_M chunk: [0, 512) low index bytes, lane L's 16 bytes at 16 L, byte e; [512, 768) the GGUF
+// qh nibbles (index bits 8..10, delta sign in bit 3), lane L's 8 bytes at 512 + 8 L, nibble e;
+// [768, 864) 3-bit scales, the 12 bytes of quad g at 768 + 12 g as one 96-bit value with field
+// (r, ib, h) at bit 3 (16 r + 2 ib + h); [864, 896) the FP16 d extracted from the GGUF scale words,
+// as for IQ2_XXS. Codes decode to q8 = 8 (g + delta). Level per 16 K.
+struct IqLaneIq1M {
+    using Layout                      = ops::iq::Iq1MChunk;
+    static constexpr int kChunkBytes  = Layout::kBytes;
+    static constexpr bool kPer16      = true;
+    static constexpr bool kQuadScales = false;
+    static constexpr int kGridWords   = 2048;
+    using GridWord                    = std::uint32_t;
+
+    struct QuadScales {};
+
+    struct Raw {
+        uint4 qs;
+        uint2 qh;
+        std::uint32_t sc[3];
+        std::uint32_t d;
+    };
+
+    __device__ static const GridWord* device_grid() { return kIq1MDeviceGrid.words; }
+
+    template <bool Stream>
+    __device__ static Raw load(const std::uint8_t* chunk, int lane) {
+        const int g = lane >> 2;
+        Raw raw;
+        raw.qs = iq_record_load<Stream, uint4>(chunk + 16 * lane);
+        raw.qh = iq_record_load<Stream, uint2>(chunk + Layout::kQhOffset + 8 * lane);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            raw.sc[i] = iq_word(chunk + Layout::kScaleOffset + 12 * g + 4 * i);
+        }
+        raw.d = iq_word(chunk + Layout::kDOffset + 4 * g);
+        return raw;
+    }
+
+    __device__ static std::uint32_t scale_word(const Raw& /*raw*/) { return 0; }
+
+    __device__ static QuadScales quad_scales(const std::uint32_t (& /*words*/)[4]) { return {}; }
+
+    __device__ static int level(const Raw& raw, QuadScales /*q*/, int r, int ib, int h) {
+        // Both halves at constant bit positions (r and ib are unrolled constants; h may be a lane
+        // value), so the three words stay in registers.
+        const int p           = 3 * (16 * r + 2 * ib);
+        const std::uint32_t s = h == 0 ? bits3(raw.sc, p) : bits3(raw.sc, p + 3);
+        return 2 * static_cast<int>(s) + 1;
+    }
+
+    __device__ static float d8(const Raw& raw, int r) {
+        return half_to_float(raw.d >> (16 * r)) * 0.125F;
+    }
+
+    __device__ static void decode(const Raw& raw, int ib, const GridWord* grid,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int e               = 2 * ib + r;
+            const std::uint32_t low   = (word_at(raw.qs, e >> 2) >> (8 * (e & 3))) & 0xFFU;
+            const std::uint32_t qh    = e < 8 ? raw.qh.x : raw.qh.y;
+            const std::uint32_t nib   = (qh >> (4 * (e & 7))) & 0xFU;
+            const std::uint32_t value = grid[low | ((nib & 7U) << 8)];
+            // Per byte 8 (n - 1) + (delta < 0 ? -1 : +1) = 8 n - 9 or 8 n - 7 with n in {0, 1, 2}:
+            // 0x80 + 8 n - k stays in [0x77, 0x89] (no byte borrows), and ^ 0x80 maps it to the
+            // two's-complement value.
+            const std::uint32_t k   = (nib & 8U) != 0 ? 0x09090909U : 0x07070707U;
+            const std::uint32_t n03 = value & 0x0F0F0F0FU;
+            const std::uint32_t n47 = (value >> 4) & 0x0F0F0F0FU;
+            w[r][0]                 = (((n03 << 3) | 0x80808080U) - k) ^ 0x80808080U;
+            w[r][1]                 = (((n47 << 3) | 0x80808080U) - k) ^ 0x80808080U;
+        }
+    }
+};
+
+// Copies a codec's grid table into shared memory (16-byte units; every table is a multiple of 16
+// bytes). The caller synchronizes before the first decode.
+template <class Codec>
+__device__ __forceinline__ void iq_stage_grid(typename Codec::GridWord* grid) {
+    constexpr int kBytes = Codec::kGridWords * static_cast<int>(sizeof(typename Codec::GridWord));
+    static_assert(kBytes % 16 == 0);
+    const auto* source = reinterpret_cast<const uint4*>(Codec::device_grid());
+    for (int i = static_cast<int>(threadIdx.x); i < kBytes / 16;
+         i += static_cast<int>(blockDim.x)) {
+        reinterpret_cast<uint4*>(grid)[i] = __ldg(source + i);
+    }
+}
+
+// The quad's scales of the lane's chunk, gathered from its four lanes (every lane must call it).
+template <class Codec>
+__device__ __forceinline__ typename Codec::QuadScales iq_quad_scales(const typename Codec::Raw& raw,
+                                                                     int lane) {
+    if constexpr (Codec::kQuadScales) {
+        const std::uint32_t word = Codec::scale_word(raw);
+        std::uint32_t words[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { words[i] = __shfl_sync(0xFFFFFFFFU, word, (lane & ~3) | i); }
+        return Codec::quad_scales(words);
+    } else {
+        return {};
+    }
+}
+
+// --- Per-16-scale token mapping -------------------------------------------------------------
+//
+// Per-16-scale codecs (IQ2_XS, IQ1_M) cannot mix the two 16-K halves (groups t = 0, 1 and 2, 3)
+// in one int32 sum. MmaMode chooses how the eight B columns of an m16n8k32 step carry them:
+//   Plain         per-32 levels: B column n is token n; one MMA per sub-block.
+//   SplitHalves   per-16 levels, at most four tokens: B column n is token n % 4 restricted to the
+//                 K of half n / 4 (zero elsewhere), so one MMA yields both halves' sums; a final
+//                 exchange with lane t ^ 2 adds them, leaving tokens 2 t + j in lanes t < 2.
+//   MaskedHalves  per-16 levels, up to eight tokens: two MMAs per sub-block, pass p restricting B
+//                 to half p; B column n is token n.
+enum class MmaMode { Plain, SplitHalves, MaskedHalves };
+
+template <class Codec, int TMax>
+__host__ __device__ constexpr MmaMode mma_mode() {
+    static_assert(TMax >= 1 && TMax <= 8);
+    if constexpr (!Codec::kPer16) { return MmaMode::Plain; }
+    if constexpr (TMax <= 4) { return MmaMode::SplitHalves; }
+    return MmaMode::MaskedHalves;
+}
+
+__host__ __device__ constexpr int mma_passes(MmaMode mode) {
+    return mode == MmaMode::MaskedHalves ? 2 : 1;
+}
+
+// Token of lane (g, t)'s B column for pass `pass`, or -1 when the column is zero.
+__device__ __forceinline__ int mma_b_token(MmaMode mode, int g, int t, int pass, int tokens) {
+    int token = g;
+    if (mode == MmaMode::SplitHalves) {
+        token = g & 3;
+        if ((g >> 2) != (t >> 1)) { return -1; }
+    } else if (mode == MmaMode::MaskedHalves) {
+        if ((t >> 1) != pass) { return -1; }
+    }
+    return token < tokens ? token : -1;
+}
+
+// Token of lane t's D column 2 t + j (before the SplitHalves exchange).
+__device__ __forceinline__ int mma_d_token(MmaMode mode, int t, int j) {
+    return mode == MmaMode::SplitHalves ? 2 * (t & 1) + j : 2 * t + j;
+}
+
+// Level half of lane t's D columns for pass `pass`.
+__device__ __forceinline__ int mma_d_half(MmaMode mode, int t, int pass) {
+    return mode == MmaMode::SplitHalves ? (t >> 1) : mode == MmaMode::MaskedHalves ? pass : 0;
+}
+
+} // namespace ninfer::ops::detail::iq_mma

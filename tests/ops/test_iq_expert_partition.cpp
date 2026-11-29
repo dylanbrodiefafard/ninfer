@@ -1,0 +1,241 @@
+// iq_expert_partition and iq_expert_prefill_routes: exact oracles at the DeepSeek-V4.1-Flash
+// helper-split geometry (192 experts, six routes, rounds up to 96 columns, prefill up to 4096).
+// Every output byte is compared with the oracle's; compact columns past the participant count
+// must keep their sentinel bytes. Local sets cover all-local (no participant), none-local and
+// random masks, with out-of-range ids (clamped by contract) in some calls.
+
+#include "ninfer/ops/i8g32_activation.h"
+#include "ninfer/ops/iq_clamped_experts.h"
+#include "ninfer/ops/iq_expert_partition.h"
+#include "ops/op_tester.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace ninfer;
+
+namespace {
+
+constexpr int kHidden  = ops::kIqExpertHidden;
+constexpr int kGroups  = kHidden / 32;
+constexpr int kRoutes  = ops::kIqExpertRoutesPerToken;
+constexpr int kExperts = ops::kIqExpertsPerLayer;
+constexpr int kWords   = ops::kIqExpertMaskWords;
+
+using test::cuda_check;
+
+template <class T>
+void upload(const Tensor& t, const std::vector<T>& host) {
+    cuda_check(cudaMemcpy(t.data, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice),
+               "upload");
+}
+
+template <class T>
+std::vector<T> download(const Tensor& t, std::size_t count) {
+    std::vector<T> host(count);
+    cuda_check(cudaMemcpy(host.data(), t.data, count * sizeof(T), cudaMemcpyDeviceToHost),
+               "download");
+    return host;
+}
+
+void fill_bytes(const Tensor& t, int value) {
+    cuda_check(cudaMemset(t.data, value, t.bytes()), "memset");
+}
+
+bool local_bit(const std::vector<std::uint32_t>& local, int id) {
+    const int e = std::clamp(id, 0, kExperts - 1);
+    return ((local[static_cast<std::size_t>(e / 32)] >> (e % 32)) & 1U) != 0;
+}
+
+// Random ids (with `wild` out-of-range ids), weights and activation.
+struct Inputs {
+    int tokens = 0;
+    std::vector<std::int32_t> ids;
+    std::vector<float> weights;
+    std::vector<std::int8_t> codes;   // group-major [160][T][32]
+    std::vector<float> params;        // group-major [160][T][2]
+    std::vector<std::uint32_t> local; // [6]
+};
+
+Inputs make_inputs(int tokens, int local_mode, bool wild, std::mt19937_64& rng) {
+    Inputs in;
+    in.tokens = tokens;
+    std::uniform_int_distribution<int> expert(0, kExperts - 1);
+    std::uniform_real_distribution<float> weight(0.05F, 1.0F);
+    for (int i = 0; i < tokens * kRoutes; ++i) {
+        int id = expert(rng);
+        if (wild && i % 17 == 3) { id = i % 2 == 0 ? -5 : 1000; }
+        in.ids.push_back(id);
+        in.weights.push_back(weight(rng));
+    }
+    in.codes.resize(static_cast<std::size_t>(kGroups) * tokens * 32);
+    for (auto& c : in.codes) { c = static_cast<std::int8_t>(static_cast<int>(rng() % 255) - 127); }
+    in.params.resize(static_cast<std::size_t>(kGroups) * tokens * 2);
+    for (auto& p : in.params) { p = weight(rng); }
+    in.local.assign(kWords, 0);
+    for (int w = 0; w < kWords; ++w) {
+        in.local[static_cast<std::size_t>(w)] = local_mode == 0 ? 0xFFFFFFFFU
+                                                : local_mode == 1
+                                                    ? 0U
+                                                    : static_cast<std::uint32_t>(rng());
+    }
+    return in;
+}
+
+int check_partition(int tokens, int capacity, int local_mode, bool wild, std::mt19937_64& rng) {
+    const Inputs in = make_inputs(tokens, local_mode, wild, rng);
+    DeviceArena arena(64ULL << 20);
+    ops::I8G32Activation x = ops::allocate_i8g32_activation(arena, kHidden, tokens);
+    upload(x.codes, in.codes);
+    upload(x.group_params, in.params);
+    Tensor ids            = arena.alloc(DType::I32, {kRoutes, tokens});
+    Tensor weights        = arena.alloc(DType::FP32, {kRoutes, tokens});
+    Tensor local          = arena.alloc(DType::I32, {kWords});
+    Tensor routed_local   = arena.alloc(DType::I32, {kWords});
+    Tensor compact_map    = arena.alloc(DType::I32, {tokens});
+    Tensor compact_count  = arena.alloc(DType::I32, {1});
+    Tensor compact_codes  = arena.alloc(DType::I8, {kHidden, capacity});
+    Tensor compact_scales = arena.alloc(DType::FP32, {kGroups, capacity});
+    Tensor compact_ids    = arena.alloc(DType::I32, {kRoutes, capacity});
+    Tensor compact_wts    = arena.alloc(DType::FP32, {kRoutes, capacity});
+    upload(ids, in.ids);
+    upload(weights, in.weights);
+    upload(local, in.local);
+    for (const Tensor* t : {&routed_local, &compact_map, &compact_count, &compact_codes,
+                            &compact_scales, &compact_ids, &compact_wts}) {
+        fill_bytes(*t, 0x5A);
+    }
+    ops::iq_expert_partition(x, ids, weights, local, routed_local, compact_map, compact_count,
+                             compact_codes, compact_scales, compact_ids, compact_wts, nullptr);
+    test::cuda_synchronize();
+
+    // Oracle.
+    std::vector<std::int32_t> map(static_cast<std::size_t>(tokens), -1);
+    std::vector<int> source;
+    for (int t = 0; t < tokens; ++t) {
+        bool participates = false;
+        for (int j = 0; j < kRoutes; ++j) {
+            participates |= !local_bit(in.local, in.ids[static_cast<std::size_t>(t) * kRoutes + j]);
+        }
+        if (participates) {
+            map[static_cast<std::size_t>(t)] = static_cast<int>(source.size());
+            source.push_back(t);
+        }
+    }
+    const auto n        = static_cast<int>(source.size());
+    const std::size_t c = static_cast<std::size_t>(capacity);
+    std::vector<std::int8_t> want_codes(c * kHidden, 0x5A);
+    std::vector<std::uint8_t> sentinel4(4, 0x5A);
+    float sentinel_f        = 0.0F;
+    std::int32_t sentinel_i = 0;
+    std::memcpy(&sentinel_f, sentinel4.data(), 4);
+    std::memcpy(&sentinel_i, sentinel4.data(), 4);
+    std::vector<float> want_scales(c * kGroups, sentinel_f);
+    std::vector<std::int32_t> want_ids(c * kRoutes, sentinel_i);
+    std::vector<float> want_wts(c * kRoutes, sentinel_f);
+    for (int r = 0; r < n; ++r) {
+        const auto t  = static_cast<std::size_t>(source[static_cast<std::size_t>(r)]);
+        const auto rr = static_cast<std::size_t>(r);
+        for (int g = 0; g < kGroups; ++g) {
+            for (int i = 0; i < 32; ++i) {
+                want_codes[rr * kHidden + static_cast<std::size_t>(32 * g + i)] =
+                    in.codes[(static_cast<std::size_t>(g) * tokens + t) * 32 + i];
+            }
+            want_scales[rr * kGroups + g] =
+                in.params[(static_cast<std::size_t>(g) * tokens + t) * 2];
+        }
+        for (int j = 0; j < kRoutes; ++j) {
+            const std::int32_t id = in.ids[t * kRoutes + j];
+            const bool helper     = !local_bit(in.local, id);
+            want_ids[rr * kRoutes + j] =
+                helper ? std::clamp(id, 0, kExperts - 1) : ops::kIqPartitionInactiveExpert;
+            want_wts[rr * kRoutes + j] = helper ? in.weights[t * kRoutes + j] : 0.0F;
+        }
+    }
+    int failures      = 0;
+    const auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::printf("  FAIL partition T=%d C=%d mode %d%s: %s\n", tokens, capacity, local_mode,
+                        wild ? " wild" : "", what);
+            ++failures;
+        }
+    };
+    const auto bits_equal = [](const auto& a, const auto& b) {
+        return a.size() == b.size() &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+    expect(bits_equal(download<std::uint32_t>(routed_local, kWords), in.local), "routed_local");
+    expect(download<std::int32_t>(compact_map, map.size()) == map, "compact_map");
+    expect(download<std::int32_t>(compact_count, 1)[0] == n, "compact_count");
+    expect(download<std::int8_t>(compact_codes, want_codes.size()) == want_codes, "compact_codes");
+    expect(bits_equal(download<float>(compact_scales, want_scales.size()), want_scales),
+           "compact_scales");
+    expect(download<std::int32_t>(compact_ids, want_ids.size()) == want_ids, "compact_ids");
+    expect(bits_equal(download<float>(compact_wts, want_wts.size()), want_wts), "compact_weights");
+    if (failures == 0) {
+        std::printf("  PASS partition T=%d C=%d mode %d%s: %d participants\n", tokens, capacity,
+                    local_mode, wild ? " wild" : "", n);
+    }
+    return failures;
+}
+
+int check_prefill_routes(int tokens, bool wild, std::mt19937_64& rng) {
+    const Inputs in = make_inputs(tokens, 2, wild, rng);
+    DeviceArena arena(16ULL << 20);
+    Tensor ids        = arena.alloc(DType::I32, {kRoutes, tokens});
+    Tensor weights    = arena.alloc(DType::FP32, {kRoutes, tokens});
+    Tensor local      = arena.alloc(DType::I32, {kWords});
+    Tensor helper_ids = arena.alloc(DType::I32, {kRoutes, tokens});
+    Tensor helper_wts = arena.alloc(DType::FP32, {kRoutes, tokens});
+    upload(ids, in.ids);
+    upload(weights, in.weights);
+    upload(local, in.local);
+    ops::iq_expert_prefill_routes(ids, weights, local, helper_ids, helper_wts, nullptr);
+    test::cuda_synchronize();
+    std::vector<std::int32_t> want_ids(in.ids.size());
+    std::vector<float> want_wts(in.ids.size());
+    for (std::size_t i = 0; i < in.ids.size(); ++i) {
+        const bool helper = !local_bit(in.local, in.ids[i]);
+        want_ids[i] =
+            helper ? std::clamp(in.ids[i], 0, kExperts - 1) : ops::kIqPartitionInactiveExpert;
+        want_wts[i] = helper ? in.weights[i] : 0.0F;
+    }
+    const std::vector<float> got_wts = download<float>(helper_wts, want_wts.size());
+    const bool ok = download<std::int32_t>(helper_ids, want_ids.size()) == want_ids &&
+                    std::memcmp(got_wts.data(), want_wts.data(), want_wts.size() * 4) == 0;
+    std::printf("  %s prefill routes T=%d%s\n", ok ? "PASS" : "FAIL", tokens, wild ? " wild" : "");
+    return ok ? 0 : 1;
+}
+
+} // namespace
+
+int main() {
+    if (const int status = test::require_cuda(); status != 0) { return status; }
+    try {
+        std::mt19937_64 rng(20261129);
+        int failures = 0;
+        for (const int tokens : {1, 5, 31, 32, 33, 64, 96}) {
+            for (const int mode : {0, 1, 2}) {
+                failures += check_partition(tokens, tokens, mode, false, rng);
+            }
+            failures += check_partition(tokens, tokens + 3, 2, true, rng);
+        }
+        for (const int tokens : {1, 300, 4096}) {
+            failures += check_prefill_routes(tokens, false, rng);
+            failures += check_prefill_routes(tokens, true, rng);
+        }
+        std::printf("%s iq_expert_partition\n", failures == 0 ? "OK" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "iq_expert_partition: %s\n", e.what());
+        return 1;
+    }
+}
