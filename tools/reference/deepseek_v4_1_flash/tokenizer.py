@@ -119,17 +119,41 @@ class Tokenizer:
             parts = merged
         return tuple(self.ids[p] for p in parts)
 
-    def encode(self, text: str) -> list[int]:
-        """Token ids of `text`, with special and user-defined tokens recognised in the text."""
+    def encode(self, text: str, literal_spans=()) -> list[int]:
+        """Token ids of `text`, with special and user-defined tokens recognised in the text except
+        within `literal_spans`, sorted disjoint (begin, end) character ranges of client-supplied
+        text: an added token never starts inside a span or extends into one. Pre-tokenization
+        still runs over each whole run between added tokens."""
+        spans = list(literal_spans)
+        previous_end = 0
+        for begin, end in spans:
+            if begin >= end or end > len(text) or begin < previous_end:
+                raise ValueError("literal spans must be sorted, disjoint, nonempty and in range")
+            previous_end = end
         ids: list[int] = []
-        pos = 0
-        for m in self._added_re.finditer(text):
-            if m.start() > pos:
-                ids.extend(self._encode_plain(text[pos : m.start()]))
+        plain = 0
+        i = 0
+        span = 0
+        while i < len(text):
+            while span < len(spans) and spans[span][1] <= i:
+                span += 1
+            limit = len(text)
+            if span < len(spans):
+                if spans[span][0] <= i:
+                    i = spans[span][1]
+                    continue
+                limit = spans[span][0]
+            # The alternation is ordered longest first, so match() is the longest token at i.
+            m = self._added_re.match(text, i, limit)
+            if m is None:
+                i += 1
+                continue
+            if i > plain:
+                ids.extend(self._encode_plain(text[plain:i]))
             ids.append(self.added[m.group()])
-            pos = m.end()
-        if pos < len(text):
-            ids.extend(self._encode_plain(text[pos:]))
+            plain = i = m.end()
+        if plain < len(text):
+            ids.extend(self._encode_plain(text[plain:]))
         return ids
 
     def _encode_plain(self, text: str) -> list[int]:

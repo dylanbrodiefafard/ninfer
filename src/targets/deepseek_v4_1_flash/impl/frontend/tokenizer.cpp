@@ -247,18 +247,37 @@ Tokenizer::Tokenizer(Parsed parsed)
     offsets_.push_back(bytes_.size());
 }
 
-std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
+std::vector<TokenId> Tokenizer::encode(std::string_view text,
+                                       std::span<const ByteSpan> literal_spans) const {
+    std::size_t previous_end = 0;
+    for (const ByteSpan span : literal_spans) {
+        if (span.begin >= span.end || span.end > text.size() || span.begin < previous_end) {
+            throw std::invalid_argument(
+                "literal byte spans must be sorted, disjoint, nonempty and in range");
+        }
+        previous_end = span.end;
+    }
     std::vector<TokenId> ids;
     text::ByteLevelBpe::Scratch scratch;
-    std::size_t plain = 0;
+    std::size_t plain   = 0;
+    std::size_t literal = 0; // the first span that ends after i
     for (std::size_t i = 0; i < text.size(); ++i) {
+        while (literal < literal_spans.size() && literal_spans[literal].end <= i) { ++literal; }
+        std::size_t limit = text.size();
+        if (literal < literal_spans.size()) {
+            if (literal_spans[literal].begin <= i) {
+                i = literal_spans[literal].end - 1;
+                continue;
+            }
+            limit = literal_spans[literal].begin;
+        }
         if (!added_start_bytes_[static_cast<unsigned char>(text[i])]) { continue; }
-        // Leftmost-longest: the first position where any added token starts wins, with the
-        // longest token starting there.
+        // Leftmost-longest: the first position where an added token starts wins, with the
+        // longest token starting there that ends before the next literal span.
         std::size_t node        = 0;
         TokenId longest         = -1;
         std::size_t longest_end = i;
-        for (std::size_t j = i; j < text.size(); ++j) {
+        for (std::size_t j = i; j < limit; ++j) {
             const auto child = added_trie_[node].next[static_cast<unsigned char>(text[j])];
             if (child < 0) { break; }
             node = static_cast<std::size_t>(child);

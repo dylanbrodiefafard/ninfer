@@ -47,6 +47,38 @@ constexpr std::string_view kToolsTemplateTail =
 constexpr std::string_view kResponseFormatHead =
     "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
 
+// Prompt text with its client-supplied spans. Framing is the encoder's own text (special tokens,
+// turn markers, the tools and response-format templates, DSML tags); literal text comes from the
+// request and never encodes as an added token.
+class PromptBuilder {
+public:
+    PromptBuilder& framing(std::string_view text) {
+        prompt_.text.append(text);
+        return *this;
+    }
+
+    PromptBuilder& literal(std::string_view text) {
+        if (text.empty()) { return *this; }
+        const std::size_t begin = prompt_.text.size();
+        prompt_.text.append(text);
+        if (!prompt_.literal_spans.empty() && prompt_.literal_spans.back().end == begin) {
+            prompt_.literal_spans.back().end = prompt_.text.size();
+        } else {
+            prompt_.literal_spans.push_back({begin, prompt_.text.size()});
+        }
+        return *this;
+    }
+
+    PromptBuilder& literal_json(const PythonJson& value) {
+        return literal(dump_python_json(value));
+    }
+
+    [[nodiscard]] RenderedPrompt take() { return std::move(prompt_); }
+
+private:
+    RenderedPrompt prompt_;
+};
+
 // A tool name split at its "::" namespace qualifier, as `_split_tool_name` validates it.
 struct ToolName {
     std::optional<std::string> name_space;
@@ -127,20 +159,19 @@ PythonJson tool_schema(const std::string& declaration) {
     return function;
 }
 
-std::string render_tools(const std::vector<std::string>& tools) {
-    std::string out(kToolsTemplateHead);
+void render_tools(PromptBuilder& out, const std::vector<std::string>& tools) {
+    out.framing(kToolsTemplateHead);
     for (std::size_t i = 0; i < tools.size(); ++i) {
-        if (i != 0) { out.push_back('\n'); }
-        dump_python_json(out, tool_schema(tools[i]));
+        if (i != 0) { out.framing("\n"); }
+        out.literal_json(tool_schema(tools[i]));
     }
-    out.append(kToolsTemplateTail);
-    return out;
+    out.framing(kToolsTemplateTail);
 }
 
 // `encode_arguments_to_dsml`: one DSML parameter line per argument. Arguments that are not a
 // JSON object, after decoding up to two levels of JSON-string encoding, become the single
 // string argument "arguments" holding the original text.
-std::string render_arguments(const std::string& arguments_json) {
+void render_arguments(PromptBuilder& out, const std::string& arguments_json) {
     std::optional<PythonJson> arguments;
     std::optional<PythonJson> current = PythonJson::string(arguments_json);
     for (int depth = 0; depth < 2 && current && current->kind() == PythonJson::Kind::String;
@@ -155,34 +186,32 @@ std::string render_arguments(const std::string& arguments_json) {
         arguments = PythonJson::object();
         arguments->set("arguments", PythonJson::string(arguments_json));
     }
-    std::string out;
+    bool first = true;
     for (const auto& [key, value] : arguments->members()) {
-        if (!out.empty()) { out.push_back('\n'); }
+        if (!first) { out.framing("\n"); }
+        first                = false;
         const bool is_string = value.kind() == PythonJson::Kind::String;
-        out.append("<").append(kDsml).append(" parameter name=\"").append(key);
-        out.append("\" string=\"").append(is_string ? "true" : "false").append("\">");
+        out.framing("<").framing(kDsml).framing(" parameter name=\"").literal(key);
+        out.framing("\" string=\"").framing(is_string ? "true" : "false").framing("\">");
         if (is_string) {
-            out.append(value.string_value());
+            out.literal(value.string_value());
         } else {
-            dump_python_json(out, value);
+            out.literal_json(value);
         }
-        out.append("</").append(kDsml).append(" parameter>");
+        out.framing("</").framing(kDsml).framing(" parameter>");
     }
-    return out;
 }
 
-std::string render_tool_calls(const std::vector<ToolCall>& calls) {
-    std::string out = "\n\n<";
-    out.append(kDsml).append(" calls>\n");
+void render_tool_calls(PromptBuilder& out, const std::vector<ToolCall>& calls) {
+    out.framing("\n\n<").framing(kDsml).framing(" calls>\n");
     for (std::size_t i = 0; i < calls.size(); ++i) {
-        if (i != 0) { out.push_back('\n'); }
-        out.append("<").append(kDsml).append(" invoke name=\"");
-        out.append(split_tool_name(calls[i].name, std::nullopt).qualified()).append("\">\n");
-        out.append(render_arguments(calls[i].arguments_json));
-        out.append("\n</").append(kDsml).append(" invoke>");
+        if (i != 0) { out.framing("\n"); }
+        out.framing("<").framing(kDsml).framing(" invoke name=\"");
+        out.literal(split_tool_name(calls[i].name, std::nullopt).qualified()).framing("\">\n");
+        render_arguments(out, calls[i].arguments_json);
+        out.framing("\n</").framing(kDsml).framing(" invoke>");
     }
-    out.append("\n</").append(kDsml).append(" calls>");
-    return out;
+    out.framing("\n</").framing(kDsml).framing(" calls>");
 }
 
 // A message after `merge_tool_messages`: tool results become blocks of user messages, and
@@ -279,8 +308,8 @@ std::string declared_tool_name(const std::string& declaration) {
     return tool_schema(declaration).find("name")->string_value();
 }
 
-std::string render_chat_prompt(std::span<const EncoderMessage> messages,
-                               const ChatEncodingOptions& options) {
+RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
+                                  const ChatEncodingOptions& options) {
     const bool thinking = options.thinking_mode == ThinkingMode::Thinking;
     if (options.reasoning_budget < 1 || options.reasoning_budget > 100) {
         throw std::invalid_argument("DeepSeek reasoning effort must be in [1, 100]");
@@ -299,56 +328,56 @@ std::string render_chat_prompt(std::span<const EncoderMessage> messages,
     const bool drop_thinking       = options.drop_thinking && options.tools.empty();
     const std::ptrdiff_t last_user = last_user_index(full);
 
-    std::string prompt(kBos);
+    PromptBuilder prompt;
+    prompt.framing(kBos);
     for (std::size_t index = 0; index < full.size(); ++index) {
         const Merged& message = full[index];
         const auto position   = static_cast<std::ptrdiff_t>(index);
         if (index == 0 && (thinking || message.role == MessageRole::System)) {
-            prompt.append(kSystem);
+            prompt.framing(kSystem);
         }
         if (index == 0 && thinking) {
-            prompt.append("Reasoning Effort: ")
-                .append(std::to_string(options.reasoning_budget))
-                .append(
+            prompt.framing("Reasoning Effort: ")
+                .framing(std::to_string(options.reasoning_budget))
+                .framing(
                     " (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
         }
         switch (message.role) {
         case MessageRole::System:
-            if (index > 0) { prompt.append(kSystem); }
-            prompt.append(message.content);
+            if (index > 0) { prompt.framing(kSystem); }
+            prompt.literal(message.content);
             if (message.carries_tools && !options.tools.empty()) {
-                prompt.append("\n\n").append(render_tools(options.tools));
+                prompt.framing("\n\n");
+                render_tools(prompt, options.tools);
             }
             if (message.carries_tools && options.response_format) {
-                prompt.append("\n\n").append(kResponseFormatHead);
-                dump_python_json(prompt, parse_python_json(*options.response_format));
+                prompt.framing("\n\n").framing(kResponseFormatHead);
+                prompt.literal_json(parse_python_json(*options.response_format));
             }
             break;
         case MessageRole::User:
-            prompt.append(kUser);
+            prompt.framing(kUser);
             for (std::size_t block = 0; block < message.blocks.size(); ++block) {
-                if (block != 0) { prompt.append("\n\n"); }
+                if (block != 0) { prompt.framing("\n\n"); }
                 if (message.blocks[block].tool_result) {
-                    prompt.append("<tool_result>")
-                        .append(message.blocks[block].text)
-                        .append("</tool_result>");
+                    prompt.framing("<tool_result>")
+                        .literal(message.blocks[block].text)
+                        .framing("</tool_result>");
                 } else {
-                    prompt.append(message.blocks[block].text);
+                    prompt.literal(message.blocks[block].text);
                 }
             }
             break;
         case MessageRole::LatestReminder:
-            prompt.append(kLatestReminder).append(message.content);
+            prompt.framing(kLatestReminder).literal(message.content);
             break;
         case MessageRole::Assistant:
             if (thinking && (!drop_thinking || position > last_user)) {
-                prompt.append(message.reasoning_content).append(kThinkClose);
+                prompt.literal(message.reasoning_content).framing(kThinkClose);
             }
-            prompt.append(message.content);
-            if (!message.tool_calls.empty()) {
-                prompt.append(render_tool_calls(message.tool_calls));
-            }
-            prompt.append(kEos);
+            prompt.literal(message.content);
+            if (!message.tool_calls.empty()) { render_tool_calls(prompt, message.tool_calls); }
+            prompt.framing(kEos);
             break;
         case MessageRole::Tool:
             throw std::logic_error("tool messages are merged into user turns");
@@ -359,12 +388,12 @@ std::string render_chat_prompt(std::span<const EncoderMessage> messages,
         if (next_turn_follows) { continue; }
         if (message.role == MessageRole::User ||
             (message.role == MessageRole::System && index > 0)) {
-            prompt.append(kAssistant);
+            prompt.framing(kAssistant);
             const bool open = thinking && (!drop_thinking || position >= last_user);
-            prompt.append(open ? kThinkOpen : kThinkClose);
+            prompt.framing(open ? kThinkOpen : kThinkClose);
         }
     }
-    return prompt;
+    return prompt.take();
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal

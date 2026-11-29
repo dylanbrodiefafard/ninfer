@@ -35,6 +35,14 @@ enum class TokenType : std::uint8_t {
     UserDefined = 4,
 };
 
+// A half-open byte range [begin, end) of literal (client-supplied) text.
+struct ByteSpan {
+    std::size_t begin = 0;
+    std::size_t end   = 0;
+
+    friend bool operator==(const ByteSpan&, const ByteSpan&) = default;
+};
+
 // The artifact's `frontend/vocabulary.json`: the GGUF `tokenizer.ggml.*` values as one JSON
 // object with keys model ("gpt2"), pre ("joyai-llm"), bos_token_id, eos_token_id, tokens,
 // token_types and merges ("left right" strings in rank order). Normal tokens and merges use the
@@ -55,9 +63,20 @@ public:
     // identity's vocabulary (domain, model, pre-tokenizer and named special tokens).
     explicit Tokenizer(TokenizerResources resources);
 
-    // Added-token text anywhere in `text` encodes as its added token, as `encoding.py`'s prompts
-    // are tokenized. Throws std::invalid_argument for invalid UTF-8.
-    [[nodiscard]] std::vector<TokenId> encode(std::string_view text) const;
+    // Added-token text in `text` encodes as its added token, except within the literal spans:
+    // an added token never starts inside a span or extends into one, so client-supplied text
+    // there encodes as ordinary byte-level BPE. Pre-tokenization still runs over each whole run
+    // between added tokens, spans included. Throws std::invalid_argument for invalid UTF-8 and for
+    // spans that are not sorted, disjoint, nonempty and in range.
+    [[nodiscard]] std::vector<TokenId> encode(std::string_view text,
+                                              std::span<const ByteSpan> literal_spans) const;
+
+    // `encode` with no literal spans: every added-token spelling in `text` encodes as its added
+    // token, as HF `tokenizers` encodes. Only for text the frontend itself produced; a prompt
+    // with client text goes through `encode` with its spans.
+    [[nodiscard]] std::vector<TokenId> encode_trusted(std::string_view text) const {
+        return encode(text, {});
+    }
 
     // The exact bytes of one token, added tokens included. Throws std::out_of_range outside the
     // vocabulary.

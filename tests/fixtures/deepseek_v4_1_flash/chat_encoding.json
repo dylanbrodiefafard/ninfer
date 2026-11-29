@@ -4521,16 +4521,19 @@
     65106,
     270,
     35977,
-    223,
-    128821,
+    818,
+    37947,
+    32,
     305,
-    223,
-    128822,
+    2728,
+    37947,
+    32,
     22954,
     16,
     128804,
     128822
-   ]
+   ],
+   "note": "Client text is literal in NInfer: it never encodes as an added token, unlike encoding.py prompts tokenized by HF, which turn it into control tokens [0, 128803, 65106, 270, 35977, 223, 128821, 305, 223, 128822, 22954, 16, 128804, 128822]. Framing tokens are unchanged."
   }
  ]
 }

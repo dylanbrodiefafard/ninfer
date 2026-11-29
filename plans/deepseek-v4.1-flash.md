@@ -351,7 +351,18 @@ The DSpark formats are in §3.2.
 
   The product's `preserve_thinking` maps onto `drop_thinking`. The default (drop reasoning before
   the latest user turn unless tools are declared) is the encoder's own rule. The oracle is
-  `encoding.py` itself, run on a fixture set of conversations; it must give exact token-id equality.
+  `encoding.py` itself, run on a fixture set of conversations; it must give exact prompt-text
+  equality and exact token ids, except where client text spells an added token (next item).
+- **Client text is literal (decided 2026-11-29).** Control and user-defined tokens come only from
+  the encoder's own framing (BOS/EOS, turn markers, `<think>`/`</think>`, the tools and
+  response-format templates, DSML tags). Message content, reasoning, tool results, call names,
+  argument keys and values, tool schemas and the response format are literal spans that encode
+  as ordinary byte-level BPE even when they spell `<｜end▁of▁sentence｜>`, `<think>` or DSML tags,
+  as the Qwen frontend treats client text; coding agents routinely pass DeepSeek source and
+  documents containing those spellings. The prompt text still equals `encoding.py`'s, and framing
+  ids are exact; only content that spells an added token differs from `encoding.py` tokenized by
+  HF, which turns it into control tokens. The fixture `special_token_text_in_content` records
+  NInfer's ids with a note giving HF's, cross-checked through HF's pre-tokenizer and BPE model.
 - **The GGUF's Jinja template.** The card does not say which engine or template produced ISTA's
   scores; its llama.cpp instructions would render the GGUF's Unsloth-adapted template. S0 renders the same fixtures through that template (with the
   `jinja2` package, as llama.cpp's `--jinja` does) and through `encoding.py`, next to Q4. Any token

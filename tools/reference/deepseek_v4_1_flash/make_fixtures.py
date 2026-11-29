@@ -18,6 +18,7 @@ import argparse
 import copy
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 from .gguf_read import GGUFModel, coder_shards
@@ -393,6 +394,8 @@ def main():
         for step in tokenizer_json["pre_tokenizer"]["pretokenizers"]
         if step["type"] == "Split"
     ]
+    if tokenizer_json.get("normalizer") not in (None, {"type": "Sequence", "normalizers": []}):
+        raise SystemExit("tokenizer.json has a normalizer; the reference tokenizer has none")
     if patterns != [p.replace('\\"', '"') for p in PRETOKENIZE_PATTERNS]:
         raise SystemExit(
             "tokenizer.json pre-tokenizer patterns differ from the reference tokenizer"
@@ -417,13 +420,94 @@ def main():
             {"name": f"upstream_test_{i}", "prompt": prompt, "token_ids": tokens(prompt)}
         )
 
+    def literal_tokens(prompt, case):
+        """NInfer's ids for a prompt: client-supplied text never encodes as an added token, so
+        each message text that spells one is a literal span. HF cross-checks each run between
+        added tokens through its pre-tokenizer and BPE model alone, bypassing added-token
+        matching (encode_special_tokens covers only special tokens, and <think> is not one); that
+        checks the plain-run BPE, while the span walk below restates the reference's rule."""
+
+        def hf_plain(text):
+            pieces = hf.pre_tokenizer.pre_tokenize_str(text)
+            return [token.id for piece, _ in pieces for token in hf.model.tokenize(piece)]
+
+        # Each message text that spells an added token is replaced by a marker that cannot occur
+        # in framing; rendering the marked case locates every span exactly, and substituting the
+        # texts back must reproduce the real prompt. Text dropped by the encoder leaves no span.
+        marked = copy.deepcopy(case)
+        originals = []
+        for message in marked["messages"]:
+            for key in ("reasoning_content", "content"):
+                text = message.get(key)
+                if isinstance(text, str) and ref._added_re.search(text):
+                    message[key] = f"\ue000{len(originals)}\ue001"
+                    originals.append(text)
+
+        def unspanned(value):
+            if isinstance(value, str):
+                return ref._added_re.search(value) is not None
+            if isinstance(value, dict):
+                return any(unspanned(v) for v in value.values())
+            if isinstance(value, list):
+                return any(unspanned(v) for v in value)
+            return False
+
+        if unspanned(marked):
+            raise SystemExit(
+                f"{case['name']}: added-token text in a client field this oracle does not span"
+            )
+        rendered = _encoding_prompt(enc, marked)
+        spans, rebuilt, cursor = [], [], 0
+        for match in re.finditer("\ue000(\\d+)\ue001", rendered):
+            rebuilt.append(rendered[cursor : match.start()])
+            begin = sum(len(piece) for piece in rebuilt)
+            text = originals[int(match.group(1))]
+            rebuilt.append(text)
+            spans.append((begin, begin + len(text)))
+            cursor = match.end()
+        rebuilt.append(rendered[cursor:])
+        if "".join(rebuilt) != prompt:
+            raise SystemExit(f"{case['name']}: marked rendering does not reproduce the prompt")
+        if not spans:
+            return tokens(prompt), None
+        ids = ref.encode(prompt, spans)
+        expected, plain, i = [], 0, 0
+        while i < len(prompt):
+            inside = next((s for s in spans if s[0] <= i < s[1]), None)
+            if inside is not None:
+                i = inside[1]
+                continue
+            limit = min([s[0] for s in spans if s[0] > i] + [len(prompt)])
+            m = ref._added_re.match(prompt, i, limit)
+            if m is None:
+                i += 1
+                continue
+            if i > plain:
+                expected.extend(hf_plain(prompt[plain:i]))
+            expected.append(ref.added[m.group()])
+            plain = i = m.end()
+        if plain < len(prompt):
+            expected.extend(hf_plain(prompt[plain:]))
+        if ids != expected:
+            raise SystemExit(f"{case['name']}: literal reference ids differ from HF tokenizers")
+        note = (
+            "Client text is literal in NInfer: it never encodes as an added token, unlike "
+            "encoding.py prompts tokenized by HF, which turn it into control tokens "
+            f"{tokens(prompt)}. Framing tokens are unchanged."
+        )
+        return ids, note
+
     chat = []
     comparison = []
     for case in conversation_cases():
         prompt = _encoding_prompt(enc, case)
-        ids = tokens(prompt)
+        ids, note = literal_tokens(prompt, case)
         request = {k: v for k, v in case.items() if k != "name"}
-        chat.append({"name": case["name"], "request": request, "prompt": prompt, "token_ids": ids})
+        entry = {"name": case["name"], "request": request, "prompt": prompt, "token_ids": ids}
+        if note is not None:
+            entry["note"] = note
+        chat.append(entry)
+        ids = tokens(prompt)
         row = {"name": case["name"]}
         for label, template in templates.items():
             rendered, error = _render_template(template, case)

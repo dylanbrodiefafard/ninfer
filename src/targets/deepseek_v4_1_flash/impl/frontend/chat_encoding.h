@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
 
 #include <cstdint>
 #include <optional>
@@ -79,15 +80,27 @@ struct ChatEncodingOptions {
     std::optional<std::string> response_format;
 };
 
-// The prompt text of a conversation, from BOS through the generation header when the
+// A rendered prompt: its text and the spans of client-supplied text, for Tokenizer::encode.
+// Message content, reasoning, tool results, call names, argument keys and values, tool schemas
+// and the response format are literal; added tokens come only from the encoder's own framing.
+// `encoding.py` renders the same text, but its prompts are tokenized with added-token matching
+// everywhere, so client text such as "<think>" or "<｜end▁of▁sentence｜>" becomes a control
+// token there and ordinary byte-level BPE here: coding agents routinely pass source and documents
+// that contain those spellings, and they must not change the conversation's structure.
+struct RenderedPrompt {
+    std::string text;
+    std::vector<ByteSpan> literal_spans;
+};
+
+// The prompt of a conversation, from BOS through the generation header when the
 // conversation ends in a user, tool or mid-conversation system turn. Tools and a response format
 // belong to the first message; when it is not a system message, an empty system message is
 // inserted first to carry them. Call arguments that are not a JSON object render as one string
 // argument "arguments", as `encoding.py` tolerates them. Throws std::invalid_argument for an
 // effort outside [1, 100], a malformed tool declaration or response format, and conflicting or
 // doubly qualified tool names.
-[[nodiscard]] std::string render_chat_prompt(std::span<const EncoderMessage> messages,
-                                             const ChatEncodingOptions& options);
+[[nodiscard]] RenderedPrompt render_chat_prompt(std::span<const EncoderMessage> messages,
+                                                const ChatEncodingOptions& options);
 
 // The name a tool declaration is rendered and called under: its function name, qualified as
 // "namespace::name" by the declaration's namespace. Throws std::invalid_argument like

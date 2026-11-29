@@ -467,7 +467,7 @@ void walk(const Fixture& fx, const Schema& schema, const std::string& name,
           const std::string& document, std::span<const std::size_t> positions) {
     const auto data = fx.compiler->compile_response(
         OutputConstraint{OutputConstraintKind::JsonSchema, json_schema(schema)}, std::nullopt);
-    const auto ids = fx.tokenizer->encode(document);
+    const auto ids = fx.tokenizer->encode_trusted(document);
     grammar::TokenGrammarState state(data);
     Recognizer oracle(&schema);
     const std::size_t words = state.mask_words();
@@ -507,7 +507,7 @@ void walk(const Fixture& fx, const Schema& schema, const std::string& name,
 // Every position within `margin` tokens of each string boundary of `document`, plus the ends.
 std::vector<std::size_t> boundary_positions(const Fixture& fx, const std::string& document,
                                             std::size_t margin) {
-    const auto ids = fx.tokenizer->encode(document);
+    const auto ids = fx.tokenizer->encode_trusted(document);
     std::vector<std::size_t> positions{0, ids.size()};
     for (std::size_t pos = 0; pos < ids.size(); ++pos) {
         const auto text = fx.tokenizer->token_bytes(ids[pos]);
@@ -524,7 +524,7 @@ std::vector<std::size_t> boundary_positions(const Fixture& fx, const std::string
 }
 
 std::vector<std::size_t> all_positions(const Fixture& fx, const std::string& document) {
-    std::vector<std::size_t> positions(fx.tokenizer->encode(document).size() + 1);
+    std::vector<std::size_t> positions(fx.tokenizer->encode_trusted(document).size() + 1);
     for (std::size_t i = 0; i < positions.size(); ++i) { positions[i] = i; }
     return positions;
 }
@@ -618,9 +618,9 @@ void reasoning_prologue(const Fixture& fx) {
             OutputConstraintKind::JsonSchema,
             R"({"type":"object","properties":{"a":{"type":"string","maxLength":3}},"required":["a"],"additionalProperties":false})"},
         deepseek_prologue());
-    std::vector<TokenId> ids = fx.tokenizer->encode("Short plan: answer with a.");
+    std::vector<TokenId> ids = fx.tokenizer->encode_trusted("Short plan: answer with a.");
     ids.push_back(fi::kThinkCloseToken);
-    const auto document = fx.tokenizer->encode(R"({"a": "xyz"})");
+    const auto document = fx.tokenizer->encode_trusted(R"({"a": "xyz"})");
     ids.insert(ids.end(), document.begin(), document.end());
     std::vector<std::uint32_t> mask(grammar::mask_words(fi::kTokenDomain));
     for (const std::size_t pos : {std::size_t{0}, std::size_t{3}, ids.size() - document.size() - 1,
@@ -670,7 +670,7 @@ void bench(const Fixture& fx, const std::string& name, const std::string& schema
     const double compile_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cold_begin)
             .count();
-    const auto ids              = fx.tokenizer->encode(document);
+    const auto ids              = fx.tokenizer->encode_trusted(document);
     constexpr std::size_t lanes = 4;
     constexpr std::size_t width = 6;
     std::vector<grammar::TokenGrammarState> states;
