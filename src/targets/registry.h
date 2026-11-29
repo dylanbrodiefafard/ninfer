@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include "runtime/engine/request_memory.h"
+#include <ninfer/targets/deepseek_v4_1_flash/package.h>
 #include <ninfer/targets/qwen3_6_27b/package.h>
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
 
@@ -84,9 +85,42 @@ struct Qwen3_8FlashNextInstance {
     Qwen3_8FlashNextInstance& operator=(const Qwen3_8FlashNextInstance&) = delete;
 };
 
+using DeepSeekV4_1Flash = deepseek_v4_1_flash::Package;
+
+struct LoadedDeepSeekV4_1Flash {
+    std::unique_ptr<DeepSeekV4_1Flash::LoadedModel> model;
+    DeepSeekV4_1Flash::Frontend frontend;
+
+    explicit LoadedDeepSeekV4_1Flash(std::unique_ptr<DeepSeekV4_1Flash::LoadedModel> stable_model);
+    ~LoadedDeepSeekV4_1Flash();
+
+    LoadedDeepSeekV4_1Flash(const LoadedDeepSeekV4_1Flash&)            = delete;
+    LoadedDeepSeekV4_1Flash& operator=(const LoadedDeepSeekV4_1Flash&) = delete;
+};
+
+// The executor Instance of deepseek-v4.1-flash/gsq-rco-coder. Its Program owns no request
+// transient, so request_memory is an empty frozen region; capacity is the Engine's max_context.
+struct DeepSeekV4_1FlashInstance {
+    using Package = DeepSeekV4_1Flash;
+
+    std::unique_ptr<LoadedDeepSeekV4_1Flash> loaded;
+    runtime::KvCapacityResolution kv_capacity_resolution;
+    runtime::RequestMemory request_memory;
+    const std::uint32_t capacity;
+    std::unique_ptr<DeepSeekV4_1Flash::Program> program;
+
+    DeepSeekV4_1FlashInstance(std::unique_ptr<DeepSeekV4_1Flash::LoadedModel> stable_model,
+                              const EngineOptions& options, DeviceContext& device);
+    ~DeepSeekV4_1FlashInstance();
+
+    DeepSeekV4_1FlashInstance(const DeepSeekV4_1FlashInstance&)            = delete;
+    DeepSeekV4_1FlashInstance& operator=(const DeepSeekV4_1FlashInstance&) = delete;
+};
+
 // The registered target the Engine runs; the Engine dispatches on it with std::visit.
 using ActiveTarget =
-    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_8FlashNextInstance>>;
+    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_8FlashNextInstance>,
+                 std::unique_ptr<DeepSeekV4_1FlashInstance>>;
 
 struct ConstructedTarget {
     ActiveTarget active;

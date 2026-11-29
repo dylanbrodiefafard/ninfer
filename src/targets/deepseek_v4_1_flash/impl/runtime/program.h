@@ -61,6 +61,9 @@ struct ProgramOptions {
 // A lane: one request's slot, in [0, lanes).
 using Lane = std::int32_t;
 
+// U32 words of one lane's eligibility bitset (bit v % 32 of word v / 32 marks token v eligible).
+inline constexpr std::int32_t kAllowedTokenWords = (kVocab + 31) / 32;
+
 // Ranked alternatives a sampled token reports when LaneSampling::top_logprobs is set.
 inline constexpr std::int32_t kTopLogprobs = ops::kMaximumTopLogprobs;
 
@@ -170,6 +173,9 @@ public:
     [[nodiscard]] std::int64_t kv_capacity_tokens() const noexcept;
     [[nodiscard]] std::int64_t kv_free_tokens() const noexcept;
 
+    // std::invalid_argument for sampling parameters open_lane and set_sampling reject.
+    static void validate_sampling(const LaneSampling& sampling);
+
     // Whether open_lane(reserve_tokens) would succeed now: a free lane and enough free pages.
     [[nodiscard]] bool can_admit(std::int64_t reserve_tokens) const noexcept;
 
@@ -184,6 +190,12 @@ public:
     // Replaces the lane's sampling from its next sampled token on; std::invalid_argument for
     // invalid parameters.
     void set_sampling(Lane lane, const LaneSampling& sampling);
+
+    // Arms an eligibility bitset (kAllowedTokenWords words, copied) for the lane's next sampled
+    // token, intersected with its suppressed tokens; the next prefill_step or decode that samples
+    // the lane consumes it. At least one eligible token must remain. Log probabilities stay those
+    // of the unmodified distribution.
+    void set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words);
 
     // Positions the lane holds (prompt and output so far), and its reservation.
     [[nodiscard]] std::int64_t position(Lane lane) const;
@@ -250,6 +262,8 @@ private:
         LaneSampling sampling;
         // The last three tokens (the Engram n-gram history), oldest first.
         std::vector<std::int32_t> history;
+        // An eligibility bitset is in the lane's mask slot for its next sampled token.
+        bool mask_armed = false;
     };
 
     struct Graph {
@@ -268,8 +282,9 @@ private:
     // Uploads the configurations of the next sampling call's rows (the lanes, in row order), and
     // returns whether any row reports log probabilities.
     bool upload_sampling(std::span<const Lane> rows);
-    // Copies the sampling outputs of `count` rows to host memory and synchronizes.
-    void read_sampled(std::int32_t count, bool logprobs, std::span<SampledToken> out);
+    // Copies the sampling outputs of `count` rows to host memory and synchronizes; the rows' armed
+    // masks are consumed.
+    void read_sampled(std::span<const Lane> rows, bool logprobs, std::span<SampledToken> out);
     // Runs `enqueue` as the graph `graph` (captured on first use) or eagerly.
     void run(Graph& graph, const std::function<void()>& enqueue);
     // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
@@ -287,8 +302,10 @@ private:
     std::unique_ptr<State> state_;
     std::unique_ptr<ExpertPlacement> experts_;
     std::unique_ptr<Forward> forward_;
-    // Per-lane penalty counts, I32 [129280, lanes].
+    // Per-lane penalty counts, I32 [129280, lanes], and eligibility bitsets, U32
+    // [kAllowedTokenWords, lanes].
     DeviceBuffer token_counts_;
+    DeviceBuffer masks_;
     // Pinned inputs (token ids, positions and lanes I32 [3, T]; commit columns), sampling
     // configurations and logprob row flags, the sampled block and widened logits.
     PinnedHostBuffer inputs_;

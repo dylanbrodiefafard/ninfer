@@ -148,7 +148,7 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
 [[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
     out.ngram_table                                 = options.ngram_table_path;
-    out.ngram_ram_capacity_bytes                    = options.ngram_ram_capacity_bytes;
+    out.ngram_ram_capacity_bytes                    = options.ngram_ram_capacity_bytes.value_or(0);
     out.expert_route_profile_path                   = options.expert_route_profile_path;
     out.speculation_log_path                        = options.speculation_log_path;
     out.expert_helper_pci                           = options.expert_helper_pci;

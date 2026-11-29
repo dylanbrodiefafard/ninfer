@@ -1,0 +1,629 @@
+#include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
+
+#include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/output_parser.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace ninfer::targets::deepseek_v4_1_flash {
+
+namespace fi = frontend_internal;
+
+struct PreparedPromptData {
+    std::vector<TokenId> token_ids;
+    double prepare_seconds = 0.0;
+    // The generation header opens reasoning (it ends with the think-open token).
+    bool starts_in_reasoning = false;
+    // The declared tools, whose DSML calls the output session publishes.
+    std::vector<std::string> tools;
+};
+
+namespace {
+
+constexpr std::size_t kMaskWords = (kFrontendTokenDomain + 31) / 32;
+
+std::size_t channel_index(OutputChannel channel) noexcept {
+    return channel == OutputChannel::Reasoning ? 0 : 1;
+}
+
+fi::MessageRole encoder_role(ChatRole role) {
+    switch (role) {
+    case ChatRole::System:
+    case ChatRole::Developer:
+        return fi::MessageRole::System;
+    case ChatRole::User:
+        return fi::MessageRole::User;
+    case ChatRole::Assistant:
+        return fi::MessageRole::Assistant;
+    case ChatRole::Tool:
+        return fi::MessageRole::Tool;
+    }
+    throw std::invalid_argument("DeepSeek frontend: unknown chat role");
+}
+
+std::vector<fi::EncoderMessage> encoder_messages(std::vector<ChatMessage> messages) {
+    std::vector<fi::EncoderMessage> out;
+    out.reserve(messages.size());
+    for (ChatMessage& message : messages) {
+        fi::EncoderMessage encoded;
+        encoded.role = encoder_role(message.role);
+        for (std::size_t i = 0; i < message.parts.size(); ++i) {
+            if (message.parts[i].kind != MessagePartKind::Text) {
+                throw std::invalid_argument(
+                    "deepseek-v4.1-flash/gsq-rco-coder accepts text input only");
+            }
+            if (i != 0) { encoded.content += "\n\n"; }
+            encoded.content += message.parts[i].text;
+        }
+        encoded.reasoning_content = std::move(message.reasoning_content);
+        encoded.tool_calls        = std::move(message.tool_calls);
+        encoded.tool_call_id      = std::move(message.tool_call_id);
+        out.push_back(std::move(encoded));
+    }
+    return out;
+}
+
+std::uint32_t effort_budget(const std::optional<ReasoningEffort>& effort) {
+    if (!effort) { return fi::kDefaultReasoningBudget; }
+    switch (*effort) {
+    case ReasoningEffort::Low:
+        return fi::reasoning_budget(fi::ReasoningEffortLevel::Low);
+    case ReasoningEffort::Medium:
+        return fi::reasoning_budget(fi::ReasoningEffortLevel::Medium);
+    case ReasoningEffort::High:
+        return fi::reasoning_budget(fi::ReasoningEffortLevel::High);
+    case ReasoningEffort::Max:
+        return fi::reasoning_budget(fi::ReasoningEffortLevel::Max);
+    case ReasoningEffort::XHigh:
+        break;
+    }
+    throw std::invalid_argument(
+        "reasoning_effort_not_supported: deepseek-v4.1-flash/gsq-rco-coder accepts low, medium, "
+        "high and max");
+}
+
+std::uint32_t checked_token_count(std::size_t count) {
+    if (count == 0) { throw std::invalid_argument("DeepSeek frontend: empty prompt"); }
+    if (count > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("DeepSeek frontend: prompt exceeds the token count range");
+    }
+    return static_cast<std::uint32_t>(count);
+}
+
+// Renders and tokenizes a chat input; returns the ids and the data an output session needs.
+PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input) {
+    if (!input.options.add_generation_prompt) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder requires add_generation_prompt");
+    }
+    if (input.options.output_constraint) {
+        throw RequestError(RequestErrorKind::InvalidOutputConstraint,
+                           "deepseek-v4.1-flash/gsq-rco-coder does not support output "
+                           "constraints yet");
+    }
+    if (input.options.reasoning_effort && !input.options.enable_thinking) {
+        throw std::invalid_argument("reasoning_effort requires thinking");
+    }
+    fi::ChatEncodingOptions options;
+    options.thinking_mode =
+        input.options.enable_thinking ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat;
+    options.reasoning_budget                       = effort_budget(input.options.reasoning_effort);
+    options.drop_thinking                          = !input.options.preserve_thinking;
+    options.tools                                  = input.options.tool_jsons;
+    const std::vector<fi::EncoderMessage> messages = encoder_messages(std::move(input.messages));
+    fi::RenderedPrompt rendered                    = [&] {
+        try {
+            return fi::render_chat_prompt(messages, options);
+        } catch (const std::invalid_argument& error) {
+            if (options.tools.empty()) { throw; }
+            throw RequestError(RequestErrorKind::InvalidToolSchema, error.what());
+        }
+    }();
+    PreparedPromptData data;
+    data.token_ids = tokenizer.encode(rendered.text, rendered.literal_spans);
+    data.starts_in_reasoning =
+        !data.token_ids.empty() && data.token_ids.back() == fi::kThinkOpenToken;
+    data.tools = std::move(options.tools);
+    return data;
+}
+
+// The longest suffix of `text` that is a proper prefix of `stop`.
+std::size_t held_suffix(std::string_view text, std::string_view stop) {
+    for (std::size_t size = std::min(text.size(), stop.size() - 1); size != 0; --size) {
+        if (stop.starts_with(text.substr(text.size() - size))) { return size; }
+    }
+    return 0;
+}
+
+void publish(runtime::PublishedOutput& output, OutputChannel channel, std::string text) {
+    if (text.empty()) { return; }
+    output.push_back(OutputDelta{.channel = channel, .text = std::move(text), .logprobs = {}});
+}
+
+} // namespace
+
+PreparedPrompt::PreparedPrompt() noexcept                            = default;
+PreparedPrompt::~PreparedPrompt()                                    = default;
+PreparedPrompt::PreparedPrompt(PreparedPrompt&&) noexcept            = default;
+PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
+
+PreparedPrompt::PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept
+    : data_(std::move(data)) {}
+
+PromptSummary PreparedPrompt::summary() const {
+    if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
+    return PromptSummary{.prompt_tokens = static_cast<std::uint32_t>(data_->token_ids.size()),
+                         .has_media     = false};
+}
+
+std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
+    if (data_ == nullptr) { return {}; }
+    return data_->token_ids;
+}
+
+double PreparedPrompt::prepare_seconds() const noexcept {
+    return data_ == nullptr ? 0.0 : data_->prepare_seconds;
+}
+
+PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
+
+class OutputSession::Impl {
+public:
+    // Everything a preview advances; the committed copy is replaced at commit.
+    struct State {
+        fi::OutputParser parser;
+        // Text of each channel (reasoning, content) held back because it may begin a stop string.
+        std::array<std::string, 2> held;
+        // Raw output: the bytes of a UTF-8 sequence the last tokens left incomplete.
+        std::string raw_pending;
+        std::vector<ToolCall> calls;
+        ReasoningLimitStats limit;
+        std::uint32_t reasoning_tokens = 0;
+        bool in_reasoning              = false;
+        bool has_content               = false;
+        bool terminal                  = false;
+    };
+
+    Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, bool raw_,
+         State initial)
+        : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), state(initial),
+          preview_state(std::move(initial)) {}
+
+    // Feeds parser publications through the stop strings of their channels into `out`. Returns
+    // true when a stop string matched (the text after it is dropped).
+    bool feed(State& s, fi::OutputPublication publication, runtime::PublishedOutput& out) const {
+        for (ToolCall& call : publication.tool_calls) { s.calls.push_back(std::move(call)); }
+        for (OutputDelta& delta : publication.deltas) {
+            if (feed_text(s, delta.channel, delta.text, out)) { return true; }
+        }
+        return false;
+    }
+
+    bool feed_text(State& s, OutputChannel channel, const std::string& text,
+                   runtime::PublishedOutput& out) const {
+        if (text.empty()) { return false; }
+        // A channel change ends the previous channel's held text: no stop spans channels.
+        const std::size_t other = 1 - channel_index(channel);
+        if (!s.held[other].empty()) {
+            publish(out,
+                    channel == OutputChannel::Content ? OutputChannel::Reasoning
+                                                      : OutputChannel::Content,
+                    std::exchange(s.held[other], {}));
+        }
+        std::string& held = s.held[channel_index(channel)];
+        held += text;
+        std::size_t best        = std::string::npos;
+        const StopString* match = nullptr;
+        std::size_t hold        = 0;
+        for (const StopString& stop : policy.strings) {
+            if (stop.channel != channel || stop.text.empty()) { continue; }
+            if (const std::size_t at = held.find(stop.text); at < best) {
+                best  = at;
+                match = &stop;
+            }
+            hold = std::max(hold, held_suffix(held, stop.text));
+        }
+        if (match != nullptr) {
+            std::string kept = held.substr(0, best);
+            if (match->include_in_output) { kept += match->text; }
+            held.clear();
+            publish(out, channel, std::move(kept));
+            return true;
+        }
+        if (channel == OutputChannel::Content &&
+            std::any_of(held.begin(), held.end(),
+                        [](unsigned char c) { return std::isspace(c) == 0; })) {
+            s.has_content = true;
+        }
+        publish(out, channel, held.substr(0, held.size() - hold));
+        held.erase(0, held.size() - hold);
+        return false;
+    }
+
+    // Raw output: the complete UTF-8 prefix of the pending bytes, invalid sequences replaced
+    // (every byte when `final`).
+    static std::string take_raw_text(State& s, bool final) {
+        const std::size_t size =
+            final ? s.raw_pending.size() : fi::complete_utf8_prefix(s.raw_pending);
+        std::string text;
+        fi::append_valid_utf8(text, std::string_view(s.raw_pending).substr(0, size));
+        s.raw_pending.erase(0, size);
+        return text;
+    }
+
+    // Ends the turn. Flush::Yes (a stop token or a limit) publishes the parser's and every
+    // channel's held text, up to a stop string that text completes; Flush::No (after a stop
+    // string) drops it, because it follows the stop. Returns whether the flushed text completed a
+    // stop string.
+    enum class Flush : std::uint8_t { Yes, No };
+
+    bool close(State& s, runtime::PublishedOutput& out, Flush flush) const {
+        bool matched = false;
+        if (flush == Flush::Yes) {
+            if (raw) {
+                matched = feed_text(s, OutputChannel::Content, take_raw_text(s, true), out);
+            } else {
+                fi::OutputPublication tail;
+                s.parser.finish(tail);
+                matched = feed(s, std::move(tail), out);
+            }
+            if (!matched) {
+                for (const OutputChannel channel :
+                     {OutputChannel::Reasoning, OutputChannel::Content}) {
+                    publish(out, channel, std::exchange(s.held[channel_index(channel)], {}));
+                }
+            }
+        }
+        s.held = {};
+        s.raw_pending.clear();
+        s.in_reasoning = false;
+        s.terminal     = true;
+        return matched;
+    }
+
+    [[nodiscard]] bool stop_token(TokenId token) const {
+        return std::find(policy.token_ids.begin(), policy.token_ids.end(), token) !=
+               policy.token_ids.end();
+    }
+
+    [[nodiscard]] static bool at_limit(const State& s) noexcept {
+        return s.in_reasoning && s.limit.budget_tokens != 0 &&
+               s.limit.used_tokens >= s.limit.budget_tokens;
+    }
+
+    std::shared_ptr<const fi::Tokenizer> tokenizer;
+    StopPolicy policy;
+    bool raw = false;
+    State state;
+    State preview_state;
+    runtime::PublishedOutput preview_output;
+    std::vector<std::optional<OutputChannel>> preview_channels;
+    bool preview_ready = false;
+};
+
+OutputSession::OutputSession() noexcept                           = default;
+OutputSession::~OutputSession()                                   = default;
+OutputSession::OutputSession(OutputSession&&) noexcept            = default;
+OutputSession& OutputSession::operator=(OutputSession&&) noexcept = default;
+
+OutputSession::OutputSession(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
+                                               std::uint32_t budget_remaining,
+                                               FinishReason limit_reason) {
+    if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
+    if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
+    if (tokens.empty() || tokens.size() > budget_remaining ||
+        (limit_reason != FinishReason::OutputLimit &&
+         limit_reason != FinishReason::ContextCapacity)) {
+        throw std::invalid_argument("output preview: empty round, round beyond the budget, or "
+                                    "an invalid limit reason");
+    }
+    Impl& m         = *impl_;
+    m.preview_state = m.state;
+    m.preview_output.clear();
+    m.preview_channels.clear();
+    Impl::State& s = m.preview_state;
+
+    const auto complete = [&](std::uint32_t count, FinishReason reason, bool reject = false) {
+        m.preview_channels.resize(count);
+        m.preview_ready = true;
+        return runtime::OutputDecision{
+            .accepted_tokens = count, .finish_reason = reason, .reject_generated_round = reject};
+    };
+
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+        const auto count    = static_cast<std::uint32_t>(index + 1);
+        const TokenId token = tokens[index];
+        if (token < 0 || static_cast<std::size_t>(token) >= kFrontendTokenDomain) {
+            throw std::out_of_range("generated token is outside the vocabulary: " +
+                                    std::to_string(token));
+        }
+        const bool stop = m.stop_token(token);
+        if (token == fi::kEosToken && s.in_reasoning && !m.raw) {
+            // The sampler excludes model stops in reasoning; a round sampled before that exclusion
+            // (speculation) is rejected.
+            m.preview_state = m.state;
+            m.preview_output.clear();
+            return complete(0, FinishReason::None, true);
+        }
+        if (Impl::at_limit(s) && token != fi::kThinkCloseToken && !stop) {
+            throw std::logic_error("sampler crossed the reasoning-token budget without a close");
+        }
+        if (stop) {
+            // The text before the stop token publishes first; raw output and publish_stop_token
+            // then add the token's own text as content.
+            const bool published = m.policy.publish_stop_token || m.raw;
+            m.preview_channels.push_back(published ? std::optional(OutputChannel::Content)
+                                                   : std::nullopt);
+            if (m.close(s, m.preview_output, Impl::Flush::Yes)) {
+                return complete(count, FinishReason::StopString);
+            }
+            if (published) {
+                std::string text;
+                fi::append_valid_utf8(text, m.tokenizer->token_bytes(token));
+                publish(m.preview_output, OutputChannel::Content, std::move(text));
+            }
+            return complete(count, FinishReason::StopToken);
+        }
+        bool matched = false;
+        if (m.raw) {
+            m.preview_channels.push_back(OutputChannel::Content);
+            s.raw_pending.append(m.tokenizer->token_bytes(token));
+            matched = m.feed_text(s, OutputChannel::Content, Impl::take_raw_text(s, false),
+                                  m.preview_output);
+        } else {
+            const bool closes = s.in_reasoning && token == fi::kThinkCloseToken;
+            m.preview_channels.push_back(closes ? std::nullopt : s.parser.channel());
+            if (s.in_reasoning) {
+                if (closes) {
+                    if (Impl::at_limit(s)) { ++s.limit.forced_closes; }
+                    s.in_reasoning = false;
+                } else {
+                    ++s.reasoning_tokens;
+                    ++s.limit.used_tokens;
+                    if (Impl::at_limit(s)) { s.limit.limit_reached = true; }
+                }
+            }
+            fi::OutputPublication publication;
+            s.parser.push(std::span(&token, 1), publication);
+            matched = m.feed(s, std::move(publication), m.preview_output);
+        }
+        if (matched) {
+            m.close(s, m.preview_output, Impl::Flush::No);
+            return complete(count, FinishReason::StopString);
+        }
+        if (count == budget_remaining) {
+            if (m.close(s, m.preview_output, Impl::Flush::Yes)) {
+                return complete(count, FinishReason::StopString);
+            }
+            return complete(count, limit_reason);
+        }
+        // The next token's eligible domain changes: the budget forces the close, or the close
+        // ended reasoning (model stops become eligible and the close is suppressed).
+        const bool left_reasoning = m.state.in_reasoning && !s.in_reasoning;
+        if ((Impl::at_limit(s) || left_reasoning) && index + 1 < tokens.size()) {
+            return complete(count, FinishReason::None);
+        }
+    }
+    return complete(static_cast<std::uint32_t>(tokens.size()), FinishReason::None);
+}
+
+runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
+    if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
+    if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
+    if (reason != FinishReason::OutputLimit && reason != FinishReason::ContextCapacity &&
+        reason != FinishReason::Cancelled) {
+        throw std::invalid_argument("terminal preview needs a limit or cancellation reason");
+    }
+    impl_->preview_state = impl_->state;
+    impl_->preview_output.clear();
+    impl_->preview_channels.clear();
+    // The caller's reason stands even when the flushed text completes a stop string.
+    static_cast<void>(impl_->close(impl_->preview_state, impl_->preview_output, Impl::Flush::Yes));
+    impl_->preview_ready = true;
+    return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
+}
+
+std::span<const std::optional<OutputChannel>>
+OutputSession::preview_token_channels() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    return impl_->preview_channels;
+}
+
+runtime::PublishedOutput OutputSession::commit_preview() noexcept {
+    if (impl_ == nullptr || !impl_->preview_ready) { return {}; }
+    impl_->state         = std::move(impl_->preview_state);
+    impl_->preview_ready = false;
+    impl_->preview_channels.clear();
+    return std::exchange(impl_->preview_output, {});
+}
+
+ReasoningReplayPublication OutputSession::filter_reasoning_replay(runtime::PublishedOutput output,
+                                                                  FinishReason /*reason*/,
+                                                                  bool /*caller_terminated*/) {
+    return ReasoningReplayPublication{.output = std::move(output)};
+}
+
+void OutputSession::discard_preview() noexcept {
+    if (impl_ == nullptr) { return; }
+    impl_->preview_ready = false;
+    impl_->preview_output.clear();
+    impl_->preview_channels.clear();
+}
+
+std::uint32_t OutputSession::reasoning_tokens() const noexcept {
+    return impl_ == nullptr ? 0 : impl_->state.reasoning_tokens;
+}
+
+bool OutputSession::in_reasoning() const noexcept {
+    return impl_ != nullptr && impl_->state.in_reasoning;
+}
+
+ReasoningLimitStats OutputSession::reasoning_limit_stats() const noexcept {
+    return impl_ == nullptr ? ReasoningLimitStats{} : impl_->state.limit;
+}
+
+std::optional<TokenId> OutputSession::reasoning_limit_forced_close_token() const noexcept {
+    if (impl_ == nullptr || !Impl::at_limit(impl_->state)) { return std::nullopt; }
+    return fi::kThinkCloseToken;
+}
+
+bool OutputSession::has_answer_content() const noexcept {
+    return impl_ != nullptr && (impl_->state.has_content || !impl_->state.calls.empty());
+}
+
+bool OutputSession::preview_free_text_content() const noexcept {
+    return impl_ != nullptr && impl_->preview_ready && !impl_->raw &&
+           impl_->preview_state.parser.channel() == OutputChannel::Content;
+}
+
+bool OutputSession::model_stop_tokens_allowed() const noexcept {
+    return impl_ == nullptr || impl_->raw || !impl_->state.in_reasoning;
+}
+
+std::optional<TokenId> OutputSession::suppressed_reasoning_end_token() const noexcept {
+    if (impl_ == nullptr || impl_->raw || impl_->state.in_reasoning) { return std::nullopt; }
+    return fi::kThinkCloseToken;
+}
+
+bool OutputSession::has_token_masks() const noexcept {
+    return impl_ != nullptr && Impl::at_limit(impl_->state);
+}
+
+void OutputSession::fill_token_masks(std::span<std::uint32_t> words) const {
+    if (!has_token_masks() || words.size() != kMaskWords) {
+        throw std::logic_error("fill_token_masks: no mask applies or the word count is wrong");
+    }
+    std::fill(words.begin(), words.end(), 0U);
+    const auto close  = static_cast<std::size_t>(fi::kThinkCloseToken);
+    words[close / 32] = 1U << (close % 32);
+}
+
+std::span<const ToolCall> OutputSession::tool_calls() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    return impl_->state.calls;
+}
+
+bool OutputSession::terminal() const noexcept { return impl_ != nullptr && impl_->state.terminal; }
+
+std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_view text,
+                                                                 std::size_t max_name_length) {
+    constexpr std::string_view kInvoke = "<｜DSML｜ invoke name=\"";
+    constexpr std::string_view kClose  = "</｜DSML｜ invoke>";
+    std::vector<std::string> names;
+    for (std::size_t at = text.find(kInvoke); at != std::string_view::npos;
+         at             = text.find(kInvoke, at + 1)) {
+        const std::size_t begin = at + kInvoke.size();
+        const std::size_t end   = text.find('"', begin);
+        if (end == std::string_view::npos || end - begin > max_name_length || end == begin ||
+            text.find(kClose, end) == std::string_view::npos) {
+            continue;
+        }
+        names.emplace_back(text.substr(begin, end - begin));
+    }
+    return names;
+}
+
+Frontend::Frontend(std::string_view bpe_vocabulary_json)
+    : tokenizer_(std::make_shared<const fi::Tokenizer>(
+          fi::TokenizerResources{.bpe_vocabulary_json = bpe_vocabulary_json})) {
+    default_stop_.token_ids = {fi::kEosToken};
+}
+
+PreparedPrompt Frontend::prepare(PromptInput input) const {
+    const auto start = std::chrono::steady_clock::now();
+    auto data = std::make_unique<PreparedPromptData>(encode_chat(*tokenizer_, std::move(input)));
+    static_cast<void>(checked_token_count(data->token_ids.size()));
+    data->prepare_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return PreparedPrompt(std::move(data));
+}
+
+std::uint32_t Frontend::count_tokens(PromptInput input) const {
+    return checked_token_count(encode_chat(*tokenizer_, std::move(input)).token_ids.size());
+}
+
+PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids) const {
+    static_cast<void>(checked_token_count(token_ids.size()));
+    for (const TokenId token : token_ids) {
+        if (token < 0 || static_cast<std::size_t>(token) >= kFrontendTokenDomain) {
+            throw std::invalid_argument("prompt token is outside the vocabulary: " +
+                                        std::to_string(token));
+        }
+    }
+    auto data                 = std::make_unique<PreparedPromptData>();
+    data->starts_in_reasoning = token_ids.back() == fi::kThinkOpenToken;
+    data->token_ids           = std::move(token_ids);
+    return PreparedPrompt(std::move(data));
+}
+
+PromptCapabilities Frontend::prompt_capabilities() const noexcept {
+    PromptCapabilities capabilities;
+    capabilities.enable_thinking                 = true;
+    capabilities.reasoning_effort.low            = true;
+    capabilities.reasoning_effort.medium         = true;
+    capabilities.reasoning_effort.high           = true;
+    capabilities.reasoning_effort.max            = true;
+    capabilities.reasoning_effort.default_effort = ReasoningEffort::Medium;
+    return capabilities;
+}
+
+OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
+                                            const StopPolicy& caller_stop,
+                                            const OutputOptions& output) const {
+    if (!prompt) { throw std::invalid_argument("output session of an empty prompt"); }
+    const PreparedPromptData& data = *prompt.data_;
+    StopPolicy policy;
+    policy.publish_stop_token     = caller_stop.publish_stop_token;
+    policy.include_model_defaults = caller_stop.include_model_defaults;
+    policy.strings                = caller_stop.strings;
+    const auto add                = [&](TokenId token) {
+        if (std::find(policy.token_ids.begin(), policy.token_ids.end(), token) ==
+            policy.token_ids.end()) {
+            policy.token_ids.push_back(token);
+        }
+    };
+    if (caller_stop.include_model_defaults) {
+        for (const TokenId token : default_stop_.token_ids) { add(token); }
+    }
+    for (const TokenId token : caller_stop.token_ids) { add(token); }
+    const bool reasoning = data.starts_in_reasoning && !output.raw;
+    if (output.thinking_token_budget && (*output.thinking_token_budget == 0 || !reasoning)) {
+        throw std::invalid_argument("thinking_token_budget must be positive and needs a thinking "
+                                    "prompt without raw output");
+    }
+    OutputSession::Impl::State initial{
+        .parser = fi::OutputParser(tokenizer_,
+                                   reasoning ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat,
+                                   data.tools),
+        .held   = {},
+        .raw_pending = {},
+        .calls       = {},
+        .limit = ReasoningLimitStats{.budget_tokens = output.thinking_token_budget.value_or(0)},
+        .reasoning_tokens = 0,
+        .in_reasoning     = reasoning,
+        .has_content      = false,
+        .terminal         = false,
+    };
+    return OutputSession(std::make_unique<OutputSession::Impl>(tokenizer_, std::move(policy),
+                                                               output.raw, std::move(initial)));
+}
+
+const StopPolicy& Frontend::default_stop_policy() const noexcept { return default_stop_; }
+
+std::string_view Frontend::token_bytes(TokenId token) const {
+    return tokenizer_->token_bytes(token);
+}
+
+} // namespace ninfer::targets::deepseek_v4_1_flash

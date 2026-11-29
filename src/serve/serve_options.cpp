@@ -202,6 +202,8 @@ std::string serve_usage_text(const char* argv0) {
            "minutes and at\n"
            "       clean shutdown.\n"
            "       --speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
+           "       deepseek-v4.1-flash/gsq-rco-coder requires --ngram-table (its Engram tier file) "
+           "and accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
            "       qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and "
            "accepts --ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked "
            "subset of the table's rows, loaded at startup; default off), --qsa-select-budget (QSA "

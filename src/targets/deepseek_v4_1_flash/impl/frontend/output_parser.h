@@ -4,12 +4,23 @@
 #include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash::frontend_internal {
+
+// The length of the longest prefix of `text` that does not end inside a UTF-8 sequence.
+[[nodiscard]] std::size_t complete_utf8_prefix(std::string_view text) noexcept;
+
+// Appends `bytes` with each invalid UTF-8 sequence (a stray byte, or a lead byte with the
+// continuation bytes it gathered) replaced by one U+FFFD, so published text is valid UTF-8 even
+// when the model emits stray byte tokens.
+void append_valid_utf8(std::string& out, std::string_view bytes);
 
 // What one push or finish publishes: channel text in generation order and completed calls.
 struct OutputPublication {
@@ -37,6 +48,10 @@ public:
     // Ends the turn (EOS, a stop or a limit): held-back text and an unfinished block publish as
     // content.
     void finish(OutputPublication& out);
+
+    // The channel the next token's text enters: reasoning or content, or none inside a DSML
+    // block and after the turn has ended.
+    [[nodiscard]] std::optional<OutputChannel> channel() const noexcept;
 
 private:
     enum class Phase : std::uint8_t { Reasoning, Content, Block, Terminal };

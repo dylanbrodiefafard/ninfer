@@ -25,7 +25,7 @@ written to stderr, so stdout can be redirected independently:
 ```
 
 Thinking is enabled by default. If the chat template embedded in the loaded artifact exposes
-reasoning effort, `--reasoning-effort low|medium|xhigh` selects it; omitting the option uses the
+reasoning effort, `--reasoning-effort low|medium|high|xhigh|max` selects it; omitting the option uses the
 template's default. An artifact whose template does not expose effort rejects the option. Add
 `--no-thinking` for direct-response prompt rendering; it cannot be combined with
 `--reasoning-effort`. `--greedy` selects exact argmax decoding independently.
@@ -197,7 +197,7 @@ The RTX 5090 tree investigation is in
 | `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
-| `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
+| `--reasoning-effort low\|medium\|high\|xhigh\|max` | select an effort the loaded model exposes (Qwen3.6-family templates: low, medium, xhigh; DeepSeek-V4.1-Flash: low and medium map to budget 50, high to 75, max to 100) | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
 | `--temperature F` | sampling temperature override | `1.5` with p-less; otherwise registered model/mode default |

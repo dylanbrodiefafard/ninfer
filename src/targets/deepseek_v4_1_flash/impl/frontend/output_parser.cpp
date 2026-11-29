@@ -20,59 +20,6 @@ constexpr std::string_view kInvokeClose    = "</｜DSML｜ invoke";
 constexpr std::string_view kParameterClose = "/｜DSML｜ parameter";
 constexpr std::string_view kLineEnd        = ">\n";
 
-// The length of the longest prefix of `text` that does not end inside a UTF-8 sequence.
-std::size_t complete_utf8_prefix(std::string_view text) noexcept {
-    const std::size_t size = text.size();
-    for (std::size_t back = 1; back <= std::min<std::size_t>(4, size); ++back) {
-        const auto byte = static_cast<unsigned char>(text[size - back]);
-        if ((byte & 0xC0U) == 0x80U) { continue; }
-        const std::size_t length = byte < 0x80U              ? 1
-                                   : (byte & 0xE0U) == 0xC0U ? 2
-                                   : (byte & 0xF0U) == 0xE0U ? 3
-                                   : (byte & 0xF8U) == 0xF0U ? 4
-                                                             : 1;
-        return back < length ? size - back : size;
-    }
-    return size;
-}
-
-// Appends `bytes` with each invalid UTF-8 sequence (a stray byte, or a lead byte with the
-// continuation bytes it gathered) replaced by one U+FFFD, so published text is valid UTF-8 even
-// when the model emits stray byte tokens.
-void append_valid_utf8(std::string& out, std::string_view bytes) {
-    for (std::size_t i = 0; i < bytes.size();) {
-        const auto lead         = static_cast<unsigned char>(bytes[i]);
-        std::size_t length      = 0;
-        std::uint32_t codepoint = 0;
-        std::uint32_t minimum   = 0;
-        if (lead < 0x80U) {
-            out.push_back(bytes[i++]);
-            continue;
-        }
-        if ((lead & 0xE0U) == 0xC0U) {
-            length = 2, codepoint = lead & 0x1FU, minimum = 0x80;
-        } else if ((lead & 0xF0U) == 0xE0U) {
-            length = 3, codepoint = lead & 0x0FU, minimum = 0x800;
-        } else if ((lead & 0xF8U) == 0xF0U) {
-            length = 4, codepoint = lead & 0x07U, minimum = 0x10000;
-        }
-        std::size_t valid = length == 0 ? 0 : 1;
-        while (valid != 0 && valid < length && i + valid < bytes.size() &&
-               (static_cast<unsigned char>(bytes[i + valid]) & 0xC0U) == 0x80U) {
-            codepoint = (codepoint << 6U) | (static_cast<unsigned char>(bytes[i + valid]) & 0x3FU);
-            ++valid;
-        }
-        if (valid != 0 && valid == length && codepoint >= minimum && codepoint <= 0x10FFFF &&
-            (codepoint < 0xD800 || codepoint > 0xDFFF)) {
-            out.append(bytes.substr(i, length));
-            i += length;
-        } else {
-            out.append("\xEF\xBF\xBD");
-            i += std::max<std::size_t>(valid, 1);
-        }
-    }
-}
-
 // Python `re`'s \s on str: the characters str.isspace() accepts.
 bool python_space(std::uint32_t cp) noexcept {
     return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 ||
@@ -162,6 +109,55 @@ std::string json_string(std::string text) {
 
 } // namespace
 
+std::size_t complete_utf8_prefix(std::string_view text) noexcept {
+    const std::size_t size = text.size();
+    for (std::size_t back = 1; back <= std::min<std::size_t>(4, size); ++back) {
+        const auto byte = static_cast<unsigned char>(text[size - back]);
+        if ((byte & 0xC0U) == 0x80U) { continue; }
+        const std::size_t length = byte < 0x80U              ? 1
+                                   : (byte & 0xE0U) == 0xC0U ? 2
+                                   : (byte & 0xF0U) == 0xE0U ? 3
+                                   : (byte & 0xF8U) == 0xF0U ? 4
+                                                             : 1;
+        return back < length ? size - back : size;
+    }
+    return size;
+}
+
+void append_valid_utf8(std::string& out, std::string_view bytes) {
+    for (std::size_t i = 0; i < bytes.size();) {
+        const auto lead         = static_cast<unsigned char>(bytes[i]);
+        std::size_t length      = 0;
+        std::uint32_t codepoint = 0;
+        std::uint32_t minimum   = 0;
+        if (lead < 0x80U) {
+            out.push_back(bytes[i++]);
+            continue;
+        }
+        if ((lead & 0xE0U) == 0xC0U) {
+            length = 2, codepoint = lead & 0x1FU, minimum = 0x80;
+        } else if ((lead & 0xF0U) == 0xE0U) {
+            length = 3, codepoint = lead & 0x0FU, minimum = 0x800;
+        } else if ((lead & 0xF8U) == 0xF0U) {
+            length = 4, codepoint = lead & 0x07U, minimum = 0x10000;
+        }
+        std::size_t valid = length == 0 ? 0 : 1;
+        while (valid != 0 && valid < length && i + valid < bytes.size() &&
+               (static_cast<unsigned char>(bytes[i + valid]) & 0xC0U) == 0x80U) {
+            codepoint = (codepoint << 6U) | (static_cast<unsigned char>(bytes[i + valid]) & 0x3FU);
+            ++valid;
+        }
+        if (valid != 0 && valid == length && codepoint >= minimum && codepoint <= 0x10FFFF &&
+            (codepoint < 0xD800 || codepoint > 0xDFFF)) {
+            out.append(bytes.substr(i, length));
+            i += length;
+        } else {
+            out.append("\xEF\xBF\xBD");
+            i += std::max<std::size_t>(valid, 1);
+        }
+    }
+}
+
 OutputParser::OutputParser(std::shared_ptr<const Tokenizer> tokenizer, ThinkingMode mode,
                            std::span<const std::string> tools)
     : tokenizer_(std::move(tokenizer)),
@@ -212,6 +208,19 @@ void OutputParser::finish(OutputPublication& out) {
         drain(true, out);
     } while (phase_ == Phase::Block);
     phase_ = Phase::Terminal;
+}
+
+std::optional<OutputChannel> OutputParser::channel() const noexcept {
+    switch (phase_) {
+    case Phase::Reasoning:
+        return OutputChannel::Reasoning;
+    case Phase::Content:
+        return OutputChannel::Content;
+    case Phase::Block:
+    case Phase::Terminal:
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 void OutputParser::drain(bool final, OutputPublication& out) {

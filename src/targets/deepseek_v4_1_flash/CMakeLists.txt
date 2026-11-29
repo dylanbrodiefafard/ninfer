@@ -1,11 +1,14 @@
 # The DeepSeek-V4.1-Flash frontend: tokenizer, chat encoding, reasoning effort and output
-# semantics. CPU only; the target's Program and EngineProgram link it when they land.
+# semantics. CPU only. The Engine's prompt and output-session vocabulary over it (export/,
+# impl/frontend/frontend.cpp) compiles into ninfer_engine, which owns the published-output type.
 add_library(ninfer_deepseek_v4_1_flash_frontend STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/chat_encoding.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/output_parser.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/python_json.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/tokenizer.cpp)
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash_frontend)
+target_include_directories(ninfer_deepseek_v4_1_flash_frontend PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/export)
 target_link_libraries(ninfer_deepseek_v4_1_flash_frontend PUBLIC ninfer_runtime_grammar ninfer_text)
 
 # The Engram n-gram hash (host): the table rows each token position reads. CPU only; the Engram
@@ -26,6 +29,14 @@ add_library(ninfer_deepseek_v4_1_flash STATIC
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash)
 target_link_libraries(ninfer_deepseek_v4_1_flash
   PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram)
+
+# The package and its Engine adapter compile into ninfer_engine like every registered target.
+target_sources(ninfer_engine PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/frontend.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/package.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/engine/engine_program.cpp)
+target_link_libraries(ninfer_engine
+  PRIVATE ninfer_deepseek_v4_1_flash ninfer_deepseek_v4_1_flash_frontend)
 
 if(BUILD_TESTING)
   # Teacher-forced parity, route-profile and chunking driver; tools/parity/deepseek_v4_1_flash.

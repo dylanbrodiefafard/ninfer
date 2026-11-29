@@ -123,7 +123,9 @@ KvDiskCompress parse_kv_disk_compress(const char* text) {
 ReasoningEffort parse_reasoning_effort(std::string_view text) {
     if (text == "low") { return ReasoningEffort::Low; }
     if (text == "medium") { return ReasoningEffort::Medium; }
+    if (text == "high") { return ReasoningEffort::High; }
     if (text == "xhigh") { return ReasoningEffort::XHigh; }
+    if (text == "max") { return ReasoningEffort::Max; }
     throw std::invalid_argument("invalid reasoning-effort: " + std::string(text));
 }
 
@@ -149,7 +151,7 @@ std::string usage_text(const char* argv0) {
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
            "       [--json-object|--json-schema FILE|--grammar FILE]\n"
            "       [--raw-output] [--print-token-ids] [--no-thinking] [--thinking-token-budget N]\n"
-           "       [--reasoning-effort low|medium|xhigh]\n"
+           "       [--reasoning-effort low|medium|high|xhigh|max]\n"
            "       [--vision] [--no-cuda-graph] [--capture-context-checkpoint]\n"
            "       [--context-checkpoints off|on|a,b,c]\n"
            "       [--ngram-table PATH] [--ngram-ram-capacity off|N]\n"
@@ -197,6 +199,8 @@ std::string usage_text(const char* argv0) {
            "at\n"
            "clean shutdown.\n"
            "--speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
+           "deepseek-v4.1-flash/gsq-rco-coder requires --ngram-table (its Engram tier file) and\n"
+           "accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
            "qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and accepts\n"
            "--ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked subset of\n"
            "the table's rows, loaded at startup; default off),\n"

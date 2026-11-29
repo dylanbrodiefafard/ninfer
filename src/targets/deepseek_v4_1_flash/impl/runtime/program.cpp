@@ -39,7 +39,9 @@ std::int32_t pages_for(std::int64_t positions) {
     return static_cast<std::int32_t>(pages);
 }
 
-void validate_sampling(const LaneSampling& sampling) {
+} // namespace
+
+void Program::validate_sampling(const LaneSampling& sampling) {
     if (!std::isfinite(sampling.temperature) || !std::isfinite(sampling.top_p) ||
         !std::isfinite(sampling.min_p) || !std::isfinite(sampling.presence_penalty) ||
         !std::isfinite(sampling.frequency_penalty) ||
@@ -57,6 +59,8 @@ void validate_sampling(const LaneSampling& sampling) {
         throw std::invalid_argument("DeepSeek program: typical exclusion outside the vocabulary");
     }
 }
+
+namespace {
 
 void validate_tokens(std::span<const std::int32_t> tokens) {
     for (const std::int32_t token : tokens) {
@@ -80,6 +84,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     : model_(model), options_(validated(options)), device_(device),
       token_counts_(static_cast<std::size_t>(kVocab) * static_cast<std::size_t>(options_.lanes) *
                     sizeof(std::int32_t)),
+      masks_(static_cast<std::size_t>(kAllowedTokenWords) *
+             static_cast<std::size_t>(options_.lanes) * sizeof(std::uint32_t)),
       inputs_(
           (static_cast<std::size_t>(kInputRows) * static_cast<std::size_t>(options_.prefill_chunk) +
            kMaxLanes) *
@@ -164,11 +170,12 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
         static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
         static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    *it = LaneControl{.open     = true,
-                      .position = 0,
-                      .reserved = reserve_tokens,
-                      .sampling = sampling,
-                      .history  = {}};
+    *it = LaneControl{.open       = true,
+                      .position   = 0,
+                      .reserved   = reserve_tokens,
+                      .sampling   = sampling,
+                      .history    = {},
+                      .mask_armed = false};
     return lane;
 }
 
@@ -183,6 +190,20 @@ void Program::close_lane(Lane lane) {
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
     validate_sampling(sampling);
     open_control(lane).sampling = sampling;
+}
+
+void Program::set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words) {
+    LaneControl& l = open_control(lane);
+    if (words.size() != static_cast<std::size_t>(kAllowedTokenWords)) {
+        throw std::invalid_argument("DeepSeek program: an eligibility bitset has 4040 words");
+    }
+    // Ordered before the sampling call on the compute stream; a pageable source is staged before
+    // the call returns, so the caller may reuse the words.
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint32_t*>(masks_.p) +
+                                   static_cast<std::ptrdiff_t>(lane) * kAllowedTokenWords,
+                               words.data(), words.size_bytes(), cudaMemcpyHostToDevice,
+                               device_.stream));
+    l.mask_armed = true;
 }
 
 std::int64_t Program::position(Lane lane) const {
@@ -224,6 +245,10 @@ ops::SamplingConfig Program::sampling_config(Lane lane) const {
         config.suppressed_tokens[i] = s.suppressed_tokens[i];
     }
     config.typical_exclude = s.typical_exclude;
+    if (lanes_[static_cast<std::size_t>(lane)].mask_armed) {
+        config.allowed_token_words = static_cast<const std::uint32_t*>(masks_.p) +
+                                     static_cast<std::ptrdiff_t>(lane) * kAllowedTokenWords;
+    }
     return config;
 }
 
@@ -265,13 +290,15 @@ bool Program::upload_sampling(std::span<const Lane> rows) {
     return any;
 }
 
-void Program::read_sampled(std::int32_t count, bool logprobs, std::span<SampledToken> out) {
+void Program::read_sampled(std::span<const Lane> rows, bool logprobs, std::span<SampledToken> out) {
+    const auto count             = static_cast<std::int32_t>(rows.size());
     const ForwardBuffers& b      = forward_->buffers();
     const SampledLayout& layout  = forward_->sampled_layout();
     const std::size_t copy_bytes = logprobs ? layout.bytes : count * sizeof(std::int32_t);
     CUDA_CHECK(cudaMemcpyAsync(sampled_.data(), b.sampled.data, copy_bytes, cudaMemcpyDeviceToHost,
                                device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    for (const Lane lane : rows) { lanes_[static_cast<std::size_t>(lane)].mask_armed = false; }
     const auto* base   = static_cast<const std::byte*>(sampled_.data());
     const auto* tokens = reinterpret_cast<const std::int32_t*>(base);
     const auto* lp     = reinterpret_cast<const float*>(base + layout.logprob);
@@ -385,7 +412,7 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
         const bool report  = upload_sampling(rows);
         forward_->sample(t - 1, 1, ops::kSamplePurposePrefill, s);
         if (report) { forward_->logprobs(1, s); }
-        read_sampled(1, report, std::span(sample, 1));
+        read_sampled(rows, report, std::span(sample, 1));
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
     advance(l, tokens);
@@ -451,7 +478,7 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
     });
     last_head_columns_ = b;
     if (report) { forward_->logprobs(b, s); }
-    read_sampled(b, report, next);
+    read_sampled(lanes, report, next);
     for (std::int32_t i = 0; i < b; ++i) {
         advance(lanes_[static_cast<std::size_t>(lanes[static_cast<std::size_t>(i)])],
                 tokens.subspan(static_cast<std::size_t>(i), 1));

@@ -1,0 +1,437 @@
+#pragma once
+
+// The registered deepseek-v4.1-flash/gsq-rco-coder package: identity, Engine option checks,
+// loading, the DeepSeek frontend, and EngineProgram, the adapter through which the Engine's
+// ConcurrentExecutor drives the target's lane Program (impl/runtime/program.h).
+//
+// Adapter mapping (executor call -> Program call, or the fixed answer for a feature the identity
+// does not have in this version). Executor lane i binds the Program lane its open_lane returned
+// for the request it admits; a finished request closes its Program lane.
+//
+//   plan_request_base, plan_request_for_lane   host plan: pages for prompt + output - 1 tokens
+//   can_admit_lane(_after_*)                   executor lane free && Program::can_admit
+//   admission_capacity                         {lanes, kv_capacity_tokens / 64, 0}
+//   start_prefill_lane, advance_prefill_lane   open_lane, then prefill_step (one super-chunk of
+//                                              16,384 tokens) per call; the session's mask is
+//                                              armed before the completing step
+//   decode_batch                               mask arming and one compact Program::decode
+//   resolve_prefill_lane, resolve_pending_batch the published token becomes the next input; a
+//                                              terminal row closes its Program lane
+//   abort_lane                                 close_lane
+//   set_suppressed_tokens_lane & co.           set_sampling before the next sampled token
+//   score                                      Program::score (prefill schedule only)
+//   retained lanes, prefix reuse, RAM/disk tiers, windows, live suspension, mixed prefill,
+//   speculation, context checkpoints           absent: no lane is retained, plans carry no
+//                                              reuse, chunked execution is off, every tier
+//                                              query reports an empty tier
+
+#include "ninfer/types.h"
+#include "runtime/contract/transient_region.h"
+#include "runtime/contract/types.h"
+#include "targets/qwen3_6/impl/runtime/kv_disk_snapshot.h"
+#include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
+#include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
+#include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer {
+
+struct DeviceContext;
+
+namespace artifact {
+class Reader;
+struct LoadProgress;
+} // namespace artifact
+
+namespace targets::deepseek_v4_1_flash {
+
+class LoadedModel;
+class EngineProgram;
+
+/** A request's plan, independent of the lane it runs on: one lane and the pages of the prompt
+ *  plus the whole output (the last sampled token is never appended). */
+class RequestBasePlan {
+public:
+    [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept { return summary_; }
+
+private:
+    friend class EngineProgram;
+
+    runtime::RequestPlanSummary summary_;
+    // Positions open_lane reserves.
+    std::uint32_t reserve_tokens_ = 0;
+    ResolvedSamplingParameters sampling_;
+    std::vector<TokenId> suppressed_tokens_;
+    bool token_logprobs_ = false;
+};
+
+/** A base plan bound to the executor lane it was planned for. */
+class RequestPlan {
+public:
+    [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept {
+        return base_.summary();
+    }
+
+private:
+    friend class EngineProgram;
+
+    RequestBasePlan base_;
+    std::uint32_t lane_ = 0;
+};
+
+/**
+ * The ConcurrentExecutor's Program surface over the target Program (see the mapping above). It
+ * owns the Program and the per-lane request bookkeeping the Program does not hold: the
+ * unappended prompt, the sampled but unresolved token, the output session that supplies the
+ * reasoning-close mask, and per-request timings. Calls come from the executor's worker thread,
+ * except memory_summary, kv_gpu_snapshot and the tier snapshots, which read no lane state.
+ */
+class EngineProgram {
+public:
+    using PreparedPrompt = deepseek_v4_1_flash::PreparedPrompt;
+    using OutputSession  = deepseek_v4_1_flash::OutputSession;
+
+    EngineProgram(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
+    ~EngineProgram();
+
+    EngineProgram(const EngineProgram&)            = delete;
+    EngineProgram& operator=(const EngineProgram&) = delete;
+    EngineProgram(EngineProgram&&)                 = delete;
+    EngineProgram& operator=(EngineProgram&&)      = delete;
+
+    // ---- Planning and admission --------------------------------------------------------------
+
+    // std::invalid_argument for an empty or oversized prompt, invalid sampling and a context
+    // checkpoint request.
+    [[nodiscard]] RequestBasePlan
+    plan_request_base(const PreparedPrompt& prompt,
+                      const runtime::ResolvedExecutionOptions& options) const;
+    [[nodiscard]] RequestPlan plan_request_for_lane(std::uint32_t lane,
+                                                    const PreparedPrompt& prompt,
+                                                    const RequestBasePlan& base) const;
+    // No host tier: the base plan, cold.
+    [[nodiscard]] RequestPlan plan_ram_reuse(const PreparedPrompt& prompt,
+                                             const RequestBasePlan& base) const;
+    [[nodiscard]] RequestPlan plan_disk_reuse(const PreparedPrompt& prompt,
+                                              const RequestBasePlan& base) const;
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept;
+
+    // No lane is retained, so releasing retention frees nothing.
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                           const RequestPlan& plan) const noexcept {
+        return can_admit_lane(lane, plan);
+    }
+
+    [[nodiscard]] bool can_admit_lane_after_releasing(
+        std::uint32_t lane, const RequestPlan& plan,
+        std::span<const std::uint32_t> /*release_lanes*/) const noexcept {
+        return can_admit_lane(lane, plan);
+    }
+
+    [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+
+    [[nodiscard]] bool chunked_execution_enabled() const noexcept { return false; }
+
+    // ---- Funded execution windows and live suspension: absent (chunked execution is off) ----
+
+    [[nodiscard]] runtime::AdmissionResources completion_resources(const RequestBasePlan&,
+                                                                   std::uint32_t) const {
+        unsupported("completion resources");
+    }
+
+    [[nodiscard]] bool shrink_window(std::uint32_t, const runtime::ExecutionWindow&) {
+        unsupported("execution windows");
+    }
+
+    [[nodiscard]] runtime::ExecutionWindow plan_window(std::uint32_t, std::uint32_t) const {
+        unsupported("execution windows");
+    }
+
+    [[nodiscard]] runtime::ExecutionWindow plan_suspended_window(std::uint64_t,
+                                                                 std::uint32_t) const {
+        unsupported("execution windows");
+    }
+
+    [[nodiscard]] bool grant_window(std::uint32_t, const runtime::ExecutionWindow&) {
+        unsupported("execution windows");
+    }
+
+    [[nodiscard]] bool reserve_suspension_credit(std::uint64_t, std::size_t) {
+        unsupported("live suspension");
+    }
+
+    void release_suspension_credit(std::uint64_t) { unsupported("live suspension"); }
+
+    [[nodiscard]] bool start_suspend(std::uint32_t, std::uint64_t) {
+        unsupported("live suspension");
+    }
+
+    [[nodiscard]] bool suspension_ready(std::uint64_t) const { unsupported("live suspension"); }
+
+    void finish_suspend(std::uint32_t, std::uint64_t) { unsupported("live suspension"); }
+
+    [[nodiscard]] bool start_resume(std::uint32_t, std::uint64_t, const runtime::ExecutionWindow&) {
+        unsupported("live suspension");
+    }
+
+    [[nodiscard]] bool resume_ready(std::uint64_t) const { unsupported("live suspension"); }
+
+    void finish_resume(std::uint32_t, std::uint64_t) { unsupported("live suspension"); }
+
+    void discard_suspended(std::uint64_t) { unsupported("live suspension"); }
+
+    // ---- Prefill and decode ------------------------------------------------------------------
+
+    // Opens a Program lane for the plan and prefills the first super-chunk. `output` must stay
+    // alive until the lane closes; `transient` is empty (no request transient) and `pace` is not
+    // used, because the super-chunk is the target's only interruption unit.
+    [[nodiscard]] runtime::PrefillStepResult
+    start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan&& plan,
+                       runtime::TransientRegion transient, runtime::PrefillPace pace,
+                       const OutputSession* output = nullptr);
+    [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane,
+                                                                  runtime::PrefillPace pace);
+    [[nodiscard]] runtime::BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const runtime::RoundBudget> budgets);
+    [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t lane) const;
+
+    [[nodiscard]] bool prefill_suspendable(std::uint32_t /*lane*/) const noexcept { return false; }
+
+    void resume_prefill_lane(std::uint32_t) const { unsupported("prefill suspension"); }
+
+    [[nodiscard]] bool prefill_mixable(std::uint32_t /*lane*/) const noexcept { return false; }
+
+    [[nodiscard]] runtime::MixedGeneratedRound
+    decode_batch_with_prefill(std::span<const std::uint32_t>, std::span<const runtime::RoundBudget>,
+                              std::uint32_t) {
+        unsupported("mixed prefill and decode forward");
+    }
+
+    void set_suppressed_tokens_lane(std::uint32_t lane, std::span<const TokenId> tokens);
+    void clear_suppressed_tokens_lane(std::uint32_t lane);
+
+    // Typical-cycle exclusion is not part of this identity's sampling.
+    void set_typical_cycle_reasoning_lane(std::uint32_t /*lane*/, bool /*enabled*/) noexcept {}
+
+    void resolve_prefill_lane(std::uint32_t lane, bool terminal);
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes,
+                               std::span<const std::uint32_t> accepted_tokens,
+                               std::span<const std::uint8_t> terminal,
+                               std::span<const std::uint8_t> cancelled,
+                               std::span<const std::uint8_t> rejected = {});
+    void abort_lane(std::uint32_t lane) noexcept;
+
+    // ---- Retention and prefix reuse: absent ----------------------------------------------------
+
+    // Nothing is retained; the executor aborts the lane.
+    [[nodiscard]] bool retain_reusable_lane(std::uint32_t /*lane*/) const noexcept { return false; }
+
+    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t, std::uint32_t, std::vector<TokenId>&,
+                                            std::uint32_t&) const noexcept {
+        return false;
+    }
+
+    [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t /*lane*/) const noexcept {
+        return false;
+    }
+
+    [[nodiscard]] bool has_retained_lane(std::uint32_t /*lane*/) const noexcept { return false; }
+
+    [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t) const noexcept { return false; }
+
+    [[nodiscard]] bool retained_lane_precedes(std::uint32_t, std::uint32_t) const noexcept {
+        return false;
+    }
+
+    void fork_retained_lane(std::uint32_t, std::uint32_t, const RequestPlan&) {
+        unsupported("retained lanes");
+    }
+
+    void retarget_plan_to_ram(RequestPlan&, std::uint64_t) { unsupported("the KV RAM tier"); }
+
+    [[nodiscard]] bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&) {
+        unsupported("retained lanes");
+    }
+
+    void evict_retained_lane(std::uint32_t) { unsupported("retained lanes"); }
+
+    void mark_turn_closed(std::uint32_t /*lane*/) noexcept {}
+
+    [[nodiscard]] bool capture_retained_lane(std::uint32_t, std::uint64_t* = nullptr, bool = true,
+                                             bool* = nullptr, std::span<const std::uint64_t> = {}) {
+        unsupported("retained lanes");
+    }
+
+    // ---- Host KV tiers: absent ------------------------------------------------------------------
+
+    void restore_ram_entry(std::uint32_t, std::uint64_t, const RequestPlan&) {
+        unsupported("the KV RAM tier");
+    }
+
+    void restore_disk_entry(std::uint32_t, std::uint64_t, const RequestPlan&) {
+        unsupported("the KV disk tier");
+    }
+
+    [[nodiscard]] bool ram_restore_ready(std::uint64_t) const noexcept { return true; }
+
+    [[nodiscard]] bool disk_restore_ready(std::uint64_t) const noexcept { return true; }
+
+    [[nodiscard]] bool kv_ram_reclaim_pending() const noexcept { return false; }
+
+    void claim_ram_entry(std::uint64_t) { unsupported("the KV RAM tier"); }
+
+    void release_ram_entry(std::uint64_t) { unsupported("the KV RAM tier"); }
+
+    void finish_ram_restore(std::uint64_t, runtime::CacheReadIntent) {
+        unsupported("the KV RAM tier");
+    }
+
+    [[nodiscard]] bool claim_disk_entry(std::uint64_t, std::uint32_t, std::uint64_t, std::uint64_t,
+                                        std::uint32_t, PrefixReusePath,
+                                        std::uint64_t) const noexcept {
+        return false;
+    }
+
+    void release_disk_entry(std::uint64_t) { unsupported("the KV disk tier"); }
+
+    void invalidate_disk_entry(std::uint64_t) { unsupported("the KV disk tier"); }
+
+    void consume_disk_entry(std::uint64_t) { unsupported("the KV disk tier"); }
+
+    void prefetch_disk_plan(std::uint64_t, const RequestPlan&) { unsupported("the KV disk tier"); }
+
+    void pump_disk_restore() noexcept {}
+
+    void cancel_disk_restore() noexcept {}
+
+    void begin_copy_hold_cancel() noexcept {}
+
+    [[nodiscard]] bool copy_hold_cancel_settled() const noexcept { return true; }
+
+    void discard_ram_capture(std::uint64_t) { unsupported("the KV RAM tier"); }
+
+    void shutdown_kv_tiers(const LoadProgress& /*progress*/ = {}) noexcept {}
+
+    void set_cache_idle(bool /*idle*/) noexcept {}
+
+    [[nodiscard]] qwen3_6::detail::KvRamSnapshot kv_ram_snapshot() const noexcept { return {}; }
+
+    [[nodiscard]] qwen3_6::detail::KvRamCopySeconds harvest_kv_ram_copy_seconds() noexcept {
+        return {};
+    }
+
+    [[nodiscard]] std::optional<qwen3_6::detail::KvDiskSnapshot>
+    try_kv_disk_snapshot() const noexcept {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] qwen3_6::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds() noexcept {
+        return {};
+    }
+
+    [[nodiscard]] qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept;
+
+    [[nodiscard]] bool kv_ram_copies_ready() const noexcept { return true; }
+
+    [[nodiscard]] bool kv_disk_copies_ready() const noexcept { return true; }
+
+    [[nodiscard]] bool kv_disk_restore_failed() const noexcept { return false; }
+
+    [[nodiscard]] bool kv_copies_ready() const noexcept { return true; }
+
+    void wait_kv_ram_copies_on_compute() noexcept {}
+
+    void wait_kv_ram_copies() noexcept {}
+
+    void wait_kv_disk_copies() noexcept {}
+
+    [[nodiscard]] std::uint64_t pending_disk_restore_ticket() const noexcept { return 0; }
+
+    [[nodiscard]] std::uint64_t kv_ram_index_version() const noexcept { return 0; }
+
+    [[nodiscard]] std::uint64_t kv_disk_index_version() const noexcept { return 0; }
+
+    // Drains the device; every Program call already returns with its work complete.
+    void synchronize_all();
+
+    // ---- Reporting ---------------------------------------------------------------------------
+
+    [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t lane) const noexcept;
+
+    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t /*lane*/) const noexcept {
+        return {};
+    }
+
+    [[nodiscard]] std::uint32_t
+    captured_context_checkpoint_tokens_lane(std::uint32_t /*lane*/) const noexcept {
+        return 0;
+    }
+
+    [[nodiscard]] std::uint32_t
+    restored_context_checkpoint_tokens_lane(std::uint32_t /*lane*/) const noexcept {
+        return 0;
+    }
+
+    [[nodiscard]] MemorySummary memory_summary() const noexcept;
+
+    void reset_memory_peaks() const noexcept {}
+
+    // Teacher-forced NLL over the prompt on a free Program lane; only ScoreSchedule::Prefill,
+    // else std::invalid_argument.
+    [[nodiscard]] ScoreResult score(PreparedPrompt&& prompt, RequestPlan&& plan,
+                                    runtime::TransientRegion transient, ScoreOptions options = {});
+
+private:
+    // The executor reaches the absent features only through answers above that keep it out of
+    // them; a call is a broken invariant.
+    [[noreturn]] static void unsupported(std::string_view feature) {
+        throw std::logic_error(std::string("deepseek-v4.1-flash/gsq-rco-coder has no ") +
+                               std::string(feature));
+    }
+
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct Package {
+    static constexpr bool supports_context_checkpoints = false;
+    static constexpr std::string_view model_id         = "deepseek-v4.1-flash";
+    static constexpr std::string_view weights_id       = "gsq-rco-coder";
+    static constexpr std::string_view target_key       = "deepseek_v4_1_flash";
+
+    using LoadedModel     = deepseek_v4_1_flash::LoadedModel;
+    using Frontend        = deepseek_v4_1_flash::Frontend;
+    using PreparedPrompt  = deepseek_v4_1_flash::PreparedPrompt;
+    using OutputSession   = deepseek_v4_1_flash::OutputSession;
+    using Program         = EngineProgram;
+    using RequestBasePlan = deepseek_v4_1_flash::RequestBasePlan;
+    using RequestPlan     = deepseek_v4_1_flash::RequestPlan;
+
+    // The presets of requests that opt out of p-less sampling (package.cpp).
+    [[nodiscard]] static ModelSamplingDefaults sampling_defaults();
+    // Rejects the options plans/deepseek-v4.1-flash.md Section 1.4 rejects and those of later
+    // stages (an expert helper, speculation, constrained output is per request), a missing
+    // Engram tier, and bounds outside the Program's; std::invalid_argument names the option and
+    // the identity.
+    static void validate_options(const EngineOptions& options);
+    // Binds and materializes the dense model; the reader must outlive the call only.
+    [[nodiscard]] static std::unique_ptr<LoadedModel>
+    load(const artifact::Reader& reader, DeviceContext& device, artifact::LoadProgress* progress);
+    [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);
+    [[nodiscard]] static std::unique_ptr<Program>
+    create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
+};
+
+} // namespace targets::deepseek_v4_1_flash
+} // namespace ninfer

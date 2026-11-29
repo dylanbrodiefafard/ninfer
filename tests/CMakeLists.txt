@@ -167,6 +167,13 @@ foreach(mode IN ITEMS retained reuse-parity gdn-deferral gdn-deferral-engine ram
   set_tests_properties(ninfer_qwen3_8_flash_next_${test_mode}_real_test PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 1800)
 endforeach()
+# Engine integration of deepseek-v4.1-flash/gsq-rco-coder on the real artifact and Engram tier
+# file: two Engine starts, each loading about 41 GB of routed experts into pinned host memory.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_engine_real_test
+  SOURCES targets/deepseek_v4_1_flash/test_engine_real.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_deepseek_v4_1_flash_engine_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
@@ -299,6 +306,10 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_frontend_test
   SOURCES targets/deepseek_v4_1_flash/test_frontend.cpp
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
+# The Engine's output session over the same vocabulary resource; skips without it.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_output_session_test
+  SOURCES targets/deepseek_v4_1_flash/test_output_session.cpp
+  LIBRARIES ninfer_engine ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
@@ -308,6 +319,7 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_deepseek_v4_1_flash_engram)
 set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4_1_flash_grammar_test
+  ninfer_deepseek_v4_1_flash_output_session_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
 ninfer_add_test(ninfer_qwen3_6_tool_mask_exchange_test
