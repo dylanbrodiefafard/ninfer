@@ -7,7 +7,7 @@ ranges come from [`artifact-container.md`](artifact-container.md).
 
 ## 1. Registered identities
 
-The initial storage registry contains exactly these identities:
+The storage registry contains exactly these identities:
 
 | Identity | Kind | Compatible numeric formats | Logical shape | Object alignment |
 |---|---|---|---|---:|
@@ -17,6 +17,8 @@ The initial storage registry contains exactly these identities:
 | `raw-bytes-v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | positive rank 2 `[N,K]` | 256 bytes |
 | `moe-expert-tiles-v1` | tensor layout | `F3G32_E4M3FN`, `E2M1G16_E4M3FN` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
+| `ggml-block-rows-v1` | tensor layout | `GGML_Q5_K` | rank 2 `[N,K]` or 3 `[G,N,K]`, `K % 256 == 0` | 256 bytes |
+| `iq-lane-tiles-v1` | tensor layout | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS` | rank 3 `[E,N,K]`, `N % 16 == 0`, `K % 256 == 0` | 256 bytes |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped
@@ -357,7 +359,103 @@ down chunks: 1,996,800 bytes for F3G32 and 2,764,800 for E2M1G16, both multiples
 record of a 256-byte aligned payload is 256-byte aligned. Layout decoding recovers the natural
 `[rows,K]` code and `[rows,K/G]` scale words of each matrix exactly.
 
-## 7. `raw-bytes-v1`
+## 7. `ggml-block-rows-v1`
+
+The payload is the GGUF super-blocks of `GGML_Q5_K` (`tensor-formats.md` Section 3.6) unchanged:
+row `n` of the logical rows in C order (for `[G,N,K]`, row `g * N + n`) is `K/256` consecutive
+176-byte blocks, block `q` covering K `256 q .. 256 q + 255`, and the rows follow each other with
+no padding:
+
+```text
+row_bytes     = (K / 256) * 176
+payload_bytes = product(shape[:-1]) * row_bytes
+```
+
+Every row starts 16-byte aligned (176 = 11 * 16), and rows `[r, r + c)` are the contiguous span
+`[r * row_bytes, (r + c) * row_bytes)`. A rank-three shape names `G` row groups of one tensor
+whose consumer applies a separate `[N,K]` matrix to each, as the DeepSeek-V4.1-Flash grouped
+attention output does. Layout decoding returns each block's fields exactly.
+
+## 8. `iq-lane-tiles-v1`
+
+### 8.1 Geometry
+
+The logical shape `[E,N,K]` is `E` matrices of `N` rows by `K` in one GGUF IQ format with block
+size `B` (56, 66 or 74 bytes per 256 weights). Matrix `e` is plane `e`; a plane is `N/16` tiles
+by `K/256` chunks, and chunk `(m, q)` holds the 16 GGUF blocks of rows `16 m + rho`
+(`rho` in `[0,16)`) for super-block `q`:
+
+```text
+chunk_bytes   = 16 * B                      (896, 1056 or 1184)
+plane_bytes   = (N / 16) * (K / 256) * chunk_bytes
+chunk (m, q)  at e * plane_bytes + (m * K / 256 + q) * chunk_bytes
+payload_bytes = E * plane_bytes
+```
+
+There is no padding; a chunk holds exactly the bits of its 16 blocks. Chunks are 16-byte
+aligned, and every stream below starts 16-byte aligned within its chunk.
+
+Lane `L = 4 g + t` (`L` in `[0,32)`, one 32-lane warp or wave) owns local rows `g` (`r = 0`) and
+`g + 8` (`r = 1`) and, in every sub-block `ib` (K offsets `32 ib .. 32 ib + 31` of the chunk), the
+eight-weight group `t` (K offsets `32 ib + 8 t .. 32 ib + 8 t + 7`). Entry `e = 2 ib + r` names the
+lane's (row, sub-block) pair. All fields below are copies of the GGUF fields of
+`tensor-formats.md` Section 3.6 for row `g + 8 r`; multi-byte stream words are little-endian.
+
+This ownership is chosen for exact int8 matrix instructions, whose K step sums in int32 and must
+not mix weight scales. A sm_120a m16n8k32 step covers one sub-block of 16 rows, and its A
+fragment of lane `(g, t)` holds rows `g` and `g + 8` at eight K, which (after the same K
+permutation of A and B) is one grid group of each row. A gfx1201 kernel reads the same chunks with
+column ownership for the 16x16x16 iu8 WMMA B layout.
+
+### 8.2 `GGML_IQ2_XXS` chunk (1056 bytes)
+
+```text
+[0, 512)      byte 16 L + e        grid index of group t, sub-block ib
+[512, 1024)   u64 at 512 + 16 L + 8 h, h in {0, 1}:
+                bits 7 (2 (ib % 4) + r) .. +6 of word ib / 4    sign index of group t, sub-block ib
+                bits 56 + 4 r .. 59 + 4 r of word h             scale ls of sub-block 2 t + h, row g + 8 r
+[1024, 1056)  u16 at 1024 + 4 g + 2 r                           d of row g + 8 r
+```
+
+### 8.3 `GGML_IQ2_XS` chunk (1184 bytes)
+
+```text
+[0, 512)      u16 at 16 L + 2 e, ib < 4            code qs[4 ib + t] (grid index and sign index)
+[512, 1024)   u16 at 512 + 16 L + 2 (e - 8), ib >= 4   code qs[4 ib + t]
+[1024, 1152)  byte 1024 + 4 L + 2 h + r            scales[2 t + h] of row g + 8 r, h in {0, 1}
+[1152, 1184)  u16 at 1152 + 4 g + 2 r              d of row g + 8 r
+```
+
+### 8.4 `GGML_IQ1_M` chunk (896 bytes)
+
+```text
+[0, 512)      byte 16 L + e                       qs[4 ib + t] (grid index bits 0..7)
+[512, 768)    u64 at 512 + 8 L, bits 4 e .. 4 e + 3   qh nibble of group t, sub-block ib
+                                                  (grid index bits 8..10 in bits 0..2, δ < 0 in bit 3)
+[768, 864)    96-bit value at 768 + 12 g, bits 3 (16 r + 2 ib + h) .. +2
+                                                  3-bit scale of half h of sub-block ib, row g + 8 r
+[864, 896)    u16 at 864 + 4 g + 2 r              the FP16 d of row g + 8 r
+```
+
+IQ1_M's `d`, scattered over bits 12..15 of the four GGUF scale words, is gathered into one FP16
+word; the 3-bit scales keep their 48 bits. A chunk therefore has the blocks' byte count.
+
+### 8.5 Routed-expert device record
+
+The DeepSeek-V4.1-Flash target stores a layer's routed experts as two `iq-lane-tiles-v1` tensors,
+`routed_experts/gate_up` `[192, 4608, 5120]` and `routed_experts/down` `[192, 5120, 2304]`, each in
+the layer's codec for that matrix (`deepseek-v4.1-flash-artifact.md`). Row `16 m + rho` of the
+gate|up matrix is gate row `8 m + rho` for `rho < 8` and up row `8 m + rho - 8` otherwise, so tile
+`m` yields eight complete intermediate rows.
+
+The device record of expert `e` is plane `e` of `gate_up` followed by plane `e` of `down`: a byte
+copy of two payload spans, `gate_up_plane_bytes + down_plane_bytes` long (7,741,440 to 10,229,760
+bytes, the expert's GGUF byte count). It is one contract for the sm_120a and gfx1201 expert
+kernels: residency moves records byte for byte between the devices, and no device repacks them.
+The record's down plane starts at a 256-byte multiple (every DeepSeek plane is a multiple of 256
+bytes), and each plane's chunks are located by Section 8.1 with its own codec.
+
+## 9. `raw-bytes-v1`
 
 `raw-bytes-v1` is a required-resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -372,7 +470,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 8. Decode boundary
+## 10. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -385,6 +483,8 @@ Layout decoding yields only persistent logical words:
 - `row-scale-v1` yields signed E4M3FN code words and exact BF16 row multipliers.
 - `moe-expert-tiles-v1` yields each expert's natural-order gate, up, and down code and E4M3FN
   scale words.
+- `ggml-block-rows-v1` and `iq-lane-tiles-v1` yield the GGUF block fields of every row and
+  super-block exactly.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does
 not select a quantization encoder, output dtype, accumulation dtype, kernel, runtime device layout,

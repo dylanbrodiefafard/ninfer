@@ -28,6 +28,12 @@ StorageLayout storage_layout_for(NumericFormat format) {
     case NumericFormat::F3G32_E4M3FN:
     case NumericFormat::E2M1G16_E4M3FN:
         return StorageLayout::MoeExpertTilesV1;
+    case NumericFormat::GGML_IQ1_M:
+    case NumericFormat::GGML_IQ2_XXS:
+    case NumericFormat::GGML_IQ2_XS:
+        return StorageLayout::IqLaneTilesV1;
+    case NumericFormat::GGML_Q5_K:
+        return StorageLayout::GgmlBlockRowsV1;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -54,7 +60,12 @@ QType qtype_for(NumericFormat format) {
         return QType::FP8_E4M3FN_ROW_BF16S;
     case NumericFormat::F3G32_E4M3FN:
     case NumericFormat::E2M1G16_E4M3FN:
+    case NumericFormat::GGML_IQ1_M:
+    case NumericFormat::GGML_IQ2_XXS:
+    case NumericFormat::GGML_IQ2_XS:
         throw std::invalid_argument("routed-expert records are not Weight matrices");
+    case NumericFormat::GGML_Q5_K:
+        throw std::invalid_argument("GGML_Q5_K has no Weight quantization type");
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -191,8 +202,12 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
         throw std::invalid_argument(
             "materialized_weight: NVFP4 requires target-validated weight and input divisors");
     }
-    if (storage_layout_for(format) == StorageLayout::MoeExpertTilesV1) {
+    if (storage_layout_for(format) == StorageLayout::MoeExpertTilesV1 ||
+        storage_layout_for(format) == StorageLayout::IqLaneTilesV1) {
         throw std::invalid_argument("materialized_weight: routed-expert records are not matrices");
+    }
+    if (format == NumericFormat::GGML_Q5_K) {
+        throw std::invalid_argument("materialized_weight: GGML_Q5_K has no Weight binding");
     }
     if (storage_layout_for(format) == StorageLayout::ContiguousLeV1) {
         return contiguous_weight(materialized, handle, format, rows, columns);

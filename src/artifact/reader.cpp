@@ -112,6 +112,10 @@ NumericFormat parse_format(std::string_view name) {
     if (name == "FP8_E4M3FN_ROW_BF16S") { return NumericFormat::FP8_E4M3FN_ROW_BF16S; }
     if (name == "F3G32_E4M3FN") { return NumericFormat::F3G32_E4M3FN; }
     if (name == "E2M1G16_E4M3FN") { return NumericFormat::E2M1G16_E4M3FN; }
+    if (name == "GGML_IQ1_M") { return NumericFormat::GGML_IQ1_M; }
+    if (name == "GGML_IQ2_XXS") { return NumericFormat::GGML_IQ2_XXS; }
+    if (name == "GGML_IQ2_XS") { return NumericFormat::GGML_IQ2_XS; }
+    if (name == "GGML_Q5_K") { return NumericFormat::GGML_Q5_K; }
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
 
@@ -121,6 +125,8 @@ StorageLayout parse_layout(std::string_view name) {
     if (name == "blockscale-k16-m128x4-v1") { return StorageLayout::BlockScaleK16M128x4V1; }
     if (name == "row-scale-v1") { return StorageLayout::RowScaleV1; }
     if (name == "moe-expert-tiles-v1") { return StorageLayout::MoeExpertTilesV1; }
+    if (name == "iq-lane-tiles-v1") { return StorageLayout::IqLaneTilesV1; }
+    if (name == "ggml-block-rows-v1") { return StorageLayout::GgmlBlockRowsV1; }
     throw ArtifactError("unknown tensor layout: " + std::string(name));
 }
 
@@ -486,8 +492,14 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
             break;
         }
         case StorageLayout::MoeExpertTilesV1:
+        case StorageLayout::IqLaneTilesV1:
             // Rank three; the rank-two row check above already rejected it.
             throw ArtifactError("expert records have no row selection: " + tensor->name);
+        case StorageLayout::GgmlBlockRowsV1: {
+            const auto stride = ggml_block_rows_geometry(tensor->format, tensor->shape).row_bytes;
+            ranges.push_back({first * stride, rows * stride});
+            break;
+        }
         }
     }
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(),

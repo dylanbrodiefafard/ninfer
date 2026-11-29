@@ -1,13 +1,13 @@
 # NInfer Persistent Tensor Numeric Formats
 
-This reference defines the eleven persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the fifteen persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. Container framing, physical byte layouts, checkpoint
 assignment, kernels, and runtime-state codecs are defined separately.
 
 ## 1. Registered formats
 
-NInfer has exactly eleven persistent numeric tensor formats in five categories.
+NInfer has exactly fifteen persistent numeric tensor formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -43,6 +43,16 @@ The routed-expert FP4 formats store the experts of the Qwen3.8-Flash-Next study 
 | `F3G32_E4M3FN` | 3-bit index into an eight-entry E2M1 book | 32 | one E4M3FN word/group | one FP32 multiplier, one book |
 | `E2M1G16_E4M3FN` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one FP32 multiplier |
 
+The GGUF block formats admit four ggml codecs exactly, for the routed experts and Q5_K dense
+tensors of the DeepSeek-V4.1-Flash GSQ-RCO Coder (Section 3.6, admission record Section 11.3):
+
+| Canonical name | GGUF type | Block | Code | Scales |
+|---|---|---|---|---|
+| `GGML_IQ1_M` | `IQ1_M` (29) | 56 B per 256 weights | 11-bit index into `iq1s_grid` per 8 weights, a ±1/8 shift | FP16 super-block scale, 3-bit scale per 16 |
+| `GGML_IQ2_XXS` | `IQ2_XXS` (16) | 66 B per 256 weights | 8-bit index into `iq2xxs_grid` per 8 weights, 7-bit even-parity signs | FP16 super-block scale, 4-bit scale per 32 |
+| `GGML_IQ2_XS` | `IQ2_XS` (17) | 74 B per 256 weights | 9-bit index into `iq2xs_grid` per 8 weights, 7-bit even-parity signs | FP16 super-block scale, 4-bit scale per 16 |
+| `GGML_Q5_K` | `Q5_K` (13) | 176 B per 256 weights | unsigned 5-bit code per weight | FP16 `d` and `dmin`, 6-bit scale and min per 32 |
+
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
 `W8G64_F16S` do not become valid merely because their components look familiar. The use of a
@@ -77,7 +87,8 @@ The registry keeps the following concerns separate.
 
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
-the block-scaled `NVFP4` format, and row-scaled `FP8_E4M3FN_ROW_BF16S`.
+the block-scaled `NVFP4` format, row-scaled `FP8_E4M3FN_ROW_BF16S`, the two routed-expert FP4
+formats, and the four GGUF block formats.
 It does not identify a tensor's model role, physical byte
 layout, or supported consumer.
 
@@ -151,10 +162,11 @@ among other things:
 - endianness and any layout-specific validation metadata.
 
 One format may have more than one deliberately supported layout, but every layout must decode to
-exactly the same direct words or logical codes and scales. The currently registered layouts are
-`contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats, and
-`blockscale-k16-m128x4-v1` for `NVFP4`. Their byte order, plane packing, padding, swizzle, divisor
-placement, and alignment rules belong to the layout registry, not to these eleven numeric formats.
+exactly the same direct words or logical codes and scales. The registered layouts are listed in
+`storage-layouts.md` Section 1 (for example `contiguous-le-v1` for direct words,
+`row-split-k128-v1` for grouped signed-integer formats, and `iq-lane-tiles-v1` for the GGUF IQ
+formats). Their byte order, plane packing, padding, swizzle, divisor placement, and alignment rules
+belong to the layout registry, not to these fifteen numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -380,6 +392,79 @@ direct tensors and assigns them to each matrix. The only registered layout is
 The producer copies codes, scales, multipliers, and books from the selected source quantization
 without requantizing or canonicalizing them. The independent decode oracle is the formula above;
 an operator oracle starts from it and the represented public activation.
+
+### 3.6 GGUF block formats: `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `GGML_Q5_K`
+
+These formats represent a matrix `[N,K]` (`K % 256 == 0`) as GGUF super-blocks: block `q` of row
+`n` holds weights `256 q .. 256 q + 255`, each block divided into eight 32-weight sub-blocks
+`ib`. The logical words are the bit fields of the GGUF block structs of `ggml-common.h`; every
+multi-byte field is little-endian and every `d` or `dmin` is an IEEE binary16 value expanded
+exactly to binary32. The normative value of each weight is the one ggml's CPU
+`dequantize_row_*` computes, stated below in exact form. The storage layouts
+(`storage-layouts.md` Sections 7 and 8) may rearrange the fields; they never change a field.
+
+Normative constants, from `ggml/src/ggml-common.h` of llama.cpp tag `b12843` (commit
+`918fe468dbaae80bcdaf975c1b368023f2578ead`):
+
+- `iq2xxs_grid[256]`, `iq2xs_grid[512]` and `iq1s_grid[2048]`: u64 entries whose byte `j` is weight
+  `j` of an eight-weight group (IQ2 bytes are unsigned magnitudes in {8, 25, 43}; `iq1s_grid` bytes
+  are int8 values in {−1, 0, +1}). The project's copy is
+  `tools/reference/deepseek_v4_1_flash/ggml_grids.py`; the SHA-256 of each table's little-endian
+  u64 entries in index order is `05826b5d3e472a3a78f196be62ac78acf81df0f909626e12ab9fa2a5d490dd54`
+  (`iq2xxs_grid`), `06e47aaca60b4dc1d9b5a3f34540437058a6b142b4d7a59d5ded769b4d1bf1de` (`iq2xs_grid`)
+  and `07540ffc1aeaf6ad4d97e96b0fcc765aae39671d4ae4a27bbd0e796fde167c6a` (`iq1s_grid`). A kernel's
+  derived table (for example the nibble form of `iq1s_grid`) is checked against these.
+- `ksigns(s)` for a 7-bit sign index `s` is the byte `s | (popcount(s) & 1) << 7`; bit `j` set
+  negates weight `j` of the group, so every group has an even number of negative weights.
+- The IQ1_M shift `δ` is `−1/8` when bit 3 of the group's `qh` nibble is set, else `+1/8`.
+
+Block fields and values (`g` = group `0..3` of sub-block `ib`, `j` = weight `0..7` of the group):
+
+```text
+GGML_IQ2_XXS  {f16 d; u16 qs[32]}. Sub-block ib owns qs bytes 8 ib .. 8 ib + 7: byte g is the
+              grid index i_g, and the u32 of bytes 4..7 holds the sign index s_g at bits
+              7 g .. 7 g + 6 and the scale ls at bits 28..31.
+              w = (d * (2 ls + 1) / 8) * ksign(s_g, j) * iq2xxs_grid[i_g][j]
+GGML_IQ2_XS   {f16 d; u16 qs[32]; u8 scales[8]}. qs[4 ib + g] holds the 9-bit grid index (bits
+              0..8) and the 7-bit sign index (bits 9..15); scales[ib] holds the 4-bit scale s of
+              groups 0, 1 (low nibble) and 2, 3 (high nibble).
+              w = (d * (2 s + 1) / 8) * ksign(s_g, j) * iq2xs_grid[i_g][j]
+GGML_IQ1_M    {u8 qs[32]; u8 qh[16]; u8 scales[8]}, no d field. The grid index of group g is
+              qs[4 ib + g] | (nibble & 7) << 8 with nibble = qh[2 ib + g / 2] >> 4 (g % 2) & 15.
+              The four u16 scale words w0..w3 hold the 3-bit scale s of half h of sub-block ib
+              at bits 6 (ib % 2) + 3 h of word ib / 2 (half 0 = groups 0, 1), and bits 12..15 of
+              word w are bits 4 w .. 4 w + 3 of the FP16 d.
+              w = (d * (2 s + 1) / 8) * q8,  q8 = 8 * (iq1s_grid[i][j] + δ) in {±1, ±7, ±9}
+GGML_Q5_K     {f16 d; f16 dmin; u8 scales[12]; u8 qh[32]; u8 qs[128]}. Sub-block ib has the
+              6-bit scale sc and min m of ggml get_scale_min_k4(ib, scales); weight l of
+              sub-block ib has q = ((qs[32 (ib / 2) + l] >> 4 (ib % 2)) & 15)
+              + 16 * ((qh[l] >> ib) & 1), q in [0, 31].
+              w = binary32((d * sc) * q - dmin * m)
+```
+
+Exactness. Each IQ value is the product of an FP16 value (11 significant bits), an odd scale
+multiplier of at most five bits and an int8 code of at most six significant bits, which is exact in
+binary32 (and in binary64); none is generally exact in BF16. The
+two Q5_K products `(d*sc)*q` and `dmin*m` are each exact in binary32, but their difference is
+not, because `d` and `dmin` are independent FP16 values; the normative value is the correctly
+rounded binary32 difference, which is what every consumer of the GGUF computes. An FP64 oracle
+evaluates the difference in binary64 and rounds once to binary32; that double rounding equals the
+correctly rounded binary32 difference because binary64 has at least 2 * 24 + 2 significand bits
+(the innocuous-double-rounding bound for addition of two binary32 operands).
+
+Validity. Every bit pattern of the code, sign and small-scale fields is valid. Every `d` and
+`dmin`, including IQ1_M's scattered `d`, must be finite; signed zero and subnormal values are
+valid and preserved. Q5_K is the one admitted affine format: its `dmin * m` term is a per-32 offset
+that is part of this format's value, not a zero point another format may infer.
+
+The producer copies every block field from the selected GGUF without requantizing or
+canonicalizing it. The independent decode oracle is the formula above evaluated from the stored
+fields (`tools/reference/deepseek_v4_1_flash/codecs.py`, cross-checked bit-exactly against
+gguf-py's numpy dequantizers); an operator oracle starts from it and the represented public
+activation. Integer-activation (A8) execution is a private implementation profile, not part of
+these formats. GGUF `Q8_0` is not a NInfer format: it maps losslessly onto `W8G32_F16S` (Section
+5.2), with a negative scale negating its codes, a signed-zero scale becoming `+0` with zero codes,
+and code `−128` or a non-finite scale failing conversion.
 
 ## 4. Grouped signed-integer tensor model
 
@@ -731,7 +816,7 @@ meanings defined here.
 
 ## 9. Checkpoint and model boundary
 
-This registry does not say where any of the eleven formats are used. A checkpoint numeric-format
+This registry does not say where any of the fifteen formats are used. A checkpoint numeric-format
 document must separately define, for every persisted source tensor or derived tensor:
 
 - its source checkpoint identity and source tensor or derivation;
@@ -760,10 +845,12 @@ The registry contains no implicit or reserved support for:
   integers;
 - other integer widths, including Q2 and Q3;
 - alternate group sizes for the four accepted code widths;
-- asymmetric or affine quantization with zero points;
+- asymmetric or affine quantization with zero points, other than the per-32 min term of
+  `GGML_Q5_K` (Section 3.6);
 - per-channel schemes disguised as an arbitrary group size;
-- codebook formats such as NF4;
-- GGUF K-quant, I-quant, or block layouts as scheme aliases;
+- codebook formats such as NF4, other than the three IQ lattice grids of Section 3.6;
+- other GGUF K-quant, I-quant, or legacy types, and GGUF block structures as aliases of another
+  scheme; the four `GGML_` formats are exact codecs with their own names;
 - GPTQ or AWQ serialization dialects as scheme aliases;
 - any other persistent FP8, FP4, microscaling, or shared-exponent format; `NVFP4` registers only
   the exact E2M1/E4M3FN/divisor contract in Section 3.3 and the row-scaled FP8 identity
@@ -826,6 +913,32 @@ meaning. A retired canonical name is not reused or reinterpreted for another mea
 evidence may retain the old definition, while the current registry lists only what the current
 NInfer product owns.
 
+### 11.3 Admission record: the GGUF block formats (2026-11-29)
+
+`GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS` and `GGML_Q5_K` are admitted for the
+`deepseek-v4.1-flash/gsq-rco-coder` target (`deepseek-v4.1-flash-artifact.md`):
+
+- **Tensors.** The 120 routed-expert matrices of the GSQ-RCO Coder GGUF (gate and up in one codec
+  per layer, down in one codec per layer) use the three IQ formats; the attention `q_b` and
+  output projections, shared experts, Engram key/value projection, token embedding and head use
+  `GGML_Q5_K`.
+- **Need.** The checkpoint's quality exists only in these exact codes: GSQ and RCO learned the
+  grid indices, signs and scales themselves, and no registered format represents them
+  losslessly (the IQ codes are E8-lattice codebook indices, and Q5_K is affine).
+  Requantization would discard the published result.
+- **Quality basis.** The publisher's own evaluation of this exact quantization (ISTA-DASLab:
+  SWE-bench Verified 77.0, LiveCodeBench v6 88.57 at reasoning effort 50). NInfer ingests the
+  values unchanged and qualifies its operators against the exact oracle.
+- **Representation and oracle.** Section 3.6; the oracle is the stored-field formula, independent
+  of production code.
+- **Layouts.** `iq-lane-tiles-v1` (a lossless bit rearrangement for the sm_120a and gfx1201 expert
+  kernels) and `ggml-block-rows-v1` (the GGUF bytes); `storage-layouts.md` Sections 7 and 8.
+- **Kernels.** Exact int8 decoding of every code with int8 activations quantized per 32 on
+  sm_120a (mma m16n8k32) and gfx1201 (iu8 WMMA and dot4), prototyped and measured in the
+  target's M0 stage.
+- **Cost.** One converter, one layout codec, the kernels and these definitions; the formats retire
+  with their only target.
+
 ## 12. Required conformance evidence
 
 Implementation of this document is protected at the representation boundary, not by tests that scan
@@ -840,7 +953,10 @@ enum spellings or private kernel layout. The retained codec and encoder evidence
 - canonical binary16 scale rounding, reciprocal-multiply rather than direct division, positive and
   negative ties-to-even, minimum-subnormal rescue, and rejection of non-finite or overflowing source
   groups;
-- canonical quantization followed by exact stored code/scale decode for a partially populated group.
+- canonical quantization followed by exact stored code/scale decode for a partially populated group;
+- bit-exact agreement of the GGUF block decoders with gguf-py on random and real blocks, the
+  `iq-lane-tiles-v1` field placement against a scalar placement written from its definition, and
+  the exact decoded-value comparison of a converted artifact against its GGUF source.
 
 For direct formats, the independent decode oracle is the abstract logical word in Section 3.1. For
 grouped signed-integer formats, it is the binary32 reconstruction in Section 6.2. Their canonical
@@ -863,8 +979,8 @@ to the container and layout contracts. This numeric-format decision does not lea
 questions open:
 
 - persistent quantized weights use the four grouped signed-integer identities,
-  `NVFP4`, `FP8_E4M3FN_ROW_BF16S`, or the two routed-expert FP4 formats; no spelling constructs
-  another scheme;
+  `NVFP4`, `FP8_E4M3FN_ROW_BF16S`, the two routed-expert FP4 formats, or the four GGUF block
+  formats; no spelling constructs another scheme;
 - direct persistent tensors use only `BF16`, `FP32`, and `I32`, with the exact logical words in
   Section 3.1;
 - quantization groups run along the final logical dimension and never cross a leading coordinate;

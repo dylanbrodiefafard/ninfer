@@ -48,6 +48,30 @@ QuantGeometry quant_geometry(NumericFormat format) {
     }
 }
 
+constexpr std::uint64_t kSuperBlockK = 256;
+
+// Bytes of one 256-weight GGUF super-block (ggml-common.h block_iq1_m, block_iq2_xxs,
+// block_iq2_xs, block_q5_K) of a format that `layout` admits.
+std::uint64_t ggml_block_bytes(NumericFormat format, StorageLayout layout) {
+    if (layout == StorageLayout::IqLaneTilesV1) {
+        switch (format) {
+        case NumericFormat::GGML_IQ1_M:
+            return 56;
+        case NumericFormat::GGML_IQ2_XXS:
+            return 66;
+        case NumericFormat::GGML_IQ2_XS:
+            return 74;
+        default:
+            throw ArtifactError(
+                "iq-lane-tiles-v1 requires GGML_IQ1_M, GGML_IQ2_XXS, or GGML_IQ2_XS");
+        }
+    }
+    if (format != NumericFormat::GGML_Q5_K) {
+        throw ArtifactError("ggml-block-rows-v1 requires GGML_Q5_K");
+    }
+    return 176;
+}
+
 std::uint64_t direct_word_bytes(NumericFormat format) {
     switch (format) {
     case NumericFormat::BF16:
@@ -86,6 +110,14 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "F3G32_E4M3FN";
     case NumericFormat::E2M1G16_E4M3FN:
         return "E2M1G16_E4M3FN";
+    case NumericFormat::GGML_IQ1_M:
+        return "GGML_IQ1_M";
+    case NumericFormat::GGML_IQ2_XXS:
+        return "GGML_IQ2_XXS";
+    case NumericFormat::GGML_IQ2_XS:
+        return "GGML_IQ2_XS";
+    case NumericFormat::GGML_Q5_K:
+        return "GGML_Q5_K";
     }
     return {};
 }
@@ -102,6 +134,10 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "row-scale-v1";
     case StorageLayout::MoeExpertTilesV1:
         return "moe-expert-tiles-v1";
+    case StorageLayout::IqLaneTilesV1:
+        return "iq-lane-tiles-v1";
+    case StorageLayout::GgmlBlockRowsV1:
+        return "ggml-block-rows-v1";
     }
     return {};
 }
@@ -146,6 +182,12 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
     }
     if (layout == StorageLayout::MoeExpertTilesV1) {
         return expert_tiles_geometry(format, shape).encoded_bytes;
+    }
+    if (layout == StorageLayout::IqLaneTilesV1) {
+        return iq_lane_tiles_geometry(format, shape).encoded_bytes;
+    }
+    if (layout == StorageLayout::GgmlBlockRowsV1) {
+        return ggml_block_rows_geometry(format, shape).encoded_bytes;
     }
     throw ArtifactError("unknown tensor layout");
 }
@@ -264,6 +306,52 @@ ExpertTilesGeometry expert_tiles_geometry(NumericFormat format,
     out.record_bytes  = align_up(checked_mul(chunks, out.chunk_bytes, "expert record bytes"),
                                  kTensorAlignment, "expert record bytes");
     out.encoded_bytes = checked_mul(out.experts, out.record_bytes, "expert tensor encoded size");
+    return out;
+}
+
+IqLaneTilesGeometry iq_lane_tiles_geometry(NumericFormat format,
+                                           std::span<const std::uint64_t> shape) {
+    constexpr std::uint64_t kTileRows = 16;
+    const auto block_bytes            = ggml_block_bytes(format, StorageLayout::IqLaneTilesV1);
+    if (shape.size() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] == 0) {
+        throw ArtifactError("iq-lane-tiles-v1 requires a positive rank-three shape");
+    }
+    if (shape[1] % kTileRows != 0 || shape[2] % kSuperBlockK != 0) {
+        throw ArtifactError(
+            "iq-lane-tiles-v1 requires rows divisible by 16 and K divisible by 256");
+    }
+    IqLaneTilesGeometry out;
+    out.experts       = shape[0];
+    out.rows          = shape[1];
+    out.columns       = shape[2];
+    out.tiles         = out.rows / kTileRows;
+    out.k_blocks      = out.columns / kSuperBlockK;
+    out.chunk_bytes   = kTileRows * block_bytes;
+    out.plane_bytes   = checked_mul(checked_mul(out.tiles, out.k_blocks, "IQ plane chunks"),
+                                    out.chunk_bytes, "IQ plane bytes");
+    out.encoded_bytes = checked_mul(out.experts, out.plane_bytes, "IQ tensor encoded size");
+    return out;
+}
+
+GgmlBlockRowsGeometry ggml_block_rows_geometry(NumericFormat format,
+                                               std::span<const std::uint64_t> shape) {
+    const auto block_bytes = ggml_block_bytes(format, StorageLayout::GgmlBlockRowsV1);
+    if (shape.size() < 2 || shape.size() > 3) {
+        throw ArtifactError("ggml-block-rows-v1 requires rank two or three");
+    }
+    std::uint64_t rows = 1;
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        if (shape[i] == 0) { throw ArtifactError("tensor shape dimensions must be positive"); }
+        if (i + 1 < shape.size()) { rows = checked_mul(rows, shape[i], "GGML block rows"); }
+    }
+    GgmlBlockRowsGeometry out;
+    out.rows    = rows;
+    out.columns = shape.back();
+    if (out.columns % kSuperBlockK != 0) {
+        throw ArtifactError("ggml-block-rows-v1 requires K divisible by 256");
+    }
+    out.row_bytes     = out.columns / kSuperBlockK * block_bytes;
+    out.encoded_bytes = checked_mul(out.rows, out.row_bytes, "GGML block tensor encoded size");
     return out;
 }
 

@@ -222,6 +222,79 @@ void test_expert_tiles_layout() {
         "expert tiles require 128-multiple widths");
 }
 
+void test_ggml_layouts() {
+    // DeepSeek-V4.1-Flash shapes: an IQ2_XXS gate|up tensor (192 experts of 4608 x 5120 in 288 x
+    // 20 chunks of 1056 bytes), an IQ1_M down tensor, and a grouped Q5_K attention output.
+    const std::array<std::uint64_t, 3> gate_up{192, 4608, 5120};
+    const auto iq2 = ninfer::artifact::iq_lane_tiles_geometry(NumericFormat::GGML_IQ2_XXS, gate_up);
+    const std::array<std::uint64_t, 3> down{192, 5120, 2304};
+    const auto iq1 = ninfer::artifact::iq_lane_tiles_geometry(NumericFormat::GGML_IQ1_M, down);
+    const std::array<std::uint64_t, 3> output_a{8, 1024, 4096};
+    const auto q5k = ninfer::artifact::ggml_block_rows_geometry(NumericFormat::GGML_Q5_K, output_a);
+    if (iq2.chunk_bytes != 1056 || iq2.tiles != 288 || iq2.k_blocks != 20 ||
+        iq2.plane_bytes != 6082560 || iq2.encoded_bytes != 192ULL * 6082560 ||
+        iq1.chunk_bytes != 896 || iq1.plane_bytes != 2580480 || q5k.rows != 8192 ||
+        q5k.row_bytes != 2816 || q5k.encoded_bytes != 23068672) {
+        throw std::runtime_error("GGML layout geometry differs from the layout definition");
+    }
+
+    // [1,16,256] IQ2_XS: one 1184-byte chunk; [2,256] Q5_K: two 176-byte rows.
+    auto directory = normative_directory();
+    directory["objects"].push_back({{"name", "iq_records"},
+                                    {"kind", "tensor"},
+                                    {"shape", {1, 16, 256}},
+                                    {"format", "GGML_IQ2_XS"},
+                                    {"layout", "iq-lane-tiles-v1"},
+                                    {"offset", 3584},
+                                    {"bytes", 1184}});
+    directory["objects"].push_back({{"name", "q5k_rows"},
+                                    {"kind", "tensor"},
+                                    {"shape", {2, 256}},
+                                    {"format", "GGML_Q5_K"},
+                                    {"layout", "ggml-block-rows-v1"},
+                                    {"offset", 4864},
+                                    {"bytes", 352}});
+    auto fixture = write_fixture(directory, "ggml-layouts");
+    Reader reader(fixture.path);
+    const auto* iq_tensor  = std::get_if<TensorDescriptor>(reader.find("iq_records"));
+    const auto* q5k_tensor = std::get_if<TensorDescriptor>(reader.find("q5k_rows"));
+    if (iq_tensor == nullptr || iq_tensor->format != NumericFormat::GGML_IQ2_XS ||
+        iq_tensor->layout != StorageLayout::IqLaneTilesV1 ||
+        reader.payload(*iq_tensor).data.size() != 1184 || q5k_tensor == nullptr ||
+        q5k_tensor->format != NumericFormat::GGML_Q5_K ||
+        q5k_tensor->layout != StorageLayout::GgmlBlockRowsV1 ||
+        reader.payload(*q5k_tensor).data.size() != 352) {
+        throw std::runtime_error("GGML layout directory/payload did not round trip");
+    }
+
+    const std::array<std::uint64_t, 3> ragged_rows{1, 24, 256};
+    const std::array<std::uint64_t, 2> ragged_k{4, 320};
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::IqLaneTilesV1,
+                                                        NumericFormat::GGML_Q5_K, gate_up);
+        },
+        "Q5_K cannot use IQ lane tiles");
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::GgmlBlockRowsV1,
+                                                        NumericFormat::GGML_IQ1_M, ragged_k);
+        },
+        "IQ1_M cannot use GGML block rows");
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::IqLaneTilesV1,
+                                                        NumericFormat::GGML_IQ2_XXS, ragged_rows);
+        },
+        "IQ lane tiles require 16-row tiles");
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::GgmlBlockRowsV1,
+                                                        NumericFormat::GGML_Q5_K, ragged_k);
+        },
+        "GGML block rows require whole super-blocks");
+}
+
 void test_normative_fixture() {
     auto fixture = write_fixture(normative_directory(), "valid");
     Reader reader(fixture.path);
@@ -740,6 +813,7 @@ int main() {
         test_registered_sizes();
         test_fp8_row_layout();
         test_expert_tiles_layout();
+        test_ggml_layouts();
         test_normative_fixture();
         test_common_validation();
         test_selected_row_identity();

@@ -1,0 +1,255 @@
+# DeepSeek-V4.1-Flash artifact contract
+
+This document defines the `deepseek-v4.1-flash/gsq-rco-coder` artifact and its external Engram
+tier file: identity, sources, object names, order, shapes, formats, layouts, source transforms,
+conversion, validation, and the facts a binder relies on. Common framing is defined in
+[`artifact-container.md`](artifact-container.md), numeric semantics in
+[`tensor-formats.md`](tensor-formats.md) (Section 3.6 for the GGUF formats), and byte layouts in
+[`storage-layouts.md`](storage-layouts.md) (Sections 7 and 8). The model mathematics belongs to
+the target's model reference; this document fixes only what the stored bytes mean.
+
+## 1. Identity
+
+```text
+filename   = deepseek-v4.1-flash-gsq-rco-coder.ninfer
+model_id   = deepseek-v4.1-flash
+weights_id = gsq-rco-coder
+```
+
+The source is ISTA-DASLab's `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF`, IQ2_XXS build: shards
+1 to 5 under `IQ2_XXS/` and the shared Engram shard
+`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (shard 6), plus
+`expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json`. It is
+DeepSeek-V4.1-Flash-1017 with 192 of 384 routed experts kept per layer, GSQ/RCO-quantized.
+
+The artifact holds the text model only: one frontend resource, the token embedding, 40 decoder
+layers, the head and the Engram hash constants. Ingest is value-exact: every stored weight
+decodes to exactly the GGUF's value. Not stored: the 110.6 GB Engram table (the tier file of
+Section 7 carries it), the router's image-token bias `exp_probs_b_vl` and the vision projector
+(Vision is deferred), and the GGUF's Jinja chat template (the native `encoding.py` format is
+normative). The DSpark drafter is not part of this weights contract; its companion objects are
+defined when the drafter is converted.
+
+## 2. Fixed target facts
+
+The converter requires every model hyperparameter of the GGUF to equal the identity's compiled
+value (`tools/convert/deepseek_v4_1_flash/inventory.py`, `EXPECTED_METADATA`); nothing in the
+artifact configures the Program. The values: 40 layers, hidden 5120, vocabulary 129,280; 64 query
+heads of 512 with one KV head, rope dimension 64, `q_lora_rank` 1280, 8 output groups of rank
+1024, sliding window 128; YaRN factor 16 over 65,536 positions (context 1,048,576) with rope base
+10,000 and compressed rope base 160,000; `rms_eps` = binary32(1e-20); 192 routed experts of 2304,
+6 used, one shared expert, gating function 4 (sqrt-softplus), routed scale 1.5 with normalization,
+SwiGLU clamp 10 for routed and shared experts in every layer; 4 hyper-connections, 20 Sinkhorn
+iterations, epsilon binary32(1e-6); compression ratios `[0, 0, 2 x 18, 1 x 20]` for layers 0..39
+followed by three zeros for the DSpark stages (43 entries),
+KV source layers 2, 8, 14, 20, indexer source layers 2, 8, 14, 20, 24, 28, 32, 36, 32 indexer heads
+of 128 with top-k 512, candidate stage at layer 20 with 2048 blocks of 8; Engram layers 1 and 14,
+n-gram size 4, 8 heads per order, 256 values per row, pad token id 2; tokenizer `gpt2` with
+pre-tokenizer `joyai-llm`, BOS 0, EOS 1, padding 1, no automatic BOS or EOS. The special tokens
+`<｜begin▁of▁sentence｜>` 0, `<｜end▁of▁sentence｜>` 1, `<｜System｜>` 128799, `<｜User｜>` 128803, `<｜Assistant｜>` 128804, `<think>` 128821,
+`</think>` 128822, `｜DSML｜` 128825 and `<｜latest_reminder｜>` 128828 are checked by id.
+
+## 3. Formats and source transforms
+
+| Source type | Stored as | Transform |
+|---|---|---|
+| IQ1_M, IQ2_XXS, IQ2_XS routed experts | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `iq-lane-tiles-v1` | gate and up fused by 8-row interleave; every bit field copied into lane streams |
+| Q5_K | `GGML_Q5_K`, `ggml-block-rows-v1` | the GGUF bytes unchanged |
+| Q8_0 (`attn_q_a`, `attn_kv`) | `W8G32_F16S`, `row-split-k128-v1` | each block's FP16 `d` and 32 int8 codes become one W8 group (canonicalized, `tensor-formats.md` Section 3.6) |
+| BF16, F32 | `BF16`, `FP32`, `contiguous-le-v1` | the GGUF words unchanged |
+| integer metadata | `I32`, `contiguous-le-v1` | `token_map` as I32; int64 constants as little-endian (low, high) I32 word pairs |
+
+GGUF `ne` lists the contiguous K first; every stored shape is `ne` reversed (`[rows, K]`). The
+llama.cpp conventions taken as stored: `ffn_*_exps` stacks the experts along `ne[2]`, so expert `e`
+is bytes `[e S, (e + 1) S)` with `S = bytes / 192`, already in kept-expert order (as are
+`ffn_gate_inp` and `exp_probs_b`); gate is w1, up w3, down w2; `attn_output_a` `[8192, 4096]` is 8
+row groups of `[1024, 4096]`, stored as `[8, 1024, 4096]`; `engram_kv` produces `5 x 5120`
+outputs (four per-stream keys, then the value); `engram_gate` is the folded `q_weight * k_weight`;
+there are no rope permutes or merged projections.
+
+Fused gate|up row order: in `routed_experts/gate_up` `[192, 4608, 5120]`, row `16 m + rho` of an
+expert is gate row `8 m + rho` for `rho < 8` and up row `8 m + rho - 8` otherwise, so each 16-row
+tile yields eight complete intermediate rows. The device record of an expert is its gate|up plane
+followed by its down plane (`storage-layouts.md` Section 8.5).
+
+Validation during conversion: every FP16 `d` and `dmin` of every IQ and Q5_K block (IQ1_M's
+gathered from its scale words) is finite; every BF16 and F32 word is finite; Q8_0 has no code
+−128 after canonicalization (the Coder has no negative or zero Q8_0 scales, so canonicalization
+changes no group).
+
+## 4. Object order and frontend resource
+
+Objects are stored in this order: the frontend resource, the root tensors of Section 5, then each
+layer 0..39 with its objects in the order of Section 6, routed experts last. The artifact is read
+once sequentially at startup.
+
+`frontend/bpe_vocabulary.json` (`raw-bytes-v1`) is one compact UTF-8 JSON object with exactly the
+members `tokens` (the 129,280 token strings by id), `token_types` (their ggml token types, 1
+normal, 3 control, 4 user-defined) and `merges` (the 127,741 ranked merges, each `"left right"`),
+copied from the GGUF's `tokenizer.ggml.*` metadata. The pre-tokenizer and the special-token ids
+are frontend code.
+
+## 5. Root tensors
+
+| Name | Shape | Format | Source |
+|---|---|---|---|
+| `text/token_embedding` | `[129280, 5120]` | `GGML_Q5_K` | `token_embd.weight` |
+| `text/output_norm` | `[5120]` | `FP32` | `output_norm.weight` |
+| `text/head` | `[129280, 5120]` | `GGML_Q5_K` | `output.weight` |
+| `text/engram/token_map` | `[129280]` | `I32` | `deepseek41.engram.token_map` |
+| `text/engram/hash_multipliers` | `[2, 4, 2]` | `I32` | `deepseek41.ple.layer_multipliers` (Engram layer, n-gram position, int64 word) |
+| `text/engram/head_sizes` | `[2, 24, 2]` | `I32` | `deepseek41.ple.head_vocab_sizes` (layer, column `(n - 2) * 8 + h`, int64 word) |
+| `text/engram/head_offsets` | `[2, 24, 2]` | `I32` | `deepseek41.ple.head_offsets`, absolute rows of the concatenated table |
+| `text/routed_experts/kept_experts` | `[40, 192]` | `I32` | the kept-experts JSON: base expert id of GGUF expert `j` in layer `L` |
+
+The converter checks that the multipliers are odd and at most `(2^63 - 1) / 99,092` (so every hash
+product fits int64), that the head offsets are the prefix sums of the head sizes, that the two
+Engram layers hold 384,006,168 and 384,016,682 rows, and that `token_map` spans the 99,092
+compressed ids. `kept_experts` is provenance for later per-expert analysis; the runtime does not
+read it, but the binder validates its presence and shape.
+
+## 6. Layer inventory
+
+Every layer `L` stores, under `text/layers/L/`:
+
+| Name | Shape | Format | Source (`blk.L.`) |
+|---|---|---|---|
+| `attention_norm` | `[5120]` | `FP32` | `attn_norm.weight` |
+| `hc_attention/fn`, `hc_ffn/fn` | `[24, 20480]` | `FP32` | `hc_attn_fn.weight`, `hc_ffn_fn.weight` |
+| `hc_attention/base`, `hc_ffn/base` | `[24]` | `FP32` | `hc_attn_base.weight`, `hc_ffn_base.weight` |
+| `hc_attention/scale`, `hc_ffn/scale` | `[3]` | `FP32` | `hc_attn_scale.weight`, `hc_ffn_scale.weight` |
+| `attention/q_a` | `[1280, 5120]` | `W8G32_F16S` | `attn_q_a.weight` |
+| `attention/q_a_norm` | `[1280]` | `FP32` | `attn_q_a_norm.weight` |
+| `attention/q_b` | `[32768, 1280]` | `GGML_Q5_K` | `attn_q_b.weight` |
+| `attention/kv` | `[512, 5120]` | `W8G32_F16S` | `attn_kv.weight` |
+| `attention/kv_norm` | `[512]` | `FP32` | `attn_kv_a_norm.weight` |
+| `attention/sinks` | `[64]` | `FP32` | `attn_sinks.weight` |
+| `attention/output_a` | `[8, 1024, 4096]` | `GGML_Q5_K` | `attn_output_a.weight` |
+| `attention/output_b` | `[5120, 8192]` | `GGML_Q5_K` | `attn_output_b.weight` |
+| `ffn_norm` | `[5120]` | `FP32` | `ffn_norm.weight` |
+| `router/gate` | `[192, 5120]` | `BF16` | `ffn_gate_inp.weight` |
+| `router/bias` | `[192]` | `FP32` | `exp_probs_b.bias` |
+| `shared_expert/gate`, `shared_expert/up` | `[2304, 5120]` | `GGML_Q5_K` | `ffn_gate_shexp.weight`, `ffn_up_shexp.weight` |
+| `shared_expert/down` | `[5120, 2304]` | `GGML_Q5_K` | `ffn_down_shexp.weight` |
+| `routed_experts/gate_up` | `[192, 4608, 5120]` | the layer's gate/up codec | `ffn_gate_exps.weight`, `ffn_up_exps.weight` (fused, Section 3) |
+| `routed_experts/down` | `[192, 5120, 2304]` | the layer's down codec | `ffn_down_exps.weight` |
+
+In order, after `attention/sinks`, layers 2, 8, 14 and 20 add `compressor/kv` `[512, 5120]` BF16
+(`attn_compressor_kv`), in layers 2, 8 and 14 `compressor/gate` `[512, 5120]` BF16
+(`attn_compressor_gate`, ratio-2 layers only), then `compressor/norm` `[512]` FP32,
+`indexer/key` `[128, 512]` BF16 (`indexer.attn_k`) and `indexer/key_norm` `[128]` FP32. Layers 2,
+8, 14, 20, 24, 28, 32 and 36 then add `indexer/query_b` `[4096, 1280]` BF16
+(`indexer.attn_q_b`) and `indexer/head_weights` `[32, 5120]` BF16 (`indexer.proj`). After
+`attention/output_b`, layers 1 and 14 add `engram/kv` `[25600, 6144]` `GGML_Q5_K` (`engram_kv`)
+and `engram/gate` `[4, 5120]` FP32 (`engram_gate`). The order within a layer is attention norm and
+hyper-connection, attention, compressor and indexer, output projections, Engram, then the FFN
+objects.
+
+Routed-expert codecs (gate/up, down) and record bytes per expert:
+
+| Gate/up | Down | Record bytes | Layers |
+|---|---|---|---|
+| IQ1_M | IQ1_M | 7,741,440 | 0–6, 9, 13, 14, 16, 20, 21, 30 |
+| IQ1_M | IQ2_XXS | 8,202,240 | 7, 8 |
+| IQ2_XXS | IQ1_M | 8,663,040 | 11, 12, 15, 24, 29, 31, 32, 36, 37 |
+| IQ2_XXS | IQ2_XXS | 9,123,840 | 10, 18, 22, 25, 28 |
+| IQ2_XS | IQ1_M | 9,400,320 | 17, 19, 27, 34, 35 |
+| IQ2_XXS | IQ2_XS | 9,492,480 | 23, 26, 33 |
+| IQ2_XS | IQ2_XXS | 9,861,120 | 38 |
+| IQ2_XS | IQ2_XS | 10,229,760 | 39 |
+
+## 7. Engram tier file
+
+`deepseek-v4.1-engram-iq4nl.bin` holds the two Engram tables of shard 6 (`per_layer_token_embd`,
+768,022,850 rows of 256 IQ4_NL values, layer 1's 384,006,168 rows then layer 14's) for random 4 KiB
+reads, plus a section of the most used rows for loading a RAM tier. It is not a `.ninfer` file and
+is read by the target's row reader. Rows are copied byte for byte; a row is 8 IQ4_NL blocks of
+`{f16 d; u8 qs[16]}` (144 bytes), whose value is `d * kvalues_iq4nl[nibble]` with the low nibbles
+the first 16 weights of a block.
+
+```text
+[0, 4096)                       header: compact UTF-8 JSON, zero-padded to 4096 bytes
+[4096, 4096 + 27,429,388 * 4096) pages: row r in page r / 28 at byte 144 (r % 28); bytes
+                                 4032..4095 of every page, and the unused slots of the last
+                                 page, are zero
+[hot.offset, + hot.pages * 4096) hot-row section, 27 entries per page: u32 row ids at byte 0
+                                 (entry j at 4 j), zero to byte 112, row of entry j at
+                                 112 + 144 j, zero from byte 4000
+```
+
+The header members: `format` = `"deepseek-v4.1-engram-iq4nl"`, `version` = 1, `row_codec` =
+`"IQ4_NL"`, `row_bytes` 144, `rows` 768,022,850, `page_bytes` 4096, `rows_per_page` 28,
+`pages_offset` 4096, `pages` 27,429,388, `modules` (per Engram layer its `layer`, `first_row` and
+`rows`), `heads` (48 `[size, offset]` pairs in column order, equal to the artifact's
+`head_sizes` and `head_offsets`), `artifact_binding`, `source` (shard 6's `name`, `bytes` and
+`sha256`), and `hot` (`offset`, `pages`, `rows`, `rows_per_page` 27, `row_offset` 112 and the
+`ranking` provenance: the SHA-256 of each of the two count files and the token total). `artifact_binding` is the
+`tensor-sha256-v1` content identity (`artifact-container.md` Section 6.1) of
+`text/engram/hash_multipliers`, `text/engram/head_offsets`, `text/engram/head_sizes` and
+`text/engram/token_map`, so a reader computes it with `Reader::tensor_content_identity` and
+rejects a table built for different hash constants.
+
+Hot rows are ranked by their count in local coding traffic (`engram_counts`: the reference
+tokenizer and Engram hash over agent transcripts and repository sources; row ids depend only on
+token ids), count descending and row id ascending, so layer 1's rows rank ahead of layer 14's at
+equal counts. A RAM tier of `N` bytes loads the first pages of the section sequentially. The
+written file has 4,194,304 hot pages (16 GiB, 113,246,208 rows): 129.53 GB in all. The count
+files are local data and are never committed; the header records only their digests and token
+total.
+
+## 8. Conversion and validation
+
+```text
+python3 -m tools.convert.deepseek_v4_1_flash.convert \
+  --gguf-dir /home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf \
+  --out /home/battlefront/ai/deepseek-v4.1-flash-ninfer/deepseek-v4.1-flash-gsq-rco-coder.ninfer
+
+python3 -m tools.convert.deepseek_v4_1_flash.engram_tier \
+  --gguf-dir /home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf \
+  --artifact /home/battlefront/ai/deepseek-v4.1-flash-ninfer/deepseek-v4.1-flash-gsq-rco-coder.ninfer \
+  --counts out/deepseek-v41/engram-counts \
+  --out /home/battlefront/ai/deepseek-v4.1-flash-ninfer/deepseek-v4.1-engram-iq4nl.bin
+```
+
+Both outputs are create-only. The converter reads the GGUF with its own GGUF v3 reader
+(`gguf.py`) and validates the source closed before writing anything: the 1,043 tensors must be
+exactly the inventory with the listed ggml types and `ne` (unknown and missing tensors are errors,
+and every tensor is either stored or one of the excluded `exp_probs_b_vl` and Engram-table
+tensors); every metadata key of every shard must be a checked hyperparameter, a validated data
+array (tokenizer, Engram constants) or a named descriptive key (names, licence, imatrix counts,
+the Jinja template, shard bookkeeping), and an unknown key is an error. Each writes a descriptive
+`<out>.conversion.json` receipt.
+
+The P1 codec gate is independent of both writers:
+
+```text
+python3 -m tools.reference.deepseek_v4_1_flash.verify_artifact --gguf-dir DIR --artifact PATH
+python3 -m tools.reference.deepseek_v4_1_flash.verify_engram_tier \
+  --gguf-dir DIR --artifact PATH --counts DIR --tier PATH
+```
+
+`verify_artifact` restates this document's object map, decodes every value of every stored
+tensor from the artifact (`ninfer_decode.py`, written from `storage-layouts.md`) and from the GGUF
+(`codecs.py`), and requires bit-exact float32 equality; it compares direct words, the I32
+constants and the vocabulary exactly. `verify_engram_tier` compares every page row and hot entry
+with shard 6, the header with the GGUF metadata and the artifact binding, and the hot order with
+the counts.
+
+Recorded result (2026-11-29, host CPU, Python 3.11, numpy 2.4): conversion took 434 s and wrote
+72,122,124,032 bytes. `verify_artifact` (8 workers, 1,650 s) compared all 968 objects:
+135,895,449,600 IQ1_M, 95,126,814,720 IQ2_XXS, 40,768,634,880 IQ2_XS, 7,751,598,080 Q5_K and
+367,001,600 W8G32 values, plus 101,187,584 BF16 and 39,863,920 FP32 words, with no difference, and
+the constants and vocabulary were exact. The tier writer took 429 s for 129,530,646,528 bytes;
+`verify_engram_tier` (591 s) found every one of the 768,022,850 page rows and 113,246,208 hot
+entries equal to shard 6, with zero padding and a valid header, binding and ranking (lowest hot
+count 24).
+
+## 9. Binding
+
+A binder for this identity requires exactly the 968 objects of Sections 4 to 6 with their shapes,
+formats and layouts; the routed-expert formats per layer follow Section 6. It reads the record of
+expert `e` of layer `L` as the two spans of Section 3 and places it in a device slot byte for
+byte. `GGML_Q5_K` row views are contiguous byte ranges (`storage-layouts.md` Section 7); the
+grouped `attention/output_a` is 8 consecutive `[1024, 4096]` matrices. At startup the Engram
+reader opens the tier file, parses its header, and requires `artifact_binding` to equal the
+artifact's content identity of the four Engram tensors before any row is read.

@@ -1,0 +1,98 @@
+"""The DeepSeek-V4.1-Flash converter's lossless transforms, ranking and closed inventory."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tools.convert.deepseek_v4_1_flash import convert, engram_tier, inventory
+from tools.convert.deepseek_v4_1_flash.gguf import GgufModel, coder_shard_paths
+from tools.reference.deepseek_v4_1_flash import codecs, ninfer_decode
+
+GGUF_DIR = Path("/home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf")
+
+
+def _q8_0_blocks(scales, codes) -> np.ndarray:
+    blocks = np.zeros((len(scales), 34), dtype=np.uint8)
+    blocks[:, 0:2] = np.asarray(scales, dtype="<f2").view(np.uint8).reshape(-1, 2)
+    blocks[:, 2:] = np.asarray(codes, dtype=np.int8).view(np.uint8)
+    return blocks
+
+
+def test_q8_0_canonicalization_preserves_values():
+    rng = np.random.default_rng(3)
+    codes = rng.integers(-127, 128, size=(4, 32))
+    blocks = _q8_0_blocks([0.5, -0.25, 0.0, -0.0], codes)
+    got_codes, got_scales = convert.canonical_w8_groups(blocks, "fixture")
+    assert not np.signbit(got_scales).any() and (got_codes[2:] == 0).all()
+    values = got_scales.astype(np.float64)[:, None] * got_codes
+    assert np.array_equal(values, codecs.decode_q8_0(blocks).reshape(4, 32).astype(np.float64))
+    for scale in (1.0, -1.0):  # -128 is outside W8 before and after negation
+        with pytest.raises(ValueError, match="-128"):
+            convert.canonical_w8_groups(_q8_0_blocks([scale], [[-128] + [0] * 31]), "fixture")
+    with pytest.raises(ValueError, match="non-finite"):
+        convert.canonical_w8_groups(_q8_0_blocks([np.inf], [[1] * 32]), "fixture")
+
+
+def test_iq1_m_super_scale_matches_the_reference_decoder():
+    blocks = np.random.default_rng(5).integers(0, 256, size=(4096, 56), dtype=np.uint8)
+    ours = convert.iq1_m_super_scales(blocks).view(np.uint16)
+    assert np.array_equal(ours, codecs.iq1m_scale(blocks).view(np.uint16))
+
+
+@pytest.mark.parametrize("fmt", ["GGML_IQ2_XXS", "GGML_IQ2_XS", "GGML_IQ1_M"])
+def test_reference_plane_decoder_is_the_gguf_value(fmt):
+    """The `.ninfer` value decoder (written from storage-layouts.md) on an encoded plane equals the
+    GGUF decoder on the source blocks, bit for bit."""
+    from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
+
+    codec = fmt.removeprefix("GGML_")
+    block_bytes = codecs.BLOCK[codec][0]
+    rng = np.random.default_rng(11)
+    blocks = rng.integers(0, 256, size=(64, 3, block_bytes), dtype=np.uint8)
+    # Keep every FP16 d finite by clearing its exponent's top bit (bit 14): byte 1 of IQ2's d, and
+    # bit 14 of IQ1_M's fourth scale word, which carries bits 12..15 of d.
+    blocks[:, :, 55 if codec == "IQ1_M" else 1] &= 0xBF
+    plane = encode_iq_lane_tiles_plane(blocks, fmt)
+    stored = ninfer_decode.PLANE_DECODERS[fmt](plane, 64, 768)
+    source = codecs.decode(codec, blocks).reshape(64, 768)
+    assert np.array_equal(stored.view(np.uint32), source.view(np.uint32))
+
+
+def test_hot_rows_rank_by_count_then_row():
+    counts = np.array([0, 5, 2, 5, 2, 9, 2, 1], dtype=np.uint32)
+    assert engram_tier.rank_hot_rows(counts, 5).tolist() == [5, 1, 3, 2, 4]
+    with pytest.raises(ValueError):
+        engram_tier.rank_hot_rows(counts, 8)
+
+
+def test_plan_accounts_for_every_source_tensor_once():
+    plans = inventory.build_plan(1)
+    names = [plan.spec.name for plan in plans]
+    assert len(names) == len(set(names)) == 968
+    assert (
+        sum(1 for p in plans if p.transform is inventory.Transform.IQ_GATE_UP) == inventory.LAYERS
+    )
+    assert len(inventory.expected_gguf_tensors()) == 1043
+
+
+@pytest.mark.skipif(not GGUF_DIR.exists(), reason="the local Coder GGUF is not present")
+def test_real_gguf_satisfies_the_closed_inventory():
+    model = GgufModel(coder_shard_paths(GGUF_DIR))
+    inventory.check_tensors(model.tensors)
+    engram = inventory.check_metadata([shard.metadata for shard in model.shards])
+    assert engram.head_offsets[1, 0] == inventory.ENGRAM_MODULE_ROWS[0]
+    changed = [dict(shard.metadata) for shard in model.shards]
+    changed[0]["deepseek41.expert_used_count"] = 8
+    with pytest.raises(ValueError, match="expert_used_count"):
+        inventory.check_metadata(changed)
+    changed = [dict(shard.metadata) for shard in model.shards]
+    changed[1]["deepseek41.unknown_key"] = 1
+    with pytest.raises(ValueError, match="unknown metadata key"):
+        inventory.check_metadata(changed)
+    extra = dict(model.tensors)
+    extra["blk.0.unexpected.weight"] = model.tensors["output_norm.weight"]
+    with pytest.raises(ValueError, match="unknown"):
+        inventory.check_tensors(extra)
