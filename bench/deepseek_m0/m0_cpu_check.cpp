@@ -3,10 +3,10 @@
 //   1. exact decode: every weight the lane decode (m0_codecs.h) produces from the packed record,
 //      int8 code times its FP32 scale, equals the independent ggml-formula dequantization of the
 //      GGUF blocks bit for bit (so the packer preserves every decoded value);
-//   2. emulated kernels: the sm_120a MMA decomposition (all three MMA modes) and the gfx1201 SIMT
-//      and WMMA decompositions, with exact models of the matrix instructions, against the FP64
-//      dequantize-then-dot reference at per-expert T = 1, 2, 3 and 6 (gate|up, the clamped SwiGLU
-//      and its A8 quantization, then down on the quantized intermediate).
+//   2. emulated kernels: the sm_120a MMA decomposition (all three MMA modes), with an exact model
+//      of the matrix instruction, against the FP64 dequantize-then-dot reference at per-expert
+//      T = 1, 2, 3 and 6 (gate|up, the clamped SwiGLU and its A8 quantization, then down on the
+//      quantized intermediate).
 // Exit status 0 when every check passes.
 
 #include "m0_host.h"
@@ -119,24 +119,20 @@ void check_codec(Tally& tally, std::mt19937_64& rng) {
         std::vector<float> weights(static_cast<std::size_t>(tokens));
         std::uniform_real_distribution<float> unit(0.05F, 1.0F);
         for (auto& w : weights) { w = unit(rng); }
-        for (const Device device : {Device::Sm120, Device::Gfx1201}) {
-            const char* path = device == Device::Sm120
-                                   ? (Codec::kScalePer16 ? (tokens <= 4 ? "sm120 split-halves MMA"
-                                                                        : "sm120 masked-halves MMA")
-                                                         : "sm120 MMA")
-                                   : (tokens <= 4 ? "gfx1201 SIMT dot4" : "gfx1201 iu8 WMMA");
-            const std::string what =
-                std::string(Codec::kName) + " T=" + std::to_string(tokens) + " " + path;
-            const GateUpOutputs gu = emulate_gate_up<Codec>(device, gate_up_plane, x);
-            for (const Verdict& v : check_gate_up(what, gu, gate_ref, up_ref, gate_tol)) {
-                tally.add(v);
-            }
-            const Activations h         = down_inputs(gu, tokens);
-            const DotReference down_ref = reference_dot(down_w, kHidden, kInter, h);
-            const std::vector<float> y  = emulate_down<Codec>(device, down_plane, h, weights);
-            tally.add(check_dot(what + " down * route weight", y.data(), down_ref, down_tol,
-                                weights.data()));
+        const char* path = Codec::kScalePer16 ? (tokens <= 4 ? "sm120 split-halves MMA"
+                                                             : "sm120 masked-halves MMA")
+                                              : "sm120 MMA";
+        const std::string what =
+            std::string(Codec::kName) + " T=" + std::to_string(tokens) + " " + path;
+        const GateUpOutputs gu = emulate_gate_up<Codec>(gate_up_plane, x);
+        for (const Verdict& v : check_gate_up(what, gu, gate_ref, up_ref, gate_tol)) {
+            tally.add(v);
         }
+        const Activations h         = down_inputs(gu, tokens);
+        const DotReference down_ref = reference_dot(down_w, kHidden, kInter, h);
+        const std::vector<float> y  = emulate_down<Codec>(down_plane, h, weights);
+        tally.add(
+            check_dot(what + " down * route weight", y.data(), down_ref, down_tol, weights.data()));
     }
 }
 

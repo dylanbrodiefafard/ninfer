@@ -1,9 +1,9 @@
 #pragma once
 
 // DeepSeek-V4.1-Flash M0.6 kernel prototypes (plans/deepseek-v4.1-flash.md §8.1): the candidate
-// joint expert record layout (plan finding M6) and the lane decode shared by the sm_120a kernels,
-// the gfx1201 kernels and their CPU emulation. Every function here compiles for the host, CUDA
-// and HIP, so the CPU check (m0_cpu_check.cpp) runs the exact decode the GPU kernels run.
+// joint expert record layout (plan finding M6) and the lane decode shared by the sm_120a kernels
+// and their CPU emulation. Every function here compiles for the host and CUDA, so the CPU check
+// (m0_cpu_check.cpp) runs the exact decode the GPU kernels run.
 //
 // --- Record layout (one contract for both devices) ----------------------------------------------
 //
@@ -27,11 +27,11 @@
 // Why this ownership. An int8 MMA sums its K step exactly in int32, so one K step must not mix
 // weight scales: the sm_120 m16n8k32 step covers one sub-block (32 K) of 16 rows, and a lane's A
 // fragment holds rows g and g + 8 at eight K, which (after a K permutation applied to A and B
-// alike) is exactly one grid group of each row. The gfx1201 kernels read the same chunks with
-// column ownership (lane 16 kh + c takes row c in groups kh and 2 + kh from two source lanes'
-// streams), which is the 16x16x16 iu8 WMMA B layout, so decoded registers feed the WMMA directly;
-// each WMMA K step is one 16-K half. Flash-Next's 32-K-per-lane layout would mix four sub-blocks
-// in one int8 K step.
+// alike) is exactly one grid group of each row. The gfx1201 product Op (iq_clamped_experts_helper)
+// reads the same chunks with column ownership (lane 16 kh + c takes row c in groups kh and 2 + kh
+// from two source lanes' streams), which is the 16x16x16 iu8 WMMA B layout, so decoded registers
+// feed the WMMA directly; each WMMA K step is one 16-K half. Flash-Next's 32-K-per-lane layout
+// would mix four sub-blocks in one int8 K step.
 //
 // --- Numerics -----------------------------------------------------------------------------------
 //
@@ -44,11 +44,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__HIPCC__)
-#    include <hip/hip_runtime.h>
-#endif
-
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__CUDACC__)
 #    define M0_HD           __host__ __device__ __forceinline__
 #    define M0_HD_CONSTEXPR __host__ __device__ constexpr
 #else
@@ -57,7 +53,7 @@
 #endif
 
 // Unrolling hint for the device passes only (a host compiler warns on the pragma).
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
 #    define M0_UNROLL _Pragma("unroll")
 #else
 #    define M0_UNROLL
@@ -102,7 +98,7 @@ M0_HD std::uint64_t high64(const U32x4& v) {
 }
 
 M0_HD int popcount32(std::uint32_t v) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
     return __popc(v);
 #else
     return __builtin_popcount(v);
@@ -110,7 +106,7 @@ M0_HD int popcount32(std::uint32_t v) {
 }
 
 M0_HD float bits_to_float(std::uint32_t bits) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
     return __uint_as_float(bits);
 #else
     float value;
@@ -127,8 +123,6 @@ M0_HD float half_to_float(std::uint32_t h) {
     // NOLINTNEXTLINE(portability-no-assembler): cvt.f32.f16 is exact for every binary16 value
     asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(static_cast<unsigned short>(h)));
     return value;
-#elif defined(__HIP_DEVICE_COMPILE__)
-    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(h)));
 #else
     const std::uint32_t sign     = (h & 0x8000U) << 16;
     const std::uint32_t exponent = (h >> 10) & 0x1FU;
@@ -535,7 +529,7 @@ M0_HD int mma_d_half(MmaMode mode, int t, int pass) {
 // --- Shared epilogue math -----------------------------------------------------------------------
 
 M0_HD float silu(float z) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
     return z / (1.0F + expf(-z));
 #else
     return z / (1.0F + std::exp(-z));
@@ -556,7 +550,7 @@ M0_HD float a8_scale(float amax) { return amax / 127.0F; }
 
 M0_HD int a8_code(float v, float scale) {
     if (scale == 0.0F) { return 0; }
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
     const float q = rintf(v / scale);
 #else
     const float q = std::nearbyint(v / scale);

@@ -109,6 +109,10 @@ target_link_libraries(ninfer_bench PRIVATE ninfer_engine CUDA::cudart)
 add_subdirectory(deepseek_m0)
 
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  add_executable(ninfer_iq_clamped_experts_helper_bench ops/r9700/iq_clamped_experts_helper_bench.hip)
+  ninfer_hip_target(ninfer_iq_clamped_experts_helper_bench)
+  target_link_libraries(ninfer_iq_clamped_experts_helper_bench PRIVATE ninfer_hip_ops)
+
   add_executable(ninfer_moe_helper_experts_bench ops/r9700/moe_helper_experts_bench.hip)
   ninfer_hip_target(ninfer_moe_helper_experts_bench)
   target_link_libraries(ninfer_moe_helper_experts_bench PRIVATE ninfer_hip_ops)

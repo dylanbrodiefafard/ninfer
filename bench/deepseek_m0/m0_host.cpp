@@ -25,15 +25,6 @@ std::uint32_t load_u32(const std::int8_t* p) {
     return v;
 }
 
-int dot4(std::uint32_t a, std::uint32_t b) {
-    int s = 0;
-    for (int i = 0; i < 4; ++i) {
-        s += static_cast<int>(static_cast<std::int8_t>(a >> (8 * i))) *
-             static_cast<int>(static_cast<std::int8_t>(b >> (8 * i)));
-    }
-    return s;
-}
-
 // Independent ksigns_iq2xs entry: the 7 stored sign bits plus an eighth making the count even.
 std::uint8_t reference_ksign(int s7) {
     int negatives = 0;
@@ -241,30 +232,6 @@ void mma_m16n8k32(const std::uint32_t (&a)[kLanes][4], const std::uint32_t (&b)[
     }
 }
 
-// gfx12 wave32 v_wmma_i32_16x16x16_iu8 (signed): lane l holds A row l % 16 and B column l % 16 at
-// K 8 (l / 16) .. + 7 (byte i of the two words = K 8 (l / 16) + i), and receives D column l % 16
-// at rows 8 (l / 16) + v.
-void wmma_16x16x16_iu8(const std::uint32_t (&a)[kLanes][2], const std::uint32_t (&b)[kLanes][2],
-                       int (&d)[kLanes][8]) {
-    int A[16][16];
-    int B[16][16];
-    for (int lane = 0; lane < kLanes; ++lane) {
-        for (int i = 0; i < 8; ++i) {
-            A[lane % 16][8 * (lane / 16) + i] = byte_of(a[lane][i / 4], i % 4);
-            B[8 * (lane / 16) + i][lane % 16] = byte_of(b[lane][i / 4], i % 4);
-        }
-    }
-    for (int lane = 0; lane < kLanes; ++lane) {
-        for (int v = 0; v < 8; ++v) {
-            const int m = 8 * (lane / 16) + v;
-            const int n = lane % 16;
-            int s       = 0;
-            for (int k = 0; k < 16; ++k) { s += A[m][k] * B[k][n]; }
-            d[lane][v] = s;
-        }
-    }
-}
-
 MmaMode runtime_mma_mode(bool per16, int tokens) {
     if (!per16) { return MmaMode::Plain; }
     return tokens <= 4 ? MmaMode::SplitHalves : MmaMode::MaskedHalves;
@@ -359,130 +326,6 @@ void emulate_tile_sm120(const std::uint8_t* chunks, int kb, const Activations& a
                 out[(g + 8 * r) * 8 + 2 * t + j] = v;
             }
         }
-    }
-}
-
-template <class Codec>
-void emulate_tile_gfx1201_simt(const std::uint8_t* chunks, int kb, const Activations& a,
-                               const typename Codec::GridWord* grid, float (&out)[kTileRows * 8]) {
-    float acc[kLanes][2][4] = {};
-    for (int q = 0; q < kb; ++q) {
-        const ChunkLanes<Codec> lanes(chunks + static_cast<std::size_t>(q) * Codec::kChunkBytes);
-        for (int ib = 0; ib < 8; ++ib) {
-            for (int lane = 0; lane < kLanes; ++lane) {
-                const int t = lane & 3;
-                std::uint32_t w[2][2];
-                Codec::decode(lanes.raw[lane], ib, grid, w);
-                const int h = Codec::kScalePer16 ? (t >> 1) : 0;
-                for (int r = 0; r < 2; ++r) {
-                    const float ws = Codec::scale(lanes.raw[lane], lanes.quad[lane], r, ib, h);
-                    for (int tk = 0; tk < a.tokens; ++tk) {
-                        const std::int8_t* p =
-                            a.code.data() + static_cast<std::size_t>(tk) * a.k +
-                            static_cast<std::size_t>(q * kSuperK + kSubK * ib + 8 * t);
-                        const int s = dot4(w[r][0], load_u32(p)) + dot4(w[r][1], load_u32(p + 4));
-                        const float xs = a.scale[static_cast<std::size_t>(tk) * a.groups() +
-                                                 static_cast<std::size_t>(q * 8 + ib)];
-                        acc[lane][r][tk] =
-                            std::fma(static_cast<float>(s), ws * xs, acc[lane][r][tk]);
-                    }
-                }
-            }
-        }
-    }
-    std::fill(std::begin(out), std::end(out), 0.0F);
-    for (int g = 0; g < 8; ++g) {
-        const int quad = g << 2; // first lane of the quad
-        for (int r = 0; r < 2; ++r) {
-            for (int tk = 0; tk < a.tokens; ++tk) {
-                out[(g + 8 * r) * 8 + tk] = (acc[quad][r][tk] + acc[quad + 1][r][tk]) +
-                                            (acc[quad + 2][r][tk] + acc[quad + 3][r][tk]);
-            }
-        }
-    }
-}
-
-template <class Codec>
-void emulate_tile_gfx1201_wmma(const std::uint8_t* chunks, int kb, const Activations& a,
-                               const typename Codec::GridWord* grid, float (&out)[kTileRows * 8]) {
-    float acc[kLanes][8] = {};
-    for (int q = 0; q < kb; ++q) {
-        const ChunkLanes<Codec> lanes(chunks + static_cast<std::size_t>(q) * Codec::kChunkBytes);
-        for (int ib = 0; ib < 8; ++ib) {
-            std::int8_t tile[kTileRows][32];
-            float scales[kTileRows][2];
-            for (int lane = 0; lane < kLanes; ++lane) {
-                const int g = lane >> 2;
-                const int t = lane & 3;
-                std::uint32_t w[2][2];
-                Codec::decode(lanes.raw[lane], ib, grid, w);
-                const std::size_t column = 8 * static_cast<std::size_t>(t);
-                for (int r = 0; r < 2; ++r) {
-                    std::memcpy(&tile[g + 8 * r][column], &w[r][0], 4);
-                    std::memcpy(&tile[g + 8 * r][column + 4], &w[r][1], 4);
-                    if (t == 0) {
-                        for (int h = 0; h < 2; ++h) {
-                            scales[g + 8 * r][h] =
-                                Codec::scale(lanes.raw[lane], lanes.quad[lane], r, ib, h);
-                        }
-                    }
-                }
-            }
-            [[maybe_unused]] int sum[kLanes][8] = {};
-            for (int s = 0; s < 2; ++s) {
-                std::uint32_t af[kLanes][2];
-                std::uint32_t bf[kLanes][2];
-                for (int lane = 0; lane < kLanes; ++lane) {
-                    const int tk   = lane % 16;
-                    const int koff = 16 * s + 8 * (lane / 16);
-                    if (tk < a.tokens) {
-                        const std::int8_t* p =
-                            a.code.data() + static_cast<std::size_t>(tk) * a.k +
-                            static_cast<std::size_t>(q * kSuperK + kSubK * ib + koff);
-                        af[lane][0] = load_u32(p);
-                        af[lane][1] = load_u32(p + 4);
-                    } else {
-                        af[lane][0] = af[lane][1] = 0;
-                    }
-                    std::memcpy(&bf[lane][0], &tile[lane % 16][koff], 4);
-                    std::memcpy(&bf[lane][1], &tile[lane % 16][koff + 4], 4);
-                }
-                int d[kLanes][8];
-                wmma_16x16x16_iu8(af, bf, d);
-                for (int lane = 0; lane < kLanes; ++lane) {
-                    for (int v = 0; v < 8; ++v) {
-                        if constexpr (Codec::kScalePer16) {
-                            const int tk = 8 * (lane / 16) + v;
-                            const float xs =
-                                tk < a.tokens ? a.scale[static_cast<std::size_t>(tk) * a.groups() +
-                                                        static_cast<std::size_t>(q * 8 + ib)]
-                                              : 0.0F;
-                            acc[lane][v] = std::fma(static_cast<float>(d[lane][v]),
-                                                    scales[lane % 16][s] * xs, acc[lane][v]);
-                        } else {
-                            sum[lane][v] += d[lane][v];
-                        }
-                    }
-                }
-            }
-            if constexpr (!Codec::kScalePer16) {
-                for (int lane = 0; lane < kLanes; ++lane) {
-                    for (int v = 0; v < 8; ++v) {
-                        const int tk   = 8 * (lane / 16) + v;
-                        const float xs = tk < a.tokens
-                                             ? a.scale[static_cast<std::size_t>(tk) * a.groups() +
-                                                       static_cast<std::size_t>(q * 8 + ib)]
-                                             : 0.0F;
-                        acc[lane][v]   = std::fma(static_cast<float>(sum[lane][v]),
-                                                  scales[lane % 16][0] * xs, acc[lane][v]);
-                    }
-                }
-            }
-        }
-    }
-    std::fill(std::begin(out), std::end(out), 0.0F);
-    for (int lane = 0; lane < 16; ++lane) {
-        for (int v = 0; v < 8; ++v) { out[lane * 8 + v] = acc[lane][v]; }
     }
 }
 
@@ -954,16 +797,10 @@ void gate_up_epilogue(GateUpOutputs& out, int tokens) {
 // --- Emulation ----------------------------------------------------------------------------------
 
 template <class Codec>
-void emulate_tile(Device device, const std::uint8_t* tile_chunks, int kb, const Activations& a,
+void emulate_tile(const std::uint8_t* tile_chunks, int kb, const Activations& a,
                   const typename Codec::GridWord* grid, float (&out)[kTileRows * 8]) {
     if (a.tokens < 1 || a.tokens > 8) { throw std::invalid_argument("emulate_tile: 1..8 tokens"); }
-    if (device == Device::Sm120) {
-        emulate_tile_sm120<Codec>(tile_chunks, kb, a, grid, out);
-    } else if (a.tokens <= 4) {
-        emulate_tile_gfx1201_simt<Codec>(tile_chunks, kb, a, grid, out);
-    } else {
-        emulate_tile_gfx1201_wmma<Codec>(tile_chunks, kb, a, grid, out);
-    }
+    emulate_tile_sm120<Codec>(tile_chunks, kb, a, grid, out);
 }
 
 void emulate_q5k_tile(const std::uint8_t* matrix, int kb, int tile, const Activations& a,
@@ -1035,17 +872,16 @@ void emulate_q5k_tile(const std::uint8_t* matrix, int kb, int tile, const Activa
 }
 
 template <class Codec>
-GateUpOutputs emulate_gate_up(Device device, const std::vector<std::uint8_t>& plane,
-                              const Activations& x) {
+GateUpOutputs emulate_gate_up(const std::vector<std::uint8_t>& plane, const Activations& x) {
     const auto grid = make_grid<Codec>();
     GateUpOutputs out;
     out.gate.assign(static_cast<std::size_t>(x.tokens) * kInter, 0.0F);
     out.up.assign(out.gate.size(), 0.0F);
     for (int m = 0; m < kGateUpTiles; ++m) {
         float tile[kTileRows * 8];
-        emulate_tile<Codec>(
-            device, plane.data() + static_cast<std::size_t>(m) * kGateUpKb * Codec::kChunkBytes,
-            kGateUpKb, x, grid.data(), tile);
+        emulate_tile<Codec>(plane.data() +
+                                static_cast<std::size_t>(m) * kGateUpKb * Codec::kChunkBytes,
+                            kGateUpKb, x, grid.data(), tile);
         for (int rho = 0; rho < 8; ++rho) {
             for (int t = 0; t < x.tokens; ++t) {
                 out.gate[static_cast<std::size_t>(t) * kInter +
@@ -1060,15 +896,15 @@ GateUpOutputs emulate_gate_up(Device device, const std::vector<std::uint8_t>& pl
 }
 
 template <class Codec>
-std::vector<float> emulate_down(Device device, const std::vector<std::uint8_t>& plane,
-                                const Activations& h, const std::vector<float>& weights) {
+std::vector<float> emulate_down(const std::vector<std::uint8_t>& plane, const Activations& h,
+                                const std::vector<float>& weights) {
     const auto grid = make_grid<Codec>();
     std::vector<float> y(static_cast<std::size_t>(h.tokens) * kHidden, 0.0F);
     for (int m = 0; m < kDownTiles; ++m) {
         float tile[kTileRows * 8];
-        emulate_tile<Codec>(
-            device, plane.data() + static_cast<std::size_t>(m) * kDownKb * Codec::kChunkBytes,
-            kDownKb, h, grid.data(), tile);
+        emulate_tile<Codec>(plane.data() +
+                                static_cast<std::size_t>(m) * kDownKb * Codec::kChunkBytes,
+                            kDownKb, h, grid.data(), tile);
         for (int rho = 0; rho < kTileRows; ++rho) {
             for (int t = 0; t < h.tokens; ++t) {
                 y[static_cast<std::size_t>(t) * kHidden +
@@ -1080,11 +916,11 @@ std::vector<float> emulate_down(Device device, const std::vector<std::uint8_t>& 
 }
 
 #define M0_INSTANTIATE(C)                                                                          \
-    template void emulate_tile<C>(Device, const std::uint8_t*, int, const Activations&,            \
+    template void emulate_tile<C>(const std::uint8_t*, int, const Activations&,                    \
                                   const C::GridWord*, float (&)[kTileRows * 8]);                   \
-    template GateUpOutputs emulate_gate_up<C>(Device, const std::vector<std::uint8_t>&,            \
+    template GateUpOutputs emulate_gate_up<C>(const std::vector<std::uint8_t>&,                    \
                                               const Activations&);                                 \
-    template std::vector<float> emulate_down<C>(Device, const std::vector<std::uint8_t>&,          \
+    template std::vector<float> emulate_down<C>(const std::vector<std::uint8_t>&,                  \
                                                 const Activations&, const std::vector<float>&);
 M0_INSTANTIATE(Iq2Xxs)
 M0_INSTANTIATE(Iq2Xs)
