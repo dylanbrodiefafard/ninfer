@@ -4,7 +4,7 @@ Design for branch `flash-next-dual-helper`, from `qwen3.8-flash-next` `da9536d67
 temporary plan. When step 1 merges, its stable content moves into
 `docs/maintainer/qwen3.8-flash-next-expert-helper.md`,
 `docs/maintainer/qwen3.8-flash-next-adaptive-residency.md`, `docs/maintainer/qwen3.8-flash-next-plan.md`
-and `AGENTS.md`, and this file shrinks to step 2; it is removed when step 2 closes or is declined.
+and `AGENTS.md`, and this file is removed.
 Nothing here is built. No GPU was used to write it.
 
 Inputs:
@@ -16,7 +16,8 @@ Inputs:
   of 15 µs per layer, per-layer imbalance), `out/sol/gpu-train/prefill-mirror/phase-a.md` (prefill
   wire and grouped-Op costs);
 - the read-only PCIe topology of this host (`lspci`, sysfs);
-- the correctness and alternatives reviews in `out/sol/dual-helper/` (resolved in §13).
+- the correctness, alternatives, delta and bifurcated-layout (Fable) reviews in
+  `out/sol/dual-helper/` (resolved in §13).
 
 Real-traffic decode time share: C1 62%, C2–C4 22% (inside: C2 56%, C3 17%, C4 27%), C5–C10 12%,
 C11–C12 4%.
@@ -24,21 +25,22 @@ C11–C12 4%.
 ## 1. Summary of decisions
 
 1. **Contract.** `--expert-helper-pci` may be given once or twice with distinct addresses; at most
-   two gfx1201 helpers. One address keeps today's behaviour bit for bit (§3.4 lists the gates).
-2. **The 5090 stays at Gen5 x16.** No slot is bifurcated. The second R9700 sits either behind the
-   chipset beside R9700 #1 (layout C) or on the CPU M.2 root port `00:01.2` through a riser
-   (layout M). The user chooses; the design works for both and for two helpers sharing the chipset
-   uplink.
+   two gfx1201 helpers. One address keeps today's outputs bit for bit (§3.4 lists the gates).
+2. **One fixed layout** (the user's decision). The 5090's CPU x16 slot is bifurcated into two
+   Gen5 x8 halves: the RTX 5090 on one, R9700 #2 on the other. R9700 #1 stays behind the chipset
+   on the Gen4 x4 uplink it shares with the SN850X. The 5090's link halves for every mode, so
+   one-helper, CUDA-only and KV-tier paths keep their outputs but lose speed (§2, M10).
 3. **Roles from an explicit, validated rule.** The **hot** helper holds the hottest records; the
    **cold** helper holds the rest. The rule ranks the minimum link capacity along each helper's
    path to its root port (maximum speed × trained width) and takes the first address on a tie.
    `--expert-helper-roles ordered` pins the first address as hot and is validated against the
-   topology. Roles are resolved from sysfs alone, before any helper is constructed. One helper
-   skips all of it.
-4. **Step 1: durable copies only.** The hot helper holds today's bank; the cold helper holds today's
-   host tail and every other record the hot bank cannot hold. No replicas, no decode execution
-   map, no shared request region: each helper has its own mailbox and request copies (wire v4 per
-   helper). The host tail is empty.
+   topology. Roles are resolved from sysfs alone, before any helper is constructed. In this layout
+   the rule makes R9700 #2 hot (32 GT/s × 8) and R9700 #1 cold (16 GT/s × 4). One helper skips all
+   of it.
+4. **Step 1, durable copies only, is the whole plan.** The hot helper holds today's bank; the cold
+   helper holds today's host tail and every other record the hot bank cannot hold. No replicas, no
+   decode execution map, no shared request region: each helper has its own mailbox and request
+   copies. The host tail is empty. Step 2 (replicas) is dropped (§10).
 5. **The cold helper moves only device-counted bytes.** Its decode import uses the mapped route at
    every packet width, and its prefill packets carry only the rows that have a cold route, moved by
    kernels that read the count from the published header. No host-sized copy touches its link.
@@ -46,57 +48,64 @@ C11–C12 4%.
    rounds its own FP32 partial to BF16 once; an absent partial is not added.
 7. **Failures.** Either helper's failure poisons the Engine. There is no degraded one-helper or
    CUDA-only fallback. Shared host ranges belong to a helper set that outlives both helpers.
-8. **Step 2 is conditional.** Replicas of hot records on the cold helper and a per-shape-class
-   decode map start only if step-1 serving shows C2–C4 5090 wait above the poll floor large enough
-   to pay for it (gate G2, §11).
-9. **Before the card arrives**, a Program-level test mode runs two helper instances on the one
-   R9700. The Engine, CLI and server reject duplicate addresses.
+8. **No KV cache on a helper.** Live KV stays in 5090 VRAM, and a helper-VRAM tier would never
+   beat the RAM tier (§12, question 3 closed). The second card helps KV only indirectly: with the
+   tail gone, flex demand is zero, so idle-lane eviction starts much later.
+9. **Bring-up order.** As soon as card 2 passes the S0 link gate, serving runs one helper on card 2
+   (mode B, no code), then two helpers once S1–S6 pass. Before the card arrives, a Program-level
+   test mode runs two helper instances on the one R9700.
 
-**Expected decode gain, traffic-weighted, against today's one helper (§9):**
+**Expected decode gain, traffic-weighted, against today (one helper on the chipset, 5090 at
+x16; §9):**
 
-| Layout | Step 1 | Steps 1 + 2 |
+| Mode on the bifurcated host | Decode | Prefill 16K–64K, low KV fill |
 |---|---:|---:|
-| C: both helpers behind the chipset | +1.0% (+0.1 to +1.2) | +1.3% (−0.1 to +2.0) |
-| M at Gen4 x4 (riser trains at Gen4) | +1.1% (+0.2 to +1.2) | +1.7% (+0.4 to +2.1) |
-| M at Gen5 x4 | +1.5% (+0.4 to +1.8) | +1.7% (+0.5 to +2.3) |
+| A: one helper, R9700 #1 on the chipset | −1.4% (−1.8 to −0.8) | about −5% |
+| B: one helper, R9700 #2 on x8 (no code) | −0.8% (−1.5 to +1.4) | about +2 to +3% |
+| C: two helpers, step 1 | **+1.2%** (−0.1 to +3.1) | about +2% (0 to +5) |
 
-Step 1 is positive at C1 in the mid case (+0.7–0.8%, all of it from removing tail misses). Its
-largest class gain is C8 (+2.4–2.5%) in layouts C and M at Gen4, and C3 (+3.6%) with C8 (+3.1%) in
-layout M at Gen5. Step 2 is worth +0.2 to +0.6 points, almost all at C3.
-Prefill gains about +5–6% at 16K–64K in layout M at Gen5 (from the faster hot link), nothing in
-layout M at Gen4, and −0.3 to −1.2% in layout C. In every layout, prefill at high KV fill gains by
-up to about 20% (unmeasured), because the 5090 no longer reads tail records through mapped memory.
-Pinned host RAM drops by about 5 GB. No other mode regresses: CUDA-only, one-helper and KV-tier
-paths keep the 5090's x16 link.
+Against mode B on the same host, the only A/B that can run after the split, two helpers gain about
+**+2.0 points** weighted (C1 +1.5%, C8 +4.6%), because every tail miss they remove costs 75 µs at
+x8 instead of 42. C1 gains only from tail removal. Prefill at high KV fill gains by up to about
+20% (unmeasured) once the tail reads are gone. Pinned host RAM drops by about 5 GB.
 
-## 2. Hardware, layouts and link facts
+## 2. Hardware, layout and link facts
 
-Board MSI PRO X870E-P WIFI, CPU 7950X3D. Read from this host's sysfs:
-
-| Root port | Max | Trained | Today |
-|---|---|---|---|
-| `00:01.1` | 32 GT/s x16 | 32 GT/s x16 under load (2.5 GT/s idle) | RTX 5090 |
-| `00:01.2` | 32 GT/s x4 | 16 GT/s x4 | CPU M.2: Lexar NM790 (a Gen4 drive) |
-| `00:02.1` | 32 GT/s x4 | 16 GT/s x4 (the chipset's upstream port `03:00.0` is 16 GT/s max) | chipset uplink: two daisy-chained switches, SN850X (52 GB n-gram table), second NM790, SATA, NIC, Wi-Fi, R9700 #1 |
-
-R9700 #1's path is `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 → 11:00.0 → 12:00.0 →
-13:00.0`. `11:00.0` and `12:00.0` are the card's own switch; the GPU function `13:00.0` reports
-32 GT/s x16, which is its internal link. The chipset bridges report 16 GT/s x4, and `0b:08.0` read
+Board MSI PRO X870E-P WIFI, CPU 7950X3D. Today's sysfs (before the split): the 5090 on `00:01.1`
+at Gen5 x16; R9700 #1 at `13:00.0` on the path `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 →
+11:00.0 → 12:00.0 → 13:00.0`. `11:00.0` and `12:00.0` are the card's own switch; the GPU function
+reports 32 GT/s x16, its internal link. The chipset bridges report 16 GT/s x4, and `0b:08.0` read
 2.5 GT/s at idle while its partner read 16.
 
-| Layout | Hot helper | Cold helper | Helper links | Prefill effect |
-|---|---|---|---|---|
-| **C** | either R9700 (first address) | the other | both on the one Gen4 x4 uplink, about 6.5–7 GB/s shared with each other and the SN850X | cold rows add 2–10% to the uplink |
-| **M** | R9700 on the M.2 riser | R9700 on the chipset | unshared Gen5 x4 (about 13 GB/s, unmeasured) or Gen4 x4 (about 6.5–7 GB/s) if the riser trains at Gen4; cold on the chipset uplink | hot round trip shortens at Gen5 |
+| Device | Slot | Link | Shares it with |
+|---|---|---|---|
+| RTX 5090 | CPU x16 slot, first half | Gen5 x8: about 26.7 GB/s copies and mapped reads (this host's Gen4 x16 figures; 24 in the low case) | nothing |
+| R9700 #2, hot | CPU x16 slot, second half | Gen5 x8: about 26 GB/s (unmeasured) | nothing |
+| R9700 #1, cold | chipset | Gen4 x4 uplink: about 6.5–7 GB/s | SN850X (n-gram table), NIC, USB, SATA |
 
-- **Layout M moves the Lexar NM790** to a chipset M.2 slot, where its traffic joins the uplink.
-  S0a records which filesystems live on it (models, KV SSD tier) and measures a KV-tier restore and
-  a model-load read before and after the move.
-- No NVIDIA↔AMD P2P. R9700↔R9700 P2P is not used: in layout C it would cross the same uplink, in
-  layout M the root complex and the uplink, so it cannot beat host staging. S0b records
-  `hipDeviceCanAccessPeer` only.
-- **If neither layout is workable** (no riser fit and no free chipset slot), the second card stays
-  out of NInfer. Bifurcating the 5090's slot is rejected (§13, alternatives).
+**5090 costs at x8** (Fable review §1.1). Latency per mapped load does not change with width.
+
+| 5090 traffic | x16 | x8 | Effect |
+|---|---|---|---|
+| Tail miss (2.0 MB F3 record, mapped read) | 42 µs | about 75 µs | The largest term: 72% of the 5090's link bytes at C1, 69% at C8. One helper pays it; two remove it. |
+| Helper requests and responses (10,320 B per helper token) | 21 µs per MB | 37 µs per MB | +0.02–0.03 ms per round at C1, +0.12 at C3, +0.22 at C8, +0.25 at C12, in every helper mode |
+| Mirror refill H2D (2 MB, background) | 38 µs | 75 µs | off the critical path |
+| Prefill request D2H (10.8 MB) and response H2D (21 MB) per layer and 4K sub-chunk | 0.6 ms | 1.2 ms | serial on the compute stream in every sub-chunk (F1): +115 ms per 16K |
+| KV RAM tier save and restore | 53 GB/s | 26.8 GB/s | 12–32 ms per restore instead of 6–16; not material |
+| CUDA-only decode (helper off, M10) | miss-bound | 1.03× (C1), 1.22× (C2), 1.47× (C4), 1.66× (C8), 1.72× (C12) slower per round | the measured Gen4 x16 against Gen5 x16 table |
+
+- **M10 applies.** AGENTS.md's "default execution is unchanged" stays true for outputs; CUDA-only,
+  one-helper and KV-tier speed fall with the 5090's link. S0 records CUDA-only C8 and a tier
+  restore on the split host, and `docs/performance.md` gets a host note when its Flash-Next
+  numbers are re-measured.
+- **Addresses change.** Splitting the slot adds a root port, and card 2 brings three buses (bridge,
+  bridge, GPU), so R9700 #1 will very likely no longer be `0000:13:00.0`. S0 re-reads every PCI
+  address and both ROCm UUIDs, and the serve launcher and compose file are updated from them.
+- **The 5090's trained link is logged at startup** (max speed, trained width, and the current speed
+  sampled while the record pass streams P), because the role rule uses maximum speed and would not
+  see a Gen4 fallback of the bifurcation riser.
+- No NVIDIA↔AMD P2P. R9700↔R9700 P2P is not used: the cold card's path crosses the root complex and
+  the chipset uplink, so it cannot beat host staging. S0 records `hipDeviceCanAccessPeer` only.
 
 ## 3. Product and CLI contract
 
@@ -140,14 +149,15 @@ R9700 #1's path is `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 → 
   width`.
   - Maximum speed is used because `current_link_speed` downtrains at idle (the 5090 and `0b:08.0`
     above). Width does not downtrain at idle.
-  - A riser that trains below its maximum speed is not visible to this rule. For layout M that
-    does not change the ranking (an unshared Gen4 x4 link still beats the shared uplink), and S0
-    records the trained speed under load.
-  - On this host: chipset path 16 × 4 = 64; M.2 path 32 × 4 = 128.
+  - A link that trains below its maximum speed (a bifurcation half at Gen4) is not visible to
+    this rule. It does not change the ranking here (Gen4 x8 still beats the chipset's Gen4 x4); S0
+    gates the trained speed under load, and the startup line logs the 5090's trained link (§2).
+  - In the production layout: R9700 #2 on a Gen5 x8 root port, 32 × 8 = 256; R9700 #1 behind the
+    chipset, 16 × 4 = 64.
   - A missing or unparsable file fails startup with the path and file named.
 - **Shared segment.** Two paths that share a device below the host bridge share an upstream link.
   The startup line reports `shared-uplink=yes|no`; adaptive copy budgets use it (§7).
-- **`auto`.** The larger path capacity is hot; on a tie the first address is hot (layout C). No
+- **`auto`.** The larger path capacity is hot; on a tie the first address is hot. No
   copy probe runs: a tie means equal links, outputs do not depend on which physical card is hot
   (record sets and join order follow the role), and a probe would allocate before the helpers'
   VRAM samples and read a rate disturbed by the startup disk read on the same uplink.
@@ -176,10 +186,6 @@ R9700 #1's path is `00:02.1 → 03:00.0 → 04:08.0 → 0a:00.0 → 0b:08.0 → 
 | "mirror refills from the helper bank use one pinned record of staging" | "mirror refills from a helper bank use one pinned record of staging per helper" |
 | "Helper completion joins settled rounds; failures poison execution without fallback." | "Completion of every helper joins settled rounds; a failure of either poisons execution without fallback." |
 | "The workload is one NVIDIA primary, at most that one startup-selected helper" | "The workload is one NVIDIA primary, at most two startup-selected helpers" |
-
-Step 2 adds, if it lands: replicas ("with two helpers the cold helper may also hold replicas, clean
-copies of hot records"), and "a mirrored or replicated route runs on the side that startup-fixed
-per-shape-class tables select".
 
 "Not a general ROCm port or multi-GPU Engine" stays. Adaptive residency D8 ("no multi-helper
 scheduler") and §17.1's exclusion of H = 2 are superseded inside the Flash-Next Program. Other
@@ -221,7 +227,7 @@ F3 flex slots. All routed records total 50.29 GB. Record sizes: NVFP4 2,764,800 
 | P (5090 fixed) | about 11.9 GB: the second helper's 5090 buffers (partition outputs and panels, about 50 MiB) and the cold helper's one-entry prefill landing (4,096 × 5,120 B ≈ 21 MB, §6) cost about 35 F3 records. S1's oracle reports the exact count. |
 | Hot durable | today's H: 1,108 NVFP4 + about 15,118 F3 ≈ 33.25 GB |
 | Cold durable | the rest of the complement: about 2,560 F3 ≈ 5.1 GB (today's T and the records P loses) |
-| Cold spare | about 28.2 GB, unused in step 1 (step 2 replicas, or a larger KV: question 3) |
+| Cold spare | about 28.2 GB, unused: no replicas (§10) and no KV on a helper (§9.4) |
 | Host tail T | ∅ |
 | Flex (5090) | mirrors of F3 records of either bank; no tail copies |
 
@@ -293,8 +299,8 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 - **Cold polling.** One leader CTA of the cold import polls the request word and the drain lines
   over mapped memory; after its system-scope acquire it sets a VRAM flag that the copy CTAs spin
   on. The cold helper waits through nearly the whole round for about 1–2 rows per layer, and
-  `ceil(T/4) + 1` mapped pollers would keep a read-completion stream on the shared uplink in
-  layout C. The hot helper keeps today's import. S6 reports uplink busy time with the cold helper
+  `ceil(T/4) + 1` mapped pollers would keep a read-completion stream on the chipset uplink it
+  shares with the SN850X. The hot helper keeps today's import. S6 reports uplink busy time with the cold helper
   idle. The flag follows four rules:
   - **Every exit writes it.** The leader writes the flag on every exit path: with the packet's
     count on Work, and with count 0 on SKIP, a failed or mismatched word, cancellation and the
@@ -359,8 +365,9 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
   helper's few routes do not move the hot helper's busy time.
 - **Graphs and HIP memory.** Every supported shape is instantiated per helper at construction,
   which is sequential (§8.3). The reserve warm-up runs per device.
-- **DFlash tables.** Step 1 keeps the one-helper rows (`SpeculativePlacement::ExpertHelper`): the
-  hot helper's work is unchanged, and the 5090 gains only the tail-miss time.
+- **DFlash tables.** S2–S6 keep the one-helper rows (`SpeculativePlacement::ExpertHelper`). They were
+  tuned at x16 with the helper on the chipset, so S7 retunes the C3 and C4 rows by a short fixed-arm
+  sweep and the rest from the speculation log (F8).
 
 ## 6. Step 1 prefill
 
@@ -401,6 +408,10 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 - **Expected row share.** Cold records carry about 0.2% of decode routes (C1: 6.1 tail lookups of
   2,880 routes per round), so about 2% of token-layers have a cold route. Prefill's share is
   unmeasured; the plan uses 2–10%. S3 measures it from the route census.
+- **5090 copies (F1).** `expert_mailbox_cuda_prefill_publish` and `_acquire` issue their
+  `cudaMemcpyAsync` on the compute stream (`expert_mailbox.cu:191-222`), so every sub-chunk pays
+  them serially: 1.2 ms per layer and 4K at x8. Moving them to a transfer stream is the optional,
+  measured-first stage P1 (§11).
 - **Fallback.** If S3's check fails (the cold round trip is not shorter than the hot round trip at
   2% and 10% rows; §11), step 1 stops before S4 and the prefill design returns to the user. The alternative there is to keep pinned clean host copies of
   the cold records for prefill only, which forfeits the RAM saving and the high-fill gain.
@@ -434,9 +445,11 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
   (1.9 µs idle against 14.5 µs beside a bulk copy per round trip). Copies are budgeted per link:
   at most one in flight, started only at a boundary whose previous round left that helper idle
   for at least the copy's expected duration (from `RoundSides` R9700 wait), and at most
-  `link_copy_budget` bytes per epoch (a `ProgramOptions` parameter, default 64 MB, about 10 ms of
-  Gen4 x4 per epoch). With `shared-uplink=yes` both helpers draw on one budget. Each epoch's copy
-  time per link is reported for S6.
+  `link_copy_budget_ms` of copy time per epoch and link (a `ProgramOptions` parameter, default
+  10 ms), converted to bytes at the link's rate measured at startup (about 260 MB on the hot Gen5 x8
+  link, about 65 MB on the chipset). With `shared-uplink=yes` both helpers draw on one budget.
+  Hot ↔ cold exchanges, which replace production's H ↔ RAM moves (24,058 in the 11-27b session),
+  are bound by the chipset link. Each epoch's copy time per link is reported for S6 (F9).
 - **Numerics.** Outputs remain a pure function of inputs, residency snapshot and the side table.
   Graph and eager execution stay bit-identical from the same state.
 
@@ -504,10 +517,12 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
   slot is reused only after the CUDA event and the HIP fences of every helper the chunk used.
 - Upload checksums and the nonce exchange run per helper (the nonce covers a split round per
   helper and the set's aliases).
-- **Timing.** Hot receives about 33 GB, cold about 5 GB. Layout C: about 5.7 s over the shared
-  uplink. Layout M at Gen5: about 2.6 s and 0.8 s in parallel. The 50.2 GB disk read (about
-  8.5 s) bounds the pass in both. The disk read is upstream traffic and the uploads are
-  downstream, so on the chipset uplink they share only switch capacity.
+- **Timing.** Hot receives about 33 GB over Gen5 x8 (about 1.3 s), cold about 5 GB over the chipset
+  (about 0.8 s), the 5090 about 22.7 GB of P and warm mirrors at x8 (about 0.85 s), in parallel.
+  The 50.2 GB disk read (about 8.5 s) bounds the pass. The disk read is upstream traffic and the
+  cold upload downstream, so on the chipset uplink they share only switch capacity.
+- **5090 link line.** The startup line logs the 5090's PCIe path (max speed and trained width per
+  device, as §3.2 reads them) and its current speed sampled while the record pass streams P.
 
 ### 8.4 Visibility and container
 
@@ -525,10 +540,13 @@ With one helper, step 3 does not exist and the plan is today's, byte for byte.
 
 ## 9. Expected gains
 
-### 9.1 Decode method and inputs
+From the Fable review of this layout (`out/sol/dual-helper/review-fable-bifurcated.md` §2). Every
+figure is an estimate from existing logs; S0 replaces the x8 terms with measurements.
+
+### 9.1 Method and inputs
 
 One source per class: `serve-2026-11-27b.log` for C1, C2, C3, C8 and C12; `k2k3-c234/c4-3-r{1,2}`
-for C4 K3 (no production class exists). Poll floor F = 15 µs × 48 = 0.72 ms per round.
+for C4 K3 (no production class exists).
 
 | Class | Rounds | Round ms | 5090 wait ms | Tail misses | R9700 link MB | R9700 busy ms | Helper tokens |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -540,120 +558,88 @@ for C4 K3 (no production class exists). Poll floor F = 15 µs × 48 = 0.72 ms pe
 | C12 K2 split | 80,670 | 25.019 | 0.985 | 2.18 | 14.92 | 15.58 | 1,445 |
 
 C4 K3's tail misses scale production C4 K5 (7.77 at width 6) by 4/6; the synthetic run's 0.80 is the
-low case. Terms, each in ms per round, with low/mid/high:
+low case. Terms per round:
 
-- **Tail removal:** misses × 42 µs (one 2 MB F3 record at 48 GB/s), fully on the 5090's path (half in
-  the low case).
-- **Cold-helper overhead:** a SKIP word or a small packet per layer (per half in split rounds):
-  −0.02 ms per round (−0.05 low, 0 high), doubled for split rounds. The cold import's polling uses
-  one mapped leader (§5.1); its read-completion stream is unmeasured and not in the model, and S6
-  measures it.
-- **Shared uplink (layout C):** the cold helper's packets (at most one row per cold lookup, 10.3 KB
-  each) on the shared link at 6.75 GB/s, times the busy-to-round conversion (0.6/0.75/0.9 unsplit,
-  0/0.15/0.3 split, from the import A/B in inv-r9700).
-- **Hot link (layout M at Gen5):** `link MB × (1/6.75 − 1/13)` ms × the same conversion, capped at
-  the wait above the floor.
+- **Tail at x8** (one helper): misses × (75 − 42) µs.
+- **Tail removal** (two helpers): misses × 42 µs against today; half in the low case.
+- **Requests and responses at x8:** helper tokens × 10,320 B × (1/26.7 − 1/47.5) per GB/s.
+- **Hot link:** `R9700 link MB × (1/6.75 − 1/26)` × the busy-to-round conversion (0.75 unsplit,
+  0.15 split), capped at the 5090 wait above the 0.72 ms floor. Low case 13 GB/s, which also
+  covers a card that trains at Gen4.
+- **Cold overhead:** 0.02 ms per round, doubled for split rounds.
+- **High case:** responses 60% bandwidth-bound, conversion 0.9, and a 0.31 ms floor (F2: production
+  C1 and C2 waits sit below the bench floor of 15 µs × 48). S6 measures the floor per class.
 
-Step 2 adds, for the classes it enables (C2, C3; §10):
+### 9.2 Decode, percent of round time against today
 
-- **Split gain:** half of the halvable Op time (`R9700 busy − 31 µs × 48`; the 31 µs fixed part
-  per layer does not halve) × 0.4/0.65/0.8 for imperfect balance, capped at the remaining wait above
-  the floor less a residual of 0.4/0.2/0 ms.
-- **Bytes on the 5090:** extra rows for tokens that touch both helpers, 0.8/0.7/0.6 × helper
-  tokens × (5,120 B at 48 GB/s + 5,200 B at 50 GB/s). Measured routes per helper token are 2.6–3.5,
-  so the factor is about 1.6–1.8, not 1.9.
-- **Link penalty:** layout C, the extra 0.7 × link MB on the shared uplink × 0.75/0.5/0.25; layout M
-  at Gen5, half of the cold helper's slower transfer × 0.9/0.75/0.4; layout M at Gen4, none (two
-  separate links of equal rate).
+Mid (low to high); positive is faster.
 
-### 9.2 Decode results
-
-Percent of round time against today (one helper on the chipset, 5090 Gen5 x16). Mid (low to high).
-
-| Class | C step 1 | C steps 1+2 | M Gen4 step 1 | M Gen4 1+2 | M Gen5 step 1 | M Gen5 1+2 |
-|---|---|---|---|---|---|---|
-| C1 K5 | +0.7 (−0.1 to +0.9) | = step 1 | +0.8 (0.0 to +0.9) | = step 1 | +0.8 (0.0 to +0.9) | = step 1 |
-| C2 K5 | +1.2 (+0.2 to +1.4) | +1.8 (−1.9 to +4.5) | +1.3 (+0.4 to +1.4) | +3.5 (+1.0 to +5.2) | +3.0 (+1.7 to +3.5) | +2.9 (+0.5 to +4.9) |
-| C3 K5 | +1.3 (+0.3 to +1.5) | +8.3 (+2.3 to +10.9) | +1.4 (+0.5 to +1.5) | +10.5 (+6.1 to +11.8) | +3.6 (+2.2 to +4.1) | +9.7 (+6.9 to +11.4) |
-| C4 K3 | +1.3 (−0.4 to +1.5) | = step 1 | +1.4 (−0.2 to +1.5) | = step 1 | +2.1 (+0.5 to +2.3) | = step 1 |
-| C8 K3 split | +2.4 (+0.8 to +2.7) | = step 1 | +2.5 (+0.9 to +2.7) | = step 1 | +3.1 (+0.9 to +3.9) | = step 1 |
-| C12 K2 split | +0.1 (−0.4 to +0.4) | = step 1 | +0.2 (−0.2 to +0.4) | = step 1 | +0.8 (−0.2 to +1.4) | = step 1 |
-| **Traffic-weighted** | **+1.0** (+0.1 to +1.2) | **+1.3** (−0.1 to +2.0) | **+1.1** (+0.2 to +1.2) | **+1.7** (+0.4 to +2.1) | **+1.5** (+0.4 to +1.8) | **+1.7** (+0.5 to +2.3) |
+| Class | A: one helper, chipset card | B: one helper, card 2 on x8 | C: two helpers, step 1 |
+|---|---|---|---|
+| C1 K5 | −1.0 (−1.3 to −0.5) | −1.0 (−1.3 to +1.2) | **+0.5** (−0.4 to +2.5) |
+| C2 K5 | −1.6 (−2.1 to −0.9) | +1.0 (−0.7 to +2.2) | **+3.4** (+1.1 to +4.2) |
+| C3 K5 | −1.9 (−2.3 to −1.0) | +1.5 (−0.6 to +3.1) | **+4.1** (+1.4 to +5.2) |
+| C4 K3 | −1.9 (−2.4 to −1.0) | −1.1 (−1.6 to +2.6) | **+1.4** (+0.3 to +4.7) |
+| C8 K3 split | −3.0 (−3.8 to −1.6) | −2.1 (−3.8 to +0.3) | **+2.5** (−0.3 to +4.0) |
+| C12 K2 split | −1.3 (−1.6 to −0.7) | −0.3 (−1.6 to +1.2) | **+0.2** (−1.5 to +1.7) |
+| **Traffic-weighted** | **−1.4** (−1.8 to −0.8) | **−0.8** (−1.5 to +1.4) | **+1.2** (−0.1 to +3.1) |
 
 Weights: C1 62% → C1 K5; C2–C4 22% at 56/17/27 → C2/C3/C4; C5–C10 12% → C8 K3; C11–C12 4% →
 C12 K2.
 
-- Step 2's map is per shape class and enables a class only after a measured win (R4), so a class
-  whose step-2 value is negative (C2 low in layout C; C2 mid in layout M at Gen5) keeps step 1.
-  The weighted step-2 rows above do not take that selection, so their low ends are conservative.
-- C4 K3 sits 0.11 ms above the floor, so step 2 does nothing there. If the adaptive table returns
-  C4 to K5 once rounds get cheaper (C4 K5 waits 2.96 ms), C4 joins C3's regime; that is excluded.
-- The C12 tail term varies between sessions (4.83 misses per round on 11-27, 2.18 on 11-27b); the
-  table uses 27b throughout.
-- **Moving R9700 #1 alone to the M.2 riser** (S0a, no code) is the hot-link term by itself:
-  about +0.4% weighted at Gen5 (C2 +1.7%, C3 +2.2%, C4 +0.8%, C8 +0.6%, C12 +0.6%), and 0 at Gen4.
-- **Excluded:** K-table retuning and side-table changes.
-- **Falsifiers (S6).** Step 1: C8 K3 does not improve by at least 1%, or C1 regresses by more than
-  0.3%. Step 2 (R4): C3 does not improve by at least 3% over step 1.
+- **Same-host comparison.** C against B: +1.5 (C1), +2.4 (C2), +2.6 (C3), +2.5 (C4), +4.6 (C8),
+  +0.5 (C12), **+2.0 weighted**; C against A: +2.7 weighted.
+- C8 stands in for C5–C10. Weighted by time over C5–C9 the band's figures are about −2.4% (A) and
+  +1.5% (C), which moves the totals to about −1.35% (A) and +1.1% (C).
+- **If the 5090 trains at Gen4 x8** (13.4 GB/s), mode A becomes −4.7% weighted (C8 −9.9%): the S0
+  stop rule.
+- Not modelled, all small and positive: the hot helper leaves the chipset uplink, so its packets no
+  longer meet n-gram SSD reads, and its round trip should fall on a CPU port.
 
-### 9.3 Prefill
+### 9.3 Prefill, 16K–64K, against today (8.2–8.6K tok/s)
 
-The hot round trip per layer and 4K sub-chunk includes the 5090's own legs (about 10.8 MB D2H and
-21 MB H2D, about 0.6 ms at x16), the helper link legs and the R9700 grouped Op (124 ms per 4K, about
-2.6 ms per layer). The last sub-chunk of each 16K super-chunk exposes its full round trip in every
-layer (17.5% of a 16K prefill today).
+A 16K super-chunk takes about 2,000 ms. Its last sub-chunk exposes the helper round trip in every
+layer (48 × 7.3 ms = 350 ms). The 5090's own prefill copies are 1.526 GB per 4K sub-chunk on the
+compute stream, in every sub-chunk: 115 ms per 16K today, 230 ms at x8 (F1).
 
-| Layout | Hot round trip (ms per layer and 4K) | Cold effect | Prefill 16K–64K, free flex |
-|---|---|---|---|
-| Today | 0.6 + 1.6 in + 2.6 + 3.1 out ≈ 7.6–7.9 | — | 8.2–8.6K tok/s |
-| C | unchanged | 2–10% of rows on the shared uplink: +0.1–0.5 ms | −0.3 to −1.2% |
-| M at Gen4 | unchanged | separate link, cold round trip under 1 ms | 0% |
-| M at Gen5 | 0.6 + 0.8 + 2.6 + 1.6 ≈ 5.6 | separate link | +5–6% |
+| Mode | Change | Prefill |
+|---|---|---|
+| A | +115 ms of 5090 copies | about −5%; up to about −15% more at high KV fill (tail reads at half the rate; unmeasured bound) |
+| B | exposed round trip 7.3 → 3.8 ms per layer (−168 ms), copies +115 ms | about +2 to +3% (0 to +5) |
+| C | as B; cold rows on the chipset link beside it | about +2% (0 to +5) at low fill; up to about +20% at high fill (unmeasured bound) |
+| C with the 5090 copies off the compute stream (P1, optional) | up to 170 ms per 16K recovered | up to about +10% (bound, unmeasured) |
 
-- **High KV fill.** Today the 5090 reads non-resident tail records through mapped memory in every
-  sub-chunk, up to about 53 records per layer (about 2.2 ms per layer per 4K at 48 GB/s). Step 1
-  removes them in every layout; the cold helper serves those routes on device-counted packets. The
-  bound is about 20%, unmeasured.
 - **Cold round trip.** At 10% rows (about 410 rows): 1.1 MB in at about 6 GB/s (0.18 ms), the grouped
-  Op on about 500 assignments (under 0.2 ms including launch), 2.1 MB out (0.31 ms), and a 0.04 ms
-  5090 read: well under 1 ms, never the later partial.
+  Op on about 500 assignments (under 0.2 ms including launch), 2.1 MB out (0.31 ms), and a 0.08 ms
+  5090 read at x8: well under the hot round trip.
 
-## 10. Step 2: replicas and a per-class decode map (conditional on G2)
+### 9.4 KV effects (no KV on a helper)
 
-- **Placement.** The cold helper's spare VRAM holds **replicas**: clean copies of hot records in
-  bank order while budget remains, about 1,108 NVFP4 + 12,575 F3 ≈ 13,700 records (28.2 GB). No
-  free-slot reservation beyond `K_c`: a durable move into the cold bank takes a replica's slot after
-  dropping it at a settled boundary.
-- **Decode map, per shape class.** For each layer, replicated records go to the helper with the lower
-  accumulated `count × cost_h`, in descending count (weighted LPT); cost 1 for hot and
-  `cost_ratio_cold` for cold (a `ProgramOptions` parameter with a parity-tool flag, default from
-  the S0b link rates: 1.15 for M at Gen5, 1.0 for C and M at Gen4). A startup-fixed per-class table
-  chooses `hot-only` (step 1 execution) or `balanced` (the map) per class; R4 enables `balanced`
-  only where its A/B wins. The partition reads the class's executor bitset, chosen at graph capture.
-- **Prefill map.** Replicated routes go to the hot helper; the cold helper's prefill stays its
-  durable records.
-- **Wire.** Per-helper request copies, unchanged from step 1. The cold helper's packets grow, and its
-  import stays on the mapped route (step-2 classes are C2–C4, T ≤ 24). A shared request region is
-  not planned. Reconsidering it needs a measured A/B and its preconditions: one CTA that writes the
-  union rows and both planes before both releases; one guard word with one seal per reader, the
-  publisher writing nothing and recording Cancelled on both failure lines if either reader sealed;
-  the region owned by the helper set; an index list loaded in the import's first poll.
-- **Invariants (device-checked).**
-  - executor bit = cold ⇒ the cold bank entry of that record is a valid replica or durable copy;
-  - a replica ⇒ its durable copy is on the hot bank.
-- **Adaptive edges.**
-  - Replica add: hot → staging (non-durable slack slot) → cold replica slot; its commit writes the
-    cold bank-table entry and then, if the map changes, the executor bit.
-  - Replica drop: clear the executor bit (to hot) and the cold entry in one commit; free the slot
-    after the next cold join.
-  - **Every commit that moves a replicated record's durable copy** does, in the same commit, one of
-    two things: hot → cold converts the replica into the cold durable copy (no copy; frees the hot
-    slot); any other move (hot → P, hot → RAM staging) drops the replica and clears the executor bit,
-    freeing the cold slot after the next cold join.
-  - The commit Op's device checks (§17.3, N1/N5) extend to the executor bitsets and the cold bank
-    entry. Replica churn draws on the cold link's copy budget (§7). The map is recomputed per epoch
-    and applied only when it moves a layer's predicted maximum helper load by more than 10%.
-- **AGENTS.md** additions as in §3.3.
+- **Idle lanes stay in VRAM longer.** Today idle-lane eviction to RAM starts once KV in use passes
+  about 312K tokens (flex demand 31 extents for the 2,532 tail records plus 13 of headroom, of 64).
+  With the tail on the cold card, flex demand is zero and eviction starts at about 796K tokens. In
+  the 11-27b session the pool was above 312K tokens 56% of the time and above 796K 19% of the time
+  (6,186 evictions, 1,224 restores).
+- **KV growth gets cheaper.** Each extra 100K tokens takes about 680 F3 records out of P; with two
+  helpers they move to a bank rather than the host tail. The two banks hold 66.5 GB against
+  50.3 GB of records, so KV can grow to about 1.9M tokens before P is empty. This is a capacity
+  setting, not a feature: nothing is built for it.
+
+## 10. Step 2: dropped
+
+Replicas of hot records on the cold helper and a per-class decode map are not planned. On this
+layout the x8 hot link leaves C2 about 0.2 ms above the floor and C3 about 1.3 ms; replicas would
+recover about 0.9 ms at C3, +0.2 points weighted (high case +0.7). Each step-2 byte costs the 5090
+37 µs per MB, the cold replica sits on a link four times slower, and the former gate G2 (+0.3 points)
+could not pass on C3 alone (F3). The cheaper lever for the same classes is the K table (S7).
+
+Reopen only if step-1 serving telemetry shows C3, or a returned C4 K5 class, carrying more than
+about 8% of decode time with more than 1.5 ms of wait above the measured floor. The constraints a
+shared request region would have to meet stay recorded: one CTA that writes the union rows and both
+planes before both releases; one guard word with one seal per reader; the region owned by the
+helper set; an index list loaded in the import's first poll. The replica invariants (H4) would be:
+executor bit = cold ⇒ the cold bank entry is a valid copy; a replica ⇒ its durable copy is on the hot
+bank; every commit that moves a replicated record converts or drops the replica.
 
 ## 11. Stages and gates
 
@@ -663,61 +649,59 @@ Until card 2 is installed only the existing R9700 lock applies; the lock for car
 
 | Stage | Deliverable | Gate | Needs |
 |---|---|---|---|
-| **S0a** Riser probe (layout M only; user and agent; no code) | Move R9700 #1 to `00:01.2` through the riser; relocate the NM790 and record its filesystems. Record the trained link under a copy loop (`lspci -vv` LnkSta), 120 s of 1 GiB copy stress with PCIe advanced error reporting and replay counters, pinned H2D/D2H and mapped-read RTT; KV-tier restore and model-load read before and after the move. One-helper Engine real suite on the new slot; one serving block against the chipset baseline. | Gen5 x4 → layout M at Gen5; Gen4 x4 → layout M at Gen4; errors or no fit → card back on the chipset, layout C. | riser |
-| **S0b** Card 2 bring-up | Install. Record each card's path (§3.2), trained links under load, error counters under 120 s of concurrent copies, per-card and concurrent copy rates (layout C shows the sharing), `rocminfo` UUIDs, `hipDeviceCanAccessPeer`. The 5090 still trains at Gen5 x16. | Links as expected; zero errors; numbers recorded here. | card 2 |
-| **S1** Options, roles, placement (CPU). **Ready to implement.** | Repeated flag, Engine vector, `--expert-helper-roles`, validation; role rule over sysfs, resolved before helper construction; generalized `plan_expert_helper` (hot bank order of §4.2, fixed test-mode budget); side token `owner`. | Role tests over fake sysfs trees copied from this host (chipset chain above, M.2 chain, both on the chipset, idle-downtrained current speeds, missing file, `ordered` contradiction, tie → first address). Placement oracle: exact masks and bytes per tier and codec at 1M/8 lanes, maximum KV and the 14 GB test-mode budget at 64K; hot bank equal to the one-helper H at the same P; T = ∅; empty-cold failure at 64K with the largest-P and smallest-KV figures; one helper byte-identical in `static` and `adaptive`. Parser tests (valid, duplicate, three addresses, malformed, `ordered` with one address, OFF build). Fast units, clang-tidy. | — |
-| **S2** Helper set core. **Ready to implement.** | `ExpertHelperSet` with two helpers: role-carrying construction, sequential construction with foreign-use attribution, shared registrations made before placement and charged to both reserves, alias checks, per-helper mirror staging, `ExpertMovementCudaHip` over the set, declaration order and failed-join retention of storage and backing memory (§8.1, §8.3); coordination rules (§5.3). Two-instance test mode (parity tool and tests only): 14 GB fixed bank budget per instance; qualification-only holds on one instance (held import, delayed publish, held response, in the style of `BulkCopyFault::Hold`). | Two-instance startup passes placement accounting at 64K (both banks allocated, no reserve or free-VRAM-growth throw); mailbox suite and word-atomicity fuzz per instance; nonce exchange both; held cold instance: response after the hot helper's next layer, cold-only deadline expiry, cold import that sees cancellation mid-wait, cold launch failure after graph A; hot seal mid-copy at 48 or more columns; cold import leader failure mid-wait (the copy CTAs exit on the leader's count-0 flag); each poisons the round and drains both; abandoned mirror readback on one helper beside a readback on the other; teardown and retention; one-helper `lanes-check` bit identity against a base binary. Never racecheck cross-device tests. | — |
-| **S3** Ops. **Ready to implement.** | Partition with owner bitset and per-helper VRAM panels; per-helper-CTA publish and acquire; two-partial decode join; `ExpertImportRoute` in both views; cold `Mapped` import at every width with one polling leader; wire v5 counted prefill header; cold device-counted prefill (compaction, import, grouped Op with device count, mapped response, core counted landing, three-input prefill join). | Exact oracles for the two-partial decode join and the three-input prefill join in the documented order (including absent partials and −0, an empty hot layer and an empty cold layer); cold import flag on every exit path and grid ≤ 25 CTAs; FP64 oracles for per-helper restrictions at T = 1, 4, 20, 48, 72, 96 and prefill 49–4,096 rows, all-local, all-hot, all-cold and mixed; byte-exact cold import against the published rows, beside x4 copy loops; compaction exactness; one-helper dispatch bit identity; memcheck and racecheck of the CUDA Ops. **Round-trip check:** the cold prefill round trip at 4K with 2% and 10% rows is shorter than the hot round trip measured beside it, else stop (§6 fallback); two-instance numbers include compute sharing, so hot inflation on a shared uplink is measured in S6. Prefill cold row share measured from the route census. | — |
+| **S0 prerequisite** x16 baseline (orchestrator, before the split) | Fixed-work `lanes-time` cells at x16 (C1 K5, C3 K5, C4 K3, C8 K3, C12 K2; 1M KV; adaptive residency) and one 16K and one 64K prefill, in `out/sol/dual-helper/x16-baseline/`. | Recorded before the slot is split; it is the only chance (F4). | today's host |
+| **S0** Split and link gate (user and agent) | Bifurcate the slot; install card 2. Re-read every PCI address (`lspci`, sysfs) and both ROCm UUIDs (`rocminfo`); update the serve launcher and compose file. Record each card's trained link under a copy loop (`lspci -vv` LnkSta), 120 s of concurrent 1 GiB copies on both x8 halves and on the chipset card with NVML replay and PCIe advanced error reporting counters, per-card pinned H2D/D2H and mapped-read rates, `hipDeviceCanAccessPeer`. Repeat the x16 baseline cells in mode A; record CUDA-only C8 and a KV-tier restore (M10). | The 5090 and card 2 both train at Gen5 x8 under load, card 1 at Gen4 x4; zero replay and error counts. **Stop rule:** if either x8 half trains at Gen4, stop and decide with the user (Gen4 x8 on the 5090 costs about 4.7% weighted in mode A). | card 2 |
+| **S0b** One helper on card 2 (mode B, no code) | Serve with `--expert-helper-pci` set to card 2's address and its ROCm UUID. One-helper Engine real suite on card 2. Repeat the x16 baseline cells in mode B. | Engine suite passes; mode B becomes the serving configuration and the S6 baseline. | card 2 |
+| **S1** Options, roles, placement (CPU). **Done** (ef644f163). | Repeated flag, Engine vector, `--expert-helper-roles`, validation; role rule over sysfs, resolved before helper construction; `plan_expert_helper_pair`; side token `owner`; Program refuses two helpers after resolving roles. | Role tests over fake sysfs trees: this host's chipset chain, the bifurcated layout (the 5090 and R9700 #2 on two Gen5 x8 root ports, R9700 #1 on the chipset: 2,560 against 640), both cards on the chipset, idle-downtrained current speeds, missing and unparsable files, `ordered` contradiction, tie → first address. Placement oracle at 1M/8 lanes, maximum KV and the 14 GB test-mode budget at 64K; hot bank equal to the one-helper H; T = ∅; empty-cold refusal with the P bound; overflow error. Parser and preflight tests. CPU tests, clang-tidy. | — |
+| **S2** Helper set core. **Ready to implement.** | `ExpertHelperSet` with two helpers: role-carrying construction, sequential construction with foreign-use attribution, shared registrations made before placement and charged to both reserves, alias checks, per-helper mirror staging, `ExpertMovementCudaHip` over the set, declaration order and failed-join retention of storage and backing memory (§8.1, §8.3); coordination rules (§5.3); the 5090's trained link in the startup line. Two-instance test mode (parity tool and tests only): 14 GB fixed bank budget per instance; qualification-only holds on one instance (held import, delayed publish, held response, in the style of `BulkCopyFault::Hold`). | Two-instance startup passes placement accounting at 64K (both banks allocated, no reserve or free-VRAM-growth throw); mailbox suite and word-atomicity fuzz per instance; nonce exchange both; held cold instance: response after the hot helper's next layer, cold-only deadline expiry, cold import that sees cancellation mid-wait, cold launch failure after graph A; hot seal mid-copy at 48 or more columns; cold import leader failure mid-wait (the copy CTAs exit on the leader's count-0 flag); each poisons the round and drains both; abandoned mirror readback on one helper beside a readback on the other; teardown and retention; one-helper `lanes-check` bit identity against a base binary. Never racecheck cross-device tests. | — |
+| **S3** Ops. **Ready to implement.** | Partition with owner bitset and per-helper VRAM panels; per-helper-CTA publish and acquire; two-partial decode join; `ExpertImportRoute` in both views; cold `Mapped` import at every width with one polling leader; wire v5 counted prefill header; cold device-counted prefill (compaction, import, grouped Op with device count, mapped response, core counted landing, three-input prefill join). | Exact oracles for the two-partial decode join and the three-input prefill join in the documented order (including absent partials and −0, an empty hot layer and an empty cold layer); cold import flag on every exit path and grid ≤ 25 CTAs; FP64 oracles for per-helper restrictions at T = 1, 4, 20, 48, 72, 96 and prefill 49–4,096 rows, all-local, all-hot, all-cold and mixed; byte-exact cold import against the published rows, beside x4 copy loops; compaction exactness; one-helper dispatch bit identity; memcheck and racecheck of the CUDA Ops. **Round-trip check:** the cold prefill round trip at 4K with 2% and 10% rows is shorter than the hot round trip measured beside it, else stop (§6 fallback). Prefill cold row share measured from the route census. | — |
 | **S4** Forward and scheduler. **Ready to implement.** | Decode, verify, split and prefill rounds with two helpers; begin, finish and cancel; graph seams; memory report. | On two instances: graph/eager exactness; `pipeline-check`; teacher-forced decode panel (two helpers, one helper and CUDA-only against the study reference, within the route floor, criterion of §5.2 frozen before the run); prefill-mode panel; state and tier exactness; Engine real suite `--with-helper` with two instances; short needle suite; one-helper fixed-work overhead check (C1 K5, C8 K3; within ±0.3%). | — |
-| **S5** Mirrors and adaptive residency | Mirror domain over both banks, staging per helper; `Owner` side; directory locations hot and cold; hot ↔ cold exchange with host-mediated cross-device sequencing; owner-bitset device check; per-link copy budget (two helpers only) with the shared flag. | Simulated-device executor tests; CPU replay of `movement_replay.py` with two helpers; on two instances, the RM correctness plan (§17.6) extended to hot ↔ cold, with an injected owner/bank-table mismatch; `adaptive` with one helper unchanged. | — |
-| **S6** Real two-card qualification | Hardware-only gates: portable registration across devices, visibility and the startup error, roles on the real topology, nonce exchange, mailbox fuzz beside copy loops on both links, Engine suite, needle battery 8K–260K. Per-device registration cost. Then serve step 1 against one helper (the hot card alone) on the same layout, alternating blocks, with `round-timing`, per-link copy time, uplink busy time with the cold helper idle, hot prefill round-trip inflation, and route-profile telemetry. | Correctness gates pass. Speed against the §9.2 step-1 falsifier. | card 2 |
-| **S7** Close step 1 | Two-helper DFlash rows from the speculation log if they differ; remove the two-instance test mode (question 4); move stable content into the active documents and AGENTS.md; cut this plan to step 2. | Paired serving A/B for any retune; doc review and `git diff --check`. | card 2 |
-| **G2** Step-2 decision | From S6 telemetry, the §9.1 step-2 model with measured C2–C4 wait above the floor and measured link rates. | Proceed only if it predicts at least +0.3 points weighted (at today's shares, roughly C3 wait above the floor of at least 1.0 ms after step 1). Otherwise stop and delete this plan. | — |
-| **R1** Replicas and maps (CPU) | Replica placement, per-class maps and table, invariants. | Placement oracle with replicas; map determinism; one-helper and step-1 identity with all classes `hot-only`. | — |
-| **R2** Ops and forward | Executor-bitset partition, map selection at capture, prefill map. | Restriction oracles with replicated routes on either side; graph/eager exactness; step-1 identity under `hot-only`. | — |
-| **R3** Adaptive replicas | Replica add and drop, conversion on hot → cold, drop on other moves, device checks, budget and hysteresis. | CPU replay and two-instance RM plan with every replica transition, including P ↔ hot promotion and demotion with a stale bit injected. | — |
-| **R4** Qualify and enable | Per-class serving A/B (`balanced` against `hot-only`) for C2 and C3; `cost_ratio_cold` from per-helper round timing; split-rule thresholds only if a class changes. | Enable a class only on a win; §9.2 step-2 falsifier. | card 2 |
+| **S5** Mirrors and adaptive residency | Mirror domain over both banks, staging per helper; `Owner` side; directory locations hot and cold; hot ↔ cold exchange with host-mediated cross-device sequencing; owner-bitset device check; per-link copy budget as time (two helpers only). | Simulated-device executor tests; CPU replay of `movement_replay.py` with two helpers; on two instances, the RM correctness plan (§17.6) extended to hot ↔ cold, with an injected owner/bank-table mismatch; `adaptive` with one helper unchanged. | — |
+| **S6** Real two-card qualification | Hardware-only gates: portable registration across devices, visibility and the startup error, roles on the real topology, nonce exchange, mailbox fuzz beside copy loops on both links, Engine suite, needle battery 8K–260K, per-device registration cost. Then serve step 1 against mode B (one helper on card 2) on the same host, alternating blocks, with `round-timing`, per-link copy time, uplink busy time with the cold helper idle, hot prefill round-trip inflation, cold overhead at C9–C12 (F11) and route-profile telemetry; repeat the x16 baseline cells in mode C. | Correctness gates pass. **Same-host falsifier (F10):** against mode B, C1 improves by at least 0.7% (predicted +1.5%) and C8 by at least 2% (predicted +4.6%). **Measured poll floor (F2):** report the per-class minimum 5090 wait and restate §9 with it. | card 2 |
+| **S7** Retune and close | Retunes measured on the x16 or chipset links (F8): DFlash K rows with a helper by a short fixed-arm sweep at C3 and C4 (then the rest from the speculation log), the `Split48` DMA threshold of the hot import, the split-round rule; copy budgets per link at the measured rates (F9). Remove the two-instance test mode (question 4); move stable content into the active documents and AGENTS.md; delete this plan. | Each retune is a paired fixed-work or serving A/B within the time budget. Doc review and `git diff --check`. | card 2 |
+| **P1** (optional, prefill only) 5090 prefill copies off the compute stream | Issue `expert_mailbox_cuda_prefill_publish`/`_acquire` copies and kernels on a transfer stream joined by event, so they overlap the next sub-chunk (F1). | Measured first: 16K and 64K prefill A/B; decode unchanged. | card 2 |
 
-- **Testing before card 2.** S1–S5 complete on the current host. S1–S4 are specified to implement
-  as written. The two-instance mode uses a fixed 14 GB bank budget per instance (§8.3) and shapes
-  whose complement fits both: the 64K shape (complement 26.1 GB: hot 14 GB, cold 12.1 GB) or an
-  explicit fixed P budget. It never exercises a host tail with two helpers,
-  which the product cannot reach; step 3 of §4.2 still fails startup on overflow. Roles use
-  `ordered` in this mode, since both instances report the same path.
-- **Not testable before card 2:** portable registration for two devices; true link asymmetry and
-  uplink sharing; concurrent upload rates; power and thermals.
+- **Testing before card 2.** S2–S5 complete on the current host. The two-instance mode uses a fixed
+  14 GB bank budget per instance (§8.3) and shapes whose complement fits both: the 64K shape
+  (complement 26.1 GB: hot 14 GB, cold 12.1 GB) or an explicit fixed P budget. It never exercises a
+  host tail with two helpers, which the product cannot reach; §4.2 step 3 still fails startup on
+  overflow. Roles use `ordered` in this mode, since both instances report the same path.
+- **Not testable before card 2:** portable registration for two devices; the x8 links and the
+  shared chipset uplink; concurrent upload rates; power and thermals.
 
 ## 12. Risks and open questions
 
 Risks:
 
-- **The decode gain is about +1–1.7% weighted.** C1 is 5090-bound (busy 10.1 of 10.8 ms); a second
-  card adds only tail removal there. The investment also pays in prefill at high KV fill, in about
-  5 GB of pinned host RAM, and in removing the KV-size/tail trade-off.
-- **Riser signal integrity** (layout M): Gen5 through an M.2 riser may train at Gen4 or log errors
-  (S0a stop rule). Gen4 still works, with no prefill link gain.
-- **Uplink sharing** (layout C): bulk adaptive copies and the cold packets share the uplink with the
-  hot helper and the SN850X; the copy budget and S6 telemetry bound it.
-- **NM790 relocation** (layout M): its traffic joins the chipset uplink.
+- **The decode gain is about +1.2% weighted against today**, and about +2.0 points against mode B
+  on the same host. C1 is 5090-bound (busy 10.1 of 10.8 ms); a second card adds only tail removal
+  there. The investment also pays in prefill at high KV fill, in about 5 GB of pinned host RAM,
+  and in later idle-lane eviction.
+- **The halved 5090 link** costs every mode: CUDA-only decode 1.2–1.7× slower per round at C2–C12,
+  one-helper mode about −0.8 to −1.4% weighted, prefill copies twice as long (M10, F1, F7).
+- **Bifurcation signal integrity.** Either x8 half may train at Gen4 or log errors (S0 stop rule).
+- **Uplink sharing.** The cold helper's packets and copies share the chipset uplink with the
+  SN850X; the copy budget and S6 telemetry bound it.
 - **Two HIP devices in one CUDA process.** Portable registration of CUDA-pinned memory on two devices,
   two MES queues, and an amdgpu reset on one card (seen on 11-19 after a cross-device racecheck) may
   wedge both cards. Recovery needs root or a reboot.
 - **Cold prefill rate.** The device-counted route's mapped rates at prefill sizes are unmeasured
-  (S3 rate check).
+  (S3 round-trip check).
 - **Placement-dependent numerics grow.** A token's output depends on which of two helpers serves its
   routes; the class is today's, with one more BF16 export rounding.
+- **Stale tables.** The DFlash K rows, split rule, `Split48` threshold and one-helper tail weight were
+  tuned at x16 (F8); S7 retunes them.
 
 Questions:
 
-1. Layout M or layout C? If M, run S0a first with the card already owned.
+1. Closed: the layout is fixed by the user (§2).
 2. Lock protocol: does one R9700 lock cover both cards, or does card #2 get its own lock? Serving
    needs both cards exclusively.
-3. Use the cold helper's 28 GB of spare VRAM for a larger KV instead of step 2? A larger KV shrinks P,
-   which moves work onto the helpers.
+3. Closed: no KV on a helper (§9.4, F-review §3).
 4. Keep the two-instance test mode after S6, for regression runs while one card is busy, or remove
    it as planned?
 5. Accept two BF16 export roundings (per-partial envelope of §5.2), judged by the route-floor panel?
-6. Derive two-helper DFlash rows from serving telemetry (planned) or fund a fixed-arm sweep?
+6. Closed by S7: K rows at C3 and C4 by a short fixed-arm sweep, the rest from serving telemetry.
 7. Is R9700 #2 also meant for AMD-port work between serving sessions? If so, a serving start must
    take both cards.
 
@@ -732,7 +716,7 @@ Correctness review (`out/sol/dual-helper/review-correctness.md`):
 | H1 | Union rows published by another CTA | Shared region dropped. Each CTA writes and releases only its own helper's slot (§5.2). Preconditions for any future shared region recorded (§10). |
 | H2 | Writer guard and seal miss the second reader | Per-helper request copies; each slot's guard and seal are today's. The cold helper never uses prequeued DMA (§5.1). |
 | H3 | Shared range registration, ownership, failed-join retention | `ExpertHelperSet` owns the read-slot and RAM-slack registrations (one process-wide registration each, taken over from `ExpertMovementCudaHip`), verifies aliases per device, charges each registration to both reserves, and is destroyed after both helpers; mirror staging stays per helper; any failed join or drain retains all storage and backing memory (§4.3, §8.1). |
-| H4 | Replica bit and slot go stale under movement | Step 2 only. Two device-checked invariants; every durable move of a replicated record converts (hot → cold) or drops the replica in the same commit; R3 tests every transition (§10). |
+| H4 | Replica bit and slot go stale under movement | Step 2 is dropped (§10); its invariants stay recorded there for a reopening. Step 1's analogue is the owner-bitset check (N7). |
 | M1 | F ↔ S move serves a hot record from mapped RAM | Hot ↔ cold exchange stages the promoted record while it stays durable; only the demoted record passes through RAM (§7). |
 | M2 | Ungated copies on x4 slow the slow helper | Per-link budget: one in flight, only after an idle boundary, bytes per epoch, one budget for a shared uplink; per-epoch copy time reported (§7). Replica churn draws on it (§10). |
 | M3 | Free-slot reservation oversized; replica count | No bank free slots; `K_c` slack only; replicas about 13,700 (28.2 GB); one-helper layout untouched (§4.2, §10). |
@@ -742,7 +726,7 @@ Correctness review (`out/sol/dual-helper/review-correctness.md`):
 | M7 | Mixed logs; routes per token; missing 5090 prefill legs | One log per class; 2.6–3.5 routes per token (factor 1.6–1.8); 5090 legs in every prefill round trip (§9). |
 | M8 | Envelope per partial; exact join oracle | Bound 2^-9 · (\|h_hot\| + \|h_cold\|) plus final rounding, frozen before S4; join checked exactly (§5.2, S3). |
 | M9 | Cross-helper begin, finish, watchdog | Partial begin cancels and drains; a join fault aborts the other mailbox first; watchdog disarms after all words of both; tested in S2 (§5.3). |
-| M10 | Bifurcation regresses the default path | Does not apply: the 5090 keeps Gen5 x16. The remaining analogue, the NM790 relocation in layout M, is measured in S0a (§2). |
+| M10 | Bifurcation regresses the default path | Applies: the user fixed the bifurcated layout. Outputs stay unchanged; CUDA-only decode is 1.03–1.72× slower per round (measured Gen4 x16 against Gen5 x16 table), one-helper mode about −0.8 to −1.4% weighted; S0 records CUDA-only C8 and a tier restore on the split host (§2, §12). |
 | L1 | One-helper identity needs explicit gates | Listed in §3.4; S1 identity covers `static` and `adaptive`. |
 | L2 | Prefill request set must be static | A helper gets a layer's request exactly when it holds a record there in the round's snapshot; `begin_prefill(0)` otherwise (§6). |
 | L3 | P loss count; lock statement contradiction | Cold prefill uses one 21 MB counted landing, so P loses about 35 F3 records (S1 reports the count); §11 no longer asserts the lock answer (§4.1, §11). |
@@ -754,21 +738,21 @@ Alternatives review (`out/sol/dual-helper/review-alternatives.md`):
 
 | Item | Resolution |
 |---|---|
-| Do not bifurcate the 5090 slot | Adopted (§1, §2). |
-| Second card on the CPU M.2 port or the chipset | Both supported as layouts M and C, including the shared uplink (§2, §3.2). |
-| Test the riser first with R9700 #1 | Adopted as S0a (about +0.4% decode and +5–6% prefill at Gen5 by itself, §9.2). |
-| Two steps: durable copies first, replicas only if C2–C4 wait remains | Adopted: step 1, gate G2, step 2 (§10, §11). |
+| Do not bifurcate the 5090 slot | Superseded: the user fixed the bifurcated layout (§2); its costs are in §2 and §9 (M10). |
+| Second card on the CPU M.2 port or the chipset | Superseded by the fixed layout. The role rule and its tests still cover a chipset-shared pair (§3.2, S1). |
+| Test the riser first with R9700 #1 | Replaced by stage S0b: one helper on card 2 (mode B) as soon as it passes the link gate. |
+| Two steps: durable copies first, replicas only if C2–C4 wait remains | Step 1 only; step 2 dropped on this layout (§10). |
 | No arrangement makes C1 materially faster | Agreed: C1's only gain is tail removal (§9.2, §12). |
-| Leave the card out rather than bifurcate if neither layout works | Adopted (§2). |
+| Leave the card out rather than bifurcate if neither layout works | Superseded by the fixed layout. |
 | x8/x4/x4 with both helpers on CPU lanes | Rejected with bifurcation: same 5090 penalties. |
 | Give the freed 5 GB of pinned RAM to the n-gram tier | Not adopted: the serving configuration keeps the n-gram tier at 4 GiB; the freed RAM stays free. |
 | n-gram tier in helper VRAM; P off the 5090; DFlash drafting on a helper; three-side balance at C1 | Rejected for the reasons given there (gfx1201 gather and contract change on the same uplink; about −15% at C1; no overlap window; C1 already at the balance point). |
-| Layout C prefill about −1 to −3% at low fill | Revised to −0.3 to −1.2%: the cold helper sends only its 2–10% of rows (§9.3). |
+| Layout C prefill about −1 to −3% at low fill | Superseded: one layout; prefill per mode in §9.3. |
 | Correction 1 (role detection) | B1. |
 | Correction 2 (mixed logs) | M7. |
-| Corrections 3 and 4 (CUDA-only and one-helper on a split slot) | Do not apply without bifurcation. |
-| Correction 5 (31 µs fixed part does not halve) | Built into the step-2 split term (§9.1). |
-| Correction 6 (C1 packets latency-bound) | No x8 response cost remains; C1 overhead is the small per-layer SKIP term. |
+| Corrections 3 and 4 (CUDA-only and one-helper on a split slot) | Apply: 1.03–1.72× CUDA-only, mode A −1.4% weighted (§2, §9.2). |
+| Correction 5 (31 µs fixed part does not halve) | Part of the step-2 estimate behind dropping step 2 (§10). |
+| Correction 6 (C1 packets latency-bound) | Applies: C1's x8 request and response cost is taken as about 0.02 ms, not 0.03 (§2). |
 | The 5090-bound slack stage (old S8) | Dropped: the one-helper stage-4a A/B lost 1.8% at C8 with the same kind of shift, and C1 has no convertible work. |
 
 Delta review (`out/sol/dual-helper/review-delta.md`, of 11ed07625):
@@ -801,3 +785,21 @@ Verify pass of the delta review (04c85c5dc):
 |---|---|---|
 | V1 | Prefill join has no rule for a layer without a hot request | Cold map written for every layer (all −1 without a cold request, no counted acquire); hot-absent join form; empty-hot and empty-cold cases in the S3 oracle (§6, §11). |
 | V2 | Cold import VRAM flag needs a handoff on every exit | Leader writes the flag on every exit (count 0 on SKIP, failure, cancellation, deadline); value carries sequence and layer; agent-scope acquire then system acquire fence before payload loads; grid at most 25 CTAs; leader failure mid-wait in S2 (§5.1, §11). |
+
+Bifurcated-layout review (`out/sol/dual-helper/review-fable-bifurcated.md`), ranked changes and
+findings:
+
+| ID | Finding or change | Resolution |
+|---|---|---|
+| Change 1 | Measure the x16 baseline before the split | S0 prerequisite, run by the orchestrator into `out/sol/dual-helper/x16-baseline/` (§11). |
+| Change 2 / F12 | Rewrite the premise and numbers for the one layout; reinstate M10 | §1, §2, §3.2, §8.3, §9 and §12 rewritten; M10 row reinstated. |
+| Change 3 / F5 / F6 | Link gate on both x8 halves with a Gen4 stop rule; re-read addresses and UUIDs; log the 5090's link | S0 gate and stop rule; addresses and UUIDs re-read in S0; 5090 link line at startup (§2, §8.3, S2). The S1 role tests include the bifurcated tree (two Gen5 x8 root ports, 2,560 against 640). |
+| Change 4 | Bring up one helper on card 2 first | S0b, mode B, which is also the S6 baseline (§1 item 9, §11). |
+| Change 5 / F3 | Step 1 only; drop step 2, R1–R4, G2; close question 3 | §10 dropped with a reopen condition; question 3 closed (§9.4, §12). |
+| Change 6 / F2 / F10 | Same-host falsifier and measured poll floor | S6 gates: C1 ≥ +0.7% and C8 ≥ +2% against mode B; per-class minimum 5090 wait reported and §9 restated with it. |
+| Change 7 / F8 / F9 | Retunes; copy budget as time | S7 retunes K rows (fixed-arm sweep at C3, C4), `Split48`, split rule; §7 budget is `link_copy_budget_ms` per link at its measured rate. |
+| Change 8 / F1 | 5090 prefill copies serial on the compute stream | Counted per sub-chunk in §9.3; optional measured-first stage P1 (§6, §11). |
+| F4 | Baseline disappears with the split | As change 1, and the baseline cells are repeated in modes A, B and C (S0, S0b, S6). |
+| F7 | One-helper identity is bit-exact but not speed-neutral | §1 item 2 and §12 state the speed cost; §3.4 identity gates stand. |
+| F11 | Cold lookups exceed the tail misses | Cold traffic is between misses and lookups (2.4–6.1 routes per C1 round, up to about 130 at C9); S6 checks the 0.02 ms overhead at C9–C12. |
+| KV question | KV on an R9700 | No: live KV stays on the 5090 and a helper-VRAM tier never beats the RAM tier; indirect KV effects recorded in §9.4. |
