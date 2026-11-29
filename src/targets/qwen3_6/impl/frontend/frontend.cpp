@@ -433,7 +433,7 @@ std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
 }
 
-void append_delta(PublishedOutput& output, OutputChannel channel, std::string text) {
+void append_delta(runtime::PublishedOutput& output, OutputChannel channel, std::string text) {
     if (text.empty()) { return; }
     if (!output.empty() && output.back().channel == channel) {
         output.back().text += text;
@@ -660,7 +660,7 @@ struct StopMatch {
     std::uint32_t committed_tokens  = 0;
     std::uint64_t byte_cut          = 0;
     std::uint32_t declaration_order = 0;
-    PublishedOutput output;
+    runtime::PublishedOutput output;
 };
 
 bool stop_match_precedes(std::uint32_t committed_tokens, std::uint64_t byte_cut,
@@ -683,7 +683,7 @@ std::size_t stop_hold_size(std::string_view text, OutputChannel channel, const S
 }
 
 void feed_channel(DecoderState& state, OutputChannel channel, std::string_view text,
-                  const StopPolicy& policy, PublishedOutput& emitted,
+                  const StopPolicy& policy, runtime::PublishedOutput& emitted,
                   std::uint32_t committed_tokens, StopMatch* best_match) {
     if (text.empty()) { return; }
     std::size_t string_stops = 0;
@@ -710,7 +710,7 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
             const auto order             = static_cast<std::uint32_t>(declaration);
             if (!stop_match_precedes(committed_tokens, byte_cut, order, *best_match)) { continue; }
 
-            PublishedOutput candidate = emitted;
+            runtime::PublishedOutput candidate = emitted;
             append_delta(candidate, channel, combined.substr(0, found));
             if (stop.include_in_output) { append_delta(candidate, channel, stop.text); }
             *best_match = StopMatch{.found             = true,
@@ -727,15 +727,15 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
     state.decoded_bytes += text.size();
 }
 
-void close_channel(DecoderState& state, OutputChannel channel, PublishedOutput& emitted) {
+void close_channel(DecoderState& state, OutputChannel channel, runtime::PublishedOutput& emitted) {
     std::string& pending = state.stop_pending[channel_index(channel)];
     append_delta(emitted, channel, std::move(pending));
     pending.clear();
 }
 
 void feed_content(DecoderState& state, std::string text, const StopPolicy& policy,
-                  PublishedOutput& emitted, std::uint32_t committed_tokens, StopMatch* best_match,
-                  bool tool_output_enabled) {
+                  runtime::PublishedOutput& emitted, std::uint32_t committed_tokens,
+                  StopMatch* best_match, bool tool_output_enabled) {
     if (state.strip_content_leading) {
         std::size_t begin = 0;
         while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin])) != 0) {
@@ -750,7 +750,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
 }
 
 void feed_decoded_text(DecoderState& state, std::string_view text, const StopPolicy& policy,
-                       PublishedOutput& emitted, std::uint32_t committed_tokens,
+                       runtime::PublishedOutput& emitted, std::uint32_t committed_tokens,
                        StopMatch* best_match, bool tool_output_enabled) {
     if (!state.in_reasoning) {
         feed_content(state, std::string(text), policy, emitted, committed_tokens, best_match,
@@ -783,7 +783,7 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
 }
 
 void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPolicy& policy,
-                      PublishedOutput& emitted, std::uint32_t committed_tokens,
+                      runtime::PublishedOutput& emitted, std::uint32_t committed_tokens,
                       StopMatch* best_match, bool tool_output_enabled) {
     state.utf8_pending.append(bytes);
     const std::string text = consume_generated_utf8(state.utf8_pending);
@@ -795,7 +795,7 @@ void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPol
 // A native close must not complete an unfinished UTF-8 sequence or absorb a
 // textual marker prefix. Both pending fragments remain in the reasoning channel.
 void flush_reasoning_fragments(DecoderState& state, const StopPolicy& policy,
-                               PublishedOutput& emitted, std::uint32_t committed_tokens,
+                               runtime::PublishedOutput& emitted, std::uint32_t committed_tokens,
                                StopMatch* match, bool tool_output_enabled) {
     if (!state.utf8_pending.empty()) {
         state.utf8_pending.clear();
@@ -834,7 +834,7 @@ void charge_reasoning_token(DecoderState& state, std::string_view bytes, bool ca
     }
 }
 
-void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput& emitted,
+void terminalize(DecoderState& state, const StopPolicy& policy, runtime::PublishedOutput& emitted,
                  std::uint32_t committed_tokens, bool tool_output_enabled) {
     if (!state.utf8_pending.empty()) {
         // A token budget can end between byte-level tokens of one code point.
@@ -907,8 +907,9 @@ public:
         std::vector<ToolCall> calls;
         bool selected_tool = false;
 
-        void filter(PublishedOutput& output, const TokenGrammarData& grammar, bool terminal) {
-            PublishedOutput visible;
+        void filter(runtime::PublishedOutput& output, const TokenGrammarData& grammar,
+                    bool terminal) {
+            runtime::PublishedOutput visible;
             for (auto& delta : output) {
                 if (delta.channel == OutputChannel::Reasoning) {
                     append_delta(visible, delta.channel, std::move(delta.text));
@@ -1032,8 +1033,8 @@ public:
     std::uint32_t preview_replay_repairs   = 0;
     std::uint32_t replay_discarded         = 0;
     std::uint32_t replay_repairs           = 0;
-    PublishedOutput replay_held;
-    PublishedOutput preview_output;
+    runtime::PublishedOutput replay_held;
+    runtime::PublishedOutput preview_output;
     // One entry per token of the pending preview; see preview_token_channels().
     std::vector<std::optional<OutputChannel>> preview_channels;
     bool preview_ready = false;
@@ -1071,39 +1072,12 @@ double PreparedPrompt::prepare_seconds() const noexcept {
     return data_ != nullptr ? data_->prepare.seconds : 0.0;
 }
 
+std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
+    if (data_ == nullptr) { return {}; }
+    return data_->token_ids;
+}
+
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
-
-PublishedOutput::PublishedOutput(PublishedOutput&& other) noexcept
-    : values_(std::move(other.values_)), size_(std::exchange(other.size_, 0)) {}
-
-PublishedOutput& PublishedOutput::operator=(PublishedOutput&& other) noexcept {
-    if (this != &other) {
-        values_ = std::move(other.values_);
-        size_   = std::exchange(other.size_, 0);
-    }
-    return *this;
-}
-
-void PublishedOutput::clear() noexcept {
-    for (std::size_t index = 0; index < size_; ++index) { values_[index] = {}; }
-    size_ = 0;
-}
-
-void PublishedOutput::push_back(OutputDelta value) {
-    // Withheld publications can span rounds; adjacent records still belong to one channel.
-    if (size_ != 0 && values_[size_ - 1].channel == value.channel) {
-        auto& previous = values_[size_ - 1];
-        previous.text += value.text;
-        previous.logprobs.insert(previous.logprobs.end(),
-                                 std::make_move_iterator(value.logprobs.begin()),
-                                 std::make_move_iterator(value.logprobs.end()));
-        return;
-    }
-    if (size_ == values_.size()) {
-        throw std::logic_error("output decoder produced more than two channel transitions");
-    }
-    values_[size_++] = std::move(value);
-}
 
 OutputSession::OutputSession() noexcept                           = default;
 OutputSession::~OutputSession()                                   = default;
@@ -1202,7 +1176,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             return complete(0, FinishReason::None, true);
         }
         DecoderState before_state;
-        PublishedOutput before_output;
+        runtime::PublishedOutput before_output;
         if (stop_token && !impl_->policy.publish_stop_token) {
             before_state  = impl_->preview_state;
             before_output = impl_->preview_output;
@@ -1388,7 +1362,7 @@ OutputSession::preview_token_channels() const noexcept {
     return impl_->preview_channels;
 }
 
-PublishedOutput OutputSession::commit_preview() noexcept {
+runtime::PublishedOutput OutputSession::commit_preview() noexcept {
     if (impl_ == nullptr || !impl_->preview_ready) { std::terminate(); }
     using std::swap;
     if (impl_->token_grammar) { impl_->token_grammar->commit_preview(); }
@@ -1400,13 +1374,13 @@ PublishedOutput OutputSession::commit_preview() noexcept {
     impl_->committed_reasoning_size = impl_->reasoning_history.size();
     impl_->replay_discarded         = impl_->preview_replay_discarded;
     impl_->replay_repairs           = impl_->preview_replay_repairs;
-    PublishedOutput output          = std::move(impl_->preview_output);
+    runtime::PublishedOutput output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
     return output;
 }
 
-ReasoningReplayPublication OutputSession::filter_reasoning_replay(PublishedOutput output,
+ReasoningReplayPublication OutputSession::filter_reasoning_replay(runtime::PublishedOutput output,
                                                                   FinishReason reason,
                                                                   bool caller_terminated) {
     if (!impl_ || impl_->preview_ready) {
@@ -1548,8 +1522,8 @@ bool OutputSession::has_token_masks() const noexcept {
                                              impl_->state.reasoning_limit.budget_tokens != 0));
 }
 
-std::vector<std::string> unconstrained_tool_call_names(std::string_view text,
-                                                       std::size_t max_name_length) {
+std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_view text,
+                                                                 std::size_t max_name_length) {
     const auto first = text.find(kToolOpen);
     if (first == std::string_view::npos) { return {}; }
     text.remove_prefix(first);
@@ -1653,7 +1627,7 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                 const bool was_reasoning = decoder.in_reasoning;
                 const bool was_tool      = in_tool_region(decoder, impl_->tool_output_enabled);
                 const bool was_stripping = decoder.strip_content_leading;
-                PublishedOutput ignored;
+                runtime::PublishedOutput ignored;
                 if (was_reasoning && token == impl_->reasoning_end_token &&
                     decoder.reasoning_limit.budget_tokens != 0) {
                     flush_reasoning_fragments(decoder, no_stops, ignored, 1, nullptr,

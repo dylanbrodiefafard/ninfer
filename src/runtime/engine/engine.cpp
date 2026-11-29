@@ -9,7 +9,7 @@
 #include "targets/registry.h"
 #include "targets/startup_options.h"
 
-#include <ninfer/targets/qwen3_6/prepared_prompt.h>
+#include <ninfer/targets/qwen3_6/frontend.h>
 
 #include <cstdint>
 #include <exception>
@@ -51,19 +51,63 @@ std::string context_capacity_error(std::uint32_t prompt_tokens, std::uint32_t ma
            " tokens, exceeding Engine max_context " + std::to_string(max_context);
 }
 
+// std::variant<Ts...> extended by T unless it already has a T alternative.
+template <class Variant, class T>
+struct AppendUnique;
+
+template <class... Ts, class T>
+struct AppendUnique<std::variant<Ts...>, T> {
+    using type = std::conditional_t<(std::is_same_v<T, Ts> || ...), std::variant<Ts...>,
+                                    std::variant<Ts..., T>>;
+};
+
+// A variant with one alternative per distinct type of Ts, in first-occurrence order.
+template <class Variant, class... Ts>
+struct UniqueVariant {
+    using type = Variant;
+};
+
+template <class Variant, class T, class... Ts>
+struct UniqueVariant<Variant, T, Ts...> {
+    using type = typename UniqueVariant<typename AppendUnique<Variant, T>::type, Ts...>::type;
+};
+
+/**
+ * The registered targets' executor Instances, in targets::ActiveTarget order, and the closed
+ * frontend vocabulary they bring. Each Instance's Package names its Frontend; the Engine refers
+ * to the active frontend, and holds each prepared prompt, as a variant over the distinct concrete
+ * frontend types. A target with a new frontend adds an alternative, so every dispatch that names
+ * a concrete frontend stops compiling until it handles the new one.
+ */
+template <class... Instances>
+struct RegisteredTargets {
+    template <template <class> class Runtime>
+    using Active = std::variant<Runtime<Instances>...>;
+    using FrontendRef =
+        typename UniqueVariant<std::variant<>,
+                               const typename Instances::Package::Frontend*...>::type;
+    using TargetPreparedPrompt =
+        typename UniqueVariant<std::variant<>,
+                               typename Instances::Package::Frontend::PreparedPrompt...>::type;
+};
+
+using Targets = RegisteredTargets<targets::Qwen3_6_27BInstance, targets::Qwen3_8FlashNextInstance>;
+using FrontendRef          = Targets::FrontendRef;
+using TargetPreparedPrompt = Targets::TargetPreparedPrompt;
+
 } // namespace
 
 class PreparedPrompt::Impl {
 public:
     Impl(PromptSummary prompt_summary, double frontend_seconds, SamplingMode mode,
-         targets::qwen3_6::PreparedPrompt prepared)
+         TargetPreparedPrompt prepared)
         : summary(prompt_summary), prepare_seconds(frontend_seconds), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     double prepare_seconds     = 0.0;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    targets::qwen3_6::PreparedPrompt value;
+    TargetPreparedPrompt value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -83,7 +127,7 @@ const PromptSummary& PreparedPrompt::summary() const noexcept {
 
 std::span<const TokenId> PreparedPrompt::token_ids() const {
     if (impl_ == nullptr) { return {}; }
-    return targets::qwen3_6::PreparedPromptAccess::view(impl_->value).token_ids;
+    return std::visit([](const auto& prompt) { return prompt.token_ids(); }, impl_->value);
 }
 
 PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
@@ -159,8 +203,7 @@ public:
         std::unique_ptr<runtime::ConcurrentExecutor<Instance>> executor;
     };
 
-    using ActiveRuntime = std::variant<TargetRuntime<targets::Qwen3_6_27BInstance>,
-                                       TargetRuntime<targets::Qwen3_8FlashNextInstance>>;
+    using ActiveRuntime = Targets::Active<TargetRuntime>;
     static_assert(std::variant_size_v<ActiveRuntime> == 2);
 
     explicit Impl(EngineOptions engine_options)
@@ -186,8 +229,7 @@ public:
     Impl(Impl&&)                 = delete;
     Impl& operator=(Impl&&)      = delete;
 
-    // Calls fn(instance, executor) for the active target. Both targets share the Qwen3.6
-    // frontend types, so callers see one prompt and output vocabulary.
+    // Calls fn(instance, executor) for the active target.
     template <class Fn>
     decltype(auto) visit(Fn&& fn) const {
         return std::visit(
@@ -200,14 +242,45 @@ public:
             active);
     }
 
-    [[nodiscard]] const targets::qwen3_6::Frontend& frontend() const {
-        return visit([](const auto& instance, auto&) -> const targets::qwen3_6::Frontend& {
-            return instance.loaded->frontend;
-        });
+    // The active target's frontend, as the alternative of its concrete type.
+    [[nodiscard]] FrontendRef frontend() const {
+        return visit(
+            [](const auto& instance, auto&) { return FrontendRef(&instance.loaded->frontend); });
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
         return visit([](const auto& instance, auto&) { return instance.capacity; });
+    }
+
+    // Wraps a frontend's prepared prompt for the caller once it fits the target's capacity;
+    // throws RequestError(ContextLengthExceeded) otherwise.
+    [[nodiscard]] PreparedPrompt admit_prepared(TargetPreparedPrompt prepared,
+                                                SamplingMode sampling_mode) const {
+        const auto [info, seconds] = std::visit(
+            [](const auto& prompt) {
+                return std::pair(prompt.summary(), prompt.prepare_seconds());
+            },
+            prepared);
+        const std::uint32_t capacity = this->capacity();
+        if (info.prompt_tokens > capacity) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               context_capacity_error(info.prompt_tokens, capacity));
+        }
+        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(info, seconds, sampling_mode,
+                                                                     std::move(prepared)));
+    }
+
+    // Moves out the executor's own prompt type. A prompt prepared by an Engine of another
+    // frontend holds a different alternative: std::invalid_argument.
+    template <class Executor>
+    [[nodiscard]] static typename Executor::PreparedPrompt
+    target_prompt(PreparedPrompt::Impl& prompt) {
+        auto* value = std::get_if<typename Executor::PreparedPrompt>(&prompt.value);
+        if (value == nullptr) {
+            throw std::invalid_argument(
+                "PreparedPrompt was prepared for another target's frontend");
+        }
+        return std::move(*value);
     }
 
     // Applies fn to the active runtime without std::visit's bad_variant_access path: the
@@ -231,6 +304,7 @@ public:
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     ActiveRuntime active;
+    // The Qwen3.6 frontend's encoded chat-history cache, used by prepare() and count_tokens().
     mutable targets::qwen3_6::frontend_internal::EncodedHistoryCache host_encode_cache;
 
 private:
@@ -274,49 +348,48 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     const SamplingMode sampling_mode =
         input.options.enable_thinking ? SamplingMode::Thinking : SamplingMode::NonThinking;
-    auto prepared = targets::qwen3_6::EncodedHistoryPrepare::prepare(
-        impl_->frontend(), std::move(input), impl_->host_encode_cache,
-        impl_->options.kv_ram_system_prompts != 0);
-    PromptSummary info           = prepared.summary();
-    const std::uint32_t capacity = impl_->capacity();
-    if (info.prompt_tokens > capacity) {
-        throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(info.prompt_tokens, capacity));
-    }
-    const double seconds = prepared.prepare_seconds();
-    return PreparedPrompt(
-        std::make_unique<PreparedPrompt::Impl>(info, seconds, sampling_mode, std::move(prepared)));
+    const bool system_prompt_frontier = impl_->options.kv_ram_system_prompts != 0;
+    TargetPreparedPrompt prepared     = std::visit(
+        [&](const targets::qwen3_6::Frontend* frontend) -> TargetPreparedPrompt {
+            return targets::qwen3_6::EncodedHistoryPrepare::prepare(
+                *frontend, std::move(input), impl_->host_encode_cache, system_prompt_frontier);
+        },
+        impl_->frontend());
+    return impl_->admit_prepared(std::move(prepared), sampling_mode);
 }
 
 PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
                                       bool allow_prefix_identity) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto prepared = impl_->frontend().prepare_tokens(std::move(token_ids), allow_prefix_identity);
-    PromptSummary info           = prepared.summary();
-    const std::uint32_t capacity = impl_->capacity();
-    if (info.prompt_tokens > capacity) {
-        throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(info.prompt_tokens, capacity));
-    }
-    const double seconds = prepared.prepare_seconds();
-    return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-        info, seconds, SamplingMode::Thinking, std::move(prepared)));
+    TargetPreparedPrompt prepared = std::visit(
+        [&](const auto* frontend) -> TargetPreparedPrompt {
+            return frontend->prepare_tokens(std::move(token_ids), allow_prefix_identity);
+        },
+        impl_->frontend());
+    return impl_->admit_prepared(std::move(prepared), SamplingMode::Thinking);
 }
 
 std::uint32_t Engine::count_tokens(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return targets::qwen3_6::EncodedHistoryPrepare::count_tokens(
-        impl_->frontend(), std::move(input), impl_->host_encode_cache);
+    return std::visit(
+        [&](const targets::qwen3_6::Frontend* frontend) {
+            return targets::qwen3_6::EncodedHistoryPrepare::count_tokens(
+                *frontend, std::move(input), impl_->host_encode_cache);
+        },
+        impl_->frontend());
 }
 
 PromptCapabilities Engine::prompt_capabilities() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->frontend().prompt_capabilities();
+    return std::visit([](const auto* frontend) { return frontend->prompt_capabilities(); },
+                      impl_->frontend());
 }
 
 std::string Engine::token_bytes(TokenId token) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::string(impl_->frontend().token_bytes(token));
+    return std::visit(
+        [&](const auto* frontend) { return std::string(frontend->token_bytes(token)); },
+        impl_->frontend());
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {
@@ -386,9 +459,10 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
 
     return impl_->visit([&](const auto&, auto& executor) {
-        auto submission = executor.submit(std::move(prompt.impl_->value), prompt_summary,
-                                          prepare_seconds, std::move(resolved_options), delivery,
-                                          pending_deadline, std::move(host_input));
+        auto submission = executor.submit(
+            Impl::target_prompt<std::remove_cvref_t<decltype(executor)>>(*prompt.impl_),
+            prompt_summary, prepare_seconds, std::move(resolved_options), delivery,
+            pending_deadline, std::move(host_input));
         return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
             impl_, std::move(submission), resolved_sampling));
     });
@@ -417,7 +491,8 @@ ScoreResult Engine::score(PreparedPrompt prompt, ScoreOptions options) {
         throw std::invalid_argument("decode score requires at least three prompt tokens");
     }
     return impl_->visit([&](const auto&, auto& executor) {
-        return executor.score(std::move(prompt.impl_->value), options);
+        return executor.score(
+            Impl::target_prompt<std::remove_cvref_t<decltype(executor)>>(*prompt.impl_), options);
     });
 }
 

@@ -1,4 +1,4 @@
-#include <ninfer/targets/qwen3_6/generation_recovery.h>
+#include <ninfer/targets/qwen3_6/frontend.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -71,7 +71,7 @@ bool repeated_reasoning(std::string_view a, std::string_view b) {
 
 } // namespace
 
-ResolvedSamplingParameters replay_recovery_sampling(ResolvedSamplingParameters original) {
+ResolvedSamplingParameters Frontend::replay_recovery_sampling(ResolvedSamplingParameters original) {
     if (!original.p_less || original.temperature <= 0.0F) { return original; }
     return ResolvedSamplingParameters{.temperature       = 1.0F,
                                       .top_k             = 20,
@@ -279,42 +279,6 @@ bool recovery_suffix_tokens_ok(std::span<const TokenId> prefix, std::span<const 
     }
     return prologue_decoded == prologue_text && turn_close_decoded == turn_close_text &&
            insert_decoded == insert_text;
-}
-
-bool recovery_output_budget_preserved(std::uint32_t spliced, std::uint32_t capacity,
-                                      std::uint32_t remaining) noexcept {
-    if (spliced > capacity) { return false; }
-    return static_cast<std::uint64_t>(remaining) <=
-           static_cast<std::uint64_t>(capacity) - spliced + 1ULL;
-}
-
-std::span<const TokenId> recovery_splice_prefix(std::span<const TokenId> resident_prefix,
-                                                std::span<const TokenId> original_prompt) noexcept {
-    if (!resident_prefix.empty()) { return resident_prefix; }
-    return original_prompt;
-}
-
-RecoveryPrefillDecision route_recovery_prefill(const RecoveryPrefillInput& input) noexcept {
-    if (!input.splice_accepted) {
-        return {RecoveryPrefillRoute::Exhaust, kRecoveryPrologueExhausted};
-    }
-    if (!input.output_budget_preserved || !input.pages_fit) {
-        return {RecoveryPrefillRoute::Exhaust, kRecoveryBudgetExhausted};
-    }
-    if (input.force_cold_prefill || !input.allow_prefix_reuse) {
-        return {RecoveryPrefillRoute::Cold, {}};
-    }
-    if (input.lane_retained && input.resident_reusable_tokens > 0) {
-        if (!input.can_admit_lane) {
-            return {RecoveryPrefillRoute::Exhaust, kRecoveryLaneExhausted};
-        }
-        return {RecoveryPrefillRoute::ResidentSuffix, {}};
-    }
-    const std::uint32_t ram  = input.ram_reusable_tokens;
-    const std::uint32_t disk = input.disk_reusable_tokens;
-    if (ram == 0 && disk == 0) { return {RecoveryPrefillRoute::Cold, {}}; }
-    if (disk > ram) { return {RecoveryPrefillRoute::HostDisk, {}}; }
-    return {RecoveryPrefillRoute::HostRam, {}};
 }
 
 } // namespace ninfer::targets::qwen3_6

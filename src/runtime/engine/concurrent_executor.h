@@ -7,11 +7,10 @@
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/kv_pressure_policy.h"
 #include "runtime/engine/request_memory.h"
-#include "runtime/generation/generation_budget.h"
-#include "targets/qwen3_6/export/ninfer/targets/qwen3_6/frontend.h"
-#include "targets/qwen3_6/export/ninfer/targets/qwen3_6/generation_recovery.h"
-#include "targets/qwen3_6/export/ninfer/targets/qwen3_6/prepared_prompt.h"
+#include "runtime/contract/published_output.h"
 #include "runtime/contract/reasoning_recovery.h"
+#include "runtime/engine/recovery_prefill.h"
+#include "runtime/generation/generation_budget.h"
 
 #include <cuda_runtime.h>
 
@@ -76,6 +75,12 @@ public:
     using BasePlan = typename Package::RequestBasePlan;
     using Plan     = typename Package::RequestPlan;
     using Clock    = std::chrono::steady_clock;
+    // The target's frontend vocabulary: prompts, output sessions and generation recovery.
+    using Frontend        = typename Package::Frontend;
+    using PreparedPrompt  = typename Frontend::PreparedPrompt;
+    using OutputSession   = typename Frontend::OutputSession;
+    using RecoveryContext = typename Frontend::RecoveryContext;
+    using RecoveryNotice  = typename Frontend::RecoveryNotice;
 
     ConcurrentExecutor(Instance& instance, const EngineOptions& options,
                        ReasoningLimitAction reasoning_limit_action = ReasoningLimitAction::Close)
@@ -187,10 +192,9 @@ public:
         friend class ConcurrentExecutor;
     };
 
-    Submission submit(targets::qwen3_6::PreparedPrompt prompt, PromptSummary prompt_summary,
-                      double prepare_seconds, ResolvedRequestOptions options,
-                      OutputDelivery delivery, Clock::time_point pending_deadline = {},
-                      HostInputLease host_input = {}) {
+    Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
+                      ResolvedRequestOptions options, OutputDelivery delivery,
+                      Clock::time_point pending_deadline = {}, HostInputLease host_input = {}) {
         const Clock::time_point submitted = Clock::now();
         if (pending_deadline == Clock::time_point{}) {
             pending_deadline = submitted + pending_timeout_;
@@ -289,8 +293,7 @@ public:
         return out;
     }
 
-    [[nodiscard]] ScoreResult score(targets::qwen3_6::PreparedPrompt prompt,
-                                    ScoreOptions options = {}) {
+    [[nodiscard]] ScoreResult score(PreparedPrompt prompt, ScoreOptions options = {}) {
         std::scoped_lock execution_lock(execution_mutex_);
         {
             std::lock_guard lock(queue_mutex_);
@@ -552,11 +555,11 @@ private:
     }
 
     struct Request {
-        Request(std::uint64_t request_identity, targets::qwen3_6::PreparedPrompt input,
-                targets::qwen3_6::OutputSession output_session, PromptSummary summary,
-                double frontend_seconds, ResolvedRequestOptions request_options,
-                OutputDelivery output_delivery, Clock::time_point limit,
-                Clock::time_point submit_time, HostInputLease input_lease, bool generation_recovery)
+        Request(std::uint64_t request_identity, PreparedPrompt input, OutputSession output_session,
+                PromptSummary summary, double frontend_seconds,
+                ResolvedRequestOptions request_options, OutputDelivery output_delivery,
+                Clock::time_point limit, Clock::time_point submit_time, HostInputLease input_lease,
+                bool generation_recovery)
             : id(request_identity), host_input(std::move(input_lease)), prompt(std::move(input)),
               output(std::move(output_session)), prompt_summary(summary),
               resident_prompt_tokens(summary.prompt_tokens), prepare_seconds(frontend_seconds),
@@ -573,8 +576,8 @@ private:
         const std::uint64_t id;
         std::uint64_t queue_order = 0;
         HostInputLease host_input;
-        targets::qwen3_6::PreparedPrompt prompt;
-        targets::qwen3_6::OutputSession output;
+        PreparedPrompt prompt;
+        OutputSession output;
         PromptSummary prompt_summary;
         // Length of the prompt prefix the next recovery splice copies. The admitted
         // prompt_summary.prompt_tokens value stays unchanged for usage reporting.
@@ -605,7 +608,7 @@ private:
         std::array<std::uint64_t, kMaximumConcurrency> preservation_lane_versions{};
         bool decode_ready            = false;
         bool stop_suppression_active = false;
-        std::shared_ptr<const targets::qwen3_6::GenerationRecoveryContext> recovery_context;
+        std::shared_ptr<const RecoveryContext> recovery_context;
         GenerationRecoveryStats recovery;
         std::uint32_t cycle_exclusions = 0;
         std::string recovery_cause;
@@ -614,7 +617,7 @@ private:
         // Retry strategy only. Corroborated replay evidence belongs to OutputSession.
         bool nonthinking_recovery     = false;
         bool reasoning_limit_recovery = false;
-        targets::qwen3_6::PublishedOutput withheld_replacement;
+        PublishedOutput withheld_replacement;
         std::uint32_t withheld_content_tokens = 0;
         std::size_t recovery_reasoning_begin  = 0;
         RepeatedChannelSpan reasoning_cycle;
@@ -812,8 +815,7 @@ private:
 
     // Moves each channel's records onto that channel's delta. A channel whose tokens published no
     // text this round (text held for a stop-string or UTF-8 boundary) gets a textless delta.
-    static void attach_token_logprobs(targets::qwen3_6::PublishedOutput& output,
-                                      ChannelLogprobs records) {
+    static void attach_token_logprobs(PublishedOutput& output, ChannelLogprobs records) {
         const auto attach = [&output](OutputChannel channel, std::vector<TokenLogprob>& tokens) {
             if (tokens.empty()) { return; }
             for (OutputDelta& delta : output) {
@@ -829,12 +831,11 @@ private:
         attach(OutputChannel::Content, records.content);
     }
 
-    void append_output(const std::shared_ptr<Request>& request,
-                       targets::qwen3_6::PublishedOutput output, bool notify = true,
-                       bool release_replacement = false) {
+    void append_output(const std::shared_ptr<Request>& request, PublishedOutput output,
+                       bool notify = true, bool release_replacement = false) {
         if (request->nonthinking_recovery && request->recovery.attempts != 0 &&
             !release_replacement) {
-            targets::qwen3_6::PublishedOutput visible;
+            PublishedOutput visible;
             for (auto& delta : output) {
                 if (delta.channel == OutputChannel::Content) {
                     request->withheld_replacement.push_back(std::move(delta));
@@ -1058,7 +1059,7 @@ private:
         result.recovery.cycle_exclusions     = request->cycle_exclusions;
         if (!request->output.has_token_grammar()) {
             result.undeclared_tool_call_names =
-                targets::qwen3_6::unconstrained_tool_call_names(result.content, 128);
+                Frontend::unconstrained_tool_call_names(result.content, 128);
         }
         for (std::size_t index = 0; index < result.tool_calls.size(); ++index) {
             result.tool_calls[index].id =
@@ -1316,7 +1317,7 @@ private:
         execution.capture_context_checkpoint = false;
         execution.suppressed_token_count     = 0;
         if (request->nonthinking_recovery && !request->reasoning_limit_recovery) {
-            execution.sampling = targets::qwen3_6::replay_recovery_sampling(execution.sampling);
+            execution.sampling = Frontend::replay_recovery_sampling(execution.sampling);
         }
 
         const bool reuse_enabled = execution.allow_prefix_reuse && !execution.force_cold_prefill;
@@ -1334,26 +1335,24 @@ private:
         std::vector<TokenId> original_prefix;
         if (!copied) {
             auto rebuilt = instance_.loaded->frontend.prepare(request->recovery_context->input());
-            request->resident_prompt_tokens = rebuilt.summary().prompt_tokens;
-            auto taken      = targets::qwen3_6::PreparedPromptAccess::take(std::move(rebuilt));
-            original_prefix = std::move(taken.token_ids);
+            if (!rebuilt) { throw std::logic_error("recovery rebuilt an empty prompt"); }
+            request->resident_prompt_tokens            = rebuilt.summary().prompt_tokens;
+            const std::span<const TokenId> rebuilt_ids = rebuilt.token_ids();
+            original_prefix.assign(rebuilt_ids.begin(), rebuilt_ids.end());
         }
-        const auto selected = targets::qwen3_6::recovery_splice_prefix(
-            copied ? std::span<const TokenId>(prefix) : std::span<const TokenId>{},
-            original_prefix);
+        const auto selected = recovery_splice_prefix(copied ? std::span<const TokenId>(prefix)
+                                                            : std::span<const TokenId>{},
+                                                     original_prefix);
         if (selected.data() != prefix.data()) { prefix = std::move(original_prefix); }
         const auto calls  = request->recovery_cause == "duplicate_tool_call"
                                 ? request->output.tool_calls()
                                 : std::span<const ToolCall>{};
         const auto insert = request->recovery_context->recovery_insert(
             calls, attempt,
-            request->recovery_cause == "reasoning_limit"
-                ? targets::qwen3_6::GenerationRecoveryNotice::ReasoningLimit
-            : request->recovery_cause == "reasoning_replay"
-                ? targets::qwen3_6::GenerationRecoveryNotice::ReasoningReplay
-            : request->recovery_cause == "repeated_content"
-                ? targets::qwen3_6::GenerationRecoveryNotice::RepeatedContent
-                : targets::qwen3_6::GenerationRecoveryNotice::RepeatedReasoning);
+            request->recovery_cause == "reasoning_limit"    ? RecoveryNotice::ReasoningLimit
+            : request->recovery_cause == "reasoning_replay" ? RecoveryNotice::ReasoningReplay
+            : request->recovery_cause == "repeated_content" ? RecoveryNotice::RepeatedContent
+                                                            : RecoveryNotice::RepeatedReasoning);
         auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
             std::move(prefix), request->recovery_context->input(), insert,
             request->recovery_context, !request->nonthinking_recovery);
@@ -1363,7 +1362,7 @@ private:
         const auto route_of = [&](bool splice_accepted, bool budget_ok, bool pages_ok,
                                   std::uint32_t resident, bool can_admit, std::uint32_t ram,
                                   std::uint32_t disk) {
-            return targets::qwen3_6::route_recovery_prefill(targets::qwen3_6::RecoveryPrefillInput{
+            return route_recovery_prefill(RecoveryPrefillInput{
                 .splice_accepted          = splice_accepted,
                 .allow_prefix_reuse       = execution.allow_prefix_reuse,
                 .force_cold_prefill       = execution.force_cold_prefill,
@@ -1383,8 +1382,8 @@ private:
         }
 
         const std::uint32_t spliced_tokens = spliced->summary().prompt_tokens;
-        const bool budget_ok               = targets::qwen3_6::recovery_output_budget_preserved(
-            spliced_tokens, context_capacity_, request->budget->remaining());
+        const bool budget_ok = recovery_output_budget_preserved(spliced_tokens, context_capacity_,
+                                                                request->budget->remaining());
         if (!budget_ok) {
             const auto decision = route_of(true, false, true, 0, true, 0, 0);
             recovery_exhausted(request, std::string(decision.detail));
@@ -1442,7 +1441,7 @@ private:
         auto decision = route_of(true, true, true, resident, can_admit, 0, 0);
         std::optional<Plan> ram_plan;
         std::optional<Plan> disk_plan;
-        if (decision.route == targets::qwen3_6::RecoveryPrefillRoute::Cold && reuse_enabled) {
+        if (decision.route == RecoveryPrefillRoute::Cold && reuse_enabled) {
             ram_plan = optional_host_reuse_plan(
                 [&] { return instance_.program->plan_ram_reuse(*spliced, base); });
             disk_plan = optional_host_reuse_plan(
@@ -1461,7 +1460,7 @@ private:
                                 host_tokens(ram_plan, PrefixReuseSource::HostRam, true),
                                 host_tokens(disk_plan, PrefixReuseSource::HostDisk, false));
         }
-        if (decision.route == targets::qwen3_6::RecoveryPrefillRoute::Exhaust) {
+        if (decision.route == RecoveryPrefillRoute::Exhaust) {
             recovery_exhausted(request, std::string(decision.detail));
             return;
         }
@@ -1487,7 +1486,7 @@ private:
         // The failed attempt may end mid-word. Keep it visible, but do not
         // concatenate the new attempt onto that unfinished word in SSE/JSON.
         if (!request->reasoning.empty()) {
-            targets::qwen3_6::PublishedOutput separator;
+            PublishedOutput separator;
             separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
             append_output(request, std::move(separator));
         }
@@ -1497,7 +1496,7 @@ private:
         request->guard_repeated_content   = generation_recovery_;
         request->stop_suppression_active  = !request->output.model_stop_tokens_allowed();
 
-        using Route = targets::qwen3_6::RecoveryPrefillRoute;
+        using Route = RecoveryPrefillRoute;
         switch (decision.route) {
         case Route::ResidentSuffix: {
             const auto first = begin_recovery_prefill(request, lane, std::move(lane_plan.value()));
@@ -1529,8 +1528,7 @@ private:
     }
 
     bool recover_persistent_reasoning(const std::shared_ptr<Request>& request,
-                                      targets::qwen3_6::PublishedOutput& published,
-                                      FinishReason reason) {
+                                      PublishedOutput& published, FinishReason reason) {
         // A capped Close request preserves this attempt's analysis until its
         // natural or policy close. Observation/cycle escape remain enabled.
         if (clean_retries_forbidden(*request) || !request->guard_repeated_reasoning ||
@@ -1544,8 +1542,7 @@ private:
     }
 
     bool recover_unpublished_attempt(const std::shared_ptr<Request>& request,
-                                     targets::qwen3_6::PublishedOutput& published,
-                                     std::string_view cause) {
+                                     PublishedOutput& published, std::string_view cause) {
         if (request->reasoning_limit_recovery && !generation_recovery_ &&
             cause != "reasoning_limit") {
             discard_replacement(request);
@@ -1559,7 +1556,7 @@ private:
         discard_replacement(request);
         // A confirmed failed attempt cannot publish its answer/tool tail. Genuine
         // reasoning remains visible; the next attempt is separated explicitly.
-        targets::qwen3_6::PublishedOutput reasoning;
+        PublishedOutput reasoning;
         for (auto& delta : published) {
             if (delta.channel == OutputChannel::Reasoning) reasoning.push_back(std::move(delta));
         }
@@ -1582,8 +1579,7 @@ private:
                                cause);
             return true;
         }
-        if (request->recovery.attempts >=
-                targets::qwen3_6::GenerationRecoveryContext::maximum_attempts ||
+        if (request->recovery.attempts >= RecoveryContext::maximum_attempts ||
             request->budget->remaining() == 0) {
             recovery_exhausted(request, "no retry or output-token budget remains");
             return true;
@@ -1596,8 +1592,7 @@ private:
     }
 
     bool recover_reasoning_limit(const std::shared_ptr<Request>& request,
-                                 targets::qwen3_6::PublishedOutput& published,
-                                 FinishReason reason) {
+                                 PublishedOutput& published, FinishReason reason) {
         // A terminal stop/output/context decision wins over a pending intervention.
         // The output session retains this flag across funded KV-window suspension.
         if (reason != FinishReason::None || request->cancelled.load(std::memory_order_acquire) ||
@@ -1611,8 +1606,7 @@ private:
     }
 
     bool filter_reasoning_replay(const std::shared_ptr<Request>& request,
-                                 targets::qwen3_6::PublishedOutput& published,
-                                 FinishReason reason) {
+                                 PublishedOutput& published, FinishReason reason) {
         const bool caller_terminated =
             reason != FinishReason::None && !generation_recovery_allowed_at_finish(
                                                 reason, request->generated, request->options.stop);
@@ -1657,7 +1651,7 @@ private:
             return false;
         }
         if (request->nonthinking_recovery && request->content.empty()) {
-            targets::qwen3_6::PublishedOutput unpublished;
+            PublishedOutput unpublished;
             return recover_unpublished_attempt(request, unpublished, "repeated_content");
         }
         // Prose may already be visible. Preserve it and report an explicit
@@ -1725,8 +1719,7 @@ private:
                 return;
             }
             publish_recovery(request, RecoveryEventKind::RetryTriggered, request->recovery_cause);
-            if (request->recovery.attempts >=
-                    targets::qwen3_6::GenerationRecoveryContext::maximum_attempts ||
+            if (request->recovery.attempts >= RecoveryContext::maximum_attempts ||
                 request->budget->remaining() == 0) {
                 recovery_exhausted(request, "no retry or output-token budget remains");
                 return;
@@ -1790,7 +1783,7 @@ private:
 
     void invalidate_lane_plans(std::uint32_t lane) noexcept { ++lane_plan_versions_[lane]; }
 
-    void configure_output_suppression(const targets::qwen3_6::OutputSession& output,
+    void configure_output_suppression(const OutputSession& output,
                                       ResolvedExecutionOptions& execution,
                                       bool suppress_model_stops) const {
         execution.suppressed_token_count = 0;

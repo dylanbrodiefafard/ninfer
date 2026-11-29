@@ -2037,10 +2037,10 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
         fn::RoundTimingLedger steady;
         // N-gram row sources of the decode rounds (prefill excluded).
         const fn::NgramTable& table           = program.ngram_table();
-        const std::uint64_t accesses_before   = table.row_accesses();
-        const std::uint64_t resident_before   = table.resident_row_accesses();
-        const std::uint64_t cached_before     = table.cached_row_accesses();
-        const std::uint64_t pages_read_before = table.pages_read();
+        const std::uint64_t accesses_before   = table.store().row_accesses();
+        const std::uint64_t resident_before   = table.store().resident_row_accesses();
+        const std::uint64_t cached_before     = table.store().cached_row_accesses();
+        const std::uint64_t pages_read_before = table.store().pages_read();
         std::vector<std::int32_t> published(static_cast<std::size_t>(lanes));
         // --count-digest: every round's licensed packet [width,lanes] and produced counts [lanes].
         std::vector<std::int32_t> packets;
@@ -2114,10 +2114,11 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
         }
         report << ",\"kv_capacity_tokens\":" << program.kv_capacity_tokens()
                << ",\"warmup\":" << options.warmup
-               << ",\"ngram_row_accesses\":" << table.row_accesses() - accesses_before
-               << ",\"ngram_resident_rows\":" << table.resident_row_accesses() - resident_before
-               << ",\"ngram_cached_rows\":" << table.cached_row_accesses() - cached_before
-               << ",\"ngram_pages_read\":" << table.pages_read() - pages_read_before
+               << ",\"ngram_row_accesses\":" << table.store().row_accesses() - accesses_before
+               << ",\"ngram_resident_rows\":"
+               << table.store().resident_row_accesses() - resident_before
+               << ",\"ngram_cached_rows\":" << table.store().cached_row_accesses() - cached_before
+               << ",\"ngram_pages_read\":" << table.store().pages_read() - pages_read_before
                << ",\"round_ms\":[";
         for (std::size_t i = 0; i < round_ms.size(); ++i) {
             report << (i ? "," : "") << round_ms[i];

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "runtime/contract/published_output.h"
 #include "runtime/contract/types.h"
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
 
@@ -10,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -36,6 +38,8 @@ public:
     PreparedPrompt& operator=(const PreparedPrompt&) = delete;
 
     [[nodiscard]] PromptSummary summary() const;
+    // The prompt's token ids; empty for an empty prompt. Valid while the prompt is unchanged.
+    [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
     [[nodiscard]] double prepare_seconds() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept;
 
@@ -49,43 +53,8 @@ private:
     friend class EncodedHistoryPrepare;
 };
 
-class PublishedOutput {
-public:
-    using iterator       = std::array<OutputDelta, 2>::iterator;
-    using const_iterator = std::array<OutputDelta, 2>::const_iterator;
-
-    PublishedOutput()                                  = default;
-    PublishedOutput(const PublishedOutput&)            = default;
-    PublishedOutput& operator=(const PublishedOutput&) = default;
-    PublishedOutput(PublishedOutput&& other) noexcept;
-    PublishedOutput& operator=(PublishedOutput&& other) noexcept;
-
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-
-    [[nodiscard]] std::size_t size() const noexcept { return size_; }
-
-    [[nodiscard]] iterator begin() noexcept { return values_.begin(); }
-
-    [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
-
-    [[nodiscard]] iterator end() noexcept { return values_.begin() + size_; }
-
-    [[nodiscard]] const_iterator end() const noexcept { return values_.begin() + size_; }
-
-    [[nodiscard]] OutputDelta& back() noexcept { return values_[size_ - 1]; }
-
-    [[nodiscard]] const OutputDelta& back() const noexcept { return values_[size_ - 1]; }
-
-    void clear() noexcept;
-    void push_back(OutputDelta value);
-
-private:
-    std::array<OutputDelta, 2> values_{};
-    std::size_t size_ = 0;
-};
-
 struct ReasoningReplayPublication {
-    PublishedOutput output;
+    runtime::PublishedOutput output;
     std::uint32_t discarded_content_tokens = 0;
     std::uint32_t framing_repairs          = 0;
     bool retry_required                    = false;
@@ -113,11 +82,12 @@ public:
     // trimmed by a stop string. Valid from preview() until commit_preview() or discard_preview().
     [[nodiscard]] std::span<const std::optional<OutputChannel>>
     preview_token_channels() const noexcept;
-    [[nodiscard]] PublishedOutput commit_preview() noexcept;
+    [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;
     // Once per committed round, after attaching logprobs. Holds only an exact initial
     // answer replay; caller stops/cancellation flush it. Generated tokens stay committed.
     [[nodiscard]] ReasoningReplayPublication
-    filter_reasoning_replay(PublishedOutput output, FinishReason reason, bool caller_terminated);
+    filter_reasoning_replay(runtime::PublishedOutput output, FinishReason reason,
+                            bool caller_terminated);
     void discard_preview() noexcept;
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;
     [[nodiscard]] bool in_reasoning() const noexcept;
@@ -155,8 +125,23 @@ private:
     friend class Frontend;
 };
 
+// The Qwen3.6 frontend. A ConcurrentExecutor takes its prompt, output-session and generation
+// recovery vocabulary from its Instance's Frontend: the member types and static functions below.
 class Frontend {
 public:
+    using PreparedPrompt  = qwen3_6::PreparedPrompt;
+    using OutputSession   = qwen3_6::OutputSession;
+    using RecoveryContext = GenerationRecoveryContext;
+    using RecoveryNotice  = GenerationRecoveryNotice;
+
+    // A replacement profile for proved reasoning failure; standard/greedy inputs stay unchanged.
+    [[nodiscard]] static ResolvedSamplingParameters
+    replay_recovery_sampling(ResolvedSamplingParameters original);
+    // Diagnostic only for requests without declared tools. Recognizes complete
+    // envelopes but never produces executable calls or guesses argument types.
+    [[nodiscard]] static std::vector<std::string>
+    unconstrained_tool_call_names(std::string_view text, std::size_t max_name_length);
+
     Frontend(const Frontend&);
     Frontend& operator=(const Frontend&);
     Frontend(Frontend&&) noexcept;
@@ -199,10 +184,5 @@ private:
 };
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, bool vision_enabled);
-
-// Diagnostic only for requests without declared tools. Recognizes complete
-// envelopes but never produces executable calls or guesses argument types.
-[[nodiscard]] std::vector<std::string> unconstrained_tool_call_names(std::string_view text,
-                                                                     std::size_t max_name_length);
 
 } // namespace ninfer::targets::qwen3_6

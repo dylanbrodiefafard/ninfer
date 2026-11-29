@@ -136,7 +136,7 @@ void PleRowFeeder::begin(std::int32_t lane, std::span<const std::int32_t> tokens
                 table_.gather(part_ids, lane_history,
                               std::span<std::uint8_t>(out + first * kNgramTokenBytes,
                                                       count * kNgramTokenBytes),
-                              NgramReplay::Immediate);
+                              RowReplay::Immediate);
                 staging.parts[part].set_value();
             }
         } catch (...) {
@@ -255,7 +255,7 @@ void PleRowFeeder::gather_proposals(std::span<const std::int32_t> lanes,
     proposal_rows_.resize(missing * static_cast<std::size_t>(kNgramTokenBytes));
     table_.gather(std::span<const std::int32_t>(missing_tokens).first(missing),
                   std::span<NgramHistory* const>(histories).first(missing), proposal_rows_,
-                  NgramReplay::Deferred);
+                  RowReplay::Deferred);
     for (std::size_t i = 0; i < missing; ++i) {
         std::copy_n(proposal_rows_.data() + i * kNgramTokenBytes, kNgramTokenBytes,
                     out.data() + destinations[i] * kNgramTokenBytes);
@@ -334,7 +334,7 @@ void PleRowFeeder::anchor_worker(const std::stop_token& stop) {
             table_.gather(std::span<const std::int32_t>(ids).first(anchor_count_),
                           std::span<NgramHistory* const>(histories).first(anchor_count_),
                           std::span<std::uint8_t>(bytes).first(anchor_count_ * kNgramTokenBytes),
-                          NgramReplay::Immediate);
+                          RowReplay::Immediate);
             for (std::size_t row = 0; row < anchor_count_; ++row) {
                 std::copy_n(bytes.data() + row * kNgramTokenBytes, kNgramTokenBytes,
                             anchor_batch_[row].bytes.data());

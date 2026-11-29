@@ -1,6 +1,6 @@
 #include "serve/metrics.h"
 
-#include "targets/qwen3_6/export/ninfer/targets/qwen3_6/generation_recovery.h"
+#include "runtime/engine/recovery_prefill.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -281,15 +281,14 @@ int main() {
     const auto cause = [](std::string_view kind, std::string_view detail) {
         return std::string(ninfer::serve::prometheus_recovery_cause(kind, detail));
     };
-    namespace qwen = ninfer::targets::qwen3_6;
     // Every detail the executor publishes on an exhausted event.
     failures += check(
         cause("exhausted", "persistent reasoning exhausted its retry or output-token budget") ==
                 "retry_budget" &&
             cause("exhausted", "no retry or output-token budget remains") == "retry_budget" &&
-            cause("exhausted", qwen::kRecoveryBudgetExhausted) == "output_budget" &&
-            cause("exhausted", qwen::kRecoveryPrologueExhausted) == "prologue" &&
-            cause("exhausted", qwen::kRecoveryLaneExhausted) == "lane_rebuild" &&
+            cause("exhausted", ninfer::runtime::kRecoveryBudgetExhausted) == "output_budget" &&
+            cause("exhausted", ninfer::runtime::kRecoveryPrologueExhausted) == "prologue" &&
+            cause("exhausted", ninfer::runtime::kRecoveryLaneExhausted) == "lane_rebuild" &&
             cause("retry_triggered", "repeated_reasoning") == "repeated_reasoning" &&
             cause("exhausted", "repeated_content") == "repeated_content" &&
             cause("finished", "tool_calls") == "tool_calls" &&

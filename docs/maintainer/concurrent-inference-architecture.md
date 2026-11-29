@@ -143,6 +143,21 @@ answers:
   While refill work remains, an idle worker's next boundary is the delay the Program returns:
   1 ms, backing off to 64 ms while an orphaned readback stays busy.
 
+### 1.5 Frontend types from the target instance
+
+`ConcurrentExecutor<Instance>` takes its prompt, output-session and generation-recovery vocabulary
+from `Instance::Package::Frontend`: the frontend's `PreparedPrompt`, `OutputSession`,
+`RecoveryContext` and `RecoveryNotice` member types and its static recovery-sampling and
+undeclared-tool diagnostics. What the executor itself decides stays target-neutral in
+`src/runtime`: the published-output record (`runtime/contract/published_output.h`) and the
+recovery prefill routing (`runtime/engine/recovery_prefill.h`). `Engine::Impl` derives closed
+`std::variant`s from the registered Instances: one over pointers to their distinct concrete
+frontends, through which it refers to the active frontend, and one over those frontends'
+`PreparedPrompt` types, which holds each prepared prompt. Dispatches that name a concrete
+frontend (chat preparation through the Qwen3.6 encoded-history cache) handle every alternative
+explicitly. There is no virtual frontend interface. Both registered targets use the Qwen3.6
+frontend, so each variant has one alternative.
+
 ---
 
 ## 2. Core invariants
