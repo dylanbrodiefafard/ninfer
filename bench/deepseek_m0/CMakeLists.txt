@@ -3,6 +3,7 @@
 
 add_library(deepseek_m0_host STATIC m0_host.cpp)
 target_include_directories(deepseek_m0_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(deepseek_m0_host PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(deepseek_m0_host PUBLIC cxx_std_20)
 
 add_executable(deepseek_m0_cpu_check m0_cpu_check.cpp)
