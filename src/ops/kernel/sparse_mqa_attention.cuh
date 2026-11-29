@@ -5,30 +5,31 @@
 //
 // Mapping. Grid x = Splits * 4 * T: CTA (s, g, t) = blockIdx.x as s + Splits (g + 4 t) handles
 // heads [16 g, 16 g + 16) of column t over key split s; with Splits > 1 the Splits CTAs of one
-// (g, t) form a thread block cluster. Block: 4 warps. A column has 128 + n key slots: slot j < 128
+// (g, t) form a thread block cluster. Block: 8 warps. A column has 128 + n key slots: slot j < 128
 // is window position p - 127 + j, slot 128 + e is selection entry e; split s owns slots
-// [N s / Splits, N (s + 1) / Splits). Warp w owns output dimensions [128 w, 128 w + 128).
+// [N s / Splits, N (s + 1) / Splits). Warp w owns output dimensions [64 w, 64 w + 64).
 //
-// Per 16-slot chunk: the CTA decodes the 16 rows exactly into BF16 (k_tile), each warp forms the
-// partial logits of its 128 dimensions with m16n8k16 BF16 MMA (A = rotated query, B = keys), the
-// four partials meet in shared memory (s_partial) and every warp sums them in the same order, so
+// Per 16-slot chunk: the CTA decodes the 16 rows exactly into BF16 (k_tile) from raw bytes it
+// fetched into registers during the previous chunk, issues the next chunk's fetch, each warp forms
+// the partial logits of its 64 dimensions with m16n8k16 BF16 MMA (A = rotated query, B = keys), the
+// eight partials meet in shared memory (s_partial) and every warp sums them in the same order, so
 // all warps hold identical logits, maxima and sums. The probabilities (split into BF16 high and
 // low parts) multiply the same tile as values (V = K, ldmatrix.trans), accumulating FP32
-// O[16 heads, 128 dims] per warp. Barriers: after the query load, after each chunk's decode,
+// O[16 heads, 64 dims] per warp. Barriers: after the query load, after each chunk's decode,
 // after the partial logits are published, and before the next chunk overwrites the tile.
 //
 // Finalization. Each warp stores its unnormalized O and the CTA stores its row maxima and sums in
 // shared memory (o_state, overlaying the dead query and key tiles). With Splits > 1 a cluster
 // barrier publishes them and CTA s merges dimensions [64 s, 64 s + 64) of all Splits CTAs through
-// distributed shared memory; with Splits = 1 the CTA merges all 512 dimensions itself. Thread i
-// handles head i / 8 and 8 consecutive dimensions; the merge adds the sink to the denominator,
-// applies the inverse rotation to the tail (dimensions 448..511, which lie in one 64-wide slice)
-// and writes BF16 or the I8G32 codec (an aligned quad of threads holds one 32-row group, the
-// layout of i8g32_quantize_quad). A final cluster barrier keeps every CTA's shared memory alive
-// until the remote reads complete.
+// distributed shared memory; with Splits = 1 the CTA merges all 512 dimensions itself. Thread
+// i < 128 handles head i / 8 and 8 consecutive dimensions; the merge adds the sink to the
+// denominator, applies the inverse rotation to the tail (dimensions 448..511, which lie in one
+// 64-wide slice) and writes BF16 or the I8G32 codec (an aligned quad of threads holds one 32-row
+// group, the layout of i8g32_quantize_quad). A final cluster barrier keeps every CTA's shared
+// memory alive until the remote reads complete.
 //
 // Shared memory: q_tile BF16 [16][520], k_tile BF16 [16][520] (rows padded by 16 bytes so
-// ldmatrix row addresses fall in distinct banks), s_partial FP32 [4][16][16], key validity [16],
+// ldmatrix row addresses fall in distinct banks), s_partial FP32 [8][16][16], key validity [16],
 // then o_state FP32 [16][512] over the start of the region plus row maxima and sums [2][16].
 
 #include "ops/common/cluster.cuh"
@@ -46,12 +47,15 @@ namespace ninfer::ops {
 
 inline constexpr int kAttnHeadsPerCta = 16;
 inline constexpr int kAttnHeadGroups  = kSparseMqaHeads / kAttnHeadsPerCta;
-inline constexpr int kAttnThreads     = 128;
+inline constexpr int kAttnThreads     = 256;
+inline constexpr int kAttnWarps       = kAttnThreads / 32;
+inline constexpr int kAttnWarpDims    = kSparseMqaHeadDim / kAttnWarps; // 64
 inline constexpr int kAttnChunk       = 16;
 inline constexpr int kAttnRowPitch    = kSparseMqaHeadDim + 8; // BF16 elements
 inline constexpr int kAttnTileBytes   = kAttnHeadsPerCta * kAttnRowPitch * 2;
 inline constexpr int kAttnStateFloats = kAttnHeadsPerCta * kSparseMqaHeadDim;
-inline constexpr int kAttnSmemBytes   = 2 * kAttnTileBytes + 4 * kAttnHeadsPerCta * kAttnChunk * 4 +
+inline constexpr int kAttnSmemBytes   = 2 * kAttnTileBytes +
+                                        kAttnWarps * kAttnHeadsPerCta * kAttnChunk * 4 +
                                         kAttnChunk * 4 + 2 * kAttnHeadsPerCta * 4;
 static_assert(kAttnStateFloats * 4 <= 2 * kAttnTileBytes);
 
@@ -87,30 +91,49 @@ struct SparseMqaArgs {
     std::int64_t out_capacity;
 };
 
-// Decodes one 16-element group of a key row into eight BF16 pairs (exact).
-__device__ __forceinline__ void decode_window_group(const std::uint8_t* row, int group,
-                                                    __nv_bfloat162 (&out)[8]) {
-    const uint4 codes            = *reinterpret_cast<const uint4*>(row + 16 * group);
-    const float scale            = detail::ue8m0_value(row[kSwaRowDim + group / 2]);
-    const std::uint32_t words[4] = {codes.x, codes.y, codes.z, codes.w};
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const std::uint32_t word = words[i / 2] >> (16 * (i % 2));
-        out[i] = __floats2bfloat162_rn(detail::e4m3_value(word & 0xFFU) * scale,
-                                       detail::e4m3_value((word >> 8) & 0xFFU) * scale);
+// The raw bytes of one 16-element group of a key row, fetched ahead of its decode: the codes (16
+// E4M3 bytes of a window row, or 8 nibble bytes of a main row in .x/.y) and the group's scale byte.
+enum class KeyKind : std::uint32_t { Invalid, Window, Main };
+
+struct KeyGroupRaw {
+    uint4 codes;
+    std::uint32_t scale;
+    KeyKind kind;
+};
+
+__device__ __forceinline__ KeyGroupRaw fetch_key_group(const std::uint8_t* row, bool window,
+                                                       int group) {
+    if (row == nullptr) { return {make_uint4(0U, 0U, 0U, 0U), 0U, KeyKind::Invalid}; }
+    if (window) {
+        return {*reinterpret_cast<const uint4*>(row + 16 * group), row[kSwaRowDim + group / 2],
+                KeyKind::Window};
     }
+    const uint2 codes = *reinterpret_cast<const uint2*>(row + 8 * group);
+    return {make_uint4(codes.x, codes.y, 0U, 0U), row[kMainKvRowDim / 2 + group], KeyKind::Main};
 }
 
-__device__ __forceinline__ void decode_main_group(const std::uint8_t* row, int group,
-                                                  __nv_bfloat162 (&out)[8]) {
-    const uint2 codes            = *reinterpret_cast<const uint2*>(row + 8 * group);
-    const float scale            = detail::e4m3_value(row[kMainKvRowDim / 2 + group]);
-    const std::uint32_t words[2] = {codes.x, codes.y};
+// Decodes a fetched group into eight BF16 pairs (exact); an invalid group decodes to zeros.
+__device__ __forceinline__ void decode_key_group(const KeyGroupRaw& raw, __nv_bfloat162 (&out)[8]) {
+    const std::uint32_t words[4] = {raw.codes.x, raw.codes.y, raw.codes.z, raw.codes.w};
+    if (raw.kind == KeyKind::Window) {
+        const float scale = detail::ue8m0_value(raw.scale);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const std::uint32_t byte = (words[i / 4] >> (8 * (i % 4))) & 0xFFU;
-        out[i]                   = __floats2bfloat162_rn(detail::e2m1_value(byte & 0xFU) * scale,
-                                                         detail::e2m1_value(byte >> 4) * scale);
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t word = words[i / 2] >> (16 * (i % 2));
+            out[i] = __floats2bfloat162_rn(detail::e4m3_value(word & 0xFFU) * scale,
+                                           detail::e4m3_value((word >> 8) & 0xFFU) * scale);
+        }
+    } else if (raw.kind == KeyKind::Main) {
+        const float scale = detail::e4m3_value(raw.scale);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t byte = (words[i / 4] >> (8 * (i % 4))) & 0xFFU;
+            out[i] = __floats2bfloat162_rn(detail::e2m1_value(byte & 0xFU) * scale,
+                                           detail::e2m1_value(byte >> 4) * scale);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { out[i] = __floats2bfloat162_rn(0.0F, 0.0F); }
     }
 }
 
@@ -149,7 +172,7 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
     auto* q_tile    = reinterpret_cast<__nv_bfloat16*>(smem);
     auto* k_tile    = reinterpret_cast<__nv_bfloat16*>(smem + kAttnTileBytes);
     auto* s_partial = reinterpret_cast<float*>(smem + 2 * kAttnTileBytes);
-    auto* valid     = reinterpret_cast<float*>(s_partial + 4 * kAttnHeadsPerCta * kAttnChunk);
+    auto* valid = reinterpret_cast<float*>(s_partial + kAttnWarps * kAttnHeadsPerCta * kAttnChunk);
     auto* row_state = valid + kAttnChunk; // [2][16]: maxima, sums
     auto* o_state   = reinterpret_cast<float*>(smem);
 
@@ -195,47 +218,57 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
     __syncthreads();
 
     // Online-softmax state of rows g = lane / 4 and g + 8 (identical in every warp).
-    const int g            = lane_id / 4;
-    float row_max[2]       = {-INFINITY, -INFINITY};
-    float row_sum[2]       = {0.0F, 0.0F};
-    float acc[16][4]       = {};
-    const int slots        = kSparseMqaWindow + a.selected;
-    const int begin        = live ? slots * split / Splits : 0;
-    const int end          = live ? slots * (split + 1) / Splits : 0;
-    constexpr float kScale = 0.044194173824159216F; // 1 / sqrt(512)
-    const auto q_base      = static_cast<unsigned>(__cvta_generic_to_shared(q_tile));
-    const auto k_base      = static_cast<unsigned>(__cvta_generic_to_shared(k_tile));
+    const int g                     = lane_id / 4;
+    float row_max[2]                = {-INFINITY, -INFINITY};
+    float row_sum[2]                = {0.0F, 0.0F};
+    float acc[kAttnWarpDims / 8][4] = {};
+    const int slots                 = kSparseMqaWindow + a.selected;
+    const int begin                 = live ? slots * split / Splits : 0;
+    const int end                   = live ? slots * (split + 1) / Splits : 0;
+    constexpr float kScale          = 0.044194173824159216F; // 1 / sqrt(512)
+    const auto q_base               = static_cast<unsigned>(__cvta_generic_to_shared(q_tile));
+    const auto k_base               = static_cast<unsigned>(__cvta_generic_to_shared(k_tile));
 
-    for (int chunk = begin; chunk < end; chunk += kAttnChunk) {
-        // Decode: 16 rows x 32 groups of 16 elements, four units per thread.
-        for (int unit = thread; unit < kAttnChunk * 32; unit += kAttnThreads) {
-            const int key  = unit / 32;
-            const int part = unit % 32;
-            const int slot = chunk + key;
+    // Key groups of a chunk: unit thread + 256 i (i < kGroupsPerThread) is group unit % 32 of key
+    // unit / 32.
+    constexpr int kGroupsPerThread = kAttnChunk * 32 / kAttnThreads;
+    KeyGroupRaw raw[kGroupsPerThread];
+    const auto fetch_chunk = [&](int chunk) {
+#pragma unroll
+        for (int i = 0; i < kGroupsPerThread; ++i) {
+            const int unit = thread + kAttnThreads * i;
+            const int slot = chunk + unit / 32;
             bool window    = true;
             const std::uint8_t* row =
                 slot < end ? key_row(a, column, position, lane, slot, &window) : nullptr;
-            __nv_bfloat162 values[8];
-            if (row == nullptr) {
+            raw[i] = fetch_key_group(row, window, unit % 32);
+        }
+    };
+    if (begin < end) { fetch_chunk(begin); }
+
+    for (int chunk = begin; chunk < end; chunk += kAttnChunk) {
+        // Decode the fetched chunk exactly into BF16, then issue the next chunk's loads so they
+        // overlap this chunk's products.
 #pragma unroll
-                for (int i = 0; i < 8; ++i) { values[i] = __floats2bfloat162_rn(0.0F, 0.0F); }
-            } else if (window) {
-                decode_window_group(row, part, values);
-            } else {
-                decode_main_group(row, part, values);
-            }
+        for (int i = 0; i < kGroupsPerThread; ++i) {
+            const int unit = thread + kAttnThreads * i;
+            const int key  = unit / 32;
+            const int part = unit % 32;
+            __nv_bfloat162 values[8];
+            decode_key_group(raw[i], values);
             auto* target = reinterpret_cast<uint4*>(k_tile + key * kAttnRowPitch + 16 * part);
             target[0]    = *reinterpret_cast<const uint4*>(&values[0]);
             target[1]    = *reinterpret_cast<const uint4*>(&values[4]);
-            if (part == 0) { valid[key] = row != nullptr ? 0.0F : -INFINITY; }
+            if (part == 0) { valid[key] = raw[i].kind != KeyKind::Invalid ? 0.0F : -INFINITY; }
         }
+        if (chunk + kAttnChunk < end) { fetch_chunk(chunk + kAttnChunk); }
         __syncthreads();
 
-        // Partial logits over this warp's 128 dimensions: two 8-key tiles.
+        // Partial logits over this warp's 64 dimensions: two 8-key tiles.
         float s[2][4] = {};
 #pragma unroll
-        for (int step = 0; step < 8; ++step) {
-            const int k0 = 128 * warp + 16 * step;
+        for (int step = 0; step < kAttnWarpDims / 16; ++step) {
+            const int k0 = kAttnWarpDims * warp + 16 * step;
             unsigned a0, a1, a2, a3;
             ldmatrix_x4(a0, a1, a2, a3,
                         q_base + 2U * static_cast<unsigned>((lane_id % 16) * kAttnRowPitch + k0 +
@@ -267,7 +300,7 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
                 const int col = 8 * tile + 2 * (lane_id % 4) + (e % 2);
                 float total   = 0.0F;
 #pragma unroll
-                for (int w = 0; w < 4; ++w) {
+                for (int w = 0; w < kAttnWarps; ++w) {
                     total += s_partial[(w * kAttnHeadsPerCta + row) * kAttnChunk + col];
                 }
                 logit[tile][e] = total * kScale + valid[col];
@@ -300,7 +333,7 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
             row_sum[half] = row_sum[half] * scale_old[half] + sum;
         }
 #pragma unroll
-        for (int n = 0; n < 16; ++n) {
+        for (int n = 0; n < kAttnWarpDims / 8; ++n) {
             acc[n][0] *= scale_old[0];
             acc[n][1] *= scale_old[0];
             acc[n][2] *= scale_old[1];
@@ -321,8 +354,8 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
             lo[r] = *reinterpret_cast<const unsigned*>(&l2);
         }
 #pragma unroll
-        for (int pair = 0; pair < 8; ++pair) {
-            const int n0 = 128 * warp + 16 * pair;
+        for (int pair = 0; pair < kAttnWarpDims / 16; ++pair) {
+            const int n0 = kAttnWarpDims * warp + 16 * pair;
             unsigned b0, b1, b2, b3;
             ldmatrix_x4_t(b0, b1, b2, b3,
                           k_base +
@@ -341,10 +374,10 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
 
     // Publish this CTA's unnormalized state (the tiles are dead after the last barrier).
 #pragma unroll
-    for (int n = 0; n < 16; ++n) {
-        const int col                                  = 128 * warp + 8 * n + 2 * (lane_id % 4);
-        o_state[g * kSparseMqaHeadDim + col]           = acc[n][0];
-        o_state[g * kSparseMqaHeadDim + col + 1]       = acc[n][1];
+    for (int n = 0; n < kAttnWarpDims / 8; ++n) {
+        const int col                            = kAttnWarpDims * warp + 8 * n + 2 * (lane_id % 4);
+        o_state[g * kSparseMqaHeadDim + col]     = acc[n][0];
+        o_state[g * kSparseMqaHeadDim + col + 1] = acc[n][1];
         o_state[(g + 8) * kSparseMqaHeadDim + col]     = acc[n][2];
         o_state[(g + 8) * kSparseMqaHeadDim + col + 1] = acc[n][3];
     }
@@ -360,9 +393,10 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
         __syncthreads();
     }
 
+    // The merge uses warps 0..3 (thread i: head i / 8, eight dimensions of a 64-wide slice).
     constexpr int kSlices = Splits > 1 ? 1 : kSparseMqaHeadDim / 64;
     const int head        = thread / 8;
-    for (int slice = 0; slice < kSlices; ++slice) {
+    for (int slice = 0; slice < kSlices && thread < 128; ++slice) {
         const int first = 64 * (Splits > 1 ? split : slice) + 8 * (thread % 8);
         float o[8]      = {};
         if (live) {

@@ -51,10 +51,15 @@ __device__ __forceinline__ std::uint32_t e2m1_encode(float q) {
     return mag | (signbit(q) ? 8U : 0U);
 }
 
+// The E2M1 value of a nibble, built from its bits (a lookup table would live in local memory):
+// exponent field e = bits 1..2 and mantissa m = bit 0 give m / 2 for e = 0 and
+// 2^(e - 1) (1 + m / 2) otherwise.
 __device__ __forceinline__ float e2m1_value(std::uint32_t nibble) {
-    constexpr float kMagnitude[8] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
-    const float magnitude         = kMagnitude[nibble & 7U];
-    return (nibble & 8U) != 0U ? -magnitude : magnitude;
+    const std::uint32_t e = (nibble >> 1) & 3U;
+    const std::uint32_t m = nibble & 1U;
+    const std::uint32_t magnitude =
+        e == 0U ? (m != 0U ? 0x3F000000U : 0U) : ((e + 126U) << 23) | (m << 22);
+    return __uint_as_float(magnitude | ((nibble & 8U) << 28));
 }
 
 // Twice the E2M1 value as an int8 (exact: {0, 1, 2, 3, 4, 6, 8, 12} with sign), four nibbles at

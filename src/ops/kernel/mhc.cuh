@@ -31,8 +31,9 @@ __device__ __forceinline__ float mhc_sigmoid(float x) { return 1.0F / (1.0F + ex
 // Thread i accumulates elements 2560 s + i + 256 j (j < 10) of every column against the 24
 // weight rows (coalesced across the warp), then a warp shuffle tree, a fixed-order sum over the
 // 8 warps and a fixed-order sum over the 8 CTAs (rank 0 reads the others' partials through
-// distributed shared memory) give the column's 24 dot products and its sum of squares. Thread
-// c < Columns of rank 0 then evaluates the sigmoids and the 20-pass Sinkhorn of column c.
+// distributed shared memory) give the column's 24 dot products and its sum of squares. The 16
+// lanes 16 c .. 16 c + 15 of rank 0 then evaluate the sigmoids and the 20-pass Sinkhorn of column
+// c, one comb element per lane.
 // Shared memory: warp partials [8][Columns * 25] and CTA partials [Columns * 25]. Barriers: the
 // warp partials, the CTA partials (cluster barrier), and a final cluster barrier that keeps every
 // CTA's partials alive until rank 0 has read them.
@@ -96,60 +97,43 @@ __global__ void __launch_bounds__(kMhcCoeffThreads)
             warp_part[0][thread] = s;
         }
         __syncthreads();
-        if (thread < Columns && first + thread < columns) {
-            const float* m_raw   = &warp_part[0][thread * kMhcCoeffSums];
+        // 16 lanes per column: lane e = 4 j + k of group c owns comb[j][k]; lanes 0..3 also
+        // produce pre_j and lanes 4..7 post_j. Row sums reduce over xor 1 and 2 (k), column sums
+        // over xor 4 and 8 (j). Every lane of the participating warps runs the shuffles.
+        const int c      = thread / 16;
+        const int e      = thread % 16;
+        const bool owner = c < Columns && first + c < columns;
+        if (thread < 32 * ((Columns * 16 + 31) / 32)) {
+            const float* m_raw   = &warp_part[0][min(c, Columns - 1) * kMhcCoeffSums];
             const float rstd     = rsqrtf(m_raw[kMhcMixes] / static_cast<float>(kMhcFlat) + 1e-20F);
-            const std::int64_t t = first + thread;
-            float m[kMhcMixes];
-#pragma unroll
-            for (int o = 0; o < kMhcMixes; ++o) { m[o] = m_raw[o] * rstd; }
-#pragma unroll
-            for (int j = 0; j < kMhcCopies; ++j) {
-                pre[t * kMhcCopies + j] = mhc_sigmoid(fmaf(m[j], scale[0], base[j])) + 1e-6F;
+            const std::int64_t t = first + c;
+            if (owner && e < 4) {
+                pre[t * kMhcCopies + e] =
+                    mhc_sigmoid(fmaf(m_raw[e] * rstd, scale[0], base[e])) + 1e-6F;
+            } else if (owner && e < 8) {
+                const int j = e - 4;
                 post[t * kMhcCopies + j] =
-                    2.0F * mhc_sigmoid(fmaf(m[4 + j], scale[1], base[4 + j]));
+                    2.0F * mhc_sigmoid(fmaf(m_raw[4 + j] * rstd, scale[1], base[4 + j]));
             }
-            float c[4][4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float row_max = -INFINITY;
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    c[j][k] = fmaf(m[8 + 4 * j + k], scale[2], base[8 + 4 * j + k]);
-                    row_max = fmaxf(row_max, c[j][k]);
-                }
-                float sum = 0.0F;
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    c[j][k] = expf(c[j][k] - row_max);
-                    sum += c[j][k];
-                }
-#pragma unroll
-                for (int k = 0; k < 4; ++k) { c[j][k] = c[j][k] / sum + 1e-6F; }
-            }
-            const auto normalize_columns = [&] {
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const float sum = ((c[0][k] + c[1][k]) + c[2][k]) + c[3][k] + 1e-6F;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) { c[j][k] /= sum; }
-                }
+            const auto row_sum = [](float v) {
+                v += __shfl_xor_sync(kFullWarpMask, v, 1);
+                return v + __shfl_xor_sync(kFullWarpMask, v, 2);
             };
-            normalize_columns();
+            const auto column_sum = [](float v) {
+                v += __shfl_xor_sync(kFullWarpMask, v, 4);
+                return v + __shfl_xor_sync(kFullWarpMask, v, 8);
+            };
+            float v      = fmaf(m_raw[8 + e] * rstd, scale[2], base[8 + e]);
+            float row_mx = fmaxf(v, __shfl_xor_sync(kFullWarpMask, v, 1));
+            row_mx       = fmaxf(row_mx, __shfl_xor_sync(kFullWarpMask, row_mx, 2));
+            v            = expf(v - row_mx);
+            v            = v / row_sum(v) + 1e-6F;
+            v /= column_sum(v) + 1e-6F;
             for (int pass = 1; pass < kMhcSinkhornIterations; ++pass) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float sum = ((c[j][0] + c[j][1]) + c[j][2]) + c[j][3] + 1e-6F;
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) { c[j][k] /= sum; }
-                }
-                normalize_columns();
+                v /= row_sum(v) + 1e-6F;
+                v /= column_sum(v) + 1e-6F;
             }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-#pragma unroll
-                for (int k = 0; k < 4; ++k) { comb[t * 16 + 4 * j + k] = c[j][k]; }
-            }
+            if (owner) { comb[t * 16 + e] = v; }
         }
     }
     detail::cluster_sync();

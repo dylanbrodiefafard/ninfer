@@ -229,37 +229,57 @@ __global__ void __launch_bounds__(kIndexThreads) index_select_kernel(IndexSelect
     // Keys of tile `tile` (rows and unit maxima) into row_out[256] and unit_out[32]. Every thread
     // must call it.
     const auto compute_tile = [&](int tile, std::uint32_t* row_out, std::uint32_t* unit_out) {
-        for (int local = warp; local < kIndexTileUnits; local += kIndexWarps) {
-            const int unit        = unit_first + kIndexTileUnits * tile + local;
-            const bool exist      = unit < unit_last;
-            const int block       = exist ? unit_block(unit) : -1;
-            std::uint32_t keys[2] = {0U, 0U};
-            if (scored) {
-                unsigned bfrag[4][2]          = {};
+        // Warp w scores the tile's units w, w + 8, w + 16, w + 24. Every load of the four units
+        // (their table entries, the lane's code word per block and its two scale rows) is issued
+        // before any of them is consumed, so the warp waits on one dependent load chain per tile
+        // instead of one per unit.
+        constexpr int kUnits = kIndexTileUnits / kIndexWarps;
+        int block[kUnits];
+        bool exist[kUnits];
+        std::uint32_t code_word[kUnits][4]  = {};
+        std::uint32_t scale_word[kUnits][2] = {};
+        bool valid[kUnits][2]               = {};
+#pragma unroll
+        for (int u = 0; u < kUnits; ++u) {
+            const int unit = unit_first + kIndexTileUnits * tile + warp + kIndexWarps * u;
+            exist[u]       = unit < unit_last;
+            block[u]       = exist[u] ? unit_block(unit) : -1;
+        }
+        if (scored) {
+#pragma unroll
+            for (int u = 0; u < kUnits; ++u) {
                 const std::uint8_t* code_row  = nullptr;
                 const std::uint8_t* scale_row = nullptr;
-                if (block >= 0 && row_address(8 * block + g, &code_row, &scale_row)) {
+                if (block[u] >= 0 && row_address(8 * block[u] + g, &code_row, &scale_row)) {
 #pragma unroll
                     for (int b = 0; b < 4; ++b) {
-                        const std::uint32_t word =
+                        code_word[u][b] =
                             *reinterpret_cast<const std::uint32_t*>(code_row + 16 * b + 4 * quad);
-                        bfrag[b][0] = detail::e2m1x4_to_s8x4(word & 0xFFFFU);
-                        bfrag[b][1] = detail::e2m1x4_to_s8x4(word >> 16);
                     }
                 }
-                float kscale[2][4] = {};
-                bool valid[2]      = {false, false};
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    if (block >= 0 &&
-                        row_address(8 * block + 2 * quad + j, &code_row, &scale_row)) {
-                        valid[j] = true;
-                        const std::uint32_t word =
-                            *reinterpret_cast<const std::uint32_t*>(scale_row);
+                    if (block[u] >= 0 &&
+                        row_address(8 * block[u] + 2 * quad + j, &code_row, &scale_row)) {
+                        valid[u][j]      = true;
+                        scale_word[u][j] = *reinterpret_cast<const std::uint32_t*>(scale_row);
+                    }
+                }
+            }
+        }
 #pragma unroll
-                        for (int b = 0; b < 4; ++b) {
-                            kscale[j][b] = detail::ue8m0_value((word >> (8 * b)) & 0xFFU);
-                        }
+        for (int u = 0; u < kUnits; ++u) {
+            const int local       = warp + kIndexWarps * u;
+            std::uint32_t keys[2] = {0U, 0U};
+            if (scored) {
+                float kscale[2][4];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        kscale[j][b] =
+                            valid[u][j] ? detail::ue8m0_value((scale_word[u][j] >> (8 * b)) & 0xFFU)
+                                        : 0.0F;
                     }
                 }
                 float partial[2] = {0.0F, 0.0F};
@@ -268,9 +288,11 @@ __global__ void __launch_bounds__(kIndexThreads) index_select_kernel(IndexSelect
                     int acc[4][4] = {};
 #pragma unroll
                     for (int b = 0; b < 4; ++b) {
+                        const std::uint32_t word = code_word[u][b];
                         mma_s8(acc[b][0], acc[b][1], acc[b][2], acc[b][3], afrag[mt][b][0],
-                               afrag[mt][b][1], afrag[mt][b][2], afrag[mt][b][3], bfrag[b][0],
-                               bfrag[b][1]);
+                               afrag[mt][b][1], afrag[mt][b][2], afrag[mt][b][3],
+                               detail::e2m1x4_to_s8x4(word & 0xFFFFU),
+                               detail::e2m1x4_to_s8x4(word >> 16));
                     }
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
@@ -291,13 +313,13 @@ __global__ void __launch_bounds__(kIndexThreads) index_select_kernel(IndexSelect
                     for (int offset = 4; offset < 32; offset <<= 1) {
                         partial[j] += __shfl_xor_sync(kFullWarpMask, partial[j], offset);
                     }
-                    keys[j] = valid[j] ? detail::score_key(partial[j]) : 0U;
+                    keys[j] = valid[u][j] ? detail::score_key(partial[j]) : 0U;
                 }
             } else {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    const int row = 8 * block + 2 * quad + j;
-                    keys[j]       = block >= 0 && row < visible ? 1U : 0U;
+                    const int row = 8 * block[u] + 2 * quad + j;
+                    keys[j]       = block[u] >= 0 && row < visible ? 1U : 0U;
                 }
             }
             if (lane_id < 4) {
@@ -307,8 +329,8 @@ __global__ void __launch_bounds__(kIndexThreads) index_select_kernel(IndexSelect
             std::uint32_t unit_key = max(keys[0], keys[1]);
             unit_key               = max(unit_key, __shfl_xor_sync(kFullWarpMask, unit_key, 1));
             unit_key               = max(unit_key, __shfl_xor_sync(kFullWarpMask, unit_key, 2));
-            if (exist && block == (visible - 1) / 8) { unit_key = kPinnedKey; }
-            if (lane_id == 0) { unit_out[local] = exist ? unit_key : 0U; }
+            if (exist[u] && block[u] == (visible - 1) / 8) { unit_key = kPinnedKey; }
+            if (lane_id == 0) { unit_out[local] = exist[u] ? unit_key : 0U; }
         }
     };
 

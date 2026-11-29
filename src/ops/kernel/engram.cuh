@@ -24,13 +24,18 @@ inline constexpr int kEngramGroups       = kEngramRowsPerColumn * kEngramGroupsP
 // Converts one IQ4_NL block (2-byte aligned) into its 32 int8 codes and returns d.
 __device__ __forceinline__ float iq4nl_block_codes(const std::uint8_t* block,
                                                    std::uint32_t (&codes)[8], int& code_sum) {
-    constexpr int kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                 1,    13,   25,  38,  53,  69,  89,  113};
-    const auto* words         = reinterpret_cast<const std::uint16_t*>(block);
-    const float d             = __half2float(__ushort_as_half(words[0]));
-    std::uint32_t low[4]      = {};
-    std::uint32_t high[4]     = {};
-    code_sum                  = 0;
+    // kvalues {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113} as
+    // signed bytes, looked up with a byte permute (an indexed table would live in local memory).
+    const auto value = [](std::uint32_t index) {
+        const std::uint32_t byte = index < 8U ? __byte_perm(0xBFAD9881U, 0xF6EADDCFU, index)
+                                              : __byte_perm(0x26190D01U, 0x71594535U, index & 7U);
+        return static_cast<int>(static_cast<std::int8_t>(byte & 0xFFU));
+    };
+    const auto* words     = reinterpret_cast<const std::uint16_t*>(block);
+    const float d         = __half2float(__ushort_as_half(words[0]));
+    std::uint32_t low[4]  = {};
+    std::uint32_t high[4] = {};
+    code_sum              = 0;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
         const std::uint32_t pair = words[1 + w]; // qs bytes 2 w and 2 w + 1
@@ -38,8 +43,8 @@ __device__ __forceinline__ float iq4nl_block_codes(const std::uint8_t* block,
         for (int b = 0; b < 2; ++b) {
             const int j              = 2 * w + b;
             const std::uint32_t byte = (pair >> (8 * b)) & 0xFFU;
-            const int lo             = kValues[byte & 15U];
-            const int hi             = kValues[byte >> 4];
+            const int lo             = value(byte & 15U);
+            const int hi             = value(byte >> 4);
             code_sum += lo + hi;
             low[j / 4] |= (static_cast<std::uint32_t>(lo) & 0xFFU) << (8 * (j % 4));
             high[j / 4] |= (static_cast<std::uint32_t>(hi) & 0xFFU) << (8 * (j % 4));
