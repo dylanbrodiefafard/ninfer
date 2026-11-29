@@ -12,7 +12,6 @@ namespace ninfer::test::linear {
 
 enum class ActivationCompute : std::uint8_t {
     A16,
-    A8,
     A4,
 };
 
@@ -55,6 +54,10 @@ quantized_weight::PackedWeight make_w8g32_f16s_weight(std::int32_t n, std::int32
                                                       std::uint32_t seed);
 quantized_weight::PackedWeight make_nvfp4_weight(std::int32_t n, std::int32_t k,
                                                  std::uint32_t seed);
+// An NVFP4 weight without an activation divisor (input_scale_divisor 0), as an A16-only artifact
+// stores it.
+quantized_weight::PackedWeight make_nvfp4_a16_weight(std::int32_t n, std::int32_t k,
+                                                     std::uint32_t seed);
 quantized_weight::PackedWeight make_fp8_weight(std::int32_t n, std::int32_t k, std::uint32_t seed);
 
 void cpu_linear_gemm_fp64(const float* weight, const float* activation, double* output,
@@ -76,5 +79,13 @@ int run_packed_sequences_matches_panels(std::string_view label, WeightGenerator 
                                         std::span<const std::int32_t> batch_sizes,
                                         ops::LinearPolicy policy = ops::LinearPolicy::A16Only,
                                         bool verify_convenience  = true);
+
+// The A16 convenience `linear_packed_sequences` equals one `linear` launch at T = width * batch
+// bit for bit (the contract of an aggregated route); the launch itself is checked against the
+// FP64 oracle by `run_shape`.
+int run_packed_sequences_matches_single_launch(std::string_view label, WeightGenerator generator,
+                                               std::int32_t n, std::int32_t k, std::uint32_t seed,
+                                               std::int32_t sequence_width,
+                                               std::span<const std::int32_t> batch_sizes);
 
 } // namespace ninfer::test::linear

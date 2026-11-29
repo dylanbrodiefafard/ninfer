@@ -28,6 +28,18 @@ constexpr Sha256Digest kReasoningEffortTemplateDigest{
     0xd3, 0xe2, 0xa7, 0x25, 0xb6, 0xc2, 0x58, 0x6a, 0xaa, 0x3a, 0x8a, 0xf9, 0xd7, 0xa8, 0x10, 0x41,
 };
 
+// Qwen3.8-Flash-Next ships the ReasoningEffort template with one change: each assistant body,
+// from the text after `<|im_start|>assistant\n` through its `<|im_end|>`, is wrapped in a
+// Hugging Face `{%- generation %}...{%- endgeneration %}` block, and the header and trailing
+// newline move into separate output statements around it. The block only marks assistant spans
+// for training masks and emits its body unchanged, and the whitespace control on the new tags
+// and their neighbours strips all template whitespace between them, so both templates render
+// byte-identical prompts and share one semantics.
+constexpr Sha256Digest kFlashNextReasoningEffortTemplateDigest{
+    0xaf, 0x16, 0xf6, 0x54, 0x96, 0x8d, 0x47, 0xd0, 0x9a, 0x6c, 0x60, 0x4e, 0x00, 0x37, 0x0b, 0x12,
+    0xdb, 0xc2, 0x1f, 0x76, 0x45, 0x6f, 0x59, 0xc9, 0xe9, 0x8b, 0x82, 0xe8, 0x4d, 0x9f, 0x63, 0x75,
+};
+
 constexpr std::string_view kLowReasoningInstructions =
     "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
     "the conclusion without unnecessary elaboration.";
@@ -656,7 +668,9 @@ void append_rendered_messages(RenderBuffer& rendered, const std::vector<ChatMess
                               int& image_count, int& video_count,
                               std::optional<RewriteCheckpointByteSpec>* rewrite_checkpoint,
                               std::vector<std::size_t>* turn_closure_offsets,
-                              std::optional<bool>* latest_assistant_has_reasoning = nullptr) {
+                              std::optional<bool>* latest_assistant_has_reasoning = nullptr,
+                              std::optional<std::size_t>* system_prompt_end       = nullptr) {
+    bool leading_instructions = true;
     for (std::size_t i = begin; i < messages.size(); ++i) {
         const ChatMessage& message = messages[i];
         if (is_instruction_role(message.role)) { validate_instruction_message(message); }
@@ -666,8 +680,10 @@ void append_rendered_messages(RenderBuffer& rendered, const std::vector<ChatMess
             rendered.markup("<|im_start|>system\n");
             rendered.append(content);
             rendered.markup("<|im_end|>\n");
+            if (leading_instructions && system_prompt_end) { *system_prompt_end = rendered.size(); }
             continue;
         }
+        leading_instructions = false;
         if (message.role == ChatRole::User) {
             rendered.markup("<|im_start|>user\n");
             rendered.append(content);
@@ -782,7 +798,8 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source) {
     if (digest == kThinkingToggleTemplateDigest) {
         return CompiledChatTemplate(ChatTemplateSemantics::ThinkingToggle);
     }
-    if (digest == kReasoningEffortTemplateDigest) {
+    if (digest == kReasoningEffortTemplateDigest ||
+        digest == kFlashNextReasoningEffortTemplateDigest) {
         return CompiledChatTemplate(ChatTemplateSemantics::ReasoningEffort);
     }
     throw std::invalid_argument("unsupported frontend/chat_template.jinja (sha256 " +
@@ -839,6 +856,9 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         rendered.markup("<|im_end|>\n");
     }
 
+    auto system_prompt_end       = options.mark_system_prompt && rendered.size() != 0
+                                       ? std::optional<std::size_t>(rendered.size())
+                                       : std::nullopt;
     const long last_query_index  = last_real_user_query(messages);
     const bool preserve_thinking = options.preserve_thinking.value_or(effort_template);
     std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
@@ -850,7 +870,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     append_rendered_messages(
         rendered, messages, message_begin, options, effort_template, preserve_thinking,
         last_query_index, image_count, video_count, &rewrite_checkpoint,
-        preserve_thinking ? nullptr : &turn_closure_offsets, &latest_assistant_has_reasoning);
+        preserve_thinking ? nullptr : &turn_closure_offsets, &latest_assistant_has_reasoning,
+        options.mark_system_prompt ? &system_prompt_end : nullptr);
 
     if (options.add_generation_prompt) {
         rendered.markup("<|im_start|>assistant\n");
@@ -889,7 +910,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     return RenderedChat{.text                 = std::move(fragment.text),
                         .literal_spans        = std::move(fragment.literal_spans),
                         .rewrite_checkpoint   = rewrite_checkpoint,
-                        .turn_closure_offsets = std::move(turn_closure_offsets)};
+                        .turn_closure_offsets = std::move(turn_closure_offsets),
+                        .system_prompt_end    = system_prompt_end};
 }
 
 RenderedFragment CompiledChatTemplate::render_fragment(const std::vector<ChatMessage>& messages,

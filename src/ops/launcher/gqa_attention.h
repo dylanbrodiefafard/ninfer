@@ -28,12 +28,12 @@ struct GqaSmallTInvocation {
 std::int32_t gqa_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
                                           DType cache_dtype, GqaExecutionEnvelope envelope);
 
-// Largest query width one small-T launch covers for this head geometry (27B: 8, 35B: 6).
+// Largest query width one small-T launch covers for this head geometry.
 std::int32_t gqa_attention_small_t_max_tokens(std::int32_t q_heads);
 bool gqa_attention_uses_small_t(std::int32_t q_heads, std::int32_t tokens);
 
 // dense_nvfp4: the call would run the dense NVFP4 Prompt kernel (U8 cache without S3, no
-// Sparge/XAttention skip, no dump). Only such 27B calls move short appends to six-row chunks;
+// Sparge/XAttention skip, no dump). Only such calls move short appends to six-row chunks;
 // every skip, S3, and dump profile keeps its Prompt-route semantics.
 GqaAttentionRoute gqa_attention_resolve_route(std::int32_t q_heads, std::int32_t width,
                                               std::int32_t batch_size,
@@ -65,30 +65,18 @@ std::int32_t gqa_attention_prompt_split_capacity(std::int32_t q_heads, std::int3
 std::int32_t gqa_attention_prompt_splits(std::int32_t q_heads, std::int32_t width,
                                          std::uint32_t visible_keys);
 
-struct GqaSmallTKeepScratch {
-    // Sparge-decode tile-skip scratch (all empty unless the sage tile-skip is
-    // engaged: keep_frac < 1 + the k_mean plane + a T=1 step).
-    Tensor keep_tiles;         // [batch*KVHeads][max_keep] kept-tile index (i32)
-    Tensor keep_count;         // [batch*KVHeads] kept-tile count (i32)
-    Tensor split_off;          // [batch*KVHeads][splits+1] per-split keep prefix (i32)
-    std::int32_t max_keep = 0; // per-(kv,batch) keep-list capacity
-};
-
 void gqa_attention_small_t_launch(
     const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     GqaExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
     Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out, cudaStream_t stream,
-    const Tensor& ancestor_mask = {}, const Tensor& prefix_lengths = {}, float keep_frac = 1.0f,
-    const GqaSmallTKeepScratch& keep = {});
+    const Tensor& ancestor_mask = {}, const Tensor& prefix_lengths = {});
 
 void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& positions, float scale,
                                          const PagedKVLayerView& cache,
                                          GqaExecutionEnvelope envelope, Tensor& partial_acc,
                                          Tensor& partial_m, Tensor& partial_l, Tensor& out,
-                                         cudaStream_t stream, float keep_frac = 1.0f,
-                                         const GqaSmallTKeepScratch& keep = {},
-                                         GqaS3DecodeRankDump* rank_dump   = nullptr);
+                                         cudaStream_t stream);
 
 void gqa_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tensor& v,
                                  const Tensor& positions, const Tensor& valid_columns,

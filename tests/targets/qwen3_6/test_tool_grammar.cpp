@@ -347,7 +347,14 @@ int main(int argc, char** argv) {
                                           "</invoke\n\n</parameter=",
                                           "<parameter=limit>\n",
                                           "<function = null>",
-                                          "call = null>"};
+                                          "call = null>",
+                                          " \"",
+                                          "Synthetic",
+                                          " text for the grammar test.",
+                                          "{\"summary\":",
+                                          "\"}",
+                                          std::string(64, ' '),
+                                          "  \""};
     auto added = Json::array();
     for (std::size_t i = 0; i < pieces.size(); ++i) {
         added.push_back(Json{{"id", i + 1},
@@ -380,6 +387,97 @@ int main(int argc, char** argv) {
             std::cerr << label << '\n';
         }
     };
+    // Response JSON must admit the model's ordinary space-plus-quote token after a colon.
+    // Forcing compact separators can replace it with a token such as `":"`, which is
+    // schema-valid but closes a free-form string before any prose is generated.
+    const auto piece_id = [&](std::string_view bytes) {
+        return static_cast<ninfer::TokenId>(std::find(pieces.begin(), pieces.end(), bytes) -
+                                            pieces.begin() + 1);
+    };
+    for (bool reasoning : {false, true}) {
+        for (auto kind :
+             {ninfer::OutputConstraintKind::JsonSchema, ninfer::OutputConstraintKind::JsonObject}) {
+            const auto response = compiler.compile(
+                {}, reasoning,
+                ninfer::OutputConstraint{
+                    kind,
+                    kind == ninfer::OutputConstraintKind::JsonSchema
+                        ? R"({"type":"object","properties":{"summary":{"type":"string","minLength":30}},"required":["summary"]})"
+                        : ""});
+            const std::string close  = reasoning ? "Reasoning about a call.</think>" : "";
+            const std::string prefix = reasoning ? close + "\n\n" : close;
+            auto document            = Json::parse(
+                R"({"summary":"Synthetic text with \"quotes\" — 你好.\nNext.","details":{"items":[{"n":3}]}})");
+            auto nested = document.at("details").at("items");
+            for (int depth = 0; depth < 12; ++depth) {
+                auto outer = Json::array();
+                outer.push_back(std::move(nested));
+                nested = std::move(outer);
+            }
+            document["details"]["items"] = std::move(nested);
+            const auto accepts           = [&](const std::string& text) {
+                xgrammar::GrammarMatcher matcher(response->compiled);
+                return matcher.AcceptString(text) && matcher.IsCompleted();
+            };
+            check(accepts(close + document.dump()), "response JSON rejected compact JSON");
+            check(accepts(prefix + document.dump(4)),
+                  "response JSON rejected four-space indentation beyond nine levels");
+            xgrammar::GrammarMatcher leading(response->compiled);
+            check(!leading.AcceptString(prefix + "\n{"), "response JSON admitted a leading LF");
+            xgrammar::GrammarMatcher empty(response->compiled);
+            check(empty.AcceptString(prefix) && !empty.IsCompleted() && !empty.AcceptToken(7),
+                  "response JSON treated framing alone as a complete document");
+
+            constexpr std::size_t max_gap_chars = 65;
+            const std::string gap               = "\n" + std::string(max_gap_chars - 1, ' ');
+            const std::string key               = prefix + "{\"summary\":";
+            const std::string value =
+                Json("a" + std::string(max_gap_chars + 1, ' ') + "b").dump() + "}";
+            std::string spaced = key;
+            spaced.append(gap).append(value);
+            check(accepts(spaced),
+                  "response JSON rejected a gap at the limit or string whitespace");
+            spaced.insert(key.size() + gap.size(), 1, ' ');
+            xgrammar::GrammarMatcher overlong(response->compiled);
+            check(!overlong.AcceptString(spaced), "response JSON admitted a gap beyond the limit");
+            xgrammar::GrammarMatcher invalid(response->compiled);
+            check(!invalid.AcceptString(key + " \"Synthetic text with a raw\nnewline\"}"),
+                  "response JSON admitted an unescaped string newline");
+            if (kind == ninfer::OutputConstraintKind::JsonSchema) {
+                xgrammar::GrammarMatcher wrong(response->compiled);
+                check(!wrong.AcceptString(key + R"({"summary":"nested"}})"),
+                      "whitespace support weakened the summary string schema");
+                xgrammar::GrammarMatcher too_short(response->compiled);
+                check(!too_short.AcceptString(key + "\"\"}"),
+                      "response JSON admitted an empty string with minLength 30");
+            }
+            fi::TokenGrammarState state(response);
+            std::vector<ninfer::TokenId> committed;
+            if (reasoning) committed = {10, 11};
+            committed.push_back(piece_id("{\"summary\":"));
+            state.preview(committed);
+            state.commit_preview();
+            // The same space-plus-quote token must work on both branches, including the
+            // branch where it consumes the last whitespace byte of the gap.
+            const std::array tree{ninfer::TokenId{0},    piece_id(" \""),
+                                  piece_id("Synthetic"), piece_id(" text for the grammar test."),
+                                  piece_id("\"}"),       piece_id(std::string(64, ' ')),
+                                  piece_id(" \"")};
+            const std::array<std::int32_t, tree.size()> parents{-1, 0, 1, 2, 3, 0, 5};
+            std::vector<std::uint32_t> words(tree.size() * fi::TokenGrammarState::mask_words);
+            state.fill_masks(tree, parents, words);
+            const auto allowed = [&](std::size_t row, ninfer::TokenId id) {
+                return (words[row * fi::TokenGrammarState::mask_words + id / 32] &
+                        (1u << (id % 32))) != 0;
+            };
+            for (std::size_t node = 1; node < tree.size(); ++node) {
+                check(allowed(parents[node], tree[node]),
+                      "response JSON masked a valid speculative prose continuation");
+            }
+            check(allowed(0, piece_id("  \"")) && !allowed(5, piece_id("  \"")),
+                  "the speculative mask did not track the remaining gap across tokens");
+        }
+    }
     auto schema_grammar = [&](const Json& schema) {
         return compiler.compile(
             std::vector<std::string>{Json{

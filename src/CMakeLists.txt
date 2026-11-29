@@ -21,6 +21,7 @@ add_library(ninfer_core STATIC
   core/arena.cu
   core/device.cu
   core/device_copy.cu
+  core/stream_delay.cu
   core/dtype.cpp
   core/gdn_replay_records.cpp
   core/gdn_history.cpp
@@ -30,6 +31,7 @@ add_library(ninfer_core STATIC
   core/linear_attention_state.cpp
   core/layout.cpp
   core/tensor.cpp
+  core/host_memory.cpp
   core/decode_graph.cpp
   runtime/engine/admission_policy.cpp
   runtime/engine/kv_capacity.cpp
@@ -80,7 +82,6 @@ add_library(ninfer_ops STATIC
   ops/launcher/embed_gather.cu
   ops/launcher/gdn_gating.cu
   ops/launcher/gelu.cu
-  ops/launcher/bidirectional_gqa_attention.cu
   ops/launcher/swa.cu
   ops/launcher/gqa_attention_decode.cu
   ops/launcher/gqa_attention_decode_s3.cu
@@ -88,7 +89,6 @@ add_library(ninfer_ops STATIC
   ops/launcher/gqa_attention_prefill_s3.cu
   ops/launcher/gqa_attention_prefill_s3_tma.cu
   ops/launcher/gqa_attention_prefill_sparse.cu
-  ops/launcher/kv_cache_append_prefix.cu
   ops/launcher/l2norm.cu
   ops/launcher/layer_norm.cu
   ops/launcher/mtp_pack.cu
@@ -103,6 +103,15 @@ add_library(ninfer_ops STATIC
   ops/launcher/rope.cu
   ops/launcher/sampling.cu
   ops/launcher/grouped_dynamic_conv.cu
+  ops/launcher/hyper_connection.cu
+  ops/launcher/stream_mean.cu
+  ops/launcher/qsa.cu
+  ops/launcher/bf16_projection.cu
+  ops/launcher/moe_route.cu
+  ops/launcher/moe_expert_cache.cu
+  ops/launcher/moe_experts.cu
+  ops/launcher/moe_expert_partition.cu
+  ops/launcher/ple.cu
   ops/launcher/dflash2_path_select.cu
   ops/launcher/scalar.cu
   ops/launcher/scatter.cu
@@ -129,18 +138,12 @@ add_library(ninfer_ops STATIC
   ops/attn_input_proj/fp8/fp8_attn_input_a8.cu
   ops/attn_input_proj/fp8/fp8_attn_input_plan.cpp
   ops/attn_input_proj/nvfp4/nvfp4_attn_input_decode.cu
+  ops/attn_input_proj/nvfp4/nvfp4_attn_input_a16_mma.cu
   ops/attn_input_proj/nvfp4/nvfp4_attn_input_small_t.cu
   ops/attn_input_proj/nvfp4/nvfp4_attn_input_quantized.cu
   ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.cpp
-  ops/attn_input_proj/q4_q5/q4_q5_attn_input_gemm_mma.cu
-  ops/attn_input_proj/q4_q5/q4_q5_attn_input_small_t.cu
-  ops/attn_input_proj/q4_q5/q4_q5_attn_input_plan.cpp
-  ops/attn_input_proj/w8/w8_attn_input_decode.cu
-  ops/attn_input_proj/w8/w8_attn_input_gemm_mma.cu
-  ops/attn_input_proj/w8/w8_attn_input_gemm_simt.cu
-  ops/attn_input_proj/w8/w8_attn_input_gemm_splitk.cu
-  ops/attn_input_proj/w8/w8_attn_input_plan.cpp
   ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_decode.cu
+  ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_a16_mma.cu
   ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_small_t.cu
   ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_quantized.cu
   ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.cpp
@@ -150,25 +153,12 @@ add_library(ninfer_ops STATIC
   ops/gdn_input_proj/fp8/fp8_gdn_input_plan.cpp
   ops/gdn_input_proj/fp8/fp8_gdn_conv_fused.cu
   ops/gdn_input_proj/fp8/fp8_gdn_conv_plan.cpp
+  ops/gdn_input_proj/nvfp4/nvfp4_gdn_record_a8.cu
   ops/gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_decode.cu
-  ops/gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_small_t.cu
-  ops/gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_post.cu
   ops/gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_plan.cpp
-  ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_gemm_mma.cu
-  ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_independent.cu
-  ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_conv_snapshot.cu
-  ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_plan.cpp
   ops/gdn_input_proj/gdn_projected_conv.cu
-  ops/gdn_input_proj/w8/w8_gdn_input_decode.cu
-  ops/gdn_input_proj/w8/w8_gdn_input_gemm_mma.cu
-  ops/gdn_input_proj/w8/w8_gdn_input_gemm_splitk.cu
-  ops/gdn_input_proj/w8/w8_gdn_input_plan.cpp
   ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.cu
   ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.cpp
-  ops/linear/bf16/bf16_gemv.cu
-  ops/linear/bf16/bf16_gemm_mma.cu
-  ops/linear/bf16/bf16_small_t.cu
-  ops/linear/bf16/bf16_dispatch.cpp
   ops/common/memory_evict.cu
   ops/linear/nvfp4/nvfp4_format.cpp
   ops/linear/nvfp4/nvfp4_gemv.cu
@@ -184,7 +174,6 @@ add_library(ninfer_ops STATIC
   ops/linear/q5/q5_dispatch.cpp
   ops/linear/q5/q5_rowsplit_gemm_mma.cu
   ops/linear/q5/q5_rowsplit_gemm_simt.cu
-  ops/linear/q5/q5_rowsplit_gemv.cu
   ops/linear_add/bf16/bf16_linear_add_decode.cu
   ops/linear_add/bf16/bf16_linear_add_gemm_mma.cu
   ops/linear_add/bf16/bf16_linear_add_plan.cpp
@@ -196,25 +185,10 @@ add_library(ninfer_ops STATIC
   ops/linear_add/nvfp4/nvfp4_linear_add_small_t.cu
   ops/linear_add/nvfp4/nvfp4_linear_add_quantized.cu
   ops/linear_add/nvfp4/nvfp4_linear_add_plan.cpp
-  ops/linear_add/q5/q5_linear_add_gemm_mma.cu
-  ops/linear_add/q5/q5_linear_add_gemm_simt.cu
-  ops/linear_add/q5/q5_linear_add_gemv.cu
-  ops/linear_add/q5/q5_linear_add_plan.cpp
-  ops/linear_add/w8/w8_linear_add_gemm_mma.cu
-  ops/linear_add/w8/w8_linear_add_gemm_simt.cu
-  ops/linear_add/w8/w8_linear_add_gemm_splitk.cu
-  ops/linear_add/w8/w8_linear_add_plan.cpp
-  ops/linear_swiglu/q4/q4_linear_swiglu_gemm_mma.cu
-  ops/linear_swiglu/q4/q4_linear_swiglu_gemv.cu
-  ops/linear_swiglu/q4/q4_linear_swiglu_plan.cpp
   ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_decode.cu
   ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_small_t.cu
   ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_quantized.cu
   ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.cpp
-  ops/linear_swiglu/w8/w8_linear_swiglu_decode.cu
-  ops/linear_swiglu/w8/w8_linear_swiglu_gemm_mma.cu
-  ops/linear_swiglu/w8/w8_linear_swiglu_gemm_splitk.cu
-  ops/linear_swiglu/w8/w8_linear_swiglu_plan.cpp
   ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.cpp
   ops/linear_swiglu/fp8/fp8_linear_swiglu_decode.cu
   ops/linear_swiglu/fp8/fp8_linear_swiglu_small_t.cu
@@ -224,29 +198,17 @@ add_library(ninfer_ops STATIC
   ops/linear/q6/q6_rowsplit_gemm_simt.cu
   ops/linear/w8/w8_rowsplit_gemm_mma.cu
   ops/linear/w8/w8_rowsplit_gemm_simt.cu
-  ops/linear/w8/w8_rowsplit_gemm_decode.cu
   ops/linear/w8/w8_small_t.cu
-  ops/linear/w8/w8_rowsplit_gemm_splitk.cu
   ops/linear/w8/w8_dispatch.cpp
-  ops/linear_pair/w8/w8_pair_decode.cu
-  ops/linear_pair/w8/w8_pair_gemm_concat.cu
   ops/linear_pair/w8/w8_pair_gemm_mma.cu
-  ops/linear_pair/w8/w8_pair_gemm_splitk.cu
   ops/linear_pair/w8/w8_pair_plan.cpp
-  ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
-  ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
-  ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu
-  ops/sparse_moe/prefill/sparse_moe_prefill_plan.cpp
-  ops/sparse_moe/small_t/sparse_moe_small_t_kernels.cu
-  ops/sparse_moe/small_t/sparse_moe_small_t_plan.cpp
   ops/linear/linear.cpp
   ops/linear/linear_kv_projection.cpp
   ops/linear/nvfp4/nvfp4_kv_projection.cu
   ops/linear/fp8/fp8_format.cpp
-  ops/linear/fp8/fp8_gemv.cu
-  ops/linear/fp8/fp8_small_t.cu
   ops/linear/fp8/fp8_a16_small_t_mma.cu
   ops/linear/fp8/fp8_a16_gemm_mma.cu
+  ops/linear/fp8/fp8_a16_mixer_out.cu
   ops/linear/fp8/fp8_a8.cu
   ops/linear/fp8/fp8_dispatch.cpp
   ops/wrapper/add_bias.cpp
@@ -260,10 +222,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/gdn_gating_proj.cpp
   ops/wrapper/gdn_input_proj.cpp
   ops/wrapper/gelu.cpp
-  ops/wrapper/bidirectional_gqa_attention.cpp
   ops/wrapper/swa.cpp
   ops/wrapper/gqa_attention.cpp
-  ops/wrapper/kv_cache_append_prefix.cpp
   ops/wrapper/normalized_rope_kv_append.cpp
   ops/launcher/normalized_rope_kv_append.cu
   ops/wrapper/attn_input_proj.cpp
@@ -285,12 +245,20 @@ add_library(ninfer_ops STATIC
   ops/wrapper/rope.cpp
   ops/wrapper/sampling.cpp
   ops/wrapper/grouped_dynamic_conv.cpp
+  ops/wrapper/hyper_connection.cpp
+  ops/wrapper/stream_mean.cpp
+  ops/wrapper/qsa.cpp
+  ops/wrapper/bf16_projection.cpp
+  ops/wrapper/moe_route.cpp
+  ops/wrapper/moe_expert_cache.cpp
+  ops/wrapper/moe_experts.cpp
+  ops/wrapper/moe_expert_partition.cpp
+  ops/wrapper/ple.cpp
   ops/wrapper/dflash2_path_select.cpp
   ops/wrapper/scalar.cpp
   ops/wrapper/scatter.cpp
   ops/wrapper/sigmoid_mul.cpp
   ops/wrapper/silu_mul.cpp
-  ops/wrapper/sparse_moe.cpp
   ops/wrapper/vision_attention.cpp
   ops/wrapper/vision_pos_embed.cpp)
 ninfer_internal_includes(ninfer_ops)
@@ -325,10 +293,17 @@ if(NINFER_BUILD_PROMPT_INPUT)
   target_link_libraries(ninfer_product_prompt_input PRIVATE ninfer_media_acquire ninfer_text)
 endif()
 
+# Host-only target admission is shared by Engine and product preflight; it links neither runtime.
+add_library(ninfer_target_startup STATIC targets/startup_options.cpp)
+ninfer_internal_includes(ninfer_target_startup)
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  target_compile_definitions(ninfer_target_startup PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
+endif()
+
 if(NINFER_BUILD_APPS OR BUILD_TESTING)
   add_library(ninfer_product_startup STATIC product/startup_options.cpp)
   ninfer_internal_includes(ninfer_product_startup)
-  target_link_libraries(ninfer_product_startup PRIVATE ninfer_artifact)
+  target_link_libraries(ninfer_product_startup PUBLIC ninfer_target_startup PRIVATE ninfer_artifact)
   add_library(ninfer_product_load_progress STATIC
     product/load_progress/load_progress.cpp)
   ninfer_internal_includes(ninfer_product_load_progress)
@@ -340,12 +315,33 @@ add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/sampling.cpp
   runtime/engine/engine.cpp)
+target_link_libraries(ninfer_engine PRIVATE ninfer_target_startup)
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # CUDA and HIP sources stay in separate archives; only the opaque host interface crosses them.
+  add_library(ninfer_hip_core STATIC
+    core/hip_device.cpp
+    core/expert_mailbox.hip)
+  ninfer_hip_target(ninfer_hip_core)
+  target_link_libraries(ninfer_hip_core PRIVATE hip::host)
+  target_sources(ninfer_core PRIVATE
+    core/expert_mailbox.cpp
+    core/expert_mailbox.cu)
+  target_link_libraries(ninfer_core PRIVATE ninfer_hip_core)
+
+  # gfx1201 HIP Ops of the Flash-Next expert helper (cmake/hip_expert_helper.cmake).
+  add_library(ninfer_hip_ops STATIC
+    ops/r9700/moe_helper_experts.hip
+    ops/r9700/moe_helper_experts_grouped.hip)
+  ninfer_hip_target(ninfer_hip_ops)
+  target_include_directories(ninfer_hip_ops PUBLIC ${PROJECT_SOURCE_DIR}/include)
+endif()
+
 add_subdirectory(targets/qwen3_6)
 add_subdirectory(targets/qwen3_6_27b)
-add_subdirectory(targets/qwen3_6_35b_a3b)
+add_subdirectory(targets/qwen3_8_flash_next)
 
 target_include_directories(ninfer_engine PRIVATE ${ZSTD_INCLUDE_DIRS})
 if(ZSTD_CFLAGS_OTHER)

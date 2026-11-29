@@ -211,15 +211,15 @@ schedule::MtpGqaEnvelopes mtp_gqa_envelopes(std::uint32_t max_frontier, std::uin
     return out;
 }
 
-// The context append commits the previous round's accepted prefix, which an adaptive switch from
-// a longer k leaves wider than the current W(k); every round therefore admits up to W_ceil.
+// The context append carries the previous round's committed prefix. An adaptive switch from a
+// longer k leaves it wider than the current W(k), so every round admits up to commit_width
+// columns, the largest captured k plus the bonus token.
 schedule::DFlashEnvelopes dflash_envelopes(std::uint32_t min_frontier, std::uint32_t max_frontier,
-                                           std::uint32_t verify_width_ceiling) {
+                                           std::uint32_t commit_width) {
     (void)min_frontier;
     return schedule::DFlashEnvelopes{
         .local  = {0, max_frontier},
-        .full   = {0, max_frontier},
-        .append = {0, verify_width_ceiling},
+        .append = {0, commit_width},
     };
 }
 
@@ -377,6 +377,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
       xattn_min_len(plan.xattn_min_len), vision_enabled(plan.features.vision),
       use_cuda_graph(plan.use_cuda_graph), kv_payload_bytes(plan.persistent.kv_payload_bytes),
       kv_ram_capacity_bytes(plan.kv_ram_capacity_bytes),
+      kv_ram_system_prompts(plan.kv_ram_system_prompts),
       kv_disk_capacity_bytes(plan.kv_disk_capacity_bytes),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
       mixed_owner_workspace_offset((plan.workspace.dflash_round + 255U) / 256U * 256U),
@@ -609,7 +610,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         if (kv_ram_arena == nullptr || kv_ram_arena->capacity() != kv_ram_capacity_bytes) {
             throw std::invalid_argument("KV RAM cache host arena does not match the sequence plan");
         }
-        kv_ram_cache_.emplace(std::move(*kv_ram_arena));
+        kv_ram_cache_.emplace(std::move(*kv_ram_arena), kv_ram_system_prompts);
     }
     if (kv_disk_capacity_bytes != 0) {
         const PagedKVPool& text_pool         = decoder->text_kv.pool();
@@ -697,6 +698,421 @@ ProgramImplCore::~ProgramImplCore() noexcept {
     }
     if (device.stream != nullptr) { (void)cudaStreamSynchronize(device.stream); }
     if (device.copy_stream != nullptr) { (void)cudaStreamSynchronize(device.copy_stream); }
+}
+
+bool ProgramImplCore::chunked_execution_enabled() const noexcept {
+    return kv_ram_cache_.has_value();
+}
+
+runtime::ExecutionWindow
+ProgramImplCore::execution_window(std::uint32_t prompt_tokens, std::uint32_t output_tokens,
+                                  std::size_t identity_extra_bytes, std::size_t checkpoint_count,
+                                  runtime::AdmissionResources minimum) const {
+    const std::uint32_t frontier = prompt_tokens + (output_tokens ? output_tokens - 1 : 0);
+    const auto extent            = [&](std::uint32_t extra) {
+        return static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(frontier) + extra));
+    };
+    runtime::ExecutionWindow result;
+    result.output_tokens           = output_tokens;
+    result.admission.active_lanes  = 1;
+    result.admission.main_kv_pages = pages_for_tokens(
+        extent(speculative_backend == SpeculativeBackend::DFlash ? dflash_verify_width : 0));
+    if (speculative_backend == SpeculativeBackend::Mtp) {
+        result.admission.backend_kv_pages = pages_for_tokens(extent(draft_window - 1));
+    }
+    // A settled speculative round may leave mapped tail pages beyond a smaller future
+    // output window. Shrinking entitlement never discards those represented current pages.
+    result.admission.main_kv_pages =
+        std::max(result.admission.main_kv_pages, minimum.main_kv_pages);
+    result.admission.backend_kv_pages =
+        std::max(result.admission.backend_kv_pages, minimum.backend_kv_pages);
+    if (kv_ram_cache_) {
+        result.suspension_bytes = qwen3_6::detail::KVRamCache::live_image_budget(
+            decoder->text_kv.pool(), (backend_kv_cache() ? &backend_kv_cache()->pool() : nullptr),
+            result.admission.main_kv_pages, result.admission.backend_kv_pages, frontier + 1ULL,
+            identity_extra_bytes + 13ULL * (frontier + 1ULL),
+            decoder->linear_attention.conv_host_image_bytes(),
+            decoder->linear_attention.recurrent_host_image_bytes(),
+            tail_hidden_store.bytes() / max_concurrency,
+            dflash ? dflash->local.lane_host_bytes() : 0, checkpoint_count);
+        result.suspension_bytes +=
+            static_cast<std::size_t>(TextConfig::token_domain) * sizeof(std::int32_t);
+        if (dflash) {
+            result.suspension_bytes += dflash->pending_features.bytes() / max_concurrency;
+        }
+    }
+    return result;
+}
+
+runtime::AdmissionResources
+ProgramImplCore::completion_resources(const RequestBasePlan& base,
+                                      std::uint32_t prompt_token_bound) const {
+    if (!base.impl_ || prompt_token_bound < base.impl_->summary.prompt_tokens) {
+        throw std::invalid_argument("completion bound is shorter than its prepared prompt");
+    }
+    const auto output   = base.impl_->summary.effective_output_tokens;
+    const auto frontier = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(prompt_token_bound) +
+                                              (output ? output - 1ULL : 0ULL)));
+    return execution_window(frontier, 1, 0, 0).admission;
+}
+
+bool ProgramImplCore::shrink_window(std::uint32_t lane, const runtime::ExecutionWindow& window) {
+    if (lane >= max_concurrency) { throw std::out_of_range("window lane out of range"); }
+    auto& sequence = sequences[lane];
+    auto& request  = requests[lane];
+    if (request.lifecycle != Lifecycle::Active || request.pending.kind != PendingKind::None ||
+        request.prefill || !sequence.kv || window.output_tokens >= request.window_output_tokens ||
+        window.output_tokens <= sequence.ledger_frontier - request.prompt_tokens) {
+        return false;
+    }
+    const auto expected = plan_window(lane, window.output_tokens);
+    if (expected.admission.main_kv_pages != window.admission.main_kv_pages ||
+        expected.admission.backend_kv_pages != window.admission.backend_kv_pages) {
+        throw std::logic_error("invalid target window shrink");
+    }
+    resize_sequence_kv_entitlement(sequence, window.admission.main_kv_pages,
+                                   window.admission.backend_kv_pages);
+    request.window_output_tokens = window.output_tokens;
+    return true;
+}
+
+runtime::ExecutionWindow ProgramImplCore::plan_window(std::uint32_t lane,
+                                                      std::uint32_t output_tokens) const {
+    if (lane >= max_concurrency) { throw std::out_of_range("window lane out of range"); }
+    const auto& sequence = sequences[lane];
+    const auto& request  = requests[lane];
+    if (!sequence.kv || output_tokens > request.effective_output_tokens) {
+        throw std::logic_error("window exceeds live request lifetime");
+    }
+    return execution_window(request.prompt_tokens, output_tokens,
+                            sequence.prefix_identity.packed_bytes() -
+                                13ULL * sequence.prefix_identity.size(),
+                            sequence.context_checkpoints.size(),
+                            {1, sequence.kv->text.mapped_page_count(),
+                             sequence.kv->backend ? sequence.kv->backend->mapped_page_count() : 0});
+}
+
+runtime::ExecutionWindow ProgramImplCore::plan_suspended_window(std::uint64_t owner,
+                                                                std::uint32_t output_tokens) const {
+    const auto& parked = suspended_requests_.at(owner);
+    if (parked.phase != SuspendedRequest::Phase::Parked ||
+        output_tokens > parked.request.effective_output_tokens) {
+        throw std::logic_error("window exceeds suspended request lifetime");
+    }
+    return execution_window(parked.request.prompt_tokens, output_tokens,
+                            parked.sequence.prefix_identity.packed_bytes() -
+                                13ULL * parked.sequence.prefix_identity.size(),
+                            parked.checkpoint_count, {1, parked.text_pages, parked.backend_pages});
+}
+
+bool ProgramImplCore::grant_window(std::uint32_t lane, const runtime::ExecutionWindow& window) {
+    if (lane >= max_concurrency) { throw std::out_of_range("window lane out of range"); }
+    auto& sequence      = sequences[lane];
+    auto& request       = requests[lane];
+    const auto expected = plan_window(lane, window.output_tokens);
+    if (expected.admission.main_kv_pages != window.admission.main_kv_pages ||
+        expected.admission.backend_kv_pages != window.admission.backend_kv_pages ||
+        window.output_tokens < request.window_output_tokens) {
+        throw std::logic_error("invalid target window grant");
+    }
+    const auto can_replace = [](const PagedKVPool& pool, std::uint32_t old_pages,
+                                std::uint32_t new_pages) {
+        return old_pages <= pool.entitled_pages() && new_pages <= pool.logical_page_capacity() &&
+               new_pages <= pool.page_group_count() - (pool.entitled_pages() - old_pages);
+    };
+    if (!can_replace(decoder->text_kv.pool(), sequence.kv.value().text.page_entitlement(),
+                     window.admission.main_kv_pages)) {
+        return false;
+    }
+    if (const auto* backend = (backend_kv_cache() ? &backend_kv_cache()->pool() : nullptr);
+        backend && !can_replace(*backend, sequence.kv.value().backend.value().page_entitlement(),
+                                window.admission.backend_kv_pages)) {
+        return false;
+    }
+    try {
+        resize_sequence_kv_entitlement(sequence, window.admission.main_kv_pages,
+                                       window.admission.backend_kv_pages);
+    } catch (const std::bad_alloc&) {
+        // The bundle reserves every host page vector before committing any entitlement.
+        return false;
+    }
+    request.window_output_tokens = window.output_tokens;
+    return true;
+}
+
+bool ProgramImplCore::reserve_suspension_credit(std::uint64_t owner, std::size_t bytes) {
+    if (!kv_ram_cache_) { return false; }
+    return kv_ram_cache_.value().reserve_live_credit(owner, bytes);
+}
+
+void ProgramImplCore::release_suspension_credit(std::uint64_t owner) {
+    if (kv_ram_cache_) { kv_ram_cache_.value().release_live_credit(owner); }
+}
+
+bool ProgramImplCore::start_suspend(std::uint32_t lane, std::uint64_t owner) {
+    if (!kv_ram_cache_ || lane >= max_concurrency || owner == 0) { return false; }
+    auto& sequence = sequences[lane];
+    auto& request  = requests[lane];
+    if ((request.lifecycle != Lifecycle::Active && request.lifecycle != Lifecycle::Complete) ||
+        request.prefill || request.pending.kind != PendingKind::None || !sequence.kv ||
+        suspended_requests_.contains(owner)) {
+        throw std::logic_error("suspension requires a settled active request");
+    }
+    materialize_gdn_history(lane);
+    device.order_copy_after_compute();
+    auto it = suspended_requests_.end();
+    try {
+        it = suspended_requests_.try_emplace(owner).first;
+    } catch (const std::bad_alloc&) { return false; }
+    it->second.lane             = lane;
+    it->second.checkpoint_count = sequence.context_checkpoints.size();
+    const bool was_retained     = sequence.retained;
+    try {
+        sequence.retained = true;
+        qwen3_6::detail::ResidentPrefixIdentity unused;
+        auto source = ram_capture_source(sequence, unused, CacheCaptureMode::CompleteOriginal);
+        sequence.retained     = was_retained;
+        source.live_owner     = owner;
+        it->second.text_pages = source.text_pages.value_or(source.text->mapped_page_count());
+        it->second.backend_pages =
+            source.backend ? source.backend_pages.value_or(source.backend->mapped_page_count()) : 0;
+        const auto [block, bytes] = kv_ram_cache_.value().live_credit_view(owner);
+        std::size_t tail_bytes    = 0;
+        if (request.sampling_host.token_counts) {
+            const std::size_t count_bytes =
+                static_cast<std::size_t>(TextConfig::token_domain) * sizeof(std::int32_t);
+            tail_bytes += count_bytes;
+            if (bytes < tail_bytes) {
+                throw std::logic_error("sampling count credit is too small");
+            }
+            it->second.sampling_counts_present = true;
+            it->second.sampling_counts_offset  = bytes - tail_bytes;
+            CUDA_CHECK(
+                cudaMemcpyAsync(static_cast<std::byte*>(block) + it->second.sampling_counts_offset,
+                                request.sampling_host.token_counts, count_bytes,
+                                cudaMemcpyDeviceToHost, device.copy_stream));
+        }
+        if (dflash) {
+            const auto features =
+                dflash->pending_features.slice(2, static_cast<std::int32_t>(lane), 1);
+            tail_bytes += features.bytes();
+            if (bytes < tail_bytes) {
+                throw std::logic_error("pending DFlash feature credit is too small");
+            }
+            it->second.pending_features_offset = bytes - tail_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::byte*>(block) + it->second.pending_features_offset, features.data,
+                features.bytes(), cudaMemcpyDeviceToHost, device.copy_stream));
+        }
+        source.live_reserved_tail_bytes = tail_bytes;
+        auto result                     = kv_ram_cache_.value().capture(source);
+        if (result.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+            kv_ram_cache_.value().record_drop();
+        }
+        if (result.status != qwen3_6::detail::RamCaptureStatus::Captured) {
+            CUDA_CHECK(cudaStreamSynchronize(device.copy_stream));
+            suspended_requests_.erase(it);
+            return false;
+        }
+        it->second.entry_id = result.entry_id;
+        return true;
+    } catch (const std::bad_alloc&) {
+        device.synchronize_all();
+        sequence.retained = was_retained;
+        suspended_requests_.erase(it);
+        return false;
+    } catch (...) {
+        (void)cudaStreamSynchronize(device.copy_stream);
+        sequence.retained = was_retained;
+        suspended_requests_.erase(it);
+        throw;
+    }
+}
+
+bool ProgramImplCore::suspension_ready(std::uint64_t owner) const {
+    const auto& saved = suspended_requests_.at(owner);
+    return kv_ram_cache_.value().live_image_ready(saved.entry_id);
+}
+
+void ProgramImplCore::finish_suspend(std::uint32_t lane, std::uint64_t owner) {
+    auto& saved = suspended_requests_.at(owner);
+    if (saved.phase != SuspendedRequest::Phase::Capturing || saved.lane != lane ||
+        !suspension_ready(owner)) {
+        throw std::logic_error("suspension capture is not settled");
+    }
+    auto& sequence = sequences[lane];
+    auto& request  = requests[lane];
+    unbind_sequence_kv(sequence);
+    sequence.kv.reset();
+    if ((staging_.occupied || staging_.rewrite) && staging_.lane == lane) { unoccupy_staging(); }
+    clear_context_checkpoints(sequence);
+    saved.sequence = std::move(sequence);
+    saved.request  = std::move(request);
+    // Physical tensor slices and rewrite image slots belong to the vacated lane, not the
+    // logical parked request. Their contents are already secured in its live RAM image.
+    sequence             = SequenceState{};
+    sequence.lane        = lane;
+    sequence.tail_hidden = std::exchange(saved.sequence.tail_hidden, {});
+    sequence.rewrite_checkpoint_hidden =
+        std::exchange(saved.sequence.rewrite_checkpoint_hidden, {});
+    sequence.rewrite_image = std::move(saved.sequence.rewrite_image);
+    request                = RequestControl{};
+    saved.phase            = SuspendedRequest::Phase::Parked;
+}
+
+bool ProgramImplCore::start_resume(std::uint32_t lane, std::uint64_t owner,
+                                   const runtime::ExecutionWindow& window) {
+    auto& saved = suspended_requests_.at(owner);
+    if (saved.phase != SuspendedRequest::Phase::Parked || lane >= max_concurrency ||
+        requests[lane].lifecycle != Lifecycle::Empty || sequences[lane].kv) {
+        throw std::logic_error("resume requires a parked request and an empty lane");
+    }
+    const auto expected = plan_suspended_window(owner, window.output_tokens);
+    if (expected.admission.main_kv_pages != window.admission.main_kv_pages ||
+        expected.admission.backend_kv_pages != window.admission.backend_kv_pages ||
+        window.output_tokens < saved.request.window_output_tokens) {
+        throw std::logic_error("invalid suspended window grant");
+    }
+    if (!decoder->text_kv.pool().can_reserve(window.admission.main_kv_pages) ||
+        ((backend_kv_cache() ? &backend_kv_cache()->pool() : nullptr) &&
+         !(backend_kv_cache() ? &backend_kv_cache()->pool() : nullptr)
+              ->can_reserve(window.admission.backend_kv_pages))) {
+        return false;
+    }
+    auto& sequence = sequences[lane];
+    // A reused physical lane may still have a rewrite staging identity from its previous
+    // logical owner. Its generation can coincide with the parked request's generation.
+    if ((staging_.occupied || staging_.rewrite) && staging_.lane == lane) { unoccupy_staging(); }
+    try {
+        const auto host_view = kv_ram_cache_.value().host_kv(saved.entry_id);
+        if (context_checkpoint_pool_.size() < host_view.ladder_images.size()) { return false; }
+        reserve_sequence_kv(sequence, window.admission.main_kv_pages,
+                            window.admission.backend_kv_pages);
+        reset_gdn_history(lane);
+        device.order_copy_after_compute();
+        auto& kv = sequence.kv.value();
+        kv.text.materialize_pages(host_view.text_pages, device.copy_stream);
+        if (kv.backend) {
+            kv.backend->materialize_pages(host_view.backend_pages, device.copy_stream);
+        }
+        qwen3_6::detail::RamRestoreTarget target;
+        target.text_dst_pages    = host_view.text_pages;
+        target.backend_dst_pages = host_view.backend_pages;
+        target.text              = &kv.text;
+        target.text_pool         = &decoder->text_kv.pool();
+        if (kv.backend) {
+            target.backend      = &*kv.backend;
+            target.backend_pool = (backend_kv_cache() ? &backend_kv_cache()->pool() : nullptr);
+        }
+        target.gdn              = &decoder->linear_attention;
+        target.gdn_current_slot = LinearStateSlots::current_state_slot(lane, max_concurrency);
+        target.rewrite_state    = rewrite_state_host_target(sequence);
+        target.tail_hidden      = &sequence.tail_hidden;
+        target.rewrite_checkpoint_hidden = &sequence.rewrite_checkpoint_hidden;
+        target.reuse                     = ReusePath::AppendAtFrontier;
+        target.reuse_base                = saved.sequence.execution_frontier;
+        if (dflash) {
+            target.dflash_local = &dflash->local;
+            target.dflash_lane  = static_cast<std::int32_t>(lane);
+        }
+        target.stream = device.copy_stream;
+        if (saved.sampling_counts_present) {
+            const auto [block, bytes] = kv_ram_cache_.value().live_credit_view(owner);
+            const std::size_t count_bytes =
+                static_cast<std::size_t>(TextConfig::token_domain) * sizeof(std::int32_t);
+            if (saved.sampling_counts_offset + count_bytes > bytes) {
+                throw std::logic_error("suspended sampling counts exceed their RAM credit");
+            }
+            Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(lane), 1);
+            CUDA_CHECK(cudaMemcpyAsync(
+                counts.data, static_cast<const std::byte*>(block) + saved.sampling_counts_offset,
+                count_bytes, cudaMemcpyHostToDevice, device.copy_stream));
+        }
+        if (dflash) {
+            const auto [block, bytes] = kv_ram_cache_.value().live_credit_view(owner);
+            const auto features =
+                dflash->pending_features.slice(2, static_cast<std::int32_t>(lane), 1);
+            if (saved.pending_features_offset + features.bytes() > bytes) {
+                throw std::logic_error("suspended DFlash features exceed their RAM credit");
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                features.data, static_cast<const std::byte*>(block) + saved.pending_features_offset,
+                features.bytes(), cudaMemcpyHostToDevice, device.copy_stream));
+        }
+        auto host = kv_ram_cache_.value().unpack_device(saved.entry_id, target);
+        install_ram_context_checkpoints(sequence, host, saved.entry_id,
+                                        saved.sequence.execution_frontier, true);
+        if (sequence.context_checkpoints.size() != host.ladder_images.size()) {
+            throw std::logic_error("live resume must restore every checkpoint image");
+        }
+        saved.request.window_output_tokens = window.output_tokens;
+        saved.lane                         = lane;
+        saved.phase                        = SuspendedRequest::Phase::Restoring;
+        return true;
+    } catch (const std::bad_alloc&) {
+        // Source ownership remains parked. Fence every reader before releasing a partial
+        // destination; a broken fence must propagate instead of permitting a retry.
+        device.synchronize_all();
+        clear_lane(sequence, requests[lane]);
+        return false;
+    } catch (...) {
+        synchronize_for_failure_cleanup(device);
+        clear_lane(sequence, requests[lane]);
+        throw;
+    }
+}
+
+bool ProgramImplCore::resume_ready(std::uint64_t owner) const {
+    const auto& saved = suspended_requests_.at(owner);
+    if (!kv_ram_cache_.value().live_image_ready(saved.entry_id)) { return false; }
+    for (const auto& head : sequences[saved.lane].context_checkpoints) {
+        const auto status = cudaEventQuery(head.copies_done);
+        if (status == cudaErrorNotReady) { return false; }
+        CUDA_CHECK(status);
+    }
+    return true;
+}
+
+void ProgramImplCore::finish_resume(std::uint32_t lane, std::uint64_t owner) {
+    auto& saved = suspended_requests_.at(owner);
+    if (saved.phase != SuspendedRequest::Phase::Restoring || saved.lane != lane ||
+        !resume_ready(owner)) {
+        throw std::logic_error("resume is not settled");
+    }
+    auto& sequence                     = sequences[lane];
+    auto physical                      = std::move(sequence);
+    sequence                           = std::move(saved.sequence);
+    sequence.lane                      = lane;
+    sequence.kv                        = std::move(physical.kv);
+    sequence.tail_hidden               = physical.tail_hidden;
+    sequence.rewrite_checkpoint_hidden = physical.rewrite_checkpoint_hidden;
+    sequence.rewrite_image             = std::move(physical.rewrite_image);
+    sequence.context_checkpoints       = std::move(physical.context_checkpoints);
+    if (saved.request.lifecycle == Lifecycle::Active) { bind_sequence_kv(sequence); }
+    requests[lane] = std::move(saved.request);
+    auto& sampling = requests[lane].sampling_host;
+    if (saved.sampling_counts_present) {
+        sampling.token_counts = static_cast<std::int32_t*>(
+            token_counts.slice(1, static_cast<std::int32_t>(lane), 1).data);
+    }
+    requests[lane].prefill_sampling_host = sampling;
+    kv_ram_cache_.value().retire_live_image(saved.entry_id);
+    suspended_requests_.erase(owner);
+}
+
+void ProgramImplCore::discard_suspended(std::uint64_t owner) {
+    auto it = suspended_requests_.find(owner);
+    if (it == suspended_requests_.end()) { return; }
+    auto& saved = it->second;
+    kv_ram_cache_.value().wait_live_image(saved.entry_id);
+    if (saved.phase == SuspendedRequest::Phase::Restoring) {
+        device.synchronize_all();
+        clear_lane(sequences[saved.lane], requests[saved.lane]);
+    }
+    kv_ram_cache_.value().retire_live_image(saved.entry_id);
+    suspended_requests_.erase(it);
 }
 
 bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept {
@@ -1031,11 +1447,6 @@ ProgramImplCore::start_prefill_lane(std::uint32_t lane, PreparedPromptData&& pro
                 if (!dflash || sequence.dflash_context_frontier < base) {
                     throw std::logic_error("planned DFlash rewrite checkpoint is unavailable");
                 }
-                if constexpr (DFlashConfig::full_layers > 0) {
-                    if (!sequence.kv->backend) {
-                        throw std::logic_error("planned DFlash rewrite checkpoint is unavailable");
-                    }
-                }
                 sequence.dflash_context_frontier = base;
             }
             trim_sequence_kv(sequence, base, backend_kv_valid(sequence));
@@ -1064,11 +1475,6 @@ ProgramImplCore::start_prefill_lane(std::uint32_t lane, PreparedPromptData&& pro
             } else if (speculative_backend == SpeculativeBackend::DFlash) {
                 if (!dflash || sequence.dflash_context_frontier < base) {
                     throw std::logic_error("planned DFlash context checkpoint is unavailable");
-                }
-                if constexpr (DFlashConfig::full_layers > 0) {
-                    if (!sequence.kv->backend) {
-                        throw std::logic_error("planned DFlash context checkpoint is unavailable");
-                    }
                 }
                 sequence.dflash_context_frontier = base;
             }
@@ -1101,8 +1507,6 @@ ProgramImplCore::start_prefill_lane(std::uint32_t lane, PreparedPromptData&& pro
             speculative_backend == SpeculativeBackend::Mtp
                 ? std::min(capacity,
                            prompt_tokens + (initial_mtp_extent == 0 ? 0U : initial_mtp_extent - 1U))
-            : speculative_backend == SpeculativeBackend::DFlash && DFlashConfig::full_layers > 0
-                ? prompt_tokens
                 : 0U;
         materialize_sequence_kv(sequence, prompt_tokens, backend_materialized);
         request.output         = output;
@@ -1140,37 +1544,39 @@ ProgramImplCore::start_prefill_lane(std::uint32_t lane, PreparedPromptData&& pro
             if (!dflash || !io.dflash_decode || !sequence.kv) {
                 throw std::logic_error("DFlash prefill state is incomplete");
             }
-            if constexpr (DFlashConfig::full_layers > 0) {
-                if (!sequence.kv->backend) {
-                    throw std::logic_error("DFlash prefill state is incomplete");
-                }
-            }
         }
 
         const bool host_input_consumed = prompt.has_media() && !request_plan.vision;
         if (host_input_consumed) { prompt.release_media_payload(); }
 
         RequestControl::Prefill prefill{
-            .prompt                      = std::move(prompt),
-            .vision_plan                 = std::move(request_plan.vision),
-            .vision                      = nullptr,
-            .transient                   = transient,
-            .rewrite_checkpoint_capture  = request_plan.rewrite_checkpoint_capture,
-            .base                        = base,
-            .cursor                      = base,
-            .prompt_tokens               = prompt_tokens,
-            .initial_mtp_extent          = initial_mtp_extent,
-            .elapsed_seconds             = 0.0,
-            .host_input_consumed_pending = host_input_consumed,
-            .prepare_mtp                 = request_plan.prepare_mtp,
-            .reuse                       = request_plan.reuse,
-            .reuse_source                = request_plan.reuse_source,
-            .mtp_bridge                  = request_plan.mtp_bridge,
-            .capture_context_checkpoints = request_plan.capture_context_checkpoints,
+            .prompt                         = std::move(prompt),
+            .vision_plan                    = std::move(request_plan.vision),
+            .vision                         = nullptr,
+            .transient                      = transient,
+            .rewrite_checkpoint_capture     = request_plan.rewrite_checkpoint_capture,
+            .base                           = base,
+            .cursor                         = base,
+            .prompt_tokens                  = prompt_tokens,
+            .initial_mtp_extent             = initial_mtp_extent,
+            .elapsed_seconds                = 0.0,
+            .host_input_consumed_pending    = host_input_consumed,
+            .prepare_mtp                    = request_plan.prepare_mtp,
+            .reuse                          = request_plan.reuse,
+            .reuse_source                   = request_plan.reuse_source,
+            .system_prompt_cache_hit_tokens = request_plan.system_prompt_cache_hit_tokens,
+            .mtp_bridge                     = request_plan.mtp_bridge,
+            .capture_context_checkpoints    = request_plan.capture_context_checkpoints,
         };
         request.prefill.emplace(std::move(prefill));
-        request.prompt_tokens = prompt_tokens;
-        auto& staged          = *request.prefill;
+        request.prompt_tokens           = prompt_tokens;
+        request.window_output_tokens    = request_plan.summary.window_output_tokens;
+        request.effective_output_tokens = request_plan.summary.effective_output_tokens;
+        auto& staged                    = *request.prefill;
+        if (request_plan.capture_system_prompt && staged.prompt.system_prompt_frontier &&
+            *staged.prompt.system_prompt_frontier > base) {
+            staged.system_prompt_capture = staged.prompt.system_prompt_frontier;
+        }
         if (staged.vision_plan) {
             staged.vision = std::make_unique<schedule::VisionPrefillSession>(
                 device, model, work, staged.prompt, *staged.vision_plan, staged.transient);
@@ -1243,7 +1649,7 @@ bool ProgramImplCore::prefill_mixable(std::uint32_t lane) const {
     const std::uint32_t step = schedule::select_prefill_chunk(
         staged.prompt_tokens - staged.cursor, prefill_step_tokens(runtime::PrefillPace::Shared));
     const bool final_step = staged.cursor + step == staged.prompt_tokens;
-    return !(final_step && request.output != nullptr && request.output->has_token_grammar());
+    return !(final_step && request.output != nullptr && request.output->has_token_masks());
 }
 
 runtime::MixedGeneratedRound
@@ -1276,10 +1682,8 @@ ProgramImplCore::decode_batch_with_prefill(std::span<const std::uint32_t> lanes,
 }
 
 void ProgramImplCore::stage_dflash_prefill_owner(const SequenceState& sequence) {
-    const std::uint32_t row                        = max_concurrency - 1U;
-    dflash_host_ingress->lanes[row]                = static_cast<std::int32_t>(sequence.lane);
-    const SequenceKVBundle& kv                     = sequence.kv.value();
-    dflash_host_ingress->dflash_kv_table_rows[row] = kv.backend ? kv.backend->bound_row() : 0;
+    const std::uint32_t row         = max_concurrency - 1U;
+    dflash_host_ingress->lanes[row] = static_cast<std::int32_t>(sequence.lane);
 }
 
 std::uint32_t ProgramImplCore::prefill_step_tokens(runtime::PrefillPace pace) const noexcept {
@@ -1419,8 +1823,9 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                 const auto lane     = static_cast<std::uint32_t>(row.linear_state_slot);
                 const auto accepted = static_cast<std::uint32_t>(
                     row.path_length < 0 ? row.commit_columns : row.path_length);
-                const auto length         = gdn_history_lengths[lane] + accepted;
-                gdn_history_lengths[lane] = length >= 4U ? 0U : length;
+                const auto length = gdn_history_lengths[lane] + accepted;
+                gdn_history_lengths[lane] =
+                    length >= static_cast<std::uint32_t>(gdn_history->spec.capacity) ? 0U : length;
             }
         } else {
             ops::gdn_replay_fold(*replay_records, decoder->linear_attention.all_layers_view(),
@@ -1938,6 +2343,79 @@ void ProgramImplCore::evict_retained_lane(std::uint32_t lane) noexcept {
     clear_lane(sequences[lane], requests[lane]);
 }
 
+void ProgramImplCore::capture_system_prompt(SequenceState& sequence,
+                                            RequestControl::Prefill& staged) {
+    const auto frontier = staged.cursor;
+    if (!kv_ram_cache_ || frontier == 0 || frontier >= staged.prompt_tokens) { return; }
+    if (!sequence.kv) { throw std::logic_error("system capture requires mapped sequence KV"); }
+    auto& kv  = *sequence.kv;
+    auto& ram = *kv_ram_cache_;
+    try {
+        qwen3_6::detail::ResidentPrefixIdentity identity = sequence.prefix_identity;
+        identity.truncate(frontier + 1);
+        qwen3_6::detail::RamCaptureSource source;
+        source.system_prompt           = true;
+        source.execution_frontier      = frontier;
+        source.ledger_frontier         = frontier + 1;
+        source.rope_delta              = sequence.rope_delta;
+        source.text_kv_valid           = frontier;
+        source.dflash_context_frontier = dflash ? frontier : 0;
+        source.ledger   = std::span<const TokenId>(sequence.ledger).first(frontier + 1);
+        source.identity = &identity;
+        source.hash_f =
+            sequence.prefix_hashes.at(sequence.ledger, sequence.prefix_identity, frontier);
+        if (ram.has_system_prompt(staged.prompt, source.hash_f)) { return; }
+        source.text       = &kv.text;
+        source.text_pool  = &decoder->text_kv.pool();
+        source.text_pages = ninfer::pages_for_tokens(frontier);
+        if (kv.backend) {
+            source.backend       = &*kv.backend;
+            source.backend_pool  = &backend_kv_cache()->pool();
+            source.backend_pages = ninfer::pages_for_tokens(frontier);
+        }
+        source.gdn = &decoder->linear_attention;
+        source.gdn_current_slot =
+            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency);
+        if (dflash) {
+            source.dflash_local = &dflash->local;
+            source.dflash_lane  = static_cast<std::int32_t>(sequence.lane);
+        }
+        device.order_copy_after_compute();
+        source.stream = device.copy_stream;
+        for (;;) {
+            const auto captured = ram.capture(source);
+            if (captured.status == qwen3_6::detail::RamCaptureStatus::Captured) {
+                // The next compute may overwrite GDN/cyclic state or the last copied KV page.
+                // The copy stream owns any H2D readers; compute waits before reusing those bytes.
+                ram.wait_entry_copies_on_stream(captured.entry_id, device.stream);
+                return;
+            }
+            if (captured.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+                ram.record_drop();
+                return;
+            }
+            if (captured.status == qwen3_6::detail::RamCaptureStatus::Dropped) { return; }
+            if (ram.retired_fence_pending()) {
+                ram.record_drop();
+                return;
+            }
+            if (kv_disk_cache_) {
+                const auto reclaimed = kv_disk_cache_->reclaim_ram_entry(false, {});
+                if (reclaimed == qwen3_6::detail::RamReclaim::Evicted ||
+                    reclaimed == qwen3_6::detail::RamReclaim::Retry) {
+                    continue;
+                }
+            } else {
+                const auto victims = ram.unpinned_ids();
+                if (!victims.empty() && ram.evict_one_unpinned(victims.front())) { continue; }
+            }
+            if (ram.evict_system_prompt()) { continue; }
+            ram.record_drop();
+            return;
+        }
+    } catch (const std::bad_alloc&) { ram.record_drop(); }
+}
+
 bool ProgramImplCore::capture_cuts_at_rewrite(const SequenceState& sequence) const noexcept {
     const RewriteCheckpoint& checkpoint = sequence.rewrite_checkpoint;
     return sequence.turn_closed && checkpoint.valid &&
@@ -2129,68 +2607,74 @@ bool ProgramImplCore::capture_retained_lane(std::uint32_t lane, std::uint64_t* r
     qwen3_6::detail::ResidentPrefixIdentity cut_identity;
     try {
         source = ram_capture_source(sequences[lane], cut_identity, mode);
-    } catch (const std::bad_alloc&) {
-        ram.record_drop();
-        return false;
-    }
-    for (;;) {
-        const auto result = ram.capture(source);
-        if (result.status == qwen3_6::detail::RamCaptureStatus::Captured) {
+        for (;;) {
+            const auto result = ram.capture(source);
+            if (result.status == qwen3_6::detail::RamCaptureStatus::Captured) {
+                if (disk != nullptr) {
+                    disk->note_ram_resident(result.entry_id, source.disk_entry_id);
+                    // Write the new entry behind on the disk worker so that a later
+                    // RAM eviction usually finds it durable instead of spilling it
+                    // synchronously on this thread. Shutdown flushes in order instead.
+                    if (!kv_tiers_shutdown_) { disk->request_idle_spill(); }
+                }
+                if (ram_entry_id != nullptr) { *ram_entry_id = result.entry_id; }
+                return true;
+            }
+            if (result.status == qwen3_6::detail::RamCaptureStatus::Oversize) {
+                ram.record_drop();
+                return false;
+            }
+            if (result.status == qwen3_6::detail::RamCaptureStatus::Dropped) { return false; }
             if (disk != nullptr) {
-                disk->note_ram_resident(result.entry_id, source.disk_entry_id);
-                // Write the new entry behind on the disk worker so that a later
-                // RAM eviction usually finds it durable instead of spilling it
-                // synchronously on this thread. Shutdown flushes in order instead.
-                if (!kv_tiers_shutdown_) { disk->request_idle_spill(); }
+                const auto reclaimed = disk->reclaim_ram_entry(may_block, attempt_ram_ids);
+                if (reclaimed == qwen3_6::detail::RamReclaim::Evicted ||
+                    reclaimed == qwen3_6::detail::RamReclaim::Retry) {
+                    continue;
+                }
+                // Not a drop: the caller retries once the disk worker's spill lands.
+                if (reclaimed == qwen3_6::detail::RamReclaim::Pending) {
+                    if (deferred != nullptr) { *deferred = true; }
+                    return false;
+                }
+                ram.record_drop();
+                return false;
             }
-            if (ram_entry_id != nullptr) { *ram_entry_id = result.entry_id; }
-            return true;
-        }
-        if (result.status == qwen3_6::detail::RamCaptureStatus::Dropped) { return false; }
-        if (disk != nullptr) {
-            const auto reclaimed = disk->reclaim_ram_entry(may_block, attempt_ram_ids);
-            if (reclaimed == qwen3_6::detail::RamReclaim::Evicted ||
-                reclaimed == qwen3_6::detail::RamReclaim::Retry) {
-                continue;
+            // Without a disk tier the oldest unclaimed entry is dropped. Retired blocks waiting
+            // only for their copy fence free before any live entry is dropped: a non-blocking
+            // caller defers, a blocking one waits for them.
+            if (ram.retired_fence_pending()) {
+                if (!may_block && deferred != nullptr) {
+                    *deferred = true;
+                    return false;
+                }
+                if (may_block && ram.wait_retired_copies()) { continue; }
             }
-            // Not a drop: the caller retries once the disk worker's spill lands.
-            if (reclaimed == qwen3_6::detail::RamReclaim::Pending) {
+            // This admission's own earlier captures are never victims: a deferral rolls them back,
+            // so the retry would recapture and target them again.
+            std::optional<std::uint64_t> victim;
+            for (const std::uint64_t id : ram.unpinned_ids()) {
+                if (std::find(attempt_ram_ids.begin(), attempt_ram_ids.end(), id) ==
+                    attempt_ram_ids.end()) {
+                    victim = id;
+                    break;
+                }
+            }
+            if (!victim) {
+                ram.record_drop();
+                return false;
+            }
+            if (!may_block && !ram.copies_ready(*victim)) {
                 if (deferred != nullptr) { *deferred = true; }
                 return false;
             }
-            ram.record_drop();
-            return false;
+            if (may_block) { ram.wait_entry_copies(*victim); }
+            (void)ram.evict_one_unpinned(*victim);
         }
-        // Without a disk tier the oldest unclaimed entry is dropped. Retired blocks waiting
-        // only for their copy fence free before any live entry is dropped: a non-blocking
-        // caller defers, a blocking one waits for them.
-        if (ram.retired_fence_pending()) {
-            if (!may_block && deferred != nullptr) {
-                *deferred = true;
-                return false;
-            }
-            if (may_block && ram.wait_retired_copies()) { continue; }
-        }
-        // This admission's own earlier captures are never victims: a deferral rolls them back,
-        // so the retry would recapture and target them again.
-        std::optional<std::uint64_t> victim;
-        for (const std::uint64_t id : ram.unpinned_ids()) {
-            if (std::find(attempt_ram_ids.begin(), attempt_ram_ids.end(), id) ==
-                attempt_ram_ids.end()) {
-                victim = id;
-                break;
-            }
-        }
-        if (!victim) {
-            ram.record_drop();
-            return false;
-        }
-        if (!may_block && !ram.copies_ready(*victim)) {
-            if (deferred != nullptr) { *deferred = true; }
-            return false;
-        }
-        if (may_block) { ram.wait_entry_copies(*victim); }
-        (void)ram.evict_one_unpinned(*victim);
+    } catch (const std::bad_alloc&) {
+        // Saving a completed prefix is optional, including the eviction bookkeeping needed
+        // to make room. Allocation pressure must leave the resident lane usable by admission.
+        ram.record_drop();
+        return false;
     }
 }
 
@@ -2302,14 +2786,29 @@ void ProgramImplCore::drop_context_checkpoints_after(SequenceState& sequence,
     sequence.next_context_mark = next.value_or(0);
 }
 
+bool ProgramImplCore::select_imported_checkpoint(std::uint32_t frontier,
+                                                 qwen3_6::detail::ContextCheckpointKind kind,
+                                                 std::span<std::uint8_t> selected) const {
+    std::size_t index = context_marks.size();
+    if (kind == qwen3_6::detail::ContextCheckpointKind::Ladder) {
+        const auto upper = std::upper_bound(context_marks.begin(), context_marks.end(), frontier);
+        if (upper == context_marks.begin()) { return false; }
+        index = static_cast<std::size_t>(upper - context_marks.begin() - 1);
+    }
+    if (selected[index]) { return false; }
+    selected[index] = 1;
+    return true;
+}
+
 void ProgramImplCore::install_ram_context_checkpoints(SequenceState& sequence,
                                                       const qwen3_6::detail::RamRestoredHost& host,
                                                       std::uint64_t entry_id,
-                                                      std::uint32_t reuse_base) {
+                                                      std::uint32_t reuse_base, bool live_restore) {
     if (!kv_ram_cache_) { throw std::logic_error("RAM checkpoint install requires a RAM tier"); }
     qwen3_6::detail::KVRamCache& ram = *kv_ram_cache_;
     std::vector<ContextCheckpointHead> heads;
     heads.reserve(host.ladder_images.size());
+    std::vector<std::uint8_t> selected(context_marks.size() + 1, 0);
     std::vector<HostCopy> copies;
     copies.reserve(4 * host.ladder_images.size());
     std::vector<cudaEvent_t> fences;
@@ -2318,6 +2817,10 @@ void ProgramImplCore::install_ram_context_checkpoints(SequenceState& sequence,
         for (const qwen3_6::detail::RamLadderImage& image : host.ladder_images) {
             // Occupy keeps only heads at or before the restored base.
             if (image.frontier > reuse_base) { continue; }
+            if (!live_restore &&
+                !select_imported_checkpoint(image.frontier, image.kind, selected)) {
+                continue;
+            }
             const auto matches = [](const void* data, std::size_t bytes, const PinnedImage& slot) {
                 return (data != nullptr ? bytes : 0) == slot.size();
             };
@@ -2861,6 +3364,7 @@ void ProgramImplCore::finish_ram_restore(std::uint64_t entry_id, runtime::CacheR
     if (!kv_ram_cache_) {
         throw std::logic_error("RAM restore completion requires an enabled RAM tier");
     }
+    if (kv_ram_cache_->is_system_prompt(entry_id)) { intent = runtime::CacheReadIntent::Fork; }
     if (intent == runtime::CacheReadIntent::Consume) {
         kv_ram_cache_->consume(entry_id);
     } else {
@@ -2991,7 +3495,9 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
         for (const qwen3_6::detail::RamLadderIndex& ladder : host.ladders) {
             if (ladder.frontier < request_plan.reuse_base) { wanted.push_back(ladder); }
         }
+        std::vector<std::uint8_t> selected(context_marks.size() + 1, 0);
         for (const qwen3_6::detail::RamLadderIndex& ladder : wanted) {
+            if (!select_imported_checkpoint(ladder.frontier, ladder.kind, selected)) { continue; }
             std::optional<ContextCheckpointHead> head = acquire_context_checkpoint_head();
             if (!head) { break; }
             head->frontier = ladder.frontier;
@@ -3181,6 +3687,11 @@ void ProgramImplCore::discard_ram_capture(std::uint64_t ram_id) {
 
 void ProgramImplCore::shutdown_kv_tiers(LoadProgress progress) {
     if (kv_tiers_shutdown_) { return; }
+    while (!suspended_requests_.empty()) {
+        const auto owner = suspended_requests_.begin()->first;
+        discard_suspended(owner);
+        release_suspension_credit(owner);
+    }
     kv_tiers_shutdown_ = true;
     auto report        = [&](std::string_view phase, std::uint64_t done, std::uint64_t total) {
         if (!progress.callback) { return; }
@@ -3394,36 +3905,22 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     request.adaptive                = {};
     request.typical_cycle_reasoning = false;
     request.prompt_tokens           = 0;
+    request.window_output_tokens    = 0;
+    request.effective_output_tokens = 0;
 }
 
 qwen3_6::PagedKVCache* ProgramImplCore::backend_kv_cache() noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return decoder->mtp_cache(); }
-    if (speculative_backend == SpeculativeBackend::DFlash && dflash) {
-        if constexpr (DFlashConfig::full_layers > 0) {
-            return dflash->full ? &*dflash->full : nullptr;
-        }
-        return nullptr;
-    }
     return nullptr;
 }
 
 const qwen3_6::PagedKVCache* ProgramImplCore::backend_kv_cache() const noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return decoder->mtp_cache(); }
-    if (speculative_backend == SpeculativeBackend::DFlash && dflash) {
-        if constexpr (DFlashConfig::full_layers > 0) {
-            return dflash->full ? &*dflash->full : nullptr;
-        }
-        return nullptr;
-    }
     return nullptr;
 }
 
 std::uint32_t ProgramImplCore::backend_kv_valid(const SequenceState& sequence) const noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return sequence.mtp_kv_valid; }
-    if (speculative_backend == SpeculativeBackend::DFlash) {
-        if constexpr (DFlashConfig::full_layers > 0) { return sequence.dflash_context_frontier; }
-        return 0;
-    }
     return 0;
 }
 
@@ -3600,7 +4097,6 @@ void ProgramImplCore::prepare_graphs() {
 
     std::vector<PagedKVAllocation> text_capture_allocations;
     std::vector<PagedKVAllocation> mtp_capture_allocations;
-    std::vector<PagedKVAllocation> dflash_capture_allocations;
     const auto reserve_capture_rows = [&](qwen3_6::PagedKVCache& cache,
                                           std::vector<PagedKVAllocation>& allocations,
                                           const char* label) {
@@ -3629,11 +4125,6 @@ void ProgramImplCore::prepare_graphs() {
     reserve_capture_rows(decoder->text_kv, text_capture_allocations, "target KV cache");
     if (speculative_backend == SpeculativeBackend::Mtp) {
         reserve_capture_rows(*decoder->mtp_cache(), mtp_capture_allocations, "MTP KV cache");
-    } else if (speculative_backend == SpeculativeBackend::DFlash) {
-        if constexpr (DFlashConfig::full_layers > 0) {
-            reserve_capture_rows(dflash.value().full.value(), dflash_capture_allocations,
-                                 "DFlash Full KV cache");
-        }
     }
     device.synchronize();
 
@@ -3693,9 +4184,6 @@ void ProgramImplCore::prepare_graphs() {
         if (decoder->mtp_cache() != nullptr) {
             zero_capture_pages(*decoder->mtp_cache(), mtp_capture_allocations, batch_size);
         }
-        if (dflash && dflash->full) {
-            zero_capture_pages(*dflash->full, dflash_capture_allocations, batch_size);
-        }
         for (std::uint32_t row = 0; row < batch_size; ++row) {
             decoder->linear_attention.zero_slot(
                 LinearStateSlots::current_state_slot(row, max_concurrency), device.stream);
@@ -3726,10 +4214,9 @@ void ProgramImplCore::prepare_graphs() {
                 dflash_host_ingress->proposal_extents[row] = static_cast<std::int32_t>(extent);
                 dflash_host_ingress->target_valid_columns[row] =
                     static_cast<std::int32_t>(extent + 1U);
-                dflash_host_ingress->text_kv_table_rows[row]   = static_cast<std::int32_t>(row);
-                dflash_host_ingress->dflash_kv_table_rows[row] = static_cast<std::int32_t>(row);
-                dflash_host_ingress->lanes[row]                = static_cast<std::int32_t>(row);
-                dflash_host_ingress->sampling[row]             = {};
+                dflash_host_ingress->text_kv_table_rows[row] = static_cast<std::int32_t>(row);
+                dflash_host_ingress->lanes[row]              = static_cast<std::int32_t>(row);
+                dflash_host_ingress->sampling[row]           = {};
             }
         }
         if (io.mtp_decode) {
@@ -3883,10 +4370,11 @@ void ProgramImplCore::prepare_graphs() {
     if (speculative_backend == SpeculativeBackend::DFlash) {
         std::uint32_t max_planned = 0;
         for (const DFlashRoundShape& shape : dflash_shapes) {
-            for (std::uint32_t batch_size = 1; batch_size <= shape.max_batch; ++batch_size) {
+            for (std::uint32_t batch_size = shape.min_batch; batch_size <= shape.max_batch;
+                 ++batch_size) {
                 const auto planned_profiles =
                     dflash_graph_profiles(capacity, shape.k, batch_size, shape.verify_width);
-                if (batch_size == 1) {
+                if (batch_size == shape.min_batch) {
                     validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
                 }
                 for (const GraphExecutionProfile planned : planned_profiles) {
@@ -3910,26 +4398,27 @@ void ProgramImplCore::prepare_graphs() {
         device.synchronize();
         schedule::dflash_decode_batch(
             dflash_state, 1, warm_k, warm_w,
-            dflash_envelopes(code_warm.min, code_warm.max, dflash_verify_width), code_warm_target,
-            false, nullptr);
+            dflash_envelopes(code_warm.min, code_warm.max, dflash_max_commit_width(dflash_shapes)),
+            code_warm_target, false, nullptr);
         device.synchronize();
 
         std::size_t dflash_profile_count = 0;
         for (const DFlashRoundShape& shape : dflash_shapes) {
             dflash_profile_count +=
                 dflash_graph_profiles(capacity, shape.k, 1, shape.verify_width).size() *
-                shape.max_batch * kDFlashExchangeVariants;
+                (shape.max_batch - shape.min_batch + 1U) * qwen3_6::kGrammarExchangeVariants;
         }
         dflash_graphs.profiles.reserve(dflash_profile_count);
         for (std::uint32_t shape_index = 0; shape_index < dflash_shapes.size(); ++shape_index) {
             const std::uint32_t k  = dflash_shapes[shape_index].k;
             const std::uint32_t wk = dflash_shapes[shape_index].verify_width;
-            for (std::uint32_t batch_size = 1; batch_size <= dflash_shapes[shape_index].max_batch;
-                 ++batch_size) {
+            for (std::uint32_t batch_size = dflash_shapes[shape_index].min_batch;
+                 batch_size <= dflash_shapes[shape_index].max_batch; ++batch_size) {
                 const auto planned_profiles = dflash_graph_profiles(capacity, k, batch_size, wk);
                 validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
-                for (std::uint32_t variant = 0; variant < kDFlashExchangeVariants; ++variant) {
-                    const bool exchange      = kDFlashExchangeVariants == 1 || variant == 1;
+                for (std::uint32_t variant = 0; variant < qwen3_6::kGrammarExchangeVariants;
+                     ++variant) {
+                    const bool exchange      = variant == 1;
                     dflash_state.token_masks = exchange ? token_masks.get() : nullptr;
                     for (const GraphExecutionProfile planned : planned_profiles) {
                         dflash_graphs.profiles.emplace_back();
@@ -3944,9 +4433,7 @@ void ProgramImplCore::prepare_graphs() {
                             shape_index, k_stride, planned.topology_class, max_concurrency,
                             batch_size);
                         profile.topology_class =
-                            kDFlashExchangeVariants == 1
-                                ? topology
-                                : qwen3_6::grammar_exchange_topology(topology, exchange);
+                            qwen3_6::grammar_exchange_topology(topology, exchange);
                         const ops::GqaExecutionEnvelope target_envelope{
                             1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                    capacity, static_cast<std::uint64_t>(planned.max) + wk))};
@@ -3954,7 +4441,8 @@ void ProgramImplCore::prepare_graphs() {
                         device.synchronize();
                         schedule::capture_dflash_decode_batch(
                             dflash_state, static_cast<std::int32_t>(batch_size), k, wk,
-                            dflash_envelopes(planned.min, planned.max, dflash_verify_width),
+                            dflash_envelopes(planned.min, planned.max,
+                                             dflash_max_commit_width(dflash_shapes)),
                             target_envelope, profile.definition);
                     }
                 }
@@ -4003,8 +4491,6 @@ void ProgramImplCore::prepare_graphs() {
     std::size_t free_after = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_after, &total_bytes));
     graph_observed_bytes = free_before > free_after ? free_before - free_after : 0;
-    for (PagedKVAllocation& allocation : dflash_capture_allocations) { allocation.unbind_row(); }
-    dflash_capture_allocations.clear();
     for (PagedKVAllocation& allocation : mtp_capture_allocations) { allocation.unbind_row(); }
     mtp_capture_allocations.clear();
     for (PagedKVAllocation& allocation : text_capture_allocations) { allocation.unbind_row(); }
@@ -4059,9 +4545,9 @@ void ProgramImplCore::bind_prefill_sampling(const SequenceState& sequence,
                                device.stream));
 }
 
-bool ProgramImplCore::any_token_grammar(std::span<const std::uint32_t> lanes) const {
+bool ProgramImplCore::any_token_masks(std::span<const std::uint32_t> lanes) const {
     return std::any_of(lanes.begin(), lanes.end(), [&](std::uint32_t lane) {
-        return requests[lane].output && requests[lane].output->has_token_grammar();
+        return requests[lane].output && requests[lane].output->has_token_masks();
     });
 }
 
@@ -4133,20 +4619,12 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
         if (!sequence.kv || sequence.kv->text.bound_row() < 0 || end64 > capacity) {
             throw std::logic_error("DFlash context append is outside retained target storage");
         }
-        if constexpr (DFlashConfig::full_layers > 0) {
-            if (!sequence.kv->backend || sequence.kv->backend->bound_row() < 0) {
-                throw std::logic_error("DFlash context append is outside retained target storage");
-            }
-        }
         dflash_host_ingress->context_frontiers[row] =
             checked_i32(start, "DFlash append context frontier");
         dflash_host_ingress->execution_frontiers[row] =
             checked_i32(end, "DFlash append target frontier");
-        dflash_host_ingress->dflash_kv_table_rows[row] =
-            sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
         dflash_host_ingress->lanes[row] = static_cast<std::int32_t>(lane);
-        const std::uint32_t backend_end = DFlashConfig::full_layers > 0 ? end : 0U;
-        materialize_sequence_kv(sequence, std::max(sequence.text_kv_valid, end), backend_end);
+        materialize_sequence_kv(sequence, std::max(sequence.text_kv_valid, end), 0U);
         minimum_count = std::min(minimum_count, counts[row]);
         maximum_count = std::max(maximum_count, counts[row]);
     }
@@ -4158,7 +4636,6 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
     Tensor lane_tensor   = frame.lanes.slice(0, 0, batch);
     Tensor device_starts = frame.context_frontiers.slice(0, 0, batch);
     Tensor device_ends   = frame.execution_frontiers.slice(0, 0, batch);
-    Tensor table_rows    = frame.dflash_kv_table_rows.slice(0, 0, batch);
     Tensor positions     = frame.append_positions.slice(1, 0, batch);
     Tensor device_counts = frame.append_counts.slice(0, 0, batch);
 
@@ -4176,7 +4653,7 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
         dflash_persistent};
     mark_workspace_usage(workspace_plan.dflash_context);
     schedule::dflash_append_context(state, features, positions, device_counts, lane_tensor,
-                                    table_rows, {minimum_count, maximum_count});
+                                    {minimum_count, maximum_count});
 }
 
 void ProgramImplCore::validate_licensed_tokens(std::span<const TokenId> tokens) const {
@@ -4228,7 +4705,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
                                         .reused_prompt_tokens = staged.base,
                                         .prefix_reuse_path    = staged.reuse,
-                                        .prefix_reuse_source  = staged.reuse_source};
+                                        .prefix_reuse_source  = staged.reuse_source,
+                                        .system_prompt_cache_hit_tokens =
+                                            staged.system_prompt_cache_hit_tokens};
     bool host_input_consumed              = staged.host_input_consumed_pending;
     staged.host_input_consumed_pending    = false;
     std::uint32_t processed_prompt_tokens = 0;
@@ -4287,11 +4766,14 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
         }
 
         if (staged.cursor < staged.prompt_tokens) {
-            const std::uint32_t nominal = schedule::select_prefill_chunk(
+            std::uint32_t nominal = schedule::select_prefill_chunk(
                 staged.prompt_tokens - staged.cursor, prefill_step_tokens(pace));
+            if (staged.system_prompt_capture && staged.cursor < *staged.system_prompt_capture) {
+                nominal = std::min(nominal, *staged.system_prompt_capture - staged.cursor);
+            }
             const bool final_candidate = staged.cursor + nominal == staged.prompt_tokens;
             if (final_candidate && staged.cursor != staged.base && request.output != nullptr &&
-                request.output->has_token_grammar()) {
+                request.output->has_token_masks()) {
                 bind_prefill_sampling(sequence, request);
             }
             mark_workspace_usage(staged.prepare_mtp ? workspace_plan.mtp_prefill
@@ -4347,6 +4829,10 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             if (staged.prepare_mtp) { sequence.mtp_kv_valid = staged.cursor; }
             if (speculative_backend == SpeculativeBackend::DFlash) {
                 sequence.dflash_context_frontier = staged.cursor;
+            }
+            if (staged.system_prompt_capture && staged.cursor == *staged.system_prompt_capture) {
+                capture_system_prompt(sequence, staged);
+                staged.system_prompt_capture.reset();
             }
             // A freeze host-fences staging and overwrites it, so it runs before the rewrite
             // capture: the capture's drain then overlaps later work and staging keeps the image.
@@ -4485,12 +4971,6 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             if (speculative_backend == SpeculativeBackend::DFlash &&
                 (!dflash || !sequence.kv || sequence.dflash_context_frontier < frontier)) {
                 throw std::logic_error("rewrite checkpoint has no complete DFlash prefix");
-            }
-            if constexpr (DFlashConfig::full_layers > 0) {
-                if (speculative_backend == SpeculativeBackend::DFlash &&
-                    (!sequence.kv || !sequence.kv->backend)) {
-                    throw std::logic_error("rewrite checkpoint has no complete DFlash prefix");
-                }
             }
             sequence.rewrite_checkpoint = RewriteCheckpoint{
                 .valid = true, .kind = rewrite_checkpoint_capture->kind, .frontier = frontier};
@@ -4725,7 +5205,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         }
     }
 
-    const bool grammar_exchange = any_token_grammar(lanes);
+    const bool grammar_exchange = any_token_masks(lanes);
 
     try {
         DecodeGraphExecutable* executable = nullptr;
@@ -4953,16 +5433,13 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         }
         const SequenceState& sequence = sequences[lane];
         const RequestControl& request = requests[lane];
-        const bool backend_ready =
-            DFlashConfig::full_layers == 0 ||
-            (sequence.kv && sequence.kv->backend && sequence.kv->backend->bound_row() >= 0);
         if (request.lifecycle != Lifecycle::Active ||
             budgets[row].generated_tokens_remaining == 0 || !sequence.kv ||
-            sequence.kv->text.bound_row() < 0 || !backend_ready ||
-            sequence.execution_frontier >= capacity ||
+            sequence.kv->text.bound_row() < 0 || sequence.execution_frontier >= capacity ||
             sequence.text_kv_valid != sequence.execution_frontier ||
             sequence.dflash_context_frontier > sequence.execution_frontier ||
-            sequence.execution_frontier - sequence.dflash_context_frontier > width ||
+            sequence.execution_frontier - sequence.dflash_context_frontier >
+                dflash_max_commit_width(dflash_shapes) ||
             sequence.ledger_frontier != sequence.execution_frontier + 1 ||
             sequence.ledger.size() != sequence.ledger_frontier ||
             sequence.prefix_identity.size() != sequence.ledger_frontier) {
@@ -5019,7 +5496,14 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             batch_arm = qwen3_6::adaptive_clamp_arm(arms, batch_st.live_k, cap_k);
         }
         // Exploration: a content-independent one-round override that leaves the incumbent arm.
-        explore_k = qwen3_6::adaptive_explore_k(adaptive_hop_rates, arms, t_state, cap_k);
+        std::array<qwen3_6::AdaptiveDraftLaw, kMaximumConcurrency> row_laws{};
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            row_laws[row] = dflash_row_states[row]->law;
+        }
+        explore_k = qwen3_6::adaptive_explore_k(
+            adaptive_hop_rates, arms, t_state, cap_k,
+            std::span<const qwen3_6::AdaptiveDraftLaw>(row_laws.data(), lanes.size()), caps,
+            maximum_frontier);
         if (explore_k != 0) { batch_arm = explore_k; }
     }
     const DFlashRoundShape& round_shape = dflash_arm_shape(dflash_shapes, batch_arm);
@@ -5031,14 +5515,15 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             std::max(maximum_target_tokens, sequences[lanes[row]].execution_frontier + live_w);
     }
 
-    const bool dflash_exchange = kDFlashExchangeVariants == 1 || any_token_grammar(lanes);
+    const bool dflash_exchange = any_token_masks(lanes);
     // Packed-tree rounds draw at the Variant tree temperature and produce no calibration.
     const bool chain_round      = !dflash_uses_tree_verify(batch_k, live_w);
     const bool calibrate_p_less = calibrates_p_less_drafts() && chain_round;
 
     try {
         DecodeGraphExecutable* executable   = nullptr;
-        schedule::DFlashEnvelopes envelopes = dflash_envelopes(0, maximum_frontier, width);
+        const std::uint32_t commit_width    = dflash_max_commit_width(dflash_shapes);
+        schedule::DFlashEnvelopes envelopes = dflash_envelopes(0, maximum_frontier, commit_width);
         ops::GqaExecutionEnvelope target_envelope{maximum_frontier + 1, maximum_target_tokens};
         // A mixed round's owner chunk has no captured graph; it runs eagerly.
         if (use_cuda_graph && owner == nullptr) {
@@ -5047,7 +5532,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 "DFlash batch", batch_k, dflash_exchange, live_w);
             executable      = &install_graph_profile(dflash_graphs, profile, "DFlash batch");
             envelopes       = dflash_envelopes(profile.min_execution_frontier,
-                                               profile.max_execution_frontier, width);
+                                               profile.max_execution_frontier, commit_width);
             target_envelope = {
                 1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
                        capacity,
@@ -5075,8 +5560,6 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->proposal_extents[row]     = static_cast<std::int32_t>(extent);
             dflash_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1U);
             dflash_host_ingress->text_kv_table_rows[row]   = sequence.kv->text.bound_row();
-            dflash_host_ingress->dflash_kv_table_rows[row] =
-                sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
             dflash_host_ingress->lanes[row]        = static_cast<std::int32_t>(sequence.lane);
             dflash_host_ingress->rope_deltas[row]  = sequence.rope_delta;
             dflash_host_ingress->logprob_rows[row] = request.token_logprobs ? 1 : 0;
@@ -5092,7 +5575,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 request.speculative_stats.p_less_draft_temperature = row_sampling.draft_temperature;
             }
             materialize_sequence_kv(sequence, std::min(capacity, frontier + dflash_verify_width),
-                                    DFlashConfig::full_layers > 0 ? frontier : 0U);
+                                    0U);
             realized_extent = std::max(realized_extent, extent);
         }
         // The row loop reset the ingress; the owner's context-append row follows the verify rows.
@@ -5579,7 +6062,13 @@ void ProgramImplCore::run_decode_score(PreparedPromptData&& prompt,
     execution.requested_output_tokens = n - prefix;
     execution.allow_prefix_reuse      = false;
     RequestBasePlan base              = plan_request_base(prompt, execution);
-    RequestPlan plan                  = plan_request_for_lane(0, prompt, base);
+    // Teacher forcing owns one idle, complete scoring reservation and has no live scheduler
+    // to grant generation windows. Keep its complete represented token extent funded.
+    base.impl_->summary.admission            = base.impl_->summary.lifetime_admission;
+    base.impl_->summary.window_output_tokens = base.impl_->summary.effective_output_tokens;
+    base.impl_->text_kv_page_entitlement     = base.impl_->summary.admission.main_kv_pages;
+    base.impl_->backend_kv_page_entitlement  = base.impl_->summary.admission.backend_kv_pages;
+    RequestPlan plan                         = plan_request_for_lane(0, prompt, base);
 
     try {
         runtime::PrefillStepResult step = start_prefill_lane(

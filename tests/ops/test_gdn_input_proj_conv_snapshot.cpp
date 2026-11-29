@@ -1,6 +1,9 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "ops/input_projection_test_common.h"
+#include "ops/sanitizer_scope.h"
+#include "core/decode_graph.h"
+#include "core/device.h"
 
 #include <cuda_runtime.h>
 
@@ -21,7 +24,6 @@ namespace {
 
 // This criterion belongs to the complete A16 fused projection/conv/snapshot Op.
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-3, 4.0e-3, 3.2e-3};
-constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
 
 constexpr std::int32_t kQueryRows = 2048;
 constexpr std::int32_t kKeyRows   = 2048;
@@ -422,268 +424,6 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     return failures;
 }
 
-int run_q4_q5_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weight,
-                   std::int32_t tokens, std::int32_t initial_slot) {
-    constexpr std::int32_t kHidden           = 5120;
-    constexpr std::int32_t kValueRows        = 6144;
-    constexpr std::int32_t kZRows            = 6144;
-    constexpr std::int32_t kChannels         = 10240;
-    constexpr std::int32_t kSnapshotBaseSlot = 1;
-    const std::int32_t slots                 = std::max(tokens + 2, initial_slot + 1);
-    const std::vector<float> activation      = make_bf16_activation(kHidden, tokens, 601U + tokens);
-    const std::vector<std::uint16_t> activation_bits  = bf16_bits(activation);
-    const std::vector<float> conv_weight              = make_conv_weight(kChannels, 607U);
-    const std::vector<std::uint16_t> conv_weight_bits = bf16_bits(conv_weight);
-    const std::vector<std::uint16_t> state_before =
-        make_state(kChannels, slots, initial_slot, 613U + tokens);
-    const std::vector<std::int32_t> initial_value{initial_slot};
-    const std::vector<std::int32_t> snapshot_base_value{kSnapshotBaseSlot};
-
-    DeviceBuffer device_activation    = to_device(activation_bits);
-    DeviceBuffer device_conv_weight   = to_device(conv_weight_bits);
-    DeviceBuffer device_initial       = to_device(initial_value);
-    DeviceBuffer device_snapshot_base = to_device(snapshot_base_value);
-    GuardedBf16Tensor state(kChannels * 3, slots);
-    state.copy_from_bits(state_before);
-    GuardedBf16Tensor query(kQueryRows, tokens);
-    GuardedBf16Tensor key(kKeyRows, tokens);
-    GuardedBf16Tensor value(kValueRows, tokens);
-    GuardedBf16Tensor z(kZRows, tokens);
-    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
-    Tensor conv(device_conv_weight.p, DType::BF16, {kChannels, 4});
-    Tensor conv_state(state.data(), DType::BF16, {kChannels, 3, slots});
-    Tensor initial(device_initial.p, DType::I32, {1});
-    Tensor snapshot_base(device_snapshot_base.p, DType::I32, {1});
-    Tensor q                          = query.tensor();
-    Tensor k                          = key.tensor();
-    Tensor v                          = value.tensor();
-    Tensor z_output                   = z.tensor();
-    const std::size_t workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        kQueryRows, kKeyRows, kValueRows, 1, tokens, tokens);
-    WorkspaceArena workspace(std::max<std::size_t>(1, workspace_bytes));
-
-    ops::gdn_input_proj_conv_snapshot(x, query_key.view(), value_z_weight.view(), conv, conv_state,
-                                      Tensor{}, initial, snapshot_base, q, k, v, z_output,
-                                      workspace, nullptr);
-    cuda_synchronize();
-
-    const std::size_t initial_base = static_cast<std::size_t>(initial_slot) * 3 * kChannels;
-    const std::span<const std::uint16_t> initial_state(state_before.data() + initial_base,
-                                                       3 * static_cast<std::size_t>(kChannels));
-    const SnapshotOracle oracle = snapshot_oracle(
-        kValueRows, tokens, conv_weight, initial_state, [&](std::int32_t row, std::int32_t token) {
-            const float* token_activation =
-                activation.data() + static_cast<std::size_t>(token) * kHidden;
-            if (row < kQueryRows + kKeyRows) {
-                return quantized_weight::dot_fp64(query_key.host, row, token_activation, kHidden);
-            }
-            return quantized_weight::dot_fp64(value_z_weight.host, row - kQueryRows - kKeyRows,
-                                              token_activation, kHidden);
-        });
-    const std::vector<std::uint16_t> state_after = state.bits();
-    const std::string suffix                     = " Q4/Q5 A16 T=" + std::to_string(tokens) +
-                                                   " initial=" + std::to_string(initial_slot) +
-                                                   " base=" + std::to_string(kSnapshotBaseSlot);
-    int failures = verify_snapshot_outputs(suffix, query, key, value, kValueRows, tokens, oracle);
-    failures += compare("snapshot state" + suffix,
-                        gather_state(state_after, kChannels, kValueRows, tokens, kSnapshotBaseSlot),
-                        oracle.state, kGdnInputProjConvSnapshotA16Tolerance);
-    failures += state.verify_guards("snapshot state" + suffix);
-    failures += verify_state_effects("snapshot state" + suffix, state_before, state_after,
-                                     kChannels, tokens, slots, kSnapshotBaseSlot);
-    failures += z.verify_guards("snapshot z" + suffix);
-    failures += z.verify_fully_written("snapshot z" + suffix);
-    failures += compare(
-        "snapshot z" + suffix, gather_rows(z.values(), kZRows, 0, kZRows, tokens),
-        projection_oracle(value_z_weight.host, kValueRows, kZRows, activation, kHidden, tokens),
-        kGdnInputProjConvSnapshotA16Tolerance);
-    failures += verify_preserved("snapshot x" + suffix, device_activation, activation_bits);
-    failures +=
-        verify_preserved("snapshot conv weight" + suffix, device_conv_weight, conv_weight_bits);
-    failures += verify_preserved("snapshot initial slot" + suffix, device_initial, initial_value);
-    failures +=
-        verify_preserved("snapshot base slot" + suffix, device_snapshot_base, snapshot_base_value);
-    failures += query_key.verify_preserved("snapshot query/key weight" + suffix);
-    failures += value_z_weight.verify_preserved("snapshot value/z weight" + suffix);
-    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
-        std::cerr << "snapshot" << suffix << ": workspace query/execution high-water mismatch\n";
-        ++failures;
-    }
-    return failures;
-}
-
-int run_q4_q5() {
-    constexpr std::int32_t kHidden = 5120;
-    DevicePackedWeight query_key(
-        quantized_weight::make_patterned_weight(QType::Q4G64_F16S, 4096, kHidden, 617U));
-    DevicePackedWeight value_z_weight(
-        quantized_weight::make_patterned_weight(QType::Q5G64_F16S, 12288, kHidden, 619U));
-    int failures = 0;
-    // Cover every fixed Small-T specialization plus the first composed extent.
-    for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7}) {
-        const std::int32_t initial_slot = tokens == 5 ? 0 : tokens + 1;
-        failures += run_q4_q5_case(query_key, value_z_weight, tokens, initial_slot);
-    }
-    constexpr std::int32_t kValueRows    = 6144;
-    constexpr std::int32_t kZRows        = 6144;
-    constexpr std::int32_t kChannels     = 10240;
-    const std::vector<float> conv_weight = make_conv_weight(kChannels, 631U);
-    const std::size_t workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        kQueryRows, kKeyRows, kValueRows, 8, 1, 1);
-    failures += run_batched_case(
-        "Q4/Q5 A16 B=8 W=1", kHidden, kValueRows, kZRows, 1, 8, {}, conv_weight, workspace_bytes,
-        kGdnInputProjConvSnapshotA16Tolerance,
-        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
-            const float* column =
-                activation.data() + static_cast<std::size_t>(flat_column) * kHidden;
-            if (row < kQueryRows + kKeyRows) {
-                return quantized_weight::dot_fp64(query_key.host, row, column, kHidden);
-            }
-            return quantized_weight::dot_fp64(value_z_weight.host, row - kQueryRows - kKeyRows,
-                                              column, kHidden);
-        },
-        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
-            return quantized_weight::dot_fp64(
-                value_z_weight.host, kValueRows + row,
-                activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
-        },
-        [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid,
-            const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
-            Tensor& z, WorkspaceArena& workspace) {
-            ops::gdn_input_proj_conv_snapshot(x, query_key.view(), value_z_weight.view(), conv,
-                                              state, valid, initial, snapshot_base, q, k, v, z,
-                                              workspace, nullptr);
-        });
-    failures += query_key.verify_preserved("batched Q4/Q5 query/key weight");
-    failures += value_z_weight.verify_preserved("batched Q4/Q5 value/z weight");
-    return failures;
-}
-
-int run_w8_case(DevicePackedWeight& parent, std::int32_t tokens, std::int32_t initial_slot) {
-    constexpr std::int32_t kHidden           = 2048;
-    constexpr std::int32_t kValueRows        = 4096;
-    constexpr std::int32_t kZRows            = 4096;
-    constexpr std::int32_t kChannels         = 8192;
-    constexpr std::int32_t kSnapshotBaseSlot = 1;
-    const std::int32_t slots                 = std::max(tokens + 2, initial_slot + 1);
-    const std::vector<float> activation      = make_bf16_activation(kHidden, tokens, 701U + tokens);
-    const std::vector<std::uint16_t> activation_bits  = bf16_bits(activation);
-    const std::vector<float> conv_weight              = make_conv_weight(kChannels, 709U);
-    const std::vector<std::uint16_t> conv_weight_bits = bf16_bits(conv_weight);
-    const std::vector<std::uint16_t> state_before =
-        make_state(kChannels, slots, initial_slot, 719U + tokens);
-    const std::vector<std::int32_t> initial_value{initial_slot};
-    const std::vector<std::int32_t> snapshot_base_value{kSnapshotBaseSlot};
-
-    DeviceBuffer device_activation    = to_device(activation_bits);
-    DeviceBuffer device_conv_weight   = to_device(conv_weight_bits);
-    DeviceBuffer device_initial       = to_device(initial_value);
-    DeviceBuffer device_snapshot_base = to_device(snapshot_base_value);
-    GuardedBf16Tensor state(kChannels * 3, slots);
-    state.copy_from_bits(state_before);
-    GuardedBf16Tensor query(kQueryRows, tokens);
-    GuardedBf16Tensor key(kKeyRows, tokens);
-    GuardedBf16Tensor value(kValueRows, tokens);
-    GuardedBf16Tensor z(kZRows, tokens);
-    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
-    Tensor conv(device_conv_weight.p, DType::BF16, {kChannels, 4});
-    Tensor conv_state(state.data(), DType::BF16, {kChannels, 3, slots});
-    Tensor initial(device_initial.p, DType::I32, {1});
-    Tensor snapshot_base(device_snapshot_base.p, DType::I32, {1});
-    Tensor q                          = query.tensor();
-    Tensor k                          = key.tensor();
-    Tensor v                          = value.tensor();
-    Tensor z_output                   = z.tensor();
-    const std::size_t workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        kQueryRows, kKeyRows, kValueRows, 1, tokens, tokens);
-    WorkspaceArena workspace(std::max<std::size_t>(1, workspace_bytes));
-
-    ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, conv_state, Tensor{}, initial,
-                                      snapshot_base, q, k, v, z_output, workspace, nullptr);
-    cuda_synchronize();
-
-    const std::size_t initial_base = static_cast<std::size_t>(initial_slot) * 3 * kChannels;
-    const std::span<const std::uint16_t> initial_state(state_before.data() + initial_base,
-                                                       3 * static_cast<std::size_t>(kChannels));
-    const SnapshotOracle oracle = snapshot_oracle(
-        kValueRows, tokens, conv_weight, initial_state, [&](std::int32_t row, std::int32_t token) {
-            return quantized_weight::dot_fp64(
-                parent.host, row, activation.data() + static_cast<std::size_t>(token) * kHidden,
-                kHidden);
-        });
-    const std::vector<std::uint16_t> state_after = state.bits();
-    const std::string suffix                     = " W8 A16 T=" + std::to_string(tokens) +
-                                                   " initial=" + std::to_string(initial_slot) +
-                                                   " base=" + std::to_string(kSnapshotBaseSlot);
-    int failures = verify_snapshot_outputs(suffix, query, key, value, kValueRows, tokens, oracle);
-    failures += compare("snapshot state" + suffix,
-                        gather_state(state_after, kChannels, kValueRows, tokens, kSnapshotBaseSlot),
-                        oracle.state, kGdnInputProjConvSnapshotA16Tolerance);
-    failures += state.verify_guards("snapshot state" + suffix);
-    failures += verify_state_effects("snapshot state" + suffix, state_before, state_after,
-                                     kChannels, tokens, slots, kSnapshotBaseSlot);
-    failures += z.verify_guards("snapshot z" + suffix);
-    failures += z.verify_fully_written("snapshot z" + suffix);
-    failures +=
-        compare("snapshot z" + suffix, gather_rows(z.values(), kZRows, 0, kZRows, tokens),
-                projection_oracle(parent.host, kChannels, kZRows, activation, kHidden, tokens),
-                kGdnInputProjConvSnapshotA16Tolerance);
-    failures += verify_preserved("snapshot x" + suffix, device_activation, activation_bits);
-    failures +=
-        verify_preserved("snapshot conv weight" + suffix, device_conv_weight, conv_weight_bits);
-    failures += verify_preserved("snapshot initial slot" + suffix, device_initial, initial_value);
-    failures +=
-        verify_preserved("snapshot base slot" + suffix, device_snapshot_base, snapshot_base_value);
-    failures += parent.verify_preserved("snapshot parent weight" + suffix);
-    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
-        std::cerr << "snapshot" << suffix << ": workspace query/execution high-water mismatch\n";
-        ++failures;
-    }
-    return failures;
-}
-
-int run_w8() {
-    constexpr std::int32_t kHidden = 2048;
-    DevicePackedWeight parent(
-        quantized_weight::make_patterned_weight(QType::W8G32_F16S, 12288, kHidden, 727U));
-    int failures = 0;
-    // Representative registered T values around every current execution boundary.
-    for (const std::int32_t tokens : {1, 2, 17}) {
-        const std::int32_t initial_slot = tokens == 2 ? 0 : tokens + 1;
-        failures += run_w8_case(parent, tokens, initial_slot);
-    }
-    constexpr std::int32_t kValueRows = 4096;
-    constexpr std::int32_t kZRows     = 4096;
-    constexpr std::int32_t kChannels  = 8192;
-    constexpr std::int32_t kWidth     = 16;
-    constexpr std::int32_t kBatch     = 2;
-    const std::vector<std::int32_t> valid_columns{16, 7};
-    const std::vector<float> conv_weight = make_conv_weight(kChannels, 733U);
-    const std::size_t workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        kQueryRows, kKeyRows, kValueRows, kBatch, kWidth, kWidth);
-    failures += run_batched_case(
-        "W8 A16 B=2 W=16 masked", kHidden, kValueRows, kZRows, kWidth, kBatch, valid_columns,
-        conv_weight, workspace_bytes, kGdnInputProjConvSnapshotA16Tolerance,
-        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
-            return quantized_weight::dot_fp64(
-                parent.host, row,
-                activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
-        },
-        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
-            return quantized_weight::dot_fp64(
-                parent.host, kChannels + row,
-                activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
-        },
-        [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid,
-            const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
-            Tensor& z, WorkspaceArena& workspace) {
-            ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
-                                              snapshot_base, q, k, v, z, workspace, nullptr);
-        });
-    failures += parent.verify_preserved("batched W8 parent weight");
-    return failures;
-}
-
 int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
                    std::int32_t initial_slot) {
     constexpr std::int32_t kHidden           = 5120;
@@ -739,12 +479,11 @@ int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearP
                 parent.host, row, activation.data() + static_cast<std::size_t>(token) * kHidden,
                 kHidden);
         });
-    const bool a4 = policy == ops::LinearPolicy::AllowA4 && tokens >= 17;
-    const ReductionCriterion& criterion =
-        a4 ? kGdnInputProjConvSnapshotA4Tolerance : kGdnInputProjConvSnapshotA16Tolerance;
+    const ReductionCriterion& criterion = kGdnInputProjConvSnapshotA16Tolerance;
     const std::string suffix =
-        std::string(" NVFP4 ") + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens) +
-        " initial=" + std::to_string(initial_slot) + " base=" + std::to_string(kSnapshotBaseSlot);
+        std::string(" NVFP4 A16 policy=") + std::to_string(static_cast<int>(policy)) +
+        " T=" + std::to_string(tokens) + " initial=" + std::to_string(initial_slot) +
+        " base=" + std::to_string(kSnapshotBaseSlot);
     const std::vector<std::uint16_t> state_after = state.bits();
     int failures =
         verify_snapshot_outputs(suffix, query, key, value, kValueRows, tokens, oracle, criterion);
@@ -785,26 +524,22 @@ int run_nvfp4() {
     DevicePackedWeight parent(
         quantized_weight::make_patterned_weight(QType::NVFP4, kRows, kHidden, 823U, options));
 
+    // The snapshot serves ordinary decode: W=1 under every policy, one request per GEMV.
     int failures = 0;
     failures += run_nvfp4_case(parent, 1, ops::LinearPolicy::A16Only, 2);
-    failures += run_nvfp4_case(parent, 3, ops::LinearPolicy::AllowA4, 4);
-    failures += run_nvfp4_case(parent, 4, ops::LinearPolicy::AllowA4, 5);
-    failures += run_nvfp4_case(parent, 8, ops::LinearPolicy::AllowA4, 9);
-    failures += run_nvfp4_case(parent, 12, ops::LinearPolicy::AllowA4, 13);
-    failures += run_nvfp4_case(parent, 17, ops::LinearPolicy::AllowA4, 0);
-    failures += run_nvfp4_case(parent, 1024, ops::LinearPolicy::AllowA4, 1025);
+    failures += run_nvfp4_case(parent, 1, ops::LinearPolicy::AllowA8, 0);
     constexpr std::int32_t kValueRows = 6144;
     constexpr std::int32_t kZRows     = 6144;
     constexpr std::int32_t kChannels  = 10240;
-    constexpr std::int32_t kWidth     = 6;
-    constexpr std::int32_t kBatch     = 3;
-    const std::vector<std::int32_t> valid_columns{6, 3, 1};
+    constexpr std::int32_t kWidth     = 1;
+    constexpr std::int32_t kBatch     = 8;
+    const std::vector<std::int32_t> valid_columns(kBatch, kWidth);
     const std::vector<float> conv_weight = make_conv_weight(kChannels, 829U);
     const std::size_t workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        QType::NVFP4, kRows, kHidden, ops::LinearPolicy::AllowA4, kBatch, kWidth, kWidth);
+        QType::NVFP4, kRows, kHidden, ops::LinearPolicy::AllowA8, kBatch, kWidth, kWidth);
     failures += run_batched_case(
-        "NVFP4 A4 B=3 W=6 masked", kHidden, kValueRows, kZRows, kWidth, kBatch, valid_columns,
-        conv_weight, workspace_bytes, kGdnInputProjConvSnapshotA16Tolerance,
+        "NVFP4 A8 B=8 W=1", kHidden, kValueRows, kZRows, kWidth, kBatch, valid_columns, conv_weight,
+        workspace_bytes, kGdnInputProjConvSnapshotA16Tolerance,
         [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
             return quantized_weight::dot_fp64(
                 parent.host, row,
@@ -819,7 +554,7 @@ int run_nvfp4() {
             const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
             Tensor& z, WorkspaceArena& workspace) {
             ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
-                                              snapshot_base, q, k, v, z, ops::LinearPolicy::AllowA4,
+                                              snapshot_base, q, k, v, z, ops::LinearPolicy::AllowA8,
                                               workspace, nullptr);
         });
     failures += parent.verify_preserved("batched NVFP4 parent weight");
@@ -828,7 +563,6 @@ int run_nvfp4() {
 
 constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA16Tolerance{1.0 / 256.0, 1.0 / 256.0,
                                                                       2.0 / 256.0};
-constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA8Tolerance{0.04, 1.0 / 256.0, 0.06};
 
 int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
                  std::int32_t initial_slot, bool convenience = false,
@@ -895,12 +629,11 @@ int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPol
                 parent.host, row, activation.data() + static_cast<std::size_t>(token) * kHidden,
                 kHidden);
         });
-    const bool uses_a8                  = policy == ops::LinearPolicy::AllowA8 && tokens > 16;
-    const ReductionCriterion& criterion = uses_a8 ? kFp8GdnInputProjConvSnapshotA8Tolerance
-                                                  : kFp8GdnInputProjConvSnapshotA16Tolerance;
+    const ReductionCriterion& criterion = kFp8GdnInputProjConvSnapshotA16Tolerance;
     const std::string suffix =
-        std::string(" FP8 ") + (uses_a8 ? "A8" : "A16") + " T=" + std::to_string(tokens) +
-        " initial=" + std::to_string(initial_slot) + " base=" + std::to_string(snapshot_base_slot);
+        std::string(" FP8 A16 policy=") + std::to_string(static_cast<int>(policy)) +
+        " T=" + std::to_string(tokens) + " initial=" + std::to_string(initial_slot) +
+        " base=" + std::to_string(snapshot_base_slot);
     const std::vector<std::uint16_t> state_after = state.bits();
     int failures =
         verify_snapshot_outputs(suffix, query, key, value, kValueRows, tokens, oracle, criterion);
@@ -942,22 +675,14 @@ int run_fp8() {
     DevicePackedWeight parent(
         quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, 929U));
 
+    // The snapshot serves ordinary decode: W=1 under either policy, one request per GEMV.
     int failures = 0;
     failures += run_fp8_case(parent, 1, ops::LinearPolicy::A16Only, 2, true, true);
-    failures += run_fp8_case(parent, 3, ops::LinearPolicy::A16Only, 4);
-    failures += run_fp8_case(parent, 4, ops::LinearPolicy::A16Only, 5);
-    failures += run_fp8_case(parent, 6, ops::LinearPolicy::A16Only, 7);
-    failures += run_fp8_case(parent, 7, ops::LinearPolicy::A16Only, 8);
-    failures += run_fp8_case(parent, 9, ops::LinearPolicy::AllowA8, 10);
-    failures += run_fp8_case(parent, 10, ops::LinearPolicy::AllowA8, 11);
-    failures += run_fp8_case(parent, 10, ops::LinearPolicy::A16Only, 11);
-    failures += run_fp8_case(parent, 11, ops::LinearPolicy::A16Only, 12);
-    failures += run_fp8_case(parent, 17, ops::LinearPolicy::AllowA8, 1);
+    failures += run_fp8_case(parent, 1, ops::LinearPolicy::AllowA8, 3);
 
     const auto run_batched = [&](std::int32_t width, std::int32_t batch,
                                  std::vector<std::int32_t> valid_columns, std::uint32_t seed) {
         const std::vector<float> conv_weight = make_conv_weight(kChannels, seed);
-        const bool uses_a8                   = false; // short recurrent blocks retain A16
         const std::size_t workspace_bytes =
             ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                 QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, ops::LinearPolicy::AllowA8, batch,
@@ -965,9 +690,7 @@ int run_fp8() {
         return run_batched_case(
             "FP8 AllowA8 B=" + std::to_string(batch) + " W=" + std::to_string(width), kHidden,
             kValueRows, kZRows, width, batch, std::move(valid_columns), conv_weight,
-            workspace_bytes,
-            uses_a8 ? kFp8GdnInputProjConvSnapshotA8Tolerance
-                    : kFp8GdnInputProjConvSnapshotA16Tolerance,
+            workspace_bytes, kFp8GdnInputProjConvSnapshotA16Tolerance,
             [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
                 return quantized_weight::dot_fp64(
                     parent.host, row,
@@ -986,55 +709,275 @@ int run_fp8() {
                                                   ops::LinearPolicy::AllowA8, workspace, nullptr);
             });
     };
-    failures += run_batched(4, 2, {4, 2}, 937U);
-    failures += run_batched(16, 4, {16, 11, 5, 1}, 941U);
+    failures += run_batched(1, 8, std::vector<std::int32_t>(8, 1), 937U);
+    failures += run_batched(1, 12, std::vector<std::int32_t>(12, 1), 941U);
     failures += parent.verify_preserved("batched FP8 parent weight");
+    return failures;
+}
+
+// [16384,2560] parents (Qwen3.8-Flash-Next GDN), A16Only: one projection over all W*B packed
+// columns and a slot-indexed convolution of the BF16-rounded projection.
+DevicePackedWeight make_flash_next_parent(QType qtype) {
+    constexpr std::int32_t kHidden = 2560;
+    constexpr std::int32_t kRows   = 16384;
+    if (qtype == QType::NVFP4) {
+        return DevicePackedWeight(
+            with_distinct_nvfp4_rows(make_nvfp4_a16_weight(kRows, kHidden, 1301U)));
+    }
+    return DevicePackedWeight(with_distinct_fp8_rows(quantized_weight::make_patterned_weight(
+        QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, 1303U)));
+}
+
+const ReductionCriterion& flash_next_criterion(QType qtype) {
+    return qtype == QType::NVFP4 ? kGdnInputProjConvSnapshotA16Tolerance
+                                 : kFp8GdnInputProjConvSnapshotA16Tolerance;
+}
+
+// Each lane of one batched call against a B=1 call on that lane's input and history. The B=1
+// call uses its own packed column count, so its projection reduction route may differ; both are
+// compared under the Op's A16 criterion, and untouched slots must stay bit-identical. With
+// in_place (W=1), every row publishes into its own initial slot, the decode configuration.
+int run_flash_next_lane_equivalence(QType qtype, DevicePackedWeight& parent, std::int32_t width,
+                                    std::int32_t batch, bool in_place) {
+    constexpr std::int32_t kHidden    = 2560;
+    constexpr std::int32_t kChannels  = 10240;
+    constexpr std::int32_t kValueRows = 6144;
+    constexpr std::int32_t kZRows     = 6144;
+    constexpr std::int32_t kRows      = 16384;
+    const std::int32_t aggregate      = width * batch;
+    const std::int32_t slots          = aggregate + batch;
+    const std::size_t slot_stride     = static_cast<std::size_t>(kChannels) * 3;
+    const std::vector<float> activation =
+        make_bf16_activation(kHidden, aggregate, 1307U + static_cast<std::uint32_t>(aggregate));
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    const std::vector<std::uint16_t> conv_weight_bits =
+        bf16_bits(make_conv_weight(kChannels, 1311U));
+    std::vector<std::uint16_t> state_before(slot_stride * static_cast<std::size_t>(slots));
+    {
+        std::vector<float> values(state_before.size());
+        fill_uniform(values, 1313U, -0.05F, 0.05F);
+        round_to_bf16(values);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            state_before[index] = f32_to_bf16(values[index]);
+        }
+    }
+    std::vector<std::int32_t> initial_slots(static_cast<std::size_t>(batch));
+    std::vector<std::int32_t> snapshot_bases(static_cast<std::size_t>(batch));
+    std::vector<std::int32_t> valid_columns(static_cast<std::size_t>(batch));
+    for (std::int32_t row = 0; row < batch; ++row) {
+        // Lanes are not in slot order: row b reads slot aggregate + (batch - 1 - b).
+        initial_slots[static_cast<std::size_t>(row)] =
+            in_place ? (batch - 1 - row) * width : aggregate + batch - 1 - row;
+        snapshot_bases[static_cast<std::size_t>(row)] = (batch - 1 - row) * width;
+        valid_columns[static_cast<std::size_t>(row)]  = 1 + (row * 3) % width;
+    }
+
+    DeviceBuffer device_x      = to_device(activation_bits);
+    DeviceBuffer device_conv   = to_device(conv_weight_bits);
+    DeviceBuffer device_init   = to_device(initial_slots);
+    DeviceBuffer device_base   = to_device(snapshot_bases);
+    DeviceBuffer device_valid  = to_device(valid_columns);
+    DeviceBuffer batched_state = to_device(state_before);
+    DeviceBuffer lane_state    = to_device(state_before);
+    GuardedBf16Tensor bq(kQueryRows, aggregate), bk(kKeyRows, aggregate), bv(kValueRows, aggregate),
+        bz(kZRows, aggregate);
+    GuardedBf16Tensor lq(kQueryRows, aggregate), lk(kKeyRows, aggregate), lv(kValueRows, aggregate),
+        lz(kZRows, aggregate);
+
+    const Tensor x(device_x.p, DType::BF16, {kHidden, width, batch});
+    const Tensor conv(device_conv.p, DType::BF16, {kChannels, 4});
+    Tensor batched_view(batched_state.p, DType::BF16, {kChannels, 3, slots});
+    Tensor lane_view(lane_state.p, DType::BF16, {kChannels, 3, slots});
+    const Tensor initial(device_init.p, DType::I32, {batch});
+    const Tensor base(device_base.p, DType::I32, {batch});
+    const Tensor valid(device_valid.p, DType::I32, {batch});
+    const auto view = [&](GuardedBf16Tensor& tensor, std::int32_t rows) {
+        return Tensor(tensor.data(), DType::BF16, {rows, width, batch});
+    };
+    Tensor q = view(bq, kQueryRows), k = view(bk, kKeyRows), v = view(bv, kValueRows),
+           z      = view(bz, kZRows);
+    Tensor q_lane = view(lq, kQueryRows), k_lane = view(lk, kKeyRows),
+           v_lane = view(lv, kValueRows), z_lane = view(lz, kZRows);
+
+    const std::size_t batched_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+        qtype, kRows, kHidden, ops::LinearPolicy::A16Only, batch, width, width);
+    WorkspaceArena batched_workspace(std::max<std::size_t>(1, batched_bytes));
+    ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, batched_view, valid, initial, base, q,
+                                      k, v, z, batched_workspace, nullptr);
+    const std::size_t lane_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+        qtype, kRows, kHidden, ops::LinearPolicy::A16Only, 1, width, width);
+    WorkspaceArena lane_workspace(std::max<std::size_t>(1, lane_bytes));
+    for (std::int32_t row = 0; row < batch; ++row) {
+        Tensor q_row = q_lane.slice(2, row, 1), k_row = k_lane.slice(2, row, 1),
+               v_row = v_lane.slice(2, row, 1), z_row = z_lane.slice(2, row, 1);
+        ops::gdn_input_proj_conv_snapshot(x.slice(2, row, 1), parent.view(), conv, lane_view,
+                                          valid.slice(0, row, 1), initial.slice(0, row, 1),
+                                          base.slice(0, row, 1), q_row, k_row, v_row, z_row,
+                                          ops::LinearPolicy::A16Only, lane_workspace, nullptr);
+    }
+    cuda_synchronize();
+
+    const std::string label = std::string(qtype == QType::NVFP4 ? "NVFP4" : "FP8") +
+                              " K=2560 lane equivalence B=" + std::to_string(batch) +
+                              " W=" + std::to_string(width) + (in_place ? " in-place" : "");
+    const ReductionCriterion& criterion = flash_next_criterion(qtype);
+    int failures                        = 0;
+    failures += compare(label + " query", bq.values(), lq.values(), criterion);
+    failures += compare(label + " key", bk.values(), lk.values(), criterion);
+    failures += compare(label + " value", bv.values(), lv.values(), criterion);
+    failures += compare(label + " z", bz.values(), lz.values(), criterion);
+    const std::vector<std::uint16_t> batched_after =
+        from_device<std::uint16_t>(batched_state.p, state_before.size());
+    const std::vector<std::uint16_t> lane_after =
+        from_device<std::uint16_t>(lane_state.p, state_before.size());
+    std::vector<double> batched_written;
+    std::vector<double> lane_written;
+    std::vector<bool> written(static_cast<std::size_t>(slots), false);
+    for (std::int32_t row = 0; row < batch; ++row) {
+        for (std::int32_t column = 0; column < valid_columns[static_cast<std::size_t>(row)];
+             ++column) {
+            written[static_cast<std::size_t>(snapshot_bases[static_cast<std::size_t>(row)]) +
+                    static_cast<std::size_t>(column)] = true;
+        }
+    }
+    for (std::int32_t slot = 0; slot < slots; ++slot) {
+        const auto begin =
+            static_cast<std::ptrdiff_t>(slot_stride * static_cast<std::size_t>(slot));
+        const auto end = begin + static_cast<std::ptrdiff_t>(slot_stride);
+        if (!written[static_cast<std::size_t>(slot)]) {
+            // An unwritten slot keeps its bits; an in-place row's unwritten initial slot is one.
+            if (!std::equal(state_before.begin() + begin, state_before.begin() + end,
+                            batched_after.begin() + begin) ||
+                !std::equal(state_before.begin() + begin, state_before.begin() + end,
+                            lane_after.begin() + begin)) {
+                std::cerr << label << ": unwritten state slot " << slot << " was modified\n";
+                ++failures;
+            }
+            continue;
+        }
+        for (auto index = begin; index < end; ++index) {
+            batched_written.push_back(bf16_to_f32(batched_after[static_cast<std::size_t>(index)]));
+            lane_written.push_back(bf16_to_f32(lane_after[static_cast<std::size_t>(index)]));
+        }
+    }
+    failures += compare(label + " state", batched_written, lane_written, criterion);
+    failures += verify_zero_tail(label + " query", bq, kQueryRows, width, batch, valid_columns);
+    failures += verify_zero_tail(label + " value", bv, kValueRows, width, batch, valid_columns);
+    return failures;
+}
+
+int run_flash_next(QType qtype, bool sanitizer = false) {
+    constexpr std::int32_t kHidden    = 2560;
+    constexpr std::int32_t kValueRows = 6144;
+    constexpr std::int32_t kZRows     = 6144;
+    constexpr std::int32_t kChannels  = 10240;
+    constexpr std::int32_t kRows      = 16384;
+    DevicePackedWeight parent         = make_flash_next_parent(qtype);
+    const std::string name            = qtype == QType::NVFP4 ? "NVFP4" : "FP8";
+    int failures                      = 0;
+
+    const auto run_batched = [&](std::int32_t width, std::int32_t batch,
+                                 std::vector<std::int32_t> valid_columns, std::uint32_t seed) {
+        const std::vector<float> conv_weight = make_conv_weight(kChannels, seed);
+        const std::size_t workspace_bytes =
+            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                qtype, kRows, kHidden, ops::LinearPolicy::A16Only, batch, width, width);
+        return run_batched_case(
+            name + " K=2560 A16 B=" + std::to_string(batch) + " W=" + std::to_string(width),
+            kHidden, kValueRows, kZRows, width, batch, std::move(valid_columns), conv_weight,
+            workspace_bytes, flash_next_criterion(qtype),
+            [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
+                return quantized_weight::dot_fp64(
+                    parent.host, row,
+                    activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
+            },
+            [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
+                return quantized_weight::dot_fp64(
+                    parent.host, kChannels + row,
+                    activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
+            },
+            [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid,
+                const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
+                Tensor& z, WorkspaceArena& workspace) {
+                if (qtype == QType::FP8_E4M3FN_ROW_BF16S && width == 1 && batch == 1) {
+                    DeviceContext context;
+                    DecodeGraphDefinition definition;
+                    DecodeGraphExecutable graph;
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    definition.capture(context.stream, [&] {
+                        ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid,
+                                                          initial, snapshot_base, q, k, v, z,
+                                                          workspace, context.stream);
+                    });
+                    graph.instantiate(definition);
+                    graph.launch(context.stream);
+                    CUDA_CHECK(cudaStreamSynchronize(context.stream));
+                } else {
+                    ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
+                                                      snapshot_base, q, k, v, z, workspace,
+                                                      nullptr);
+                }
+            });
+    };
+    failures += run_batched(1, 1, {}, 1321U);
+    if (sanitizer) { return failures; }
+    // Include wider packed projections, mixed valid prefixes and a long single-row snapshot.
+    failures += run_batched(1, 4, {}, 1323U);
+    failures += run_batched(1, 12, {}, 1327U);
+    failures += run_batched(4, 4, {4, 3, 1, 2}, 1329U);
+    failures += run_batched(4, 12, {4, 1, 2, 3, 4, 4, 1, 2, 3, 4, 2, 1}, 1331U);
+    failures += run_batched(16, 2, {16, 9}, 1333U);
+    failures += run_batched(37, 1, {}, 1337U);
+
+    failures += run_flash_next_lane_equivalence(qtype, parent, 1, 8, true);
+    failures += run_flash_next_lane_equivalence(qtype, parent, 1, 12, true);
+    failures += run_flash_next_lane_equivalence(qtype, parent, 4, 4, false);
+
+    for (const ops::LinearPolicy policy :
+         {ops::LinearPolicy::AllowA8, ops::LinearPolicy::AllowA4}) {
+        failures += expect_invalid_argument(
+            [&] {
+                return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                    qtype, kRows, kHidden, policy, 1, 1, 1);
+            },
+            name + " K=2560 snapshot workspace accepted a quantized-activation policy");
+    }
+    failures += expect_invalid_argument(
+        [&] {
+            return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                qtype, kRows, kHidden, ops::LinearPolicy::A16Only, 2, 1, 17);
+        },
+        name + " K=2560 snapshot workspace accepted B=2 W=17");
+    failures += parent.verify_preserved(name + " K=2560 snapshot parent weight");
     return failures;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cuda_unavailable()) {
         std::cerr << "FAIL: no usable CUDA device\n";
         return 1;
     }
 
+    if (sanitizer_scope(argc, argv)) {
+        const int failures = run_flash_next(QType::FP8_E4M3FN_ROW_BF16S, true);
+        std::cout << (failures == 0 ? "OK" : "FAIL") << " FP8 GDN decode snapshot sanitizer\n";
+        return failures == 0 ? 0 : 1;
+    }
     int failures = 0;
-    const std::size_t q4_interval =
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 6144, 1, 1, 6);
-    const std::size_t q4_witness =
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 6144, 1, 4, 4);
-    const std::size_t q4_right_endpoint =
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 6144, 1, 6, 6);
-    if (q4_interval != q4_witness || q4_witness == 0 || q4_right_endpoint != 0) {
-        std::cerr << "Q4/Q5 snapshot interval did not retain its non-monotonic T=4 route\n";
-        ++failures;
+    for (const ops::LinearPolicy policy :
+         {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA4, ops::LinearPolicy::AllowA8}) {
+        if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(QType::NVFP4, 16384, 5120,
+                                                                       policy, 8, 1, 1) != 0) {
+            std::cerr << "NVFP4 W=1 snapshot reported nonzero workspace\n";
+            ++failures;
+        }
     }
-    if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, 1, 1, 16) !=
-            0 ||
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, 1, 1, 17) !=
-            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, 1, 17,
-                                                                       17)) {
-        std::cerr << "W8 snapshot interval did not preserve its zero/nonzero route boundary\n";
-        ++failures;
-    }
-    const std::size_t nvfp4_a4_17 = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 17, 17);
-    if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) != 0 ||
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 16) != 0 ||
-        nvfp4_a4_17 == 0 ||
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 17) != nvfp4_a4_17) {
-        std::cerr << "NVFP4 snapshot interval did not preserve its A16/A4 route boundary\n";
-        ++failures;
-    }
-    failures += run_q4_q5();
     failures += run_fp8();
-    failures += run_w8();
     failures += run_nvfp4();
+    failures += run_flash_next(QType::FP8_E4M3FN_ROW_BF16S);
+    failures += run_flash_next(QType::NVFP4);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_snapshot\n";
     return failures == 0 ? 0 : 1;
 }

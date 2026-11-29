@@ -21,6 +21,227 @@ Tested Git revisions:
 - Qwen3.8-27B NVFP4 EvalScope accuracy (INT8 and NVFP4 KV):
   `c0f4ec2cfe234b3e3988f79f0399d077de8178b6`.
 
+## Checkpoint restore uploads on the copy stream rejected (2026-11-09)
+
+The R9700 port's `ccf0a4b14` ("perf: overlap checkpoint restore uploads with decode") was not
+adopted. On a VRAM-resident turn-checkpoint or context-checkpoint restore, NInfer unpacks the
+pinned GDN/hidden/DFlash image on the compute stream at occupy, which stalls every decoding lane
+for the H2D. The R9700 change issues that upload on the copy stream and holds the admission
+(`CopyHold`) while the other lanes keep decoding. Its PCIe x4 link makes each upload about 30 ms,
+so hiding it pays there. The RTX 5090 upload is only about 6.7 ms (restore-request prefill
+33.5 → 26.8 ms), and holding an admission for one DFlash decode round costs the new request more
+than the stall it removes.
+
+A port measured on qwen3.8-27b/nvfp4 + DFlash2 (`--max-context 32768 --max-concurrency 12
+--kv-dtype nvfp4 --greedy`), with 12 staggered `preserve_thinking=false` chats × 6 turns, 96
+output tokens, and 3 reps; 180 of the 216 requests restored a VRAM-resident turn checkpoint. The
+driver is closed-loop (each chat sends its next turn after the previous reply), so wall time is the
+time to finish all 72 turns and mostly sums per-turn latency; it is not a saturated decode-throughput
+measurement, and decode tokens/s was not measured separately.
+
+| Arm | Wall time per rep (s) | TTFT p50 / p90 (ms) |
+|---|---|---|
+| DFlash, compute-stream restore | 9.38 / 9.19 / 9.14 | 58 / 89 |
+| DFlash, copy-stream restore + hold | 9.59 / 9.26 / 9.12 | 82 / 138 |
+| `--spec none`, compute-stream restore | 19.02 / 19.06 / 19.08 | 60 / 94 |
+| `--spec none`, copy-stream restore + hold | 18.91 / 18.93 / 18.93 | 80 / 93 |
+
+Under DFlash, wall time did not improve (+0.9% mean, inside the 9.12–9.59 s rep spread) and TTFT
+regressed by 24 ms at p50 and 49 ms at p90; the R9700 change likewise keeps DFlash mixed-forward on
+the compute-stream path. Without speculation it cut wall time by 0.7% at +20 ms TTFT p50, which
+does not justify the extra lane state for a mode the recommended artifact does not use. Hiding
+the upload completely would require prefetching the image into the GDN staging slot before the
+decode round that precedes admission; its upper bound here is about 4% of this admission-heavy
+workload (180 × 6.7 ms) and under 1% with longer turns, so it was not built.
+
+## C9–C12 aggregate scaling (2026-11-08)
+
+Same RTX 5090, CUDA 13.1, `sm_120a`, Release build, artifact and README runner settings as the
+C7/C8 section below (adaptive K7, optimized proposal head, NVFP4 KV, automatic capacity, maximum
+context 65,536, 2,048-token chunks, p-less temperature 1.5, 512 output tokens, one warmup and
+three measured waves). The Python-package fixture is excluded for the same reason. Lanes 10 and
+11 use the lane prefix `Benchmark Lane 0.`/`Benchmark Lane 1.`, which keeps every frozen prompt
+length; a two-digit lane number adds a token. Every measured wave completed all C requests with
+512 tokens each.
+
+Steady full-batch decode rates (tokens/s, mean ± sample standard deviation) on the final build,
+including the narrow verify tiles below; C8 is the same-day reference of the same build:
+
+| Workload | C8 | C9 | C10 | C11 | C12 |
+|---|---:|---:|---:|---:|---:|
+| English story | 972.4 ± 25.5 | 979.9 ± 30.3 | 1072.3 ± 12.3 | 1004.9 ± 9.4 | 1099.5 ± 5.3 |
+| Math reasoning | 1206.0 ± 9.8 | 1155.8 ± 26.4 | 1225.0 ± 1.3 | 1223.4 ± 31.6 | 1266.0 ± 15.6 |
+| Document summary 8K | 1032.3 ± 20.0 | 988.6 ± 11.3 | 1092.2 ± 5.1 | 1055.0 ± 10.1 | 1125.3 ± 5.4 |
+| Document summary 32K | 810.7 ± 19.5 | 822.4 ± 47.8 | 933.0 ± 18.5 | 900.4 ± 4.5 | 966.3 ± 7.7 |
+
+In the C8 32K cell and the last two C9 32K waves, adaptive drafting settled on four draft tokens
+(93% and 43% of rounds, against about 96% three-token rounds otherwise): rounds produced 6% more
+tokens per row but took 15% longer. Two repeat C8 runs of the same four-workload sequence on the
+same binary kept three draft tokens at 32K and measured 881–908 tokens/s per measured wave (896
+for a single wave, 897 mean over three). A decision trace there showed the four-token arm's predicted rate 8–10% below the
+three-token arm's; the trajectory that led to the four-token setting did not recur and is not
+attributed. The same build before the narrow-tile change measured 964/1209/1011/877 (C8),
+990/1118/1001/854 (C9), 1072/1232/1093/924 (C10), 991/1220/1038/905 (C11) and
+1071/1259/1101/939 (C12) on the same four workloads (`profiles/bench/readme-opt-c8-c12-20261108/`).
+
+**Tile quantization.** Packed A8 verify projections are tensor-issue bound at these widths and
+pay for whole token tiles: N≤6144 outputs place tokens on a 16-row MMA M tile, wider outputs on
+eight-token panels. In a fixed-K3 greedy node trace the 5120×17408 down projection costs 41.3 us
+at T=32 and 61.0/61.3 us at T=36/40; the 16384×5120 GDN input costs 38.1 us and 47.8 us. Adaptive
+drafting picks K3 in about 95% of rounds at C8–C12, so C9 (36 columns) pays C10's price and C11
+(44) pays C12's. Fixed-K greedy `ninfer_bench -pg 512,512` at C8–C12:
+
+| C | K2 | K3 | K4 |
+|---:|---:|---:|---:|
+| 8 | 945 | 956 | 863 |
+| 9 | 1010 | 945 | 923 |
+| 10 | 1064 | 1014 | 816 |
+| 11 | 1004 | 1018 | 871 |
+| 12 | 1077 | 1087 | 901 |
+
+**Changes.** (1) DFlash2 adaptive drafting also captures a k=2 chain for batches of nine or more
+(27/30 columns at C9/C10 fit one 32-column tile); the round-time model chooses it per batch size
+and content. (2) Exploration still draws a uniform captured arm one round in 32, but an arm
+whose content-neutral predicted rate is below 75% of the best runs only one draw in eight; at
+C≥8 a k=7 round costs about twice a k=3 round. (3) The deferred drafter-context append covers the
+largest commit (k+1 = 8 columns) instead of the tree-inflated pending-feature storage width (12),
+which shrinks the feature and context-KV projections; a C8 node trace showed the feature
+projection at 217 us per round on 96 columns versus 82 us on 32. Greedy adaptive decode moved
+from 882/925/980/964/1040 to 931/989/1056/1001/1083 tokens/s at C8–C12, within 0.4–2.6% of the
+best fixed K. On the README workloads C9 gains 0.3–8.8% and C10 1.9–10.3% over the same build
+without these changes. Capping the k=2 arm at B=10 recovered C12 math (1287) but lost more on
+the other cells (four-workload totals 4102 vs 4154 at C11 and 4363 vs 4370 at C12), so the arm
+runs at every batch of nine or more.
+
+**Narrow verify tiles.** The N≤6144 projections (5120×17408 down, 5120×6144 attention output)
+run 160 CTAs of 32 rows, one CTA per SM and one warp per SM sub-partition, with each warp owning
+fixed 16×8 MMA units across the whole K reduction. At T=33..40 a CTA holds ten units after
+packing tokens to eight-column panels, so one sub-partition still issues three per K step, the
+same as T=48; no token tiling below the 48-token M tile shortens that critical path without
+splitting K, which would change each output's ascending-K reduction. A sweep of the existing
+SwapAB eight-token-panel path on these geometries ran 25–50% slower at every width (fewer warps
+per SM). What did help is the K staging of the M48/M64 tiles: K512 over two stages instead of
+K256 over three (cold public Op, T=36..48: down 67.6→61.4 us, attention output 30.7→26.6–28.7
+us; T=56..96 3–9% faster). The BF16 DFlash QKV (6144 rows, 192 CTAs) keeps K256 at M48, where
+three stages fit two CTAs per SM and K512 left a second wave (41→45 us). The wide panel route
+keeps K256 (gate/up T=36: 92 us vs 111 us at K512). Accumulation order is unchanged, so outputs
+are bit-identical. Paired fixed-binary Engine runs (`ninfer_bench -pg 512,512`, greedy,
+tokens/s, previous → current):
+
+| C | K2 | K3 | Adaptive K7 |
+|---:|---:|---:|---:|
+| 8 | 946 → 944 | 955 → 954 | 923 → 918 |
+| 9 | 1010 → 1010 | 946 → 962 | 982 → 982 |
+| 10 | 1065 → 1064 | 1016 → 1031 | 1050 → 1061 |
+| 11 | 1006 → 1025 | 1021 → 1036 | 1004 → 1019 |
+| 12 | 1078 → 1097 | 1089 → 1105 | 1073 → 1081 |
+
+Widths up to 32 columns (C8, C9/C10 at K2) do not use the changed tiles. Evidence:
+`profiles/bench/narrow-k512-20261108/`.
+
+**Remaining.** C11 remains below C10: K3 packs 44 columns and K2 33, and both cost the 48-column
+critical path described above, while C10 at K2 (30 columns) fits the 32-column tile. Adaptive mode still packs GDN replay records from the live width into the
+storage width (four copies per layer, about 172 us per C8 round); removing that requires the
+record kernels and the GDN history contract to accept a per-round width.
+
+At C12, adaptive K7 startup captures its DFlash2 executables with graph memory 686 MiB against a
+752 MiB allowance; per-executable graph memory grows from B=10, so the automatic-capacity graph
+allowance charges executables with B≥10 an extra 2.5 MiB each (see
+[paged KV cache](maintainer/paged-kv-cache.md)). Before that change, C12 startup ran out of device
+memory during graph instantiation.
+
+Raw waves, commands, startup configuration and summaries are under
+`profiles/bench/readme-k512-c8-c12-20261108/` (final build) and
+`profiles/bench/readme-opt-c8-c12-20261108/` (before the narrow-tile change); the earlier
+same-day runs without the drafting changes are
+under `profiles/bench/readme-c8-c12-20261108/`, `readme-c11-c12-20261108/` and
+`readme-c12-20261108/`, the k=2 cap comparison under `readme-cap10-c11-c12-20261108/`, and traces
+under `profiles/nsys/c9-c12-20261108/`.
+
+## C7/C8 aggregate scaling (2026-10-21)
+
+Measured on one RTX 5090 with driver 580.178.04, CUDA 13.1, `sm_120a`, Release build,
+NVFP4 KV and CUDA Graphs. The artifact is
+`qwen3.8-nvfp4-flash2-nvfp4-bf16codebook-from-bf16/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer`
+(19,589,713,920 bytes), with NVFP4 DFlash2 matrices and BF16 selector codebooks.
+The host `/tmp/ninfer-gpu-queue.lock` is held for each GPU process/server's entire lifetime.
+The 600 W cap and clock settings are unchanged.
+
+The frozen README generation workloads use distinct cached lane prefixes, p-less temperature
+1.5, adaptive K7 with the optimized proposal head, 512 output tokens per request, automatic
+KV capacity, maximum context 65,536, and 2,048-token prefill chunks with `--mixed-forward 0`.
+RAM/SSD tiers and vision are disabled. Each cell has one discarded warmup and three measured
+waves. All 36 measured waves completed C requests with zero computed prefill and 512 tokens on
+every request; the selected steady intervals had exactly C decode rows. The Python-package fixture is excluded: its generated
+response triggered the existing raw-tool-call content guard; that guard remains enabled.
+Separate October 22 retries at C6, C7 and C8 each triggered the same guard, so none produced a
+complete accepted Python-package benchmark. The retained historical Python C6 result in README
+comes from October 18. Retry commands, startup configuration and logs are under
+`profiles/bench/c7-c8-python-retry-20261022/`.
+
+The primary aggregate rate is completed output tokens divided by elapsed wall time through all
+responses. This includes client thread-pool and HTTP overhead and any trailing partial batch;
+it excludes untimed prompt-cache seeding. Values below are mean ± sample standard deviation.
+
+| Workload | C6 tokens/s | C7 tokens/s | C8 tokens/s | C7 gain | C8 gain |
+|---|---:|---:|---:|---:|---:|
+| English story | 763.7 ± 3.7 | 817.9 ± 29.8 | 922.3 ± 6.7 | +7.1% | +20.8% |
+| Math reasoning | 939.0 ± 30.1 | 1012.3 ± 43.1 | 1122.7 ± 31.8 | +7.8% | +19.6% |
+| Document summary 8K | 796.6 ± 20.6 | 875.7 ± 12.9 | 953.4 ± 5.5 | +9.9% | +19.7% |
+| Document summary 32K | 692.9 ± 12.0 | 792.2 ± 11.4 | 836.8 ± 15.7 | +14.3% | +20.8% |
+
+The separate full-batch, no-prefill steady interval rates are 779.1/840.5/949.1 tokens/s
+for story, 970.1/1,033.3/1,149.6 for math, 815.4/892.5/980.9 for the 8K summary,
+and 718.0/803.4/855.7 for the 32K summary (C6/C7/C8). C8 reaches 88.9–91.4% of
+optimistic constant-round-time linear scaling from measured C6; C7 reaches 91.3–95.9%.
+This comparison is a scaling reference, not a physical performance ceiling.
+
+A separate greedy Engine benchmark (`-pg 512,512 --warmup 1 -r 3`, adaptive K7, same artifact,
+NVFP4 KV and optimized head) measures 744.4 ± 8.0, 818.3 ± 8.3 and 914.4 ± 8.5
+aggregate decode tokens/s at C6/C7/C8. Its wave and decode metrics are separate from the
+HTTP runner's whole-wave metric.
+
+A one-warmup, one-repetition screen compares ordinary decoding and fixed K3–K7 at each
+concurrency on that same greedy corpus. All 18 cases complete their exact output budgets.
+K3 is fastest at each concurrency. Repeating K3 three times gives 764.3 ± 0.51,
+833.9 ± 0.25 and 932.5 ± 0.46 decode tokens/s at C6/C7/C8. Adaptive decoding reaches
+97.4%, 98.1% and 98.1% of those best screened configurations. This supports retaining the
+adaptive default; it does not establish that a fixed K3 is optimal across serving workloads.
+Screen and repeated-policy results are in `fixed-screen.json` and `policy-comparison.json`
+under `profiles/bench/c7-c8-qualification-20261021/`.
+
+A C8 fixed-K3 Nsight Systems trace, restricted to decode after the final prefill chunk,
+shows kernel activity over 98.1% of the 4.44-second traced kernel span. The largest individual
+kernel groups are A8 gate/up projection (19.9%), A8 down projection (11.4%), A8 GDN
+projection/record (7.4%), and accepted-history record (5.9%) of kernel activity. Profiling
+shows little GPU idle time in that run; it does not establish saturation of each kernel's
+memory or instruction roof. Trace timings are used for attribution, not benchmark rates.
+The cold public-Op T32 profile reports 53.4% DRAM and 64.3% SM throughput with prominent
+math-pipeline stalls at a 1.96 GHz profiler clock. It does not establish a hardware ceiling.
+
+Qualification covers the existing independent projection oracles through T128, eight-row
+GDN record/history/replay and normalized append, the batched-attention oracle, C8 executor
+cancellation/compaction, C8 real-artifact graph startup, DFlash isolation across draft widths,
+capacity, verifier alignment, and mixed prefill/decode. An explicit C8/W8 production greedy
+licensing check passes 16 rounds and 544 committed tokens. History memcheck/racecheck, fold
+memcheck, normalized append memcheck/racecheck and attention projection initcheck report zero
+errors or race warnings. A targeted host ASan/UBSan build instruments replay materialization
+and passes its eight-row case; this is not a full AddressSanitizer merge gate.
+
+The 132 executed fast-suite tests pass, including a focused rerun after correcting a stale C7
+rejection assertion; two load-plan artifact checks remain skipped without their separate
+bindings. Python 3.11 compilation, formatter/linter checks and affected clang-tidy checks pass.
+The benchmark's automatic combined-prefill/decode context allowance includes the restored
+one-token cache seed, preventing an ordinary baseline from silently losing its last output.
+
+Reproduce the serving comparison with `tools/bench/run_readme_workloads.py`, explicitly
+selecting C6/C7/C8, the four named workloads above, `--tokens 512 --warmup 1 --repetitions 3`,
+the artifact above and `/build/apps/ninfer-serve` in the builder. Raw repetitions, commands,
+startup configuration and summaries are under
+`profiles/bench/c7-c8-qualification-20261021/serving-matched/`; the compact cross-concurrency
+summary is `profiles/bench/c7-c8-qualification-20261021/scaling-summary.json`.
+The trace and decode attribution are under `profiles/nsys/c7-c8-20261021/`.
+
 ## README workload measurements (2026-10-18)
 
 Fresh measurements on one NVIDIA GeForce RTX 5090, driver 580.178.04, CUDA 13.1 runtime and
@@ -2318,7 +2539,7 @@ are `/build/apps/ninfer-serve-scaling-a4-projections` and
 
 ## DFlash2 automatic KV capacity
 
-### Startup concurrency (2026-10-18)
+### Startup concurrency (2026-11-07)
 
 One RTX 5090, driver 580.178.04, CUDA 13.1, Release build, `sm_120a`, and the recommended
 `qwen3.8-nvfp4-flash2-nvfp4-bf16codebook-from-bf16/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer`
@@ -2327,33 +2548,48 @@ artifact (19,589,713,920 bytes). Each server started with:
 ```bash
 build/apps/ninfer-serve /path/to/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   --max-context 262144 --max-concurrency C \
-  --kv-capacity auto --kv-capacity-headroom 64 --prefill-chunk 4096 --kv-dtype nvfp4 \
+  --kv-capacity auto --kv-capacity-headroom 32 --prefill-chunk 4096 --kv-dtype nvfp4 \
   --spec dflash --draft-tokens 7 --adaptive-draft --lm-head-draft
 ```
 
 CUDA Graphs and prefix reuse were on; Vision and RAM/SSD caches were off. Each row records the
-resolved shared token pool after startup and warmup; all six servers became healthy. Free device
-memory after weights was 15,653,994,496 bytes at every C. These are startup capacity measurements,
-not six simultaneous full-length requests: each request is limited to 262,144 tokens, and retained
-histories share the same pool. The upper bound is C times the page-rounded per-request limit.
+resolved shared token pool after startup. Free device memory after weights was 15,821,766,656 bytes
+at every C, with the 384-byte device stack limit. After startup, one request per lane decoded 64
+tokens, lane 0 after an 18,400-token prompt; all requests completed. These are startup capacity
+measurements, not C simultaneous full-length requests: each request is limited to 262,144 tokens,
+and retained histories share the same pool. The upper bound is C times the page-rounded per-request limit.
 
-| Startup concurrency (C) | Shared KV capacity (tokens, total) |
-|---:|---:|
-| 1 | 262,144 |
-| 2 | 524,288 |
-| 3 | 732,096 |
-| 4 | 714,432 |
-| 5 | 697,408 |
-| 6 | 680,384 |
+| Startup concurrency (C) | Shared KV capacity (tokens, total) | Graph memory / allowance (MiB) |
+|---:|---:|---:|
+| 1 | 262,144 | 42 / 73 |
+| 2 | 524,288 | 100 / 130 |
+| 3 | 742,208 | 150 / 187 |
+| 4 | 724,096 | 204 / 244 |
+| 5 | 706,496 | 248 / 291.5 |
+| 6 | 688,704 | 294 / 339 |
+| 7 | 670,720 | 350 / 386.5 |
+| 8 | 652,544 | 396 / 434 |
+| 9 | 633,600 | 452 / 491 |
+| 10 | 612,736 | 534 / 578 |
+| 11 | 591,744 | 612 / 665 |
+| 12 | 570,560 | 686 / 752 |
 
-C1 and C2 reach that upper bound. C3–C6 use the available VRAM after reserving request state,
-DFlash2 state, workspace, graph allowances and 64 MiB headroom. Increasing C therefore reduces the
-shared pool after the upper bound stops being the limiting factor. The GPU lock was held across
-all six startups; 28 GPU process samples contained only the selected server or an idle GPU.
+C1 and C2 reach that upper bound. C3–C12 use the available VRAM after reserving request state,
+DFlash2 state, workspace, graph allowances and 32 MiB headroom. Increasing C therefore reduces the
+shared pool after the upper bound stops being the limiting factor. Each lane costs about 18,000
+tokens: about 250 MiB of request and DFlash2 state, 48 MiB of graph allowance and 21 MiB of
+workspace. The DFlash2 graph allowance also covers 4–20 MiB of driver memory that startup consumes
+outside the arenas, so free device memory after startup stayed 49–59 MiB, above the headroom, and
+GPU memory in use grew by at most 2 MiB through prefill and decode. C9–C12 were measured on
+2026-11-08 with the C1–C12 build and the same command, after it reproduced the C8 capacity
+exactly (`profiles/kvcap-20261108/`). The ninth lane costs 18,944 tokens and each later lane
+about 21,000: from B=9 adaptive drafting also captures a two-token chain, and from B=10 each
+executable's graph allowance rises by 2.5 MiB. Free device memory after those startups was 53–77 MiB. The GPU lock was held for each
+startup, after five seconds without GPU processes.
 
-[Machine-readable results](../bench/results/readme-kv-capacity-20261018.json) preserve capacities
-and memory reservations. Full startup records, commands and GPU samples remain local under
-`profiles/bench/readme-capacity-20261018/`.
+[Machine-readable results](../bench/results/readme-kv-capacity-20261107.json) preserve capacities
+and memory reservations. Full startup records and commands remain local under
+`profiles/kvcap-20261107/`.
 
 ### Earlier graph-budget qualification
 
@@ -5153,3 +5389,161 @@ Each category contains three fixtures and five seeds per fixture, for 15 samples
 
 The baseline and speculative-decode suites intentionally measure different supported workloads.
 No per-scenario baseline/speculative speedup is reported.
+
+## Flash-Next native DFlash2, Gen5 (2026-11-17)
+
+Target `qwen3.8-flash-next/f3-fp8-nvfp4`, RTX 5090, PCIe Gen5 x16, 600 W power limit,
+NVIDIA driver 580.178.04, CUDA 13.1.115, fresh Release `sm_120a` build of `8c891bb3` in
+`/build/sol-final`, container `ninfer-builder-flashnext`, with `-Werror`. The base artifact is
+`qwen3.8-flash-next-f3-fp8-nvfp4.ninfer`; the product default uses its
+`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer` companion and NVFP4 KV. The external table is
+`/ai/qwen3.8-flash-next-ngram/ngram_table.int8.bin`. Each GPU step holds the blocking queue lock
+through shutdown and a five-second idle check; host RAM admission requires at least 70 GiB.
+These are single measured runs per configuration, without tuning or repeats, not confidence
+intervals or a universal speculation-speed claim.
+
+### Public Engine lane workload
+
+The parity tool's `lanes-bench` uses only public Engine inference. Its default sampler is greedy
+(`--sampler greedy`, temperature 0), the exact argmax workload for regression comparisons, which
+also matches parity builds without `--sampler`. The representative speed workload is the
+product's p-less sampler, which every speed or K-calibration run selects explicitly with
+`--sampler p-less` (temperature 1.5 by default, `--temperature T` in (0,2]). `--seed S` gives
+zero-based request row `i` the seed `S + i` (base seed 0 by default); greedy rows ignore it. The
+DFlash2 p-less draft temperature follows the Engine's per-request calibration. Each JSON row
+records `sampler`, `temperature` and `base_seed`, and each stderr summary the same values.
+
+The historical sweep below used C distinct 4096-token prefixes from `out/flashnext/long_tokens.i32`
+and 512 raw **greedy** tokens per request. KV capacity was automatic, with a 4610-token logical
+context per lane (4672 page-rounded tokens). The timed interval begins after all initial prefills
+and uses monotonic committed-decode counters through natural request drain. This sweep measured
+511×C tokens; it is not a fixed-width synthetic round loop. Startup/model load and initial prefill
+are excluded. These rates do not measure p-less acceptance or throughput.
+
+| C | Adaptive DFlash2, greedy aggregate tok/s |
+|---:|---:|
+| 1 | 195.25 |
+| 2 | 273.42 |
+| 3 | 298.45 |
+| 4 | 323.53 |
+| 5 | 285.87 |
+| 6 | 273.76 |
+| 7 | 261.72 |
+| 8 | 265.29 |
+
+The default uses the [per-batch K table](maintainer/qwen3.8-flash-next-plan.md#per-batch-speculation-table-2026-11-16)
+with request-local acceptance step-down, not timed arm exploration. Initial K is 3 at C1–2,
+2 at C3–5 and 1 at C6–8; this pass ran the policy that capped a request's ceiling at the
+batch table's arm for its lifetime (a request's ceiling now follows acceptance evidence alone, and
+the table caps only the executed width). This pass does
+not measure fixed-arm alternatives or establish an optimal-K guarantee.
+
+Example, in the builder container under the GPU queue lock. It reproduces the greedy sweep; with
+a parity build that accepts `--sampler`, add `--sampler p-less --seed S` for the representative
+p-less workload.
+
+```bash
+/build/sol-final/src/targets/qwen3_8_flash_next/ninfer_qwen3_8_flash_next_parity \
+  --artifact models/qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer \
+  --ngram-table /ai/qwen3.8-flash-next-ngram/ngram_table.int8.bin \
+  --tokens out/flashnext/long_tokens.i32 --mode lanes-bench \
+  --prompt-lengths 4096 --decode 512 --chunk 4096 --super-chunk 16384 \
+  --lanes 1,2,3,4,5,6,7,8 --spec dflash --draft-tokens 3 --adaptive-draft \
+  --kv-format nvfp4 --out out/sol/final-sweep/lanes
+```
+
+The report is `out/sol/final-sweep/lanes/lanes_bench.json`; token dumps are request-major I32.
+Private cache, window and profiler knobs are not accepted by this production benchmark.
+
+### HTTP workload and Strata reference
+
+The existing `/home/battlefront/ai/bench/serve_bench.py` harness drives one resident server with
+startup concurrency **8**, automatic 8×65,536-token KV capacity, and client concurrency
+C=1,2,3,4,5,6,8. It generates 1024 tokens per request using the harness's technical/story tasks,
+unique nonces, T=1, top-p .95 and top-k 20. NInfer retains its default **p-less** sampler, so the
+latter two controls do not affect its target distribution. Each mode has one untimed warmup.
+These aggregate rates include prefill, queueing and natural drain; no long-prefill sweep is
+included in this decode comparison.
+
+| Client C | Product default | Base, no speculation | Strata IQ3S Gen5 | Default / Strata |
+|---:|---:|---:|---:|---:|
+| 1 | 244.72 | 144.86 | 202.47 | 1.209× |
+| 2 | 306.29 | 229.65 | 209.93 | 1.459× |
+| 3 | 294.08 | 270.20 | 180.96 | 1.625× |
+| 4 | 310.51 | 306.80 | 193.83 | 1.602× |
+| 5 | 328.19 | 343.21 | 198.50 | 1.653× |
+| 6 | 332.65 | 346.52 | 192.92 | 1.724× |
+| 8 | 327.89 | 354.28 | 189.33 | 1.732× |
+
+All rates are aggregate tokens/s. Strata was re-run using image
+`ghcr.io/niko1221/strata:0.2.13-cuda13`, engine 0.1.59, IQ3_S GSQ-RCO, `--ple-io direct`,
+60 GiB container limit, context 65536 and tuner skipped, matching the
+[baseline configuration](maintainer/qwen3.8-flash-next-plan.md#baseline-to-beat). Its resolved
+command uses INT8 KV, Q4_0 DFlash2, `--spec 6 --draft-conf 0.35`. Strata explicitly selects
+one active request with DFlash2: C2–8 are queued aggregate measurements, not concurrent GPU
+decode. Its container was stopped before NInfer loaded. All 87 timed requests across the
+three arms completed with 1024 tokens and a length finish; each arm had one untimed warmup.
+
+This is a deployment-level reference, **not** numerical identity or a controlled
+same-sampler/quantization A/B. Native weights, KV, sampling draws and generated trajectories
+differ. The default exceeds Strata at every measured C; the base control exceeds the default
+at C5/C6/C8. Small differences are not statistical claims. The base artifact avoids both
+speculative execution state and stored companion weights; merely using native K0 or loading
+the companion with `--spec none` is not that control. Native DFlash uses the full shared head,
+not the 27B optimized-head route.
+
+NInfer server flags are `--max-context 65536 --max-concurrency 8 --kv-dtype nvfp4`, with
+`--kv-capacity` left automatic; the default companion case omits `--spec` and draft-policy
+flags, exercising automatic discovery. The control uses the base artifact and `--spec none`.
+The harness uses `--prefill-tokens '' --decode-repeats 0 --decode-tokens 1024
+--concurrency 1,2,3,4,5,6,8`. Reports are `out/sol/final-sweep/http-{default,base,strata}.json`;
+server summaries, resolved Strata invocation and request telemetry are alongside them.
+
+### Expert cache over idle KV pages (2026-11-16)
+
+The shared QSA pool lends whole extents of unreserved pages to the F3 expert-cache pool and takes
+them back before a request maps them ([design](maintainer/qwen3.8-flash-next-plan.md#kv-pages-as-expert-cache-slots-2026-11-15)).
+Same HTTP harness and server flags as above, client C = 4, 5, 6, mean of two waves per C, before and
+after the change on the same tree. The 8 x 65,536-token automatic pool lends up to 5.15 GiB beside the
+17.50 GiB fixed cache:
+
+| Client C | K3 before | K3 after | Adaptive before | Adaptive after |
+|---:|---:|---:|---:|---:|
+| 4 | 189.0 | 290.3 | 206.1 | 309.0 |
+| 5 | 191.1 | 291.4 | 209.7 | 318.4 |
+| 6 | 181.3 | 271.4 | 207.5 | 298.6 |
+
+Expert-cache miss bytes per K3 round fall 28-33% at 500K-600K-token pools (C=5 at 524,288 tokens:
+3,664 to 2,635 MB). Two waves per C on a shared host, not confidence intervals; the plan records the per-row traces and the
+lanes-bench rows.
+
+### Sampled acceptance and complete-state tiers
+
+All 27 study HOLDOUT sequences at all 31 predeclared frontiers (64..1984), K3, T=1, top-k20,
+top-p .95, ordinary target sampling and verifier-selected anchors yield 837 native realized walks:
+conditional acceptance **70.49% / 68.31% / 70.22%**, mean L **2.52449**. Study case-c integrates
+over accept uniforms and reports **70.7% / 67.5% / 71.9%**, mean L **2.527**. These descriptive
+values use different arithmetic/KV profiles (native NVFP4 KV; study BF16), not identical draws.
+The [native numerical qualification](maintainer/qwen3.8-flash-next-plan.md#native-dflash2-qualification-status)
+separately checks same-column numerical floors and exact rejection/accepted-prefix contracts.
+
+Base continuations are 116,139,008 bytes; DFlash2 continuations are 158,184,704 bytes, including
+cyclic KV, pending features and explicit calibration. Both pass exact current/rewrite/rollback
+transport through RAM and reopened raw/Zstd SSD with independent QSA page mappings. Real native
+Engine RAM and SSD tests also pass exact-hit/suffix decode, rollback and source-preserving
+branches. Live RAM resumes preserve sampled IDs, counts, calibration and cumulative statistics
+through slot changes and parked-credit growth/relocation.
+
+The separate base-artifact conversation test uses six transcript identities, C4, 8192 MiB RAM,
+a 220,000-token NVFP4 pool, and includes queueing/restoration in mean TTFT:
+
+| Transcript length | Cold TTFT, s | Reuse TTFT, s | RAM hits |
+|---:|---:|---:|---:|
+| 8192 | 6.09943 | 5.83806 | 0/6 |
+| 16384 | 8.89488 | 5.96833 | 6/6 |
+| 32768 | 17.5465 | 9.06513 | 6/6 |
+| 50000 | 30.2631 | 12.8225 | 6/6 |
+
+The 50K requests restore 32,768 tokens, about 2.36× lower TTFT. This is **RAM**, not an SSD TTFT
+benchmark and not a DFlash2 TTFT claim. SSD evidence establishes exact transport and observable
+reuse behavior, not an SSD latency number.

@@ -1,9 +1,10 @@
-// Public-Op benchmark for every registered GDN input-projection contract.
-// Production dispatch is owned exclusively by gdn_input_proj().
+// Public-Op benchmark for the single-parent GDN input-projection contract: the NVFP4 or FP8 parent
+// [16384,5120] or [16384,2560]. Production dispatch is owned exclusively by gdn_input_proj().
 
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "core/device.h"
+#include "ninfer/ops/a4_activation.h"
 #include "ninfer_bench_common.h"
 #include "quantized_weight.cuh"
 
@@ -28,26 +29,30 @@ using namespace ninfer;
 
 namespace {
 
-constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
-constexpr double kRtx5090DramGBs  = 1792.0;
+constexpr std::size_t kFlushBytes         = std::size_t{256} << 20;
+constexpr double kRtx5090DramGBs          = 1792.0;
+constexpr double kRtx5090SustainedReadGBs = 1674.5;
 
-enum class Format : std::uint8_t { Q4Q5, W8, Nvfp4, All };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
 
 struct Options {
-    Format format                  = Format::All;
+    QType format                   = QType::NVFP4;
+    std::int32_t hidden            = 5120;
     ops::LinearPolicy nvfp4_policy = ops::LinearPolicy::AllowA4;
+    ops::LinearPolicy fp8_policy   = ops::LinearPolicy::A16Only;
     CacheMode cache                = CacheMode::Cold;
     std::vector<std::int32_t> tokens{1, 2, 4, 8, 12, 16, 32, 64, 128, 256, 512, 1024};
-    int warmup   = 5;
-    int repeat   = 30;
-    bool profile = false;
+    bool tokens_explicit = false;
+    int warmup           = 5;
+    int repeat           = 30;
+    bool profile         = false;
     std::string csv_out;
 };
 
 struct Result {
     const char* format;
+    std::int32_t hidden;
     const char* policy;
     std::int32_t tokens;
     CacheState cache;
@@ -61,7 +66,8 @@ struct Result {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: ninfer_gdn_input_proj_bench "
-                 "[--format q4q5|w8|nvfp4|all] [--nvfp4-policy a16|a4] "
+                 "[--format nvfp4|fp8] [--hidden 5120|2560] [--nvfp4-policy a16|a4] "
+                 "[--fp8-policy a16|a8] "
                  "[--tokens T,...] [--cache cold|warm|both] [--warmup N] [--repeat N] "
                  "[--profile] [--csv-out PATH]\n",
                  message);
@@ -106,16 +112,25 @@ Options parse_options(int argc, char** argv) {
         };
         if (argument == "--format") {
             const std::string_view value(next("--format requires a value"));
-            if (value == "q4q5")
-                options.format = Format::Q4Q5;
-            else if (value == "w8")
-                options.format = Format::W8;
-            else if (value == "nvfp4")
-                options.format = Format::Nvfp4;
-            else if (value == "all")
-                options.format = Format::All;
+            if (value == "nvfp4")
+                options.format = QType::NVFP4;
+            else if (value == "fp8")
+                options.format = QType::FP8_E4M3FN_ROW_BF16S;
             else
-                usage("--format expects q4q5, w8, nvfp4, or all");
+                usage("--format expects nvfp4 or fp8");
+        } else if (argument == "--hidden") {
+            options.hidden = parse_i32(next("--hidden requires a value"), 2560, 5120, "--hidden");
+            if (options.hidden != 2560 && options.hidden != 5120) {
+                usage("--hidden expects 5120 or 2560");
+            }
+        } else if (argument == "--fp8-policy") {
+            const std::string_view value(next("--fp8-policy requires a value"));
+            if (value == "a16")
+                options.fp8_policy = ops::LinearPolicy::A16Only;
+            else if (value == "a8")
+                options.fp8_policy = ops::LinearPolicy::AllowA8;
+            else
+                usage("--fp8-policy expects a16 or a8");
         } else if (argument == "--nvfp4-policy") {
             const std::string_view value(next("--nvfp4-policy requires a value"));
             if (value == "a16")
@@ -125,7 +140,8 @@ Options parse_options(int argc, char** argv) {
             else
                 usage("--nvfp4-policy expects a16 or a4");
         } else if (argument == "--tokens") {
-            options.tokens = parse_list(next("--tokens requires a value"), "--tokens");
+            options.tokens          = parse_list(next("--tokens requires a value"), "--tokens");
+            options.tokens_explicit = true;
         } else if (argument == "--cache") {
             const std::string_view value(next("--cache requires a value"));
             if (value == "cold")
@@ -150,9 +166,24 @@ Options parse_options(int argc, char** argv) {
             usage("unknown argument");
         }
     }
-    if (options.profile && (options.format == Format::All || options.tokens.size() != 1 ||
-                            options.cache == CacheMode::Both)) {
-        usage("--profile requires one format, one T, and one cache state");
+    // NVFP4 [16384,5120] A16 is registered only below the W4A4 cutover: the default sweep keeps
+    // those widths and an explicit wider T is a usage error.
+    if (options.format == QType::NVFP4 && options.hidden == 5120 &&
+        options.nvfp4_policy == ops::LinearPolicy::A16Only) {
+        const auto too_wide = [](std::int32_t tokens) {
+            return tokens >= ops::kA4GdnInputMinTokens;
+        };
+        if (!options.tokens_explicit) {
+            std::erase_if(options.tokens, too_wide);
+        } else if (std::any_of(options.tokens.begin(), options.tokens.end(), too_wide)) {
+            const std::string message = "--nvfp4-policy a16 admits only T < " +
+                                        std::to_string(ops::kA4GdnInputMinTokens) +
+                                        ", below the W4A4 cutover";
+            usage(message.c_str());
+        }
+    }
+    if (options.profile && (options.tokens.size() != 1 || options.cache == CacheMode::Both)) {
+        usage("--profile requires one T and one cache state");
     }
     return options;
 }
@@ -160,7 +191,15 @@ Options parse_options(int argc, char** argv) {
 const char* cache_name(CacheState cache) { return cache == CacheState::Cold ? "cold" : "warm"; }
 
 const char* policy_name(ops::LinearPolicy policy) {
-    return policy == ops::LinearPolicy::AllowA4 ? "a4" : "a16";
+    switch (policy) {
+    case ops::LinearPolicy::A16Only:
+        return "a16";
+    case ops::LinearPolicy::AllowA8:
+        return "a8";
+    case ops::LinearPolicy::AllowA4:
+        return "a4";
+    }
+    return "unknown";
 }
 
 template <class Launch>
@@ -198,19 +237,22 @@ void report(const Result& result) {
     const double seconds = result.timing.median_us * 1.0e-6;
     const double gbps    = static_cast<double>(result.logical_bytes) / seconds / 1.0e9;
     const double tflops  = result.useful_flops / seconds / 1.0e12;
-    std::printf("entry=gdn_input_proj format=%-6s policy=%-3s cache=%-4s T=%4d "
+    std::printf("entry=gdn_input_proj format=%-6s K=%4d policy=%-3s cache=%-4s T=%4d "
                 "workspace=%9zu median=%9.3f us min=%9.3f us p95=%9.3f us "
-                "logical=%8.1f GB/s (%5.1f%% of %.0f) math=%8.2f TFLOP/s\n",
-                result.format, result.policy, cache_name(result.cache), result.tokens,
-                result.workspace_bytes, result.timing.median_us, result.timing.min_us,
-                result.timing.p95_us, gbps, gbps / kRtx5090DramGBs * 100.0, kRtx5090DramGBs,
+                "logical=%8.1f GB/s (%5.1f%% of %.0f, %5.1f%% of %.1f sustained) "
+                "math=%8.2f TFLOP/s\n",
+                result.format, result.hidden, result.policy, cache_name(result.cache),
+                result.tokens, result.workspace_bytes, result.timing.median_us,
+                result.timing.min_us, result.timing.p95_us, gbps, gbps / kRtx5090DramGBs * 100.0,
+                kRtx5090DramGBs, gbps / kRtx5090SustainedReadGBs * 100.0, kRtx5090SustainedReadGBs,
                 tflops);
 }
 
-void append_result(std::vector<Result>& results, const char* format, const char* policy,
-                   std::int32_t tokens, CacheState cache, std::size_t workspace_bytes,
-                   std::uint64_t logical_bytes, double useful_flops, bench::ColdTiming timing) {
-    Result result{format,          policy,        tokens,       cache,
+void append_result(std::vector<Result>& results, const char* format, std::int32_t hidden,
+                   const char* policy, std::int32_t tokens, CacheState cache,
+                   std::size_t workspace_bytes, std::uint64_t logical_bytes, double useful_flops,
+                   bench::ColdTiming timing) {
+    Result result{format,          hidden,        policy,       tokens, cache,
                   workspace_bytes, logical_bytes, useful_flops, timing};
     report(result);
     results.push_back(result);
@@ -239,97 +281,42 @@ void measure_points(const Options& options, const char* format, const char* poli
                 continue;
             }
             append_result(
-                results, format, policy, tokens, cache, workspace_bytes, logical, flops,
+                results, format, hidden, policy, tokens, cache, workspace_bytes, logical, flops,
                 measure_public(launch, cache, flush, stream, options.warmup, options.repeat));
         }
     }
 }
 
-void run_q4q5(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
-              std::vector<Result>& results) {
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQkRows     = 4096;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kOutputRows = kQkRows + kValueRows + kZRows;
-    const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
-    bench::PackedQuantizedWeight qk = bench::make_row_split_weight(
-        QType::Q4G64_F16S, kQkRows, kHidden, kHidden, {0x31, 0x00, 0x3c00});
-    bench::PackedQuantizedWeight value_z = bench::make_row_split_weight(
-        QType::Q5G64_F16S, kValueRows + kZRows, kHidden, kHidden, {0x31, 0xa5, 0x3c00});
-    DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_tokens);
-    DeviceBuffer qkv(static_cast<std::size_t>(kQkRows + kValueRows) * max_tokens * 2);
-    DeviceBuffer z(static_cast<std::size_t>(kZRows) * max_tokens * 2);
-    const auto make_launch = [&](std::int32_t tokens) {
-        return [&, tokens](cudaStream_t launch_stream) {
-            Tensor x(input.p, DType::BF16, {kHidden, tokens});
-            Tensor tqkv(qkv.p, DType::BF16, {kQkRows + kValueRows, tokens});
-            Tensor tz(z.p, DType::BF16, {kZRows, tokens});
-            ops::gdn_input_proj(x, qk.weight, value_z.weight, tqkv, tz, launch_stream);
-        };
-    };
-    measure_points(
-        options, "q4q5", "a16", kHidden, kOutputRows,
-        qk.model_weight_bytes() + value_z.model_weight_bytes(),
-        [](std::int32_t) { return std::size_t{0}; }, make_launch, flush, stream, results);
-}
-
-void run_w8(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
-            std::vector<Result>& results) {
-    constexpr std::int32_t kHidden     = 2048;
-    constexpr std::int32_t kQkvRows    = 8192;
-    constexpr std::int32_t kZRows      = 4096;
-    constexpr std::int32_t kOutputRows = kQkvRows + kZRows;
-    const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
-    bench::PackedQuantizedWeight parent = bench::make_row_split_weight(
-        QType::W8G32_F16S, kOutputRows, kHidden, kHidden, {0x31, 0x00, 0x3c00});
-    DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_tokens);
-    DeviceBuffer qkv(static_cast<std::size_t>(kQkvRows) * max_tokens * 2);
-    DeviceBuffer z(static_cast<std::size_t>(kZRows) * max_tokens * 2);
-    const auto make_launch = [&](std::int32_t tokens) {
-        return [&, tokens](cudaStream_t launch_stream) {
-            Tensor x(input.p, DType::BF16, {kHidden, tokens});
-            Tensor tqkv(qkv.p, DType::BF16, {kQkvRows, tokens});
-            Tensor tz(z.p, DType::BF16, {kZRows, tokens});
-            ops::gdn_input_proj(x, parent.weight, tqkv, tz, launch_stream);
-        };
-    };
-    const auto workspace_capacity = [](std::int32_t tokens) {
-        return ops::gdn_input_proj_workspace_capacity_bytes(
-            QType::W8G32_F16S, kOutputRows, kHidden, ops::LinearPolicy::A16Only, tokens, tokens);
-    };
-    measure_points(options, "w8", "a16", kHidden, kOutputRows, parent.model_weight_bytes(),
-                   workspace_capacity, make_launch, flush, stream, results);
-}
-
-void run_nvfp4(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
-               std::vector<Result>& results) {
-    constexpr std::int32_t kHidden     = 5120;
+void run_parent(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
+                std::vector<Result>& results) {
     constexpr std::int32_t kQkvRows    = 10240;
     constexpr std::int32_t kZRows      = 6144;
     constexpr std::int32_t kOutputRows = kQkvRows + kZRows;
+    const std::int32_t hidden          = options.hidden;
+    const bool fp8                     = options.format == QType::FP8_E4M3FN_ROW_BF16S;
+    const ops::LinearPolicy policy     = fp8 ? options.fp8_policy : options.nvfp4_policy;
     const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
-    bench::PackedQuantizedWeight parent = bench::make_nvfp4_weight(kOutputRows, kHidden);
+    bench::PackedQuantizedWeight parent = fp8 ? bench::make_fp8_weight(kOutputRows, hidden)
+                                              : bench::make_nvfp4_weight(kOutputRows, hidden);
     const std::size_t maximum_workspace = ops::gdn_input_proj_workspace_capacity_bytes(
-        QType::NVFP4, kOutputRows, kHidden, options.nvfp4_policy, max_tokens, max_tokens);
+        options.format, kOutputRows, hidden, policy, max_tokens, max_tokens);
     WorkspaceArena workspace(std::max<std::size_t>(maximum_workspace, 256));
-    DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_tokens);
+    DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(hidden) * max_tokens);
     DeviceBuffer qkv(static_cast<std::size_t>(kQkvRows) * max_tokens * 2);
     DeviceBuffer z(static_cast<std::size_t>(kZRows) * max_tokens * 2);
     const auto make_launch = [&](std::int32_t tokens) {
         return [&, tokens](cudaStream_t launch_stream) {
-            Tensor x(input.p, DType::BF16, {kHidden, tokens});
+            Tensor x(input.p, DType::BF16, {hidden, tokens});
             Tensor tqkv(qkv.p, DType::BF16, {kQkvRows, tokens});
             Tensor tz(z.p, DType::BF16, {kZRows, tokens});
-            ops::gdn_input_proj(x, parent.weight, tqkv, tz, options.nvfp4_policy, workspace,
-                                launch_stream);
+            ops::gdn_input_proj(x, parent.weight, tqkv, tz, policy, workspace, launch_stream);
         };
     };
     const auto workspace_capacity = [&](std::int32_t tokens) {
-        return ops::gdn_input_proj_workspace_capacity_bytes(QType::NVFP4, kOutputRows, kHidden,
-                                                            options.nvfp4_policy, tokens, tokens);
+        return ops::gdn_input_proj_workspace_capacity_bytes(options.format, kOutputRows, hidden,
+                                                            policy, tokens, tokens);
     };
-    measure_points(options, "nvfp4", policy_name(options.nvfp4_policy), kHidden, kOutputRows,
+    measure_points(options, fp8 ? "fp8" : "nvfp4", policy_name(policy), hidden, kOutputRows,
                    parent.model_weight_bytes(), workspace_capacity, make_launch, flush, stream,
                    results);
 }
@@ -340,19 +327,15 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
     if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
     std::ofstream output(path);
     if (!output) { throw std::runtime_error("failed to open CSV output"); }
-    output << "entry,format,policy,cache,T,workspace_bytes,logical_bytes,useful_flops,"
+    output << "entry,format,K,policy,cache,T,workspace_bytes,logical_bytes,useful_flops,"
               "median_us,min_us,p95_us\n";
     for (const Result& result : results) {
-        output << "gdn_input_proj," << result.format << ',' << result.policy << ','
-               << cache_name(result.cache) << ',' << result.tokens << ',' << result.workspace_bytes
-               << ',' << result.logical_bytes << ',' << result.useful_flops << ','
-               << result.timing.median_us << ',' << result.timing.min_us << ','
-               << result.timing.p95_us << '\n';
+        output << "gdn_input_proj," << result.format << ',' << result.hidden << ',' << result.policy
+               << ',' << cache_name(result.cache) << ',' << result.tokens << ','
+               << result.workspace_bytes << ',' << result.logical_bytes << ','
+               << result.useful_flops << ',' << result.timing.median_us << ','
+               << result.timing.min_us << ',' << result.timing.p95_us << '\n';
     }
-}
-
-bool selected(Format configured, Format candidate) {
-    return configured == Format::All || configured == candidate;
 }
 
 } // namespace
@@ -370,9 +353,7 @@ int main(int argc, char** argv) {
         DeviceBuffer flush(kFlushBytes);
         std::vector<Result> results;
 
-        if (selected(options.format, Format::Q4Q5)) { run_q4q5(options, flush, stream, results); }
-        if (selected(options.format, Format::W8)) { run_w8(options, flush, stream, results); }
-        if (selected(options.format, Format::Nvfp4)) { run_nvfp4(options, flush, stream, results); }
+        run_parent(options, flush, stream, results);
 
         write_csv(options, results);
         CUDA_CHECK(cudaStreamDestroy(stream));

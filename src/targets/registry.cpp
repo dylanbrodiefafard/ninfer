@@ -1,11 +1,16 @@
 #include "targets/registry.h"
+#include "targets/startup_options.h"
 
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/startup_phase.h"
 #include "runtime/engine/kv_capacity.h"
+
+#include "load/binder.h"
+#include "ninfer/ops/qsa.h"
 
 #include <chrono>
 #include <cstdint>
@@ -52,11 +57,12 @@ void validate_options(const EngineOptions& options) {
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,6]");
+        throw std::invalid_argument("Engine max_concurrency must be in [1,12]");
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
     }
+    validate_kv_system_prompt_options(options.kv_ram_capacity_bytes, options.kv_ram_system_prompts);
     validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
                              options.kv_disk_location);
 }
@@ -101,10 +107,43 @@ decltype(auto) with_automatic_headroom_hint(const KvCapacityPolicy& policy, Fn&&
     }
 }
 
+// Engine options only qwen3.8-flash-next implements.
+void reject_flash_next_options(const EngineOptions& options, std::string_view target_key) {
+    validate_expert_helper_option(options.expert_helper_pci, target_key);
+    (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes,
+                                  target_key);
+    (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
+                                   options.kv_ram_capacity_bytes, target_key);
+    if (!options.expert_route_profile_path.empty()) {
+        throw std::invalid_argument("--expert-route-profile applies only to qwen3.8-flash-next, "
+                                    "not to target '" +
+                                    std::string(target_key) + "'");
+    }
+    if (!options.speculation_log_path.empty()) {
+        throw std::invalid_argument("--speculation-log applies only to qwen3.8-flash-next "
+                                    "DFlash2, not to target '" +
+                                    std::string(target_key) + "'");
+    }
+    if (options.expert_residency.mode != ExpertResidency::Static ||
+        options.expert_residency.tuned()) {
+        throw std::invalid_argument("--expert-residency applies only to qwen3.8-flash-next, not "
+                                    "to target '" +
+                                    std::string(target_key) + "'");
+    }
+    if (!options.ngram_table_path.empty() || options.ngram_ram_capacity_bytes != 0 ||
+        options.qsa_select_budget.has_value() || options.expert_prefill_activation.has_value()) {
+        throw std::invalid_argument("--ngram-table, --ngram-ram-capacity, --qsa-select-budget and "
+                                    "--expert-prefill-activation apply only to "
+                                    "qwen3.8-flash-next, not to target '" +
+                                    std::string(target_key) + "'");
+    }
+}
+
 template <class Target, class Loaded, class Instance>
 ConstructedTarget construct_registered(const EngineOptions& options, DeviceContext& device,
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
+    reject_flash_next_options(options, target_key);
     const auto& identity = reader.identity();
     artifact::Binder binder(reader);
     const auto weights_profile                    = Target::resolve_weights(identity, binder);
@@ -177,12 +216,100 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
     summary.tensor_count         = stats.tensor_count;
     summary.resource_count       = stats.resource_count;
-    return ConstructedTarget{.active            = ActiveTarget(std::move(instance)),
+    return ConstructedTarget{.active            = std::move(instance),
+                             .load              = std::move(summary),
+                             .sampling_defaults = sampling_defaults};
+}
+
+// qwen3.8-flash-next allocates the dense backing first, builds its Program over the remaining
+// memory (QSA state, then the expert cache) and loads routed experts after the dense pass. The KV
+// capacity is not traded against device memory by a sizing curve; Automatic reserves
+// max_concurrency * max_context tokens.
+ConstructedTarget construct_flash_next(const EngineOptions& options, DeviceContext& device,
+                                       const artifact::Reader& reader,
+                                       Clock::time_point load_start) {
+    Qwen3_8FlashNext::validate_options(options);
+    const auto& identity = reader.identity();
+    if (identity.weights_id != Qwen3_8FlashNext::weights_id) {
+        throw std::runtime_error("artifact identity '" + identity.model_id + "/" +
+                                 identity.weights_id + "' is not supported by target '" +
+                                 std::string(Qwen3_8FlashNext::target_key) + "'");
+    }
+    const ModelSamplingDefaults sampling_defaults =
+        Qwen3_8FlashNext::sampling_defaults(identity.model_id);
+    // The Engine's pinned host regions are allocated while the model loads; the Program joins them
+    // before it measures device memory.
+    auto host_arenas = Qwen3_8FlashNext::Program::start_host_arenas(options, device);
+    auto progress    = artifact_progress(options.load_progress);
+    auto model       = timed_startup_phase("dense-weights-setup", [&] {
+        return Qwen3_8FlashNext::start_load(reader, device,
+                                            progress.callback ? &progress : nullptr);
+    });
+    // Reported only: dense backing and slots are allocated; host arenas may still be registering.
+    const std::size_t available_after_weights = current_free_device_bytes();
+    auto instance = std::make_unique<Qwen3_8FlashNextInstance>(std::move(model), options, device,
+                                                               std::move(host_arenas));
+    device.synchronize();
+
+    const artifact::MaterializationStats stats = instance->loaded->model->materialization_stats();
+    const MemorySummary memory                 = instance->program->memory_summary();
+    const std::uint32_t pages =
+        memory.kv_capacity / static_cast<std::uint32_t>(ops::kQsaPageTokens);
+    runtime::KvCapacityResolution& resolved    = instance->kv_capacity_resolution;
+    resolved.mode                              = options.kv_capacity.mode;
+    resolved.main_page_groups                  = pages;
+    resolved.maximum_main_page_groups          = pages;
+    resolved.resolved_tokens                   = memory.kv_capacity;
+    resolved.minimum_runtime_reservation_bytes = memory.sequence.capacity_bytes;
+    resolved.runtime_reservation_bytes         = memory.sequence.capacity_bytes;
+    resolved.available_after_weights_bytes     = available_after_weights;
+    resolved.available_after_startup_bytes     = current_free_device_bytes();
+
+    LoadSummary summary;
+    summary.target               = std::string(Qwen3_8FlashNext::target_key);
+    summary.model_id             = identity.model_id;
+    summary.weights_id           = identity.weights_id;
+    summary.load_seconds         = std::chrono::duration<double>(Clock::now() - load_start).count();
+    summary.upload_seconds       = stats.upload_seconds;
+    summary.artifact_bytes_read  = stats.file_bytes;
+    summary.host_to_device_bytes = stats.h2d_bytes;
+    summary.mapped_host_bytes    = stats.mapped_host_bytes;
+    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.tensor_count         = stats.tensor_count;
+    summary.resource_count       = stats.resource_count;
+    return ConstructedTarget{.active            = std::move(instance),
                              .load              = std::move(summary),
                              .sampling_defaults = sampling_defaults};
 }
 
 } // namespace
+
+LoadedQwen3_8FlashNext::LoadedQwen3_8FlashNext(
+    std::unique_ptr<Qwen3_8FlashNext::LoadedModel> stable_model,
+    Qwen3_8FlashNext::Frontend parsed_frontend) noexcept
+    : model(std::move(stable_model)), frontend(std::move(parsed_frontend)) {}
+
+LoadedQwen3_8FlashNext::~LoadedQwen3_8FlashNext() = default;
+
+Qwen3_8FlashNextInstance::Qwen3_8FlashNextInstance(
+    std::unique_ptr<Qwen3_8FlashNext::LoadedModel> stable_model, const EngineOptions& options,
+    DeviceContext& device, std::future<Qwen3_8FlashNext::Program::HostArenas> host_arenas)
+    : request_memory(device, 0), capacity(options.max_context) {
+    // The future joins on unwind before the model's host resources are destroyed.
+    auto frontend = std::async(std::launch::async, [&stable_model] {
+        return timed_startup_phase("frontend",
+                                   [&] { return Qwen3_8FlashNext::make_frontend(*stable_model); });
+    });
+    auto built    = timed_startup_phase("flash-next-program", [&] {
+        return Qwen3_8FlashNext::create_program(*stable_model, options, device,
+                                                std::move(host_arenas));
+    });
+    auto parsed   = timed_startup_phase("frontend-wait", [&] { return frontend.get(); });
+    loaded  = std::make_unique<LoadedQwen3_8FlashNext>(std::move(stable_model), std::move(parsed));
+    program = std::move(built);
+}
+
+Qwen3_8FlashNextInstance::~Qwen3_8FlashNextInstance() = default;
 
 LoadedQwen3_6_27B::LoadedQwen3_6_27B(std::unique_ptr<Qwen3_6_27B::LoadedModel> stable_model)
     : model(std::move(stable_model)), frontend(Qwen3_6_27B::make_frontend(*model)) {}
@@ -202,42 +329,19 @@ Qwen3_6_27BInstance::Qwen3_6_27BInstance(std::unique_ptr<LoadedQwen3_6_27B> stab
 
 Qwen3_6_27BInstance::~Qwen3_6_27BInstance() = default;
 
-LoadedQwen3_6_35BA3B::LoadedQwen3_6_35BA3B(
-    std::unique_ptr<Qwen3_6_35BA3B::LoadedModel> stable_model)
-    : model(std::move(stable_model)), frontend(Qwen3_6_35BA3B::make_frontend(*model)) {}
-
-LoadedQwen3_6_35BA3B::~LoadedQwen3_6_35BA3B() = default;
-
-Qwen3_6_35BA3BInstance::Qwen3_6_35BA3BInstance(std::unique_ptr<LoadedQwen3_6_35BA3B> stable_loaded,
-                                               runtime::KvCapacityResolution resolution,
-                                               Qwen3_6_35BA3B::SequencePlan sequence_plan,
-                                               DeviceContext& device,
-                                               std::unique_ptr<HostPinnedArena> kv_ram_arena)
-    : loaded(std::move(stable_loaded)), kv_capacity_resolution(resolution),
-      request_memory(device, sequence_plan.request_transient_capacity_bytes()),
-      capacity(sequence_plan.capacity()),
-      program(Qwen3_6_35BA3B::create_program(*loaded->model, std::move(sequence_plan), device,
-                                             std::move(kv_ram_arena))) {}
-
-Qwen3_6_35BA3BInstance::~Qwen3_6_35BA3BInstance() = default;
-
 ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& device) {
     validate_options(options);
     const auto load_start = Clock::now();
 
-    artifact::Reader reader(options.artifact_path);
+    artifact::Reader reader = timed_startup_phase(
+        "artifact-open", [&] { return artifact::Reader(options.artifact_path); });
     const auto& identity = reader.identity();
     if (identity.model_id == Qwen3_6_27B::model_id) {
         return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(
             options, device, reader, load_start, Qwen3_6_27B::target_key);
     }
-    if (identity.model_id == Qwen3_6_27B::qwen3_8_model_id) {
-        return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(
-            options, device, reader, load_start, Qwen3_6_27B::qwen3_8_target_key);
-    }
-    if (identity.model_id == Qwen3_6_35BA3B::model_id) {
-        return construct_registered<Qwen3_6_35BA3B, LoadedQwen3_6_35BA3B, Qwen3_6_35BA3BInstance>(
-            options, device, reader, load_start, Qwen3_6_35BA3B::target_key);
+    if (identity.model_id == Qwen3_8FlashNext::model_id) {
+        return construct_flash_next(options, device, reader, load_start);
     }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");

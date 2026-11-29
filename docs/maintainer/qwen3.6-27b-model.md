@@ -1,26 +1,27 @@
-# Qwen3.6-27B Model Reference
+# Qwen3.6-Family 27B Model Reference
 
 Current product execution supports ordinary decoding and DFlash2 only. MTP execution is
 rejected at Engine admission. MTP algorithms and layouts below describe dormant private
 machinery, not an available product backend.
 
 This reference records the exact Text, MTP, Vision, multimodal-position, numeric, and persistent-state
-semantics used by the registered target. Fixed dimensions are encoded in the target's
-`impl/config.h`; artifact assignment and binding are defined in
-[`qwen3.6-27b-artifact.md`](qwen3.6-27b-artifact.md).
+semantics of the Qwen3.6-family 27B architecture used by the registered Qwen3.8-27B target. Fixed
+dimensions are encoded in the target's `impl/config.h`; artifact assignment and binding are
+defined in [`qwen3.8-27b-artifact.md`](qwen3.8-27b-artifact.md).
 
 ## 1. Model identity
 
-The target checkpoint is called Qwen3.6-27B in this project and uses the `qwen3_5` /
-`qwen3_5_text` architecture names in Hugging Face implementations. Qwen3.8-27B shares this Text,
-MTP, and Vision shape. It is a dense multimodal model with three runtime components:
+The registered checkpoint using this architecture is Qwen3.8-27B (`qwen3.8-27b`). The
+architecture is the Qwen3.6-family 27B shape, which uses the `qwen3_5` / `qwen3_5_text`
+architecture names in Hugging Face implementations. It is a dense multimodal model with three
+runtime components:
 
 - a 64-layer hybrid Text decoder;
 - a one-layer MTP draft model;
 - a 27-layer Vision transformer and patch merger.
 
 Qwen3.8-27B NVFP4 may additionally bind an optional DFlash2 companion when `dflash/` objects are
-present. Qwen3.6-27B files do not.
+present.
 The Qwen3.8 mixed FP8/NVFP4 storage inventory and its qualified projection
 profiles are defined in `qwen3.8-27b-artifact.md`. It uses this same family
 runtime, state semantics and frontend; storage selection does not introduce a
@@ -49,7 +50,7 @@ layout, or Vision tower is a different model implementation rather than a runtim
 | MTP layers | 1 |
 
 Layer `i` is full attention exactly when `(i + 1) % 4 == 0`; all other layers are GDN. The model
-has a dense SwiGLU MLP in every layer and does not contain MoE experts.
+has a dense SwiGLU MLP in every layer.
 
 ### 2.2 Full attention
 
@@ -125,11 +126,10 @@ Vision columns are not Text token `T` and are not expanded beyond that envelope.
 
 ### 2.6 DFlash2 companion (Qwen3.8-27B)
 
-Qwen3.8-27B may carry an optional DFlash2 draft companion. Qwen3.6-27B files do not. The values
+Qwen3.8-27B may carry an optional DFlash2 draft companion. The values
 below are from Hugging Face `z-lab/Qwen3.8-27B-DFlash2` revision
 `50307d4c4cde6860d4eee73e2547cd786fe8e8a4` and pinned `z-lab/dflash` `model.py`
-`95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c` (`DFlash2DraftModel`). This is not the 35B DFlash v1
-companion, not `z-lab/Qwen3.6-27B-DFlash`, and not a DSpark drafter.
+`95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c` (`DFlash2DraftModel`). It is not a DSpark drafter.
 
 | Field | Value |
 |---|---:|
@@ -152,7 +152,7 @@ companion, not `z-lab/Qwen3.6-27B-DFlash`, and not a DSpark drafter.
 | target feature layers, zero-based | `5, 19, 33, 47, 61` |
 | feature concat width | `5 × 5120 = 25600` |
 | conv | kernel 2, group 16, two-tap dynamic |
-| selector | rank 256, unsorted top-16 |
+| selector | rank 256, rank-ordered top-16 |
 | full-context DFlash KV pool | none (`full_layers=0`) |
 
 The companion is five dense Qwen3 decoder blocks at 27B width, not a copy of the target's hybrid
@@ -324,7 +324,7 @@ history commits every round. MTP keeps its native dense replay-fold state transi
 
 Dense consumers and prefix/snapshot exports materialize accepted history first. Restore and
 slot reset install dense state and clear the length. The Program startup arena owns both the
-capacity-four history and provisional derived records at the maximum verify width; neither is
+capacity-eight history and provisional derived records at the maximum verify width; neither is
 a checkpoint staging slot. All-layer commit precedes a separate ordered count publication on
 the main stream, preserving stable CUDA Graph addresses and compact-row-to-lane ownership.
 
@@ -417,7 +417,7 @@ One propose block:
    arithmetic profile, kept in registers. The final MLP performs finish/residual only, so final
    normalization remains restricted to emitted columns. Both tree proposal passes rebind
    current-width views of the same outer panel; startup workspace planning uses that ownership.
-4. Path selector (`dflash2_path_select`): unsorted top-16 of those logits, then the Markov score
+4. Path selector (`dflash2_path_select`): rank-ordered top-16 of those logits, then the Markov score
    `score = unary + ⟨pred_code(prev) ⊙ W_h h_t , succ_code(cand)⟩`. Greedy chooses the maximum.
    Sampling draws from the temperature-scaled 16-way distribution and retains that row as `q`.
    Under p-less the target temperature is not reused for drafting: drafting at the p-less target
@@ -443,25 +443,33 @@ One propose block:
    Qualified NVFP4 MLP, attention-input and residual projections aggregate for every chain or
    tree width while the packed extent `W*B` stays within one M48 A8 tile
    (`kVerifyAggregateMaxTokens`); larger extents run per-request panels.
+   **Batch-size consistency.** A request's precision profile must not depend on the batch size or
+   on co-scheduled requests, so batched decode is never less accurate than C=1. The profile covers
+   the weight format and the precision at which weights are decoded for the multiply (for example
+   W8 codes kept exact with the scale applied in FP32, not rounded to BF16 after scaling), the
+   activation format (A16/A8/A4), the accumulator precision, and every explicit cast, quantization
+   and state boundary.
+   Reduction order, tile shape, split count and kernel selection may vary with the batch. Such
+   rounding-level differences are accepted when every route passes its Op's mathematical oracle and
+   the change shows no quality loss on teacher-forced NLL and retrieval checks. Bit parity between
+   a packed aggregate and its per-request panels is not required.
    BF16 MMA keeps one K-ordered accumulator per output under every tile, and every BF16 verify
    width runs MMA, so BF16 attention input and residuals aggregate for every W; each request keeps
    its panel's exact output. The W8 vocabulary and Q4 draft heads share one
    weight pass of at most 48 columns with the panel reduction. GDN control uses its
    packed-sequence Op.
    SmallT
-   GQA uses one batched launch with request-indexed partial CTAs and a batched reduction, preserving
-   each request's arithmetic without taking the generic `MultiBatch=true` route. ReplaySSM records
+   GQA uses one batched launch with request-indexed partial CTAs and a batched reduction without
+   taking the generic `MultiBatch=true` route; for NVFP4 KV windows up to 32K the split count is sized
+   per batch to one resident wave, a rounding-only difference. ReplaySSM records
    are `layer(g, 0, B)`.
-   Packed NVFP4 GDN conv-record under A4 (W=5..16) or A8 (W=4..16) aggregates projections while
+   Packed NVFP4 GDN conv-record runs A8 at every verify width and aggregates projections while
    preserving FP32 current input to convolution and BF16 saved history. A8 uses E4M3 activations
-   and separately scaled K16 partials without requantizing the NVFP4 weights. Under A16,
-   B=1 W=4 uses a fused SmallT pass; B=1 W=5/6 and W=2/5 B=2..4 group weight replay with a
-   private FP32 projection. W=6 B=2/4 uses request pairs, while B=3 remains request-indexed.
-   Other B=1 widths use fused T=1 GEMV+FP32 conv; other B>1 widths use request-indexed SmallT
-   CTAs. The selected A8/A8 quality/performance tradeoff is recorded in the performance reference.
-   A8 W2–6 fuses projection and convolution/record publication using a CTA-local FP32 tile;
-   the tile reuses completed weight staging after the final K-loop barrier. Wider public record
-   widths retain global FP32 staging.
+   and separately scaled K16 partials without requantizing the NVFP4 weights. The selected A8/A8
+   quality/performance tradeoff is recorded in the performance reference. Launches with W*B<=48
+   fuse projection and convolution/record publication using a CTA-local FP32 tile; the tile
+   reuses completed weight staging after the final K-loop barrier. Wider launches retain global
+   FP32 staging.
    The family passes post-normalization parameters and caller-owned normalized scratch to the
    post-mixer leaf. Eligible NVFP4/A8 verification uses `rmsnorm_linear_swiglu`: RMSNorm's BF16
    rounding is preserved in registers before FP8 quantization and the gate/up projection.
@@ -485,7 +493,8 @@ One propose block:
    A cycle exclusion affects hop 0 only. ReplaySSM Fold commits the corresponding sequential prefix. The RTX 5090
    single-request recommendation is k=4 (W=5, one SmallT GQA tile); concurrent long-reasoning
    settings are measured in [performance.md](../performance.md#dflash2-concurrent-long-reasoning-decode-2026-09-22).
-   Maximum k=7 (W=8). `--adaptive-draft` picks live k in `{3..N}` for `--draft-tokens N>=5` as in
+   Maximum k=7 (W=8). `--adaptive-draft` picks live k in `{3..N}` for `--draft-tokens N>=5`, plus
+   k=2 at batch sizes of nine or more, as in
    [§8.1](#81-adaptive-draft-length). Frozen
    `--draft-tokens 4` stays `{4}`. CUDA graphs capture one graph per k; the next k is chosen
    after the round (lagged one round, no post-draft host seam).
@@ -502,7 +511,7 @@ the **next** round. “Lock” means: do not mix k as a bandit; take the current
 
 | State | Lifetime | Role |
 |---|---|---|
-| CUDA graphs for DFlash arms (chains `{3..N}` plus the tree arm) or MTP `{3,4,5}` | once per Engine launch | the captured round shapes; DFlash below a configured maximum of 5 stays fixed (chain `N` plus the tree arm) |
+| CUDA graphs for DFlash arms (chains `{3..N}`, a k=2 chain from batch 9, and the tree arm) or MTP `{3,4,5}` | once per Engine launch | the captured round shapes; DFlash below a configured maximum of 5 stays fixed (chain `N` plus the tree arm) |
 | `T(k,C,L)` | Engine lifetime, one table per concurrency C | seconds for a k-round at this batch size and length |
 | DFlash hop hazards `H[law][k][i]` | Engine lifetime | block-length acceptance, learned from exploration rounds |
 | content factors `c_i` (DFlash) / hop chances `r_i` (MTP) | one request | how far down the draft this prompt still matches |
@@ -588,10 +597,15 @@ or if budget cannot afford the locked k.
 On a long-lived serve, T is known after the first requests and `H` keeps learning across
 requests. Host tests cover hop updates, the hazard hierarchy, exploration, dominance, one
 measurement per arm, the warm-server start, and shared batch k. DFlash captures
-`{3..N}` (bounded by the target's adaptive maximum: 27B 7, 35B 5): on the A8 verify routes k=1/2
+`{3..N}` (bounded by the adaptive maximum of 7): on the A8 verify routes k=1/2
 never beat k=3 at any C=1..6 (C=1 round time
 is nearly flat in k, 14.6 ms at k=1 to 15.3–15.8 ms at k=3–5; at C≥4 a k=4 round is cheaper than a
 k=1 round), see [performance.md](../performance.md#adaptive-draft-start-and-k-set-2026-09-27).
+From batch 9 the packed verify width decides instead: the projections are tensor-issue bound and
+pay for whole 16-token (N<=6144) or 8-token token tiles, so k=3 at B=9/10 (36/40 columns) costs a
+48-column tile while k=2 (27/30) fits one 32-column tile. DFlash2 therefore also captures a k=2
+chain for B>=9 and lets the round-time model choose; see
+[performance.md](../performance.md#c9c12-aggregate-scaling-2026-11-08).
 Under p-less the block length also moves the best proposal temperature (the drafter's
 bidirectional block attention flattens per-position selector laws at k=6/7); §8.2 calibrates it per
 draft length, and `ρ_k` absorbs the remaining differences.
@@ -759,7 +773,7 @@ operation order. Private accumulator precision, Tensor Core operand staging, int
 materialization, workspace dtype, and reduction association are selected by each implementation
 route and accepted against the Op's criterion for that implementation profile.
 
-GQA numerical qualification covers both registered geometries, supported prompt and small-T
+GQA numerical qualification covers the registered geometry, supported prompt and small-T
 regimes, the maintained conformance matrix, and target-representative activation ranges. Its
 BF16-cache and INT8-cache compute-profile criteria are explicitly named in the GQA conformance
 suite; they are not claimed as pointwise bounds for every arbitrary or adversarial BF16 tensor. A1
@@ -825,31 +839,29 @@ complete artifact inventory is still validated before these resident views are p
 | DFlash checkpoint/accepted-history physical planes and closed transition | `src/core/gdn_history.*`, `include/ninfer/ops/gdn_history.h`, `src/ops/linear_attention/gated_delta_net/history.*` |
 | fixed all-layer GDN state pool, ReplaySSM record arena, and Fold contract | `src/core/linear_attention_state.*`, `src/core/gdn_replay_records.*`, `include/ninfer/ops/gdn_replay.h`, `src/ops/linear_attention/gated_delta_net/replay.cpp` |
 | generated-round buffer schema, MTP alignment, and Vision control | `src/targets/qwen3_6/export/ninfer/targets/qwen3_6/`, `src/targets/qwen3_6/impl/state/round_state.cpp`, `src/targets/qwen3_6/impl/vision/control.cpp` |
-| `.ninfer` tensor assignment and binding | [`qwen3.6-27b-artifact.md`](qwen3.6-27b-artifact.md), `tools/reference/qwen3_6_27b/bindings.py` |
-| native `.ninfer` converter and verifier | `tools/convert/qwen3_6_27b` |
-| artifact-native Python Text/Vision/MTP reference | `tools/reference/qwen3_6_27b` |
+| `.ninfer` tensor assignment and binding | [`qwen3.8-27b-artifact.md`](qwen3.8-27b-artifact.md), `src/targets/qwen3_6_27b/impl/load/` |
+| native `.ninfer` converters | `tools/convert/qwen3_8_27b` entry points over the shared family conversion helpers in `tools/convert/qwen3_6_27b` |
+| artifact-native Python Vision reference and Vision parity | `tools/reference/qwen3_6_27b`, `tools/parity/qwen3_6_27b` |
 
-The Python reference is an independent executable implementation for model/artifact inspection and
-diagnosis; it is not the per-Op mathematical oracle, does not prescribe private C++ kernel
-precision, and does not define cross-runtime generated-token equality. Each Op is checked against
-its own naive FP32/FP64 or exact oracle. The C++ target
-implements the complete Text/Vision/MTP product over `.ninfer` through the closed Engine
-architecture.
+The Python Vision reference is an independent executable implementation for Vision artifact
+inspection and parity diagnosis; it is not the per-Op mathematical oracle and does not prescribe
+private C++ kernel precision. Each Op is checked against its own naive FP32/FP64 or exact oracle.
+The C++ target implements the complete Text, Vision, and DFlash2 product over `.ninfer` through
+the closed Engine architecture.
 
 ## 16. Family runtime and Variant structure
 
-The 27B (`src/targets/qwen3_6_27b`) and 35B-A3B (`src/targets/qwen3_6_35b_a3b`) execution packages
-are peer compile-time Variants of one identity-free Qwen3.6 family runtime
+The 27B execution package (`src/targets/qwen3_6_27b`), which registers the `qwen3.8-27b/nvfp4`
+identity, is the compile-time Variant of the identity-free Qwen3.6 family runtime
 (`src/targets/qwen3_6`).
 
 The family owns the shared `SequencePlan<Variant>`, `RequestPlan<Variant>`, and `Program<Variant>`
 algorithms; frontend and output semantics; Text/Vision/speculative schedules; state transactions;
-workspace composition; and CUDA Graph capture/replay mechanics. Each package separately owns its
+workspace composition; and CUDA Graph capture/replay mechanics. The package owns its
 registered artifact identities and bindings, immutable model view, dimensions/storage facts, three
 closed execution-leaf families (attention projection, GDN projection/control, post-mixer), graph
 frontier data, and Program instance bytes.
 
-Invariants: no mutable state or device allocation is shared between Programs; neither package is
-defined as a delta from the other; and there is no runtime family selection or target-dependent
-branch inside family scheduling. All artifacts embed the same six frontend resources, and a
-prepared prompt carries no exact-target tag.
+Invariants: no mutable state or device allocation is shared between Programs, and there is no
+runtime family selection or target-dependent branch inside family scheduling. Each artifact embeds
+its own six frontend resources, and a prepared prompt carries no exact-target tag.

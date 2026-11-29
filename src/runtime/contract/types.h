@@ -5,11 +5,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::runtime {
+
+// Immutable qualifier-only selection, never a request-visible policy.
+enum class ReasoningLimitAction : std::uint8_t { Close, Retry };
 
 // Optional cache failures distinguish source integrity, stale plans, and destination pressure.
 // CUDA failures and execution errors must retain their original exception.
@@ -49,8 +53,9 @@ struct ResolvedExecutionOptions {
     static constexpr std::size_t kMaximumSuppressedTokens = 4;
 
     ResolvedSamplingParameters sampling;
-    std::uint32_t requested_output_tokens = 0;
-    bool allow_prefix_reuse               = true;
+    std::uint32_t requested_output_tokens   = 0;
+    std::uint32_t reservation_window_tokens = 8192;
+    bool allow_prefix_reuse                 = true;
     // Internal cache recovery bypasses existing images without disabling capture.
     bool force_cold_prefill         = false;
     bool cache_write                = true;
@@ -77,7 +82,8 @@ struct OutputDecision {
     [[nodiscard]] bool finished() const noexcept { return finish_reason != FinishReason::None; }
 };
 
-// Complete request-lifetime ownership in the three independently exhausted admission domains.
+// Granted execution ownership in the three independently exhausted admission domains.
+// RAM-off covers the request lifetime; RAM-on covers the target-produced funded window.
 // Values are already rounded to the physical allocation granularity by the target.
 struct AdmissionResources {
     std::uint32_t active_lanes     = 0;
@@ -85,7 +91,16 @@ struct AdmissionResources {
     std::uint32_t backend_kv_pages = 0;
 };
 
+struct ExecutionWindow {
+    AdmissionResources admission;
+    std::uint32_t output_tokens  = 0;
+    std::size_t suspension_bytes = 0;
+};
+
 struct RequestPlanSummary {
+    std::uint32_t window_output_tokens = 0;
+    AdmissionResources lifetime_admission;
+    std::size_t suspension_bytes          = 0;
     std::uint32_t prompt_tokens           = 0;
     std::uint32_t reusable_prompt_tokens  = 0;
     std::uint32_t requested_output_tokens = 0;
@@ -106,10 +121,11 @@ struct RequestPlanSummary {
 };
 
 struct BeginSummary {
-    std::uint32_t prompt_tokens           = 0;
-    std::uint32_t reused_prompt_tokens    = 0;
-    PrefixReusePath prefix_reuse_path     = PrefixReusePath::FullReset;
-    PrefixReuseSource prefix_reuse_source = PrefixReuseSource::None;
+    std::uint32_t prompt_tokens                  = 0;
+    std::uint32_t reused_prompt_tokens           = 0;
+    PrefixReusePath prefix_reuse_path            = PrefixReusePath::FullReset;
+    PrefixReuseSource prefix_reuse_source        = PrefixReuseSource::None;
+    std::uint32_t system_prompt_cache_hit_tokens = 0;
 };
 
 // Logprob records parallel to a round's token storage: token slot s (row * row_stride + i for a
@@ -157,6 +173,12 @@ struct BatchedGeneratedRound {
     // True when the sampler was armed with a protected, valid cycle exclusion for
     // that row's root selection. This does not claim the unmodified draw differed.
     std::array<bool, kMaximumConcurrency> cycle_exclusions{};
+    // decode_batch only (never a mixed round): a row whose request cannot continue for a
+    // request-local reason found before sampling (an output constraint that leaves no eligible
+    // token). The target produced nothing for it and already released its lane, and the executor
+    // fails that request with this RequestError while the other rows commit normally. Its token
+    // and logprob slots are unspecified.
+    std::array<std::exception_ptr, kMaximumConcurrency> row_errors{};
 };
 
 // Whether other requests are decode-ready while a prefill step runs. An Exclusive step advances

@@ -73,8 +73,7 @@ __device__ __forceinline__ void speculative_chain_hop_q(const std::int32_t* sele
 
 // The selector q is the proposal law the DFlash2 path select drew each hop's draft from:
 // one-hot for greedy drafts, the shortlist softmax for sampled ones. Accept/correction use it
-// under every target sampler, p-less included (MTP and DFlash1 pass null ids, the one-hot
-// convention).
+// under every target sampler, p-less included (MTP passes null ids, the one-hot convention).
 __device__ __forceinline__ void speculative_chain_hop_q_for_target(const std::int32_t* selector_ids,
                                                                    const float* selector_q,
                                                                    int selector_k, int hop, int row,
@@ -637,7 +636,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                                           p_less_red_val, p_less_red_aux, p_less_warp_keys);
         if (tid == 0) {
             sampling_p_less_store_moments(workspace, col, partial_blocks + group, group_moments);
-            const int done = sampling_completion_add(&workspace.group_done[col], group_count);
+            const int done = sampling_completion_add(&workspace.group_done[col]);
             is_last_group  = done == group_count ? 1 : 0;
         }
         __syncthreads();
@@ -682,7 +681,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 sampling_partial_offset(workspace, col, partial_blocks + group, rank);
             sampling_publish_key(workspace, out_off, published_keys[rank]);
         }
-        const int done = sampling_completion_add(&workspace.group_done[col], group_count);
+        const int done = sampling_completion_add(&workspace.group_done[col]);
         is_last_group  = (done == group_count) ? 1 : 0;
     }
     __syncthreads();
@@ -724,8 +723,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         }
         workspace.group_done[col] = 0;
         const int need_cols       = tree ? valid : (extent + 1);
-        const int done_cols =
-            sampling_completion_add(workspace.speculative_finalize_count, need_cols);
+        const int done_cols       = sampling_completion_add(workspace.speculative_finalize_count);
         if (done_cols == need_cols) {
             const int L = lengths[row];
             if (tree) {
@@ -953,7 +951,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_p_less_mas
             warp_sums);
         if (threadIdx.x == 0) {
             sampling_p_less_store_tile_mass(workspace, col, partial, tile_mass);
-            const int done = sampling_completion_add(&workspace.group_done[col], partial_blocks);
+            const int done = sampling_completion_add(&workspace.group_done[col]);
             is_last        = done == partial_blocks ? 1 : 0;
         }
         __syncthreads();
@@ -966,9 +964,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_p_less_mas
             sampling_p_less_store_admitted(workspace, col, admitted);
             workspace.group_done[col] = 0;
             const int need_cols       = tree ? valid : (extent + 1);
-            const int done_cols =
-                sampling_completion_add(workspace.speculative_finalize_count, need_cols);
-            is_finalizer = done_cols == need_cols ? 1 : 0;
+            const int done_cols = sampling_completion_add(workspace.speculative_finalize_count);
+            is_finalizer        = done_cols == need_cols ? 1 : 0;
         }
         __syncthreads();
         if (!is_finalizer) { return; }
@@ -1145,6 +1142,27 @@ __global__ void speculative_select_accepted_hidden_kernel(const __nv_bfloat16* h
     if (col < 0 || col >= cols) { return; }
     out[static_cast<std::int64_t>(batch) * rows + row] =
         hidden[(static_cast<std::int64_t>(batch) * cols + col) * rows + row];
+}
+
+// speculative_rollback_token_counts. Grid [B], block 32: thread j of block b undoes column j of
+// row b when published[b] <= j < produced[b]. No shared memory; the decrements are atomic, so rows
+// that share a lane or columns that repeat a token need no ordering.
+__global__ void speculative_rollback_token_counts_kernel(
+    const std::int32_t* tokens, const std::int32_t* produced, const std::int32_t* published,
+    const std::int32_t* enabled, const std::int32_t* lanes, std::int32_t* counts,
+    std::int32_t width, std::int32_t vocab, std::int32_t lane_count) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (enabled[row] == 0) { return; }
+    const int first = published[row];
+    const int last  = produced[row];
+    const int lane  = lanes[row];
+    if (first < 0 || first > last || last > width || lane < 0 || lane >= lane_count) { __trap(); }
+    const int column = static_cast<int>(threadIdx.x);
+    if (column < first || column >= last) { return; }
+    const int token = tokens[row * width + column];
+    if (token < 0 || token >= vocab) { __trap(); }
+    const int previous = atomicSub(counts + static_cast<std::int64_t>(lane) * vocab + token, 1);
+    if (previous < 1) { __trap(); }
 }
 
 __global__ void proposal_remap_token_ids_kernel(std::int32_t* proposal_tokens,

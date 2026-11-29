@@ -2,10 +2,36 @@
 
 // Small-T row-scaled E4M3 weight x BF16 activation Tensor Core mainloop.
 //
-// A CTA owns sixteen output rows and splits K across compile-time-selected warps. Persistent E4M3
-// codes are widened exactly to BF16 MMA operands; the represented BF16 row multiplier is applied
-// once to the complete FP32 dot product. The public activation is never quantized.
+// Mapping: grid N/16, one CTA per 16 output rows covering every column of a kTileTokens tile;
+// block kKWarps x 32 threads. A K group is kKWarps x 64 values and warp w owns K offsets
+// [64w, 64w+64) of every group, so the CTA walks K/kGroupK groups in ascending order. Within a
+// warp, lane (gid = lane/4, lid = lane%4) holds the m16n8k16 A fragment of rows gid and gid+8
+// and accumulates kTileTokens/8 FP32 n8 fragments. For staging, warp w copies codes of rows
+// [w*16/kKWarps, (w+1)*16/kKWarps) and the activation slice it consumes.
+//
+// Shared memory per stage: codes[16][kGroupK] bytes, whose 16-byte chunks are XOR-swizzled by
+// row & 7, then activations[kKWarps][kTileTokens * 64] BF16, whose eight-value chunks are
+// swizzled by token & 7 for conflict-free ldmatrix. The single- or double-buffered stages are
+// unioned with the FP32 reduction partials (kKWarps x kTileTokens/8 x 32 lanes x 4 floats).
+// Storage above 48 KiB is opt-in dynamic shared memory, so launch only through
+// launch_fp8_a16_small_t_mma.
+//
+// Synchronization: each stage is one cp.async commit group. Before consumption, cp.async.wait
+// plus a CTA barrier publishes the stage; a barrier after its last MMA retires every reader
+// before it is refilled. Double buffering issues group g+2 into that slot after MMA on group g,
+// then waits only for g+1, so two groups are in flight during each wait and the next copy
+// overlaps MMA. The last waits drain every copy, and a barrier separates staging from the
+// partials that alias it. Odd warps store partials, even warps fold their odd partner, and warp
+// 0 sums the even partials, applies the represented BF16 row scale once to the FP32 dot product,
+// and stores columns below T. The public activation is never quantized; codes widen exactly.
+//
+// Preconditions (static or checked by the launcher): N % 16 == 0, K % kGroupK == 0,
+// 1 <= T <= ActiveTokens <= kTileTokens, and with unmasked columns T == ActiveTokens. Codes and
+// BF16 activations are contiguous along K, with 16-byte aligned bases and row strides for
+// cp.async. Element offsets use 64-bit products; the remaining 32-bit indices are bounded by
+// the registered N and T.
 
+#include "core/device.h"
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
@@ -14,16 +40,53 @@
 
 #include <cuda_bf16.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 
+template <class Schedule, bool DoubleBuffered>
+union Fp8A16SmallTMmaSharedStorage {
+    static constexpr int kStages = DoubleBuffered ? 2 : 1;
+
+    struct {
+        std::uint8_t codes[kStages][Schedule::kRowsPerCta][Schedule::kGroupK];
+        __nv_bfloat16 activations[kStages][Schedule::kKWarps]
+                                 [Schedule::kTileTokens * Schedule::kTileKPerWarp];
+    } staging;
+
+    float partial[Schedule::kKWarps * (Schedule::kTileTokens / 8) * 32 * 4];
+};
+
+// Storage within the 48 KiB static limit stays static; larger storage is this many bytes of
+// opt-in dynamic shared memory, which launch_fp8_a16_small_t_mma provides.
+template <class Schedule, bool DoubleBuffered>
+inline constexpr std::size_t fp8_a16_small_t_mma_dynamic_shared_bytes = [] {
+    constexpr std::size_t kBytes = sizeof(Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>);
+    static_assert(kBytes <= 99 * 1024);
+    return kBytes > 48 * 1024 ? kBytes : 0;
+}();
+
+template <class Schedule, bool DoubleBuffered>
+__device__ __forceinline__ Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>&
+fp8_a16_small_t_mma_shared_storage() {
+    using Storage = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>;
+    if constexpr (fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered> == 0) {
+        __shared__ __align__(16) Storage storage;
+        return storage;
+    } else {
+        extern __shared__ __align__(16) unsigned char fp8_a16_small_t_mma_dynamic_shared[];
+        return *reinterpret_cast<Storage*>(fp8_a16_small_t_mma_dynamic_shared);
+    }
+}
+
 template <class Geometry, int ActiveTokens, class Schedule, class Output = Fp8ContiguousOutput,
-          bool MaskedColumns = false>
+          bool MaskedColumns = false, bool DoubleBuffered = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_small_t_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
-    const __nv_bfloat16* __restrict__ row_scales, Output output, int columns = ActiveTokens) {
+    const __nv_bfloat16* __restrict__ row_scales, Output output, int columns) {
     constexpr int kHidden     = Geometry::kInputRows;
     constexpr int kTileK      = Schedule::kTileKPerWarp;
     constexpr int kWarps      = Schedule::kKWarps;
@@ -32,22 +95,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
     constexpr int kGroups     = kHidden / kGroupK;
     constexpr int kTileTokens = Schedule::kTileTokens;
     constexpr int kTokenMmas  = kTileTokens / 8;
+    constexpr int kStages     = Fp8A16SmallTMmaSharedStorage<Schedule, DoubleBuffered>::kStages;
     static_assert((kHidden % kGroupK) == 0);
     static_assert((Geometry::kOutputRows % kRowsPerCta) == 0);
     static_assert(ActiveTokens >= 1 && ActiveTokens <= kTileTokens);
     static_assert((kWarps & 1) == 0);
     constexpr unsigned kMask = 0xffffffffU;
 
-    union SharedStorage {
-        struct {
-            std::uint8_t codes[kRowsPerCta][kGroupK];
-            __nv_bfloat16 activations[kWarps][kTileTokens * kTileK];
-        } staging;
-
-        float partial[kWarps * kTokenMmas * 32 * 4];
-    };
-
-    __shared__ __align__(16) SharedStorage shared;
+    auto& shared      = fp8_a16_small_t_mma_shared_storage<Schedule, DoubleBuffered>();
     auto& code_shared = shared.staging.codes;
     auto& x_shared    = shared.staging.activations;
 
@@ -59,7 +114,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
     const int row0         = static_cast<int>(blockIdx.x) * kRowsPerCta;
     const int live_columns = MaskedColumns ? columns : ActiveTokens;
 
-    const auto stage_activation = [&](int group_k0) {
+    const auto stage_activation = [&](int slot, int group_k0) {
         constexpr auto kActivationCache =
             Schedule::kActivationCache == Fp8A16SmallTMmaCache::Default ? Cache::ca : Cache::cg;
         constexpr bool kPadded =
@@ -70,7 +125,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
             const int token = item / (kTileK / 8);
             const int k8    = item - token * (kTileK / 8);
             auto* destination =
-                &x_shared[warp][token * kTileK + fp8_a16_shared_col_64(token, k8 * 8)];
+                &x_shared[slot][warp][token * kTileK + fp8_a16_shared_col_64(token, k8 * 8)];
             if constexpr (!MaskedColumns && (!kPadded || ActiveTokens == kTileTokens)) {
                 cp_async<16, kActivationCache>(destination,
                                                x + static_cast<std::int64_t>(token) * kHidden +
@@ -86,7 +141,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
         }
     };
 
-    const auto stage_codes = [&](int group_k0) {
+    const auto stage_codes = [&](int slot, int group_k0) {
         constexpr auto kWeightCache =
             Schedule::kWeightCache == Fp8A16SmallTMmaCache::Default ? Cache::ca : Cache::cg;
 #pragma unroll
@@ -94,7 +149,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
             const int row = warp * Schedule::kRowsPerLoaderWarp + row_item;
             for (int chunk = lane; chunk < kGroupK / 16; chunk += 32) {
                 const int swizzled_chunk = chunk ^ (row & 7);
-                cp_async<16, kWeightCache>(&code_shared[row][swizzled_chunk * 16],
+                cp_async<16, kWeightCache>(&code_shared[slot][row][swizzled_chunk * 16],
                                            weight_codes +
                                                static_cast<std::int64_t>(row0 + row) * kHidden +
                                                group_k0 + chunk * 16);
@@ -107,14 +162,21 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
     const int warp_k0                 = warp * kTileK;
     float accumulators[kTokenMmas][4] = {};
 
-    stage_codes(0);
-    stage_activation(0);
+    stage_codes(0, 0);
+    stage_activation(0, 0);
     cp_commit();
-    cp_wait<0>();
+    if constexpr (DoubleBuffered) {
+        static_assert(kGroups >= 2);
+        stage_codes(1, kGroupK);
+        stage_activation(1, kGroupK);
+        cp_commit();
+    }
+    cp_wait<kStages - 1>();
     __syncthreads();
 
 #pragma unroll
     for (int group_index = 0; group_index < kGroups; ++group_index) {
+        const int slot = group_index % kStages;
 #pragma unroll
         for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
             const int code_col        = k_step * 16 + lid * 2;
@@ -122,7 +184,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
                 const int chunk  = (warp_k0 + col) >> 4;
                 const int offset = (chunk ^ (row & 7)) * 16 + (col & 15);
                 return static_cast<unsigned>(
-                    *reinterpret_cast<const std::uint16_t*>(&code_shared[row][offset]));
+                    *reinterpret_cast<const std::uint16_t*>(&code_shared[slot][row][offset]));
             };
             const unsigned a0 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid, code_col));
             const unsigned a1 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid + 8, code_col));
@@ -135,7 +197,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
                 const int row = token_mma * 8 + b_row;
                 ldmatrix_x2(
                     b0, b1,
-                    smem_addr(&x_shared[warp][row * kTileK + fp8_a16_shared_col_64(
+                    smem_addr(
+                        &x_shared[slot][warp][row * kTileK + fp8_a16_shared_col_64(
                                                                  row, k_step * 16 + b_k_offset)]));
                 mma_bf16(accumulators[token_mma][0], accumulators[token_mma][1],
                          accumulators[token_mma][2], accumulators[token_mma][3], a0, a1, a2, a3, b0,
@@ -145,11 +208,21 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
 
         if (group_index + 1 < kGroups) {
             __syncthreads();
-            const int next_k0 = (group_index + 1) * kGroupK;
-            stage_codes(next_k0);
-            stage_activation(next_k0);
-            cp_commit();
-            cp_wait<0>();
+            const int next_group = group_index + kStages;
+            if (next_group < kGroups) {
+                stage_codes(slot, next_group * kGroupK);
+                stage_activation(slot, next_group * kGroupK);
+                cp_commit();
+            }
+            if constexpr (DoubleBuffered) {
+                if (next_group < kGroups) {
+                    cp_wait<1>();
+                } else {
+                    cp_wait<0>();
+                }
+            } else {
+                cp_wait<0>();
+            }
             __syncthreads();
         }
     }
@@ -221,6 +294,36 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sm
             }
         }
     }
+}
+
+// Launches fp8_a16_small_t_mma_kernel on `stream` over Geometry::kOutputRows / 16 CTAs. Opt-in
+// dynamic storage sets the kernel's dynamic shared-memory limit once per instantiation; the call
+// makes no stream operation, so the first launch may occur during CUDA Graph capture. The
+// pointers and Output must satisfy the kernel's layout preconditions and remain valid until the
+// launch completes. Throws std::invalid_argument for a column count outside the tile, and the
+// CUDA error of a failed attribute or launch.
+template <class Geometry, int ActiveTokens, class Schedule, class Output, bool MaskedColumns,
+          bool DoubleBuffered = false>
+void launch_fp8_a16_small_t_mma(const __nv_bfloat16* x, const std::uint8_t* weight_codes,
+                                const __nv_bfloat16* row_scales, const Output& output, int columns,
+                                cudaStream_t stream) {
+    const bool valid_columns =
+        MaskedColumns ? columns >= 1 && columns <= ActiveTokens : columns == ActiveTokens;
+    if (!valid_columns) {
+        throw std::invalid_argument("fp8 A16 small-T MMA: column count outside the tile");
+    }
+    constexpr auto kKernel = fp8_a16_small_t_mma_kernel<Geometry, ActiveTokens, Schedule, Output,
+                                                        MaskedColumns, DoubleBuffered>;
+    constexpr std::size_t kDynamicBytes =
+        fp8_a16_small_t_mma_dynamic_shared_bytes<Schedule, DoubleBuffered>;
+    if constexpr (kDynamicBytes > 0) {
+        static const cudaError_t attribute = cudaFuncSetAttribute(
+            kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kDynamicBytes));
+        CUDA_CHECK(attribute);
+    }
+    kKernel<<<Geometry::kOutputRows / Schedule::kRowsPerCta, Schedule::kThreads, kDynamicBytes,
+              stream>>>(x, weight_codes, row_scales, output, columns);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail

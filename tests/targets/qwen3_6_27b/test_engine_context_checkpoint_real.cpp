@@ -93,6 +93,10 @@ engine_options(const char* artifact, std::uint32_t max_concurrency = 1,
                                             : ninfer::ProposalHead::Optimized;
     options.enable_vision             = vision;
     options.use_cuda_graph            = true;
+    if (spec != ninfer::SpeculativeBackend::None) {
+        options.context_checkpoint_marks.assign(ninfer::kStandardContextCheckpointMarks.begin(),
+                                                ninfer::kStandardContextCheckpointMarks.end());
+    }
     return options;
 }
 
@@ -278,8 +282,7 @@ int wait_committed_decode(ninfer::Engine& engine, std::uint64_t minimum, const c
 
 int verify_loaded(const ninfer::Engine& engine) {
     const ninfer::LoadSummary load = engine.load_summary();
-    const bool ok_target = (load.target == "qwen3_8_27b" || load.target == "qwen3_6_27b") &&
-                           (load.weights_id == "nvfp4" || load.weights_id == "groupwise-int");
+    const bool ok_target           = load.target == "qwen3_8_27b" && load.weights_id == "nvfp4";
     if (!ok_target || load.host_to_device_bytes == 0) {
         std::cerr << "Engine construction has an invalid load summary: target=" << load.target
                   << " weights=" << load.weights_id << '\n';

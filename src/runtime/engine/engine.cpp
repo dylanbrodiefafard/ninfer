@@ -1,14 +1,17 @@
 #include "ninfer/engine.h"
 
 #include "core/device.h"
+#include "core/startup_phase.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/types.h"
 #include "runtime/engine/concurrent_executor.h"
 #include "targets/qwen3_6/impl/frontend/encoded_history_cache.h"
 #include "targets/registry.h"
+#include "targets/startup_options.h"
 
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -36,6 +39,11 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.stop                     = std::move(options.stop);
     resolved.output                   = options.output;
     return resolved;
+}
+
+EngineOptions checked_startup_options(EngineOptions options) {
+    targets::validate_expert_helper_build(options.expert_helper_pci);
+    return options;
 }
 
 std::string context_capacity_error(std::uint32_t prompt_tokens, std::uint32_t max_context) {
@@ -144,34 +152,26 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 
 class Engine::Impl {
 public:
-    using Executor27 = runtime::ConcurrentExecutor<targets::Qwen3_6_27BInstance>;
-    using Executor35 = runtime::ConcurrentExecutor<targets::Qwen3_6_35BA3BInstance>;
-    using Executor =
-        std::variant<std::monostate, std::unique_ptr<Executor27>, std::unique_ptr<Executor35>>;
+    // One registered target's executor Instance and the executor that drives it.
+    template <class Instance>
+    struct TargetRuntime {
+        std::unique_ptr<Instance> instance;
+        std::unique_ptr<runtime::ConcurrentExecutor<Instance>> executor;
+    };
+
+    using ActiveRuntime = std::variant<TargetRuntime<targets::Qwen3_6_27BInstance>,
+                                       TargetRuntime<targets::Qwen3_8FlashNextInstance>>;
+    static_assert(std::variant_size_v<ActiveRuntime> == 2);
 
     explicit Impl(EngineOptions engine_options)
-        : options(std::move(engine_options)), device(options.device) {
-        auto constructed  = targets::construct_target(options, device);
-        active            = std::move(constructed.active);
-        load              = std::move(constructed.load);
-        sampling_defaults = constructed.sampling_defaults;
-        executor          = std::visit(
-            [&](auto& target_ptr) -> Executor {
-                using Instance =
-                    typename std::remove_reference_t<decltype(target_ptr)>::element_type;
-                if constexpr (std::is_same_v<Instance, targets::Qwen3_6_27BInstance>) {
-                    return std::make_unique<Executor27>(*target_ptr, options);
-                } else {
-                    return std::make_unique<Executor35>(*target_ptr, options);
-                }
-            },
-            active);
-    }
+        : options(checked_startup_options(std::move(engine_options))),
+          device(timed_startup_phase("device-init", [&] { return DeviceContext(options.device); })),
+          active(start(targets::construct_target(options, device))) {}
 
     ~Impl() noexcept {
         device.bind_to_current_thread_noexcept();
         // Destroying the executor joins its worker, so no CUDA work is issued after this point.
-        visit_loaded_executor([](auto& loaded) noexcept { loaded.reset(); });
+        for_each_runtime([](auto& target) noexcept { target.executor.reset(); });
         // The final drain only orders teardown of device resources owned by later members; a
         // destructor has no caller to report a sticky device error to, and every allocation is
         // released by its own RAII owner regardless.
@@ -181,25 +181,85 @@ public:
         } catch (const std::exception&) {}
     }
 
-    // Calls visitor with the active executor's owning pointer; does nothing before an executor
-    // is constructed. std::get_if keeps this path free of std::bad_variant_access.
-    template <class Visitor>
-    void visit_loaded_executor(Visitor&& visitor) noexcept {
-        if (auto* loaded27 = std::get_if<std::unique_ptr<Executor27>>(&executor)) {
-            std::forward<Visitor>(visitor)(*loaded27);
-        } else if (auto* loaded35 = std::get_if<std::unique_ptr<Executor35>>(&executor)) {
-            std::forward<Visitor>(visitor)(*loaded35);
-        }
+    Impl(const Impl&)            = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&)                 = delete;
+    Impl& operator=(Impl&&)      = delete;
+
+    // Calls fn(instance, executor) for the active target. Both targets share the Qwen3.6
+    // frontend types, so callers see one prompt and output vocabulary.
+    template <class Fn>
+    decltype(auto) visit(Fn&& fn) const {
+        return std::visit(
+            [&](const auto& target) -> decltype(auto) {
+                if (target.instance == nullptr || target.executor == nullptr) {
+                    throw std::logic_error("concurrent Engine executor is unavailable");
+                }
+                return fn(*target.instance, *target.executor);
+            },
+            active);
+    }
+
+    [[nodiscard]] const targets::qwen3_6::Frontend& frontend() const {
+        return visit([](const auto& instance, auto&) -> const targets::qwen3_6::Frontend& {
+            return instance.loaded->frontend;
+        });
+    }
+
+    [[nodiscard]] std::uint32_t capacity() const {
+        return visit([](const auto& instance, auto&) { return instance.capacity; });
+    }
+
+    // Applies fn to the active runtime without std::visit's bad_variant_access path: the
+    // variant is never valueless, because start() constructs it once and nothing assigns it.
+    template <class Fn>
+    void for_each_runtime(Fn&& fn) noexcept {
+        if (auto* target = std::get_if<0>(&active)) { fn(*target); }
+        if (auto* target = std::get_if<1>(&active)) { fn(*target); }
+    }
+
+    [[nodiscard]] bool available() const {
+        return std::visit(
+            [](const auto& target) {
+                return target.executor != nullptr && target.executor->available();
+            },
+            active);
     }
 
     EngineOptions options;
     DeviceContext device;
-    targets::ActiveTarget active;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
-    Executor executor;
+    ActiveRuntime active;
     mutable targets::qwen3_6::frontend_internal::EncodedHistoryCache host_encode_cache;
+
+private:
+    ActiveRuntime start(targets::ConstructedTarget constructed) {
+        load              = std::move(constructed.load);
+        sampling_defaults = constructed.sampling_defaults;
+        return std::visit(
+            [&](auto& instance) -> ActiveRuntime {
+                using Instance = typename std::decay_t<decltype(instance)>::element_type;
+                TargetRuntime<Instance> target{.instance = std::move(instance), .executor = {}};
+                target.executor = std::make_unique<runtime::ConcurrentExecutor<Instance>>(
+                    *target.instance, options);
+                return target;
+            },
+            constructed.active);
+    }
 };
+
+bool Engine::context_checkpoint_capture_available(bool allow_prefix_reuse) const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (!context_checkpoint_mode_available(allow_prefix_reuse,
+                                           impl_->options.speculative.backend)) {
+        return false;
+    }
+    return impl_->visit([](const auto& instance, auto&) {
+        using Package = typename std::remove_cvref_t<decltype(instance)>::Package;
+        return Package::supports_context_checkpoints;
+    });
+}
 
 Engine::Engine(EngineOptions options) {
     validate_speculative_backend(options.speculative.backend);
@@ -214,74 +274,49 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     const SamplingMode sampling_mode =
         input.options.enable_thinking ? SamplingMode::Thinking : SamplingMode::NonThinking;
-    return std::visit(
-        [&](const auto& target_ptr) -> PreparedPrompt {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            auto prepared = targets::qwen3_6::EncodedHistoryPrepare::prepare(
-                target_ptr->loaded->frontend, std::move(input), impl_->host_encode_cache);
-            PromptSummary info = prepared.summary();
-            if (info.prompt_tokens > target_ptr->capacity) {
-                throw RequestError(
-                    RequestErrorKind::ContextLengthExceeded,
-                    context_capacity_error(info.prompt_tokens, target_ptr->capacity));
-            }
-            const double seconds = prepared.prepare_seconds();
-            return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-                info, seconds, sampling_mode, std::move(prepared)));
-        },
-        impl_->active);
+    auto prepared = targets::qwen3_6::EncodedHistoryPrepare::prepare(
+        impl_->frontend(), std::move(input), impl_->host_encode_cache,
+        impl_->options.kv_ram_system_prompts != 0);
+    PromptSummary info           = prepared.summary();
+    const std::uint32_t capacity = impl_->capacity();
+    if (info.prompt_tokens > capacity) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           context_capacity_error(info.prompt_tokens, capacity));
+    }
+    const double seconds = prepared.prepare_seconds();
+    return PreparedPrompt(
+        std::make_unique<PreparedPrompt::Impl>(info, seconds, sampling_mode, std::move(prepared)));
 }
 
 PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
                                       bool allow_prefix_identity) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [&](const auto& target_ptr) -> PreparedPrompt {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            auto prepared      = target_ptr->loaded->frontend.prepare_tokens(std::move(token_ids),
-                                                                             allow_prefix_identity);
-            PromptSummary info = prepared.summary();
-            if (info.prompt_tokens > target_ptr->capacity) {
-                throw RequestError(
-                    RequestErrorKind::ContextLengthExceeded,
-                    context_capacity_error(info.prompt_tokens, target_ptr->capacity));
-            }
-            const double seconds = prepared.prepare_seconds();
-            return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-                info, seconds, SamplingMode::Thinking, std::move(prepared)));
-        },
-        impl_->active);
+    auto prepared = impl_->frontend().prepare_tokens(std::move(token_ids), allow_prefix_identity);
+    PromptSummary info           = prepared.summary();
+    const std::uint32_t capacity = impl_->capacity();
+    if (info.prompt_tokens > capacity) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           context_capacity_error(info.prompt_tokens, capacity));
+    }
+    const double seconds = prepared.prepare_seconds();
+    return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+        info, seconds, SamplingMode::Thinking, std::move(prepared)));
 }
 
 std::uint32_t Engine::count_tokens(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [&](const auto& target_ptr) {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return targets::qwen3_6::EncodedHistoryPrepare::count_tokens(
-                target_ptr->loaded->frontend, std::move(input), impl_->host_encode_cache);
-        },
-        impl_->active);
+    return targets::qwen3_6::EncodedHistoryPrepare::count_tokens(
+        impl_->frontend(), std::move(input), impl_->host_encode_cache);
 }
 
 PromptCapabilities Engine::prompt_capabilities() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [](const auto& target_ptr) {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.prompt_capabilities();
-        },
-        impl_->active);
+    return impl_->frontend().prompt_capabilities();
 }
 
 std::string Engine::token_bytes(TokenId token) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [token](const auto& target_ptr) {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return std::string(target_ptr->loaded->frontend.token_bytes(token));
-        },
-        impl_->active);
+    return std::string(impl_->frontend().token_bytes(token));
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {
@@ -326,10 +361,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                            "creates a retained context checkpoint.");
     }
     if (resolved_options.execution.capture_context_checkpoint &&
-        !context_checkpoint_capture_available(resolved_options.execution.allow_prefix_reuse,
-                                              impl_->options.speculative.backend)) {
+        !context_checkpoint_capture_available(resolved_options.execution.allow_prefix_reuse)) {
         throw std::invalid_argument(
-            "capture_context_checkpoint requires prefix reuse and a speculative backend");
+            "capture_context_checkpoint requires a supported target, prefix reuse and DFlash");
     }
     if (resolved_options.execution.requested_output_tokens == 0) {
         struct ImmediateSubmission {
@@ -351,20 +385,13 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             impl_, std::move(immediate), resolved_sampling));
     }
 
-    return std::visit(
-        [&](auto& executor) -> GenerationHandle {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                auto submission = executor->submit(
-                    std::move(prompt.impl_->value), prompt_summary, prepare_seconds,
-                    std::move(resolved_options), delivery, pending_deadline, std::move(host_input));
-                return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
-                    impl_, std::move(submission), resolved_sampling));
-            }
-        },
-        impl_->executor);
+    return impl_->visit([&](const auto&, auto& executor) {
+        auto submission = executor.submit(std::move(prompt.impl_->value), prompt_summary,
+                                          prepare_seconds, std::move(resolved_options), delivery,
+                                          pending_deadline, std::move(host_input));
+        return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
+            impl_, std::move(submission), resolved_sampling));
+    });
 }
 
 GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options, OutputSink* sink,
@@ -389,16 +416,9 @@ ScoreResult Engine::score(PreparedPrompt prompt, ScoreOptions options) {
     if (options.schedule == ScoreSchedule::Decode && prompt_summary.prompt_tokens < 3) {
         throw std::invalid_argument("decode score requires at least three prompt tokens");
     }
-    return std::visit(
-        [&](auto& executor) -> ScoreResult {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->score(std::move(prompt.impl_->value), options);
-            }
-        },
-        impl_->executor);
+    return impl_->visit([&](const auto&, auto& executor) {
+        return executor.score(std::move(prompt.impl_->value), options);
+    });
 }
 
 const EngineOptions& Engine::options() const {
@@ -413,35 +433,21 @@ LoadSummary Engine::load_summary() const {
 
 MemorySummary Engine::memory_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [](const auto& executor) -> MemorySummary {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->memory_summary();
-            }
-        },
-        impl_->executor);
+    return impl_->visit([](const auto&, auto& executor) { return executor.memory_summary(); });
 }
+
+bool Engine::available() const { return impl_ != nullptr && impl_->available(); }
 
 RuntimeStats Engine::runtime_stats() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [](const auto& executor) -> RuntimeStats {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->runtime_stats();
-            }
-        },
-        impl_->executor);
+    return impl_->visit([](const auto&, auto& executor) { return executor.runtime_stats(); });
 }
 
 void Engine::reset_memory_peaks() noexcept {
     if (impl_ == nullptr) { return; }
-    impl_->visit_loaded_executor([](auto& executor) noexcept { executor->reset_memory_peaks(); });
+    impl_->for_each_runtime([](auto& target) noexcept {
+        if (target.executor != nullptr) { target.executor->reset_memory_peaks(); }
+    });
 }
 
 } // namespace ninfer

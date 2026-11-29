@@ -23,13 +23,9 @@ namespace {
 constexpr std::int32_t kVocab             = 248320;
 constexpr std::int32_t kLastFrontendToken = 248076;
 constexpr std::int32_t kMaskToken         = 248077;
-constexpr std::int32_t kQ6D               = 5120;
-constexpr std::int32_t kW8VisionD         = 2048;
 constexpr std::int32_t kW8TextD           = 5120;
-constexpr std::int32_t kFp8D              = 5120;
 constexpr std::int32_t kDenseRows         = 2304;
 constexpr std::int32_t kDenseD            = 1152;
-constexpr std::int32_t kQ6Group           = 64;
 constexpr std::int32_t kW8Group           = 32;
 
 std::size_t align_up(std::size_t value, std::size_t alignment) {
@@ -129,7 +125,7 @@ int verify_input(const char* label, const GuardedDeviceBuffer& ids,
 }
 
 // There is no reduction in quantized embedding. Compare every finite BF16 output directly with
-// signed_code * exact_FP16_scale. One criterion covers Q6/W8, all shapes, T values, and routes.
+// signed_code * exact_FP16_scale. One criterion covers W8 at all T values and routes.
 // The complete matrix below measures 3.76381e-3 worst-case relative error.
 constexpr PointwiseCriterion kQuantizedOutputTolerance{
     /*absolute=*/0.0,
@@ -145,144 +141,6 @@ int verify_quantized(const char* label, const GuardedDeviceBuffer& output,
     }
     return verify_pointwise(label, actual, expected, kQuantizedOutputTolerance);
 }
-
-struct Q6Row {
-    std::int32_t id;
-    std::vector<std::uint8_t> low;
-    std::vector<std::uint8_t> high;
-    std::vector<std::uint8_t> scales;
-};
-
-class Q6Table {
-public:
-    Q6Table()
-        : groups_(kQ6D / kQ6Group),
-          low_plane_bytes_(static_cast<std::size_t>(kVocab) * groups_ * 32),
-          high_offset_(align_up(low_plane_bytes_, 256)),
-          high_plane_bytes_(static_cast<std::size_t>(kVocab) * groups_ * 16),
-          scale_offset_(high_offset_ + align_up(high_plane_bytes_, 256)),
-          payload_(scale_offset_ + static_cast<std::size_t>(kVocab) * groups_ * 2) {
-        for (const std::int32_t row : repeated_ids(8)) {
-            if (find(row) == nullptr) add_row(row);
-        }
-    }
-
-    Weight weight() {
-        auto* base = static_cast<std::uint8_t*>(payload_.data());
-        Weight result{};
-        result.qtype            = QType::Q6G64_F16S;
-        result.layout           = QuantLayout::RowSplit;
-        result.scale_dtype      = DType::FP16;
-        result.payload          = base;
-        result.payload_bytes    = payload_.bytes();
-        result.qdata            = base;
-        result.qhigh            = base + high_offset_;
-        result.scales           = base + scale_offset_;
-        result.high_plane_bytes = high_plane_bytes_;
-        result.group_size       = kQ6Group;
-        result.group            = kQ6Group;
-        result.ndim             = 2;
-        result.shape[0]         = kVocab;
-        result.shape[1]         = kQ6D;
-        result.padded_shape[0]  = kVocab;
-        result.padded_shape[1]  = kQ6D;
-        result.n                = kVocab;
-        result.k                = kQ6D;
-        return result;
-    }
-
-    std::vector<double> oracle(const std::vector<std::int32_t>& ids) const {
-        std::vector<double> result(static_cast<std::size_t>(kQ6D) * ids.size());
-        for (std::size_t t = 0; t < ids.size(); ++t) {
-            const Q6Row* row = find(ids[t]);
-            if (row == nullptr) throw std::out_of_range("Q6 oracle row was not materialized");
-            for (std::int32_t d = 0; d < kQ6D; ++d) {
-                const std::int32_t group = d / kQ6Group;
-                const std::int32_t lane  = d % kQ6Group;
-                const std::uint32_t low =
-                    (row->low[static_cast<std::size_t>(group) * 32 + lane / 2] >>
-                     ((lane & 1) * 4)) &
-                    0x0fu;
-                const std::int32_t bit = lane * 2;
-                const std::uint32_t high =
-                    (row->high[static_cast<std::size_t>(group) * 16 + bit / 8] >> (bit & 7)) &
-                    0x03u;
-                const std::uint32_t encoded = low | (high << 4);
-                const int code     = (encoded & 0x20u) != 0 ? static_cast<int>(encoded) - 64
-                                                            : static_cast<int>(encoded);
-                const double scale = static_cast<double>(
-                    f16_to_f32(load_u16_le(row->scales, static_cast<std::size_t>(group) * 2)));
-                result[t * static_cast<std::size_t>(kQ6D) + d] = static_cast<double>(code) * scale;
-            }
-        }
-        return result;
-    }
-
-    int verify_unchanged(const char* label) const {
-        int failures = payload_.verify_guards(label);
-        for (const Q6Row& row : rows_) {
-            std::vector<std::uint8_t> got(row.low.size());
-            payload_.copy_to_host(got.data(), got.size(),
-                                  static_cast<std::size_t>(row.id) * groups_ * 32);
-            failures += verify_exact(label, got, row.low);
-            got.resize(row.high.size());
-            payload_.copy_to_host(got.data(), got.size(),
-                                  high_offset_ + static_cast<std::size_t>(row.id) * groups_ * 16);
-            failures += verify_exact(label, got, row.high);
-            got.resize(row.scales.size());
-            payload_.copy_to_host(got.data(), got.size(),
-                                  scale_offset_ + static_cast<std::size_t>(row.id) * groups_ * 2);
-            failures += verify_exact(label, got, row.scales);
-        }
-        return failures;
-    }
-
-private:
-    const Q6Row* find(std::int32_t id) const {
-        const auto it = std::find_if(rows_.begin(), rows_.end(),
-                                     [id](const Q6Row& row) { return row.id == id; });
-        return it == rows_.end() ? nullptr : &*it;
-    }
-
-    void add_row(std::int32_t id) {
-        Q6Row row{id, std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 32),
-                  std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 16),
-                  std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 2)};
-        for (std::int32_t group = 0; group < groups_; ++group) {
-            const std::uint16_t scale =
-                f32_to_f16(0.0013f + 0.00037f * static_cast<float>((id + group * 3) % 11));
-            store_u16_le(row.scales, static_cast<std::size_t>(group) * 2, scale);
-            for (std::int32_t lane = 0; lane < kQ6Group; ++lane) {
-                int code = ((id % 61 + group * 17 + lane * 11) & 63) - 32;
-                if (lane == 0) code = -32;
-                if (lane == 1) code = 31;
-                if (lane == 2) code = 0;
-                const std::uint32_t encoded =
-                    static_cast<std::uint32_t>(static_cast<std::uint8_t>(code)) & 0x3fu;
-                auto& low = row.low[static_cast<std::size_t>(group) * 32 + lane / 2];
-                low |= static_cast<std::uint8_t>((encoded & 0x0fu) << ((lane & 1) * 4));
-                const std::int32_t bit = lane * 2;
-                row.high[static_cast<std::size_t>(group) * 16 + bit / 8] |=
-                    static_cast<std::uint8_t>(((encoded >> 4) & 0x03u) << (bit & 7));
-            }
-        }
-        payload_.copy_from_host(row.low.data(), row.low.size(),
-                                static_cast<std::size_t>(id) * groups_ * 32);
-        payload_.copy_from_host(row.high.data(), row.high.size(),
-                                high_offset_ + static_cast<std::size_t>(id) * groups_ * 16);
-        payload_.copy_from_host(row.scales.data(), row.scales.size(),
-                                scale_offset_ + static_cast<std::size_t>(id) * groups_ * 2);
-        rows_.push_back(std::move(row));
-    }
-
-    std::int32_t groups_;
-    std::size_t low_plane_bytes_;
-    std::size_t high_offset_;
-    std::size_t high_plane_bytes_;
-    std::size_t scale_offset_;
-    GuardedDeviceBuffer payload_;
-    std::vector<Q6Row> rows_;
-};
 
 struct W8Row {
     std::int32_t id;
@@ -413,8 +271,9 @@ struct Fp8Row {
 
 class Fp8Table {
 public:
-    Fp8Table()
-        : code_plane_bytes_(static_cast<std::size_t>(kVocab) * kFp8D),
+    // A [248320,d] table; the registered FP8 widths are 5120 and 2560.
+    explicit Fp8Table(std::int32_t d)
+        : d_(d), code_plane_bytes_(static_cast<std::size_t>(kVocab) * d),
           scale_offset_(align_up(code_plane_bytes_, 256)),
           payload_(scale_offset_ + static_cast<std::size_t>(kVocab) * 2) {
         for (const std::int32_t row : repeated_ids(8)) {
@@ -434,15 +293,15 @@ public:
         result.qhigh            = nullptr;
         result.scales           = base + scale_offset_;
         result.high_plane_bytes = 0;
-        result.group_size       = kFp8D;
-        result.group            = kFp8D;
+        result.group_size       = d_;
+        result.group            = d_;
         result.ndim             = 2;
         result.shape[0]         = kVocab;
-        result.shape[1]         = kFp8D;
+        result.shape[1]         = d_;
         result.padded_shape[0]  = kVocab;
-        result.padded_shape[1]  = kFp8D;
+        result.padded_shape[1]  = d_;
         result.n                = kVocab;
-        result.k                = kFp8D;
+        result.k                = d_;
         result.scale_ne[0]      = kVocab;
         result.scale_nb[0]      = 2;
         result.scale_nb[1]      = static_cast<std::int64_t>(kVocab) * 2;
@@ -452,13 +311,13 @@ public:
     }
 
     std::vector<double> oracle(const std::vector<std::int32_t>& ids) const {
-        std::vector<double> result(static_cast<std::size_t>(kFp8D) * ids.size());
+        std::vector<double> result(static_cast<std::size_t>(d_) * ids.size());
         for (std::size_t t = 0; t < ids.size(); ++t) {
             const Fp8Row* row = find(ids[t]);
             if (row == nullptr) throw std::out_of_range("FP8 oracle row was not materialized");
             const double scale = static_cast<double>(bf16_to_f32(row->scale));
-            for (std::int32_t d = 0; d < kFp8D; ++d) {
-                result[t * static_cast<std::size_t>(kFp8D) + d] =
+            for (std::int32_t d = 0; d < d_; ++d) {
+                result[t * static_cast<std::size_t>(d_) + d] =
                     decode_e4m3fn(row->codes[static_cast<std::size_t>(d)]) * scale;
             }
         }
@@ -469,7 +328,7 @@ public:
         int failures = payload_.verify_guards(label);
         for (const Fp8Row& row : rows_) {
             std::vector<std::uint8_t> got(row.codes.size());
-            payload_.copy_to_host(got.data(), got.size(), static_cast<std::size_t>(row.id) * kFp8D);
+            payload_.copy_to_host(got.data(), got.size(), static_cast<std::size_t>(row.id) * d_);
             failures += verify_exact(label, got, row.codes);
             std::uint8_t scale_bytes[2]{};
             payload_.copy_to_host(scale_bytes, sizeof(scale_bytes),
@@ -492,20 +351,20 @@ private:
     }
 
     void add_row(std::int32_t id) {
-        Fp8Row row{id, std::vector<std::uint8_t>(kFp8D),
+        Fp8Row row{id, std::vector<std::uint8_t>(d_),
                    id == 0    ? std::uint16_t{0}
                    : id == 1  ? std::uint16_t{1}
                    : id == 42 ? std::uint16_t{0x0080}
                    : id == kMaskToken
                        ? f32_to_bf16(1.15625f)
                        : f32_to_bf16(0.0017f + 0.00031f * static_cast<float>(id % 13))};
-        for (std::int32_t d = 0; d < kFp8D; ++d) {
+        for (std::int32_t d = 0; d < d_; ++d) {
             auto code = static_cast<std::uint8_t>(d + id * 37);
             if ((code & 0x7fu) == 0x7fu) --code;
             row.codes[d] = id == 0 ? 0 : code;
         }
         payload_.copy_from_host(row.codes.data(), row.codes.size(),
-                                static_cast<std::size_t>(id) * kFp8D);
+                                static_cast<std::size_t>(id) * d_);
         const std::uint8_t scale_bytes[]{static_cast<std::uint8_t>(row.scale),
                                          static_cast<std::uint8_t>(row.scale >> 8)};
         payload_.copy_from_host(scale_bytes, sizeof(scale_bytes),
@@ -513,6 +372,7 @@ private:
         rows_.push_back(std::move(row));
     }
 
+    std::int32_t d_;
     std::size_t code_plane_bytes_;
     std::size_t scale_offset_;
     GuardedDeviceBuffer payload_;
@@ -540,16 +400,17 @@ int run_quantized_case(const char* label, Table& table, const std::vector<std::i
     return failures;
 }
 
-int test_fp8() {
-    Fp8Table table;
+int test_fp8(std::int32_t d) {
+    Fp8Table table(d);
     DeviceContext device;
-    int failures = 0;
+    const std::string label = "FP8 embedding [248320," + std::to_string(d) + "]";
+    int failures            = 0;
     for (int tokens : {1, 2, 4, 6, 16, 48, 49, 128, 257, 1024}) {
         auto ids = repeated_ids(tokens);
         GuardedDeviceBuffer input_storage(ids.size() * sizeof(std::int32_t));
-        GuardedDeviceBuffer output(ids.size() * kFp8D * sizeof(std::uint16_t));
+        GuardedDeviceBuffer output(ids.size() * d * sizeof(std::uint16_t));
         Tensor input(input_storage.data(), DType::I32, {tokens});
-        Tensor result(output.data(), DType::BF16, {kFp8D, tokens});
+        Tensor result(output.data(), DType::BF16, {d, tokens});
         Weight weight = table.weight();
         input_storage.copy_from_host(ids.data(), input_storage.bytes());
         cuda_synchronize();
@@ -574,33 +435,21 @@ int test_fp8() {
             std::vector<std::uint16_t> expected(oracle.size());
             for (std::size_t i = 0; i < oracle.size(); ++i)
                 expected[i] = f32_to_bf16(static_cast<float>(oracle[i]));
-            failures += verify_exact("FP8 embedding rounded bits", actual, expected);
-            failures += output.verify_guards("FP8 embedding");
-            failures += verify_input("FP8 embedding", input_storage, ids);
+            failures += verify_exact((label + " rounded bits").c_str(), actual, expected);
+            failures += output.verify_guards(label.c_str());
+            failures += verify_input(label.c_str(), input_storage, ids);
         }
     }
-    return failures + table.verify_unchanged("FP8 embedding weights");
-}
-
-int test_q6() {
-    Q6Table table;
-    int failures = 0;
-    failures += run_quantized_case("embedding Q6 [248320,5120] T=1", table, repeated_ids(1), kQ6D);
-    failures += run_quantized_case("embedding Q6 [248320,5120] T=7", table, repeated_ids(7), kQ6D);
-    failures +=
-        run_quantized_case("embedding Q6 [248320,5120] T=128", table, repeated_ids(128), kQ6D);
-    return failures;
+    return failures + table.verify_unchanged((label + " weights").c_str());
 }
 
 int test_w8() {
     int failures = 0;
-    for (const std::int32_t d : {kW8VisionD, kW8TextD}) {
-        W8Table table(d);
-        for (const std::size_t t : {1u, 6u, 16u, 1024u}) {
-            const std::string label = "embedding W8 [248320," + std::to_string(d) +
-                                      "] T=" + std::to_string(static_cast<unsigned long long>(t));
-            failures += run_quantized_case(label.c_str(), table, repeated_ids(t), d);
-        }
+    W8Table table(kW8TextD);
+    for (const std::size_t t : {1u, 6u, 16u, 1024u}) {
+        const std::string label = "embedding W8 [248320," + std::to_string(kW8TextD) +
+                                  "] T=" + std::to_string(static_cast<unsigned long long>(t));
+        failures += run_quantized_case(label.c_str(), table, repeated_ids(t), kW8TextD);
     }
     return failures;
 }
@@ -668,8 +517,8 @@ int main() {
     int failures = 0;
     try {
         failures += test_dense();
-        failures += test_q6();
-        failures += test_fp8();
+        failures += test_fp8(5120);
+        failures += test_fp8(2560);
         failures += test_w8();
     } catch (const std::exception& error) {
         std::cerr << "embedding test exception: " << error.what() << '\n';

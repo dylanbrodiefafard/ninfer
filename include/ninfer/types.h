@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,15 +22,26 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-inline constexpr std::uint32_t kMaximumConcurrency      = 6;
+inline constexpr std::uint32_t kMaximumConcurrency      = 12;
 inline constexpr std::size_t kMaxContextCheckpointMarks = 16;
 
+// Prefill ladder selected by `--context-checkpoints on`. Each mark is a 4096-token chunk end,
+// so the advertised restore frontier (the committed chunk end at or past the mark) equals the
+// mark at the default prefill chunk rather than a raw named size such as 24000 or 150000.
+inline constexpr std::array<std::uint32_t, 6> kStandardContextCheckpointMarks = {
+    24576u, 36864u, 53248u, 77824u, 102400u, 151552u};
+
+// Parses `off` (no ladder), `on` (the standard ladder), or a strictly increasing comma list.
 [[nodiscard]] inline std::vector<std::uint32_t>
 parse_context_checkpoint_marks_flag(std::string_view raw,
                                     const char* flag = "--context-checkpoints") {
     if (raw == "off") { return {}; }
+    if (raw == "on") {
+        return {kStandardContextCheckpointMarks.begin(), kStandardContextCheckpointMarks.end()};
+    }
     if (raw.empty()) {
-        throw std::invalid_argument(std::string(flag) + " must be off or a comma-separated list");
+        throw std::invalid_argument(std::string(flag) +
+                                    " must be off, on, or a comma-separated list");
     }
     std::vector<std::uint32_t> marks;
     std::size_t begin = 0;
@@ -75,8 +87,9 @@ enum class KvDiskCompress : std::uint8_t {
 };
 
 // Automatic KV sizing leaves this much device memory free. The Engine allocates everything at
-// startup, so it only covers driver-side growth (lazy per-kernel local memory) and other GPU users.
-inline constexpr std::size_t kDefaultKvCapacityHeadroomBytes = 64ULL * 1024ULL * 1024ULL;
+// startup, so it only covers driver-side growth (lazy per-kernel local memory); a desktop or other
+// GPU users need a larger explicit headroom.
+inline constexpr std::size_t kDefaultKvCapacityHeadroomBytes = 32ULL * 1024ULL * 1024ULL;
 
 struct KvCapacityPolicy {
     KvCapacityMode mode                  = KvCapacityMode::Explicit;
@@ -117,8 +130,9 @@ inline void validate_speculative_backend(SpeculativeBackend backend) {
     throw std::invalid_argument("invalid speculative backend");
 }
 
-[[nodiscard]] constexpr bool
-context_checkpoint_capture_available(bool allow_prefix_reuse, SpeculativeBackend spec) noexcept {
+// Backend/reuse mode only; Engine also checks the registered target's capability.
+[[nodiscard]] constexpr bool context_checkpoint_mode_available(bool allow_prefix_reuse,
+                                                               SpeculativeBackend spec) noexcept {
     return allow_prefix_reuse && spec == SpeculativeBackend::DFlash;
 }
 
@@ -126,21 +140,131 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
-    // Packed/chain DFlash verify width. 0 selects the k-dependent default.
+    // 27B packed/chain verify width; 0 selects the k-dependent default. Flash-Next requires 0.
     std::uint32_t dflash_verify_width = 0;
-    // Startup-only: capture extra draft-K graphs and lock live K at argmax E[Y]/T(k,C,L).
+    // Startup-only: capture extra K arms and select live K from measured target-specific
+    // throughput.
     bool adaptive_draft = false;
     // DFlash2 draft temperature for p-less requests: drafts are drawn from the 16-candidate
     // path-select softmax at this temperature and verified against their true proposal q, which
     // keeps the target distribution exact. Unset, each chain round uses the temperature the online
     // proposal calibration predicts is best for the request's p-less temperature and the round's
-    // draft length. A value pins it for every round; <= 0 drafts greedily (argmax).
+    // draft length. A value pins it for every round; zero drafts greedily (argmax).
     std::optional<float> dflash_p_less_draft_temperature;
 };
 
+// A target may invoke the callback from a startup worker thread rather than the thread that
+// constructs the Engine, so a renderer must not assume it is the only stderr writer.
 struct LoadProgress {
     std::function<void(std::string_view phase, std::uint64_t done, std::uint64_t total)> callback;
 };
+
+// qwen3.8-flash-next: complete four-token blocks one QSA query selects beyond its tail.
+enum class QsaSelectBudget : std::uint8_t {
+    Blocks512,
+    Blocks1024,
+    Blocks2048,
+};
+
+// Parses the block count of `--qsa-select-budget`: 512, 1024 or 2048.
+[[nodiscard]] inline QsaSelectBudget parse_qsa_select_budget_flag(std::string_view raw) {
+    if (raw == "512") { return QsaSelectBudget::Blocks512; }
+    if (raw == "1024") { return QsaSelectBudget::Blocks1024; }
+    if (raw == "2048") { return QsaSelectBudget::Blocks2048; }
+    throw std::invalid_argument("--qsa-select-budget must be 512, 1024 or 2048");
+}
+
+// qwen3.8-flash-next: activation precision of the routed experts in prefill sub-chunks; decode and
+// verification rounds always use BF16 activations. A8 quantizes each expert input row to E4M3 with
+// an FP32 row scale on both cards (and halves the activation bytes sent to an expert helper); A16
+// keeps BF16 activations.
+enum class ExpertPrefillActivation : std::uint8_t {
+    A8,
+    A16,
+};
+
+// Parses `--expert-prefill-activation`: a8 or a16.
+[[nodiscard]] inline ExpertPrefillActivation
+parse_expert_prefill_activation_flag(std::string_view raw) {
+    if (raw == "a8") { return ExpertPrefillActivation::A8; }
+    if (raw == "a16") { return ExpertPrefillActivation::A16; }
+    throw std::invalid_argument("--expert-prefill-activation must be a8 or a16");
+}
+
+// qwen3.8-flash-next with an expert helper only: whether routed-expert records keep their startup
+// placement for the process lifetime (Static) or move between the RTX 5090, the helper and host
+// RAM while serving (Adaptive), and adaptive residency's startup parameters; an unset parameter
+// keeps the target's default (docs/cli.md).
+enum class ExpertResidency : std::uint8_t { Static, Adaptive };
+
+struct ExpertResidencyOptions {
+    ExpertResidency mode = ExpertResidency::Static;
+    std::optional<double> half_life_lookups;
+    std::optional<double> hysteresis;
+    std::optional<std::int32_t> gen5_starts;
+    std::optional<std::int32_t> x4_starts;
+    std::optional<bool> criticality_gate;
+
+    [[nodiscard]] bool tuned() const noexcept {
+        return half_life_lookups || hysteresis || gen5_starts || x4_starts || criticality_gate;
+    }
+};
+
+// Whether `flag` is one of the --expert-residency flags parse_expert_residency_flag applies.
+[[nodiscard]] inline bool is_expert_residency_flag(std::string_view flag) noexcept {
+    return flag == "--expert-residency" || flag == "--expert-residency-half-life" ||
+           flag == "--expert-residency-hysteresis" || flag == "--expert-residency-gen5-rate" ||
+           flag == "--expert-residency-x4-rate" || flag == "--expert-residency-gate";
+}
+
+// Applies one of the --expert-residency flags (--expert-residency static|adaptive,
+// --expert-residency-half-life LOOKUPS, --expert-residency-hysteresis RATIO,
+// --expert-residency-gen5-rate N, --expert-residency-x4-rate N, --expert-residency-gate on|off).
+// Callers select the flag with is_expert_residency_flag before taking its value, so any other
+// flag is a caller bug and throws std::logic_error; a malformed value throws
+// std::invalid_argument. The target checks the ranges.
+inline void parse_expert_residency_flag(ExpertResidencyOptions& options, std::string_view flag,
+                                        std::string_view raw) {
+    const auto number = [&](auto& out) {
+        using Value = std::remove_reference_t<decltype(out)>;
+        const std::string text(raw);
+        std::size_t used = 0;
+        try {
+            if constexpr (std::is_same_v<Value, double>) {
+                out = std::stod(text, &used);
+            } else {
+                out = static_cast<Value>(std::stoi(text, &used));
+            }
+        } catch (const std::exception&) { used = 0; }
+        if (used == 0 || used != text.size()) {
+            throw std::invalid_argument(std::string(flag) + " needs a number, got '" + text + "'");
+        }
+    };
+    if (flag == "--expert-residency") {
+        if (raw == "static") {
+            options.mode = ExpertResidency::Static;
+        } else if (raw == "adaptive") {
+            options.mode = ExpertResidency::Adaptive;
+        } else {
+            throw std::invalid_argument("--expert-residency must be static or adaptive");
+        }
+    } else if (flag == "--expert-residency-half-life") {
+        number(options.half_life_lookups.emplace());
+    } else if (flag == "--expert-residency-hysteresis") {
+        number(options.hysteresis.emplace());
+    } else if (flag == "--expert-residency-gen5-rate") {
+        number(options.gen5_starts.emplace());
+    } else if (flag == "--expert-residency-x4-rate") {
+        number(options.x4_starts.emplace());
+    } else if (flag == "--expert-residency-gate") {
+        if (raw != "on" && raw != "off") {
+            throw std::invalid_argument("--expert-residency-gate must be on or off");
+        }
+        options.criticality_gate = raw == "on";
+    } else {
+        throw std::logic_error(std::string(flag) + " is not an --expert-residency flag");
+    }
+}
 
 struct EngineOptions {
     std::filesystem::path artifact_path;
@@ -160,16 +284,27 @@ struct EngineOptions {
     std::uint32_t mixed_forward            = 4096;
     std::uint32_t mixed_forward_rounds     = 12;
     std::uint32_t mixed_forward_min_tokens = 4096;
-    std::size_t kv_ram_capacity_bytes      = 0;
-    std::size_t kv_disk_capacity_bytes     = 0;
+    // Flash-Next retained-idle eviction to RAM, in seconds. Unset selects 30 with RAM enabled,
+    // otherwise 0. Explicit nonzero values require Flash-Next and the RAM tier; 0 disables it.
+    std::optional<std::uint32_t> kv_idle_timeout;
+    // Flash-Next idle expiry stops once the KV extents the expert cache can hold cover its flex
+    // demand plus this headroom in tokens, rounded up to whole extents. Unset selects 200000; 0
+    // evicts only to cover the demand.
+    // An explicit value requires Flash-Next and an enabled idle timeout.
+    std::optional<std::uint32_t> kv_idle_headroom;
+    std::size_t kv_ram_capacity_bytes = 0;
+    // Retained system prefixes share the RAM budget; zero disables capture.
+    std::uint32_t kv_ram_system_prompts = 0;
+    std::size_t kv_disk_capacity_bytes  = 0;
     std::filesystem::path kv_disk_location;
     KvDiskCompress kv_disk_compress = KvDiskCompress::Off;
     // Filled from the loaded artifact at Engine construction for the KV-disk fingerprint.
     std::string model_id;
     std::string weights_id;
     std::string artifact_tensor_identity;
-    // nullopt = default prefill ladder; empty = disable automatic ladder (`off`).
-    std::optional<std::vector<std::uint32_t>> context_checkpoint_marks;
+    // Automatic prefill-ladder marks; empty (the default) disables the ladder. Turn-rollback
+    // and per-request pinned checkpoints do not depend on it.
+    std::vector<std::uint32_t> context_checkpoint_marks;
     KvCacheStorage kv_cache = KvCacheStorage::Nvfp4;
     // Sage3-style FP4-PV compute recipe (SageAttention3): only issuable with KvCacheStorage::Nvfp4.
     bool sage_attn = false;
@@ -184,6 +319,28 @@ struct EngineOptions {
     SpeculativeOptions speculative;
     bool enable_vision  = false;
     bool use_cuda_graph = true;
+    // qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file. Other
+    // targets reject a non-empty path.
+    std::filesystem::path ngram_table_path;
+    // qwen3.8-flash-next only: bytes of host RAM (records plus index) for a scale-ranked subset of
+    // the n-gram table's rows, loaded at startup; 0 keeps every row on the SSD. Other targets
+    // reject a nonzero value.
+    std::uint64_t ngram_ram_capacity_bytes = 0;
+    // Flash-Next only: stem for a private timestamped per-start directory of cumulative
+    // routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A snapshot
+    // is added at startup, at settled five-minute boundaries and at clean shutdown.
+    std::filesystem::path expert_route_profile_path;
+    // Flash-Next DFlash2 only. Numeric lane-round and request statistics, appended as JSONL.
+    std::filesystem::path speculation_log_path;
+    // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
+    // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
+    std::optional<std::string> expert_helper_pci;
+    // Flash-Next with expert_helper_pci only: static or adaptive expert residency.
+    ExpertResidencyOptions expert_residency;
+    // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.
+    std::optional<QsaSelectBudget> qsa_select_budget;
+    // qwen3.8-flash-next only; unset uses the Program default. Other targets reject a value.
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
     bool generation_recovery = true;
@@ -219,6 +376,13 @@ inline void validate_sparse_attn_flags(KvCacheStorage kv_cache, bool sage_attn, 
     }
     if ((keep_frac < 1.0f || xattn_tau < 1.0f) && kv_cache != KvCacheStorage::Nvfp4) {
         throw std::invalid_argument("--keep-frac / --xattn-tau require --kv-dtype nvfp4");
+    }
+}
+
+inline void validate_kv_system_prompt_options(std::size_t ram_capacity_bytes,
+                                              std::uint32_t system_prompts) {
+    if (system_prompts != 0 && ram_capacity_bytes == 0) {
+        throw std::invalid_argument("--kv-ram-system-prompts requires --kv-ram-capacity");
     }
 }
 
@@ -329,6 +493,8 @@ struct OutputOptions {
     // Set to report a TokenLogprob for every token published to a channel, each carrying this many
     // ranked alternatives, in [0, kMaximumTopLogprobs]. Unset reports none.
     std::optional<std::uint32_t> top_logprobs;
+    // Newly generated reasoning-body IDs across all attempts; absent means unlimited.
+    std::optional<std::uint32_t> thinking_token_budget;
 };
 
 struct RequestOptions {
@@ -520,11 +686,12 @@ struct OutputDelta {
     OutputChannel channel = OutputChannel::Content;
     std::string text;
     // With OutputOptions::top_logprobs: the tokens committed to this channel by the round that
-    // produced the delta. Records are token-aligned rather than text-aligned: text held back for a
-    // stop-string or UTF-8 boundary arrives in a later delta, so text may be empty here, and a
-    // token trimmed by a stop string still has its record. Tokens that publish to no channel
-    // (reasoning markers, tool-call markup, stop tokens whose text is not published) have no
-    // record; raw output publishes stop-token text, so those tokens have content records.
+    // produced the delta. A publication gate may withhold records with their text and release
+    // them unchanged in a later delta. Records are token-aligned rather than text-aligned: text
+    // held back for a stop-string or UTF-8 boundary arrives in a later delta, so text may be empty
+    // here, and a token trimmed by a stop string still has its record. Tokens that publish to no
+    // channel (reasoning markers, tool-call markup, stop tokens whose text is not published) have
+    // no record; raw output publishes stop-token text, so those tokens have content records.
     std::vector<TokenLogprob> logprobs;
 };
 
@@ -538,6 +705,7 @@ enum class RecoveryEventKind : std::uint8_t {
     RetryTriggered,
     RetryStarted,
     RetryPrefillComplete,
+    ReplayDiscarded,
     Finished,
     Exhausted,
 };
@@ -551,8 +719,13 @@ struct RecoveryEvent {
     std::uint32_t cycle_exclusions           = 0;
     std::uint32_t discarded_tool_calls       = 0;
     std::uint32_t discarded_reasoning_tokens = 0;
+    std::uint32_t framing_repairs            = 0;
+    std::uint32_t discarded_content_tokens   = 0;
     std::size_t generated_tokens             = 0;
     std::uint32_t remaining_tokens           = 0;
+    // Present on RetryStarted: the actual complete profile for that attempt.
+    std::optional<ResolvedSamplingParameters> sampling;
+    std::optional<bool> enable_thinking;
 };
 
 class OutputSink {
@@ -643,6 +816,24 @@ struct GenerationRecoveryStats {
     // True exclusion count for the request. RecoveryEvent CycleExclusion lines are
     // powers-of-two samples and are not this total.
     std::uint32_t cycle_exclusions = 0;
+    // Corroborated reasoning replay omitted from answer publication; tokens remain in usage/KV.
+    std::uint32_t framing_repairs          = 0;
+    std::uint32_t discarded_content_tokens = 0;
+};
+
+struct ReasoningLimitForcedToken {
+    std::uint32_t generated_token_index = 0;
+    TokenId token                       = 0;
+    std::optional<float> target_logprob{};
+};
+
+struct ReasoningLimitStats {
+    std::uint32_t budget_tokens = 0;
+    std::uint32_t used_tokens   = 0;
+    std::uint32_t forced_closes = 0;
+    std::uint32_t retries       = 0;
+    bool limit_reached          = false;
+    std::vector<ReasoningLimitForcedToken> forced_tokens{};
 };
 
 class RequestError final : public std::invalid_argument {
@@ -655,7 +846,14 @@ public:
 
     [[nodiscard]] const GenerationRecoveryStats& recovery() const noexcept { return recovery_; }
 
+    [[nodiscard]] const ReasoningLimitStats& reasoning_limit() const noexcept {
+        return reasoning_limit_;
+    }
+
+    void set_reasoning_limit(ReasoningLimitStats stats) { reasoning_limit_ = std::move(stats); }
+
 private:
+    ReasoningLimitStats reasoning_limit_;
     RequestErrorKind kind_;
     GenerationRecoveryStats recovery_;
 };
@@ -674,11 +872,14 @@ struct GenerationResult {
     // Diagnostic names only when tools were not declared; never executable.
     std::vector<std::string> undeclared_tool_call_names;
     GenerationRecoveryStats recovery;
-    std::uint32_t reasoning_tokens        = 0;
-    FinishReason finish_reason            = FinishReason::None;
-    std::uint32_t reused_prompt_tokens    = 0;
-    PrefixReusePath prefix_reuse_path     = PrefixReusePath::FullReset;
-    PrefixReuseSource prefix_reuse_source = PrefixReuseSource::None;
+    ReasoningLimitStats reasoning_limit;
+    std::uint32_t reasoning_tokens     = 0;
+    FinishReason finish_reason         = FinishReason::None;
+    std::uint32_t reused_prompt_tokens = 0;
+    // Tokens restored from a retained system-prefix RAM entry.
+    std::uint32_t system_prompt_cache_hit_tokens = 0;
+    PrefixReusePath prefix_reuse_path            = PrefixReusePath::FullReset;
+    PrefixReuseSource prefix_reuse_source        = PrefixReuseSource::None;
     // Absolute staged-checkpoint head frontiers this request restored or wrote;
     // 0 if none. restored is the matching ladder or turn-rollback F (the same
     // length as reused_prompt_tokens on those paths). captured is the advertised
@@ -707,6 +908,19 @@ struct ArenaMemorySummary {
     std::size_t peak_used_bytes = 0;
 };
 
+// Separate helper-device accounting; never added to primary CUDA free memory or KV capacity.
+// cuda_device_bytes is already included in workspace; mailbox_host_bytes is additional pinned RAM.
+struct ExpertHelperMemorySummary {
+    std::size_t free_at_start_bytes    = 0;
+    std::size_t reserve_bytes          = 0;
+    std::size_t record_bytes           = 0;
+    std::size_t nonrecord_device_bytes = 0;
+    std::size_t cuda_device_bytes      = 0;
+    std::size_t mailbox_host_bytes     = 0;
+    // NVFP4, F3G32, respectively.
+    std::array<std::int32_t, 2> record_counts{};
+};
+
 struct MemorySummary {
     int device                                = 0;
     std::uint32_t max_context                 = 0;
@@ -730,6 +944,19 @@ struct MemorySummary {
     std::size_t cuda_graph_allowance_bytes        = 0;
     std::size_t cuda_graph_observed_bytes         = 0;
     std::size_t kv_payload_bytes                  = 0;
+    // Device expert cache of a target with host-resident routed experts (0 otherwise): the
+    // bytes of its own slot allocations, and the capacity of its slots over KV-pool pages, which
+    // it holds only while no request reserves them (the KV pool takes them back on demand). The
+    // second lies inside kv_payload_bytes and is an upper bound, not the current holding.
+    std::size_t expert_cache_bytes      = 0;
+    std::size_t expert_cache_flex_bytes = 0;
+    // Flash-Next flex region of the KV pool and the cache's static demand for it, in extents
+    // (0 otherwise): the extents the pool can lend, and those that hold the admittable F3
+    // records beyond the fixed slots, bounded by the region.
+    std::uint32_t expert_flex_region_extents = 0;
+    std::uint32_t expert_flex_demand_extents = 0;
+    // Absent when the helper is disabled, in either build configuration.
+    std::optional<ExpertHelperMemorySummary> expert_helper;
     // Pinned host memory for checkpoint images (per-lane rewrite images plus the
     // context-checkpoint head pool), allocated and prefaulted at startup, separate from
     // kv_ram_capacity_bytes.
@@ -803,25 +1030,41 @@ struct RuntimeStats {
     // Decode batch executions and the sum of their batch sizes.
     std::uint64_t decode_rounds     = 0;
     std::uint64_t decode_row_rounds = 0;
+    // Widest decode batch execution: its resolved rows times its per-row token stride
+    // (BatchedGeneratedRound::row_stride). Flash-Next reports the round's verification width (1
+    // for plain decode), so this is the most packed columns one round evaluated; the 27B target
+    // reports its storage verify width instead. A mixed round's prefill owner is not counted.
+    std::uint32_t widest_decode_round_tokens = 0;
     // Decode rounds that also evaluate a prefill owner in the target forward.
-    std::uint64_t mixed_decode_rounds   = 0;
-    std::uint32_t running_requests      = 0;
-    std::uint32_t prefilling_requests   = 0;
-    std::uint32_t decode_ready_requests = 0;
-    std::uint32_t waiting_requests      = 0;
-    std::uint64_t kv_ram_captures       = 0;
-    std::uint64_t kv_ram_restores       = 0;
-    std::uint64_t kv_ram_evictions      = 0;
-    std::uint64_t kv_ram_drops          = 0;
-    double kv_ram_save_seconds          = 0;
-    double kv_ram_load_seconds          = 0;
-    std::size_t kv_ram_capacity_bytes   = 0;
-    std::size_t kv_ram_used_bytes       = 0;
-    std::size_t kv_ram_entry_count      = 0;
-    std::uint64_t kv_disk_captures      = 0;
-    std::uint64_t kv_disk_restores      = 0;
-    std::uint64_t kv_disk_evictions     = 0;
-    std::uint64_t kv_disk_drops         = 0;
+    std::uint64_t mixed_decode_rounds            = 0;
+    std::uint32_t running_requests               = 0;
+    std::uint32_t prefilling_requests            = 0;
+    std::uint32_t decode_ready_requests          = 0;
+    std::uint32_t waiting_requests               = 0;
+    std::uint32_t kv_execution_window_tokens     = 0;
+    std::uint32_t kv_growth_blocked_requests     = 0;
+    std::uint32_t kv_suspended_requests          = 0;
+    std::uint64_t kv_window_extensions           = 0;
+    std::uint64_t kv_live_suspensions            = 0;
+    std::uint64_t kv_live_resumes                = 0;
+    std::uint32_t kv_ram_system_prompt_limit     = 0;
+    std::size_t kv_ram_system_prompt_entries     = 0;
+    std::size_t kv_ram_system_prompt_used_bytes  = 0;
+    std::uint64_t kv_ram_system_prompt_restores  = 0;
+    std::uint64_t kv_ram_system_prompt_evictions = 0;
+    std::uint64_t kv_ram_captures                = 0;
+    std::uint64_t kv_ram_restores                = 0;
+    std::uint64_t kv_ram_evictions               = 0;
+    std::uint64_t kv_ram_drops                   = 0;
+    double kv_ram_save_seconds                   = 0;
+    double kv_ram_load_seconds                   = 0;
+    std::size_t kv_ram_capacity_bytes            = 0;
+    std::size_t kv_ram_used_bytes                = 0;
+    std::size_t kv_ram_entry_count               = 0;
+    std::uint64_t kv_disk_captures               = 0;
+    std::uint64_t kv_disk_restores               = 0;
+    std::uint64_t kv_disk_evictions              = 0;
+    std::uint64_t kv_disk_drops                  = 0;
     std::array<std::uint64_t, kKvDiskDropReasonCount> kv_disk_drop_reasons{};
     double kv_disk_save_seconds        = 0;
     double kv_disk_load_seconds        = 0;

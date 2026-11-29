@@ -24,7 +24,7 @@
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 #include "targets/qwen3_6/impl/runtime/schedule.h"
 #include "targets/qwen3_6/impl/runtime/text_context.h"
-#include "targets/qwen3_6/impl/runtime/token_masks.h"
+#include "targets/qwen3_6/impl/frontend/token_masks.h"
 #include "targets/qwen3_6/impl/runtime/vision_context.h"
 #include "targets/qwen3_6/impl/runtime/vision_prefill.h"
 
@@ -36,6 +36,7 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include <unordered_map>
 
 namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS {
 
@@ -107,17 +108,19 @@ struct RequestPlanImpl<NINFER_QWEN36_VARIANT> {
         NINFER_QWEN36_RUNTIME_NS::RewriteCheckpointAction::Drop;
     std::optional<qwen3_6::RewriteCheckpointSpec> rewrite_checkpoint_capture;
     ops::SamplingConfig sampling;
-    std::uint32_t text_kv_page_entitlement    = 0;
-    std::uint32_t backend_kv_page_entitlement = 0;
-    PrefixReuseSource reuse_source            = PrefixReuseSource::None;
-    std::uint64_t ram_entry_id                = 0;
-    std::uint64_t disk_entry_id               = 0;
+    std::uint32_t text_kv_page_entitlement       = 0;
+    std::uint32_t backend_kv_page_entitlement    = 0;
+    PrefixReuseSource reuse_source               = PrefixReuseSource::None;
+    std::uint64_t ram_entry_id                   = 0;
+    std::uint32_t system_prompt_cache_hit_tokens = 0;
+    std::uint64_t disk_entry_id                  = 0;
     PrefixHash128 disk_hash_f{};
     std::uint32_t disk_execution_frontier      = 0;
     std::uint64_t disk_committed_generation    = 0;
     runtime::CacheReadIntent cache_read_intent = runtime::CacheReadIntent::Consume;
     bool capture_context_checkpoints           = false;
     bool capture_context_checkpoint            = false;
+    bool capture_system_prompt                 = false;
     bool token_logprobs                        = false;
     std::shared_ptr<const std::vector<PrefixHash128>> prompt_hashes;
 };
@@ -280,17 +283,19 @@ struct RequestControl {
         std::unique_ptr<schedule::VisionPrefillSession> vision;
         runtime::TransientRegion transient;
         std::optional<RewriteCheckpointSpec> rewrite_checkpoint_capture;
-        std::uint32_t base               = 0;
-        std::uint32_t cursor             = 0;
-        std::uint32_t prompt_tokens      = 0;
-        std::uint32_t initial_mtp_extent = 0;
-        double elapsed_seconds           = 0.0;
-        bool host_input_consumed_pending = false;
-        bool prepare_mtp                 = false;
-        ReusePath reuse                  = ReusePath::FullReset;
-        PrefixReuseSource reuse_source   = PrefixReuseSource::None;
-        MtpBridgeMode mtp_bridge         = MtpBridgeMode::None;
-        bool capture_context_checkpoints = false;
+        std::optional<std::uint32_t> system_prompt_capture;
+        std::uint32_t base                           = 0;
+        std::uint32_t cursor                         = 0;
+        std::uint32_t prompt_tokens                  = 0;
+        std::uint32_t initial_mtp_extent             = 0;
+        double elapsed_seconds                       = 0.0;
+        bool host_input_consumed_pending             = false;
+        bool prepare_mtp                             = false;
+        ReusePath reuse                              = ReusePath::FullReset;
+        PrefixReuseSource reuse_source               = PrefixReuseSource::None;
+        std::uint32_t system_prompt_cache_hit_tokens = 0;
+        MtpBridgeMode mtp_bridge                     = MtpBridgeMode::None;
+        bool capture_context_checkpoints             = false;
         // Per-chunk prefill step records (tokens processed, wall seconds) for the
         // tail-window throughput metric. One entry per advance_prefill call; the
         // finalizing call includes its sampling/bridge time.
@@ -302,8 +307,10 @@ struct RequestControl {
     qwen3_6::AdaptiveDraftState adaptive;
     bool typical_cycle_reasoning = false;
     // The occupying request reports token logprobs: its rounds set the frame's row flag.
-    bool token_logprobs         = false;
-    std::uint32_t prompt_tokens = 0;
+    bool token_logprobs                   = false;
+    std::uint32_t prompt_tokens           = 0;
+    std::uint32_t effective_output_tokens = 0;
+    std::uint32_t window_output_tokens    = 0;
 };
 
 class ProgramImplCore {
@@ -330,6 +337,26 @@ public:
     can_admit_lane_after_releasing(std::uint32_t lane, const RequestPlan& plan,
                                    std::span<const std::uint32_t> release_lanes) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+    [[nodiscard]] bool chunked_execution_enabled() const noexcept;
+    [[nodiscard]] runtime::AdmissionResources
+    completion_resources(const RequestBasePlan& base, std::uint32_t prompt_token_bound) const;
+    [[nodiscard]] bool shrink_window(std::uint32_t lane, const runtime::ExecutionWindow& window);
+    [[nodiscard]] runtime::ExecutionWindow plan_window(std::uint32_t lane,
+                                                       std::uint32_t output_tokens) const;
+    [[nodiscard]] runtime::ExecutionWindow plan_suspended_window(std::uint64_t owner,
+                                                                 std::uint32_t output_tokens) const;
+    [[nodiscard]] bool grant_window(std::uint32_t lane, const runtime::ExecutionWindow& window);
+    [[nodiscard]] bool reserve_suspension_credit(std::uint64_t owner, std::size_t bytes);
+    void release_suspension_credit(std::uint64_t owner);
+    [[nodiscard]] bool start_suspend(std::uint32_t lane, std::uint64_t owner);
+    [[nodiscard]] bool suspension_ready(std::uint64_t owner) const;
+    void finish_suspend(std::uint32_t lane, std::uint64_t owner);
+    [[nodiscard]] bool start_resume(std::uint32_t lane, std::uint64_t owner,
+                                    const runtime::ExecutionWindow& window);
+    [[nodiscard]] bool resume_ready(std::uint64_t owner) const;
+    void finish_resume(std::uint32_t lane, std::uint64_t owner);
+    void discard_suspended(std::uint64_t owner);
+
     [[nodiscard]] runtime::PrefillStepResult
     start_prefill_lane(std::uint32_t lane, PreparedPromptData&& prompt, RequestPlan&& plan,
                        runtime::TransientRegion transient, runtime::PrefillPace pace,
@@ -364,7 +391,7 @@ public:
     // ingress), so masked accept configs match the drafted rows.
     void bind_tool_mask_batch(std::span<const std::uint32_t> lanes,
                               std::span<const ops::SamplingConfig> configs);
-    [[nodiscard]] bool any_token_grammar(std::span<const std::uint32_t> lanes) const;
+    [[nodiscard]] bool any_token_masks(std::span<const std::uint32_t> lanes) const;
     [[nodiscard]] bool any_token_logprobs(std::span<const std::uint32_t> lanes) const;
     void resolve_prefill_lane(std::uint32_t lane, bool terminal);
     void resolve_pending_batch(std::span<const std::uint32_t> lanes,
@@ -486,8 +513,7 @@ public:
 
     [[nodiscard]] bool calibrates_p_less_drafts() const {
         return !p_less_draft_temperature.has_value() &&
-               speculative_backend == SpeculativeBackend::DFlash &&
-               DFlashConfig::kind == qwen3_6::DFlashKind::DFlash2;
+               speculative_backend == SpeculativeBackend::DFlash;
     }
 
     // Engine-global adaptive DFlash hop hazards, learned from exploration rounds.
@@ -517,6 +543,7 @@ public:
     const bool use_cuda_graph;
     const std::size_t kv_payload_bytes;
     const std::size_t kv_ram_capacity_bytes;
+    const std::uint32_t kv_ram_system_prompts;
     const std::size_t kv_disk_capacity_bytes;
     const std::size_t graph_allowance_bytes;
     std::size_t graph_observed_bytes = 0;
@@ -586,6 +613,29 @@ public:
     std::uint64_t pending_disk_restore_ticket_ = 0;
 
 private:
+    struct SuspendedRequest {
+        SequenceState sequence;
+        RequestControl request;
+        std::uint64_t entry_id              = 0;
+        std::size_t sampling_counts_offset  = 0;
+        bool sampling_counts_present        = false;
+        std::size_t pending_features_offset = 0;
+        std::size_t checkpoint_count        = 0;
+        // Image page floors remain available to admission without decoding host descriptors.
+        std::uint32_t text_pages                                = 0;
+        std::uint32_t backend_pages                             = 0;
+        std::uint32_t lane                                      = 0;
+        enum class Phase { Capturing, Parked, Restoring } phase = Phase::Capturing;
+    };
+
+    std::unordered_map<std::uint64_t, SuspendedRequest> suspended_requests_;
+    [[nodiscard]] runtime::ExecutionWindow
+    execution_window(std::uint32_t prompt_tokens, std::uint32_t output_tokens,
+                     std::size_t identity_extra_bytes, std::size_t checkpoint_count,
+                     runtime::AdmissionResources minimum = {}) const;
+    [[nodiscard]] bool select_imported_checkpoint(std::uint32_t frontier,
+                                                  qwen3_6::detail::ContextCheckpointKind kind,
+                                                  std::span<std::uint8_t> selected) const;
     friend struct VerificationQualification;
     void clear_lane(SequenceState& sequence, RequestControl& request) noexcept;
     void retain_committed_sequence(SequenceState& sequence, RequestControl& request);
@@ -667,7 +717,6 @@ private:
         std::uint32_t mtp_kv_valid            = 0;
         std::uint32_t dflash_context_frontier = 0;
         bool tail_hidden_valid                = false;
-        bool backend_image_present            = false;
         std::vector<ContextCheckpointIndex> context_checkpoints;
     };
 
@@ -675,6 +724,7 @@ private:
                               const PreparedPromptData& prompt, const RequestBasePlanImpl& base);
     void finish_request_plan(RequestPlanImpl& plan, const ResidentStateView* view,
                              const PreparedPromptData& prompt, const RequestBasePlanImpl& base);
+    void capture_system_prompt(SequenceState& sequence, RequestControl::Prefill& staged);
     [[nodiscard]] bool capture_cuts_at_rewrite(const SequenceState& sequence) const noexcept;
     [[nodiscard]] qwen3_6::detail::RamCaptureSource
     ram_capture_source(SequenceState& sequence,
@@ -718,7 +768,8 @@ private:
     void clear_context_checkpoints(SequenceState& sequence) noexcept;
     void install_ram_context_checkpoints(SequenceState& sequence,
                                          const qwen3_6::detail::RamRestoredHost& host,
-                                         std::uint64_t entry_id, std::uint32_t reuse_base);
+                                         std::uint64_t entry_id, std::uint32_t reuse_base,
+                                         bool live_restore = false);
     void recycle_pending_disk_checkpoint_heads() noexcept;
     [[nodiscard]] bool staging_holds(std::uint32_t lane, qwen3_6::detail::PrefixHash128 hash,
                                      std::uint32_t frontier) const noexcept;

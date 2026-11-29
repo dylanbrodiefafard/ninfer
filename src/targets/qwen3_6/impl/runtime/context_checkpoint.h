@@ -5,7 +5,6 @@
 #include <ninfer/types.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -63,11 +62,8 @@ context_checkpoint_image_pool_capacity(std::uint32_t max_concurrency,
            best(best, max_concurrency, reachable, kv_capacity);
 }
 
-// Prefill chunk-end thresholds. Advertised restore frontier is the committed chunk end
-// at or past the mark, never the raw named size (24000, 36000, 150000, ...).
-inline constexpr std::array<std::uint32_t, 6> kPrefillContextMarks = {24576u, 36864u,  53248u,
-                                                                      77824u, 102400u, 151552u};
-
+// Prefill chunk-end thresholds come from EngineOptions::context_checkpoint_marks. The advertised
+// restore frontier is the committed chunk end at or past the mark, never the raw mark.
 [[nodiscard]] constexpr std::optional<std::uint32_t>
 next_prefill_context_mark(std::uint32_t frontier, std::span<const std::uint32_t> marks) noexcept {
     for (const std::uint32_t mark : marks) {
@@ -76,26 +72,13 @@ next_prefill_context_mark(std::uint32_t frontier, std::span<const std::uint32_t>
     return std::nullopt;
 }
 
-[[nodiscard]] constexpr std::optional<std::uint32_t>
-next_prefill_context_mark(std::uint32_t frontier) noexcept {
-    return next_prefill_context_mark(frontier, kPrefillContextMarks);
-}
-
 [[nodiscard]] constexpr std::uint32_t
 first_prefill_context_mark(std::span<const std::uint32_t> marks) noexcept {
     return marks.empty() ? 0 : marks.front();
 }
 
-[[nodiscard]] inline std::vector<std::uint32_t>
-resolved_prefill_context_marks(const std::optional<std::vector<std::uint32_t>>& configured) {
-    if (!configured) { return {kPrefillContextMarks.begin(), kPrefillContextMarks.end()}; }
-    return *configured;
-}
-
-inline void validate_configured_context_checkpoint_marks(
-    const std::optional<std::vector<std::uint32_t>>& configured, ninfer::SpeculativeBackend spec) {
-    if (!configured) { return; }
-    const std::vector<std::uint32_t>& marks = *configured;
+inline void validate_configured_context_checkpoint_marks(std::span<const std::uint32_t> marks,
+                                                         ninfer::SpeculativeBackend spec) {
     if (marks.size() > ninfer::kMaxContextCheckpointMarks) {
         throw std::invalid_argument("context-checkpoint mark table accepts at most 16 marks");
     }
@@ -109,7 +92,7 @@ inline void validate_configured_context_checkpoint_marks(
     }
     if (!marks.empty() && spec == SpeculativeBackend::None) {
         throw std::invalid_argument(
-            "custom context-checkpoint marks require speculative backend mtp or dflash");
+            "context-checkpoint marks require speculative backend mtp or dflash");
     }
 }
 
@@ -300,7 +283,6 @@ struct ResidentReuseState {
     std::uint32_t mtp_kv_valid             = 0;
     std::uint32_t dflash_context_frontier  = 0;
     bool tail_hidden_valid                 = false;
-    bool backend_image_present             = false;
     std::vector<ContextCheckpointRef> context_checkpoints;
 };
 
@@ -316,7 +298,6 @@ struct ReuseBackendPolicy {
     ninfer::SpeculativeBackend backend = ninfer::SpeculativeBackend::None;
     bool mtp_cache_present             = false;
     bool dflash_present                = false;
-    bool dflash_full_layers            = false;
 };
 
 // Filter every candidate before ranking, including candidates in different RAM
@@ -340,11 +321,6 @@ struct ReuseBackendPolicy {
     if (is_rewrite_checkpoint_restore(path) &&
         policy.backend == ninfer::SpeculativeBackend::DFlash) {
         if (!policy.dflash_present || state.dflash_context_frontier < frontier) { return false; }
-        if (policy.dflash_full_layers &&
-            !dflash_rewrite_checkpoint_ready(state.backend_image_present,
-                                             state.dflash_context_frontier, frontier)) {
-            return false;
-        }
     }
     return true;
 }
@@ -361,11 +337,11 @@ struct ReuseBackendPolicy {
 decide_resident_reuse(const ResidentReuseState& state, const PreparedPromptData& prompt,
                       std::span<const PrefixHash128> prompt_hashes,
                       ninfer::SpeculativeBackend backend, bool mtp_cache_present,
-                      bool dflash_present, bool dflash_full_layers) {
+                      bool dflash_present) {
     if (!state.context_checkpoints.empty() && prompt_hashes.size() != prompt.token_ids.size() + 1) {
         throw std::invalid_argument("prompt prefix hash chain does not cover the prompt");
     }
-    const ReuseBackendPolicy policy{backend, mtp_cache_present, dflash_present, dflash_full_layers};
+    const ReuseBackendPolicy policy{backend, mtp_cache_present, dflash_present};
     const auto ready = [&](ninfer::PrefixReusePath path, std::uint32_t frontier) {
         return reuse_candidate_ready(state, path, frontier, prompt.token_ids.size(), policy);
     };

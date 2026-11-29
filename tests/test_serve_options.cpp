@@ -1,8 +1,8 @@
 #include "serve/serve_options.h"
 #include "serve/translate.h"
 
+#include <algorithm>
 #include <iostream>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -25,16 +25,116 @@ ServeOptions parse(std::vector<std::string> arguments) {
     return parse_serve_options(static_cast<int>(argv.size()), argv.data());
 }
 
+ninfer::RequestOptions test_request_options(const GenerationRequest& request,
+                                            const ServeOptions& server) {
+    return to_request_options(request, server, resolve_request_semantics(request, server, {}));
+}
+
 } // namespace
 
 int main() {
     int failures      = 0;
     bool mtp_rejected = false;
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--speculation-log", "spec.jsonl"})
+                              .speculation_log_path == "spec.jsonl",
+                      "server lost the speculation log path");
+    for (const auto& tail : {std::vector<std::string>{}, std::vector<std::string>{""}}) {
+        bool rejected = false;
+        try {
+            std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--speculation-log"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            (void)parse(std::move(args));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an empty or missing speculation log path");
+    }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_helper_pci,
+                      "server enabled an expert helper by default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
+                              .expert_helper_pci == "abcd:ef:1f.7",
+                      "server did not normalize the complete helper PCI address");
+    for (const char* pci : {"", "13:00.0", "0000:13:20.0", "0000:13:00.8", "0000:gg:00.0",
+                            "0000:13:00.00", " 0000:13:00.0", "0000:13:00.0x"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", pci});
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string(error.what()).find("--expert-helper-pci") != std::string::npos;
+        }
+        failures += check(rejected, "server accepted a malformed or empty helper PCI address");
+    }
+    bool missing_helper = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci"});
+    } catch (const std::invalid_argument&) { missing_helper = true; }
+    failures += check(missing_helper, "server accepted a missing helper PCI value");
+    failures +=
+        check(!ServeOptions{}.default_thinking_token_budget &&
+                  !parse({"ninfer-serve", "model.ninfer"}).default_thinking_token_budget &&
+                  !parse({"ninfer-serve", "model.ninfer", "--default-thinking-token-budget", "off"})
+                       .default_thinking_token_budget,
+              "server default reasoning budget must remain unlimited");
+    for (const auto& [wire, expected] : std::array<std::pair<const char*, std::uint32_t>, 3>{
+             {{"1", 1}, {"16384", 16384}, {"4294967295", 4294967295U}}}) {
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--default-thinking-token-budget", wire})
+                          .default_thinking_token_budget == expected,
+                  "server default reasoning cap did not preserve uint32 value");
+    }
+    for (const char* wire : {"0", "-1", "1.5", "4294967296", "18446744073709551616", "on"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--default-thinking-token-budget", wire});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted invalid default reasoning budget");
+    }
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"});
     } catch (const std::invalid_argument&) { mtp_rejected = true; }
     failures += check(mtp_rejected, "MTP execution was accepted");
 
+
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).kv_idle_timeout,
+                      "idle timeout default must be target-resolved");
+    for (const char* seconds : {"0", "15"}) {
+        failures += check(
+            parse({"ninfer-serve", "model.ninfer", "--kv-idle-timeout", seconds}).kv_idle_timeout ==
+                static_cast<std::uint32_t>(std::stoul(seconds)),
+            "server lost idle timeout seconds");
+    }
+    bool negative_idle_timeout = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--kv-idle-timeout", "-1"});
+    } catch (const std::invalid_argument&) { negative_idle_timeout = true; }
+    failures += check(negative_idle_timeout, "server accepted negative idle timeout");
+
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).kv_idle_headroom,
+                      "idle headroom default must be target-resolved");
+    for (const char* tokens : {"0", "123456"}) {
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--kv-idle-headroom", tokens})
+                          .kv_idle_headroom == static_cast<std::uint32_t>(std::stoul(tokens)),
+                  "server lost idle headroom tokens");
+    }
+    bool negative_idle_headroom = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--kv-idle-headroom", "-1"});
+    } catch (const std::invalid_argument&) { negative_idle_headroom = true; }
+    failures += check(negative_idle_headroom, "server accepted negative idle headroom");
+
+    const auto system_cache = parse({"ninfer-serve", "model.ninfer", "--kv-ram-capacity", "1024",
+                                     "--kv-ram-system-prompts", "3"});
+    failures += check(system_cache.kv_ram_system_prompts == 3 &&
+                          system_cache.kv_ram_capacity_bytes == 1024ULL * 1024ULL * 1024ULL,
+                      "system prompt count did not use the RAM byte budget");
+    const auto system_off = parse({"ninfer-serve", "model.ninfer", "--kv-ram-system-prompts", "0"});
+    failures += check(system_off.kv_ram_system_prompts == 0, "zero did not disable system caching");
+    for (const char* count : {"1", "-1", "4294967296"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--kv-ram-system-prompts", count});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "system prompt limit accepted missing RAM or invalid count");
+    }
 
     const ServeOptions defaults = parse({"ninfer-serve", "model.ninfer"});
     failures += check(defaults.pending_timeout_ms == 300000 &&
@@ -167,17 +267,52 @@ int main() {
          "--kv-capacity", "8192", "--log-stats-interval-ms", "0", "--preserve-thinking"});
     failures += check(!configured.allow_prefix_reuse,
                       "--no-prefix-reuse did not disable server prefix reuse");
+    failures += check(configured.context_checkpoint_marks.empty(),
+                      "omitted --context-checkpoints did not leave the ladder off");
+    const ServeOptions on_marks =
+        parse({"ninfer-serve", "model.ninfer", "--context-checkpoints", "on"});
+    failures += check(std::ranges::equal(on_marks.context_checkpoint_marks,
+                                         ninfer::kStandardContextCheckpointMarks),
+                      "--context-checkpoints on did not select the standard ladder");
     const ServeOptions off_marks =
         parse({"ninfer-serve", "model.ninfer", "--context-checkpoints", "off"});
-    failures += check(off_marks.context_checkpoint_marks.has_value() &&
-                          off_marks.context_checkpoint_marks->empty(),
+    failures += check(off_marks.context_checkpoint_marks.empty(),
                       "--context-checkpoints off did not disable the ladder");
     const ServeOptions custom_marks =
         parse({"ninfer-serve", "model.ninfer", "--context-checkpoints", "8192,16384"});
+    failures +=
+        check(custom_marks.context_checkpoint_marks == std::vector<std::uint32_t>{8192u, 16384u},
+              "--context-checkpoints custom list was not parsed");
+    const ServeOptions flash_next =
+        parse({"ninfer-serve", "model.ninfer", "--ngram-table", "table.bin", "--ngram-ram-capacity",
+               "off", "--qsa-select-budget", "1024", "--expert-route-profile", "routes.json",
+               "--expert-prefill-activation", "a8"});
+    const ServeOptions resident =
+        parse({"ninfer-serve", "model.ninfer", "--ngram-ram-capacity", "32768"});
+    failures += check(flash_next.ngram_ram_capacity_bytes == 0 &&
+                          resident.ngram_ram_capacity_bytes == (std::uint64_t{32768} << 20U),
+                      "--ngram-ram-capacity off|N was not parsed");
+    failures += check(flash_next.ngram_table_path == "table.bin" &&
+                          flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks1024,
+                      "--ngram-table / --qsa-select-budget were not parsed");
+    const ServeOptions a16 =
+        parse({"ninfer-serve", "model.ninfer", "--expert-prefill-activation", "a16"});
+    failures += check(flash_next.expert_prefill_activation == ninfer::ExpertPrefillActivation::A8 &&
+                          a16.expert_prefill_activation == ninfer::ExpertPrefillActivation::A16 &&
+                          !configured.expert_prefill_activation.has_value(),
+                      "--expert-prefill-activation parsing or unset forwarding failed");
     failures += check(
-        custom_marks.context_checkpoint_marks ==
-            std::optional<std::vector<std::uint32_t>>(std::vector<std::uint32_t>{8192u, 16384u}),
-        "--context-checkpoints custom list was not parsed");
+        ninfer::serve::serve_usage_text("ninfer-serve").find("activations: a8, the default") !=
+            std::string::npos,
+        "serve help omits the Flash-Next A8 routed-expert prefill default");
+    failures += check(flash_next.expert_route_profile_path == "routes.json" &&
+                          configured.expert_route_profile_path.empty(),
+                      "--expert-route-profile parsing/default failed");
+    bool empty_profile = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--expert-route-profile", ""});
+    } catch (const std::invalid_argument&) { empty_profile = true; }
+    failures += check(empty_profile, "an empty --expert-route-profile was accepted");
     bool bad_marks = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--context-checkpoints", "16384,8192"});
@@ -220,12 +355,15 @@ int main() {
         check(configured.max_concurrency == 4, "--max-concurrency did not reach serving options");
     bool excessive_concurrency_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "7"});
+        (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "13"});
     } catch (const std::invalid_argument&) { excessive_concurrency_rejected = true; }
-    failures += check(excessive_concurrency_rejected, "--max-concurrency 7 was accepted");
-    failures += check(
-        parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "6"}).max_concurrency == 6,
-        "--max-concurrency 6 was rejected");
+    failures += check(excessive_concurrency_rejected, "--max-concurrency 13 was accepted");
+    for (const std::uint32_t concurrency : {6U, 8U, 9U, 12U}) {
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency",
+                                 std::to_string(concurrency)})
+                                  .max_concurrency == concurrency,
+                          "supported --max-concurrency was rejected");
+    }
     failures += check(configured.max_context == 4096 &&
                           configured.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
                           configured.kv_capacity.explicit_tokens == 8192,
@@ -268,33 +406,34 @@ int main() {
     request.max_tokens = 1;
     ninfer::PromptCapabilities prompt_capabilities;
     prompt_capabilities.enable_thinking = true;
-    failures += check(to_request_options(request, defaults).execution.allow_prefix_reuse,
+    failures += check(test_request_options(request, defaults).execution.allow_prefix_reuse,
                       "default server policy did not reach Engine options");
-    failures += check(!to_request_options(request, configured).execution.allow_prefix_reuse,
+    failures += check(!test_request_options(request, configured).execution.allow_prefix_reuse,
                       "disabled server policy did not reach Engine options");
     request.capture_context_checkpoint = true;
-    failures += check(to_request_options(request, defaults).execution.capture_context_checkpoint,
+    failures += check(test_request_options(request, defaults).execution.capture_context_checkpoint,
                       "request capture_context_checkpoint did not reach Engine options");
     request.capture_context_checkpoint              = false;
-    const ninfer::RequestOptions inherited_sampling = to_request_options(request, sampling);
+    const ninfer::RequestOptions inherited_sampling = test_request_options(request, sampling);
     failures += check(inherited_sampling.execution.sampling.temperature == 0.0F &&
                           inherited_sampling.execution.sampling.top_p == 0.9F &&
                           inherited_sampling.execution.sampling.seed == 0,
                       "server sampling overrides did not reach Engine options");
-    failures += check(to_request_options(request, defaults).execution.sampling.p_less,
+    failures += check(test_request_options(request, defaults).execution.sampling.p_less,
                       "default p-less mode did not reach Engine overrides");
-    failures += check(!to_request_options(request, production).execution.sampling.p_less,
+    failures += check(!test_request_options(request, production).execution.sampling.p_less,
                       "--no-p-less-sampling did not reach Engine overrides");
     request.sampling.temperature = 1.1;
-    failures += check(to_request_options(request, sampling).execution.sampling.temperature == 1.1F,
-                      "request sampling override did not win over the server override");
     failures +=
-        check(resolve_prompt_semantics(request, configured, prompt_capabilities).preserve_thinking,
+        check(test_request_options(request, sampling).execution.sampling.temperature == 1.1F,
+              "request sampling override did not win over the server override");
+    failures +=
+        check(resolve_request_semantics(request, configured, prompt_capabilities).preserve_thinking,
               "server preserve-thinking default was not resolved");
     request.preserve_thinking = false;
-    failures +=
-        check(!resolve_prompt_semantics(request, configured, prompt_capabilities).preserve_thinking,
-              "request preserve-thinking override did not win");
+    failures += check(
+        !resolve_request_semantics(request, configured, prompt_capabilities).preserve_thinking,
+        "request preserve-thinking override did not win");
 
     failures +=
         check(serve_usage_text("ninfer-serve").find("--no-prefix-reuse") != std::string::npos,
@@ -325,7 +464,7 @@ int main() {
         check(serve_usage_text("ninfer-serve").find("--kv-disk-compress") != std::string::npos,
               "serve help omits --kv-disk-compress");
     failures += check(
-        serve_usage_text("ninfer-serve").find("pinned host KV prefix-cache capacity in MiB") !=
+        serve_usage_text("ninfer-serve").find("pinned host prefix/live-state capacity in MiB") !=
             std::string::npos,
         "serve help omits KV RAM MiB wording");
     failures += check(serve_usage_text("ninfer-serve").find("--response-store-max-mib") !=

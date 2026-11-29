@@ -144,6 +144,11 @@ std::optional<std::uint64_t> capture_or_evict(q36::detail::KVRamCache& cache,
         if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Captured) {
             return result.entry_id;
         }
+        if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Oversize) {
+            // The production fallback without a direct disk route records the drop.
+            cache.record_drop();
+            return std::nullopt;
+        }
         if (result.status == ninfer::targets::qwen3_6::detail::RamCaptureStatus::Dropped) {
             return std::nullopt;
         }
@@ -368,7 +373,7 @@ q36::detail::DiskOpenConfig make_cfg(const fs::path& location, q36::detail::KVRa
     cfg.max_context    = kPages * 64;
     cfg.ram            = &ram;
     cfg.fingerprint    = q36::detail::make_disk_fingerprint(
-        "qwen3.6-27b", "groupwise-int", "disk-perf-artifact", ninfer::KvCacheStorage::Int8Group64,
+        "qwen3.8-27b", "nvfp4", "disk-perf-artifact", ninfer::KvCacheStorage::Int8Group64,
         ninfer::SpeculativeBackend::None, pool, nullptr, nullptr, nullptr);
     cfg.text_pool            = &pool;
     cfg.logical_page_bytes   = ninfer::paged_kv_logical_page_bytes(pool);
@@ -815,9 +820,8 @@ int main() {
         const std::uint32_t state_readers = benchmark_state_readers();
         auto state_cfg        = make_cfg(state_dir, state_ram, pool, 32, page_batch, state_readers);
         state_cfg.fingerprint = q36::detail::make_disk_fingerprint(
-            "qwen3.6-27b", "groupwise-int", "disk-perf-artifact",
-            ninfer::KvCacheStorage::Int8Group64, ninfer::SpeculativeBackend::None, pool, nullptr,
-            &gdn, nullptr);
+            "qwen3.8-27b", "nvfp4", "disk-perf-artifact", ninfer::KvCacheStorage::Int8Group64,
+            ninfer::SpeculativeBackend::None, pool, nullptr, &gdn, nullptr);
         q36::detail::KVDiskCache state_disk(std::move(state_cfg));
         auto state_prompt   = text_prompt({7, 7, 7, 7});
         auto state_retained = state_prompt;

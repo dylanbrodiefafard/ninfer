@@ -43,8 +43,8 @@ ninfer::OwnedMedia unused_media(const ContentPart&) {
     throw std::logic_error("media acquisition was not expected");
 }
 
-ResolvedPromptSemantics prompt_semantics() {
-    ResolvedPromptSemantics semantics;
+ResolvedRequestSemantics prompt_semantics() {
+    ResolvedRequestSemantics semantics;
     semantics.enable_thinking   = true;
     semantics.preserve_thinking = false;
     semantics.reasoning_effort  = std::nullopt;
@@ -271,22 +271,14 @@ int exercise_ram_artifact(const char* artifact) {
 } // namespace
 
 int main() {
-    const char* groupwise = std::getenv("NINFER_QWEN3_6_27B_WEIGHTS");
-    const char* nvfp4     = std::getenv("NINFER_QWEN3_6_27B_NVFP4_WEIGHTS");
-    if ((groupwise == nullptr || *groupwise == '\0') && (nvfp4 == nullptr || *nvfp4 == '\0')) {
-        std::cout << "skip: neither NINFER_QWEN3_6_27B_WEIGHTS nor "
-                     "NINFER_QWEN3_6_27B_NVFP4_WEIGHTS is set\n";
+    const char* artifact = std::getenv("NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skip: set NINFER_QWEN3_8_27B_NVFP4_DFLASH_WEIGHTS\n";
         return 77;
     }
     int failures = 0;
-    if (groupwise != nullptr && *groupwise != '\0') {
-        failures += exercise_artifact(groupwise);
-        failures += exercise_ram_artifact(groupwise);
-    }
-    if (nvfp4 != nullptr && *nvfp4 != '\0') {
-        failures += exercise_artifact(nvfp4);
-        failures += exercise_ram_artifact(nvfp4);
-    }
+    failures += exercise_artifact(artifact);
+    failures += exercise_ram_artifact(artifact);
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

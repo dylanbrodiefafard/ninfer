@@ -18,7 +18,8 @@ namespace ninfer::ops {
 enum class RmsEpilogue {
     Offset,
     Plain,
-    Gated,
+    Gated,        // weight * SiLU(z)
+    SigmoidGated, // weight * sigmoid(z)
 };
 
 // Which representations of the normalized row a kernel publishes: the BF16 tensor, the
@@ -32,11 +33,17 @@ enum class RmsOutput {
     Bf16AndA4,
 };
 
+// Whether an epilogue reads the gate z; every kernel loads z only for these.
+template <RmsEpilogue Epilogue>
+inline constexpr bool kRmsEpilogueReadsGate =
+    Epilogue == RmsEpilogue::Gated || Epilogue == RmsEpilogue::SigmoidGated;
+
 template <RmsEpilogue Epilogue>
 __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weight, float z) {
     if constexpr (Epilogue == RmsEpilogue::Offset) { weight += 1.0f; }
     float value = x * inv * weight;
     if constexpr (Epilogue == RmsEpilogue::Gated) { value *= silu(z); }
+    if constexpr (Epilogue == RmsEpilogue::SigmoidGated) { value *= sigmoid(z); }
     return value;
 }
 
@@ -77,7 +84,7 @@ rmsnorm_warp_row(const __nv_bfloat162* x_row, const __nv_bfloat162* weight,
             const float2 xf = __bfloat1622float2(values[k]);
             const float2 wf = __bfloat1622float2(weight[pair]);
             float2 zf{0.0f, 0.0f};
-            if constexpr (Epilogue == RmsEpilogue::Gated) { zf = __bfloat1622float2(z_row[pair]); }
+            if constexpr (kRmsEpilogueReadsGate<Epilogue>) { zf = __bfloat1622float2(z_row[pair]); }
             normalized[k] =
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
@@ -103,7 +110,7 @@ __launch_bounds__(Block) __global__
     const std::int64_t row_base = row * static_cast<std::int64_t>(pairs);
     __nv_bfloat162 normalized[kRmsWarpMaxPairsPerLane];
     rmsnorm_warp_row<Epilogue>(x + row_base, weight,
-                               Epilogue == RmsEpilogue::Gated ? z + row_base : nullptr, d, eps,
+                               kRmsEpilogueReadsGate<Epilogue> ? z + row_base : nullptr, d, eps,
                                lane, normalized);
 #pragma unroll
     for (int k = 0; k < kRmsWarpMaxPairsPerLane; ++k) {
@@ -200,7 +207,7 @@ __launch_bounds__(Block) __global__
     const float2 w1 = __bfloat1622float2(weight[pair1]);
     float2 z0{0.0f, 0.0f};
     float2 z1{0.0f, 0.0f};
-    if constexpr (Epilogue == RmsEpilogue::Gated) {
+    if constexpr (kRmsEpilogueReadsGate<Epilogue>) {
         z0 = __bfloat1622float2(z[row_base + pair0]);
         z1 = __bfloat1622float2(z[row_base + pair1]);
     }
@@ -269,7 +276,7 @@ rmsnorm_cta_bf16x2_body(const __nv_bfloat162* x, const __nv_bfloat162* weight,
             const float2 xf = __bfloat1622float2(values[k]);
             const float2 wf = __bfloat1622float2(weight[pair]);
             float2 zf{0.0f, 0.0f};
-            if constexpr (Epilogue == RmsEpilogue::Gated) {
+            if constexpr (kRmsEpilogueReadsGate<Epilogue>) {
                 zf = __bfloat1622float2(z[row_base + pair]);
             }
             const auto normalized =
@@ -378,51 +385,6 @@ __launch_bounds__(Block) __global__
         x, weight, nullptr, out, A4Rows, rows, eps, codes, nullptr, scales, input_scale_divisor);
 }
 
-// Implements: include/ninfer/ops/rmsnorm.h
-// Match: aligned contiguous BF16, plain epilogue, D=2048, sm_120a.
-// Algorithm assumptions: exactly two BF16x2 values per thread; one 512-thread CTA owns one row.
-template <RmsEpilogue Epilogue>
-__launch_bounds__(512) __global__
-    void rmsnorm_d2048_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
-                                     const __nv_bfloat162* z, __nv_bfloat162* out,
-                                     std::int64_t rows, float eps) {
-    constexpr int kBlock       = 512;
-    constexpr int kPairsPerRow = 1024;
-    const std::int64_t row     = static_cast<std::int64_t>(blockIdx.x);
-    if (row >= rows) { return; }
-
-    const std::int64_t row_base = row * kPairsPerRow;
-    const int pair0             = static_cast<int>(threadIdx.x);
-    const int pair1             = pair0 + kBlock;
-    const __nv_bfloat162 value0 = x[row_base + pair0];
-    const __nv_bfloat162 value1 = x[row_base + pair1];
-    const float2 x0             = __bfloat1622float2(value0);
-    const float2 x1             = __bfloat1622float2(value1);
-    const float local_sum       = x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y;
-
-    __shared__ float warp_sums[kBlock / kWarpSize];
-    __shared__ float inv_shared;
-    const float sum = block_reduce_sum<kBlock>(local_sum, warp_sums);
-    if (threadIdx.x == 0) { inv_shared = rsqrtf(sum * (1.0f / 2048.0f) + eps); }
-    __syncthreads();
-    const float inv = inv_shared;
-
-    const float2 w0 = __bfloat1622float2(weight[pair0]);
-    const float2 w1 = __bfloat1622float2(weight[pair1]);
-    float2 z0{0.0f, 0.0f};
-    float2 z1{0.0f, 0.0f};
-    if constexpr (Epilogue == RmsEpilogue::Gated) {
-        z0 = __bfloat1622float2(z[row_base + pair0]);
-        z1 = __bfloat1622float2(z[row_base + pair1]);
-    }
-    out[row_base + pair0] =
-        __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(x0.x, inv, w0.x, z0.x),
-                              rmsnorm_epilogue<Epilogue>(x0.y, inv, w0.y, z0.y));
-    out[row_base + pair1] =
-        __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(x1.x, inv, w1.x, z1.x),
-                              rmsnorm_epilogue<Epilogue>(x1.y, inv, w1.y, z1.y));
-}
-
 // Functional fallback outside the aligned fast domains. It intentionally favors a simple complete
 // implementation over another family of shape-specific paths.
 template <RmsEpilogue Epilogue>
@@ -453,7 +415,7 @@ rmsnorm_generic_body(const __nv_bfloat16* x, const __nv_bfloat16* weight, const 
         const float xv           = __bfloat162float(x[index]);
         const float wv           = __bfloat162float(weight[i]);
         float zv                 = 0.0f;
-        if constexpr (Epilogue == RmsEpilogue::Gated) { zv = __bfloat162float(z[index]); }
+        if constexpr (kRmsEpilogueReadsGate<Epilogue>) { zv = __bfloat162float(z[index]); }
         out[index] = __float2bfloat16_rn(rmsnorm_epilogue<Epilogue>(xv, inv, wv, zv));
     }
 }

@@ -3,6 +3,7 @@
 #include "ninfer/ops/a4_activation.h"
 #include "ninfer/ops/a8_activation.h"
 #include "ninfer/ops/attn_input_proj.h"
+#include "ninfer/ops/dflash2_path_select.h"
 #include "ninfer/ops/gated_rmsnorm.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -75,14 +76,17 @@ bool split_verify_panels(qwen3_6::TextPhase phase, std::int32_t route_tokens,
            route_tokens < aggregate_tokens;
 }
 
-// Chain (W=2..k_max+1) and packed-tree (W<=16) verify aggregate across requests while the
-// packed extent fits one M48 tile: W=8 at C=6, W=12 at C=4, W=16 at C=3. Larger extents run
-// per-request panels.
-constexpr std::int32_t kMaximumAggregateVerifyWidth  = 16;
-constexpr std::int32_t kMaximumAggregateVerifyTokens = kVerifyAggregateMaxTokens;
-static_assert(kMaximumAggregateVerifyTokens >=
-              (static_cast<std::int32_t>(kMaximumDFlashDraftTokens) + 1) *
-                  static_cast<std::int32_t>(kMaximumConcurrency));
+// Verification packs independent requests into the existing tiled A8 projections. Automatic
+// trees have a separate single-tile budget; explicit W16 at C8 spans multiple M48 tiles.
+constexpr std::int32_t kMaximumAggregateVerifyWidth = 16;
+constexpr std::int32_t kMaximumAggregateVerifyTokens =
+    kMaximumAggregateVerifyWidth * static_cast<std::int32_t>(kMaximumConcurrency);
+static_assert(kMaximumAggregateVerifyWidth >=
+              static_cast<std::int32_t>(kMaximumDFlashDraftTokens) + 1);
+// The DFlash2 drafter and verify Ops compile only the round extents of ninfer/ops.
+static_assert(static_cast<std::int32_t>(kMaximumDFlashDraftTokens) == ops::kDflash2MaxDraftTokens);
+static_assert(static_cast<std::int32_t>(kMaximumConcurrency) <= ops::kDflash2MaxBatch);
+static_assert(kMaximumAggregateVerifyWidth == ops::kDflash2TreeMaxWidth);
 
 bool aggregate_verify_extent(qwen3_6::TextPhase phase, std::int32_t route_tokens,
                              std::int32_t aggregate_tokens) {
@@ -147,52 +151,19 @@ std::size_t verify_a8_activation_capacity_bytes(qwen3_6::TextPhase phase, std::i
 
 // The NVFP4 record route quantizes under kNvfp4GdnVerifyPolicy at every record width (W>=2).
 bool gdn_record_consumes_a8(const GdnProjectionPayload& weights, qwen3_6::TextPhase phase) {
-    const auto* fused = std::get_if<FusedGdnInputProjectionPayload>(&weights.input_projection);
-    return phase == qwen3_6::TextPhase::Verify && fused != nullptr &&
-           fused->query_key_value_z.qtype == QType::NVFP4;
+    return phase == qwen3_6::TextPhase::Verify && weights.query_key_value_z.qtype == QType::NVFP4;
 }
 
-// Packed verify launches Linear at T=width*B. Pin the C=1 width's NVFP4 family so a
-// C>1 aggregate does not flip A16↔W4A4 vs the sequential round. Thresholds match
-// ops/linear/nvfp4/nvfp4_config.h (attn-in 4, residual-6144 5, residual-17408 3).
-ops::LinearPolicy attn_input_packed_policy(const Weight& weight, qwen3_6::TextPhase phase,
-                                           std::int32_t route_tokens,
-                                           std::int32_t aggregate_tokens) {
-    const ops::LinearPolicy policy =
-        text_policy(weight, phase, route_tokens > 0 ? route_tokens : aggregate_tokens);
-    if (route_tokens > 0 && route_tokens < 4 && weight.qtype == QType::NVFP4 &&
-        policy == ops::LinearPolicy::AllowA4) {
-        return ops::LinearPolicy::A16Only;
-    }
-    return policy;
-}
-
-ops::LinearPolicy residual_packed_policy(const Weight& weight, qwen3_6::TextPhase phase,
-                                         std::int32_t route_tokens, std::int32_t aggregate_tokens) {
-    const ops::LinearPolicy policy =
-        text_policy(weight, phase, route_tokens > 0 ? route_tokens : aggregate_tokens);
-    if (route_tokens <= 0 || weight.qtype != QType::NVFP4 || policy != ops::LinearPolicy::AllowA4) {
-        return policy;
-    }
-    // The residual-6144 class covers both attention o_proj (K = query_size) and GDN out_proj
-    // (K = value_dim); this target fixes both widths to one K.
-    static_assert(TextConfig::query_size == TextConfig::value_dim);
-    if (weight.n == TextConfig::hidden && weight.k == TextConfig::query_size && route_tokens < 5) {
-        return ops::LinearPolicy::A16Only;
-    }
-    if (weight.n == TextConfig::hidden && weight.k == TextConfig::intermediate &&
-        route_tokens < 3) {
-        return ops::LinearPolicy::A16Only;
-    }
-    return policy;
+// A packed verify launch at T=width*B selects the C=1 width's policy (route_tokens when nonzero).
+ops::LinearPolicy packed_policy(const Weight& weight, qwen3_6::TextPhase phase,
+                                std::int32_t route_tokens, std::int32_t aggregate_tokens) {
+    return text_policy(weight, phase, route_tokens > 0 ? route_tokens : aggregate_tokens);
 }
 
 constexpr std::size_t kMinimumLeafWorkspaceBytes = 1;
 
-// Under A16, NVFP4 packed verify B=1 W=4 uses fused SmallT. B=1 W=5/6 and qualified B=2..6
-// W=2/5 and B=2/4 W=6 group requests per weight pass (W=5, B=3 uses one group)
-// and keep the projection in private FP32 workspace. Other B=1 widths retain the
-// fused T=1-reduction route; the other B>1 widths retain request-indexed CTAs.
+// The NVFP4 AllowA8 record needs its activation codes/scales, plus a staged FP32 projection when
+// W*B exceeds the fused record tile.
 std::size_t nvfp4_gdn_record_leaf_bytes(std::int32_t batch, std::int32_t min_width,
                                         std::int32_t max_width) {
     return std::max(kMinimumLeafWorkspaceBytes,
@@ -205,14 +176,7 @@ std::size_t gdn_record_workspace_bytes(const Tensor& hidden,
                                        const Variant::GdnProjectionWeights& weights) {
     const std::int32_t batch = hidden.ne[2];
     const std::int32_t width = hidden.ne[1];
-    if (std::holds_alternative<SplitGdnInputProjectionPayload>(weights.input_projection)) {
-        return std::max(kMinimumLeafWorkspaceBytes,
-                        ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                            TextConfig::key_dim, TextConfig::key_dim, TextConfig::value_dim, batch,
-                            width, width));
-    }
-    const Weight& parent =
-        std::get<FusedGdnInputProjectionPayload>(weights.input_projection).query_key_value_z;
+    const Weight& parent     = weights.query_key_value_z;
     if (parent.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
         return std::max(kMinimumLeafWorkspaceBytes,
                         ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
@@ -226,14 +190,7 @@ std::size_t gdn_snapshot_workspace_bytes(const Tensor& hidden,
                                          const Variant::GdnProjectionWeights& weights) {
     const std::int32_t batch = hidden.ne[2];
     const std::int32_t width = hidden.ne[1];
-    if (std::holds_alternative<SplitGdnInputProjectionPayload>(weights.input_projection)) {
-        return std::max(kMinimumLeafWorkspaceBytes,
-                        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                            TextConfig::key_dim, TextConfig::key_dim, TextConfig::value_dim, batch,
-                            width, width));
-    }
-    const Weight& parent =
-        std::get<FusedGdnInputProjectionPayload>(weights.input_projection).query_key_value_z;
+    const Weight& parent     = weights.query_key_value_z;
     const auto policy =
         parent.qtype == QType::FP8_E4M3FN_ROW_BF16S ? ops::LinearPolicy::AllowA8 : kNvfp4TextPolicy;
     return std::max(kMinimumLeafWorkspaceBytes,
@@ -356,13 +313,7 @@ void Variant::attention_projection(const Tensor& residual, const Tensor& norm_we
                                    Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
                                    qwen3_6::TextPhase phase, WorkspaceArena& workspace,
                                    cudaStream_t stream, std::int32_t route_tokens) {
-    if (const auto* split = std::get_if<SplitAttentionProjectionPayload>(&weights)) {
-        ops::rmsnorm(residual, norm_weight, eps, true, hidden, stream);
-        ops::attn_input_proj(hidden, split->query_key, split->gate_value, query, gate, key, value,
-                             stream);
-        return;
-    }
-    const Weight& fused  = std::get<FusedAttentionProjectionPayload>(weights).query_key_gate_value;
+    const Weight& fused  = weights.query_key_gate_value;
     const auto tokens    = residual.ne[1];
     const bool aggregate = aggregate_verify_extent(phase, route_tokens, tokens) &&
                            (fused.qtype == QType::NVFP4 || fused.qtype == QType::BF16_CTRL);
@@ -407,9 +358,8 @@ void Variant::attention_projection(const Tensor& residual, const Tensor& norm_we
         }
         return;
     }
-    const ops::LinearPolicy policy =
-        aggregate ? text_policy(fused, phase, route_tokens)
-                  : attn_input_packed_policy(fused, phase, route_tokens, tokens);
+    const ops::LinearPolicy policy = aggregate ? text_policy(fused, phase, route_tokens)
+                                               : packed_policy(fused, phase, route_tokens, tokens);
     ops::attn_input_proj(hidden, fused, query, gate, key, value, policy, workspace, stream);
 }
 
@@ -449,7 +399,7 @@ void Variant::attention_output_projection(const Tensor& gate, Tensor& attention,
     ops::linear_add(attention, weight, residual,
                     aggregate_verify_residuals(weight.qtype, phase, route_tokens, tokens)
                         ? text_policy(weight, phase, route_tokens)
-                        : residual_packed_policy(weight, phase, route_tokens, tokens),
+                        : packed_policy(weight, phase, route_tokens, tokens),
                     workspace, stream);
 }
 
@@ -515,10 +465,10 @@ void Variant::mtp_attention_output(const Tensor& attention, const Weight& weight
                                    WorkspaceArena& workspace, cudaStream_t stream,
                                    std::int32_t route_tokens) {
     if (weight.qtype == QType::NVFP4) {
-        ops::linear_add(attention, weight, residual,
-                        residual_packed_policy(weight, qwen3_6::TextPhase::Verify, route_tokens,
-                                               attention.ne[1]),
-                        workspace, stream);
+        ops::linear_add(
+            attention, weight, residual,
+            packed_policy(weight, qwen3_6::TextPhase::Verify, route_tokens, attention.ne[1]),
+            workspace, stream);
         return;
     }
     auto scope     = workspace.scope();
@@ -531,13 +481,12 @@ void Variant::mtp_attention_output(const Tensor& attention, const Weight& weight
 bool Variant::allocate_gdn_input_a4(const GdnProjectionWeights& weights, qwen3_6::TextPhase phase,
                                     std::int32_t tokens, std::int32_t route_tokens,
                                     WorkspaceArena& workspace, ops::A4Activation& activation) {
-    const auto* fused = std::get_if<FusedGdnInputProjectionPayload>(&weights.input_projection);
-    if (fused == nullptr || !prefill_consumes_a4(fused->query_key_value_z, phase, route_tokens,
-                                                 tokens, ops::kA4GdnInputMinTokens)) {
+    const Weight& fused = weights.query_key_value_z;
+    if (!prefill_consumes_a4(fused, phase, route_tokens, tokens, ops::kA4GdnInputMinTokens)) {
         return false;
     }
     activation = ops::allocate_a4_activation(workspace, TextConfig::hidden, tokens,
-                                             fused->query_key_value_z.input_scale_divisor);
+                                             fused.input_scale_divisor);
     return true;
 }
 
@@ -547,14 +496,7 @@ void Variant::gdn_input_projection(const Tensor& hidden, const ops::A4Activation
                                    WorkspaceArena& workspace, cudaStream_t stream) {
     Tensor output_gate_flat =
         output_gate.view({TextConfig::value_dim, static_cast<int>(hidden.ne[1])});
-    if (const auto* split =
-            std::get_if<SplitGdnInputProjectionPayload>(&weights.input_projection)) {
-        ops::gdn_input_proj(hidden, split->query_key, split->value_z, qkv, output_gate_flat,
-                            stream);
-        return;
-    }
-    const Weight& fused =
-        std::get<FusedGdnInputProjectionPayload>(weights.input_projection).query_key_value_z;
+    const Weight& fused = weights.query_key_value_z;
     if (hidden_a4 != nullptr) {
         ops::gdn_input_proj(*hidden_a4, fused, qkv, output_gate_flat, stream);
         return;
@@ -572,16 +514,7 @@ void Variant::gdn_input_projection_snapshot(
     const DeviceSpan storage = workspace.alloc_bytes(gdn_snapshot_workspace_bytes(hidden, weights));
     WorkspaceArena leaf_workspace(storage);
     Tensor output_gate_view = output_gate.view({TextConfig::value_dim, hidden.ne[1], hidden.ne[2]});
-    if (const auto* split =
-            std::get_if<SplitGdnInputProjectionPayload>(&weights.input_projection)) {
-        ops::gdn_input_proj_conv_snapshot(hidden, split->query_key, split->value_z, conv_weight,
-                                          conv_states, valid_columns, initial_slot,
-                                          snapshot_base_slot, query, key, value, output_gate_view,
-                                          leaf_workspace, stream);
-        return;
-    }
-    const Weight& fused =
-        std::get<FusedGdnInputProjectionPayload>(weights.input_projection).query_key_value_z;
+    const Weight& fused     = weights.query_key_value_z;
     ops::gdn_input_proj_conv_snapshot(hidden, fused, conv_weight, conv_states, valid_columns,
                                       initial_slot, snapshot_base_slot, query, key, value,
                                       output_gate_view, text_policy(fused, phase, hidden.ne[1]),
@@ -598,16 +531,7 @@ void Variant::gdn_input_projection_record(
     const DeviceSpan storage = workspace.alloc_bytes(gdn_record_workspace_bytes(hidden, weights));
     WorkspaceArena leaf_workspace(storage);
     Tensor output_gate_view = output_gate.view({TextConfig::value_dim, hidden.ne[1], hidden.ne[2]});
-    if (const auto* split =
-            std::get_if<SplitGdnInputProjectionPayload>(&weights.input_projection)) {
-        ops::gdn_input_proj_conv_record(hidden, split->query_key, split->value_z, conv_weight,
-                                        conv_states, valid_columns, initial_slots, conv_record,
-                                        query, key, value, output_gate_view, leaf_workspace, stream,
-                                        parent_index);
-        return;
-    }
-    const Weight& fused =
-        std::get<FusedGdnInputProjectionPayload>(weights.input_projection).query_key_value_z;
+    const Weight& fused     = weights.query_key_value_z;
     if (hidden_activation != nullptr && gdn_record_consumes_a8(weights, phase)) {
         const ops::A8Activation activation{
             hidden_activation->codes.view({TextConfig::hidden, hidden.ne[1], hidden.ne[2]}),
@@ -650,7 +574,7 @@ void Variant::gdn_output_projection(const Tensor& output, const Tensor& norm_wei
         ops::linear_add(activation, weight, residual, stream);
         return;
     }
-    ops::gated_rmsnorm(output, norm_weight, gate, eps, normalized, stream);
+    ops::gated_rmsnorm(output, norm_weight, gate, ops::RmsNormGate::Silu, eps, normalized, stream);
     const Tensor hidden = normalized.view({TextConfig::value_dim, tokens});
     if (panels) {
         for (std::int32_t offset = 0; offset < tokens; offset += route_tokens) {
@@ -663,7 +587,7 @@ void Variant::gdn_output_projection(const Tensor& output, const Tensor& norm_wei
     ops::linear_add(hidden, weight, residual,
                     aggregate_verify_residuals(weight.qtype, phase, route_tokens, tokens)
                         ? text_policy(weight, phase, route_tokens)
-                        : residual_packed_policy(weight, phase, route_tokens, tokens),
+                        : packed_policy(weight, phase, route_tokens, tokens),
                     workspace, stream);
 }
 
@@ -730,8 +654,7 @@ void Variant::post_mixer(const Tensor& norm_weight, float norm_eps, Tensor& hidd
         ops::rmsnorm_a4(residual, norm_weight, norm_eps, nullptr, normalized, stream);
         ops::linear_swiglu(normalized, weights.gate_up, activation, stream);
         ops::linear_add(activation, weights.down, residual,
-                        residual_packed_policy(weights.down, phase, route_tokens, T), workspace,
-                        stream);
+                        packed_policy(weights.down, phase, route_tokens, T), workspace, stream);
         return;
     }
     Tensor activation = workspace.alloc(DType::BF16, {TextConfig::intermediate, T});
@@ -793,8 +716,8 @@ void Variant::post_mixer(const Tensor& norm_weight, float norm_eps, Tensor& hidd
     }
     swiglu(hidden, activation, hidden.ne[1]);
     ops::linear_add(activation, weights.down, residual,
-                    residual_packed_policy(weights.down, phase, route_tokens, hidden.ne[1]),
-                    workspace, stream);
+                    packed_policy(weights.down, phase, route_tokens, hidden.ne[1]), workspace,
+                    stream);
 }
 
 void Variant::mtp_post_mixer(const Tensor& hidden, const MtpPostMixerWeights& weights,
@@ -806,10 +729,10 @@ void Variant::mtp_post_mixer(const Tensor& hidden, const MtpPostMixerWeights& we
         Tensor activation = workspace.alloc(DType::BF16, {TextConfig::intermediate, cols});
         ops::linear_swiglu(hidden, weights.gate_up, activation, text_policy(weights.gate_up),
                            workspace, stream);
-        ops::linear_add(activation, weights.down, residual,
-                        residual_packed_policy(weights.down, qwen3_6::TextPhase::Verify,
-                                               route_tokens, hidden.ne[1]),
-                        workspace, stream);
+        ops::linear_add(
+            activation, weights.down, residual,
+            packed_policy(weights.down, qwen3_6::TextPhase::Verify, route_tokens, hidden.ne[1]),
+            workspace, stream);
         return;
     }
     Tensor gate_up = workspace.alloc(DType::BF16, {TextConfig::mtp_mlp_gate_up_rows, cols});
@@ -886,9 +809,6 @@ std::size_t Variant::attention_projection_workspace_capacity_bytes(WeightsProfil
                                                                       first, last),
                         attention_projection_workspace_capacity_bytes(WeightsProfile::MixedFp8Nvfp4,
                                                                       phase, first, last));
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        return 0;
     case WeightsProfile::MixedFp8Nvfp4:
         return ops::attn_input_proj_workspace_capacity_bytes(
             QType::FP8_E4M3FN_ROW_BF16S, 14336, TextConfig::hidden, ops::LinearPolicy::AllowA8,
@@ -915,11 +835,6 @@ std::size_t Variant::attention_output_projection_workspace_capacity_bytes(
                                                                              phase, first, last),
                         attention_output_projection_workspace_capacity_bytes(
                             WeightsProfile::MixedFp8Nvfp4, phase, first, last));
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        return ops::linear_add_workspace_capacity_bytes(QType::Q5G64_F16S, TextConfig::hidden,
-                                                        TextConfig::query_size,
-                                                        ops::LinearPolicy::A16Only, first, last);
     case WeightsProfile::MixedFp8Nvfp4:
         return ops::linear_add_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S,
                                                         TextConfig::hidden, TextConfig::query_size,
@@ -948,9 +863,6 @@ std::size_t Variant::gdn_input_projection_workspace_capacity_bytes(WeightsProfil
                         gdn_input_projection_workspace_capacity_bytes(WeightsProfile::MixedFp8Nvfp4,
                                                                       qwen3_6::TextPhase::Prefill,
                                                                       first, last));
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        return 0;
     case WeightsProfile::MixedFp8Nvfp4:
         return ops::gdn_input_proj_workspace_capacity_bytes(
             QType::FP8_E4M3FN_ROW_BF16S, 16384, TextConfig::hidden, ops::LinearPolicy::AllowA8,
@@ -974,12 +886,6 @@ std::size_t Variant::gdn_input_projection_snapshot_workspace_capacity_bytes(
             gdn_input_projection_snapshot_workspace_capacity_bytes(WeightsProfile::MixedFp8Nvfp4,
                                                                    qwen3_6::TextPhase::Prefill,
                                                                    batch_size, first, last));
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        return std::max(kMinimumLeafWorkspaceBytes,
-                        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                            TextConfig::key_dim, TextConfig::key_dim, TextConfig::value_dim,
-                            batch_size, first, last));
     case WeightsProfile::MixedFp8Nvfp4:
         return std::max(kMinimumLeafWorkspaceBytes,
                         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
@@ -1006,12 +912,6 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
             gdn_input_projection_record_workspace_capacity_bytes(WeightsProfile::MixedFp8Nvfp4,
                                                                  qwen3_6::TextPhase::Prefill,
                                                                  batch_size, first, last));
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        return std::max(kMinimumLeafWorkspaceBytes,
-                        ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                            TextConfig::key_dim, TextConfig::key_dim, TextConfig::value_dim,
-                            batch_size, first, last));
     case WeightsProfile::MixedFp8Nvfp4:
         return std::max(kMinimumLeafWorkspaceBytes,
                         ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
@@ -1034,11 +934,6 @@ std::size_t Variant::gdn_output_projection_workspace_capacity_bytes(WeightsProfi
                                                                        first, last),
                         gdn_output_projection_workspace_capacity_bytes(
                             WeightsProfile::MixedFp8Nvfp4, phase, first, last));
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        return ops::linear_add_workspace_capacity_bytes(QType::Q5G64_F16S, TextConfig::hidden,
-                                                        TextConfig::value_dim,
-                                                        ops::LinearPolicy::A16Only, first, last);
     case WeightsProfile::MixedFp8Nvfp4:
         return ops::linear_add_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S,
                                                         TextConfig::hidden, TextConfig::value_dim,
@@ -1066,9 +961,6 @@ std::size_t Variant::gdn_input_a4_activation_capacity_bytes(WeightsProfile weigh
                                                             std::int32_t last) {
     validate_token_interval(1, last);
     switch (weights_profile) {
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        return 0;
     case WeightsProfile::Nvfp4:
     case WeightsProfile::SelectiveFp8Nvfp4:
     case WeightsProfile::MixedFp8Nvfp4:
@@ -1085,12 +977,6 @@ std::size_t Variant::post_mixer_workspace_capacity_bytes(WeightsProfile weights_
     QType down_qtype;
     ops::LinearPolicy policy;
     switch (weights_profile) {
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        gate_up_qtype = QType::Q4G64_F16S;
-        down_qtype    = QType::Q5G64_F16S;
-        policy        = ops::LinearPolicy::A16Only;
-        break;
     case WeightsProfile::SelectiveFp8Nvfp4:
     case WeightsProfile::MixedFp8Nvfp4: {
         WorkspaceLayoutBuilder fp8;

@@ -191,9 +191,15 @@ int test_cli_contract() {
     failures += expect_throws<std::invalid_argument>(
         [] {
             (void)parse_for_test(
-                {"ninfer_bench", "--weights", "model.ninfer", "--concurrency", "7"});
+                {"ninfer_bench", "--weights", "model.ninfer", "--concurrency", "13"});
         },
         "unsupported concurrency");
+    for (const std::uint32_t concurrency : {7U, 8U, 9U, 12U}) {
+        failures += expect_u32(parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                               "--concurrency", std::to_string(concurrency)})
+                                   .concurrency,
+                               concurrency, "C7..C12 concurrency");
+    }
     return failures;
 }
 
@@ -214,14 +220,16 @@ int test_measurement_contract() {
     failures += expect_u32(pp.required_context(dflash5), 524, "DFlash pp context");
     failures += expect_u32(tg.required_context(none), 129, "tg context");
     failures += expect_u32(tg.required_context(dflash5), 141, "DFlash tg context");
-    failures += expect_u32(combined.required_context(dflash5), 2188, "DFlash combined context");
+    failures += expect_u32(combined.required_context(none), 2177,
+                           "combined context includes restored seed token");
+    failures += expect_u32(combined.required_context(dflash5), 2189, "DFlash combined context");
     failures +=
         expect_u32(qb::decode_graph_prime_output_tokens(dflash5), 13, "DFlash graph-prime outputs");
     failures += expect_u32(qb::decode_graph_prime_required_context(dflash5), 23,
                            "DFlash graph-prime context");
 
     const std::vector<qb::BenchTest> matrix = {pp, tg, combined};
-    failures += expect_u32(qb::resolve_max_context(matrix, std::nullopt, dflash5, true), 2188,
+    failures += expect_u32(qb::resolve_max_context(matrix, std::nullopt, dflash5, true), 2189,
                            "auto context");
     failures += expect_u32(
         qb::resolve_max_context(matrix, std::optional<std::uint32_t>(4096), dflash5, true), 4096,
@@ -283,8 +291,8 @@ qb::BenchEnvironment sample_environment() {
     env.device_id                         = 0;
     env.artifact_path                     = "model.ninfer";
     env.artifact_file_size_bytes          = 17500000000ULL;
-    env.load                              = {.target               = "qwen3_6_27b",
-                                             .weights_id           = "groupwise-int",
+    env.load                              = {.target               = "qwen3_8_27b",
+                                             .weights_id           = "nvfp4",
                                              .load_seconds         = 2.5,
                                              .upload_seconds       = 2.0,
                                              .artifact_bytes_read  = 17500000000ULL,
@@ -333,8 +341,8 @@ int test_report_contract() {
     failures += expect(report.at("schema_version") == 14, "report schema v14");
     failures += expect(report.at("artifact_type") == "ninfer_bench_report", "report identity");
     failures += expect(report.at("artifact").at("path") == "model.ninfer", "artifact path");
-    failures += expect(report.at("load").at("target") == "qwen3_6_27b", "load target");
-    failures += expect(report.at("load").at("weights_id") == "groupwise-int", "load weights id");
+    failures += expect(report.at("load").at("target") == "qwen3_8_27b", "load target");
+    failures += expect(report.at("load").at("weights_id") == "nvfp4", "load weights id");
     failures +=
         expect(report.at("load").at("host_to_device_bytes") == 17400000000ULL, "load H2D bytes");
     failures += expect(report.at("memory").at("kv_cache") == "int8-group64", "memory KV");
@@ -417,8 +425,8 @@ int test_human_and_csv_reports() {
     const qb::BenchEnvironment env = sample_environment();
     const auto results             = sample_results();
     const std::string table        = qb::format_table(env, results);
-    failures += expect(table.find("qwen3_6_27b") != std::string::npos, "table target");
-    failures += expect(table.find("groupwise-int") != std::string::npos, "table weights id");
+    failures += expect(table.find("qwen3_8_27b") != std::string::npos, "table target");
+    failures += expect(table.find("nvfp4") != std::string::npos, "table weights id");
     failures += expect(table.find("model.ninfer") != std::string::npos, "table artifact");
     failures +=
         expect(table.find("proposal_head=optimized") != std::string::npos, "table proposal head");

@@ -16,25 +16,25 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kHeadDim                      = 256;
-constexpr std::int32_t kQuantGroup                   = 64;
-constexpr std::int32_t kNvfp4Group                   = 16;
-constexpr std::int32_t kNvfp4CodeWidth               = 128;
-constexpr float kExpectedScale                       = 0.0625f;
-constexpr std::int32_t kMaximumVerifyTokens          = 16;
-constexpr std::int32_t kMaximumBatchSize             = 8;
-constexpr std::uint32_t kTwoChunkPromptVisibleKeys   = 512;
-constexpr std::uint32_t kThreeChunkPromptVisibleKeys = 1024;
-constexpr std::int32_t kMaximumChunkedPromptWidth    = 60;
+constexpr std::int32_t kHeadDim                   = 256;
+constexpr std::int32_t kQuantGroup                = 64;
+constexpr std::int32_t kNvfp4Group                = 16;
+constexpr std::int32_t kNvfp4CodeWidth            = 128;
+constexpr float kExpectedScale                    = 0.0625f;
+constexpr std::int32_t kMaximumVerifyTokens       = 16;
+constexpr std::int32_t kMaximumBatchSize          = 12;
+constexpr std::int32_t kMaximumChunkedPromptWidth = 60;
+
+constexpr std::int32_t kQHeads  = 24;
+constexpr std::int32_t kKVHeads = 4;
 
 std::int32_t kv_heads_for_q_heads(std::int32_t q_heads, const char* op) {
-    if (q_heads == 24) { return 4; }
-    if (q_heads == 16) { return 2; }
+    if (q_heads == kQHeads) { return kKVHeads; }
     throw std::invalid_argument(std::string(op) + ": unsupported Q/KV head geometry");
 }
 
 void require_kv_heads(std::int32_t kv_heads, const char* op) {
-    if (kv_heads != 4 && kv_heads != 2) {
+    if (kv_heads != kKVHeads) {
         throw std::invalid_argument(std::string(op) + ": unsupported KV head geometry");
     }
 }
@@ -399,11 +399,11 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
         });
 }
 
-// 27B NVFP4 crossover (RTX 5090, public-Op timing): the context-split Prompt tile costs about
+// NVFP4 crossover (RTX 5090, public-Op timing): the context-split Prompt tile costs about
 // seven six-row decode passes at 16K visible keys and eleven at 262K; below 512 keys the single
 // Prompt tile wins. Non-decreasing in the visible length, so a width's route changes at most
 // once across an execution envelope.
-std::int32_t chunked_prompt_max_width_27b(std::uint32_t visible_keys) {
+std::int32_t chunked_prompt_max_width(std::uint32_t visible_keys) {
     if (visible_keys <= 256) { return 0; }
     if (visible_keys <= 4096) { return 12; }
     if (visible_keys <= 8192) { return 18; }
@@ -428,15 +428,7 @@ GqaAttentionRoute gqa_attention_resolve_route(std::int32_t q_heads, std::int32_t
     }
     if (width >= 1 && width <= chunk_tokens) { return GqaAttentionRoute::SmallT; }
     if (batch_size > 1) { return GqaAttentionRoute::ChunkedSmallT; }
-    if (q_heads == 24 && dense_nvfp4) {
-        return width <= chunked_prompt_max_width_27b(envelope.max_visible_keys)
-                   ? GqaAttentionRoute::ChunkedSmallT
-                   : GqaAttentionRoute::Prompt;
-    }
-    const std::uint32_t prompt_visible_keys =
-        width <= 2 * chunk_tokens ? kTwoChunkPromptVisibleKeys : kThreeChunkPromptVisibleKeys;
-    if (q_heads == 16 && width <= kMaximumVerifyTokens &&
-        envelope.max_visible_keys > prompt_visible_keys) {
+    if (dense_nvfp4 && width <= chunked_prompt_max_width(envelope.max_visible_keys)) {
         return GqaAttentionRoute::ChunkedSmallT;
     }
     return GqaAttentionRoute::Prompt;
@@ -476,23 +468,8 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType c
     const auto chunk_capacity = [&](std::int32_t width) {
         const std::int32_t splits =
             detail::gqa_attention_split_capacity(q_heads, width, cache_dtype, envelope);
-        const std::int32_t launch_batch = batch_size;
         WorkspaceLayoutBuilder layout;
-        (void)allocate_small_t_workspace(layout, q_heads, width, splits, launch_batch);
-        // Sparge-decode tile-skip scratch (rank keep set): only a T=1 step on a
-        // sage (U8) cache with keep_frac < 1 allocates the rank scratch, so only
-        // that width carries the addition. Dry-run the same three allocations
-        // through the layout builder so the arena's 256B alignment padding is
-        // modeled exactly (a flat byte sum undercounts and overflows the arena).
-        if (keep_frac < 1.0f && cache_dtype == DType::U8 && width == 1) {
-            const std::int32_t kv_rows =
-                launch_batch * kv_heads_for_q_heads(q_heads, "gqa_attention workspace");
-            const std::int32_t max_keep =
-                (static_cast<std::int32_t>(envelope.max_visible_keys) + 31) / 32;
-            (void)layout.alloc(DType::I32, {kv_rows, max_keep});
-            (void)layout.alloc(DType::I32, {kv_rows});
-            (void)layout.alloc(DType::I32, {kv_rows, splits + 1});
-        }
+        (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size);
         return layout.peak_bytes(1);
     };
     const auto route_capacity = [&](std::int32_t width, detail::GqaAttentionRoute route) {
@@ -630,11 +607,10 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
             detail::gqa_attention_split_capacity(q.ne[1], width, cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
-        // Decode/SmallT is always exact. Prefill skip flags on the card are ignored.
-        detail::gqa_attention_small_t_launch(q, k, v, positions, valid_columns, kv_table_rows,
-                                             scale, cache, envelope, 0, width, partial.acc,
-                                             partial.m, partial.l, out, stream, ancestor_mask,
-                                             prefix_lengths, 1.0f, {});
+        // SmallT is always dense; the prefill skip flags apply to the Prompt route only.
+        detail::gqa_attention_small_t_launch(
+            q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope, 0, width,
+            partial.acc, partial.m, partial.l, out, stream, ancestor_mask, prefix_lengths);
         return;
     }
     void* xattn_scratch = nullptr;
@@ -713,7 +689,7 @@ void gqa_kv_compact_path(PagedKVBatchLayerView cache, const Tensor& kv_table_row
 void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                          float keep_frac, GqaS3DecodeRankDump* rank_dump) {
+                          float keep_frac) {
     constexpr const char* op = "gqa_attention_cached";
     if (keep_frac <= 0.0f || keep_frac > 1.0f) {
         throw std::invalid_argument("gqa_attention_cached: keep_frac must be in (0, 1]");
@@ -732,8 +708,7 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
             detail::gqa_attention_split_capacity(q.ne[1], q.ne[2], cache.dtype, envelope);
         SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], q.ne[2], splits);
         detail::gqa_attention_cached_small_t_launch(q, positions, scale, cache, envelope,
-                                                    partial.acc, partial.m, partial.l, out, stream,
-                                                    1.0f, {}, rank_dump);
+                                                    partial.acc, partial.m, partial.l, out, stream);
         return;
     }
     detail::GqaPromptSplit split;

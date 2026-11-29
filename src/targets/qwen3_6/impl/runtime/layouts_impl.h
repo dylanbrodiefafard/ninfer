@@ -12,12 +12,9 @@
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_add.h"
-#include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/gqa_attention.h"
-#include "ninfer/ops/bidirectional_gqa_attention.h"
 #include "ninfer/ops/swa.h"
 #include "ninfer/ops/grouped_dynamic_conv.h"
 #include "ninfer/ops/dflash2_path_select.h"
@@ -87,6 +84,24 @@ std::size_t graph_executables_allowance(std::size_t executables, const char* lab
     const std::size_t affine =
         checked_add(24ULL * kMiB, checked_mul(6ULL * kMiB, executables, label), label);
     return std::min(linear, affine);
+}
+
+// Startup device memory outside the planned arenas for DFlash2 (K, B, topology) executables:
+// prepare_graphs' measured graph memory plus the driver memory that Instance construction
+// consumes outside that window (about 2 + 2.3*C MiB). Adaptive K7 serve startups on the RTX 5090
+// consume about 52 MiB more per added batch size through B=9 and about 70 MiB per batch size
+// from B=10: 414 MiB in total at C=8 and 716 MiB at C=12 with the k=2 arm from B=9. Charging
+// 16 MiB + 4.75 MiB per executable plus 2.5 MiB per executable whose batch is at least
+// kDflash2WideGraphBatch stays 16 to 36 MiB above every measured C=8..12 total, so Automatic
+// capacity keeps its full headroom free.
+inline constexpr std::uint32_t kDflash2WideGraphBatch = 10;
+
+std::size_t dflash2_graph_executables_allowance(std::size_t executables,
+                                                std::size_t wide_batch_executables) {
+    constexpr const char* label = "DFlash2 graph allowance";
+    const std::size_t base =
+        checked_add(16ULL * kMiB, checked_mul(19ULL * kMiB / 4ULL, executables, label), label);
+    return checked_add(base, checked_mul(5ULL * kMiB / 2ULL, wide_batch_executables, label), label);
 }
 
 TensorLayout add_tensor(LayoutBuilder& builder, DType dtype,
@@ -163,7 +178,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                              .layers      = TextConfig::gdn_layers(),
                              .slots       = static_cast<std::int32_t>(plan.max_concurrency),
                              .width       = static_cast<std::int32_t>(plan.dflash_verify_width),
-                             .capacity    = 4,
+                             .capacity    = 8,
                              .qk_heads    = TextConfig::gdn_key_heads,
                              .value_heads = TextConfig::gdn_value_heads,
                              .key_dim     = TextConfig::gdn_key_head_dim,
@@ -181,28 +196,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             dflash.staging_local = plan_cyclic_kv_cache(
                 builder, DFlashConfig::local_layers, DFlashConfig::local_capacity,
                 DFlashConfig::kv_heads, DFlashConfig::head_dim, 1);
-            if constexpr (DFlashConfig::full_layers > 0) {
-                PagedKVPoolSpec full_pool{
-                    .page_group_count      = physical_pages,
-                    .logical_page_capacity = page_count(plan.capacity),
-                    .table_rows            = static_cast<std::int32_t>(plan.max_concurrency),
-                    .plane_order           = PagedKVPlaneOrder::HeadMajor,
-                    .planes =
-                        {
-                            {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
-                            {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
-                        },
-                };
-                dflash.full = qwen3_6::PagedKVCacheLayout{
-                    .pool        = plan_paged_kv_pool(builder, full_pool),
-                    .layers      = 1,
-                    .max_context = plan.capacity,
-                    .kv_heads    = DFlashConfig::kv_heads,
-                    .head_dim    = DFlashConfig::head_dim,
-                    .dtype       = DType::BF16,
-                    .quant_group = 0,
-                };
-            }
             dflash.prefill_features = add_tensor(
                 builder, DType::BF16, {DFlashConfig::feature_rows, effective_prefill_chunk},
                 "DFlash prefill target features");
@@ -279,7 +272,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto dflash_batch_width = [&](std::int32_t batch) {
         std::uint32_t width = 0;
         for (const DFlashRoundShape& shape : plan.dflash_shapes) {
-            if (shape.max_batch >= static_cast<std::uint32_t>(batch)) {
+            if (shape.runs_batch(static_cast<std::uint32_t>(batch))) {
                 width = std::max(width, shape.verify_width);
             }
         }
@@ -288,7 +281,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto dflash_batch_tree = [&](std::int32_t batch) {
         bool tree = false;
         for (const DFlashRoundShape& shape : plan.dflash_shapes) {
-            tree = tree || (shape.max_batch >= static_cast<std::uint32_t>(batch) &&
+            tree = tree || (shape.runs_batch(static_cast<std::uint32_t>(batch)) &&
                             dflash_uses_tree_verify(shape.k, shape.verify_width));
         }
         return tree;
@@ -596,20 +589,18 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     matrix(layout, DType::BF16, DFlashConfig::feature_rows, tokens);
                 }
                 (void)workspace_recipe::dflash_context<DFlashConfig>(layout, tokens);
-                if constexpr (DFlashConfig::kind == qwen3_6::DFlashKind::DFlash2) {
-                    scratch(layout, std::max({ops::linear_workspace_capacity_bytes(
-                                                  QType::W8G32_F16S, DFlashConfig::hidden,
-                                                  DFlashConfig::feature_rows,
-                                                  ops::LinearPolicy::A16Only, tokens, tokens),
-                                              ops::linear_workspace_capacity_bytes(
-                                                  QType::Q4G64_F16S, DFlashConfig::hidden,
-                                                  DFlashConfig::feature_rows,
-                                                  ops::LinearPolicy::A16Only, tokens, tokens),
-                                              ops::linear_workspace_capacity_bytes(
-                                                  QType::NVFP4, DFlashConfig::hidden,
-                                                  DFlashConfig::feature_rows,
-                                                  ops::LinearPolicy::AllowA4, tokens, tokens)}));
-                }
+                scratch(
+                    layout,
+                    std::max(
+                        {ops::linear_workspace_capacity_bytes(
+                             QType::W8G32_F16S, DFlashConfig::hidden, DFlashConfig::feature_rows,
+                             ops::LinearPolicy::A16Only, tokens, tokens),
+                         ops::linear_workspace_capacity_bytes(
+                             QType::Q4G64_F16S, DFlashConfig::hidden, DFlashConfig::feature_rows,
+                             ops::LinearPolicy::A16Only, tokens, tokens),
+                         ops::linear_workspace_capacity_bytes(
+                             QType::NVFP4, DFlashConfig::hidden, DFlashConfig::feature_rows,
+                             ops::LinearPolicy::AllowA4, tokens, tokens)}));
                 {
                     auto layer = layout.scope();
                     (void)workspace_recipe::dflash_context_layer<DFlashConfig>(layout, tokens);
@@ -624,21 +615,89 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 matrix(layout, DType::I32, width, batch);
                 matrix(layout, DType::I32, std::max(width - 1, 1), batch);
                 matrix(layout, DType::BF16, DFlashConfig::hidden, tokens);
-                Tensor normalized;
-                if constexpr (DFlashConfig::kind == qwen3_6::DFlashKind::DFlash2) {
-                    normalized =
-                        workspace_recipe::matrix(layout, DType::BF16, DFlashConfig::hidden, tokens);
-                    const auto linear_scratch = [&](std::int32_t n, std::int32_t k) {
-                        return std::max(
-                            {ops::linear_workspace_capacity_bytes(QType::W8G32_F16S, n, k,
-                                                                  ops::LinearPolicy::A16Only,
-                                                                  tokens, tokens),
-                             ops::linear_workspace_capacity_bytes(QType::Q4G64_F16S, n, k,
-                                                                  ops::LinearPolicy::A16Only,
-                                                                  tokens, tokens),
-                             ops::linear_workspace_capacity_bytes(
-                                 QType::NVFP4, n, k, ops::LinearPolicy::AllowA4, tokens, tokens)});
-                    };
+                Tensor normalized =
+                    workspace_recipe::matrix(layout, DType::BF16, DFlashConfig::hidden, tokens);
+                const auto linear_scratch = [&](std::int32_t n, std::int32_t k) {
+                    return std::max(
+                        {ops::linear_workspace_capacity_bytes(
+                             QType::W8G32_F16S, n, k, ops::LinearPolicy::A16Only, tokens, tokens),
+                         ops::linear_workspace_capacity_bytes(
+                             QType::Q4G64_F16S, n, k, ops::LinearPolicy::A16Only, tokens, tokens),
+                         ops::linear_workspace_capacity_bytes(
+                             QType::NVFP4, n, k, ops::LinearPolicy::AllowA4, tokens, tokens)});
+                };
+                {
+                    auto attention = layout.scope();
+                    (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens,
+                                                                           normalized);
+                    scratch(layout, ops::swa_workspace_capacity_bytes({0, plan.capacity}, width,
+                                                                      width, batch));
+                    scratch(layout,
+                            linear_scratch(DFlashConfig::query_size + 2 * DFlashConfig::kv_size,
+                                           DFlashConfig::hidden));
+                    scratch(
+                        layout,
+                        std::max({ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                      QType::W8G32_F16S, DFlashConfig::hidden, width, width, batch),
+                                  ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                      QType::Q4G64_F16S, DFlashConfig::hidden, width, width, batch),
+                                  ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                      QType::NVFP4, DFlashConfig::hidden, width, width, batch)}));
+                    scratch(layout, linear_scratch(DFlashConfig::hidden, DFlashConfig::query_size));
+                }
+                {
+                    auto mlp = layout.scope();
+                    (void)workspace_recipe::dflash_mlp<DFlashConfig>(layout, tokens, normalized);
+                    scratch(layout,
+                            linear_scratch(2 * DFlashConfig::intermediate, DFlashConfig::hidden));
+                    scratch(layout,
+                            linear_scratch(DFlashConfig::hidden, DFlashConfig::intermediate));
+                    scratch(
+                        layout,
+                        std::max({ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                      QType::W8G32_F16S, DFlashConfig::hidden, width, width, batch),
+                                  ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                      QType::Q4G64_F16S, DFlashConfig::hidden, width, width, batch),
+                                  ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                      QType::NVFP4, DFlashConfig::hidden, width, width, batch)}));
+                }
+                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
+                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
+                // Compact selector ids (I32) and q (FP32) [16,k,B] panels stay live through the
+                // proposal head and path/tree selection whenever the round-state view is strided.
+                {
+                    const std::int32_t selector_columns = drafts * batch;
+                    matrix(layout, DType::I32, ops::kDflash2PathSelectTopK, selector_columns);
+                    matrix(layout, DType::FP32, ops::kDflash2PathSelectTopK, selector_columns);
+                }
+                if (plan.proposal_head == ProposalHead::Optimized) {
+                    matrix(layout, DType::BF16, Variant::draft_head_rows, drafts * batch);
+                } else {
+                    matrix(layout, DType::BF16, TextConfig::output_rows, drafts * batch);
+                }
+                const std::int32_t logit_rows = plan.proposal_head == ProposalHead::Optimized
+                                                    ? Variant::draft_head_rows
+                                                    : TextConfig::output_rows;
+                if (plan.proposal_head == ProposalHead::Optimized) {
+                    scratch(layout,
+                            ops::linear_workspace_capacity_bytes(
+                                QType::Q4G64_F16S, logit_rows, DFlashConfig::hidden,
+                                ops::LinearPolicy::A16Only, drafts * batch, drafts * batch));
+                } else {
+                    scratch(layout,
+                            ops::linear_workspace_capacity_bytes(
+                                QType::W8G32_F16S, logit_rows, DFlashConfig::hidden,
+                                ops::LinearPolicy::A16Only, drafts * batch, drafts * batch));
+                }
+                scratch(
+                    layout,
+                    std::max({ops::dflash2_path_select_workspace_capacity_bytes(
+                                  QType::W8G32_F16S, DFlashConfig::hidden, drafts, drafts, batch),
+                              ops::dflash2_path_select_workspace_capacity_bytes(
+                                  QType::Q4G64_F16S, DFlashConfig::hidden, drafts, drafts, batch),
+                              ops::dflash2_path_select_workspace_capacity_bytes(
+                                  QType::NVFP4, DFlashConfig::hidden, drafts, drafts, batch)}));
+                if constexpr (DFlashConfig::two_block_first > 0) {
                     {
                         auto attention = layout.scope();
                         (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens,
@@ -650,12 +709,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                DFlashConfig::hidden));
                         scratch(
                             layout,
-                            std::max({ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                          QType::W8G32_F16S, width, width, batch),
-                                      ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                          QType::Q4G64_F16S, width, width, batch),
-                                      ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                          QType::NVFP4, width, width, batch)}));
+                            std::max(
+                                {ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                     QType::W8G32_F16S, DFlashConfig::hidden, width, width, batch),
+                                 ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                     QType::Q4G64_F16S, DFlashConfig::hidden, width, width, batch),
+                                 ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                     QType::NVFP4, DFlashConfig::hidden, width, width, batch)}));
                         scratch(layout,
                                 linear_scratch(DFlashConfig::hidden, DFlashConfig::query_size));
                     }
@@ -669,119 +729,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                 linear_scratch(DFlashConfig::hidden, DFlashConfig::intermediate));
                         scratch(
                             layout,
-                            std::max({ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                          QType::W8G32_F16S, width, width, batch),
-                                      ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                          QType::Q4G64_F16S, width, width, batch),
-                                      ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                          QType::NVFP4, width, width, batch)}));
-                    }
-                } else {
-                    {
-                        auto attention = layout.scope();
-                        (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens);
-                        scratch(layout,
-                                std::max(ops::swa_workspace_capacity_bytes({0, plan.capacity},
-                                                                           width, width, batch),
-                                         ops::bidirectional_gqa_attention_workspace_capacity_bytes(
-                                             {0, plan.capacity}, width, width, batch)));
-                        scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                            QType::W8G32_F16S, DFlashConfig::hidden,
-                                            DFlashConfig::query_size, tokens, tokens));
-                    }
-                    {
-                        auto mlp = layout.scope();
-                        (void)workspace_recipe::dflash_mlp<DFlashConfig>(layout, tokens);
-                        scratch(layout, ops::linear_swiglu_workspace_capacity_bytes(
-                                            QType::W8G32_F16S, 2 * DFlashConfig::intermediate,
-                                            DFlashConfig::hidden, tokens, tokens));
-                        scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                            QType::W8G32_F16S, DFlashConfig::hidden,
-                                            DFlashConfig::intermediate, tokens, tokens));
-                    }
-                }
-                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
-                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
-                if (plan.proposal_head == ProposalHead::Optimized) {
-                    matrix(layout, DType::BF16, Variant::draft_head_rows, drafts * batch);
-                } else {
-                    matrix(layout, DType::BF16, TextConfig::output_rows, drafts * batch);
-                }
-                if constexpr (DFlashConfig::kind == qwen3_6::DFlashKind::DFlash2) {
-                    const std::int32_t logit_rows = plan.proposal_head == ProposalHead::Optimized
-                                                        ? Variant::draft_head_rows
-                                                        : TextConfig::output_rows;
-                    if (plan.proposal_head == ProposalHead::Optimized) {
-                        scratch(layout,
-                                ops::linear_workspace_capacity_bytes(
-                                    QType::Q4G64_F16S, logit_rows, DFlashConfig::hidden,
-                                    ops::LinearPolicy::A16Only, drafts * batch, drafts * batch));
-                    } else {
-                        scratch(layout,
-                                ops::linear_workspace_capacity_bytes(
-                                    QType::W8G32_F16S, logit_rows, DFlashConfig::hidden,
-                                    ops::LinearPolicy::A16Only, drafts * batch, drafts * batch));
-                    }
-                    scratch(layout, std::max({ops::dflash2_path_select_workspace_capacity_bytes(
-                                                  QType::W8G32_F16S, drafts, drafts, batch),
-                                              ops::dflash2_path_select_workspace_capacity_bytes(
-                                                  QType::Q4G64_F16S, drafts, drafts, batch),
-                                              ops::dflash2_path_select_workspace_capacity_bytes(
-                                                  QType::NVFP4, drafts, drafts, batch)}));
-                    scratch(layout, static_cast<std::size_t>(ops::kDflash2PathSelectTopK) *
-                                        static_cast<std::size_t>(drafts) *
-                                        static_cast<std::size_t>(batch) *
-                                        (sizeof(std::int32_t) + sizeof(float)));
-                    if constexpr (DFlashConfig::two_block_first > 0) {
-                        const auto linear_scratch = [&](std::int32_t n, std::int32_t k) {
-                            return std::max(
-                                {ops::linear_workspace_capacity_bytes(QType::W8G32_F16S, n, k,
-                                                                      ops::LinearPolicy::A16Only,
-                                                                      tokens, tokens),
-                                 ops::linear_workspace_capacity_bytes(QType::Q4G64_F16S, n, k,
-                                                                      ops::LinearPolicy::A16Only,
-                                                                      tokens, tokens),
-                                 ops::linear_workspace_capacity_bytes(QType::NVFP4, n, k,
-                                                                      ops::LinearPolicy::AllowA4,
-                                                                      tokens, tokens)});
-                        };
-                        {
-                            auto attention = layout.scope();
-                            (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens,
-                                                                                   normalized);
-                            scratch(layout, ops::swa_workspace_capacity_bytes({0, plan.capacity},
-                                                                              width, width, batch));
-                            scratch(layout, linear_scratch(DFlashConfig::query_size +
-                                                               2 * DFlashConfig::kv_size,
-                                                           DFlashConfig::hidden));
-                            scratch(layout,
-                                    std::max(
-                                        {ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                             QType::W8G32_F16S, width, width, batch),
-                                         ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                             QType::Q4G64_F16S, width, width, batch),
-                                         ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                             QType::NVFP4, width, width, batch)}));
-                            scratch(layout,
-                                    linear_scratch(DFlashConfig::hidden, DFlashConfig::query_size));
-                        }
-                        {
-                            auto mlp = layout.scope();
-                            (void)workspace_recipe::dflash_mlp<DFlashConfig>(layout, tokens,
-                                                                             normalized);
-                            scratch(layout, linear_scratch(2 * DFlashConfig::intermediate,
-                                                           DFlashConfig::hidden));
-                            scratch(layout, linear_scratch(DFlashConfig::hidden,
-                                                           DFlashConfig::intermediate));
-                            scratch(layout,
-                                    std::max(
-                                        {ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                             QType::W8G32_F16S, width, width, batch),
-                                         ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                             QType::Q4G64_F16S, width, width, batch),
-                                         ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
-                                             QType::NVFP4, width, width, batch)}));
-                        }
+                            std::max(
+                                {ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                     QType::W8G32_F16S, DFlashConfig::hidden, width, width, batch),
+                                 ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                     QType::Q4G64_F16S, DFlashConfig::hidden, width, width, batch),
+                                 ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(
+                                     QType::NVFP4, DFlashConfig::hidden, width, width, batch)}));
                     }
                 }
                 return finish(layout);
@@ -815,7 +769,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 if (plan.adaptive_draft) {
                     std::size_t panel_bytes = 0;
                     for (const DFlashRoundShape& shape : plan.dflash_shapes) {
-                        if (shape.max_batch < static_cast<std::uint32_t>(batch)) { continue; }
+                        if (!shape.runs_batch(static_cast<std::uint32_t>(batch))) { continue; }
                         const std::uint32_t k = shape.k;
                         const auto wk         = static_cast<std::int32_t>(shape.verify_width);
                         if (wk >= batch_verify) { continue; }
@@ -915,7 +869,7 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
         throw std::invalid_argument("mixed_forward_rounds must be at least 1");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("max_concurrency must be in [1,6]");
+        throw std::invalid_argument("max_concurrency must be in [1,12]");
     }
     const std::uint32_t logical_pages = page_count(options.max_context);
     const std::uint32_t minimum_pages = std::max(logical_pages, options.max_concurrency);
@@ -998,6 +952,7 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
                                options.xattn_tau);
     qwen3_6::detail::validate_configured_context_checkpoint_marks(options.context_checkpoint_marks,
                                                                   options.speculative.backend);
+    validate_kv_system_prompt_options(options.kv_ram_capacity_bytes, options.kv_ram_system_prompts);
     validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
                              options.kv_disk_location);
 }
@@ -1041,6 +996,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->xattn_tau                = inputs.xattn_tau;
     impl->xattn_min_len            = inputs.xattn_min_len;
     impl->kv_ram_capacity_bytes    = inputs.kv_ram_capacity_bytes;
+    impl->kv_ram_system_prompts    = inputs.kv_ram_system_prompts;
     impl->kv_disk_capacity_bytes   = inputs.kv_disk_capacity_bytes;
     impl->kv_disk_location         = inputs.kv_disk_location;
     impl->kv_disk_compress         = inputs.kv_disk_compress;
@@ -1095,7 +1051,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         } else {
             std::uint32_t max_planned = 0;
             for (const DFlashRoundShape& shape : impl->dflash_shapes) {
-                for (std::uint32_t batch_size = 1; batch_size <= shape.max_batch; ++batch_size) {
+                for (std::uint32_t batch_size = shape.min_batch; batch_size <= shape.max_batch;
+                     ++batch_size) {
                     for (const GraphExecutionProfile profile : dflash_graph_profiles(
                              impl->capacity, shape.k, batch_size, shape.verify_width)) {
                         max_planned = std::max(max_planned, profile.topology_class);
@@ -1105,59 +1062,36 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             const std::uint32_t k_stride =
                 qwen3_6::adaptive_k_stride(impl->max_concurrency, max_planned);
             std::vector<GraphExecutionProfile> expanded;
-            std::vector<std::uint32_t> expanded_w;
+            std::vector<GraphExecutionProfile> wide_batch_expanded;
             for (std::uint32_t shape_index = 0; shape_index < impl->dflash_shapes.size();
                  ++shape_index) {
                 const DFlashRoundShape& shape = impl->dflash_shapes[shape_index];
-                for (std::uint32_t batch_size = 1; batch_size <= shape.max_batch; ++batch_size) {
+                for (std::uint32_t batch_size = shape.min_batch; batch_size <= shape.max_batch;
+                     ++batch_size) {
                     const auto profiles = dflash_graph_profiles(impl->capacity, shape.k, batch_size,
                                                                 shape.verify_width);
                     for (const GraphExecutionProfile planned : profiles) {
                         const std::uint32_t topology = qwen3_6::adaptive_topology_class(
                             shape_index, k_stride, planned.topology_class, impl->max_concurrency,
                             batch_size);
-                        for (std::uint32_t variant = 0; variant < kDFlashExchangeVariants;
+                        for (std::uint32_t variant = 0; variant < qwen3_6::kGrammarExchangeVariants;
                              ++variant) {
                             GraphExecutionProfile folded = planned;
                             folded.topology_class =
-                                kDFlashExchangeVariants == 1
-                                    ? topology
-                                    : qwen3_6::grammar_exchange_topology(topology, variant == 1);
+                                qwen3_6::grammar_exchange_topology(topology, variant == 1);
                             expanded.push_back(folded);
-                            expanded_w.push_back(shape.verify_width);
+                            if (batch_size >= kDflash2WideGraphBatch) {
+                                wide_batch_expanded.push_back(folded);
+                            }
                         }
                     }
                 }
             }
-            if constexpr (DFlashConfig::kind == qwen3_6::DFlashKind::DFlash2) {
-                // DFlash2 captures one parallel proposal/verify schedule, not the
-                // autoregressive DFlash unroll. Its definitions share one executable per
-                // (K, B, topology), just like the other graph families.
-                impl->graph_allowance_bytes = graph_executables_allowance(
-                    graph_topology_count(expanded), "DFlash exact-b graph allowance");
-            } else {
-                std::vector<std::pair<std::uint32_t, std::size_t>> classes;
-                for (std::size_t i = 0; i < expanded.size(); ++i) {
-                    const std::uint64_t final_visible = std::min<std::uint64_t>(
-                        impl->capacity,
-                        static_cast<std::uint64_t>(expanded[i].max) + expanded_w[i]);
-                    const std::size_t allowance = (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
-                    const auto existing =
-                        std::find_if(classes.begin(), classes.end(), [&](const auto& entry) {
-                            return entry.first == expanded[i].topology_class;
-                        });
-                    if (existing == classes.end()) {
-                        classes.emplace_back(expanded[i].topology_class, allowance);
-                    } else {
-                        existing->second = std::max(existing->second, allowance);
-                    }
-                }
-                for (const auto& [topology_class, allowance] : classes) {
-                    (void)topology_class;
-                    impl->graph_allowance_bytes = checked_add(
-                        impl->graph_allowance_bytes, allowance, "DFlash exact-b graph allowance");
-                }
-            }
+            // Each DFlash2 graph captures one parallel proposal/verify schedule; its
+            // definitions share one executable per (K, B, topology), like the other graph
+            // families.
+            impl->graph_allowance_bytes = dflash2_graph_executables_allowance(
+                graph_topology_count(expanded), graph_topology_count(wide_batch_expanded));
         }
     }
 
@@ -1201,14 +1135,14 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .use_cuda_graph = options.use_cuda_graph,
         .device         = options.device,
         .kv_ram_capacity_bytes    = options.kv_ram_capacity_bytes,
+        .kv_ram_system_prompts    = options.kv_ram_system_prompts,
         .kv_disk_capacity_bytes   = options.kv_disk_capacity_bytes,
         .kv_disk_location         = options.kv_disk_location,
         .kv_disk_compress         = options.kv_disk_compress,
         .model_id                 = options.model_id,
         .weights_id               = options.weights_id,
         .artifact_tensor_identity = options.artifact_tensor_identity,
-        .context_checkpoint_marks =
-            qwen3_6::detail::resolved_prefill_context_marks(options.context_checkpoint_marks),
+        .context_checkpoint_marks = options.context_checkpoint_marks,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);

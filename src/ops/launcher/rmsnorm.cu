@@ -41,14 +41,6 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
             reinterpret_cast<const __nv_bfloat162*>(w_bf16),
             reinterpret_cast<const __nv_bfloat162*>(z_bf16),
             reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
-    } else if (aligned2 && d == 2048 && Epilogue == RmsEpilogue::Plain) {
-        // The 512-thread CTA is faster than 128/256-thread alternatives at every measured DFlash
-        // extent and reaches the same-topology payload floor at the prefill endpoint.
-        rmsnorm_d2048_bf16x2_kernel<Epilogue><<<static_cast<unsigned int>(rows), 512, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(w_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(z_bf16),
-            reinterpret_cast<__nv_bfloat162*>(out_bf16), rows, eps);
     } else if (aligned2 && d >= 512 && d <= 3072 && d % 512 == 0) {
         rmsnorm_cta_bf16x2_kernel<Epilogue, 256, 6>
             <<<static_cast<unsigned int>(rows), 256, 0, stream>>>(
@@ -72,7 +64,7 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
 } // namespace
 
 void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
-                    const Tensor* z, Tensor& out, cudaStream_t stream) {
+                    const Tensor* z, RmsNormGate gate, Tensor& out, cudaStream_t stream) {
     const std::int32_t d = x.ne[0];
     if (d <= 0) { throw std::invalid_argument("rmsnorm: ne[0] must be positive"); }
     const std::int64_t rows = out.numel() / d;
@@ -87,7 +79,10 @@ void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_
     const bool aligned2 =
         ((x_addr | w_addr | z_addr | o_addr) & (alignof(__nv_bfloat162) - 1)) == 0;
 
-    if (z != nullptr) {
+    if (z != nullptr && gate == RmsNormGate::Sigmoid) {
+        launch_rmsnorm<RmsEpilogue::SigmoidGated>(x, weight, z, out, d, rows, eps, aligned2,
+                                                  stream);
+    } else if (z != nullptr) {
         launch_rmsnorm<RmsEpilogue::Gated>(x, weight, z, out, d, rows, eps, aligned2, stream);
     } else if (unit_offset) {
         launch_rmsnorm<RmsEpilogue::Offset>(x, weight, nullptr, out, d, rows, eps, aligned2,

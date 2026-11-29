@@ -16,12 +16,9 @@ The executable `--help` output is the exact source for command-line option spell
 
 ## Model artifacts
 
-| Model | Weights | Download | Versioned model card source |
+| Model | Weights | Download | Artifact contract |
 |---|---|---|---|
-| Qwen3.6-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) | [model card](../model-cards/Qwen3.6-27B-NInfer/README.md) |
-| Qwen3.6-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) | [model card](../model-cards/Qwen3.6-27B-nvfp4-NInfer/README.md) |
-| Qwen3.8-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | [model card](../model-cards/Qwen3.8-27B-NInfer/README.md) |
-| Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
+| Qwen3.8-27B | `nvfp4` | [Hugging Face](https://huggingface.co/Ostfralla/Qwen3.8-27B-NVFP4-NInfer) | [artifact contract](maintainer/qwen3.8-27b-artifact.md) |
 
 ## Repository-local guides
 
@@ -55,6 +52,7 @@ Runtime and Op references:
 - [DFlash2 chain verify speed and historical tree A/Bs](maintainer/dflash2-tree-speed.md)
 - [ReplaySSM GDN technical reference](maintainer/replayssm-gdn.md)
 - [Linear benchmark contract and registered suites](maintainer/linear-benchmark.md)
+- [Ladder benchmark: sampler and model quality at low GPU cost](maintainer/ladder-benchmark.md)
 - [Code-quality gates: warnings, clang-tidy, formatters, linters, sanitizers](maintainer/code-quality.md)
 - [Merging into master: the full gate set and how to record it](maintainer/merging-to-master.md)
 - [Upstream (Neroued/ninfer) sync log and review watermark](maintainer/upstream-sync.md)
@@ -64,13 +62,19 @@ Artifact and model references:
 - [NInfer artifact container](maintainer/artifact-container.md)
 - [Persistent tensor numeric formats](maintainer/tensor-formats.md)
 - [Persistent storage layouts](maintainer/storage-layouts.md)
-- [Qwen3.6-27B model semantics and family/Variant structure](maintainer/qwen3.6-27b-model.md)
-- [Qwen3.6-27B artifact contracts, including NVFP4](maintainer/qwen3.6-27b-artifact.md)
-- [Qwen3.8-27B artifact contract](maintainer/qwen3.8-27b-artifact.md)
-- [Qwen3.6-35B-A3B model semantics](maintainer/qwen3.6-35b-a3b-model.md)
-- [Qwen3.6-35B-A3B artifact contracts](maintainer/qwen3.6-35b-a3b-artifact.md)
+- [Qwen3.6-family 27B model semantics and family/Variant structure](maintainer/qwen3.6-27b-model.md)
+- [Qwen3.8-27B artifact contract: inventory, formats, conversion, and binding](maintainer/qwen3.8-27b-artifact.md)
+- [Qwen3.8-Flash-Next artifact: inventory, formats, routed-expert records, and conversion](maintainer/qwen3.8-flash-next-artifact.md)
 
 Pending plans:
+
+- [Qwen3.8-Flash-Next target](maintainer/qwen3.8-flash-next-plan.md) records the measured
+  baseline to beat, the memory budgets, the Program and Engine-integration design, measurements,
+  and the open phases.
+
+- [Flash-Next adaptive expert residency](maintainer/qwen3.8-flash-next-adaptive-residency.md)
+  designs adaptive expert placement across the RTX 5090, the R9700 helper, host RAM and the
+  artifact, in four phases with their gates.
 
 - [DFlash A8 verification follow-ups](maintainer/dflash-a8-followups.md) lists measured
   attribution and candidate speedups after the A8/A8 default, with per-candidate outcomes.

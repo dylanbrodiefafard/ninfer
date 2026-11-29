@@ -1,0 +1,165 @@
+{
+ "measured_on": "2026-11-08",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "driver": "580.178.04",
+  "vram_mib": 32607,
+  "cuda_runtime": "13.1"
+ },
+ "artifact": {
+  "filename": "qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer",
+  "size_bytes": 19589713920,
+  "variant": "Ostfralla NVFP4 main weights, DFlash2 NVFP4 matrices and BF16 selector codebooks"
+ },
+ "settings": {
+  "max_context": 262144,
+  "prefill_chunk": 4096,
+  "kv_capacity": "auto",
+  "headroom_mib": 32,
+  "kv_dtype": "nvfp4",
+  "cuda_graphs": true,
+  "speculative_backend": "dflash",
+  "draft_tokens": 7,
+  "adaptive_draft": true,
+  "optimized_proposal_head": true,
+  "vision": false,
+  "ram_prefix_cache": false,
+  "disk_prefix_cache": false,
+  "device_stack_bytes_per_thread": 384
+ },
+ "measurement": "Resolved shared token capacity after each server startup; then one request per lane (lane 0 with an 18,400-token prompt, others short) decoded 64 tokens. GPU memory used was sampled when ready and after decode. C9-C12 were measured on the C1-C12 build with the same command; that build reproduced the C8 capacity exactly.",
+ "results": [
+  {
+   "concurrency": 1,
+   "shared_kv_tokens": 262144,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 6265303296,
+   "cuda_graph_allowance_bytes": 76546048,
+   "cuda_graph_observed_bytes": 44040192,
+   "available_after_startup_bytes": 9584836608,
+   "requests_completed": 1
+  },
+  {
+   "concurrency": 2,
+   "shared_kv_tokens": 524288,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 11440908288,
+   "cuda_graph_allowance_bytes": 136314880,
+   "cuda_graph_observed_bytes": 104857600,
+   "available_after_startup_bytes": 4404871168,
+   "requests_completed": 2
+  },
+  {
+   "concurrency": 3,
+   "shared_kv_tokens": 742208,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787924224,
+   "cuda_graph_allowance_bytes": 196083712,
+   "cuda_graph_observed_bytes": 157286400,
+   "available_after_startup_bytes": 61669376,
+   "requests_completed": 3
+  },
+  {
+   "concurrency": 4,
+   "shared_kv_tokens": 724096,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787168512,
+   "cuda_graph_allowance_bytes": 255852544,
+   "cuda_graph_observed_bytes": 213909504,
+   "available_after_startup_bytes": 61669376,
+   "requests_completed": 4
+  },
+  {
+   "concurrency": 5,
+   "shared_kv_tokens": 706496,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787410176,
+   "cuda_graph_allowance_bytes": 305659904,
+   "cuda_graph_observed_bytes": 260046848,
+   "available_after_startup_bytes": 61669376,
+   "requests_completed": 5
+  },
+  {
+   "concurrency": 6,
+   "shared_kv_tokens": 688704,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787664128,
+   "cuda_graph_allowance_bytes": 355467264,
+   "cuda_graph_observed_bytes": 308281344,
+   "available_after_startup_bytes": 61669376,
+   "requests_completed": 6
+  },
+  {
+   "concurrency": 7,
+   "shared_kv_tokens": 670720,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787923712,
+   "cuda_graph_allowance_bytes": 405274624,
+   "cuda_graph_observed_bytes": 367001600,
+   "available_after_startup_bytes": 51183616,
+   "requests_completed": 7
+  },
+  {
+   "concurrency": 8,
+   "shared_kv_tokens": 652544,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15788192512,
+   "cuda_graph_allowance_bytes": 455081984,
+   "cuda_graph_observed_bytes": 415236096,
+   "available_after_startup_bytes": 53280768,
+   "requests_completed": 8
+  },
+  {
+   "concurrency": 9,
+   "shared_kv_tokens": 633600,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787829760,
+   "cuda_graph_allowance_bytes": 514850816,
+   "cuda_graph_observed_bytes": 473956352,
+   "available_after_startup_bytes": 55377920,
+   "requests_completed": 9
+  },
+  {
+   "concurrency": 10,
+   "shared_kv_tokens": 612736,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787070720,
+   "cuda_graph_allowance_bytes": 606076928,
+   "cuda_graph_observed_bytes": 559939584,
+   "available_after_startup_bytes": 59572224,
+   "requests_completed": 10
+  },
+  {
+   "concurrency": 11,
+   "shared_kv_tokens": 591744,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787503360,
+   "cuda_graph_allowance_bytes": 697303040,
+   "cuda_graph_observed_bytes": 641728512,
+   "available_after_startup_bytes": 65863680,
+   "requests_completed": 11
+  },
+  {
+   "concurrency": 12,
+   "shared_kv_tokens": 570560,
+   "available_after_weights_bytes": 15821766656,
+   "runtime_reservation_bytes": 15787942912,
+   "cuda_graph_allowance_bytes": 788529152,
+   "cuda_graph_observed_bytes": 719323136,
+   "available_after_startup_bytes": 80543744,
+   "requests_completed": 12
+  }
+ ],
+ "gpu_lock": "/tmp/ninfer-gpu-queue.lock",
+ "validation": {
+  "startup_configurations": 12,
+  "all_servers_healthy": true,
+  "all_requests_completed": true,
+  "min_free_after_startup_mib": 48.8125,
+  "max_gpu_used_growth_after_decode_mib": 2
+ },
+ "raw_reports": [
+  "profiles/kvcap-20261107/",
+  "profiles/kvcap-20261108/"
+ ]
+}

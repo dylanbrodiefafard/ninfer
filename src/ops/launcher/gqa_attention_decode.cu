@@ -10,13 +10,9 @@
 #include "core/device.h" // CUDA_CHECK
 #include "ninfer/ops/gqa_attention.h"
 
-#include <charconv>
 #include <cstdint>
-#include <cstdlib> // NINFER_S3_STRICT_PV
-#include <cstring>
 #include <stdexcept>
-#include <string>
-#include <system_error>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -188,26 +184,14 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
             launch.template operator()<6, 2, 32, false>();
         }
     } else if constexpr (TokenTile == 5) {
-        if constexpr (Geometry::GroupSize == 6) {
-            // Two Q row tiles for the 27B group of six.
-            if (implementation_window > 128 && implementation_window <= 512) {
-                launch.template operator()<32, 1, 32, false>();
-            } else if (implementation_window <= 1029) {
-                launch.template operator()<16, 1, 32, false>();
-            } else {
-                launch.template operator()<8, 2, 32, false>();
-            }
+        static_assert(Geometry::GroupSize == 6, "T=5 decode tiles assume the group of six");
+        // Two Q row tiles for the group of six.
+        if (implementation_window > 128 && implementation_window <= 512) {
+            launch.template operator()<32, 1, 32, false>();
+        } else if (implementation_window <= 1029) {
+            launch.template operator()<16, 1, 32, false>();
         } else {
-            // Three Q row tiles for the 35B group of eight. The 24/12-warp
-            // routes retain eight/four consumer warps per tile; the 6-warp
-            // route is reserved for long windows where CTA residency wins.
-            if (implementation_window <= 1029) {
-                launch.template operator()<24, 1, 32, false>();
-            } else if (implementation_window <= 4096) {
-                launch.template operator()<12, 1, 32, false>();
-            } else {
-                launch.template operator()<6, 2, 32, false>();
-            }
+            launch.template operator()<8, 2, 32, false>();
         }
     } else if constexpr (TokenTile == 4) {
         if (implementation_window <= 1029) {
@@ -221,38 +205,48 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
     CUDA_CHECK(cudaGetLastError());
 }
 
-// T>=6 windows in (8198, 32768] use the two-stage pipelined NVFP4 kernel. Its double buffers
-// admit one CTA per SM, which wins only while the grid fits one wave, so these launches cap the
-// split count to one wave of the batch grid. Wider windows keep two single-stage CTAs per SM.
+// T>=6 windows in (8198, 32768] use the two-stage pipelined NVFP4 kernel, whose double buffers
+// admit one CTA per SM. Wider windows keep two single-stage CTAs per SM.
 constexpr std::int32_t kRtx5090SmCount = 170;
 
 bool nvfp4_pipelined_window(std::int32_t implementation_window) {
     return implementation_window > 8198 && implementation_window <= 32768;
 }
 
+// Exact-NVFP4 windows through 32768 launch at most one resident wave of the batch grid: more,
+// shorter splits only add per-CTA setup and reduce traffic. A split's page-id staging covers 64
+// pages, which bounds it below. Wider windows keep the device split policy, because their partial
+// waves imbalance worse than the extra splits cost.
 template <typename Geometry>
-std::int32_t nvfp4_pipelined_splits(std::int32_t capacity, std::int32_t implementation_window,
-                                    std::int32_t batch_size) {
+std::int32_t nvfp4_wave_splits(std::int32_t capacity, std::int32_t implementation_window,
+                               std::int32_t batch_size, std::int32_t ctas_per_sm) {
+    if (implementation_window > 32768) { return capacity; }
     const std::int32_t wave =
-        std::max<std::int32_t>(1, kRtx5090SmCount / (Geometry::KVHeads * batch_size));
-    // A split's page-id staging covers 64 pages.
+        std::max<std::int32_t>(1, kRtx5090SmCount * ctas_per_sm / (Geometry::KVHeads * batch_size));
     const std::int32_t page_floor = div_up(implementation_window, 64 * kPagedKVPageSize);
     return std::min(capacity, std::max(wave, page_floor));
 }
 
+// Launches the partial pass with at most split_capacity splits and returns the split count it
+// used; the reduce must consume the same count.
 template <typename Geometry, int TokenTile, bool MultiBatch, bool Masked, bool TreeMasked,
           typename CacheInput>
-void launch_tc_partial_nvfp4(const Tensor& q, CacheInput input, const Tensor& pos, float scale,
-                             PagedKVBatchLayerView cache, const GqaSmallTInvocation& invocation,
-                             std::int32_t logical_capacity, std::int32_t implementation_window,
-                             std::int32_t splits, Tensor& partial_acc, Tensor& partial_m,
-                             Tensor& partial_l, cudaStream_t stream) {
+[[nodiscard]] std::int32_t
+launch_tc_partial_nvfp4(const Tensor& q, CacheInput input, const Tensor& pos, float scale,
+                        PagedKVBatchLayerView cache, const GqaSmallTInvocation& invocation,
+                        std::int32_t logical_capacity, std::int32_t implementation_window,
+                        std::int32_t split_capacity, Tensor& partial_acc, Tensor& partial_m,
+                        Tensor& partial_l, cudaStream_t stream) {
+    std::int32_t splits   = split_capacity;
     Tensor& cache_k       = cache.k_pages;
     Tensor& cache_v       = cache.v_pages;
     Tensor& cache_k_scale = cache.k_scale_pages;
     Tensor& cache_v_scale = cache.v_scale_pages;
     auto launch           = [&]<int WarpsPerCta, int MinBlocksPerSm, int KeyBlock, bool Pipelined,
                                 bool DynamicArena>() {
+        splits = nvfp4_wave_splits<Geometry>(split_capacity, implementation_window,
+                                             static_cast<std::int32_t>(invocation.batch_size),
+                                             MinBlocksPerSm);
         const dim3 grid(Geometry::KVHeads, splits, invocation.batch_size);
         constexpr std::size_t kDynamicBytes =
             DynamicArena ? static_cast<std::size_t>(
@@ -306,22 +300,13 @@ void launch_tc_partial_nvfp4(const Tensor& q, CacheInput input, const Tensor& po
             launch.template operator()<6, 2, 32, false, false>();
         }
     } else if constexpr (TokenTile == 5) {
-        if constexpr (Geometry::GroupSize == 6) {
-            if (implementation_window > 128 && implementation_window <= 512) {
-                launch.template operator()<32, 1, 32, false, false>();
-            } else if (implementation_window <= 1029) {
-                launch.template operator()<16, 1, 32, false, false>();
-            } else {
-                launch.template operator()<8, 2, 32, false, false>();
-            }
+        static_assert(Geometry::GroupSize == 6, "T=5 decode tiles assume the group of six");
+        if (implementation_window > 128 && implementation_window <= 512) {
+            launch.template operator()<32, 1, 32, false, false>();
+        } else if (implementation_window <= 1029) {
+            launch.template operator()<16, 1, 32, false, false>();
         } else {
-            if (implementation_window <= 1029) {
-                launch.template operator()<24, 1, 32, false, false>();
-            } else if (implementation_window <= 4096) {
-                launch.template operator()<12, 1, 32, false, false>();
-            } else {
-                launch.template operator()<6, 2, 32, false, false>();
-            }
+            launch.template operator()<8, 2, 32, false, false>();
         }
     } else if constexpr (TokenTile == 4) {
         if (implementation_window <= 1029) {
@@ -333,6 +318,7 @@ void launch_tc_partial_nvfp4(const Tensor& q, CacheInput input, const Tensor& po
         launch.template operator()<8, 2, 32, false, false>();
     }
     CUDA_CHECK(cudaGetLastError());
+    return splits;
 }
 
 PagedKVBatchLayerView single_row_batch_view(const PagedKVLayerView& cache) {
@@ -355,7 +341,6 @@ PagedKVBatchLayerView single_row_batch_view(const PagedKVLayerView& cache) {
 
 std::int32_t gqa_attention_small_t_max_tokens(std::int32_t q_heads) {
     if (q_heads == Gqa27Geometry::QHeads) { return Gqa27Geometry::SmallTMaxTokens; }
-    if (q_heads == Gqa35Geometry::QHeads) { return Gqa35Geometry::SmallTMaxTokens; }
     throw std::invalid_argument("gqa_attention small-T: unsupported head geometry");
 }
 
@@ -373,9 +358,6 @@ std::int32_t gqa_attention_split_capacity(std::int32_t q_heads, std::int32_t tok
     if (q_heads == Gqa27Geometry::QHeads) {
         return gqa_small_t_launch_capacity<Gqa27Geometry>(envelope, tokens, cache_dtype);
     }
-    if (q_heads == Gqa35Geometry::QHeads) {
-        return gqa_small_t_launch_capacity<Gqa35Geometry>(envelope, tokens, cache_dtype);
-    }
     throw std::invalid_argument("gqa_attention split capacity: unsupported head geometry");
 }
 
@@ -385,24 +367,18 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                                       const GqaSmallTInvocation& invocation,
                                       GqaExecutionEnvelope envelope, Tensor& partial_acc,
                                       Tensor& partial_m, Tensor& partial_l, Tensor& out,
-                                      cudaStream_t stream, float keep_frac,
-                                      const GqaSmallTKeepScratch& keep) {
-    if (keep_frac <= 0.0f || keep_frac > 1.0f) {
-        throw std::invalid_argument("gqa_attention_small_t_launch: keep_frac must be in (0, 1]");
-    }
+                                      cudaStream_t stream) {
     const auto logical_capacity      = static_cast<std::int32_t>(envelope.max_visible_keys);
     const auto implementation_window = static_cast<std::int32_t>(envelope.max_visible_keys);
-    const std::int32_t splits_base =
+    // The exact-NVFP4 partial launch may use fewer splits than this capacity and reports the
+    // count the reduce consumes.
+    std::int32_t splits =
         gqa_small_t_launch_capacity<Geometry>(envelope, invocation.width, cache.dtype);
-    const std::int32_t splits =
-        cache.dtype == DType::U8 && !cache.sage_pv && invocation.width >= 6 &&
-                nvfp4_pipelined_window(implementation_window)
-            ? nvfp4_pipelined_splits<Geometry>(splits_base, implementation_window,
-                                               static_cast<std::int32_t>(invocation.batch_size))
-            : splits_base;
 
-    // BF16 keeps its row-tile warp count; INT8 selects its producer/consumer
-    // geometry inside launch_tc_partial_i8.
+    // BF16 keeps its row-tile warp count; INT8 and NVFP4 select their producer/consumer
+    // geometry inside their launchers. A cached launch is batch-1, unmasked and untree'd
+    // (gqa_attention_cached_small_t_launch builds no mask, tree or table), so it compiles only
+    // that profile.
 #define NINFER_GQA_SMALL_T_DISPATCH(TOKENS, WARPS)                                                 \
     do {                                                                                           \
         const auto launch_profile = [&]<bool MultiBatch, bool Masked, bool TreeMasked>() {         \
@@ -414,11 +390,10 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                 if (cache.sage_pv) {                                                               \
                     launch_tc_partial_nvfp4s3<Geometry, (TOKENS), MultiBatch, Masked>(             \
                         q, input, pos, scale, cache, invocation, logical_capacity,                 \
-                        implementation_window, splits, partial_acc, partial_m, partial_l, stream,  \
-                        keep_frac, keep.keep_tiles, keep.keep_count, keep.split_off,               \
-                        keep.max_keep);                                                            \
+                        implementation_window, splits, partial_acc, partial_m, partial_l, stream); \
                 } else {                                                                           \
-                    launch_tc_partial_nvfp4<Geometry, (TOKENS), MultiBatch, Masked, TreeMasked>(   \
+                    splits = launch_tc_partial_nvfp4<Geometry, (TOKENS), MultiBatch, Masked,       \
+                                                     TreeMasked>(                                  \
                         q, input, pos, scale, cache, invocation, logical_capacity,                 \
                         implementation_window, splits, partial_acc, partial_m, partial_l, stream); \
                 }                                                                                  \
@@ -429,25 +404,29 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                                                    partial_m, partial_l, stream);                  \
             }                                                                                      \
         };                                                                                         \
-        const bool masked       = invocation.valid_columns != nullptr;                             \
-        const bool tree         = invocation.ancestor_mask != nullptr;                             \
-        const auto launch_batch = [&]<bool TreeMasked>() {                                         \
-            if (invocation.batch_size == 1) {                                                      \
-                if (masked) {                                                                      \
-                    launch_profile.template operator()<false, true, TreeMasked>();                 \
-                } else {                                                                           \
-                    launch_profile.template operator()<false, false, TreeMasked>();                \
-                }                                                                                  \
-            } else if (masked) {                                                                   \
-                launch_profile.template operator()<true, true, TreeMasked>();                      \
-            } else {                                                                               \
-                launch_profile.template operator()<true, false, TreeMasked>();                     \
-            }                                                                                      \
-        };                                                                                         \
-        if (tree) {                                                                                \
-            launch_batch.template operator()<true>();                                              \
+        if constexpr (std::is_same_v<CacheInput, GqaCachedInput>) {                                \
+            launch_profile.template operator()<false, false, false>();                             \
         } else {                                                                                   \
-            launch_batch.template operator()<false>();                                             \
+            const bool masked       = invocation.valid_columns != nullptr;                         \
+            const bool tree         = invocation.ancestor_mask != nullptr;                         \
+            const auto launch_batch = [&]<bool TreeMasked>() {                                     \
+                if (invocation.batch_size == 1) {                                                  \
+                    if (masked) {                                                                  \
+                        launch_profile.template operator()<false, true, TreeMasked>();             \
+                    } else {                                                                       \
+                        launch_profile.template operator()<false, false, TreeMasked>();            \
+                    }                                                                              \
+                } else if (masked) {                                                               \
+                    launch_profile.template operator()<true, true, TreeMasked>();                  \
+                } else {                                                                           \
+                    launch_profile.template operator()<true, false, TreeMasked>();                 \
+                }                                                                                  \
+            };                                                                                     \
+            if (tree) {                                                                            \
+                launch_batch.template operator()<true>();                                          \
+            } else {                                                                               \
+                launch_batch.template operator()<false>();                                         \
+            }                                                                                      \
         }                                                                                          \
     } while (0)
 
@@ -487,62 +466,28 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
     }
 #undef NINFER_GQA_SMALL_T_DISPATCH
 
-    constexpr int kReduceBlock = 256;
-    // NINFER_SMALL_T_REDUCE_DCHUNK: override the reduce's d-chunk (default 64).
-    // A smaller DChunk spawns QHeads x (256/DChunk) x width blocks (vs 96 at 64)
-    // and widens the in-block quarters to 256/DChunk, raising occupancy so the
-    // long-scoreboard global-load latency is hidden. Numerics are unchanged in
-    // expectation (m/l stats are d-independent; only the acc sum order moves).
-    // A value other than 8, 16, 32, or 64 is rejected rather than ignored.
-    static const int reduce_dchunk = [] {
-        const char* e = std::getenv("NINFER_SMALL_T_REDUCE_DCHUNK");
-        if (e == nullptr) { return 64; }
-        const char* const last  = e + std::strlen(e);
-        int v                   = 0;
-        const auto [end, error] = std::from_chars(e, last, v);
-        if (error != std::errc{} || end != last || (v != 8 && v != 16 && v != 32 && v != 64)) {
-            throw std::invalid_argument(
-                std::string("NINFER_SMALL_T_REDUCE_DCHUNK must be 8, 16, 32, or 64, got '") + e +
-                "'");
-        }
-        return v;
-    }();
-    const dim3 reduce_grid(Geometry::QHeads, div_up(kGqaHeadDim, reduce_dchunk),
+    constexpr int kReduceBlock  = 256;
+    constexpr int kReduceDChunk = 64;
+    const dim3 reduce_grid(Geometry::QHeads, kGqaHeadDim / kReduceDChunk,
                            invocation.width * invocation.batch_size);
     const auto launch_reduce = [&]<bool Int8, bool MultiBatch, bool Masked, bool Offset>() {
-        const auto launch_for_dchunk = [&]<int DChunk>() {
-            // Staged-reduce dynamic smem: m_s + l_s (4B per split), a 16B pad for
-            // the 16B-aligned acc_s base, and the split-major acc_s (DChunk bf16
-            // per split) sized for the capacity.
-            const std::size_t reduce_smem_bytes =
-                2 * sizeof(float) * splits + 16 + static_cast<std::size_t>(DChunk) * 2 * splits;
-            gqa_attention_small_t_reduce_output_kernel<Geometry, DChunk, Int8, MultiBatch, Masked,
-                                                       Offset>
-                <<<reduce_grid, kReduceBlock, reduce_smem_bytes, stream>>>(
-                    static_cast<const __nv_bfloat16*>(partial_acc.data),
-                    static_cast<const float*>(partial_m.data),
-                    static_cast<const float*>(partial_l.data),
-                    static_cast<const std::int32_t*>(pos.data),
-                    invocation.valid_columns == nullptr
-                        ? nullptr
-                        : static_cast<const std::int32_t*>(invocation.valid_columns->data),
-                    invocation.width, invocation.full_width, invocation.column_begin,
-                    invocation.batch_size, splits, static_cast<__nv_bfloat16*>(out.data));
-        };
-        switch (reduce_dchunk) {
-        case 8:
-            launch_for_dchunk.template operator()<8>();
-            break;
-        case 16:
-            launch_for_dchunk.template operator()<16>();
-            break;
-        case 32:
-            launch_for_dchunk.template operator()<32>();
-            break;
-        default:
-            launch_for_dchunk.template operator()<64>();
-            break;
-        }
+        // Staged-reduce dynamic smem: m_s + l_s (4B per split), a 16B pad for the 16B-aligned
+        // acc_s base, and the split-major acc_s (kReduceDChunk bf16 per split) sized for the
+        // capacity.
+        const std::size_t reduce_smem_bytes =
+            2 * sizeof(float) * splits + 16 + static_cast<std::size_t>(kReduceDChunk) * 2 * splits;
+        gqa_attention_small_t_reduce_output_kernel<Geometry, kReduceDChunk, Int8, MultiBatch,
+                                                   Masked, Offset>
+            <<<reduce_grid, kReduceBlock, reduce_smem_bytes, stream>>>(
+                static_cast<const __nv_bfloat16*>(partial_acc.data),
+                static_cast<const float*>(partial_m.data),
+                static_cast<const float*>(partial_l.data),
+                static_cast<const std::int32_t*>(pos.data),
+                invocation.valid_columns == nullptr
+                    ? nullptr
+                    : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+                invocation.width, invocation.full_width, invocation.column_begin,
+                invocation.batch_size, splits, static_cast<__nv_bfloat16*>(out.data));
     };
     const bool masked         = invocation.valid_columns != nullptr;
     const auto launch_profile = [&]<bool Int8, bool MultiBatch, bool Masked>() {
@@ -580,8 +525,7 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
                                   std::int32_t column_begin, std::int32_t width,
                                   Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
                                   Tensor& out, cudaStream_t stream, const Tensor& ancestor_mask,
-                                  const Tensor& prefix_lengths, float keep_frac,
-                                  const GqaSmallTKeepScratch& keep) {
+                                  const Tensor& prefix_lengths) {
     const GqaAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
                                static_cast<const __nv_bfloat16*>(v.data)};
     const GqaSmallTInvocation invocation{
@@ -594,24 +538,19 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
         .width          = width,
         .batch_size     = q.ne[3],
     };
-    if (q.ne[1] == Gqa27Geometry::QHeads) {
-        gqa_attention_small_t_launch_for<Gqa27Geometry>(
-            q, input, positions, scale, cache, invocation, envelope, partial_acc, partial_m,
-            partial_l, out, stream, keep_frac, keep);
-        return;
+    if (q.ne[1] != Gqa27Geometry::QHeads) {
+        throw std::invalid_argument("gqa_attention small-T: unsupported head geometry");
     }
-    gqa_attention_small_t_launch_for<Gqa35Geometry>(q, input, positions, scale, cache, invocation,
+    gqa_attention_small_t_launch_for<Gqa27Geometry>(q, input, positions, scale, cache, invocation,
                                                     envelope, partial_acc, partial_m, partial_l,
-                                                    out, stream, keep_frac, keep);
+                                                    out, stream);
 }
 
 void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& positions, float scale,
                                          const PagedKVLayerView& cache,
                                          GqaExecutionEnvelope envelope, Tensor& partial_acc,
                                          Tensor& partial_m, Tensor& partial_l, Tensor& out,
-                                         cudaStream_t stream, float keep_frac,
-                                         const GqaSmallTKeepScratch& keep,
-                                         GqaS3DecodeRankDump* rank_dump) {
+                                         cudaStream_t stream) {
     const GqaCachedInput input{};
     const GqaSmallTInvocation invocation{
         .valid_columns = nullptr,
@@ -621,54 +560,12 @@ void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& position
         .width         = q.ne[2],
         .batch_size    = 1,
     };
-    const PagedKVBatchLayerView batch_cache = single_row_batch_view(cache);
-    const std::int32_t splits =
-        detail::gqa_attention_split_capacity(q.ne[1], q.ne[2], cache.dtype, envelope);
-    if (q.ne[1] == Gqa27Geometry::QHeads) {
-        gqa_attention_small_t_launch_for<Gqa27Geometry>(
-            q, input, positions, scale, batch_cache, invocation, envelope, partial_acc, partial_m,
-            partial_l, out, stream, keep_frac, keep);
-        if (rank_dump != nullptr && keep.keep_tiles.data != nullptr) {
-            // Copy the rank's keep set into the caller's dump arrays (stream-
-            // ordered; the dump arrays outlive the workspace arena).
-            const std::int32_t kv_rows = 4; // Gqa27Geometry::KVHeads (batch 1)
-            CUDA_CHECK(cudaMemcpyAsync(rank_dump->keep_tiles, keep.keep_tiles.data,
-                                       static_cast<std::size_t>(kv_rows) * keep.max_keep *
-                                           sizeof(std::int32_t),
-                                       cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(rank_dump->keep_count, keep.keep_count.data,
-                                       static_cast<std::size_t>(kv_rows) * sizeof(std::int32_t),
-                                       cudaMemcpyDeviceToDevice, stream));
-            rank_dump->splits = splits;
-            if (rank_dump->split_off != nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(rank_dump->split_off, keep.split_off.data,
-                                           static_cast<std::size_t>(kv_rows) * (splits + 1) *
-                                               sizeof(std::int32_t),
-                                           cudaMemcpyDeviceToDevice, stream));
-            }
-        }
-        return;
+    if (q.ne[1] != Gqa27Geometry::QHeads) {
+        throw std::invalid_argument("gqa_attention small-T: unsupported head geometry");
     }
-    gqa_attention_small_t_launch_for<Gqa35Geometry>(q, input, positions, scale, batch_cache,
-                                                    invocation, envelope, partial_acc, partial_m,
-                                                    partial_l, out, stream, keep_frac, keep);
-    if (rank_dump != nullptr && keep.keep_tiles.data != nullptr) {
-        const std::int32_t kv_rows = 2; // Gqa35Geometry::KVHeads (batch 1)
-        CUDA_CHECK(cudaMemcpyAsync(rank_dump->keep_tiles, keep.keep_tiles.data,
-                                   static_cast<std::size_t>(kv_rows) * keep.max_keep *
-                                       sizeof(std::int32_t),
-                                   cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(rank_dump->keep_count, keep.keep_count.data,
-                                   static_cast<std::size_t>(kv_rows) * sizeof(std::int32_t),
-                                   cudaMemcpyDeviceToDevice, stream));
-        rank_dump->splits = splits;
-        if (rank_dump->split_off != nullptr) {
-            CUDA_CHECK(cudaMemcpyAsync(rank_dump->split_off, keep.split_off.data,
-                                       static_cast<std::size_t>(kv_rows) * (splits + 1) *
-                                           sizeof(std::int32_t),
-                                       cudaMemcpyDeviceToDevice, stream));
-        }
-    }
+    gqa_attention_small_t_launch_for<Gqa27Geometry>(
+        q, input, positions, scale, single_row_batch_view(cache), invocation, envelope, partial_acc,
+        partial_m, partial_l, out, stream);
 }
 
 } // namespace ninfer::ops::detail

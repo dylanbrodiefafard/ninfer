@@ -3,8 +3,10 @@
 #include "ninfer/types.h"
 #include "runtime/engine/request_memory.h"
 #include <ninfer/targets/qwen3_6_27b/package.h>
-#include <ninfer/targets/qwen3_6_35b_a3b/package.h>
+#include <ninfer/targets/qwen3_8_flash_next/package.h>
 
+#include <cstdint>
+#include <future>
 #include <memory>
 #include <variant>
 
@@ -15,8 +17,7 @@ class HostPinnedArena;
 
 namespace targets {
 
-using Qwen3_6_27B    = qwen3_6_27b::Package;
-using Qwen3_6_35BA3B = qwen3_6_35b_a3b::Package;
+using Qwen3_6_27B = qwen3_6_27b::Package;
 
 struct LoadedQwen3_6_27B {
     std::unique_ptr<Qwen3_6_27B::LoadedModel> model;
@@ -48,38 +49,44 @@ struct Qwen3_6_27BInstance {
     Qwen3_6_27BInstance& operator=(const Qwen3_6_27BInstance&) = delete;
 };
 
-struct LoadedQwen3_6_35BA3B {
-    std::unique_ptr<Qwen3_6_35BA3B::LoadedModel> model;
-    Qwen3_6_35BA3B::Frontend frontend;
+using Qwen3_8FlashNext = qwen3_8_flash_next::Package;
 
-    explicit LoadedQwen3_6_35BA3B(std::unique_ptr<Qwen3_6_35BA3B::LoadedModel> stable_model);
-    ~LoadedQwen3_6_35BA3B();
+struct LoadedQwen3_8FlashNext {
+    std::unique_ptr<Qwen3_8FlashNext::LoadedModel> model;
+    Qwen3_8FlashNext::Frontend frontend;
 
-    LoadedQwen3_6_35BA3B(const LoadedQwen3_6_35BA3B&)            = delete;
-    LoadedQwen3_6_35BA3B& operator=(const LoadedQwen3_6_35BA3B&) = delete;
+    LoadedQwen3_8FlashNext(std::unique_ptr<Qwen3_8FlashNext::LoadedModel> stable_model,
+                           Qwen3_8FlashNext::Frontend parsed_frontend) noexcept;
+    ~LoadedQwen3_8FlashNext();
+
+    LoadedQwen3_8FlashNext(const LoadedQwen3_8FlashNext&)            = delete;
+    LoadedQwen3_8FlashNext& operator=(const LoadedQwen3_8FlashNext&) = delete;
 };
 
-struct Qwen3_6_35BA3BInstance {
-    using Package = Qwen3_6_35BA3B;
+// The executor Instance of qwen3.8-flash-next. Its Program owns no request transient, so
+// request_memory is an empty frozen region; capacity is the Engine's max_context.
+struct Qwen3_8FlashNextInstance {
+    using Package = Qwen3_8FlashNext;
 
-    std::unique_ptr<LoadedQwen3_6_35BA3B> loaded;
+    std::unique_ptr<LoadedQwen3_8FlashNext> loaded;
     runtime::KvCapacityResolution kv_capacity_resolution;
     runtime::RequestMemory request_memory;
     const std::uint32_t capacity;
-    std::unique_ptr<Qwen3_6_35BA3B::Program> program;
+    std::unique_ptr<Qwen3_8FlashNext::Program> program;
 
-    Qwen3_6_35BA3BInstance(std::unique_ptr<LoadedQwen3_6_35BA3B> stable_loaded,
-                           runtime::KvCapacityResolution resolution,
-                           Qwen3_6_35BA3B::SequencePlan sequence_plan, DeviceContext& device,
-                           std::unique_ptr<HostPinnedArena> kv_ram_arena);
-    ~Qwen3_6_35BA3BInstance();
+    // host_arenas comes from Program::start_host_arenas for the same options and device.
+    Qwen3_8FlashNextInstance(std::unique_ptr<Qwen3_8FlashNext::LoadedModel> stable_model,
+                             const EngineOptions& options, DeviceContext& device,
+                             std::future<Qwen3_8FlashNext::Program::HostArenas> host_arenas);
+    ~Qwen3_8FlashNextInstance();
 
-    Qwen3_6_35BA3BInstance(const Qwen3_6_35BA3BInstance&)            = delete;
-    Qwen3_6_35BA3BInstance& operator=(const Qwen3_6_35BA3BInstance&) = delete;
+    Qwen3_8FlashNextInstance(const Qwen3_8FlashNextInstance&)            = delete;
+    Qwen3_8FlashNextInstance& operator=(const Qwen3_8FlashNextInstance&) = delete;
 };
 
+// The registered target the Engine runs; the Engine dispatches on it with std::visit.
 using ActiveTarget =
-    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>>;
+    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_8FlashNextInstance>>;
 
 struct ConstructedTarget {
     ActiveTarget active;

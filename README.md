@@ -1,6 +1,6 @@
 # NInfer — NVIDIA GeForce RTX 5090
 
-Run **Qwen3.8-27B on one RTX 5090**, with up to **six requests at once**.
+Run **Qwen3.8-27B on one RTX 5090**, with up to **twelve requests at once**.
 NInfer is a C++/CUDA engine with kernels and CUDA Graphs tuned for `sm_120a`.
 The recommended model combines [Ostfralla’s NVFP4 weights](https://huggingface.co/Ostfralla/Qwen3.8-27B-NVFP4-NInfer)
 with a locally converted DFlash2 companion; setup is below.
@@ -15,10 +15,11 @@ with a locally converted DFlash2 companion; setup is below.
 - Conversation caching in GPU memory, RAM and SSD; `cache_write: false` for disposable turns.
 - Sampling controls, token log probabilities, Prometheus metrics and JSON statistics.
 
-Six agents can work in parallel on one resident model. Additional requests wait in a bounded
+Twelve agents can work in parallel on one resident model. Additional requests wait in a bounded
 FIFO queue; idle conversations can move to RAM and resume without processing their history
 again. A twelve-session check verified cache reuse through six active lanes. Restore cost depends
-on history size and host bandwidth; the throughput benchmarks below cover one and six requests.
+on history size and host bandwidth; the throughput benchmarks below cover one and six through twelve
+requests.
 
 Use **NVFP4 KV cache**, the default. W4A4 is used for prefill and some generation shapes;
 generation also uses A16 and W4A8, with W4A8 used for most DFlash2 verification.
@@ -28,7 +29,7 @@ Multi-GPU execution, active-context offload and preemptive scheduling are not su
 
 ## Performance and quality
 
-Measured **2026-10-18 on one RTX 5090**, Release build, CUDA Graphs, NVFP4 KV,
+Measured **2026-10-18, 2026-10-21 and 2026-11-08 on one RTX 5090**, Release build, CUDA Graphs, NVFP4 KV,
 Vision off and a 600 W power cap. The DFlash2 artifact uses NVFP4 matrices and BF16 selector
 codebooks, adaptive drafting up to seven tokens and the optimized proposal head.
 
@@ -50,24 +51,46 @@ preparation.
 
 **Answer generation with p-less sampling at temperature 1.5:**
 
-| Workload | Prompt tokens | 1 request, tokens/s | 6 requests, total tokens/s |
-|---|---:|---:|---:|
-| English story | 146 | 186 | 783 |
-| Python package | 171 | 312 | 1,057 |
-| Math reasoning | 346 | 287 | 1,000 |
-| Document summary 8K | 8,192 | 228 | 790 |
-| Document summary 32K | 32,779 | 226 | 739 |
+| Workload | Prompt tokens | C1 | C6 | C7 | C8 | C9 | C10 | C11 | C12 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| English story | 146 | 186 | 779 | 841 | 949 | 980 | 1,072 | 1,005 | 1,100 |
+| Python package | 171 | 312 | 1,057* | — | — | — | — | — | — |
+| Math reasoning | 346 | 287 | 970 | 1,033 | 1,150 | 1,156 | 1,225 | 1,223 | 1,266 |
+| Document summary 8K | 8,192 | 228 | 815 | 892 | 981 | 989 | 1,092 | 1,055 | 1,125 |
+| Document summary 32K | 32,779 | 226 | 718 | 803 | 856 | 822 | 933 | 900 | 966 |
+
+Values are tokens/s; CN is N concurrent requests, reported as a total.
 
 Each request generates 512 tokens, including reasoning. Both tables report means of three runs
 after one warmup. Generation rates exclude prompt processing: each prompt is cached before timing,
-and the six-request total counts only intervals with all six decoding. Divide by six for the
-average per active request.
+and each concurrent total counts only intervals with all C requests decoding. Divide by C for
+the average per active request.
+
+C6/C7/C8 use matched measurements from October 21 and C9–C12 matched measurements from
+November 8. C1, prefill and the starred Python-package C6 result are from October 18.
+Python-package retries on October 22 at C6, C7 and C8 all triggered the benchmark's raw
+`<tool_call>` output guard; no fresh Python-package results are reported, and C9–C12 exclude it.
+
+Across the four matched workloads, C7 improves steady decode throughput by 6.5–11.9% over C6,
+and C8 by 18.5–21.8%. Separate complete-wave measurements, including request initialization,
+HTTP overhead and partial-batch tails, improve by 7.1–14.3% and 19.6–20.8%, respectively.
+
+A same-day November 8 C8 reference on the same build measures 972, 1,206, 1,032 and 811
+tokens/s on the four workloads. Against it, on the story, math and 8K workloads, C10 improves
+steady decode throughput by 1.6–10.3% and C12 by 5.0–13.1%; C9 ranges from −4.2% to +0.8% and
+C11 from +1.4% to +3.3%. The verification projections with at most 6,144 outputs cost the same
+from 33 to 48 verify columns, so 36 or 44 columns cost as much as 48. From batch nine, adaptive
+drafting can also choose two draft tokens, which fit the 32-column cost step at C9/C10. The C8
+and C9 32K references include waves in which adaptive drafting settled on four draft tokens,
+which ran slower; the performance guide gives the repeat measurements.
 
 Prompt content and sampling affect draft acceptance and speed. These are throughput workloads;
 the 512-token budget does not complete the long story and code tasks. Settings, variation and
-reproduction commands are in the [performance guide](docs/performance.md#readme-workload-measurements-2026-10-18).
-[Machine-readable results](bench/results/readme-benchmarks-20261018.json) preserve the measured
-means, sample standard deviations and configuration.
+reproduction commands are in the performance guide's [C9–C12](docs/performance.md#c9c12-aggregate-scaling-2026-11-08)
+and [C7/C8](docs/performance.md#c7c8-aggregate-scaling-2026-10-21) sections.
+[Historical machine-readable results](bench/results/readme-benchmarks-20261018.json) preserve the
+October 18 means, sample standard deviations and configuration; the performance guide records
+the October 21 report locations.
 
 **Historical accuracy: Ostfralla base artifact with MTP**
 
@@ -82,6 +105,39 @@ single-sample scores, not pass@k or an evaluation of the DFlash2 speed configura
 Separate exact-answer needle-retrieval tests passed both standard and multikey cases through
 260K with NVFP4 KV. Test conditions, limitations, accuracy reproduction and historical results
 are in [docs/performance.md](docs/performance.md).
+
+### Compared with llama.cpp
+
+Measured **2026-11-24 on the same RTX 5090**: 600 reasoning tasks from NInfer's ladder benchmark,
+the same tasks on both engines, each with a 4,096-token reasoning budget. NInfer ran p-less
+sampling at its default temperature of 1.5. llama.cpp (master `33aeb17`) ran the sampler the
+Qwen3.8-27B model card recommends for thinking mode (temperature 1.0, top-p 0.95, top-k 20) on
+an NVFP4 GGUF of the same model, with the speculative-decoding setting that measured fastest
+for each row.
+
+| | NInfer | llama.cpp | Difference |
+|---|---:|---:|---:|
+| Tasks solved | 55.5% | 50.2% | +5.3 points |
+| Output tokens/s, twelve concurrent requests | 1,403 | 832 | 1.69× |
+| Output tokens/s, one request | 339 | 238 | 1.42× |
+
+- **Accuracy.** The 5.3 points have a 95% interval of 0.7 to 9.8, at the same number of output
+  tokens per task. The gain is the sampler's: with the model card's sampler NInfer solves 48.5%,
+  level with llama.cpp (−1.7 points, interval −6.5 to +3.0), and at 1,359 tokens/s it is still
+  1.63× as fast.
+- **Throughput.** llama.cpp gains from more slots than NInfer has lanes: 907 tokens/s at sixteen
+  and 970 at twenty, which fills the card's memory. NInfer's twelve lanes produce 1.45× that.
+- **One request.** llama.cpp's fastest single-request setting uses a DFlash2 drafter and its
+  fastest twelve-slot setting uses MTP drafts, so its two rows come from different server
+  configurations. NInfer's come from one twelve-lane server.
+
+The two engines do not hold identical weights. The GGUF
+([`utautako/Qwen3.8-27B-NVFP4-MTP-Q8attn-GGUF`](https://huggingface.co/utautako/Qwen3.8-27B-NVFP4-MTP-Q8attn-GGUF))
+keeps NVFP4 MLP matrices and 8-bit attention; NInfer's artifact is NVFP4 throughout, with an
+NVFP4 KV cache. These rates are whole reasoning trials of about 3,800 output tokens, prompt
+processing included, so they are not comparable with the generation table above. Settings, the
+llama.cpp tuning runs and the limits of the comparison are in the
+[ladder benchmark reference](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-p-less-temperature-and-llamacpp-2026-11-24).
 
 ## Build
 
@@ -143,12 +199,51 @@ NInfer uses p-less sampling, which derives its cutoff from the model’s probabi
 together with an epsilon-sampling probability floor of 1/1024 and a small logit-precision margin. This replaces top-k, top-p, min-p and
 presence/frequency penalties. The default temperature is **1.5**.
 
-The working hypothesis is that sampling settings developed for BF16 may suit quantized models
-less well because quantization changes the probability distribution. Limited local tests suggest
-better answers, but this has not been established by a controlled evaluation.
-
 Use `--temperature` to tune sampling, `--greedy` for argmax, or `--no-p-less-sampling` for
 conventional filters and penalties. The [CLI guide](docs/cli.md) and `--help` list the controls.
+
+**Measured on Qwen3.8-27B NVFP4 with DFlash2, twelve concurrent requests, in two campaigns on
+separate sets of tasks (2026-11-23 and 2026-11-24):**
+
+| Sampler | Temperature | Accuracy 2026-11-23 (items) | Accuracy 2026-11-24 (items) | Draft acceptance | Tokens/s per request |
+|---|---:|---:|---:|---:|---:|
+| p-less | greedy | 56.8% (2,058) | 57.5% (600) | 79.6% | 123.0 |
+| p-less | 1.0 | 56.1% (2,058) | 55.2% (600) | 79.2% | 122.6 |
+| p-less (default) | 1.5 | 56.0% (2,059) | 55.5% (600) | 78.7% | 122.1 |
+| p-less | 1.75 | — | 52.2% (600) | 77.1% | 121.0 |
+| p-less | 2.0 | 44.2% (303) | 48.5% (303) | 73.9% | 118.6 |
+| top-p 0.95, top-k 20 | 0.6 | 52.6% (2,725) | — | 78.9% | 121.9 |
+| top-p 0.95, top-k 20 (model card) | 1.0 | 47.7% (1,105) | 48.5% (600) | 75.1% | 119.0 |
+| top-p 0.95, top-k 20 | 1.5 | 24.1% (304) | — | 67.7% | 111.8 |
+| top-p 0.95, top-k 20 | 2.0 | 1.7% (305) | — | 46.3% | 87.9 |
+
+P-less at its default temperature is more accurate than the conventional sampler in both
+campaigns, at the same output-token cost and the same speed. It is **3.7 points** above the best
+conventional setting tested, temperature 0.6 (95% interval 1.2 to 6.1, on 2,059 shared items),
+and **7.0 points** above the setting the Qwen3.8-27B model card recommends for thinking mode,
+temperature 1.0 (2.5 to 11.7, on 600 shared items). The conventional filters lose accuracy and
+DFlash2 draft acceptance with every step up in temperature; p-less keeps both through 1.5.
+
+P-less has no single best temperature on these tasks. Over the 2,658 items of both campaigns,
+greedy decoding, 1.0 and 1.5 lie within 1.4 points of each other, which the measurement does not
+separate (95% intervals of ±2.6 points). Temperature 1.75 is 3.3 points below 1.5 and 5.3 below
+greedy decoding, and 2.0 is 10 points below 1.5, so **the default of 1.5 is the highest
+temperature that costs no measured accuracy**.
+
+The workload is NInfer's ladder benchmark: generated reasoning tasks in five families (program
+tracing, exact multiplication, route finding, subset sum and constraint satisfaction), placed at
+the difficulty the model solves about half the time with a 4,096-token reasoning budget. The
+campaigns used different tasks, and the multiplication family was redefined between them, so
+compare accuracies within a column. Draft acceptance and tokens/s cover both campaigns. Settings
+with fewer items were eliminated early and ran only the first items, so compare them through the
+paired differences in the full results. Three limits apply: about three trials in four reach the
+reasoning budget, so the differences are mostly in the answer given after reasoning is closed;
+the best conventional setting was the lowest temperature tested, so a lower one may narrow the
+gap; and this is one model on synthetic tasks. Full results, intervals and method are in the
+ladder benchmark reference, for
+[2026-11-23](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-with-dflash2-p-less-against-the-conventional-sampler-2026-11-23)
+and
+[2026-11-24](docs/maintainer/ladder-benchmark.md#qwen38-27b-nvfp4-p-less-temperature-and-llamacpp-2026-11-24).
 
 Papers:
 
@@ -183,12 +278,12 @@ Answer text streams to stdout; reasoning, progress and statistics go to stderr. 
 or media, use `--messages FILE` instead of `--prompt`, and add `--vision` for images or video.
 [Example inputs](examples/cli/) are included.
 
-Start a server for six active agents, with a RAM prefix cache for idle conversations:
+Start a server for eight active agents, with a RAM prefix cache for idle conversations:
 
 ```bash
 build/apps/ninfer-serve models/qwen3_8_27b_nvfp4_dflash_nvfp4.ninfer \
   --host 127.0.0.1 --port 8080 \
-  --max-context 262144 --max-concurrency 6 --kv-dtype nvfp4 \
+  --max-context 262144 --max-concurrency 8 --kv-dtype nvfp4 \
   --kv-ram-capacity 8192 --pending-timeout-ms 900000
 ```
 
@@ -212,7 +307,7 @@ For OpenAI-compatible clients, set the base URL to `http://127.0.0.1:8080/v1` an
 ## Context and caching
 
 `--max-context` limits prompt and answer combined, up to **262,144 tokens per request**.
-The default `--kv-capacity auto` sizes a shared token pool from free VRAM, leaving **64 MiB
+The default `--kv-capacity auto` sizes a shared token pool from free VRAM, leaving **32 MiB
 headroom**. Active and retained histories share this pool; the server reports its capacity at
 startup. Use `--kv-capacity N` for a fixed token budget.
 
@@ -223,22 +318,28 @@ still has its own `--max-context` ceiling.
 
 Measured on the RTX 5090 with the recommended DFlash2 artifact, 262,144-token context,
 4,096-token prefill chunks, adaptive drafting up to seven tokens, the optimized proposal head,
-CUDA Graphs, NVFP4 KV and 64 MiB headroom. Vision and RAM/SSD tiers were off (2026-10-18).
+CUDA Graphs, NVFP4 KV and 32 MiB headroom. Vision and RAM/SSD tiers were off (2026-11-08).
 
 | Startup concurrency (C) | Shared KV capacity (tokens, total) |
 |---:|---:|
 | 1 | 262,144 |
 | 2 | 524,288 |
-| 3 | 732,096 |
-| 4 | 714,432 |
-| 5 | 697,408 |
-| 6 | 680,384 |
+| 3 | 742,208 |
+| 4 | 724,096 |
+| 5 | 706,496 |
+| 6 | 688,704 |
+| 7 | 670,720 |
+| 8 | 652,544 |
+| 9 | 633,600 |
+| 10 | 612,736 |
+| 11 | 591,744 |
+| 12 | 570,560 |
 
 These are shared totals across active and retained histories. C1 and C2 reach the concurrency cap;
-C3–C6 are limited by VRAM. Available memory and enabled features can change the result. See the
+C3–C12 are limited by VRAM. Available memory and enabled features can change the result. See the
 [capacity measurements](docs/performance.md#dflash2-automatic-kv-capacity) for commands and results.
 
-The 64 MiB margin suits a **headless, dedicated GPU**. If the GPU also drives a desktop or runs
+The 32 MiB margin suits a **headless, dedicated GPU**. If the GPU also drives a desktop or runs
 other workloads, increase `--kv-capacity-headroom MiB` to cover their peak memory use.
 Shared-display and concurrent-load configurations have not been tested.
 
@@ -250,6 +351,76 @@ for 25 GiB of persistent storage. See the [cache guide](docs/maintainer/paged-kv
 Keep system prefixes stable for persistent reuse. In harnesses such as OpenCode, remove an
 unnecessary daily date from the initial prefix, or place it after stable history: a changed date
 invalidates reuse after that point. NInfer does not remove dates itself.
+
+## Qwen3.8-Flash-Next
+
+NInfer also serves **Qwen3.8-Flash-Next** (`qwen3.8-flash-next/f3-fp8-nvfp4`), a 180B
+mixture-of-experts model whose 24,576 routed experts live in pinned host RAM behind a VRAM expert
+cache, with its 8-bit n-gram table read from an SSD. Qwen3.8-27B remains the recommended model.
+The [artifact guide](docs/maintainer/qwen3.8-flash-next-artifact.md) covers the conversion; the
+52 GB n-gram table (`ngram_table.int8.bin`) stays outside the artifact. Loading takes about a
+minute and needs at least 70 GB of free host RAM, of which the experts pin about 50 GB. With the
+experimental expert helper (`--expert-helper-pci`) the host pins only the tail records neither GPU
+holds, about 6 GB at `--kv-capacity 800000`; `--expert-residency adaptive` adds 8 empty records
+per codec of slack, about 38 MB, and moves records between the cards and host RAM while serving.
+
+```bash
+build/apps/ninfer-serve models/qwen3.8-flash-next-f3-fp8-nvfp4.ninfer \
+  --ngram-table /path/to/qwen3.8-flash-next-ngram/ngram_table.int8.bin \
+  --host 127.0.0.1 --port 8080 \
+  --max-context 262144 --max-concurrency 4 --kv-capacity 500000
+```
+
+`--kv-capacity N` is the QSA attention state all requests share (NVFP4, about 11.4 KiB per
+token): 500,000 tokens for four agents or 600,000 for six are the intended settings. The expert
+cache takes the GPU memory left after it, so a smaller pool raises the expert hit rate.
+`--kv-capacity auto` reserves `--max-concurrency × --max-context` tokens. Up to twelve requests
+run in one decode batch; a prompt is processed in 16,384-token steps, between which other
+requests decode and a short prompt may start. `--qsa-select-budget 512|1024|2048` sets the QSA
+blocks each query attends to (default 512). Routed experts use E4M3 activations with FP32 row
+scales by default (`--expert-prefill-activation a8`). This speeds up prefill at the cost of
+higher measured mean KL. Use `--expert-prefill-activation a16` for BF16 routed-expert prefill.
+Dense prefill, decode, and verification stay A16.
+
+Exact-prefix reuse retains complete QSA/GDN/PLE state and prefills only a new suffix. The shared
+RAM and inclusive SSD cache tiers preserve evicted continuations; RAM-on requests use funded
+output windows and may suspend under KV pressure. The optional DFlash2 artifact
+`qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer` enables adaptive chain drafting over the
+measured arms (K=0..3 on the primary alone, up to K5 with `--expert-helper-pci`) with the full
+shared head; base artifacts stay non-speculative. Use
+`--spec none` to disable it, or `--spec dflash --draft-tokens K` for a fixed K in 0..7. Retention and host tiers preserve complete
+speculative continuation. Context checkpoints, the optimized proposal-head flag, explicit verify
+widths, Vision and INT8 KV are unsupported.
+Tools, constraints, reasoning budgets, logprobs and p-less sampling work as for the 27B.
+[Native Gen5 measurements](docs/performance.md#flash-next-native-dflash2-gen5-2026-11-17)
+compare the product default, the base artifact, Strata, and RAM conversation TTFT. Speculation is workload-dependent;
+the base artifact wins the measured high-concurrency HTTP cases.
+
+### Experimental R9700 expert helper
+
+Flash-Next alone accepts `--expert-helper-pci 0000:13:00.0` in a build configured with
+`-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 that computes
+an immutable subset of the routed experts in decode, verification and prefill; one RTX 5090
+remains the primary. Routing, shared experts, the draft network and all request state stay on
+CUDA. This is not a general ROCm port or
+a multi-GPU Engine. The flag defaults off; ordinary OFF builds discover no HIP toolchain and
+reject the option explicitly. See the [dual-card build recipe](docs/maintainer/code-quality.md#opt-in-dual-card-development-container).
+
+Dual-card runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent
+in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime also honors
+`CUDA_VISIBLE_DEVICES` as its device filter, so a `CUDA_VISIBLE_DEVICES` that selects the NVIDIA
+primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
+cause. The dual-card container script sets both.
+
+Placement uses a compiled routing profile, not a runtime JSON sidecar. Startup copies original
+expert records without repacking, checks their bytes and a mailbox nonce, and fails rather than
+falling back if the selected device or exchange is unusable. Extra host memory includes two
+16 MiB upload buffers (released after upload) and exchange storage sized to the prefill ring and
+decode packet capacities. Helper VRAM is separate from the CUDA KV budget. The helper rounds its
+FP32 sum to BF16 on export; the primary widens it for the FP32 join and rounds the sum to BF16
+before residual injection. Cross-mode arithmetic need not be bitwise identical. Helper-enabled inference,
+startup/lifecycle and end-to-end performance qualification are **pending**; no speedup or
+production-readiness claim is made. Ordinary Flash-Next measurements above are CUDA-only.
 
 ## Docker
 

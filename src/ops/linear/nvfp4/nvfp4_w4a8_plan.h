@@ -1,11 +1,14 @@
 #pragma once
 
-#include "ops/linear/fp8/fp8_a8_plan.h"
+#include "core/tensor.h"
+
+#include <cuda_runtime.h>
 
 namespace ninfer::ops::detail {
 
-void launch_nvfp4_w4a8(const Tensor& x, const Weight& weight, Tensor& out, Fp8A8Workspace workspace,
-                       cudaStream_t stream);
+// The BF16-activation tensor-core route at T>=2 of the DFlash feature, QKV and attention-output
+// projections, the Flash-Next drafter's feature, QKV, attention-output, MLP and conv projections,
+// and the Flash-Next mixer output projection, which runs on the W4A8 MMA family.
 void launch_nvfp4_a16_mma(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

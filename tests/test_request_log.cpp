@@ -1,5 +1,6 @@
 #include "serve/console_log.h"
 #include "serve/request_log.h"
+#include "serve/translate.h"
 #include "product/context_checkpoint_format.h"
 
 #include <nlohmann/json.hpp>
@@ -38,18 +39,21 @@ int main() {
                                          .cycle_exclusions           = 17,
                                          .discarded_tool_calls       = 0,
                                          .discarded_reasoning_tokens = 6568,
+                                         .framing_repairs            = 1,
+                                         .discarded_content_tokens   = 570,
                                          .generated_tokens           = 7000,
                                          .remaining_tokens           = 25000};
     failures +=
         check(format_recovery_event(103, recovery_event) ==
                   "[req 103] recovery event=retry_triggered cause=repeated_reasoning attempts=1"
                   " cycle_exclusions=17 discarded_tool_calls=0 discarded_reasoning_tokens=6568"
-                  " gen=7000 remaining=25000",
+                  " framing_repairs=1 discarded_content_tokens=570 gen=7000 remaining=25000",
               "reasoning recovery log lost request identity or accounting");
     for (const auto& [kind, name] : std::vector<std::pair<ninfer::RecoveryEventKind, std::string>>{
              {ninfer::RecoveryEventKind::CycleExclusion, "cycle_exclusion"},
              {ninfer::RecoveryEventKind::RetryStarted, "retry_started"},
              {ninfer::RecoveryEventKind::RetryPrefillComplete, "retry_prefill_complete"},
+             {ninfer::RecoveryEventKind::ReplayDiscarded, "replay_discarded"},
              {ninfer::RecoveryEventKind::Finished, "finished"},
              {ninfer::RecoveryEventKind::Exhausted, "exhausted"}}) {
         recovery_event.kind                 = kind;
@@ -70,7 +74,7 @@ int main() {
                       "request log accepted the model artifact as its output path");
 
     ServeOptions options;
-    options.artifact_path                  = "/models/qwen3_6_27b.ninfer";
+    options.artifact_path                  = "/models/qwen3_8_27b_nvfp4.ninfer";
     options.host                           = "127.0.0.1";
     options.port                           = 8123;
     options.api_key                        = "must-not-appear";
@@ -87,6 +91,7 @@ int main() {
     options.enable_vision                  = false;
     options.allow_prefix_reuse             = false;
     options.preserve_thinking              = true;
+    options.default_thinking_token_budget  = 16384;
     options.sampling_overrides.temperature = 0.6F;
     options.startup_argv = {"ninfer-serve", options.artifact_path, "--api-key", "<redacted>"};
 
@@ -96,9 +101,9 @@ int main() {
     };
 
     ninfer::LoadSummary load;
-    load.target               = "qwen3_6_27b";
-    load.model_id             = "qwen3.6-27b";
-    load.weights_id           = "groupwise-int";
+    load.target               = "qwen3_8_27b";
+    load.model_id             = "qwen3.8-27b";
+    load.weights_id           = "nvfp4";
     load.load_seconds         = 1.234567890123;
     load.upload_seconds       = 0.345678901234;
     load.artifact_bytes_read  = 1000;
@@ -146,13 +151,13 @@ int main() {
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
-    failures += check(kRequestLogSchemaVersion == 21, "request-log schema is not version 21");
+    failures += check(kRequestLogSchemaVersion == 23, "request-log schema is not version 23");
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
-    failures += check(server.at("artifact").at("target") == "qwen3_6_27b", "server target missing");
-    failures += check(server.at("artifact").at("weights_id") == "groupwise-int",
-                      "server weights id missing");
+    failures += check(server.at("artifact").at("target") == "qwen3_8_27b", "server target missing");
+    failures +=
+        check(server.at("artifact").at("weights_id") == "nvfp4", "server weights id missing");
     failures += check(server.at("artifact").at("size_bytes") == 123456, "artifact size missing");
     failures += check(server.at("engine").at("max_context") == 262144, "max context missing");
     failures += check(server.at("engine").at("kv_capacity") == 524288, "KV capacity missing");
@@ -224,7 +229,7 @@ int main() {
                       "server argv did not retain the redaction marker");
 
     GenerationRequest request;
-    request.model          = "qwen3.6-27b";
+    request.model          = "qwen3.8-27b";
     request.stream         = false;
     request.max_tokens     = 4096;
     request.max_tokens_set = true;
@@ -277,6 +282,30 @@ int main() {
         check(started.at("request").at("request_id") == 7, "request id missing from start record");
     failures += check(started.at("request").at("requested_output_tokens") == 4096,
                       "request output budget missing");
+    const ninfer::ReasoningLimitStats failed_cap{
+        .budget_tokens = 4096, .used_tokens = 4096, .limit_reached = true};
+    const Json capped_error = Json::parse(
+        format_request_error_json("serve-test", 2000, context, "no replacement room", &failed_cap));
+    failures += check(capped_error.at("reasoning_limit").at("used_tokens") == 4096,
+                      "request error log lost policy accounting");
+    failures += check(server.at("server").at("default_thinking_token_budget") == 16384,
+                      "startup log lost server default reasoning cap");
+    GenerationRequest inherited;
+    ServeOptions capped_server;
+    capped_server.default_thinking_token_budget = 16384;
+    const auto effective = resolve_request_semantics(inherited, capped_server, {});
+    PreparedRequest capped_prepared;
+    capped_prepared.enable_thinking       = effective.enable_thinking;
+    capped_prepared.thinking_token_budget = effective.thinking_token_budget;
+    const auto capped_context =
+        make_request_log_context(8, "openai_chat_completions", inherited, capped_prepared, 0.0);
+    const auto inherited_log =
+        Json::parse(format_request_start_json("serve-test", 2000, capped_context));
+    failures += check(inherited_log.at("request").at("thinking_token_budget") == 16384 &&
+                          inherited_log.at("request").at("enable_thinking") == true,
+                      "request log did not retain the effective inherited reasoning cap");
+    failures += check(started.at("request").at("thinking_token_budget").is_null(),
+                      "unlimited reasoning cap missing from resolved request diagnostics");
     failures += check(started.at("request").at("enable_thinking") == false,
                       "resolved thinking mode missing");
     failures += check(started.at("request").at("preserve_thinking") == true &&
@@ -320,29 +349,35 @@ int main() {
               "human preparation rejection log is incomplete");
 
     GenerationOutcome outcome;
-    outcome.prompt_tokens                       = 401;
-    outcome.completion_tokens                   = 1024;
-    outcome.finish_reason                       = ninfer::FinishReason::OutputLimit;
-    outcome.metrics.prepare_seconds             = 0.1234567890123;
-    outcome.metrics.ttft_seconds                = 0.3580246791357;
-    outcome.metrics.vision_seconds              = 0.0;
-    outcome.metrics.prefill_seconds             = 0.2345678901234;
-    outcome.metrics.decode_seconds              = 5.3456789012345;
-    outcome.metrics.total_seconds               = 5.7037035803702;
-    outcome.metrics.prefix_cache_hit_tokens     = 101;
-    outcome.metrics.prefix_reuse_path           = ninfer::PrefixReusePath::RestoreTurnCheckpoint;
-    outcome.metrics.speculative_backend         = ninfer::SpeculativeBackend::Mtp;
-    outcome.metrics.speculative_draft_window    = 3;
-    outcome.metrics.speculative_rounds          = 300;
-    outcome.metrics.speculative_draft_tokens    = 900;
-    outcome.metrics.speculative_accepted_tokens = 720;
-    outcome.metrics.speculative_fallback_steps  = 2;
+    outcome.metrics.system_prompt_cache_hit_tokens = 101;
+    outcome.prompt_tokens                          = 401;
+    outcome.completion_tokens                      = 1024;
+    outcome.finish_reason                          = ninfer::FinishReason::OutputLimit;
+    outcome.metrics.prepare_seconds                = 0.1234567890123;
+    outcome.metrics.ttft_seconds                   = 0.3580246791357;
+    outcome.metrics.vision_seconds                 = 0.0;
+    outcome.metrics.prefill_seconds                = 0.2345678901234;
+    outcome.metrics.decode_seconds                 = 5.3456789012345;
+    outcome.metrics.total_seconds                  = 5.7037035803702;
+    outcome.metrics.prefix_cache_hit_tokens        = 101;
+    outcome.metrics.prefix_reuse_path              = ninfer::PrefixReusePath::RestoreTurnCheckpoint;
+    outcome.metrics.speculative_backend            = ninfer::SpeculativeBackend::Mtp;
+    outcome.metrics.speculative_draft_window       = 3;
+    outcome.metrics.speculative_rounds             = 300;
+    outcome.metrics.speculative_draft_tokens       = 900;
+    outcome.metrics.speculative_accepted_tokens    = 720;
+    outcome.metrics.speculative_fallback_steps     = 2;
     outcome.metrics.speculative_accepted_per_position    = {290, 240, 190};
     outcome.metrics.speculative_live_draft_tokens        = 3;
     outcome.metrics.speculative_p_less_draft_temperature = 0.5F;
     outcome.metrics.speculative_rounds_per_draft         = {0, 0, 0, 300};
 
     const Json done = Json::parse(format_request_done_json("serve-test", 3000, context, outcome));
+    failures += check(done.at("result").at("system_prompt_cache_hit_tokens") == 101 &&
+                          format_request_done(context, outcome).find("system_cached=101tok") !=
+                              std::string::npos,
+                      "system-prefix cache token count missing from request logs");
+
     failures +=
         check(done.at("result").at("finish_reason") == "output_limit", "finish reason missing");
     failures += check(done.at("result").at("prompt_tokens") == 401, "prompt tokens missing");
@@ -618,6 +653,35 @@ int main() {
                           recovery_line.at("cause") == "reasoning_cycle" &&
                           recovery_line.at("cycle_exclusions") == 4,
                       "recovery event JSON mismatch");
+
+    cycle_recovery.kind            = ninfer::RecoveryEventKind::RetryStarted;
+    cycle_recovery.enable_thinking = false;
+    cycle_recovery.sampling        = ninfer::ResolvedSamplingParameters{.temperature       = 1.5F,
+                                                                        .top_k             = 0,
+                                                                        .top_p             = 1.0F,
+                                                                        .min_p             = 0.0F,
+                                                                        .presence_penalty  = 0.0F,
+                                                                        .frequency_penalty = 0.0F,
+                                                                        .seed              = 20261020,
+                                                                        .p_less            = false};
+    const Json retry_line =
+        Json::parse(format_recovery_event_json("serve-test", 4101, 7, cycle_recovery));
+    failures += check(retry_line.at("sampling") == Json{{"temperature", 1.5},
+                                                        {"top_k", 0},
+                                                        {"top_p", 1.0},
+                                                        {"min_p", 0.0},
+                                                        {"presence_penalty", 0.0},
+                                                        {"frequency_penalty", 0.0},
+                                                        {"seed", 20261020},
+                                                        {"p_less", false}},
+                      "retry sampling log loses the actual profile");
+    failures += check(retry_line.at("enable_thinking") == false,
+                      "retry log loses native non-thinking mode");
+    failures +=
+        check(format_recovery_event(7, cycle_recovery)
+                      .find("p_less=0 temperature=1.5 top_k=0 top_p=1 min_p=0 presence_penalty=0 "
+                            "frequency_penalty=0 seed=20261020") != std::string::npos,
+              "console retry log loses the actual profile");
 
     failures += check(format_request_start(context).find("thinking=off") != std::string::npos,
                       "human request log omits resolved thinking mode");

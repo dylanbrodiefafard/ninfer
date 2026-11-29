@@ -310,6 +310,10 @@ void test_multimodal_prefill_service_projection() {
     prompt.token_ids.resize(8192);
     expect(q36::detail::projected_prefill_work(prompt, 0, 8192, {}, 100) == 3,
            "rewrite split of aligned 8192 tokens reserves both irregular tail steps");
+    expect(q36::detail::projected_prefill_work(prompt, 0, 8192, {}, std::nullopt, 100) == 3,
+           "system split reserves the exact irregular prefill steps");
+    expect(q36::detail::projected_prefill_work(prompt, 100, 8192, {}, std::nullopt, 100) == 2,
+           "restored system frontier does not add a boundary behind the suffix");
     prompt.vision_items.resize(1);
     prompt.turn_closure_frontiers = {100};
     expect(q36::detail::projected_prefill_work(prompt, 0, 8192, {}, std::nullopt) == 3,
@@ -638,52 +642,59 @@ void test_prefix_hash_and_dflash_gate() {
     const auto digest_chain                = q36::detail::prefix_hash_chain(changed_digest);
     expect(digest_chain[2] == chain[2] && digest_chain[3] != chain[3],
            "completing vision item changes the hash at its end");
-
-    expect(q36::detail::dflash_rewrite_checkpoint_ready(true, 16, 16),
-           "RAM DFlash checkpoint with backend_image_present must not FullReset");
-    expect(!q36::detail::dflash_rewrite_checkpoint_ready(false, 16, 16),
-           "missing backend image FullResets a DFlash checkpoint view");
-    expect(!q36::detail::dflash_rewrite_checkpoint_ready(true, 15, 16),
-           "short DFlash context frontier FullResets a checkpoint view");
 }
 
 void test_prefill_context_marks() {
     using Path = ninfer::PrefixReusePath;
-    expect(q36::detail::kPrefillContextMarks.size() == 6, "product ladder has six marks");
-    expect(q36::detail::kPrefillContextMarks[0] == 24576, "mark 24576");
-    expect(q36::detail::kPrefillContextMarks[1] == 36864, "mark 36864");
-    expect(q36::detail::kPrefillContextMarks[2] == 53248, "mark 53248");
-    expect(q36::detail::kPrefillContextMarks[3] == 77824, "mark 77824");
-    expect(q36::detail::kPrefillContextMarks[4] == 102400, "mark 102400");
-    expect(q36::detail::kPrefillContextMarks[5] == 151552, "mark 151552");
-    for (const std::uint32_t mark : q36::detail::kPrefillContextMarks) {
+    expect(ninfer::kStandardContextCheckpointMarks.size() == 6, "standard ladder has six marks");
+    expect(ninfer::kStandardContextCheckpointMarks[0] == 24576, "mark 24576");
+    expect(ninfer::kStandardContextCheckpointMarks[1] == 36864, "mark 36864");
+    expect(ninfer::kStandardContextCheckpointMarks[2] == 53248, "mark 53248");
+    expect(ninfer::kStandardContextCheckpointMarks[3] == 77824, "mark 77824");
+    expect(ninfer::kStandardContextCheckpointMarks[4] == 102400, "mark 102400");
+    expect(ninfer::kStandardContextCheckpointMarks[5] == 151552, "mark 151552");
+    for (const std::uint32_t mark : ninfer::kStandardContextCheckpointMarks) {
         expect(mark % 4096u == 0, "context marks are 4096-aligned chunk ends");
         expect(mark != 24000 && mark != 36000 && mark != 52000 && mark != 76000 && mark != 100000 &&
                    mark != 10240 && mark != 25000 && mark != 50000 && mark != 80000 &&
                    mark != 120000 && mark != 150000,
                "advertised F is never the raw named size");
     }
-    for (std::size_t i = 0; i < q36::detail::kPrefillContextMarks.size(); ++i) {
-        const std::uint32_t mark = q36::detail::kPrefillContextMarks[i];
-        expect(q36::detail::next_prefill_context_mark(mark - 1) == mark, "next mark just before");
-        if (i + 1 < q36::detail::kPrefillContextMarks.size()) {
-            const std::uint32_t following = q36::detail::kPrefillContextMarks[i + 1];
-            expect(q36::detail::next_prefill_context_mark(mark) == following,
+    for (std::size_t i = 0; i < ninfer::kStandardContextCheckpointMarks.size(); ++i) {
+        const std::uint32_t mark = ninfer::kStandardContextCheckpointMarks[i];
+        expect(q36::detail::next_prefill_context_mark(
+                   mark - 1, ninfer::kStandardContextCheckpointMarks) == mark,
+               "next mark just before");
+        if (i + 1 < ninfer::kStandardContextCheckpointMarks.size()) {
+            const std::uint32_t following = ninfer::kStandardContextCheckpointMarks[i + 1];
+            expect(q36::detail::next_prefill_context_mark(
+                       mark, ninfer::kStandardContextCheckpointMarks) == following,
                    "next mark at freeze");
-            expect(q36::detail::next_prefill_context_mark(mark + 1) == following,
+            expect(q36::detail::next_prefill_context_mark(
+                       mark + 1, ninfer::kStandardContextCheckpointMarks) == following,
                    "next mark just after freeze");
         } else {
-            expect(!q36::detail::next_prefill_context_mark(mark).has_value(), "no mark after last");
-            expect(!q36::detail::next_prefill_context_mark(mark + 1).has_value(),
+            expect(!q36::detail::next_prefill_context_mark(mark,
+                                                           ninfer::kStandardContextCheckpointMarks)
+                        .has_value(),
+                   "no mark after last");
+            expect(!q36::detail::next_prefill_context_mark(mark + 1,
+                                                           ninfer::kStandardContextCheckpointMarks)
+                        .has_value(),
                    "no mark past last");
         }
     }
-    expect(q36::detail::next_prefill_context_mark(0) == 24576, "next mark from 0");
-    expect(q36::detail::next_prefill_context_mark(4096) == 24576,
+    expect(q36::detail::next_prefill_context_mark(0, ninfer::kStandardContextCheckpointMarks) ==
+               24576,
+           "next mark from 0");
+    expect(q36::detail::next_prefill_context_mark(4096, ninfer::kStandardContextCheckpointMarks) ==
+               24576,
            "chunk end 4096 still waits for first mark");
-    expect(q36::detail::next_prefill_context_mark(12288) == 24576,
+    expect(q36::detail::next_prefill_context_mark(12288, ninfer::kStandardContextCheckpointMarks) ==
+               24576,
            "chunk end 12288 still waits for first mark");
-    expect(q36::detail::next_prefill_context_mark(25000) == 36864,
+    expect(q36::detail::next_prefill_context_mark(25000, ninfer::kStandardContextCheckpointMarks) ==
+               36864,
            "off-grid F still uses next mark");
 
     expect(!q36::detail::should_freeze_prefill_context_checkpoint(true, true, 4096, 12288, false,
@@ -753,13 +764,15 @@ void test_prefill_context_marks() {
            "custom table exhausted");
     expect(!q36::detail::next_prefill_context_mark(0, std::span<const std::uint32_t>{}).has_value(),
            "off table has no next mark");
-    expect(q36::detail::next_prefill_context_mark(30000) == 36864u,
+    expect(q36::detail::next_prefill_context_mark(30000, ninfer::kStandardContextCheckpointMarks) ==
+               36864u,
            "rollback-only restore at 30000 does not re-arm 24576");
     expect(!q36::detail::next_prefill_context_mark(30000, std::span<const std::uint32_t>{})
                 .has_value(),
            "off table after restore at 30000 stays inert");
     expect(q36::detail::retain_context_checkpoint_head(24576, 30000) &&
-               q36::detail::next_prefill_context_mark(30000) == 36864u,
+               q36::detail::next_prefill_context_mark(
+                   30000, ninfer::kStandardContextCheckpointMarks) == 36864u,
            "drop_after occupy frontier 30000 keeps a 24576 ladder head but latches 36864");
     expect(!q36::detail::should_freeze_prefill_context_checkpoint(true, true, 32768, 151552, false,
                                                                   true),
@@ -768,12 +781,6 @@ void test_prefill_context_marks() {
                                                               ninfer::SpeculativeBackend::Mtp);
     expect(q36::detail::first_prefill_context_mark({}) == 0, "off table first mark is 0");
     expect(q36::detail::first_prefill_context_mark(custom) == 8192u, "custom first mark");
-    expect(q36::detail::resolved_prefill_context_marks(std::nullopt).size() == 6,
-           "omitted table is the product default");
-    expect(q36::detail::resolved_prefill_context_marks(std::vector<std::uint32_t>{}).empty(),
-           "empty configured table is off");
-    q36::detail::validate_configured_context_checkpoint_marks(std::nullopt,
-                                                              ninfer::SpeculativeBackend::None);
     q36::detail::validate_configured_context_checkpoint_marks(std::vector<std::uint32_t>{},
                                                               ninfer::SpeculativeBackend::None);
     bool custom_without_spec = false;
@@ -890,9 +897,11 @@ void test_prefill_context_marks() {
     expect(!q36::detail::occupy_keeps_context_checkpoint_head(Path::RestoreTurnCheckpoint, 24576,
                                                               13000),
            "rewrite occupy drops ladder heads after the new base");
-    expect(q36::detail::next_prefill_context_mark(24576) == 36864,
+    expect(q36::detail::next_prefill_context_mark(24576, ninfer::kStandardContextCheckpointMarks) ==
+               36864,
            "rollback to first mark recaptures the second");
-    expect(q36::detail::next_prefill_context_mark(26000) == 36864,
+    expect(q36::detail::next_prefill_context_mark(26000, ninfer::kStandardContextCheckpointMarks) ==
+               36864,
            "catch-up head between marks still recaptures the second");
 
     expect(q36::detail::should_freeze_prefill_context_checkpoint(true, true, 24576, 24576, false,
@@ -919,7 +928,8 @@ void test_prefill_context_marks() {
     }
     expect(kept.size() == 2 && kept[0] == 8192 && kept[1] == 24576,
            "occupy drop keeps heads at or before restore F");
-    expect(q36::detail::next_prefill_context_mark(24576) == 36864,
+    expect(q36::detail::next_prefill_context_mark(24576, ninfer::kStandardContextCheckpointMarks) ==
+               36864,
            "occupy restore to 24576 recaptures 36864 next");
     expect(q36::detail::occupy_keeps_context_checkpoint_head(Path::RestoreContextCheckpoint, 8192,
                                                              24576) ==
@@ -1173,8 +1183,8 @@ struct ResidentReuseFixture {
 
     ResidentReuseFixture()
         : prompt(text_prompt(6)), ledger(text_prompt(4).token_ids),
-          state{&ledger, &identity, 4,     false, q36::RewriteCheckpointKind::TurnClosure, 0, 0,
-                0,       false,     false, {}} {
+          state{&ledger, &identity, 4, false, q36::RewriteCheckpointKind::TurnClosure,
+                0,       0,         0, false, {}} {
         identity.assign(text_prompt(4));
     }
 };
@@ -1182,9 +1192,9 @@ struct ResidentReuseFixture {
 q36::detail::PrefillReuseSelection decide(const q36::detail::ResidentReuseState& state,
                                           const q36::PreparedPromptData& prompt,
                                           ninfer::SpeculativeBackend backend, bool mtp_cache = true,
-                                          bool dflash = false, bool dflash_full_layers = false) {
+                                          bool dflash = false) {
     return q36::detail::decide_resident_reuse(state, prompt, q36::detail::prefix_hash_chain(prompt),
-                                              backend, mtp_cache, dflash, dflash_full_layers);
+                                              backend, mtp_cache, dflash);
 }
 
 // Speculative cancellation folds GDN back to E but cannot restore current tail
@@ -1247,8 +1257,8 @@ void test_recovery_prefix_reuse() {
     auto candidate_ids = prefix.token_ids;
     candidate_ids.insert(candidate_ids.end(), {42, 43, 44});
     const auto prompt = text_ids(candidate_ids);
-    q36::detail::ResidentReuseState state{
-        &ledger, &identity, P + 4, true, Kind::ResponseReplay, P, 0, 0, true, false, {}};
+    q36::detail::ResidentReuseState state{&ledger, &identity, P + 4, true, Kind::ResponseReplay,
+                                          P,       0,         0,     true, {}};
 
     {
         const auto sel = decide(state, prompt, Backend::None);
@@ -1301,7 +1311,6 @@ void test_recovery_prefix_reuse() {
             0,
             0,
             true,
-            false,
             {}};
         const auto sel = decide(stacked_state, candidate, Backend::None);
         expect(sel.path == Path::RestoreResponseCheckpoint && sel.frontier == S1,
@@ -1406,9 +1415,8 @@ void test_resident_reuse_decision() {
     }
     state.context_checkpoints.resize(1);
     state.dflash_context_frontier = 3;
-    state.backend_image_present   = true;
     {
-        const auto sel = decide(state, prompt, Backend::DFlash, true, true, true);
+        const auto sel = decide(state, prompt, Backend::DFlash, true, true);
         expect(sel.path == Path::RestoreContextCheckpoint && sel.frontier == 2,
                "unready longer DFlash rewrite does not shadow ready staged head");
     }
@@ -1425,22 +1433,21 @@ void test_resident_reuse_decision() {
                "ResponseReplay rewrite replays through the response restore path");
     }
 
-    // DFlash gates the append on its context frontier; a short context still FullResets a
-    // selected rewrite restore even with the backend image present.
+    // DFlash gates the append on its context frontier; a short context FullResets a selected
+    // rewrite restore.
     state                         = fixture.state;
     state.rewrite_valid           = true;
     state.rewrite_frontier        = 4;
     state.dflash_context_frontier = 3;
-    state.backend_image_present   = true;
     {
-        const auto sel = decide(state, prompt, Backend::DFlash, true, /*dflash=*/true, true);
+        const auto sel = decide(state, prompt, Backend::DFlash, true, /*dflash=*/true);
         expect(sel.path == Path::FullReset, "short DFlash context FullResets a rewrite restore");
     }
 
     // A context between the rewrite frontier and the execution frontier keeps the restore.
     state.rewrite_frontier = 2;
     {
-        const auto sel = decide(state, prompt, Backend::DFlash, true, /*dflash=*/true, true);
+        const auto sel = decide(state, prompt, Backend::DFlash, true, /*dflash=*/true);
         expect(sel.path == Path::RestoreTurnCheckpoint && sel.frontier == 2,
                "DFlash context past the rewrite frontier keeps the restore");
     }
@@ -1450,9 +1457,9 @@ void test_resident_reuse_decision() {
     state.rewrite_frontier        = 2;
     state.dflash_context_frontier = 2;
     {
-        const auto sel = decide(state, prompt, Backend::DFlash, true, /*dflash=*/true, false);
+        const auto sel = decide(state, prompt, Backend::DFlash, true, /*dflash=*/true);
         expect(sel.path == Path::RestoreTurnCheckpoint && sel.frontier == 2,
-               "without full layers the DFlash tail check skips the backend image");
+               "DFlash context at the rewrite frontier keeps the restore");
     }
 
     // A checkpoint frontier beyond the prompt is not a candidate.

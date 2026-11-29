@@ -1,5 +1,6 @@
 #include "ninfer/ops/gated_delta_net.h"
 
+#include "ops/gdn_ref.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -45,6 +46,60 @@ int verify_equal(const std::string& label, const std::vector<std::uint32_t>& lhs
     if (lhs == rhs) { return 0; }
     std::cerr << label << ": FP32 bits differ\n";
     return 1;
+}
+
+// The BF16 output criterion of the gated_delta_net oracle tests.
+constexpr ReductionCriterion kOutputCriterion{/*relative_l2=*/4.1e-3, /*gross_absolute=*/5.0e-6,
+                                              /*gross_relative_to_max_reference=*/5.5e-3};
+
+// Compares every row's valid output prefix with the complete FP64 recurrence evaluated from the
+// represented BF16 q/k/v, FP32 g/beta and the row's FP32 initial slot.
+int verify_output_oracle(const std::string& label, std::int32_t value_heads, std::int32_t width,
+                         const std::vector<std::int32_t>& valid_columns,
+                         const std::vector<std::int32_t>& initial_slots,
+                         const std::vector<std::uint16_t>& q_bits,
+                         const std::vector<std::uint16_t>& k_bits,
+                         const std::vector<std::uint16_t>& v_bits, const std::vector<float>& g,
+                         const std::vector<float>& beta, const std::vector<float>& state,
+                         const std::vector<std::uint16_t>& output_bits) {
+    constexpr std::int32_t kQkHeads = 16;
+    const std::size_t qk_column     = static_cast<std::size_t>(kStateDim) * kQkHeads;
+    const std::size_t value_column  = static_cast<std::size_t>(kStateDim) * value_heads;
+    const std::size_t gate_column   = static_cast<std::size_t>(value_heads);
+    const std::size_t slot_elements = static_cast<std::size_t>(kStateDim) * value_column;
+    std::vector<double> actual;
+    std::vector<double> expected;
+    for (std::size_t row = 0; row < valid_columns.size(); ++row) {
+        const std::int32_t valid = valid_columns[row];
+        const std::size_t first  = row * static_cast<std::size_t>(width);
+        const std::size_t count  = static_cast<std::size_t>(valid);
+        gdn_ref::Inputs input;
+        input.head_dim    = kStateDim;
+        input.qk_heads    = kQkHeads;
+        input.value_heads = value_heads;
+        input.tokens      = valid;
+        for (std::size_t index = first * qk_column; index < (first + count) * qk_column; ++index) {
+            input.q.push_back(bf16_to_f32(q_bits[index]));
+            input.k.push_back(bf16_to_f32(k_bits[index]));
+        }
+        for (std::size_t index = first * value_column; index < (first + count) * value_column;
+             ++index) {
+            input.v.push_back(bf16_to_f32(v_bits[index]));
+            actual.push_back(static_cast<double>(bf16_to_f32(output_bits[index])));
+        }
+        input.g.assign(g.begin() + static_cast<std::ptrdiff_t>(first * gate_column),
+                       g.begin() + static_cast<std::ptrdiff_t>((first + count) * gate_column));
+        input.beta.assign(beta.begin() + static_cast<std::ptrdiff_t>(first * gate_column),
+                          beta.begin() +
+                              static_cast<std::ptrdiff_t>((first + count) * gate_column));
+        const auto initial = static_cast<std::size_t>(initial_slots[row]) * slot_elements;
+        input.state.assign(state.begin() + static_cast<std::ptrdiff_t>(initial),
+                           state.begin() + static_cast<std::ptrdiff_t>(initial + slot_elements));
+        const gdn_ref::Result reference =
+            gdn_ref::evaluate(input, 1.0 / std::sqrt(static_cast<double>(kStateDim)), true);
+        expected.insert(expected.end(), reference.out.begin(), reference.out.end());
+    }
+    return verify_reduction(label.c_str(), actual, expected, kOutputCriterion);
 }
 
 struct DeviceTreeSchedule {
@@ -167,6 +222,9 @@ int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
         from_device<std::uint16_t>(record_out, value_elements);
     failures +=
         verify_equal("replay record output" + suffix, snapshot_output_bits, record_output_bits);
+    failures += verify_output_oracle("replay record FP64 output oracle" + suffix, value_heads,
+                                     width, valid_columns, initial_slots, q_bits, k_bits, v_bits, g,
+                                     beta, state, record_output_bits);
 
     const std::vector<std::uint16_t> key_bits_after =
         from_device<std::uint16_t>(key_record, qk_elements);
@@ -651,17 +709,13 @@ int run_tree_paths_match_sequential(std::int32_t value_heads, std::int32_t width
                  node              = parent[static_cast<std::size_t>(node)]) {
                 path.insert(path.begin(), node);
             }
-            // Record requires T>=2; a lone root path is padded with a trailing copy.
-            const auto path_len      = static_cast<std::int32_t>(path.size());
-            const std::int32_t seq_w = std::max(path_len, 2);
+            const auto path_len = static_cast<std::int32_t>(path.size());
             std::vector<std::uint16_t> q_seq, k_seq, v_seq;
             std::vector<float> g_seq, b_seq;
-            for (std::int32_t i = 0; i < seq_w; ++i) {
-                const std::size_t src =
-                    static_cast<std::size_t>(row) * width +
-                    static_cast<std::size_t>(
-                        path[static_cast<std::size_t>(std::min(i, path_len - 1))]);
-                const auto take = [&](auto& dst, const auto& from, std::size_t stride) {
+            for (std::int32_t i = 0; i < path_len; ++i) {
+                const std::size_t src = static_cast<std::size_t>(row) * width +
+                                        static_cast<std::size_t>(path[static_cast<std::size_t>(i)]);
+                const auto take       = [&](auto& dst, const auto& from, std::size_t stride) {
                     dst.insert(dst.end(), from.begin() + static_cast<std::ptrdiff_t>(src * stride),
                                from.begin() + static_cast<std::ptrdiff_t>((src + 1) * stride));
                 };
@@ -672,7 +726,7 @@ int run_tree_paths_match_sequential(std::int32_t value_heads, std::int32_t width
                 take(b_seq, beta, gate_column);
             }
             const auto [seq_out, seq_key, seq_value, seq_gate] =
-                record(q_seq, k_seq, v_seq, g_seq, b_seq, seq_w, 1,
+                record(q_seq, k_seq, v_seq, g_seq, b_seq, path_len, 1,
                        {initial[static_cast<std::size_t>(row)]}, nullptr, {});
             const std::size_t tree_c = static_cast<std::size_t>(row) * width + col;
             const std::size_t seq_c  = static_cast<std::size_t>(path_len - 1);
@@ -725,16 +779,19 @@ int main() {
     }
 
     int failures = 0;
-    failures += run_case(32, 2, 1, {}, 1701U);
-    failures += run_case(32, 16, 1, {7}, 1711U);
-    failures += run_case(32, 6, 4, {6, 5, 4, 3}, 1721U);
+    // Width-one chains: the read-only record of a K0 root, dense and masked, B=1/5/12.
+    failures += run_case(48, 1, 1, {}, 1691U);
+    failures += run_case(48, 1, 5, {1, 1, 1, 1, 1}, 1693U);
+    failures += run_case(48, 1, 12, {}, 1697U);
+    failures += run_case(48, 2, 1, {}, 1701U);
+    failures += run_case(48, 16, 1, {7}, 1711U);
+    failures += run_case(48, 6, 4, {6, 5, 4, 3}, 1721U);
     failures += run_case(48, 5, 3, {5, 5, 5}, 1726U);
     failures += run_case(48, 4, 1, {}, 1727U);
     failures += run_case(48, 5, 1, {}, 1728U);
     failures += run_case(48, 6, 1, {}, 1729U);
     failures += run_case(48, 2, 1, {1}, 1731U);
     failures += run_case(48, 6, 4, {6, 4, 3, 2}, 1741U);
-    failures += run_tree_case(32, 1751U);
     failures += run_tree_case(48, 1761U);
     failures += run_tree_chain_matches_sequential(48, 12, 1766U);
     failures += run_tree_chain_matches_sequential(48, 16, 1771U);
@@ -748,7 +805,7 @@ int main() {
         48, 16, {{-1, 0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0, 12, 12, 0}}, {}, 1791U);
     // Star: one branch with fifteen children; breadth-first order (parents not adjacent).
     failures += run_tree_paths_match_sequential(
-        32, 16, {{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}, {}, 1796U);
+        48, 16, {{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}, {}, 1796U);
     failures +=
         run_tree_paths_match_sequential(48, 12, {{-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7}}, {}, 1801U);
     // Two rows with different trees and valid extents in one launch.

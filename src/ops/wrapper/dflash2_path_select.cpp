@@ -17,16 +17,18 @@ bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
-bool is_quantized_projection(QType qtype) {
-    return qtype == QType::Q4G64_F16S || qtype == QType::W8G32_F16S || qtype == QType::NVFP4;
+// Q4/W8 projections are registered Linear problems only at D=5120; NVFP4 at both widths.
+bool is_quantized_projection(QType qtype, std::int32_t hidden) {
+    return qtype == QType::NVFP4 ||
+           (hidden == 5120 && (qtype == QType::Q4G64_F16S || qtype == QType::W8G32_F16S));
 }
 
 void require_sequence_extent(std::int32_t tokens, std::int32_t batch, const char* op) {
     if (tokens <= 0 || batch <= 0 || batch > kDflash2PathSelectMaxBatch) {
-        throw std::invalid_argument(std::string(op) + ": T and B must be positive with B<=8");
+        throw std::invalid_argument(std::string(op) + ": T and B must be positive with B<=12");
     }
     if (batch > 1 && tokens > kDflash2PathSelectMaxWidthWhenBatched) {
-        throw std::invalid_argument(std::string(op) + ": B=2..8 admits T=1..16");
+        throw std::invalid_argument(std::string(op) + ": B=2..12 admits T=1..16");
     }
 }
 
@@ -34,10 +36,10 @@ void require_hidden(const Tensor& hidden, std::int32_t tokens, std::int32_t batc
     if (hidden.dtype != DType::BF16 || !hidden.is_contiguous() || hidden.data == nullptr) {
         throw std::invalid_argument("dflash2_path_select: hidden must be contiguous BF16");
     }
-    if (hidden.ne[0] != kDflash2PathSelectHidden || hidden.ne[1] != tokens ||
+    if (!dflash2_path_select_hidden_registered(hidden.ne[0]) || hidden.ne[1] != tokens ||
         hidden.ne[2] != batch || hidden.ne[3] != 1) {
         throw std::invalid_argument(
-            "dflash2_path_select: hidden must be BF16 [5120,T] or [5120,T,B]");
+            "dflash2_path_select: hidden must be BF16 [D,T] or [D,T,B] with D in {5120,2560}");
     }
 }
 
@@ -45,10 +47,10 @@ void require_logits(const Tensor& logits) {
     if (logits.dtype != DType::BF16 || !logits.is_contiguous() || logits.data == nullptr) {
         throw std::invalid_argument("dflash2_path_select: logits must be contiguous BF16");
     }
-    if (logits.ne[0] < kDflash2PathSelectTopK || logits.ne[1] <= 0 || logits.ne[2] <= 0 ||
-        logits.ne[3] != 1) {
+    if (logits.ne[0] < kDflash2PathSelectTopK || logits.ne[0] > kDflash2PathSelectMaxLogitRows ||
+        logits.ne[1] <= 0 || logits.ne[2] <= 0 || logits.ne[3] != 1) {
         throw std::invalid_argument(
-            "dflash2_path_select: logits must be BF16 [V,T] or [V,T,B] with V>=16");
+            "dflash2_path_select: logits must be BF16 [V,T] or [V,T,B] with V in [16,262144]");
     }
     require_sequence_extent(logits.ne[1], logits.ne[2], "dflash2_path_select");
 }
@@ -132,10 +134,10 @@ void require_selector(const Tensor& ids, const Tensor& q, std::int32_t tokens, s
     }
 }
 
-void require_projection_weight(const Weight& weight) {
-    if (weight.n != kDflash2PathSelectRank || weight.k != kDflash2PathSelectHidden) {
+void require_projection_weight(const Tensor& hidden, const Weight& weight) {
+    if (weight.n != kDflash2PathSelectRank || weight.k != hidden.ne[0]) {
         throw std::invalid_argument(
-            "dflash2_path_select: hidden_projection must be logical [256,5120]");
+            "dflash2_path_select: hidden_projection must be logical [256,D]");
     }
     if (weight.qtype == QType::BF16_CTRL) {
         if (weight.layout != QuantLayout::Contiguous ||
@@ -145,11 +147,12 @@ void require_projection_weight(const Weight& weight) {
         }
         return;
     }
-    if (!is_quantized_projection(weight.qtype) ||
+    if (!is_quantized_projection(weight.qtype, hidden.ne[0]) ||
         (weight.qtype != QType::NVFP4 && weight.layout != QuantLayout::RowSplit) ||
         (weight.qtype == QType::NVFP4 && weight.layout != QuantLayout::BlockScaleK16M128x4)) {
         throw std::invalid_argument(
-            "dflash2_path_select: hidden_projection must be BF16_CTRL, Q4/W8 row-split, or NVFP4");
+            "dflash2_path_select: hidden_projection must be BF16_CTRL, NVFP4, or (D=5120) Q4/W8 "
+            "row-split");
     }
 }
 
@@ -160,7 +163,7 @@ std::size_t hidden_proj_bytes(std::int32_t tokens, std::int32_t batch) {
 
 void project_hidden(const Tensor& hidden, const Weight& hidden_projection, Tensor& hidden_proj,
                     std::int32_t tokens, std::int32_t batch, cudaStream_t stream) {
-    Tensor hidden_flat = hidden.view({kDflash2PathSelectHidden, tokens * batch});
+    Tensor hidden_flat = hidden.view({hidden.ne[0], tokens * batch});
     if (hidden_projection.qtype == QType::BF16_CTRL) {
         if (!aligned_to(hidden_flat.data, 16) || !aligned_to(hidden_proj.data, 16)) {
             throw std::invalid_argument(
@@ -173,49 +176,46 @@ void project_hidden(const Tensor& hidden, const Weight& hidden_projection, Tenso
     ops::linear_packed_sequences(hidden_flat, hidden_projection, hidden_proj, stream, tokens);
 }
 
-constexpr int kTopkSplits = 32;
-
 std::size_t align_workspace(std::size_t bytes) {
     constexpr std::size_t kAlign = 256;
     return (bytes + kAlign - 1) & ~(kAlign - 1);
 }
 
+std::size_t merged_bytes(std::size_t columns) {
+    return columns * kDflash2PathSelectTopK * (sizeof(float) + sizeof(std::int32_t));
+}
+
+// Split keys first (the arena returns 256-byte aligned spans, which the 16-byte key loads need),
+// then the merged [16, T*B] candidate values and ids.
 std::size_t topk_scratch_bytes(std::int32_t tokens, std::int32_t batch) {
     const std::size_t columns = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(batch);
-    const std::size_t split =
-        columns * static_cast<std::size_t>(kTopkSplits) * kDflash2PathSelectTopK;
-    const std::size_t merged = columns * kDflash2PathSelectTopK;
-    return (split + merged) * (sizeof(float) + sizeof(std::int32_t));
+    return detail::dflash2_column_topk_split_bytes(static_cast<std::int64_t>(columns)) +
+           merged_bytes(columns);
 }
 
 struct TopkScratch {
-    float* split_val;
-    int* split_idx;
+    std::uint64_t* split_keys;
     float* cand_val;
     int* cand_idx;
 };
 
 TopkScratch alloc_topk_scratch(WorkspaceArena& workspace, std::int32_t tokens, std::int32_t batch) {
     const std::size_t columns = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(batch);
-    const std::size_t split =
-        columns * static_cast<std::size_t>(kTopkSplits) * kDflash2PathSelectTopK;
-    const std::size_t merged = columns * kDflash2PathSelectTopK;
     auto* bytes =
         static_cast<std::byte*>(workspace.alloc_bytes(topk_scratch_bytes(tokens, batch)).data);
     TopkScratch out{};
-    out.split_val = reinterpret_cast<float*>(bytes);
-    bytes += split * sizeof(float);
-    out.split_idx = reinterpret_cast<int*>(bytes);
-    bytes += split * sizeof(std::int32_t);
+    out.split_keys = reinterpret_cast<std::uint64_t*>(bytes);
+    bytes += detail::dflash2_column_topk_split_bytes(static_cast<std::int64_t>(columns));
     out.cand_val = reinterpret_cast<float*>(bytes);
-    bytes += merged * sizeof(float);
+    bytes += columns * kDflash2PathSelectTopK * sizeof(float);
     out.cand_idx = reinterpret_cast<int*>(bytes);
     return out;
 }
 
 } // namespace
 
-std::size_t dflash2_path_select_workspace_capacity_bytes(QType qtype, std::int32_t min_tokens,
+std::size_t dflash2_path_select_workspace_capacity_bytes(QType qtype, std::int32_t hidden,
+                                                         std::int32_t min_tokens,
                                                          std::int32_t max_tokens,
                                                          std::int32_t batch) {
     if (min_tokens <= 0 || max_tokens < min_tokens || batch <= 0 ||
@@ -223,15 +223,17 @@ std::size_t dflash2_path_select_workspace_capacity_bytes(QType qtype, std::int32
         (batch > 1 && max_tokens > kDflash2PathSelectMaxWidthWhenBatched)) {
         throw std::invalid_argument("dflash2_path_select workspace: invalid token/batch interval");
     }
+    if (!dflash2_path_select_hidden_registered(hidden)) {
+        throw std::invalid_argument("dflash2_path_select workspace: unregistered hidden width");
+    }
     std::size_t bytes = align_workspace(hidden_proj_bytes(max_tokens, batch)) +
                         align_workspace(topk_scratch_bytes(max_tokens, batch));
     if (qtype == QType::BF16_CTRL) { return bytes; }
-    if (!is_quantized_projection(qtype)) {
+    if (!is_quantized_projection(qtype, hidden)) {
         throw std::invalid_argument("dflash2_path_select workspace: unsupported projection qtype");
     }
-    bytes +=
-        linear_workspace_capacity_bytes(qtype, kDflash2PathSelectRank, kDflash2PathSelectHidden,
-                                        LinearPolicy::A16Only, min_tokens, max_tokens);
+    bytes += linear_workspace_capacity_bytes(qtype, kDflash2PathSelectRank, hidden,
+                                             LinearPolicy::A16Only, min_tokens, max_tokens);
     return bytes;
 }
 
@@ -271,7 +273,7 @@ void dflash2_path_select(const Tensor& logits, const Tensor& hidden,
     require_anchors(anchors, batch);
     require_anchors(logical_positions, batch);
     require_path(path, tokens, batch);
-    require_projection_weight(hidden_projection);
+    require_projection_weight(hidden, hidden_projection);
     if ((selector_ids == nullptr) != (selector_q == nullptr)) {
         throw std::invalid_argument(
             "dflash2_path_select: selector_ids and selector_q must both be null or both set");
@@ -291,8 +293,8 @@ void dflash2_path_select(const Tensor& logits, const Tensor& hidden,
     Tensor hidden_proj(proj_span.data, DType::BF16, {kDflash2PathSelectRank, tokens * batch});
     project_hidden(hidden, hidden_projection, hidden_proj, tokens, batch, stream);
     const TopkScratch topk = alloc_topk_scratch(workspace, tokens, batch);
-    detail::dflash2_column_topk_launch(logits, topk.split_val, topk.split_idx, topk.cand_val,
-                                       topk.cand_idx, logit_token_ids, stream);
+    detail::dflash2_column_topk_launch(logits, topk.split_keys, topk.cand_val, topk.cand_idx,
+                                       logit_token_ids, stream);
     detail::dflash2_path_select_launch(
         topk.cand_val, topk.cand_idx, hidden_proj, pred_q == nullptr ? &pred_code : nullptr,
         succ_q == nullptr ? &succ_code : nullptr, pred_q, succ_q, anchors, logical_positions, path,
@@ -332,7 +334,7 @@ void dflash2_tree_select(const Tensor& logits, const Tensor& hidden,
     if (logit_token_ids != nullptr) { require_logit_token_ids(*logit_token_ids, vocab); }
     require_anchors(anchors, batch);
     require_anchors(frontiers, batch);
-    require_projection_weight(hidden_projection);
+    require_projection_weight(hidden, hidden_projection);
     const std::int32_t width = verify_ids.ne[0];
     if (width < 2 || width > kDflash2TreeMaxWidth) {
         throw std::invalid_argument("dflash2_tree_select: W must be in [2,16]");
@@ -364,8 +366,8 @@ void dflash2_tree_select(const Tensor& logits, const Tensor& hidden,
     Tensor hidden_proj(proj_span.data, DType::BF16, {kDflash2PathSelectRank, tokens * batch});
     project_hidden(hidden, hidden_projection, hidden_proj, tokens, batch, stream);
     const TopkScratch topk = alloc_topk_scratch(workspace, tokens, batch);
-    detail::dflash2_column_topk_launch(logits, topk.split_val, topk.split_idx, topk.cand_val,
-                                       topk.cand_idx, logit_token_ids, stream);
+    detail::dflash2_column_topk_launch(logits, topk.split_keys, topk.cand_val, topk.cand_idx,
+                                       logit_token_ids, stream);
     detail::dflash2_tree_select_launch(
         topk.cand_val, topk.cand_idx, hidden_proj, pred_q == nullptr ? &pred_code : nullptr,
         succ_q == nullptr ? &succ_code : nullptr, pred_q, succ_q, anchors, frontiers, verify_ids,

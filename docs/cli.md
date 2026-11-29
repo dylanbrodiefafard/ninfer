@@ -34,11 +34,12 @@ template's default. An artifact whose template does not expose effort rejects th
 
 GPU residency is frozen when the Engine starts:
 
-- omitting `--spec` selects adaptive DFlash2 K7 and the optimized proposal head when the
-  supported Qwen3.8 NVFP4 artifact contains `dflash/`; a base artifact stays non-speculative;
-- `--spec none` omits speculative weights and state and the optimized proposal head;
-- `--spec dflash` loads the DFlash companion
-  (35B-A3B DFlash v1, or Qwen3.8-27B DFlash2 when `dflash/` is present);
+- omitting `--spec` selects adaptive DFlash2 K7 with the optimized head for Qwen3.8-27B NVFP4,
+  or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next, when the
+  companion is present;
+  a base artifact stays non-speculative;
+- `--spec none` disables speculation; Flash-Next still validates and materializes a stored companion;
+- `--spec dflash` requires the registered target's complete DFlash2 companion;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
@@ -46,7 +47,7 @@ GPU residency is frozen when the Engine starts:
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: an
 Engine without `--vision` rejects media and cannot enable Vision later. Qwen3.8-27B DFlash2 can be
-combined with Vision when both are selected at startup; 35B-A3B DFlash v1 remains text-only. The
+combined with Vision when both are selected at startup. The
 `--spec none` and default Vision settings produce the smallest resident profile.
 
 ## Structured messages
@@ -113,10 +114,13 @@ long-decode, and long-context inputs.
 
 ## Speculative decoding
 
-CLI startup inspects the artifact directory and enables adaptive DFlash2 with up to seven draft
+For Qwen3.8-27B, CLI startup inspects the artifact directory and enables adaptive DFlash2 with up to seven draft
 tokens and the optimized proposal head when its companion is present. Otherwise speculation stays
 off. `--spec none` explicitly disables it; explicit `--spec dflash` settings override the defaults.
-The supported backend is Qwen3.8-27B NVFP4 DFlash2, with chain draft windows from one to seven. MTP execution is disabled in the Engine,
+Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next supports K=0..7,
+including root-only K0, automatic chain width K+1, and a measured per-batch-size default (K1..K3
+on the primary alone, up to K5 with the expert helper) with request-local acceptance step-down. Its full shared FP8 head is used; `--lm-head-draft` and `--dflash-verify-width` are rejected.
+MTP execution is disabled in the Engine,
 CLI, and server. Stored MTP tensors do not enable execution or affect the cache fingerprint.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
 features after Vision embedding composition and uses target MRoPE positions for verification.
@@ -154,8 +158,11 @@ The RTX 5090 tree investigation is in
 |---|---|---:|
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
-| `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `64` |
-| `--kv-ram-capacity off\|N` | pinned host KV prefix-cache capacity in MiB; `off` disables the tier | `off` |
+| `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
+| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
+| `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
+| `--kv-idle-headroom TOKENS` | Flash-Next idle expiry stops once the expert cache can hold its flex demand plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
@@ -168,13 +175,26 @@ The RTX 5090 tree investigation is in
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
 | `--draft-tokens N` | DFlash2 `1..7` | `7` with automatic DFlash2; otherwise unset |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}`, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
 | `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | optimized proposal head | on with automatic DFlash2; otherwise off |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
-| `--context-checkpoints off\|a,b,c` | disable the automatic prefill ladder, or replace the default marks (24576, 36864, 53248, 77824, 102400, 151552). Custom lists require explicit `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. | default ladder |
+| `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
+| `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
+| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
+| `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
+| `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
+| `--expert-residency-hysteresis RATIO` | adaptive only: an exchange needs the promoted record's rate at least `RATIO` times the demoted one's (plus 16 lookups); at least 1 | `1.25` |
+| `--expert-residency-gen5-rate N` | adaptive only: 5090 <-> RAM exchanges started per settled boundary (0 stops them) | `1` |
+| `--expert-residency-x4-rate N` | adaptive only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
+| `--expert-residency-gate on\|off` | adaptive only: start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5% | `on` |
+| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
+| `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
+| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
 | `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
@@ -193,12 +213,8 @@ the loaded model and rendered prompt mode. The current presets are:
 
 | Model | Prompt mode | Temperature | Top-p | Top-k | Min-p | Presence penalty |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen3.6-27B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
-| Qwen3.6-27B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 | Qwen3.8-27B | thinking | `2.0` | `0.95` | `20` | `0` | `0` |
 | Qwen3.8-27B | non-thinking | `2.0` | `0.80` | `20` | `0` | `0` |
-| Qwen3.6-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `1.5` |
-| Qwen3.6-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 
 Frequency penalty is `0` in every registered preset. Qwen's separate precise-coding recommendation
 is task-specific and is therefore an explicit override rather than an inferred Engine default.
@@ -255,6 +271,14 @@ and duplicate-tool recovery share the two-retry budget.
 Raw output and media inputs do not use these internal retries. See the serving reference
 for the detector's conservative scope and recovery usage fields.
 
+`--thinking-token-budget N` sets an optional positive uint32 cap on newly committed reasoning
+body tokens. Historical input and framing do not count. The cap remains cumulative across
+attempts and KV suspension, and requires thinking with parsed output. At the cap, the sampler
+permits the native reasoning close, which consumes total output/context space. Caller stops,
+cancellation and total output/context limits retain precedence. A capped request preserves its
+analysis and disables automatic clean retries; cycle escape and framing repair remain active.
+Omitting the option leaves reasoning unlimited within the total output/context budget.
+
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use
 `--raw-output` to expose the frontend's raw output stream and `--print-token-ids` to include
 generated token IDs in diagnostics. During structured Qwen output, registered model stop tokens
@@ -268,6 +292,53 @@ conditions remain active, and raw output does not apply this structured-output g
 
 Run `./build/apps/ninfer --help` for the exact option contract.
 
+### Experimental Flash-Next expert helper
+
+`--expert-helper-pci 0000:13:00.0` selects a full PCI address (four hex domain digits, two bus,
+two device, one function; device 00–1f and function 0–7), normalized to lowercase. Empty,
+malformed or abbreviated addresses are rejected. Only `qwen3.8-flash-next` accepts the option;
+OFF builds report that `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` is required. Use the
+[dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container); the default
+CUDA-only build and execution remain unchanged.
+
+Dual-card runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent
+in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime also honors
+`CUDA_VISIBLE_DEVICES` as its device filter, so a `CUDA_VISIBLE_DEVICES` that selects the NVIDIA
+primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
+cause. The dual-card container script sets both.
+
+The helper owns immutable resident experts chosen from the compiled CALIB profile and computes
+them in decode, verification and prefill; prefill sends it the routed-expert activations in the
+`--expert-prefill-activation` form (E4M3 rows with FP32 scales by default). Idle KV extents lent to the primary's
+expert cache hold host-tail experts and mirrors (copies) of helper F3 experts in one pool ranked
+by value: a tail expert's live count is weighted 10 at one active request, falling to 1 at eight
+or more, and a mirror's count is unweighted. Background refill places mirrors from live decode
+counts and lets either class replace a less valuable one; a decode/verification route of a
+mirrored expert runs on the RTX 5090 instead. KV takes the lowest extents back first, whatever
+they hold, so both classes shrink as the KV pool fills. KV/cache pressure changes primary
+residency, never helper ownership.
+`--expert-route-profile PATH` writes statistics and is **not** a helper placement input flag.
+There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
+cross-device nonce before readiness; missing/unsupported devices, allocation, registration or
+exchange errors fail startup without CUDA-only fallback. Startup sizes the helper's expert bank
+from the R9700 memory its own allocations and a no-work run of every helper kernel take, and
+fails when another process frees R9700 memory during that measurement; start the helper on an
+otherwise idle R9700. The first prefill and each wider decode round log `expert-helper
+service-vram` with the R9700's free memory. Helper errors after launch poison the round/Engine
+rather than licensing results or retrying on CUDA.
+
+Host overhead includes the record pass's 192 MiB of read slots (released after startup), the prefill mailbox ring
+(about 81 MiB for 4,096 columns), and decode mailboxes sized to the configured round and split
+capacities. Helper memory is reported separately; its CUDA panels are already included in
+workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
+5090. The helper rounds its FP32 sum to BF16 on export; the primary widens that value for the
+FP32 join and rounds the joined sum to BF16 before injection. The split changes reduction
+association. Which experts run locally in decode and verification depends on the mirrors, which
+earlier traffic places. Bitwise equivalence across modes is not promised, and with the helper a
+repeated greedy request can produce different output after earlier requests have changed the
+mirrors. Helper inference and speed qualification are pending; this flag is experimental, not a
+recommendation or a qualified performance result.
+
 ## Context and memory
 
 The registered model IDs have a native context limit of 262,144 tokens. The practical
@@ -280,18 +351,108 @@ numerical comparisons and diagnostics. The prepared prompt must fit
 the 64-token page size. `--kv-capacity auto` loads the selected weights, measures the remaining GPU
 memory, and directly chooses the largest legal page capacity for the complete enabled runtime
 layout. This includes the selected speculative backend, fixed sequence state, workspace, Vision
-request transient, and CUDA Graph allowance, while leaving `--kv-capacity-headroom` MiB (default 64)
+request transient, and CUDA Graph allowance, while leaving `--kv-capacity-headroom` MiB (default 32)
 unallocated. The Engine allocates all device memory at startup, so the default only covers
 driver-side growth such as lazy per-kernel local memory; raise it when a desktop or another process
-uses the same GPU. A startup failure in automatic mode names this option. It does not probe allocations or resize the pool at request time. Omitting `--kv-capacity` selects automatic sizing in both CLI and server. The 64 MiB default
+uses the same GPU. A startup failure in automatic mode names this option. It does not probe allocations or resize the pool at request time. Omitting `--kv-capacity` selects automatic sizing in both CLI and server. The 32 MiB default
 headroom is intended for a dedicated headless GPU. Desktop display and concurrent GPU loads have
 not been qualified; increase the headroom for their peak memory use.
 The startup log's `slack` includes the automatic `headroom`; they are not separate deductions.
 `graphs` reports measured GPU usage / planned allowance; the measurement is a device-wide free-memory
-delta, so other processes on the GPU can move it, and it does not fail startup. Ordinary and DFlash2 budget
-`min(12n, 24+6n)` MiB for `n` `(draft length, batch size, topology)` executables (144 MiB for
-adaptive lengths 1/2/3/4/5 and four-way concurrency). All graphs are prepared at startup; changing adaptive draft length or
+delta, so other processes on the GPU can move it, and it does not fail startup. Ordinary graphs budget
+`min(12n, 24+6n)` MiB and DFlash2 budgets `16+4.75n` MiB for `n` `(draft length, batch size, topology)`
+executables (244 MiB for adaptive drafting up to seven tokens and four-way concurrency). All graphs are prepared at startup; changing adaptive draft length or
 processing a full prefill chunk uses the already reserved runtime storage.
+**qwen3.8-flash-next.** The second registered identity, `qwen3.8-flash-next/f3-fp8-nvfp4`, keeps
+its routed experts in pinned host memory (about 50 GB; a load needs at least 70 GB of free host
+RAM) behind a VRAM expert cache, and requires `--ngram-table`. With `--expert-helper-pci` the host
+keeps only the tail records neither GPU holds (about 6 GB at `--kv-capacity 800000`, more as the
+capacity grows), so that load needs the tail plus `--kv-ram-capacity` and about 5 GB of other host
+state instead of 70 GB. Mirrors in spare GPU slots add no records to the host store; one reusable
+2 MB staging buffer serves refills from the helper bank. The KV pool is the QSA attention state
+of all requests: `--kv-dtype nvfp4` (default, about 11.4 KiB per token) or `bf16` (about
+28.6 KiB); `--kv-capacity N` shares N tokens among the lanes and `auto` reserves
+`--max-concurrency` × `--max-context` tokens. The expert cache takes every byte left after the
+weights, that pool and the Program's activations and workspace. Primary-only startup budgets a
+1 GiB reserve for graphs and runtime (prefill streaming windows borrow cache slots). With the
+helper, the RTX 5090 uploads the configured graphs first and leaves 32 MiB of runtime slack
+before sizing its pinned expert pool, so more lanes or wider draft arms leave less expert cache;
+the R9700 separately measures its non-record VRAM and adds its upload checksums and 32 MiB
+of headroom. Both modes also leave the VRAM that mapping pinned host memory takes, about 2 MiB per GiB of `--kv-ram-capacity` and of the per-lane checkpoint images
+(and, with the helper, of the host-resident expert tail). `--kv-capacity-headroom` does not apply. On top of that,
+the pool lends the cache its unreserved pages in extents of 244 NVFP4 pages (15,616 tokens, 84 expert records) or 122 BF16 pages, and takes an extent back before a
+request maps its pages, so an `auto` pool sized for every lane's whole context costs the cache only
+what requests actually reserve. Allocation, growth and tier restores take the lowest free page IDs;
+active pages are never compacted. Returned flex slots refill one record at a time from live cache
+frequencies at settled round boundaries, hottest into the highest empty flex slot (with the expert
+helper, tail records first; helper mirrors take the lowest empty slots or replace a colder
+mirror). New reservations yield to prefill and the latest decode/verification round's local
+demand misses: a nonzero miss count blocks new refills. Their addresses become visible only
+after the transfer completes. Serve prints both parts on its KV capacity line as
+`expert-cache=<own slots>+kv-lendable=<lendable pool bytes>`, the CLI as `gpu expert cache`. A prompt is processed in 16,384-token super-chunks of `--prefill-chunk`-token
+steps; the super-chunk is the unit between which other requests decode and a short prompt may
+start. A complete DFlash2 companion enables adaptive drafting automatically with a full shared
+proposal head and a K3 ceiling, or K5 with `--expert-helper-pci`. `--spec none` disables it; `--spec dflash --draft-tokens K` fixes K
+in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
+the ceiling. On the primary alone the default table selects K3 at batch sizes 1–2, K2 at 3–5, and
+K1 at 6–12 (7 and 9–12 use the measured C8 policy), and has no K4..K7 entry, so a higher adaptive
+ceiling still selects at most K3. With the expert helper its own table selects K5 at 1–3, K3 at
+4–10 and K2 at 11–12. Each table runs only arms it measured; other arms run as fixed arms. Verification records, chain graphs and
+drafter transfer panels are sized for the configured ceiling, so a K7 ceiling costs more device
+memory (less expert cache) and startup capture than the K3 default. Only a request's own
+conditional per-hop acceptance drives additional step-down: two consecutive 32-observation windows
+below 55% of that width's calibration in the running placement's table trigger a step-down to the
+widest measured arm that omits the failing hop, including K0 when even perfect later hops cannot
+repay that placement's measured drafting cost. Acceptance moves in long stretches, so a lowered
+ceiling holds 256 published rounds and then probes the earlier ceiling with fresh windows; a probe
+that steps down again doubles the next hold (up to 4096 rounds), and one that survives as long as
+it waited restores the 256-round hold. There is no cross-request timed exploration. The request
+ceiling follows its own acceptance evidence alone; the running batch's table arm caps only the
+width each round executes, so a request that shared a large batch drafts at the wider arm again
+when the batch drains.
+The shared width is the largest request policy window among rows eligible to draft, and every
+eligible row drafts that full width: a row's unverified columns would save only their
+routed-expert work, so a request's own lower ceiling only votes for the width. Output clipping
+alone does not change the symmetric proposal width. Request-local policy state
+survives live RAM suspension and resets for a new request. All graphs, features and draft context are funded
+before sizing the expert cache. The target rejects `--lm-head-draft`, `--dflash-verify-width`, `--context-checkpoints`,
+`--vision`, `--kv-dtype int8`, `--sage`, `--keep-frac`, `--xattn-tau` and `--no-cuda-graph`;
+Engine scoring supports only the prefill schedule. Idle lanes retain exact continuation state:
+matching current prefixes prefill only the suffix, and matching saved frontend rewrite or occupy
+boundaries restore exact GDN/PLE state before suffix prefill. Other common-prefix positions are
+misses, even inside a retained QSA page. The last sampled output token is not yet appended and is
+therefore not part of the reusable current frontier. `--no-prefix-reuse` disables retention and
+reuse. With RAM enabled, `--kv-idle-timeout SECONDS` defaults to 30. A retained lane's timer starts
+when its request settles, not at admission; reuse or a disposable fork cancels the timer, and the
+next idle transition restarts it. The most recently idle retained lane is exempt. Expired ordinary
+lanes migrate their complete original continuation to RAM at a safe scheduler boundary, including
+while the Engine has no requests; disposable idle state is released. The original stays resident
+until a later boundary observes the complete copy, without stalling decoding lanes on D2H.
+Failed/deferred captures keep the source and retry after a full timeout without changing idle
+recency; admission preservation is not lane activity. `0` disables timeout
+eviction. Explicit nonzero values require both Flash-Next and `--kv-ram-capacity`.
+Expiry is demand-based and counted in whole KV extents. The flex demand is the number of
+admittable F3 expert records beyond the fixed F3 slots, rounded up to extents (NVFP4: 84 records
+per 15,616-token extent) and bounded by the flex region. An expired lane is captured only while
+the lendable extents (those the expert cache holds, or whose pages are all free) are fewer than
+the demand plus `--kv-idle-headroom TOKENS` rounded up to extents (default 200000; `0` stops as
+soon as the demand is covered). Free pages below the region or inside partly mapped extents do
+not count. Otherwise expired lanes stay retained, and they become evictable again at any
+boundary where the condition holds; one expiry captures at a time. An explicit
+`--kv-idle-headroom` requires Flash-Next and an enabled idle timeout. Startup logs the demand
+(records, extents, tokens), the headroom and the flex region.
+`cache_write: false` forks into independent allocations without consuming the source;
+without a spare lane or secured RAM that can preserve the original, admission reports overload.
+Disposable retained state is evicted before ordinary state. `--kv-ram-capacity` and the inclusive
+`--kv-disk-capacity` tier retain complete QSA/GDN/PLE/tail-logit state, including active DFlash2
+cyclic KV, pending features, calibration and request-local speculation policy, under the shared FIFO,
+claim, exact-checkpoint and source-preservation contracts. RAM-on execution funds output windows
+of at most 8192 tokens and can suspend settled continuations to secured RAM under KV pressure.
+`--kv-ram-system-prompts` keeps RAM-only system anchors. Flash-Next checkpoint images use a
+startup-fixed pinned slab outside the RAM-tier budget; that slab plus the RAM arena must leave
+at least 4096 MiB available. SSD startup fingerprints all artifact tensors and the complete
+external n-gram table, so enabling disk caching reads both once for numerical identity.
+
 Checkpoint images live in one pinned host slab that startup allocates, prefaults, and registers
 outside `--kv-ram-capacity`: each lane's turn (rewrite) checkpoint image of the GDN state
 (146.8 MiB on Qwen3.8-27B, plus 40 MiB of DFlash local K/V), and with DFlash a pool of
@@ -299,20 +460,32 @@ context-checkpoint heads (the same image plus the hidden row) for prefill-ladder
 turn-rollback heads, including heads restored from the RAM or disk tier. The pool holds one
 rollback head per lane plus the most ladder heads all lanes can hold at once: marks above
 `--max-context` are unreachable, and a lane holding k ladder heads keeps at least the k-th mark's
-tokens of the shared KV capacity. With the default marks, C=3 at a 262144-token max context and
+tokens of the shared KV capacity. With `--context-checkpoints on`, C=3 at a 262144-token max context and
 at least 454656 KV tokens gives 21 heads (3.8 GiB plus 0.5 GiB of
 rewrite images); C=6 with every lane able to reach every mark doubles that to 42 heads
 (7.7 GiB), while a 262144-token KV capacity bounds C=6 to 20 heads. Serve prints the slab as
 `ckpt-pin=` and `ckpt-heads=` on the KV capacity line and the CLI as `checkpoint host pinned`.
 Serving never allocates or frees pinned checkpoint memory; while every head is owned, an optional
 capture or restored head is skipped. Startup fails with the required size when the slab would leave
-less than 4096 MiB of the host's available memory; `--context-checkpoints off` shrinks the pool to
+less than 4096 MiB of the host's available memory. With the ladder off (the default) the pool is
 one turn-rollback head per lane, and without DFlash there is no pool. With DFlash, capture copies the state into the Engine-wide device staging slot (a device-to-device copy) and drains
 it to the host image on the copy stream behind later work; a restore while staging still holds that
 image copies it back on the device, otherwise it costs one H2D before the suffix prefill.
-`--kv-ram-capacity N` is a separate pinned-host budget in MiB for completed prefix bundles. It is
+
+With RAM capacity enabled, the Engine funds the complete prompt plus output windows of at most
+8192 tokens. Eight chats with 32K output limits initially reserve at most 64K output tokens plus
+prompt and speculative headroom. Each chat retains its full output limit. Windows grow as needed;
+only actual KV/backing pressure can block growth or suspend a settled continuation to secured RAM.
+Resume preserves output and sampling state without replay or prefill. Live images cannot be evicted
+or spilled to disk. A joint completion guarantee or image credit funds every admitted identity;
+finite RAM can still limit concurrency. RAM off retains full-lifetime GPU reservation.
+
+`--kv-ram-capacity N` is a separate pinned-host budget in MiB for completed prefix bundles and secured live continuations. It is
 not a token capacity, does not enlarge the GPU pool, and defaults to `off`. `N` must be a positive
-decimal integer; `0` is rejected. Construction fails if the host pin cannot be allocated.
+decimal integer; `0` is rejected. Construction fails if the host pin cannot be allocated. The full
+configured arena is prefaulted and pinned at startup, including unused capacity. Cache payload
+usage excludes that unused reservation and the separate checkpoint slab; leave RAM for the
+process, disk-cache metadata, and the operating system.
 `--kv-disk-capacity N` is a third-tier SSD pack-file budget in MiB. It requires
 `--kv-ram-capacity > 0` and `--kv-disk-location PATH`. Location without capacity is an error.
 The bound covers allocated pack extents, reusable free slots, and writes in progress. Evicted
@@ -338,21 +511,44 @@ enabled. Artifacts must remain immutable while an Engine is using them. KV dtype
 backend, page/state schema, and attention settings (`--sage`, `--keep-frac`, `--xattn-tau`, and the
 active C++ `xattn_min_len` option) also define compatibility. Token IDs, positions, and media
 identity are checked per entry; sampling defaults and chat rendering are not directory
-compatibility boundaries. Pre-v8 locations fail startup: select a new directory and retain the old
-one until its contents are no longer needed.
+compatibility boundaries. Flash-Next's `--expert-prefill-activation` applies only to newly
+computed tokens and is not part of the disk fingerprint. After switching profiles (including an
+upgrade to the A8 default), SSD prefix reuse can restore state computed under the previous profile.
+Use a separate cache directory or disable prefix reuse for a clean profile comparison. Pre-v8
+locations fail startup: select a new directory and retain the old one until its contents are no
+longer needed.
 Orderly Engine shutdown copies active chats into the host cache, saves cache entries that are not
 yet on SSD, and finishes outstanding disk writes. When disk is enabled, the same stderr progress
 renderer prints `kv-disk` `copy active chats` / `save cache entries` / `finish disk writes`
 counts as shutdown runs.
-Host RAM is an exclusive FIFO: a bundle lives in VRAM or in this budget, not both. One long DFlash
+
+`--kv-ram-system-prompts N` optionally retains up to N system-prefix snapshots in the same RAM
+budget. Zero disables it. A snapshot ends after the leading system/developer messages and
+template-generated tool/instruction block, before the first user message; that user's content need
+not match on reuse. Exact rendered tokens, positions and media identity determine a hit. Different
+tool definitions or system instructions can create a distinct entry. A longer matching conversation
+prefix still wins.
+
+First-use prefill stops at the exact system boundary and copies Text/backend KV plus GDN and DFlash
+state. Subsequent compute waits for that capture before overwriting state or appending inside its
+last page. A system restore retains the source and updates its LRU recency. System snapshots are
+protected from ordinary FIFO/disk eviction and are not written to disk. New system captures may
+reclaim ordinary FIFO entries, then older system entries when their shared byte budget requires it.
+N is an upper bound: captures that cannot fit or would evict an in-flight source are skipped.
+Retired in-flight blocks still occupy the existing pin until their events complete.
+`--no-prefix-reuse` disables use and creation; `cache_write=false` prevents new snapshots. There is
+no separate RAM allocation or automatic disk fallback for these entries.
+
+Ordinary conversation retention in host RAM is an exclusive FIFO: a bundle lives in VRAM or in this budget, not both. One long DFlash
 or DFlash bundle with five context-checkpoint heads is about 6 GiB (Main+backend KV plus GDN and
 DFlash cyclic heads); size the
 budget accordingly. `off` still captures live-lane GDN into the startup checkpoint pool so
 same-lane rollback works; other-lane restore after eviction remains a miss. Startup still
 prints capacity plus `used`/`entries`. Serve `[req] done` and throughput lines print live
 host-resident `kv-ram=` used bytes plus `n=` / `restores=` / `evicts=` / `drops=` / `save=` /
-`load=`. When disk is enabled the same lines also print `kv-disk=` occupancy and counters. `kv-ram=` / `n=` exclude a chat after consume following a restore onto a KV lane; a later
-spill recaptures it as a new FIFO tail. RAM `save=` / `load=` are CUDA event elapsed for that request's
+`load=`. When disk is enabled the same lines also print `kv-disk=` occupancy and counters. `n=` counts indexed reusable prefixes and excludes consumed entries and private live images.
+`kv-ram=` counts allocator occupancy, including live-image credits and transfer-held images.
+A later optional spill recaptures a reusable prefix as a new FIFO tail. RAM `save=` / `load=` are CUDA event elapsed for that request's
 RAM-tier D2H capture and H2D unpack of the FIFO bundle (Main+backend KV, rewrite GDN, captured
 ladder GDN/cyclic images, and the restored matched head in the same copy span; restored ladder
 heads installed for later reuse copy outside it). Admission completes only after its copies land,

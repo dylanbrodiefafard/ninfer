@@ -1,4 +1,5 @@
 #include "ninfer/ops/attn_input_proj.h"
+#include "ninfer/ops/a4_activation.h"
 #include "core/device.h"
 #include "core/decode_graph.h"
 
@@ -42,58 +43,6 @@ int verify_output(std::string_view label, const GuardedBf16Tensor& output,
     const std::vector<double> expected = projection_oracle(
         weight, weight_row_offset, output_rows, activation, hidden, tokens, sample_count);
     failures += compare(label, actual, expected, criterion);
-    return failures;
-}
-
-int run_q4_q5_case(DevicePackedWeight& query_key, DevicePackedWeight& gate_value,
-                   std::int32_t tokens) {
-    constexpr std::int32_t kHidden      = 5120;
-    constexpr std::int32_t kQRows       = 6144;
-    constexpr std::int32_t kKvRows      = 1024;
-    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 101U + tokens);
-    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
-    DeviceBuffer device_activation                   = to_device(activation_bits);
-
-    GuardedBf16Tensor query(kQRows, tokens);
-    GuardedBf16Tensor gate(kQRows, tokens);
-    GuardedBf16Tensor key(kKvRows, tokens);
-    GuardedBf16Tensor value(kKvRows, tokens);
-    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
-    Tensor q = query.tensor();
-    Tensor g = gate.tensor();
-    Tensor k = key.tensor();
-    Tensor v = value.tensor();
-    ops::attn_input_proj(x, query_key.view(), gate_value.view(), q, g, k, v, nullptr);
-    cuda_synchronize();
-
-    const std::string suffix = " Q4/Q5 A16 T=" + std::to_string(tokens);
-    int failures             = 0;
-    failures += verify_output("attn q" + suffix, query, query_key.host, 0, kQRows, activation,
-                              kHidden, tokens);
-    failures += verify_output("attn k" + suffix, key, query_key.host, kQRows, kKvRows, activation,
-                              kHidden, tokens);
-    failures += verify_output("attn gate" + suffix, gate, gate_value.host, 0, kQRows, activation,
-                              kHidden, tokens);
-    failures += verify_output("attn value" + suffix, value, gate_value.host, kQRows, kKvRows,
-                              activation, kHidden, tokens);
-    failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
-    failures += query_key.verify_preserved("attn query/key" + suffix);
-    failures += gate_value.verify_preserved("attn gate/value" + suffix);
-    return failures;
-}
-
-int run_q4_q5() {
-    constexpr std::int32_t kHidden = 5120;
-    constexpr std::int32_t kParent = 7168;
-    DevicePackedWeight query_key(
-        quantized_weight::make_patterned_weight(QType::Q4G64_F16S, kParent, kHidden, 103U));
-    DevicePackedWeight gate_value(
-        quantized_weight::make_patterned_weight(QType::Q5G64_F16S, kParent, kHidden, 107U));
-
-    int failures = 0;
-    for (const std::int32_t tokens : {1, 16, 17, 21, 48}) {
-        failures += run_q4_q5_case(query_key, gate_value, tokens);
-    }
     return failures;
 }
 
@@ -301,65 +250,68 @@ int run_bf16_target() {
     }
     // Packed verify W=2..8 across C=2..6 must reproduce each request's panel exactly.
     for (std::int32_t panel = 2; panel <= 8; ++panel) {
-        for (std::int32_t batch = 2; batch <= 6; ++batch) {
+        for (std::int32_t batch = 2; batch <= 8; ++batch) {
             failures += run_bf16_panels(parent, panel, panel * batch);
         }
     }
     return failures;
 }
 
+// Runs either NVFP4 parent: [14336,5120] with 1024 key/value rows or [13312,2560] with 512.
 int run_nvfp4_target_case(DevicePackedWeight& parent, std::int32_t tokens,
                           ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
-    constexpr std::int32_t kHidden = 5120;
+    const std::int32_t hidden      = parent.host.weight.k;
+    const std::int32_t parent_rows = parent.host.weight.n;
     constexpr std::int32_t kQRows  = 6144;
-    constexpr std::int32_t kKvRows = 1024;
+    const std::int32_t kv_rows     = hidden == 5120 ? 1024 : 512;
     const std::vector<float> activation =
-        make_bf16_activation(kHidden, tokens, 337U + static_cast<std::uint32_t>(tokens));
+        make_bf16_activation(hidden, tokens, 337U + static_cast<std::uint32_t>(tokens));
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
     DeviceBuffer device_activation                   = to_device(activation_bits);
 
     GuardedBf16Tensor query(kQRows, tokens);
     GuardedBf16Tensor gate(kQRows, tokens);
-    GuardedBf16Tensor key(kKvRows, tokens);
-    GuardedBf16Tensor value(kKvRows, tokens);
-    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+    GuardedBf16Tensor key(kv_rows, tokens);
+    GuardedBf16Tensor value(kv_rows, tokens);
+    Tensor x(device_activation.p, DType::BF16, {hidden, tokens});
     Tensor q                   = query.tensor();
     Tensor g                   = gate.tensor();
     Tensor k                   = key.tensor();
     Tensor v                   = value.tensor();
     const std::size_t capacity = ops::attn_input_proj_workspace_capacity_bytes(
-        QType::NVFP4, 14336, kHidden, policy, tokens, tokens);
+        QType::NVFP4, parent_rows, hidden, policy, tokens, tokens);
     DeviceArena workspace(std::max<std::size_t>(capacity, 256));
     ops::attn_input_proj(x, parent.view(), q, g, k, v, policy, workspace, nullptr);
     cuda_synchronize();
 
-    constexpr std::int32_t kKeyBegin   = kQRows;
-    constexpr std::int32_t kGateBegin  = kKeyBegin + kKvRows;
-    constexpr std::int32_t kValueBegin = kGateBegin + kQRows;
-    int failures                       = 0;
-    const bool a4                      = policy == ops::LinearPolicy::AllowA4 && tokens >= 4;
-    const bool a8                      = policy == ops::LinearPolicy::AllowA8 && tokens >= 4;
+    const std::int32_t key_begin   = kQRows;
+    const std::int32_t gate_begin  = key_begin + kv_rows;
+    const std::int32_t value_begin = gate_begin + kQRows;
+    int failures                   = 0;
+    const bool a4                  = policy == ops::LinearPolicy::AllowA4 && tokens >= 4;
+    const bool a8                  = policy == ops::LinearPolicy::AllowA8 && tokens >= 4;
     constexpr ReductionCriterion a8_criterion{0.04, 1.0 / 256.0, 0.06};
     const ReductionCriterion& criterion =
         a8 ? a8_criterion : (a4 ? kAttnInputProjA4Tolerance : kAttnInputProjA16Tolerance);
     const std::int32_t sample_count = a4 ? kA4SampleRows : 7;
-    const std::string suffix =
-        std::string(" NVFP4 ") + (a8 ? "A8" : (a4 ? "A4" : "A16")) + " T=" + std::to_string(tokens);
-    failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation, kHidden,
+    const std::string suffix        = std::string(" NVFP4 K=") + std::to_string(hidden) +
+                                      (a8 ? " A8" : (a4 ? " A4" : " A16")) +
+                                      " T=" + std::to_string(tokens);
+    failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation, hidden,
                               tokens, criterion, sample_count);
-    failures += verify_output("attn k" + suffix, key, parent.host, kKeyBegin, kKvRows, activation,
-                              kHidden, tokens, criterion, sample_count);
-    failures += verify_output("attn gate" + suffix, gate, parent.host, kGateBegin, kQRows,
-                              activation, kHidden, tokens, criterion, sample_count);
-    failures += verify_output("attn value" + suffix, value, parent.host, kValueBegin, kKvRows,
-                              activation, kHidden, tokens, criterion, sample_count);
+    failures += verify_output("attn k" + suffix, key, parent.host, key_begin, kv_rows, activation,
+                              hidden, tokens, criterion, sample_count);
+    failures += verify_output("attn gate" + suffix, gate, parent.host, gate_begin, kQRows,
+                              activation, hidden, tokens, criterion, sample_count);
+    failures += verify_output("attn value" + suffix, value, parent.host, value_begin, kv_rows,
+                              activation, hidden, tokens, criterion, sample_count);
     failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
     failures += parent.verify_preserved("attn parent" + suffix);
     return failures;
 }
 
 int run_nvfp4_panels(DevicePackedWeight& parent, std::int32_t tokens, std::int32_t panel,
-                     ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
+                     ops::LinearPolicy policy) {
     constexpr std::int32_t kHidden      = 5120;
     constexpr std::int32_t kQRows       = 6144;
     constexpr std::int32_t kKvRows      = 1024;
@@ -482,17 +434,13 @@ int run_nvfp4_target() {
         quantized_weight::make_patterned_weight(QType::NVFP4, kParentRows, kHidden, 331U, options));
 
     int failures = 0;
-    for (const std::int32_t tokens : {1, 2, 10, 15, 16, 20, 32, 33}) {
+    // A16 serves T=1 and the widths below the W4A4 cutover (kA4AttnInputMinTokens).
+    for (std::int32_t tokens = 1; tokens < ops::kA4AttnInputMinTokens; ++tokens) {
         failures += run_nvfp4_target_case(parent, tokens);
     }
-    for (const std::int32_t panel : {4, 5, 6}) {
-        for (std::int32_t batch = 2; batch <= 4; ++batch) {
-            failures += run_nvfp4_panels(parent, panel * batch, panel);
-        }
-    }
-    // Every verify width uses A8; aggregates across C<=6 equal their W-panels.
+    // Every verify width uses A8; aggregates across C<=8 equal their W-panels.
     for (const std::int32_t panel : {2, 3, 4, 5, 6, 7, 8}) {
-        for (std::int32_t batch = 2; batch <= 6; ++batch) {
+        for (std::int32_t batch = 2; batch <= 8; ++batch) {
             failures += run_nvfp4_panels(parent, panel * batch, panel, ops::LinearPolicy::AllowA8);
         }
     }
@@ -500,110 +448,47 @@ int run_nvfp4_target() {
          {1, 4, 15, 36, 100, 160, 240, 255, 256, 257, 384, 385, 777, 1024, 1025, 1500}) {
         failures += run_nvfp4_target_case(parent, tokens, ops::LinearPolicy::AllowA4);
     }
-    for (const std::int32_t tokens :
-         {4, 5, 6, 8, 10, 12, 15, 16, 18, 20, 24, 25, 30, 33, 36, 42, 48}) {
+    for (const std::int32_t tokens : {4,  5,  6,  8,  10, 12, 15, 16, 18, 20,  24, 25,
+                                      30, 33, 36, 42, 48, 49, 56, 63, 64, 112, 128}) {
         failures += run_nvfp4_target_case(parent, tokens, ops::LinearPolicy::AllowA8);
     }
     for (const std::int32_t tokens : {2}) { failures += run_nvfp4_packed_column0(parent, tokens); }
     return failures;
 }
 
-int run_w8_target_case(DevicePackedWeight& parent, std::int32_t tokens) {
-    constexpr std::int32_t kHidden      = 2048;
-    constexpr std::int32_t kQRows       = 4096;
-    constexpr std::int32_t kKvRows      = 512;
-    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 201U + tokens);
-    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
-    DeviceBuffer device_activation                   = to_device(activation_bits);
-
-    GuardedBf16Tensor query(kQRows, tokens);
-    GuardedBf16Tensor gate(kQRows, tokens);
-    GuardedBf16Tensor key(kKvRows, tokens);
-    GuardedBf16Tensor value(kKvRows, tokens);
-    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
-    Tensor q = query.tensor();
-    Tensor g = gate.tensor();
-    Tensor k = key.tensor();
-    Tensor v = value.tensor();
-    ops::attn_input_proj(x, parent.view(), q, g, k, v, nullptr);
-    cuda_synchronize();
-
-    const std::string suffix = " W8 target A16 T=" + std::to_string(tokens);
-    int failures             = 0;
-    failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation, kHidden,
-                              tokens);
-    failures += verify_output("attn k" + suffix, key, parent.host, kQRows, kKvRows, activation,
-                              kHidden, tokens);
-    failures += verify_output("attn gate" + suffix, gate, parent.host, kQRows + kKvRows, kQRows,
-                              activation, kHidden, tokens);
-    failures += verify_output("attn value" + suffix, value, parent.host, 2 * kQRows + kKvRows,
-                              kKvRows, activation, kHidden, tokens);
-    failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
-    failures += parent.verify_preserved("attn parent weight" + suffix);
-    return failures;
-}
-
-int run_w8_target() {
-    constexpr std::int32_t kHidden = 2048;
+// The [13312,2560] parent admits only A16Only: the T=1 GEMV and the BF16-activation MMA at every
+// T>=2, whose wide tiles change at each eight-token panel count 1..8 (T=64) and repeat beyond.
+// Distinct parent rows make a misrouted query/key/gate/value range visible to the oracle.
+int run_nvfp4_2560_target() {
+    constexpr std::int32_t kHidden     = 2560;
+    constexpr std::int32_t kParentRows = 13312;
     DevicePackedWeight parent(
-        quantized_weight::make_patterned_weight(QType::W8G32_F16S, 9216, kHidden, 211U));
+        with_distinct_nvfp4_rows(make_nvfp4_a16_weight(kParentRows, kHidden, 333U)));
     int failures = 0;
-    for (const std::int32_t tokens : {1, 2, 64, 65, 129}) {
-        failures += run_w8_target_case(parent, tokens);
+    for (const std::int32_t tokens :
+         {1, 2, 3, 8, 9, 16, 17, 24, 25, 32, 33, 36, 40, 41, 48, 49, 56, 57, 64, 65, 300, 1000}) {
+        failures += run_nvfp4_target_case(parent, tokens);
     }
-    return failures;
-}
-
-int run_w8_companion_case(DevicePackedWeight& parent, std::int32_t tokens) {
-    constexpr std::int32_t kHidden      = 2048;
-    constexpr std::int32_t kQRows       = 4096;
-    constexpr std::int32_t kKvRows      = 1024;
-    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 301U + tokens);
-    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
-    DeviceBuffer device_activation                   = to_device(activation_bits);
-
-    GuardedBf16Tensor query(kQRows, tokens);
-    GuardedBf16Tensor key(kKvRows, tokens);
-    GuardedBf16Tensor value(kKvRows, tokens);
-    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
-    Tensor q = query.tensor();
-    Tensor k = key.tensor();
-    Tensor v = value.tensor();
-    ops::attn_input_proj(x, parent.view(), q, k, v, nullptr);
-    cuda_synchronize();
-
-    const std::string suffix = " W8 companion A16 T=" + std::to_string(tokens);
-    int failures             = 0;
-    failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation, kHidden,
-                              tokens);
-    failures += verify_output("attn k" + suffix, key, parent.host, kQRows, kKvRows, activation,
-                              kHidden, tokens);
-    failures += verify_output("attn value" + suffix, value, parent.host, kQRows + kKvRows, kKvRows,
-                              activation, kHidden, tokens);
-    failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
-    failures += parent.verify_preserved("attn parent weight" + suffix);
-    return failures;
-}
-
-int run_w8_companion() {
-    constexpr std::int32_t kHidden = 2048;
-    DevicePackedWeight parent(
-        quantized_weight::make_patterned_weight(QType::W8G32_F16S, 6144, kHidden, 307U));
-    int failures = 0;
-    // One public numerical case from every registered companion A16 T region.
-    for (const std::int32_t tokens : {1, 2, 97, 193, 289, 321, 385, 449}) {
-        failures += run_w8_companion_case(parent, tokens);
+    if (ops::attn_input_proj_workspace_capacity_bytes(QType::NVFP4, kParentRows, kHidden,
+                                                      ops::LinearPolicy::A16Only, 1, 4096) != 0) {
+        std::cerr << "NVFP4 K=2560 attention input A16 workspace interval is not zero-capacity\n";
+        ++failures;
     }
+    failures += expect_invalid_argument(
+        [&] {
+            return ops::attn_input_proj_workspace_capacity_bytes(QType::NVFP4, kParentRows, kHidden,
+                                                                 ops::LinearPolicy::AllowA8, 1, 1);
+        },
+        "NVFP4 K=2560 attention input accepted AllowA8");
     return failures;
 }
 
 constexpr ReductionCriterion kFp8AttnInputProjA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
 constexpr ReductionCriterion kAttnInputProjA8Tolerance{0.04, 1.0 / 256.0, 0.06};
 
-int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* gate_value,
-                               int tokens, ops::LinearPolicy policy, bool replay = false) {
+int run_target_projection_case(DevicePackedWeight& parent, int tokens, ops::LinearPolicy policy,
+                               bool replay = false) {
     constexpr int hidden = 5120, qrows = 6144, kvrows = 1024;
-    const bool dual      = gate_value != nullptr;
     auto activation      = make_bf16_activation(hidden, tokens, 101U + tokens);
     auto activation_bits = bf16_bits(activation);
     DeviceBuffer input   = to_device(activation_bits);
@@ -611,17 +496,13 @@ int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* g
         value(kvrows, tokens);
     Tensor x(input.p, DType::BF16, {hidden, tokens}), q = query.tensor(), g = gate.tensor(),
                                                       k = key.tensor(), v = value.tensor();
-    const auto capacity =
-        dual ? 0
-             : ops::attn_input_proj_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, 14336,
-                                                             hidden, policy, tokens, tokens);
+    const auto capacity = ops::attn_input_proj_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_ROW_BF16S, 14336, hidden, policy, tokens, tokens);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
     DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
     DeviceContext device;
     const auto launch = [&] {
-        if (dual)
-            ops::attn_input_proj(x, parent.view(), gate_value->view(), q, g, k, v, device.stream);
-        else if (policy == ops::LinearPolicy::A16Only && (tokens % 2))
+        if (policy == ops::LinearPolicy::A16Only && (tokens % 2))
             ops::attn_input_proj(x, parent.view(), q, g, k, v, device.stream);
         else
             ops::attn_input_proj(x, parent.view(), q, g, k, v, policy, workspace, device.stream);
@@ -651,23 +532,19 @@ int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* g
             launch();
         cuda_synchronize(device.stream);
         const bool a8            = policy == ops::LinearPolicy::AllowA8;
-        const auto criterion     = dual ? kAttnInputProjA16Tolerance
-                                   : a8 ? kAttnInputProjA8Tolerance
-                                        : kFp8AttnInputProjA16Tolerance;
+        const auto criterion     = a8 ? kAttnInputProjA8Tolerance : kFp8AttnInputProjA16Tolerance;
         const int sample_count   = (a8 || replay) ? 31 : 7;
-        const std::string suffix = std::string(dual ? " Q4/Q5" : " FP8") +
-                                   (a8 ? " allow-a8" : " a16") + " T=" + std::to_string(tokens) +
+        const std::string suffix = std::string(" FP8") + (a8 ? " allow-a8" : " a16") +
+                                   " T=" + std::to_string(tokens) +
                                    " phase=" + std::to_string(phase);
         failures += verify_output("attn q" + suffix, query, parent.host, 0, qrows, activation,
                                   hidden, tokens, criterion, sample_count);
         failures += verify_output("attn k" + suffix, key, parent.host, qrows, kvrows, activation,
                                   hidden, tokens, criterion, sample_count);
-        failures += verify_output("attn gate" + suffix, gate, dual ? gate_value->host : parent.host,
-                                  dual ? 0 : 7168, qrows, activation, hidden, tokens, criterion,
-                                  sample_count);
-        failures += verify_output("attn value" + suffix, value,
-                                  dual ? gate_value->host : parent.host, dual ? 6144 : 13312,
-                                  kvrows, activation, hidden, tokens, criterion, sample_count);
+        failures += verify_output("attn gate" + suffix, gate, parent.host, 7168, qrows, activation,
+                                  hidden, tokens, criterion, sample_count);
+        failures += verify_output("attn value" + suffix, value, parent.host, 13312, kvrows,
+                                  activation, hidden, tokens, criterion, sample_count);
         failures += verify_preserved("attn input" + suffix, input, activation_bits);
         failures += scratch.verify_guards(suffix);
         if (workspace.used() != 0 || workspace.peak_used() > capacity) {
@@ -676,7 +553,6 @@ int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* g
         }
     }
     failures += parent.verify_preserved("attn parent");
-    if (dual) failures += gate_value->verify_preserved("attn gate/value");
     return failures;
 }
 
@@ -692,7 +568,7 @@ int run_fp8_target() {
         for (int t = 1; t <= 128; ++t) {
             peak = std::max(peak, ops::attn_input_proj_workspace_capacity_bytes(
                                       QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, policy, t, t));
-            failures += run_target_projection_case(parent, nullptr, t, policy);
+            failures += run_target_projection_case(parent, t, policy);
         }
         const auto interval = ops::attn_input_proj_workspace_capacity_bytes(
             QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, policy, 1, 128);
@@ -701,10 +577,10 @@ int run_fp8_target() {
             ++failures;
         }
         for (int t : {129, 144, 145, 160, 161, 192, 193, 256, 257, 1024})
-            failures += run_target_projection_case(parent, nullptr, t, policy);
+            failures += run_target_projection_case(parent, t, policy);
         for (int t : {1,  4,  5,  6,  8,  9,  16,  24,  25,  32,  33,  34,
                       64, 65, 80, 81, 96, 97, 128, 129, 144, 145, 160, 161})
-            failures += run_target_projection_case(parent, nullptr, t, policy, true);
+            failures += run_target_projection_case(parent, t, policy, true);
     }
     return failures;
 }
@@ -726,11 +602,9 @@ int main(int argc, char** argv) {
 
     int failures = 0;
     failures += run_fp8_target();
-    failures += run_q4_q5();
     failures += run_bf16_target();
     failures += run_nvfp4_target();
-    failures += run_w8_target();
-    failures += run_w8_companion();
+    failures += run_nvfp4_2560_target();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " attn_input_proj\n";
     return failures == 0 ? 0 : 1;
 }

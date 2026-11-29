@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/linear.h"
 
@@ -17,7 +16,15 @@ namespace ninfer::ops::detail {
                                                               std::int32_t min_tokens,
                                                               std::int32_t max_tokens);
 
+// The Flash-Next FP8 vocabulary head [248320,2560], the only FP8 problem whose packed sequences
+// aggregate (see linear_packed_sequences).
+[[nodiscard]] bool is_fp8_flash_next_vocabulary_problem(std::int32_t output_rows,
+                                                        std::int32_t input_rows) noexcept;
+
+// The FP8 vocabulary projections [248320,5120] and [248320,2560] and the Flash-Next GDN/attention
+// output [2560,6144]; every other FP8 problem throws std::invalid_argument. They require no
+// workspace.
 void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
-                  WorkspaceArena* workspace, cudaStream_t stream);
+                  cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

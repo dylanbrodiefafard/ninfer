@@ -4,6 +4,7 @@
 #include "core/paged_kv_cache.h"
 #include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+#include "throughput_floor.h"
 
 #include <cuda_runtime.h>
 
@@ -220,9 +221,8 @@ int main() {
 
     std::cerr << "kv_ram_perf pages=" << kPages << " image_bytes=" << image_bytes
               << " pack_unpack=" << pack_gbs << " GB/s memcpy=" << memcpy_gbs << " GB/s\n";
-    if (pack_gbs < kMinFractionOfPinnedMemcpy * memcpy_gbs) {
-        std::cerr << "paged KV host pack/unpack is far below pinned memcpy (" << pack_gbs << " vs "
-                  << memcpy_gbs << " GB/s)\n";
+    if (!ninfer::test::throughput_floor_met("paged KV host pack/unpack", pack_gbs,
+                                            kMinFractionOfPinnedMemcpy * memcpy_gbs)) {
         return 1;
     }
 

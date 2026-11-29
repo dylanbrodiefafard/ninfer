@@ -61,26 +61,24 @@ struct MediaInputPermit {
     std::shared_ptr<MediaInputCapacity> capacity;
 };
 
-void reject_unavailable_context_checkpoint_capture(bool capture_requested, bool allow_prefix_reuse,
-                                                   ninfer::SpeculativeBackend spec) {
-    if (!capture_requested ||
-        ninfer::context_checkpoint_capture_available(allow_prefix_reuse, spec)) {
-        return;
-    }
+void reject_unavailable_context_checkpoint_capture(bool capture_requested, bool available) {
+    if (!capture_requested || available) { return; }
     ApiError error;
-    error.status  = 400;
-    error.type    = "invalid_request_error";
-    error.code    = "context_checkpoint_unavailable";
-    error.param   = "ninfer.capture_context_checkpoint";
-    error.message = "capture_context_checkpoint requires prefix reuse and --spec dflash";
+    error.status = 400;
+    error.type   = "invalid_request_error";
+    error.code   = "context_checkpoint_unavailable";
+    error.param  = "ninfer.capture_context_checkpoint";
+    error.message =
+        "capture_context_checkpoint requires a supported target, prefix reuse and --spec dflash";
     throw ApiException(std::move(error));
 }
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
     ApiError error;
-    error.param    = "messages";
-    error.message  = exception.what();
-    error.recovery = exception.recovery();
+    error.param           = "messages";
+    error.message         = exception.what();
+    error.recovery        = exception.recovery();
+    error.reasoning_limit = exception.reasoning_limit();
     switch (exception.kind()) {
     case ninfer::RequestErrorKind::CacheWriteConflict:
         error.status = 400;
@@ -314,31 +312,42 @@ private:
 GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
     : options_(std::move(options)) {
     ninfer::EngineOptions engine_options;
-    engine_options.artifact_path            = options_.artifact_path;
-    engine_options.device                   = options_.device;
-    engine_options.max_context              = options_.max_context;
-    engine_options.kv_capacity              = options_.kv_capacity;
-    engine_options.kv_ram_capacity_bytes    = options_.kv_ram_capacity_bytes;
-    engine_options.kv_disk_capacity_bytes   = options_.kv_disk_capacity_bytes;
-    engine_options.kv_disk_location         = options_.kv_disk_location;
-    engine_options.kv_disk_compress         = options_.kv_disk_compress;
-    engine_options.context_checkpoint_marks = options_.context_checkpoint_marks;
-    engine_options.max_concurrency          = options_.max_concurrency;
-    engine_options.generation_recovery      = options_.generation_recovery;
-    engine_options.max_pending_requests     = options_.max_pending_requests;
-    engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
-    engine_options.prefill_chunk            = options_.prefill_chunk;
-    engine_options.mixed_forward            = options_.mixed_forward;
-    engine_options.mixed_forward_rounds     = options_.mixed_forward_rounds;
-    engine_options.mixed_forward_min_tokens = options_.mixed_forward_min_tokens;
-    engine_options.kv_cache                 = options_.kv_cache;
-    engine_options.sage_attn                = options_.sage_attn;
-    engine_options.keep_frac                = options_.keep_frac;
-    engine_options.xattn_tau                = options_.xattn_tau;
-    engine_options.enable_vision            = options_.enable_vision;
-    engine_options.use_cuda_graph           = options_.use_cuda_graph;
-    engine_options.speculative              = options_.speculative;
-    engine_options.load_progress            = std::move(load_progress);
+    engine_options.artifact_path             = options_.artifact_path;
+    engine_options.device                    = options_.device;
+    engine_options.max_context               = options_.max_context;
+    engine_options.kv_capacity               = options_.kv_capacity;
+    engine_options.kv_idle_timeout           = options_.kv_idle_timeout;
+    engine_options.kv_idle_headroom          = options_.kv_idle_headroom;
+    engine_options.kv_ram_capacity_bytes     = options_.kv_ram_capacity_bytes;
+    engine_options.kv_ram_system_prompts     = options_.kv_ram_system_prompts;
+    engine_options.kv_disk_capacity_bytes    = options_.kv_disk_capacity_bytes;
+    engine_options.kv_disk_location          = options_.kv_disk_location;
+    engine_options.kv_disk_compress          = options_.kv_disk_compress;
+    engine_options.context_checkpoint_marks  = options_.context_checkpoint_marks;
+    engine_options.max_concurrency           = options_.max_concurrency;
+    engine_options.generation_recovery       = options_.generation_recovery;
+    engine_options.max_pending_requests      = options_.max_pending_requests;
+    engine_options.pending_timeout_ms        = options_.pending_timeout_ms;
+    engine_options.prefill_chunk             = options_.prefill_chunk;
+    engine_options.mixed_forward             = options_.mixed_forward;
+    engine_options.mixed_forward_rounds      = options_.mixed_forward_rounds;
+    engine_options.mixed_forward_min_tokens  = options_.mixed_forward_min_tokens;
+    engine_options.kv_cache                  = options_.kv_cache;
+    engine_options.sage_attn                 = options_.sage_attn;
+    engine_options.keep_frac                 = options_.keep_frac;
+    engine_options.xattn_tau                 = options_.xattn_tau;
+    engine_options.enable_vision             = options_.enable_vision;
+    engine_options.use_cuda_graph            = options_.use_cuda_graph;
+    engine_options.speculative               = options_.speculative;
+    engine_options.ngram_table_path          = options_.ngram_table_path;
+    engine_options.ngram_ram_capacity_bytes  = options_.ngram_ram_capacity_bytes;
+    engine_options.expert_route_profile_path = options_.expert_route_profile_path;
+    engine_options.speculation_log_path      = options_.speculation_log_path;
+    engine_options.expert_helper_pci         = options_.expert_helper_pci;
+    engine_options.expert_residency          = options_.expert_residency;
+    engine_options.qsa_select_budget         = options_.qsa_select_budget;
+    engine_options.expert_prefill_activation = options_.expert_prefill_activation;
+    engine_options.load_progress             = std::move(load_progress);
     engine_              = std::make_unique<ninfer::Engine>(std::move(engine_options));
     prompt_capabilities_ = engine_->prompt_capabilities();
     request_capacity_    = std::make_shared<RequestCapacity>(
@@ -417,16 +426,17 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
                                  "capture_context_checkpoint=true requires cache_write=true "
                                  "because it creates a retained context checkpoint."));
     }
-    reject_unavailable_context_checkpoint_capture(request.capture_context_checkpoint,
-                                                  options_.allow_prefix_reuse,
-                                                  options_.speculative.backend);
+    reject_unavailable_context_checkpoint_capture(
+        request.capture_context_checkpoint,
+        engine_->context_checkpoint_capture_available(options_.allow_prefix_reuse));
+    const ResolvedRequestSemantics semantics =
+        resolve_request_semantics(request, options_, prompt_capabilities_);
     PreparedRequest prepared;
-    ninfer::RequestOptions request_options = to_request_options(request, options_);
-    prepared.include_usage                 = request.include_usage;
-    prepared.tool_capable                  = request.uses_tools();
-    prepared.tool_name_max_length          = request.tool_name_max_length;
-    const ResolvedPromptSemantics semantics =
-        resolve_prompt_semantics(request, options_, prompt_capabilities_);
+    ninfer::RequestOptions request_options     = to_request_options(request, options_, semantics);
+    prepared.include_usage                     = request.include_usage;
+    prepared.tool_capable                      = request.uses_tools();
+    prepared.tool_name_max_length              = request.tool_name_max_length;
+    prepared.thinking_token_budget             = semantics.thinking_token_budget;
     prepared.enable_thinking                   = semantics.enable_thinking;
     prepared.preserve_thinking                 = semantics.preserve_thinking;
     prepared.preserve_thinking_semantic_change = request.preserve_thinking_semantic_change;
@@ -498,8 +508,8 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     }
     const Clock::time_point deadline =
         Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
-    const ResolvedPromptSemantics semantics =
-        resolve_prompt_semantics(request, options_, prompt_capabilities_);
+    const ResolvedRequestSemantics semantics =
+        resolve_request_semantics(request, options_, prompt_capabilities_);
     HostInputLease host_input;
     if (request_has_media) { host_input = acquire_media_input(deadline, is_cancelled); }
     try {
@@ -538,14 +548,15 @@ GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, cons
         result = prepared.generation.wait(public_sink, cancellation);
     } catch (const ninfer::RequestError& exception) { throw_request_error(exception); }
     GenerationOutcome outcome;
-    outcome.text              = std::move(result.content);
-    outcome.reasoning         = std::move(result.reasoning);
-    outcome.content_logprobs  = to_logprob_entries(*engine_, result.content_logprobs);
-    outcome.prompt_tokens     = static_cast<int>(result.prompt.prompt_tokens);
-    outcome.completion_tokens = static_cast<int>(result.generated_token_ids.size());
-    outcome.reasoning_tokens  = static_cast<int>(result.reasoning_tokens);
-    outcome.finish_reason     = result.finish_reason;
-    outcome.metrics.recovery  = result.recovery;
+    outcome.text                    = std::move(result.content);
+    outcome.reasoning               = std::move(result.reasoning);
+    outcome.content_logprobs        = to_logprob_entries(*engine_, result.content_logprobs);
+    outcome.prompt_tokens           = static_cast<int>(result.prompt.prompt_tokens);
+    outcome.completion_tokens       = static_cast<int>(result.generated_token_ids.size());
+    outcome.reasoning_tokens        = static_cast<int>(result.reasoning_tokens);
+    outcome.finish_reason           = result.finish_reason;
+    outcome.metrics.recovery        = result.recovery;
+    outcome.metrics.reasoning_limit = result.reasoning_limit;
 
     outcome.metrics.prepare_seconds     = prepared.prepare_seconds;
     outcome.metrics.prepare_cpu_seconds = prepared.prepare_cpu_seconds;
@@ -565,6 +576,7 @@ GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, cons
         prepared.prepare_seconds +
         std::max(0.0, result.timings.total_seconds - result.timings.prepare_seconds);
     outcome.metrics.prefix_cache_hit_tokens            = result.reused_prompt_tokens;
+    outcome.metrics.system_prompt_cache_hit_tokens     = result.system_prompt_cache_hit_tokens;
     outcome.metrics.prefix_reuse_path                  = result.prefix_reuse_path;
     outcome.metrics.prefix_reuse_source                = result.prefix_reuse_source;
     outcome.metrics.captured_context_checkpoint_tokens = result.captured_context_checkpoint_tokens;

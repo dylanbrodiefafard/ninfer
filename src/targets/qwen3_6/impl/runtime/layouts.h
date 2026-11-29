@@ -26,14 +26,12 @@ using TensorLayout = TensorRegion;
 struct DFlashPersistentLayout {
     CyclicKVCacheLayout local;
     CyclicKVCacheLayout staging_local;
-    std::optional<qwen3_6::PagedKVCacheLayout> full;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
     TensorLayout pending_features;
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept {
-        return local.payload_bytes() + staging_local.payload_bytes() +
-               (full ? full->payload_bytes() : 0);
+        return local.payload_bytes() + staging_local.payload_bytes();
     }
 };
 
@@ -88,10 +86,11 @@ struct SequencePlanningInputs {
     std::int32_t xattn_min_len             = 8192;
     ProposalHead proposal_head             = ProposalHead::Full;
     StartupFeatures features;
-    bool use_cuda_graph                = true;
-    int device                         = 0;
-    std::size_t kv_ram_capacity_bytes  = 0;
-    std::size_t kv_disk_capacity_bytes = 0;
+    bool use_cuda_graph                 = true;
+    int device                          = 0;
+    std::size_t kv_ram_capacity_bytes   = 0;
+    std::uint32_t kv_ram_system_prompts = 0;
+    std::size_t kv_disk_capacity_bytes  = 0;
     std::filesystem::path kv_disk_location;
     KvDiskCompress kv_disk_compress = KvDiskCompress::Off;
     std::string model_id;
@@ -129,10 +128,11 @@ struct SequencePlanImpl<NINFER_QWEN36_VARIANT> {
     std::int32_t xattn_min_len             = 8192;
     ProposalHead proposal_head             = ProposalHead::Full;
     StartupFeatures features;
-    bool use_cuda_graph                = true;
-    int device                         = 0;
-    std::size_t kv_ram_capacity_bytes  = 0;
-    std::size_t kv_disk_capacity_bytes = 0;
+    bool use_cuda_graph                 = true;
+    int device                          = 0;
+    std::size_t kv_ram_capacity_bytes   = 0;
+    std::uint32_t kv_ram_system_prompts = 0;
+    std::size_t kv_disk_capacity_bytes  = 0;
     std::filesystem::path kv_disk_location;
     KvDiskCompress kv_disk_compress = KvDiskCompress::Off;
     std::string model_id;

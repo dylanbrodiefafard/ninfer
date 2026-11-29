@@ -1,5 +1,4 @@
 #include "ops/linear/linear_test_common.h"
-#include "ops/fp8_activation_ref.h"
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -33,7 +32,6 @@ constexpr std::uint8_t kOutputPoisonByte  = 0xff;
 constexpr std::size_t kOutputScanWords    = 1U << 20;
 constexpr int kOracleTBlock               = 8;
 constexpr double kBf16UnitRoundoff        = 1.0 / 256.0;
-constexpr double kA8QuantizationAllowance = 0.04;
 constexpr double kA4QuantizationAllowance = 0.16;
 
 // The criterion belongs to the activation compute path, not to a private kernel, schedule, or
@@ -43,8 +41,6 @@ constexpr ReductionCriterion tolerance_for(ActivationCompute activation_compute)
     switch (activation_compute) {
     case ActivationCompute::A16:
         return {kBf16UnitRoundoff, kBf16UnitRoundoff, 2.0 * kBf16UnitRoundoff};
-    case ActivationCompute::A8:
-        return {kA8QuantizationAllowance, kBf16UnitRoundoff, 1.5 * kA8QuantizationAllowance};
     case ActivationCompute::A4:
         return {kA4QuantizationAllowance, kBf16UnitRoundoff, kA4QuantizationAllowance};
     }
@@ -243,6 +239,14 @@ quantized_weight::PackedWeight make_nvfp4_weight(std::int32_t n, std::int32_t k,
     return quantized_weight::make_patterned_weight(QType::NVFP4, n, k, seed, options);
 }
 
+quantized_weight::PackedWeight make_nvfp4_a16_weight(std::int32_t n, std::int32_t k,
+                                                     std::uint32_t seed) {
+    quantized_weight::PatternedWeightOptions options;
+    options.weight_scale_divisor = 0.125F;
+    options.input_scale_divisor  = 0.0F;
+    return quantized_weight::make_patterned_weight(QType::NVFP4, n, k, seed, options);
+}
+
 quantized_weight::PackedWeight make_fp8_weight(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     return quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16S, n, k, seed);
 }
@@ -407,44 +411,8 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
                     cpu_linear_gemm_fp64(oracle_weight.data(), activation.data(), reference.data(),
                                          static_cast<std::int32_t>(oracle_rows.size()), shape.k,
                                          static_cast<std::int32_t>(columns.size()));
-                    if (weight.qtype == QType::NVFP4 &&
-                        invocation.policy == ops::LinearPolicy::AllowA8 && invocation.t >= 4) {
-                        const auto encoded = fp8_activation_reference(activation, shape.k);
-                        std::vector<double> quantized(reference.size());
-                        cpu_linear_gemm_fp64(oracle_weight.data(), encoded.represented.data(),
-                                             quantized.data(), static_cast<int>(oracle_rows.size()),
-                                             shape.k, static_cast<int>(columns.size()));
-                        const auto distortion = compute_reduction_stats(
-                            quantized.data(), reference.data(), reference.size());
-                        const auto residual = compute_reduction_stats(
-                            actual.selected.data(), quantized.data(), quantized.size());
-                        const auto canonical = compute_reduction_stats(
-                            actual.selected.data(), reference.data(), reference.size());
-                        auto criterion = tolerance_for(ActivationCompute::A16);
-                        failures += verify_reduction(case_label + " codec residual",
-                                                     actual.selected, quantized, criterion);
-                        double squared = 0, max_quantized = 0;
-                        for (double v : quantized) {
-                            squared += v * v;
-                            max_quantized = std::max(max_quantized, std::abs(v));
-                        }
-                        criterion.relative_l2 =
-                            distortion.relative_l2 +
-                            criterion.relative_l2 * std::sqrt(squared / quantized.size()) /
-                                std::max(distortion.reference_root_mean_square, 1e-30);
-                        criterion.gross_absolute +=
-                            distortion.maximum_absolute_error +
-                            criterion.gross_relative_to_max_reference * max_quantized;
-                        criterion.gross_relative_to_max_reference = 0;
-                        failures += verify_reduction(case_label + " canonical", actual.selected,
-                                                     reference, criterion);
-                        std::cout << case_label << " canonical=" << canonical.relative_l2
-                                  << " codec=" << distortion.relative_l2
-                                  << " residual=" << residual.relative_l2 << '\n';
-                    } else {
-                        failures += compare_output(case_label, actual.selected, reference,
-                                                   activation_compute);
-                    }
+                    failures +=
+                        compare_output(case_label, actual.selected, reference, activation_compute);
                 }
                 if (replay == 1) {
                     std::vector<std::uint16_t> after(activation_bits.size());
@@ -633,6 +601,60 @@ int run_packed_sequences_matches_panels(std::string_view label, WeightGenerator 
             std::cerr << case_label << ": policy aggregate differs from panels";
             if (verify_convenience) { std::cerr << " or convenience A16"; }
             std::cerr << '\n';
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+int run_packed_sequences_matches_single_launch(std::string_view label, WeightGenerator generator,
+                                               std::int32_t n, std::int32_t k, std::uint32_t seed,
+                                               std::int32_t sequence_width,
+                                               std::span<const std::int32_t> batch_sizes) {
+    if (sequence_width <= 0 || batch_sizes.empty()) {
+        throw std::invalid_argument("linear test: invalid packed sequence domain");
+    }
+    const std::int32_t maximum_batch  = *std::max_element(batch_sizes.begin(), batch_sizes.end());
+    const std::int32_t maximum_tokens = sequence_width * maximum_batch;
+    quantized_weight::PackedWeight host_weight = generator(n, k, seed);
+    const std::vector<std::uint16_t> activation_bits =
+        make_activation(k, maximum_tokens, seed + 1U, ActivationCompute::A16);
+    DeviceBuffer device_activation(activation_bits.size() * sizeof(std::uint16_t));
+    device_activation.copy_from_host(activation_bits.data(), device_activation.bytes);
+    DeviceBuffer device_weight(host_weight.payload.size());
+    device_weight.copy_from_host(host_weight.payload.data(), device_weight.bytes);
+    const Weight weight = host_weight.device_weight(device_weight.p);
+
+    int failures = 0;
+    for (const std::int32_t batch : batch_sizes) {
+        if (batch <= 0 || batch > maximum_batch) {
+            throw std::invalid_argument("linear test: invalid packed batch");
+        }
+        const std::int32_t tokens  = sequence_width * batch;
+        const std::size_t elements = checked_elements(n, tokens, "packed single launch");
+        GuardedOutput aggregate(elements);
+        GuardedOutput single(elements);
+        Tensor x(device_activation.p, DType::BF16, {k, tokens});
+        Tensor aggregate_out(aggregate.data(), DType::BF16, {n, tokens});
+        Tensor single_out(single.data(), DType::BF16, {n, tokens});
+        const std::string case_label = std::string(label) + " W=" + std::to_string(sequence_width) +
+                                       " B=" + std::to_string(batch);
+        ops::linear_packed_sequences(x, weight, aggregate_out, nullptr, sequence_width);
+        ops::linear(x, weight, single_out, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "synchronize packed single-launch comparison");
+        failures += aggregate.verify_guards(case_label + " aggregate");
+        failures += single.verify_guards(case_label + " single launch");
+        std::vector<std::uint16_t> aggregate_bits(elements);
+        std::vector<std::uint16_t> single_bits(elements);
+        cuda_check(cudaMemcpy(aggregate_bits.data(), aggregate.data(),
+                              elements * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                   "copy aggregate packed output");
+        cuda_check(cudaMemcpy(single_bits.data(), single.data(), elements * sizeof(std::uint16_t),
+                              cudaMemcpyDeviceToHost),
+                   "copy single-launch output");
+        if (aggregate_bits != single_bits) {
+            std::cerr << case_label << ": aggregate output differs from one launch at T=" << tokens
+                      << '\n';
             ++failures;
         }
     }

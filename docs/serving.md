@@ -23,8 +23,10 @@ buffer are not allocated, and media
 requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` when the
 server must accept image or video input. Speculative residency is likewise frozen by
 `--spec none|dflash` and `--draft-tokens`. Omitting `--spec` inspects the artifact directory:
-a supported Qwen3.8 NVFP4 file containing DFlash2 selects seven draft tokens, adaptive drafting
-and the optimized proposal head; a base file stays non-speculative. `--spec none` disables
+a supported Qwen3.8-27B NVFP4 file containing DFlash2 selects seven draft tokens, adaptive drafting
+and the optimized proposal head. A Flash-Next companion selects adaptive drafting with a K3
+ceiling, or K5 with `--expert-helper-pci` (the widest default arm of the running placement's table),
+and the full shared head. A base file stays non-speculative. `--spec none` disables
 speculation explicitly. MTP execution is disabled.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen3.8-27B DFlash2 is available
 when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes
@@ -45,7 +47,7 @@ A later request cannot enable a capability omitted at startup.
 
 | Method and path | Behavior |
 |---|---|
-| `GET /health` | process health |
+| `GET /health` | inference availability: HTTP 200 when available, HTTP 503 after worker failure or during shutdown |
 | `GET /metrics` | Prometheus text exposition 0.0.4 |
 | `GET /metrics.json` | the same snapshot as JSON |
 | `GET /v1/models` | configured OpenAI model alias |
@@ -93,7 +95,7 @@ The endpoint supports:
   authorize a new function. Markup on a
   tools-off request stays in `content` and ninfer-serve logs a warning.
 - the top-level `reasoning_effort` field;
-- the `enable_thinking` extension;
+- the `enable_thinking` extension and optional `thinking_token_budget` cap;
 - `chat_template_kwargs.preserve_thinking` and the top-level `preserve_thinking` alias.
 - the vendor `ninfer` object (`cache_write`, `capture_context_checkpoint`).
 
@@ -151,8 +153,17 @@ Type-specific assertions require an explicit `type`; count bounds are nonnegativ
 Regex `pattern` assertions, anchor references, assertion siblings of `$ref`/`anyOf`/`enum`/`const` (except checked typed literals),
 and unsupported assertions such as `uniqueItems`, `oneOf`, `allOf`, or conditionals fail
 admission with HTTP 400 `invalid_output_constraint`; they are never silently relaxed.
-JSON is generated compactly, without optional formatting whitespace, and properties follow schema order to avoid an exponential unordered-property
-state space. Additional keys alongside named properties use printable ASCII without escapes,
+For both JSON modes, the root value starts immediately and a whitespace-only response cannot
+complete. After a reasoning close, up to two line feeds may appear as framing and are preserved
+in the content. Each gap between JSON syntax elements permits up to 65 spaces, tabs, or line
+feeds, enough for a line feed plus 16 levels of four-space indentation. A single token can span
+whitespace and syntax (such as a space plus an opening quote); the limit counts characters, not
+tokens. After the root value, up to four spaces, tabs, carriage returns, or line feeds may precede
+the stop token. These bounds do not apply inside strings, where unescaped control characters
+remain invalid. Properties follow schema order to avoid an exponential
+unordered-property state space. Request JSON keeps the client's member order, so the response's
+property order is the order of `properties` in the request; put context-establishing fields before
+the lists or details that depend on them. Additional keys alongside named properties use printable ASCII without escapes,
 quotes, or backslashes to prevent aliases overwriting named values. A positive `minProperties`
 above one with additional keys requires at least that many distinct required properties;
 otherwise admission rejects the combination because arbitrary repeated keys cannot establish a
@@ -160,9 +171,16 @@ distinct-property count. Bounded-number emission uses up to six fractional digit
 bounds; intervals with no representable value fail admission. Integer bounds must fit the
 compiler's signed 64-bit representation. Omitted `additionalProperties` and `items` retain JSON Schema's permissive defaults.
 
-The resident frontend shares a bounded compiled-grammar/tokenizer cache. Each request owns its
-matcher, and the existing packed GPU token mask constrains target sampling, including DFlash verification. Speculative matcher forks only advance on committed output, and mask
-construction overlaps target GPU execution. Unconstrained requests retain the mask-free route.
+Normal prompt preparation validates and compiles constraints before Engine submission. The
+resident frontend shares the tokenizer and bounded compiled-grammar cache, but each output session
+owns its matcher. String length assertions count decoded Unicode scalars, including a surrogate
+pair escaped in JSON as one scalar. All length bounds use the same precomputed scalar masks.
+The matcher tracks the count and filters body tokens by the remaining budget, without compiling a
+separate state or mask for each count. Tokens that cross the closing quote still use the enclosing
+grammar. This does not change JSON whitespace limits.
+DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
+The packed masks are built alongside target computation and consumed by target sampling.
+Unconstrained requests retain the mask-free route.
 
 The request `model` is informational: NInfer runs one resident model, so it serves that model
 regardless of the identifier and echoes the requested value back (llama.cpp-compatible). The
@@ -232,7 +250,8 @@ frontier `E` on an exact-hit / decode-only request into the one-slot turn-rollba
 that pin; ladder heads stay. If a ladder or rollback head already sits at this `E`, the
 request succeeds with `captured_tokens = 0` and does not fill the rollback slot. A brand-new
 chat (`E == 0`) is the same quiet no-op. `true` on a server with speculation disabled
-(`--spec none`, or a base artifact without DFlash2) or with `--no-prefix-reuse` returns HTTP 400 `context_checkpoint_unavailable` before the
+(`--spec none`, or a base artifact without DFlash2), on Flash-Next even with DFlash2, or with
+`--no-prefix-reuse` returns HTTP 400 `context_checkpoint_unavailable` before the
 request is enqueued. Anthropic Messages does not accept this object.
 `POST /v1/responses/input_tokens` allows `ninfer` only when omitted or JSON `null`.
 
@@ -430,6 +449,7 @@ wire response contains typed `output` Items.
 | `reasoning.effort` | `none` disables thinking; `low`, `medium`, or `xhigh` selects an effort exposed by the loaded chat template; `minimal`, `high`, and `max` return `reasoning_effort_not_supported` for the registered templates |
 | `chat_template_kwargs.preserve_thinking` | optional boolean controlling whether closed-turn reasoning remains in reconstructed prompts |
 | `preserve_thinking` | top-level alias for the same option; conflicting values are rejected |
+| `ninfer.thinking_token_budget` | positive uint32 reasoning-body cap; omitted inherits the server default, explicit null disables it |
 | `text.format` | `text`, `json_object`, or flattened `json_schema`; see constrained output above |
 | `tools` | flat Responses function definitions; see below |
 | `tool_choice` | `auto` or `none` |
@@ -526,7 +546,7 @@ surface, `param` identifies the source JSON Pointer, including the assertion key
 
 Qwen argument framing uses exactly one LF before and after each parameter value.
 Declared arguments may appear in any order, independently of the order of
-`properties` in the supplied schema or its HTTP JSON normalization. The grammar
+`properties` in the supplied schema. The grammar
 tracks which named keys have been emitted: it cannot close before the required
 keys are present, repeat a named key, or bypass a named value's constraints through
 `additionalProperties`. Property-count bounds still apply. Nested schema-defined
@@ -654,6 +674,18 @@ at counts 1, 2, 4, 8, ...; terminal recovery records include the exact cumulativ
 These diagnostics contain no prompt, reasoning, tool arguments, or token text, and never
 enter HTTP model-output chunks. Tool grammar is continuously enforced rather than a
 recovery trigger; its normal operation does not emit recovery events.
+
+With `--kv-ram-system-prompts N`, the RAM cache can retain N distinct rendered system prefixes even
+when the first user message differs. The feature defaults to zero/off and shares
+`--kv-ram-capacity`; it does not enable disk caching. `/metrics.json` exposes
+`kv_ram.system_prompts` with `limit`, `entries`, `used_bytes`, `restores`, and `evictions`.
+Prometheus exposes the corresponding `ninfer_kv_ram_system_prompt_limit`, `_entries`, `_used_bytes`,
+`_restores_total`, and `_evictions_total` series. The per-request completion log includes
+`system_cached=Ntok` and structured `result.system_prompt_cache_hit_tokens`: the number restored
+specifically from a retained system-prefix entry for the initial prefill, not a sum across recovery
+attempts. A longer conversation-prefix hit can win instead and is reported in the existing `cache`
+count and `reuse_source`. These are cache observations, not a claim that every system prompt fits or
+that every restore improves latency.
 
 ### Response object and usage
 
@@ -824,6 +856,24 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
   }'
 ```
 
+### Per-request reasoning limit
+
+A positive uint32 cap is accepted through Chat Completions `thinking_token_budget`, Responses `ninfer.thinking_token_budget`, or Anthropic Messages `thinking.budget_tokens`. `ninfer-serve --default-thinking-token-budget N|off` sets the cap inherited when that exact request field is omitted; the built-in default is `off` (unlimited). Explicit null disables the server cap, and an explicit positive integer overrides it. Null `ninfer` or `thinking` wrappers do not opt out. Zero, fractional, negative and overflowing values are rejected; `4294967295` is supported.
+
+The cap resolves after final thinking and reasoning effort. An inherited cap is inactive when thinking is disabled, while an explicit positive cap with disabled thinking is a 400 error. A positive supported effort can enable thinking and inherit the cap even when the server defaults thinking off. Anthropic adaptive thinking without a budget inherits the server cap. Reasoning effort itself is unchanged. The resolved effective cap is passed to the Engine and request log; server-start logs record the configured default. The deployment Compose command sets this default to `16384`. No public strategy selector is provided.
+
+The policy charges newly committed reasoning body token IDs, excluding historical input and framing, cumulatively across retries. Caller stops, cancellation and total output/context ceilings retain precedence. A policy-forced native close consumes completion/context room and carries intervention provenance; it is not a naturally sampled close. A reasoning cap bounds analysis; it does not guarantee that every continuation completes a useful answer or tool call.
+
+For a request with a reasoning cap in the ordinary Close configuration, automatic clean retries
+are disabled. Confirmed reasoning repetition keeps its analysis and continues toward natural or
+capped close; cycle escape and framing repair remain active. Invalid replay continuations,
+persistent answer repetition and proved duplicate-tool cycles fail explicitly rather than discard
+the attempt and retry. The private Retry comparator remains separate and bounded.
+
+Final usage adds `ninfer.reasoning_limit` when a cap is active on all three protocols, including final streaming usage: `budget_tokens`, `used_tokens`, `forced_closes`, `budget_retries`, and `limit_reached`. This policy count is distinct from standard reasoning-token usage. Request logs record the resolved cap (null for unlimited) and source parameter; completion logs and process metrics expose intervention accounting. Proxies may discard vendor usage fields, so resolved request diagnostics establish whether forwarding worked.
+
+Reasoning-limit diagnostics also include `forced_tokens`, a separate framing provenance list with `generated_token_index`, `token`, `policy_forced=true`, and `target_logprob`. The index refers to the request's cumulative generated-token sequence, including discarded attempts. The logprob is the original unmasked target value when requested and available; otherwise it is null. These framing records do not appear as answer/reasoning channel logprobs and never report masked probability one as model confidence. Errors ending admitted requests retain the cumulative reasoning-limit ledger under `error.ninfer.reasoning_limit`, in request-error logs, and in process counters, so a failed replacement does not erase consumed reasoning or interventions.
+
 ## Authentication and CORS
 
 Pass `--api-key VALUE` to require the same value as an OpenAI bearer token or Anthropic
@@ -848,11 +898,13 @@ curl http://127.0.0.1:8080/v1/models \
 | `--model-id ID` | override the public OpenAI model alias | artifact `identity.model_id` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
-| `--kv-ram-capacity off\|N` | pinned host KV prefix-cache capacity in MiB; `off` disables the tier | `off` |
+| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
+| `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
+| `--kv-idle-headroom TOKENS` | Flash-Next idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--max-concurrency N` | maximum admitted requests; valid range `1..6` | `1` |
+| `--max-concurrency N` | maximum admitted requests; valid range `1..12` | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
 | `--prefill-chunk N` | text-prefill chunk | `4096` |
@@ -870,17 +922,25 @@ curl http://127.0.0.1:8080/v1/models \
 | `--keep-frac F` | Sparge prompt-prefill tile skipping on NVFP4 KV: per 128-query tile, keep the top fraction `F` `(0,1]` of 64-key tiles by mean-Q·mean-K score, plus forced leading-sink and local-window tiles. `1` is dense; decode, verify and ≤6-token chunks stay dense | `1` |
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
-| `--draft-tokens N` | DFlash2 `1..7` | `7` with automatic DFlash2; otherwise unset |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}`, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
-| `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
+| `--draft-tokens N` | 27B DFlash2 `1..7`; Flash-Next `0..3` | automatic: `7` for 27B, ceiling `3` for Flash-Next; otherwise `0` |
+| `--adaptive-draft` | Flash-Next: measured seconds per published token over K0..N per batch size, bounded exploration. 27B: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
+| `--dflash-verify-width N` | 27B only: pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
-| `--lm-head-draft` | optimized proposal head | on with automatic DFlash2; otherwise off |
+| `--lm-head-draft` | 27B optimized proposal head; unsupported on Flash-Next | on with automatic 27B DFlash2; otherwise off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
-| `--context-checkpoints off\|a,b,c` | disable the automatic prefill ladder, or replace the default marks. Custom lists require explicit `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | default ladder |
+| `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
+| `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
+| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
+| `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
+| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
+| `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
+| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
+| `--default-thinking-token-budget N\|off` | cap inherited by thinking requests that omit their reasoning budget | `off` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
 | `--system-prepend TEXT` | prepend TEXT to the leading system/developer instruction on every request; inserts a system turn if none exists | off |
 | `--cors` | permissive browser CORS headers | off |
@@ -893,6 +953,110 @@ curl http://127.0.0.1:8080/v1/models \
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
+
+### Flash-Next traffic telemetry
+
+`--expert-route-profile PATH` records unique `(layer, expert)` jobs per packed decode or
+verification round, not token assignments; prefill is excluded and rejected proposals count.
+Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rounds`,
+`codecs: {nvfp4: {decode_lookups, decode_misses}, f3g32: {decode_lookups, decode_misses}}`,
+`hit_rate`, `miss_bytes`, and integer `decode_lookups[48][512]` in layer-major order.
+`hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
+before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
+expert routed in that layer/round, and those immutable helper-resident records count as hits.
+Misses count only non-resident local records demanded on the NVIDIA primary; `miss_bytes` is
+that logical demand times each codec's record size. It excludes helper activation/partial
+exchange bytes and speculative staging of unused records, so it is not measured PCIe traffic.
+This is **not** the 5090-domain cache hit rate, whose denominator excludes helper-owned experts.
+The Program creates a private directory `PATH.<unix-seconds>-<unique>/` once per start; the
+parent directory must exist. It atomically publishes a new file there at startup, every five
+minutes at a settled round boundary, and at clean shutdown. The file is fsynced before its
+atomic rename, and the single writer never reuses a name in the start's unique directory. Files
+are named `routes-<sequence>-<unix-seconds>.json` (six-digit zero-padded write sequence from
+000000, wall-clock seconds of the write); the sequence, not the timestamp, orders them. Each file is cumulative since process start, so subtracting
+consecutive files gives per-interval counts and the file series replays routing drift at
+five-minute resolution; the newest file is the whole start. Each file is about 140 KB, so a
+continuously busy server accumulates roughly 40 MB per day. There is no retention: delete old
+start directories yourself. Idle time does not force a write until the next round; SIGKILL cannot
+save the final partial interval. Neither `PATH` itself nor files from earlier starts are
+replaced. For offline placement, sum one snapshot per start with `merge-routes` below.
+
+With `--expert-residency adaptive` each file also holds a `movement` object: `mode`,
+`gate_open`, cumulative `epochs`, `commits`, `dropped`, `hysteresis_stops`, `cost_stops`,
+`guarded`, `claimed` and `gate_closed_epochs`, `started` and `completed` exchanges by kind (`P-RAM`,
+`H-RAM`, `P-H`), `copies` and `bytes` by edge (`P->RAM`, `RAM->P`, `H->RAM`, `RAM->H`),
+`recent_epochs` (the policy epochs completed since the previous file, each with its `rounds`, its
+`lookups` by where each record sat at the epoch's end, `P`, `mirror`, `tail-flex`, `H` and
+`mapped`, its completed `exchanges`, `gate_open`, `cost_stops` and the policy's decayed `ram_flex` and
+`ram_mapped` lookups per codec (NVFP4, F3), whose ratio prices an F3 RAM record), and `locations[48][512]` (0 = 5090, 1 =
+helper, 2 = host RAM). `tools/parity/qwen3_8_flash_next/movement_replay.py --snapshots` replays the
+policy over such a series and sets the measured serving shares beside the static placement's on
+the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the server's
+`expert-helper tiers` line, which the startup placement's bank order depends on.
+
+`--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
+text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch
+counters are scoped by a JSONL `session` record (`version: 1`) at every open. Each settled
+lane-round records:
+
+- `type: "round"`, request `id`, `batch`, compact batch size `c` and the Program's `helper`
+  placement flag (not the fraction of routes actually executed on the helper).
+- Executed `k`, verified `extent`, accepted draft prefix `accepted`, published total `published`,
+  and `full_walk` (the entire raw verified output was published). Truncation/cancellation must
+  not be interpreted as rejection.
+- `sampler` (0 greedy, 1 p-less, 2 filtered) and `top1`, one maximum probability from the
+  16-way Markov selector's actual proposal law per executed draft column, including columns
+  clipped by extent. Greedy proposal laws are one-hot; K0 has no confidence values.
+
+Each settled batch also records one `type: "timing"` record with its `batch`, `c`, executed `k`,
+`helper` placement flag, `split` (the round's helper exchange ran as two pipelined halves),
+`valid` (false when its device stamps were out of order: its per-card times are then 0 and the
+analyzer counts it as `invalid_batches`) and `replay_ms`, the 5090 stream time of the round, `tail_misses` (5090 cache demand misses, each a
+record moved over its link) and `link_5090_mb` (logical 5090 link payload). With the helper it
+adds `helper_routes`, `link_r9700_mb` and the per-card fields of
+the [round timing](maintainer/qwen3.8-flash-next-expert-helper.md#round-timing), each measured on
+one card's own clock: `wait_5090_ms` (the 5090 waiting for R9700 partials), `busy_r9700_ms`,
+`wait_r9700_ms` (the R9700 waiting for 5090 requests) and `lead_r9700_ms` (its wait for the
+round's first request).
+
+A `request` record reports `id`, `prompt_tokens`, `output_tokens`, initial `sampler` and
+`temperature`, and `outcome` (0 completed, 1 cancelled, 2 failed). Per-round sampler can differ
+from the initial sampler on a retry. `drops` records contain a cumulative `count` per session.
+The writer publishes batches of settled records from a bounded 4,096-record queue on a host
+thread. If it cannot keep up, a whole batch (or a single request summary) is dropped, never
+waiting on file I/O in decode. The writer flushes periodically; this is not crash-durable. At
+clean shutdown it writes the at most 4,096 records still queued, a final `drops` record, flushes,
+and closes the file. Shutdown waits for those writes without a timeout, so a stalled filesystem
+delays shutdown until its writes return. An interrupted write can leave a torn final line, which
+the analyzer skips. A write error is reported to stderr and disables further output without
+stopping decode.
+
+Use a private directory and a separate regular file from other logs; only one live writer
+may open the path. A symlink, FIFO, device, or other non-regular `PATH` is rejected at startup
+before anything is written. New files are created with mode `0600` (existing permissions are
+unchanged).
+The file grows across runs. To archive/rotate it, stop serving cleanly before moving it.
+
+```sh
+analyzer=tools/debug/qwen3_8_flash_next/analyze_speculation_log.py
+python3 -I "$analyzer" analyze /path/to/speculation.jsonl
+python3 -I "$analyzer" merge-routes /path/to/expert-route-profile.json.* > /path/to/combined-routes.json
+```
+
+`merge-routes` takes one input per start: a start directory (its newest snapshot is used; an
+empty one, from a server stopped before its first write, is skipped with a warning) or one
+snapshot file.
+
+The analyzer reports per-placement, per-batch hop acceptance and measured-cost fixed-arm,
+picker, and confidence-gate simulations for p-less. Cross-arm comparisons use matched-prefix
+proxies rather than ranking yields from different adaptive cohorts. Those proxies
+hold recorded draft paths fixed; changing K can alter both the proposal and the p-less block
+verifier's earlier decisions. They screen tuning candidates, not correctness or speed claims.
+Each cell's `round_timing_ms` gives the mean `timing` fields per executed K (`-split` for
+pipelined rounds).
+Both diagnostics are available with the same flags in the CLI.
+
+### Scheduling and cache options
 
 Mixed prefill defaults to `--mixed-forward 4096 --mixed-forward-rounds 12
 --mixed-forward-min-tokens 4096`. Remaining uncached suffixes below 4,096 tokens finish
@@ -965,14 +1129,12 @@ For the measured three-decode-lane setup:
   --mixed-forward-min-tokens 4096
 ```
 
-
 With p-less disabled, Engine selects sampling defaults from the loaded model and the request's
 resolved thinking mode.
-Qwen3.6-27B uses `1.0/0.95/20/0/0` for temperature/top-p/top-k/min-p/presence penalty in thinking
-mode and `0.7/0.80/20/0/1.5` in non-thinking mode. Qwen3.8-27B uses temperature `2.0` and presence
-penalty `0` in both modes (`2.0/0.95/20/0/0` thinking, `2.0/0.80/20/0/0` non-thinking).
-Qwen3.6-35B-A3B uses `1.0/0.95/20/0/1.5` in thinking mode and `0.7/0.80/20/0/1.5` in
-non-thinking mode. Frequency penalty is `0` for all registered presets. Process flags override
+Qwen3.8-27B uses temperature `2.0` and presence penalty `0` in both modes
+(`2.0/0.95/20/0/0` for temperature/top-p/top-k/min-p/presence penalty in thinking mode,
+`2.0/0.80/20/0/0` in non-thinking mode).
+Frequency penalty is `0` for all registered presets. Process flags override
 registered values, request fields override process flags, and `--greedy` finally forces
 temperature `0`. P-less is enabled by default with temperature `1.5` unless explicitly overridden;
 it keeps temperature and seed and ignores top-p,
@@ -990,11 +1152,48 @@ no OpenAI or Anthropic schema field for this mode.
 
 Run `./build/apps/ninfer-serve --help` for the exact option contract.
 
+### Experimental expert-helper startup
+
+For Flash-Next only, add `--expert-helper-pci 0000:13:00.0` to the usual server command in an
+[opt-in dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container).
+The address must be a complete hexadecimal domain:bus:device.function (device 00–1f, function
+0–7); it is normalized to lowercase. Empty/malformed addresses, a different model identity or
+an OFF build are rejected. There is no request JSON field or per-request toggle; OpenAI and
+Anthropic schemas are unchanged. Omitting the flag keeps the ordinary CUDA path. The server environment needs
+`ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` and `HIP_VISIBLE_DEVICES=0`: HIP also honors
+`CUDA_VISIBLE_DEVICES` as its device filter, which hides the R9700 when it selects the NVIDIA
+primary (see [CLI](cli.md#experimental-flash-next-expert-helper)). `--expert-residency adaptive`
+and its `--expert-residency-*` parameters (see [CLI](cli.md)) move records between the cards and
+host RAM while serving; the default `static` keeps the startup placement.
+
+One gfx1201 R9700 holds an immutable, compiled-profile-selected subset of routed experts for
+packed decode/verification. One RTX 5090 remains primary; prefill, shared experts, routing,
+n-gram state and drafting stay local. Upload checksum and startup nonce validation precede
+readiness. Missing/unsupported devices or failed initialization/exchange fail startup, never
+silently fall back. A failed helper round is drained and cannot publish output or cache state.
+This adds 192 MiB of transient startup read slots and up to about 34 MiB of pinned exchange storage,
+not another host copy of the expert arena. Startup logs and Engine memory summaries separate
+helper VRAM from primary fixed/KV-lendable cache and CUDA panels (included in workspace).
+
+The FP32 partial join changes reduction association, not represented weights; cross-mode output
+need not be bitwise identical. Which experts run on the primary in decode and verification also
+follows the mirrors that earlier traffic placed, so with the helper a repeated greedy request can
+differ from its earlier run. Helper-enabled inference, Engine lifecycle, protocol smoke and performance qualification
+remain pending. CUDA-only performance results do not qualify this
+experimental option. `--expert-route-profile` remains output-only; no runtime placement JSON
+input is supported.
+
 ## Metrics
 
 `GET /metrics` is Prometheus text exposition 0.0.4. `GET /metrics.json` is the same snapshot:
 counter totals and histogram `count` / `sum`, not rates. Both stay unauthenticated. Scrape does
 not call `cudaMemGetInfo`.
+
+Windowed KV activity is exposed in `/metrics.json` under `kv_execution`: `window_tokens`,
+`growth_blocked_requests`, `suspended_requests`, `window_extensions`, `suspensions`, and `resumes`.
+Prometheus uses `ninfer_kv_execution_window_tokens`, `ninfer_kv_growth_blocked_requests`,
+`ninfer_kv_suspended_requests`, `ninfer_kv_window_extensions_total`,
+`ninfer_kv_live_suspensions_total`, and `ninfer_kv_live_resumes_total`. RAM-off values are zero.
 
 ```bash
 curl -s http://127.0.0.1:8080/metrics | head
@@ -1063,7 +1262,7 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-v21 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-v23 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance.
 
@@ -1139,11 +1338,41 @@ handler processing; these logs alone cannot attribute such a gap to a client or 
 
 ## Execution behavior
 
-The server owns one resident Engine with a startup-fixed capacity of `1..6` active generation
+The server owns one resident Engine with a startup-fixed capacity of `1..12` active generation
 requests. At each decode boundary, every decode-ready request is compacted into one batch and
 processed by one model traversal and, when graphs are enabled, one exact-batch CUDA Graph replay. A
 request joins that batch only after its single-request prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.
+
+qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
+one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes
+(`1..12`). A prompt advances one 16,384-token super-chunk per
+prefill step (other requests decode `--mixed-forward-rounds` rounds between steps when the
+remaining prompt is at least `--mixed-forward-min-tokens`, and a short prompt may start on a spare
+lane between two steps of a long one), and admission reserves each request's prompt plus output
+bound in the shared QSA pool (`--kv-capacity`) with RAM off. RAM on uses funded output windows
+of at most 8192 tokens and secured live suspension under actual KV pressure; a request without
+feasible resources waits in the FIFO.
+Completed lanes retain QSA, exact GDN/PLE continuation, n-gram history and committed tokens.
+A matching current prefix or complete saved rewrite/occupy checkpoint reuses that frontier;
+`cached_tokens` reports its exact length and `reuse_source` is `vram_resident`, `host_ram` or
+`host_disk`. Arbitrary common
+prefixes without a complete checkpoint miss. The final sampled output token has not entered the
+model state and is not counted as reused. `cache_write: false` forks independent allocations,
+preserves its source and suppresses checkpoint captures; disposable idle state is evicted first.
+The shared RAM tier and inclusive SSD tier preserve complete QSA/GDN/PLE/tail-logit images,
+including saved rewrite/occupy boundaries. System-prefix anchors remain RAM-only. An ordinary
+source may migrate to RAM to make a disposable destination feasible; the branch itself does
+not persist. A complete DFlash2 companion enables chain-only adaptive drafting with a K3 ceiling (K5
+with the expert helper), with the full shared FP8 head. Fixed K in 0..7 is selected with `--spec dflash --draft-tokens K`;
+`--adaptive-draft` uses that value as the ceiling. The measured per-batch-size table of the running
+placement chooses only its measured arms (K1..K3 on the primary alone, up to K5 with the helper),
+with request-local acceptance step-down
+([CLI](cli.md#speculative-decoding)). Its cyclic KV, pending features and calibration accompany retained,
+RAM and SSD continuations; live resume preserves request counters and sampling history. K0 still
+maintains this context and defers publication. `--lm-head-draft`, `--dflash-verify-width` and context
+checkpoints are unsupported. Tools, constraints, reasoning budgets, logprobs and cancellation
+behave as below.
 
 `--max-pending-requests` bounds the requests waiting behind the active set. The total generation
 request lifetime capacity is `max_concurrency + max_pending_requests`, including requests still in
@@ -1164,12 +1393,38 @@ sequence's logical ceiling; the latter sizes the shared Main Text KV pool used b
 requests and retained prefixes. Both are represented with 64-token pages internally, while a
 sequence can never cross the exact `--max-context` frontier. `--kv-capacity N` requests an explicit
 capacity; `--kv-capacity auto` chooses the largest legal capacity that fits the memory remaining
-after weights are loaded, leaving `--kv-capacity-headroom` MiB free (default 64; raise it when a
+after weights are loaded, leaving `--kv-capacity-headroom` MiB free (default 32; raise it when a
 desktop or another process shares the GPU). Automatic sizing is the default when the option is
-omitted. The 64 MiB default margin targets a dedicated headless GPU; desktop-display and
+omitted. The 32 MiB default margin targets a dedicated headless GPU; desktop-display and
 concurrent-load configurations have not been qualified. The shared pool is fixed at startup
-and is not divided evenly among request lanes. `--kv-ram-capacity` is a separate pinned-host budget
-in MiB for completed prefix bundles and does not change GPU pool sizing. One long DFlash chat with five
+and is not divided evenly among request lanes.
+
+With RAM capacity enabled, the Engine funds the complete prompt plus output windows of at most
+8192 tokens. Eight chats with 32K output limits initially reserve at most 64K output tokens plus
+prompt and speculative headroom. Each chat retains its full output limit. Windows grow as needed;
+only actual KV/backing pressure can block growth or suspend a settled continuation to secured RAM.
+Resume preserves output and sampling state without replay or prefill. Live images cannot be evicted
+or spilled to disk. A joint completion guarantee or image credit funds every admitted identity;
+finite RAM can still limit concurrency. RAM off retains full-lifetime GPU reservation.
+
+`--kv-idle-timeout SECONDS` requires Flash-Next and a RAM tier for any explicit nonzero value.
+Expiry runs only while the extents the expert cache can hold (lendable: held by the cache or
+fully free) are fewer than its flex demand plus `--kv-idle-headroom` rounded up to extents
+(default 200000 tokens; an explicit value requires an enabled timeout). Lanes held back stay
+retained and are rechecked at every boundary, and one expiry captures at a time.
+Its timer starts at request settlement, is cancelled by lane reuse or a disposable fork, and
+restarts when the lane becomes idle again. The most recently idle retained lane is exempt.
+Deadline wake-ups work without ingress and never interrupt a GPU unit. Complete-original RAM
+migration preserves exact prefix restoration. Capture and release are separate boundaries:
+continuation/page D2H stays off the compute stream, and the retained original closes only after
+its copy completes. Failed/deferred capture keeps the original and retries a full timeout later;
+preservation alone never changes idle recency. Lowest-free allocation and background refill of returned
+flex extents reclaim expert capacity without moving live KV or changing decode results. Refill
+issuance requires zero local demand misses in the latest decode/verification round and no prefill;
+completed copies can still publish when issuance is gated.
+
+`--kv-ram-capacity` is a separate pinned-host budget in MiB for completed prefix bundles and
+secured live continuations; it does not change GPU pool sizing. One long DFlash chat with five
 context-checkpoint heads is about 6 GiB in that FIFO; `off` still keeps same-lane GDN rollback on
 the live pinned log, but other-lane restore after eviction needs the FIFO.
 `--kv-disk-capacity` is a third-tier SSD pack-file budget in MiB. It requires
@@ -1206,8 +1461,11 @@ enabled. Artifacts must remain immutable while an Engine is using them. KV dtype
 backend, page/state schema, and attention settings (`--sage`, `--keep-frac`, `--xattn-tau`, and the
 active C++ `xattn_min_len` option) also define compatibility. Token IDs, positions, and media
 identity are checked per entry; sampling defaults and chat rendering are not directory
-compatibility boundaries. Pre-v8 locations fail startup: select a new directory and retain the old
-one until its contents are no longer needed.
+compatibility boundaries. Flash-Next's `--expert-prefill-activation` applies only to newly
+computed tokens and is not part of the disk fingerprint. After switching profiles (including an
+upgrade to the A8 default), SSD prefix reuse can restore state computed under the previous profile.
+Use separate cache directories to keep the profiles' retained states apart. Pre-v8 locations fail
+startup: select a new directory and retain the old one until its contents are no longer needed.
 On stop, orderly shutdown copies active chats into the host cache, saves cache entries that are not
 yet on SSD, and finishes outstanding disk writes. The progress renderer prints `kv-disk`
 `copy active chats` / `save cache entries` / `finish disk writes` counts while shutdown runs.
@@ -1216,15 +1474,17 @@ Automatic sizing evaluates the complete target runtime layout for the chosen con
 dtype, speculative backend, draft window, Vision setting, workspace, and CUDA Graph allowance. It
 uses a direct page-capacity calculation rather than allocation probing. Startup reports the policy,
 resolved capacity, runtime reservation, free memory after weights, automatic headroom, planned
-slack, actual free memory after complete startup, observed Graph memory, the pinned
+slack, actual free memory after complete startup, observed Graph memory, for Qwen3.8-Flash-Next
+the expert cache's own slots and the KV-pool bytes it may hold while they are unreserved
+(`expert-cache=<own>+kv-lendable=<lendable>`), the pinned
 checkpoint-image slab (`ckpt-pin=`) and its context-checkpoint head count (`ckpt-heads=`), and
 pinned-host KV RAM (`kv-ram=`) and disk (`kv-disk=`) occupancy, sizes in MiB. When `--kv-ram-capacity` is enabled, a post-warmup line reprints occupancy,
 periodic throughput lines print live host-resident `kv-ram=` used bytes plus `n=` / `restores=` /
 `evicts=` / `drops=` / `save=` / `load=`, plus GPU page entitlement and cache-fallback totals when
 they are non-zero. Each `[req] done` line includes `reuse_source=` and this request's copy
 milliseconds when they are non-zero. It does not print process occupancy. When
-`--kv-disk-capacity` is enabled, throughput lines also print `kv-disk=` occupancy and counters. `kv-ram=` / `n=` count chats still in the host FIFO, not chats
-already consumed after a restore onto a KV lane. RAM `save=` / `load=` are CUDA D2H/H2D elapsed for
+`--kv-disk-capacity` is enabled, throughput lines also print `kv-disk=` occupancy and counters. `n=` counts indexed reusable prefixes, excluding consumed entries and private live images.
+`kv-ram=` includes live-image credits and transfer-held images as allocator occupancy. RAM `save=` / `load=` are CUDA D2H/H2D elapsed for
 that request's admission or the throughput interval; the copies of a capture rolled back by a
 deferred or failed admission count only toward lifetime and interval totals. Disk `save=` is spill-session wall harvested onto the
 request; disk `load=` is the host wall from the first live SSD read of that restore until the last
@@ -1247,9 +1507,9 @@ provide one page per configured lane, or larger than all configured lanes could 
 
 Compatible resident prefixes are reused for both text and multimodal histories unless the server is
 started with `--no-prefix-reuse`, which also disables prefill context-checkpoint capture and the
-turn-rollback pin. `--context-checkpoints off` disables only the automatic ladder; occupy-append
-rollback and exact-hit `ninfer.capture_context_checkpoint` still pin when DFlash and prefix
-reuse are on. A multimodal hit requires matching token types, three-axis MRoPE
+turn-rollback pin. The automatic ladder is off unless `--context-checkpoints on|a,b,c` enables it.
+Turn (rewrite) checkpoints do not depend on the ladder; occupy-append rollback and exact-hit
+`ninfer.capture_context_checkpoint` still pin when DFlash and prefix reuse are on. A multimodal hit requires matching token types, three-axis MRoPE
 positions, encoded-media digest, grid, and consumer spans; changing an earlier image or video
 therefore resets the prefix instead of reusing placeholder-token KV. Media wholly inside a matched
 prefix skips Vision execution, while new suffix media is encoded normally. The completion log
@@ -1265,8 +1525,8 @@ recurrent, hidden, and selected speculative-backend continuation state required 
 rewritten suffix; matching KV tokens alone never authorize a partial hit. Their recurrent and DFlash
 local state live in one lane-owned pinned host image per lane (outside `--kv-ram-capacity`), so they
 do not reduce GPU KV capacity. DFlash prefill may also
-freeze current GDN at committed chunk ends that have reached a context mark (default 24576, 36864,
-53248, 77824, 102400, 151552, or `--context-checkpoints a,b,c`); a later prompt that matches that prefix restores GDN into current and hidden into
+freeze current GDN at committed chunk ends that have reached a context mark when the ladder is enabled
+(`--context-checkpoints on` for 24576, 36864, 53248, 77824, 102400, 151552, or `a,b,c`); a later prompt that matches that prefix restores GDN into current and hidden into
 `tail_hidden` as `restore_context_checkpoint`. DFlash2 also restores that lane's cyclic local K/V
 and `dflash_context_frontier`. GDN staging slot `C` is the Engine-wide GDN image for that
 freeze and for the turn-rollback pin: on `append_frontier` occupy with `E>0` and a

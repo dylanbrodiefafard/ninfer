@@ -1,13 +1,13 @@
 # NInfer Persistent Tensor Numeric Formats
 
-This reference defines the nine persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the eleven persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. Container framing, physical byte layouts, checkpoint
 assignment, kernels, and runtime-state codecs are defined separately.
 
 ## 1. Registered formats
 
-NInfer has exactly nine persistent numeric tensor formats in four categories.
+NInfer has exactly eleven persistent numeric tensor formats in five categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -35,6 +35,14 @@ The block-scaled floating-point weight format is:
 The row-scaled floating-point weight format is `FP8_E4M3FN_ROW_BF16S`: one finite
 signed E4M3FN code per weight and one BF16 multiplier per row (Section 3.4).
 
+The routed-expert FP4 formats store the experts of the Qwen3.8-Flash-Next study store
+(Section 3.5); their per-matrix multiplier and F3 book are separate model-role tensors:
+
+| Canonical name | Code | K group | Block scale | Matrix field |
+|---|---|---:|---|---|
+| `F3G32_E4M3FN` | 3-bit index into an eight-entry E2M1 book | 32 | one E4M3FN word/group | one FP32 multiplier, one book |
+| `E2M1G16_E4M3FN` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one FP32 multiplier |
+
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
 `W8G64_F16S` do not become valid merely because their components look familiar. The use of a
@@ -50,7 +58,7 @@ layout, shape, checkpoint, or GPU can consume it.
 
 The design deliberately preserves the currently used group sizes. Q4, Q5, and Q6 share one G64
 group geometry, allowing their converter, codec, and kernel structures to share the same grouping
-model. W8 retains the single implemented G32 geometry. The registered Qwen3.6-27B target provides
+model. W8 retains the single implemented G32 geometry. The registered Qwen3.8-27B target provides
 the current implementation evidence for these choices. These are accepted project geometries, not
 claims that G64 or G32 is universally optimal.
 
@@ -146,7 +154,7 @@ One format may have more than one deliberately supported layout, but every layou
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats, and
 `blockscale-k16-m128x4-v1` for `NVFP4`. Their byte order, plane packing, padding, swizzle, divisor
-placement, and alignment rules belong to the layout registry, not to these nine numeric formats.
+placement, and alignment rules belong to the layout registry, not to these eleven numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -351,6 +359,28 @@ Private A8 activation quantization is an implementation profile, not part of thi
 persistent weight identity. Layout producers check all code and scale values;
 the runtime reader checks framing and geometry, as for the other trusted artifacts.
 
+### 3.5 Routed-expert FP4 formats: `F3G32_E4M3FN` and `E2M1G16_E4M3FN`
+
+Both formats represent the matrices of routed SwiGLU experts. For a matrix `[N,K]` with code
+`c[n,k]`, E4M3FN scale word `s[n,g]` (group `g = floor(k/G)`), and FP32 matrix multiplier `m`:
+
+```text
+E2M1G16_E4M3FN : W[n,k] = decode_e2m1(c[n,k])           * decode_e4m3fn(s[n,g]) * m,  G = 16
+F3G32_E4M3FN   : W[n,k] = decode_e2m1(book[c[n,k]])     * decode_e4m3fn(s[n,g]) * m,  G = 32
+```
+
+E2M1 and E4M3FN decode as in Section 3.3. An E2M1G16 code is any of the 16 E2M1 words. An F3G32
+code is an index `0..7` into the matrix's book of eight E2M1 words; the book word stores entry `v`
+in bits `4v..4v+3`. Scale words admit only nonnegative finite E4M3FN words, as for `NVFP4`. The
+multiplier `m` is a finite nonnegative FP32 multiplier, not a divisor; unlike `NVFP4`'s `d_w` it is
+not part of the tensor payload. The model contract stores the multipliers and books as separate
+direct tensors and assigns them to each matrix. The only registered layout is
+`moe-expert-tiles-v1`, in which one tensor holds whole experts.
+
+The producer copies codes, scales, multipliers, and books from the selected source quantization
+without requantizing or canonicalizing them. The independent decode oracle is the formula above;
+an operator oracle starts from it and the represented public activation.
+
 ## 4. Grouped signed-integer tensor model
 
 ### 4.1 Shape and group axis
@@ -508,7 +538,7 @@ as the exact `.ninfer` artifact size.
 
 The apparently finer W8 group is intentional. Q4, Q5, and Q6 retain one shared G64 grouping model
 across their existing converter, codec, and kernel paths, while W8G32 is the one current W8
-geometry used by the registered Qwen3.6-27B recipe. The assignment of that geometry to model roles
+geometry used by the registered Qwen3.8-27B inventory. The assignment of that geometry to model roles
 belongs to checkpoint recipes, not to the scheme definition. Its 16-bit scale contributes 0.5 bit
 per weight at G32, while the scale contributes 0.25 bit per weight to Q4 at G64; both are 6.25% of
 their code payload. This cost calculation explains why the finer W8 grouping is affordable. It is
@@ -701,7 +731,7 @@ meanings defined here.
 
 ## 9. Checkpoint and model boundary
 
-This registry does not say where any of the nine formats are used. A checkpoint numeric-format
+This registry does not say where any of the eleven formats are used. A checkpoint numeric-format
 document must separately define, for every persisted source tensor or derived tensor:
 
 - its source checkpoint identity and source tensor or derivation;
@@ -712,12 +742,11 @@ document must separately define, for every persisted source tensor or derived te
 - the cited upstream/public evidence and engineering rationale used to select the complete lossy
   checkpoint recipe.
 
-Those facts may differ between exact checkpoints in the same family. Dense attention, MoE experts,
+Those facts may differ between exact checkpoints in the same family. Attention and MLP projections,
 MTP predictors, vision towers, embeddings, and output heads receive no automatic assignment from
-their role names. Section 4 defines how a higher-rank grouped signed-integer expert bank would be
-grouped numerically, but the current row-split storage implementation remains rank two; a future MoE
-recipe must explicitly register its physical layout or define the reshape used by its compiled
-target.
+their role names. Section 4 defines grouped signed-integer numerics for any rank, but the row-split
+storage implementation is rank two; a higher-rank recipe must explicitly register its physical
+layout or define the reshape used by its compiled target.
 
 Similarly, a format's presence in a `.ninfer` artifact does not prove runtime support. The selected
 model implementation must bind that tensor to a supported model consumer or operator path on the
@@ -834,7 +863,8 @@ to the container and layout contracts. This numeric-format decision does not lea
 questions open:
 
 - persistent quantized weights use the four grouped signed-integer identities,
-  `NVFP4`, or `FP8_E4M3FN_ROW_BF16S`; no spelling constructs another scheme;
+  `NVFP4`, `FP8_E4M3FN_ROW_BF16S`, or the two routed-expert FP4 formats; no spelling constructs
+  another scheme;
 - direct persistent tensors use only `BF16`, `FP32`, and `I32`, with the exact logical words in
   Section 3.1;
 - quantization groups run along the final logical dimension and never cross a leading coordinate;
@@ -850,5 +880,5 @@ questions open:
 The `.ninfer` container specification references these definitions rather than restating or
 specializing them for one model. A model-specific numeric recipe may select and combine the formats,
 but it cannot redefine them. This is the boundary that allows NInfer to add deeply optimized
-checkpoints without turning the core tensor representation into either a Qwen3.6-27B artifact or an
+checkpoints without turning the core tensor representation into either one model's artifact or an
 unbounded compatibility framework.

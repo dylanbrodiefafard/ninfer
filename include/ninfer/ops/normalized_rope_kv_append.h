@@ -1,8 +1,24 @@
 #pragma once
 
-#include "ninfer/ops/kv_cache_append_prefix.h"
+#include "core/cyclic_kv_cache.h"
+#include "core/tensor.h"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
 
 namespace ninfer::ops {
+
+/**
+ * Host execution-resource promise for normalized_rope_kv_append.
+ *
+ * Every device count must remain in this inclusive interval on every replay. The envelope fixes
+ * launch resources; it does not select or publish committed frontiers.
+ */
+struct KVCacheAppendPrefixExecutionEnvelope {
+    std::uint32_t min_count = 0;
+    std::uint32_t max_count = 0;
+};
 
 /**
  * Op: normalize and rotate K, then append device-selected K/V prefixes to a BF16 cyclic cache.
@@ -15,10 +31,10 @@ namespace ninfer::ops {
  *   rotated[j+64] = z[j+64]*cos(phi[j]) + z[j]*sin(phi[j]).
  *
  * k/v are contiguous BF16 [128,8,W,B], gamma is contiguous BF16 [128], positions is
- * contiguous I32 [W,B], and counts/lanes are contiguous I32 [B]. W is positive, B is 1..6,
+ * contiguous I32 [W,B], and counts/lanes are contiguous I32 [B]. W is positive, B is 1..12,
  * and epsilon/theta are positive and finite. The cache is contiguous BF16
  * [128,padded_capacity,8,lane_capacity] with capacity 2048, padded_capacity >= capacity,
- * and B <= lane_capacity <= 6.
+ * and B <= lane_capacity <= 12.
  * All tensor storage is pairwise non-overlapping and at least four-byte aligned.
  *
  * For each t < counts[b], write the final represented BF16 rotated K to cache slot

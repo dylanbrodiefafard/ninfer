@@ -55,6 +55,68 @@ Compiler diagnostics need no separate step: every project C++ and CUDA translati
 with `NINFER_WARNINGS_AS_ERRORS=ON` by default. The policy applies only to NInfer targets;
 third-party sources keep their upstream flags.
 
+### Opt-in dual-card development container
+
+Work on the Qwen3.8-Flash-Next second-GPU expert helper (RTX 5090 plus Radeon AI PRO R9700,
+`gfx1201`) needs CUDA and HIP toolchains in one container. It has its own entry point, which
+leaves the CUDA-only `scripts/dev-setup.sh`, the `Dockerfile` stages, the
+`local/ninfer-builder:5090` image and the CMake defaults unchanged:
+
+```bash
+./scripts/dev-setup.sh            # builds the CUDA builder image it derives from
+./scripts/dev-setup-dual-gpu.sh
+```
+
+It builds `docker/dual-gpu.Dockerfile` as `local/ninfer-builder:dual-gpu`, copying the host ROCm
+tree (default `/opt/rocm/core-10.0`, override `NINFER_DUAL_ROCM_DIR`) into the image through the
+named build context `rocm`, so the container toolchain does not change with later host-tree
+updates. The HIP compiler is `/opt/rocm/core-10.0/lib/llvm/bin/clang++` with
+`--offload-arch=gfx1201`. The `ninfer-builder-dual-gpu` container adds `/dev/kfd`, `/dev/dri`
+and the host `render` group to the CUDA builder's devices, mounts the checkout at `/src` and its
+own `ninfer-dual-gpu-build-cache` volume at `/build`, and mounts `NINFER_MODELS_DIR` at `/models`
+and `NINFER_DATA_DIR` at `/data` read-only when they are set. The script header lists the other
+overrides. An existing container keeps its original image, mounts and environment until it is
+recreated.
+
+The script requires `NINFER_DUAL_HELPER_ROCM_UUID`, the R9700's ROCm UUID: the `Uuid` of the
+`gfx1201` agent in `rocminfo` (`GPU-` followed by hex digits; the host's iGPU has none). The
+container sets `ROCR_VISIBLE_DEVICES` to it and `HIP_VISIBLE_DEVICES=0`, so HIP sees exactly the
+R9700. The HIP runtime also treats `CUDA_VISIBLE_DEVICES` as a device filter, so without
+`HIP_VISIBLE_DEVICES` a `CUDA_VISIBLE_DEVICES` naming the NVIDIA primary hides the R9700 and
+helper startup fails. Keep those variables when running NInfer in that container.
+
+Configure the optional feature explicitly in that container (the default remains OFF):
+
+```bash
+docker exec ninfer-builder-dual-gpu cmake -S /src -B /build/helper -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DNINFER_WARNINGS_AS_ERRORS=ON \
+  -DNINFER_ENABLE_HIP_EXPERT_HELPER=ON
+docker exec ninfer-builder-dual-gpu cmake --build /build/helper --parallel 8
+```
+
+`--expert-helper-pci` is recognized by both product parsers. Host-only startup admission rejects
+an OFF build and non-Flash-Next identity without loading weights or initializing the helper.
+ON binaries without the option retain the ordinary CUDA schedule and allocate no helper
+exchange/panels. The helper's startup diagnostics include selected PCI/name/gfx target,
+HIP/toolchain, actual memory use, record inventory, compiled-profile share and checksum/nonce
+validation. Enabled inference qualification and speed results remain pending.
+
+The ON-only `ninfer_qwen3_8_flash_next_helper_real_test` runs the public Engine's helper smoke
+with two repeated requests and consecutive decode rounds, then eight concurrent fixed-K7 DFlash2
+requests whose verify rounds exceed the helper's 48-column persistent route. Set
+`NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS`, `NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE` and
+`NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI` explicitly; absent prerequisites skip with code 77. It
+requires both devices and is not a CPU or R9700-only test. The target parity driver also accepts
+`--expert-helper-pci`, including the public-Engine `lanes-bench` path; CUDA-only cache traces and
+`--calib-counts` cannot be combined with helper mode.
+
+CUDA memcheck/racecheck do not instrument HIP. Keep the independent HIP oracle, exact upload and
+wire-visibility tests distinct from CUDA sanitizer evidence. The pinned clang-tidy 22 cannot
+parse the ROCm-23 `__builtin_amdgcn_is_invocable` headers; matching ROCm clang-tidy analysis is
+supplementary, not a pinned-gate pass. Do not suppress or disable checks to hide this limitation.
+
+### Running clang-tidy
+
 clang-tidy runs in the builder container against `/build/compile_commands.json`:
 
 ```bash
@@ -71,7 +133,22 @@ The whole tree is clean, and the full run is the gate: it must report zero findi
 change can expose a path-sensitive analyzer finding on a line it did not touch. The two widening
 checks apply to host translation units only: device index arithmetic is 32-bit by design and bounded
 by each kernel's shape contract, which its host launcher validates under those checks. Header
-changes are mapped to their includers through Ninja's dependency log, so build the tree first.
+changes are mapped to their includers through Ninja's dependency log; a header the log does not
+mention (an unbuilt tree, a new header) is resolved by `#include` text instead and reported on
+stderr (`.hip` files are not scanned). The run ends with `N diagnostics, M failed runs` and exits 1
+unless both are zero; a failed run is a clang-tidy crash, a missing compile command, or a compile
+error in a translation unit, even on an unchanged line. A changed file that nothing analyzes (a
+header no compiled translation unit includes, a source missing from the compile database, as with
+HIP-only files in a build without the helper) is listed as "not analyzed (not in this build
+configuration)" and does not fail `--changed`; a file named on the command line that nothing
+analyzes fails the run.
+
+The runner also works from a git worktree under the main checkout, which the builder mounts at
+`/src`: it runs git on the host (the builder cannot follow a worktree's `.git` file), passes the
+changed lines to the builder-side run, and analyzes that worktree's own files and script. A build tree
+configured from another checkout is rejected, so point `-p` at a tree configured from the
+worktree (the default `/build` belongs to the main checkout). A checkout outside the `/src` mount
+is rejected.
 
 Runtime checkers are opt-in because they are slow:
 
@@ -79,7 +156,7 @@ Runtime checkers are opt-in because they are slow:
 ./scripts/run-unit-tests.sh --compute-sanitizer memcheck  -L sanitizer   # the sanitizer set
 ./scripts/run-unit-tests.sh --compute-sanitizer initcheck -L sanitizer   # also synccheck
 ./scripts/run-unit-tests.sh --compute-sanitizer racecheck -L racecheck   # its racecheck part
-./scripts/run-unit-tests.sh --compute-sanitizer racecheck -R ninfer_linear_nvfp4_a8_test
+./scripts/run-unit-tests.sh --compute-sanitizer racecheck -R ninfer_linear_nvfp4_a4_test
 
 cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
   -DNINFER_SANITIZE=address,undefined

@@ -74,10 +74,12 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
                                      const PreparedPromptData& prompt, std::uint32_t reuse_base,
                                      std::uint32_t prefill_step_tokens,
                                      std::span<const VisionUseSpan> vision_uses,
-                                     const std::optional<RewriteCheckpointSpec>& rewrite) noexcept {
+                                     const std::optional<RewriteCheckpointSpec>& rewrite,
+                                     bool capture_system_prompt) noexcept {
     const std::uint64_t prefill_units = qwen3_6::detail::projected_prefill_work(
         prompt, reuse_base, prefill_step_tokens, vision_uses,
-        rewrite ? std::optional<std::uint32_t>(rewrite->frontier) : std::nullopt);
+        rewrite ? std::optional<std::uint32_t>(rewrite->frontier) : std::nullopt,
+        capture_system_prompt ? prompt.system_prompt_frontier : std::nullopt);
     const std::uint64_t decode_units =
         summary.effective_output_tokens == 0 ? 0ULL : summary.effective_output_tokens - 1ULL;
     return prefill_units + decode_units;
@@ -109,6 +111,10 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
         throw std::invalid_argument("Vision is disabled for this Engine");
     }
     validate_sampling(options.sampling);
+    if (chunked_execution_enabled() && options.requested_output_tokens != 0 &&
+        options.reservation_window_tokens == 0) {
+        throw std::invalid_argument("chunked admission needs a positive output reservation");
+    }
 
     auto base                             = std::make_unique<RequestBasePlanImpl>();
     base->summary.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -146,43 +152,34 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     base->force_cold_prefill         = options.force_cold_prefill;
     base->capture_context_checkpoint = options.capture_context_checkpoint;
     if (options.capture_context_checkpoint &&
-        !ninfer::context_checkpoint_capture_available(options.allow_prefix_reuse,
-                                                      speculative_backend)) {
+        !ninfer::context_checkpoint_mode_available(options.allow_prefix_reuse,
+                                                   speculative_backend)) {
         throw std::invalid_argument(
             "capture_context_checkpoint requires prefix reuse and a speculative backend");
     }
-    const std::uint32_t reserved_context_tokens =
-        base->summary.prompt_tokens + (base->summary.effective_output_tokens == 0
-                                           ? 0U
-                                           : base->summary.effective_output_tokens - 1U);
-    std::uint32_t main_kv_tokens = reserved_context_tokens;
-    if (speculative_backend == SpeculativeBackend::DFlash) {
-        // Decode always materializes up to execution_frontier + dflash_verify_width (see
-        // decode_dflash_batch). Tree verify needs that headroom for unique packed slots;
-        // chain verify (e.g. live k=5 W=6) still materializes the same extent, so Main KV
-        // entitlement must cover verify_width in both modes or the last rounds / short
-        // max_tokens requests throw "materialize extent is outside entitlement" and poison
-        // the executor.
-        main_kv_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            capacity, static_cast<std::uint64_t>(reserved_context_tokens) + dflash_verify_width));
-    }
-    base->text_kv_page_entitlement = pages_for_tokens(main_kv_tokens);
-    if (speculative_backend == SpeculativeBackend::Mtp) {
-        const std::uint32_t mtp_tokens    = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            capacity, static_cast<std::uint64_t>(reserved_context_tokens) + draft_window - 1ULL));
-        base->backend_kv_page_entitlement = pages_for_tokens(mtp_tokens);
-    } else if (speculative_backend == SpeculativeBackend::DFlash) {
-        if constexpr (DFlashConfig::full_layers > 0) {
-            base->backend_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
-        } else {
-            base->backend_kv_page_entitlement = 0;
-        }
-    }
-    base->summary.admission = runtime::AdmissionResources{
-        .active_lanes     = 1,
-        .main_kv_pages    = base->text_kv_page_entitlement,
-        .backend_kv_pages = base->backend_kv_page_entitlement,
-    };
+    qwen3_6::detail::ResidentPrefixIdentity initial_identity;
+    initial_identity.assign(prompt);
+    const std::size_t identity_extra =
+        initial_identity.packed_bytes() - 13ULL * initial_identity.size();
+    const std::size_t checkpoint_bound =
+        1 + static_cast<std::size_t>(std::upper_bound(context_marks.begin(), context_marks.end(),
+                                                      base->summary.prompt_tokens) -
+                                     context_marks.begin());
+    const auto lifetime =
+        execution_window(base->summary.prompt_tokens, base->summary.effective_output_tokens,
+                         identity_extra, checkpoint_bound);
+    const auto window = execution_window(base->summary.prompt_tokens,
+                                         chunked_execution_enabled()
+                                             ? std::min({8192U, options.reservation_window_tokens,
+                                                         base->summary.effective_output_tokens})
+                                             : base->summary.effective_output_tokens,
+                                         identity_extra, checkpoint_bound);
+    base->summary.lifetime_admission   = lifetime.admission;
+    base->summary.window_output_tokens = window.output_tokens;
+    base->summary.suspension_bytes     = window.suspension_bytes;
+    base->summary.admission            = window.admission;
+    base->text_kv_page_entitlement     = window.admission.main_kv_pages;
+    base->backend_kv_page_entitlement  = window.admission.backend_kv_pages;
     std::vector<VisionUseSpan> cold_vision_uses;
     if (prompt.has_media()) {
         auto control =
@@ -224,7 +221,11 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     // Service quanta project Shared-pace steps, the most steps the prompt can take.
     base->summary.service_work_quanta = projected_service_work(
         base->summary, prompt, 0, prefill_step_tokens(runtime::PrefillPace::Shared),
-        cold_vision_uses, base->rewrite_checkpoint);
+        cold_vision_uses, base->rewrite_checkpoint,
+        kv_ram_system_prompts != 0 && base->cache_write && base->allow_prefix_reuse);
+    const auto reserved_context_tokens =
+        base->summary.prompt_tokens +
+        (base->summary.effective_output_tokens ? base->summary.effective_output_tokens - 1U : 0U);
     if (prompt.generation_recovery && base->sampling.p_less) {
         base->summary.service_work_quanta +=
             qwen3_6::GenerationRecoveryContext::maximum_attempts *
@@ -258,7 +259,6 @@ void ProgramImplCore::apply_reuse_decision(RequestPlanImpl& plan, const Resident
         .mtp_kv_valid            = view.mtp_kv_valid,
         .dflash_context_frontier = view.dflash_context_frontier,
         .tail_hidden_valid       = view.tail_hidden_valid,
-        .backend_image_present   = view.backend_image_present,
         .context_checkpoints     = std::move(heads),
     };
     const bool mtp_cache_present = decoder->mtp_cache() != nullptr;
@@ -266,7 +266,7 @@ void ProgramImplCore::apply_reuse_decision(RequestPlanImpl& plan, const Resident
         state, prompt,
         base.prompt_hashes ? std::span<const qwen3_6::detail::PrefixHash128>(*base.prompt_hashes)
                            : std::span<const qwen3_6::detail::PrefixHash128>{},
-        speculative_backend, mtp_cache_present, dflash.has_value(), DFlashConfig::full_layers > 0);
+        speculative_backend, mtp_cache_present, dflash.has_value());
     plan.reuse      = selected.path;
     plan.reuse_base = selected.frontier;
 
@@ -340,6 +340,8 @@ void ProgramImplCore::finish_request_plan(RequestPlanImpl& plan, const ResidentS
         speculative_backend == SpeculativeBackend::Mtp ||
             speculative_backend == SpeculativeBackend::DFlash);
     plan.capture_context_checkpoint = base.capture_context_checkpoint;
+    plan.capture_system_prompt =
+        kv_ram_system_prompts != 0 && base.cache_write && base.allow_prefix_reuse;
 
     if (base.vision_control != nullptr) {
         VisionPrefillPlan vision;
@@ -372,7 +374,7 @@ void ProgramImplCore::finish_request_plan(RequestPlanImpl& plan, const ResidentS
         plan.summary, prompt, plan.reuse_base, prefill_step_tokens(runtime::PrefillPace::Shared),
         plan.vision ? std::span<const VisionUseSpan>(plan.vision->uses)
                     : std::span<const VisionUseSpan>{},
-        plan.rewrite_checkpoint_capture);
+        plan.rewrite_checkpoint_capture, plan.capture_system_prompt);
     if (prompt.generation_recovery && plan.sampling.p_less) {
         plan.summary.service_work_quanta +=
             qwen3_6::GenerationRecoveryContext::maximum_attempts *
@@ -416,7 +418,6 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         view.mtp_kv_valid            = sequence.mtp_kv_valid;
         view.dflash_context_frontier = sequence.dflash_context_frontier;
         view.tail_hidden_valid       = sequence.tail_hidden_valid;
-        view.backend_image_present   = sequence.kv && sequence.kv->backend.has_value();
         view.context_checkpoints.reserve(sequence.context_checkpoints.size());
         for (const ContextCheckpointHead& head : sequence.context_checkpoints) {
             view.context_checkpoints.push_back(ContextCheckpointIndex{
@@ -450,13 +451,14 @@ RequestPlan ProgramImplCore::plan_ram_reuse(const PreparedPromptData& prompt,
     const std::optional<qwen3_6::detail::RamMatch> match = kv_ram_cache_->plan_match(
         prompt, planned_prompt_hashes(base),
         qwen3_6::detail::ReuseBackendPolicy{speculative_backend, decoder->mtp_cache() != nullptr,
-                                            dflash.has_value(), DFlashConfig::full_layers > 0});
+                                            dflash.has_value()});
     if (!match || match->reuse_base == 0) {
         finish_request_plan(*plan, nullptr, prompt, base);
         return RequestPlan(std::move(plan));
     }
 
     qwen3_6::detail::RamRestoredHost host = kv_ram_cache_->load_host(match->entry_id);
+    const bool system_prompt_entry        = kv_ram_cache_->is_system_prompt(match->entry_id);
     ResidentStateView view;
     view.ledger             = &host.ledger;
     view.identity           = &host.identity;
@@ -470,7 +472,6 @@ RequestPlan ProgramImplCore::plan_ram_reuse(const PreparedPromptData& prompt,
     view.mtp_kv_valid            = host.mtp_kv_valid;
     view.dflash_context_frontier = host.dflash_context_frontier;
     view.tail_hidden_valid       = host.tail_hidden_valid;
-    view.backend_image_present   = host.backend_image_present;
     view.context_checkpoints.reserve(host.ladders.size());
     for (const qwen3_6::detail::RamLadderIndex& head : host.ladders) {
         view.context_checkpoints.push_back(ContextCheckpointIndex{
@@ -483,6 +484,7 @@ RequestPlan ProgramImplCore::plan_ram_reuse(const PreparedPromptData& prompt,
     }
     plan->reuse_source = PrefixReuseSource::HostRam;
     plan->ram_entry_id = match->entry_id;
+    if (system_prompt_entry) { plan->system_prompt_cache_hit_tokens = plan->reuse_base; }
     finish_request_plan(*plan, &view, prompt, base);
     return RequestPlan(std::move(plan));
 }
@@ -509,7 +511,7 @@ RequestPlan ProgramImplCore::plan_disk_reuse(const PreparedPromptData& prompt,
     const std::optional<qwen3_6::detail::DiskMatch> match = kv_disk_cache_->plan_match(
         prompt, planned_prompt_hashes(base),
         qwen3_6::detail::ReuseBackendPolicy{speculative_backend, decoder->mtp_cache() != nullptr,
-                                            dflash.has_value(), DFlashConfig::full_layers > 0});
+                                            dflash.has_value()});
     if (!match || match->reuse_base == 0) {
         finish_request_plan(*plan, nullptr, prompt, base);
         return RequestPlan(std::move(plan));
@@ -535,7 +537,6 @@ RequestPlan ProgramImplCore::plan_disk_reuse(const PreparedPromptData& prompt,
     view.mtp_kv_valid            = host.mtp_kv_valid;
     view.dflash_context_frontier = host.dflash_context_frontier;
     view.tail_hidden_valid       = host.tail_hidden_valid;
-    view.backend_image_present   = host.backend_image_present;
     view.context_checkpoints.reserve(host.ladders.size());
     for (const qwen3_6::detail::RamLadderIndex& head : host.ladders) {
         view.context_checkpoints.push_back(ContextCheckpointIndex{

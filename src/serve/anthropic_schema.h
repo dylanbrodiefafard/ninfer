@@ -22,7 +22,8 @@ namespace ninfer::serve {
 // assistant tool_use blocks become tool calls. Throws ApiException on malformed /
 // unsupported requests. The `model` field is accepted verbatim (any Claude model
 // name) and echoed back, never validated against the loaded model.
-GenerationRequest parse_messages_request(const nlohmann::json& body, const RequestLimits& limits);
+GenerationRequest parse_messages_request(const nlohmann::ordered_json& body,
+                                         const RequestLimits& limits);
 
 // Map an internal finish reason (+ whether tool calls were produced) onto the
 // Anthropic stop_reason wire value.
@@ -50,7 +51,8 @@ std::string make_content_block_delta_tool_json(int index, const std::string& par
 // Closes a thinking block's opaque signature; streamed once, just before its content_block_stop.
 std::string make_content_block_delta_signature(int index, const std::string& signature);
 std::string make_content_block_stop(int index);
-std::string make_message_delta(const char* stop_reason, int output_tokens);
+std::string make_message_delta(const char* stop_reason, int output_tokens,
+                               const ninfer::ReasoningLimitStats& reasoning_limit = {});
 std::string make_message_stop();
 std::string make_messages_ping();
 

@@ -281,7 +281,9 @@ std::uint32_t BenchTest::required_context(const SpeculativeOptions& spec) const 
             spec.dflash_verify_width != 0 ? spec.dflash_verify_width : spec.draft_tokens + 1U;
         margin = 2ULL * width;
     }
-    return checked_context(prompt + decode + margin, "benchmark context requirement");
+    // Concurrent pp+tg restores one emitted seed token into the decode prompt.
+    const std::uint64_t cached_seed = kind == TestKind::PrefillDecode ? 1ULL : 0ULL;
+    return checked_context(prompt + cached_seed + decode + margin, "benchmark context requirement");
 }
 
 std::string usage_text(std::string_view program) {
@@ -324,15 +326,15 @@ std::string usage_text(std::string_view program) {
         << "  --sage                    Sage3-style FP4-PV attention; requires --kv-dtype nvfp4\n"
         << "  --keep-frac <f>           Sparge keep fraction (0,1] on exact NVFP4; forbids --sage\n"
         << "  --xattn-tau <f>           XAttention mass threshold (0,1] on exact NVFP4\n"
-        << "  --concurrency <1..6>        concurrent Engine lanes (default: 1);\n"
+        << "  --concurrency <1..12>      concurrent Engine lanes (default: 1);\n"
         << "                              pp+tg at C>1 reports batched decode after a sequential\n"
         << "                              prefix-reuse seed so prefill/decode do not interleave\n"
         << "  --spec <dflash>           speculative backend (default: off); dflash requires\n"
         << "                              the artifact to contain dflash/ objects\n"
         << "  --draft-tokens <0..7>     speculative draft window:\n"
         << "                              dflash [1,7] (default: 0)\n"
-        << "  --adaptive-draft            pick live K by E[Y]/T(k,C,L): DFlash {3..N} for N>=5, "
-           "within the captured set\n"
+        << "  --adaptive-draft            pick live K by E[Y]/T(k,C,L): DFlash {3..N} for N>=5,\n"
+        << "                              plus k=2 from batch 9, within the captured set\n"
         << "  --dflash-verify-width <2..16> DFlash packed verify width; 0 = k-dependent\n"
         << "                              default (dflash only)\n"
         << "  --lm-head-draft             use the optimized proposal head; requires "
@@ -340,6 +342,10 @@ std::string usage_text(std::string_view program) {
         << "                              greater than zero\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
+        << "  --ngram-table <path>        n-gram table file (required by qwen3.8-flash-next)\n"
+        << "  --qsa-select-budget <512|1024|2048>  QSA blocks per query (qwen3.8-flash-next,\n"
+        << "                              default: 512)\n"
+        << "  --expert-prefill-activation <a8|a16>  Flash-Next routed-expert prefill (default a8)\n"
         << "  --profile-measured          bracket measured repetition or contention with CUDA "
            "profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
@@ -422,7 +428,7 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--concurrency") {
             options.concurrency = parse_u32(value("--concurrency"), "concurrency");
             if (options.concurrency > kMaximumConcurrency) {
-                throw std::invalid_argument("--concurrency must be in [1,6]");
+                throw std::invalid_argument("--concurrency must be in [1,12]");
             }
         } else if (arg == "--spec") {
             const std::string selected = value("--spec");
@@ -450,6 +456,13 @@ BenchOptions parse_args(int argc, char** argv) {
             options.device = parse_nonnegative(value("--device"), "device");
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
+        } else if (arg == "--ngram-table") {
+            options.ngram_table_path = value("--ngram-table");
+        } else if (arg == "--qsa-select-budget") {
+            options.qsa_select_budget = parse_qsa_select_budget_flag(value("--qsa-select-budget"));
+        } else if (arg == "--expert-prefill-activation") {
+            options.expert_prefill_activation =
+                parse_expert_prefill_activation_flag(value("--expert-prefill-activation"));
         } else if (arg == "--profile-measured") {
             options.profile_measured = true;
         } else if (arg == "-o" || arg == "--output") {

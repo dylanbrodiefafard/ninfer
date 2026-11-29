@@ -21,7 +21,7 @@ namespace ninfer::ops {
 namespace {
 
 constexpr std::int32_t kStateDim    = detail::gated_delta_net::kStateDim;
-constexpr std::int32_t kMaximumRows = 6;
+constexpr std::int32_t kMaximumRows = 12;
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
@@ -106,8 +106,11 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t value_heads = v.ne[1];
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
-    const bool registered_heads    = qk_heads == 16 && (value_heads == 48 || value_heads == 32);
-    if (!registered_heads || width < 2 || width > 16 || rows <= 0 || rows > kMaximumRows) {
+    const bool registered_heads    = qk_heads == 16 && value_heads == 48;
+    const bool tree                = tree_schedule != nullptr && tree_schedule->data != nullptr;
+    // A chain record admits one column; a tree needs a root and at least one child.
+    const std::int32_t min_width = tree ? 2 : 1;
+    if (!registered_heads || width < min_width || width > 16 || rows <= 0 || rows > kMaximumRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
     if (states.ne[3] <= 0) {
@@ -133,7 +136,6 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     require_tensor(out, DType::BF16, {kStateDim, value_heads, width, rows}, 2, kOp, "out");
     require_scale(scale, kOp);
 
-    const bool tree = tree_schedule != nullptr && tree_schedule->data != nullptr;
     if (tree) {
         require_tensor(*tree_schedule, DType::I32, {kGdnTreeScheduleWords, rows}, 4, kOp,
                        "tree schedule");
@@ -163,18 +165,20 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
 }
 
 bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
-    const bool geometry_48 = spec.layers == 48 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-                             spec.conv_channels == 10240;
-    const bool geometry_30 = spec.layers == 30 && spec.qk_heads == 16 && spec.value_heads == 32 &&
-                             spec.conv_channels == 8192;
-    return geometry_48 || geometry_30;
+    return (spec.layers == 48 || spec.layers == 36) && spec.qk_heads == 16 &&
+           spec.value_heads == 48 && spec.conv_channels == 10240;
 }
 
-void validate_fold_records(const GdnReplayRecords& records) {
+// Whether the conv record plane is an operand. Only a Recurrence fold leaves it unread.
+enum class ConvRecords : std::uint8_t { Required, Unused };
+
+// gdn_replay_fold admits width-one chain records; the accepted-history profile keeps T=2..16.
+void validate_fold_records(const GdnReplayRecords& records, std::int32_t min_width,
+                           ConvRecords conv = ConvRecords::Required) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
-        spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 16 ||
+        spec.record_capacity > kMaximumRows || spec.width < min_width || spec.width > 16 ||
         spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
@@ -182,18 +186,20 @@ void validate_fold_records(const GdnReplayRecords& records) {
         throw std::overflow_error(std::string(kOp) + ": record outer extent overflows");
     }
     const std::int32_t outer = spec.layers * spec.record_capacity;
-    require_tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256, kOp,
-                   "conv records");
     require_tensor(records.key, DType::BF16, {kStateDim, spec.qk_heads, spec.width, outer}, 256,
                    kOp, "key records");
     require_tensor(records.value, DType::BF16, {kStateDim, spec.value_heads, spec.width, outer},
                    256, kOp, "value records");
     require_tensor(records.gate, DType::FP32, {2, spec.value_heads, spec.width, outer}, 256, kOp,
                    "gate records");
-
-    const std::array<MemoryRange, 4> record_ranges{
-        tensor_range(records.conv, kOp), tensor_range(records.key, kOp),
-        tensor_range(records.value, kOp), tensor_range(records.gate, kOp)};
+    std::vector<MemoryRange> record_ranges{tensor_range(records.key, kOp),
+                                           tensor_range(records.value, kOp),
+                                           tensor_range(records.gate, kOp)};
+    if (conv == ConvRecords::Required) {
+        require_tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256, kOp,
+                       "conv records");
+        record_ranges.push_back(tensor_range(records.conv, kOp));
+    }
     require_pairwise_disjoint(record_ranges, "gdn_replay_fold: record planes overlap");
 }
 
@@ -249,12 +255,15 @@ void validate_fold_states(const GdnReplayRecords& records,
 }
 
 void require_records_disjoint_from_states(const GdnReplayRecords& records,
-                                          LinearAttentionStateAllLayersView states) {
-    const std::array<MemoryRange, 4> record_ranges{
-        tensor_range(records.conv, "gdn_replay_fold conv records"),
+                                          LinearAttentionStateAllLayersView states,
+                                          ConvRecords conv_records = ConvRecords::Required) {
+    std::vector<MemoryRange> record_ranges{
         tensor_range(records.key, "gdn_replay_fold key records"),
         tensor_range(records.value, "gdn_replay_fold value records"),
         tensor_range(records.gate, "gdn_replay_fold gate records")};
+    if (conv_records == ConvRecords::Required) {
+        record_ranges.push_back(tensor_range(records.conv, "gdn_replay_fold conv records"));
+    }
     for (const MemoryRange record : record_ranges) {
         for (std::int32_t layer = 0; layer < records.spec.layers; ++layer) {
             const MemoryRange conv = layer_range(states.conv_layer0, states.conv_layer_stride_bytes,
@@ -314,13 +323,15 @@ void validate_history_layer(const GdnHistoryLayer& history, std::int32_t rows, s
     constexpr const char* op = "gated_delta_net_history_record";
     const auto slots         = history.counts.ne[0];
     const auto ceiling       = history.provisional_key.ne[2];
-    if (slots < 1 || slots > 6 || width > ceiling || ceiling > 16) {
+    if (slots < 1 || slots > kMaximumRows || width > ceiling || ceiling > 16) {
         throw std::invalid_argument("GDN history layer extent is invalid");
     }
-    require_tensor(history.key, DType::FP32, {128, 16, 4, slots}, 16, op, "retained keys");
-    require_tensor(history.innovation, DType::FP32, {128, 48, 4, slots}, 16, op,
+    const auto capacity = history.key.ne[2];
+    if (capacity <= 0) { throw std::invalid_argument("GDN history capacity is invalid"); }
+    require_tensor(history.key, DType::FP32, {128, 16, capacity, slots}, 16, op, "retained keys");
+    require_tensor(history.innovation, DType::FP32, {128, 48, capacity, slots}, 16, op,
                    "retained innovations");
-    require_tensor(history.alpha, DType::FP32, {48, 4, slots}, 16, op, "retained decay");
+    require_tensor(history.alpha, DType::FP32, {48, capacity, slots}, 16, op, "retained decay");
     require_tensor(history.counts, DType::I32, {slots}, 4, op, "retained lengths");
     require_tensor(history.provisional_key, DType::FP32, {128, 16, ceiling, rows}, 16, op,
                    "provisional keys");
@@ -334,7 +345,7 @@ void validate_history(const GdnHistory& history, const GdnReplayRecords& records
                       LinearAttentionStateAllLayersView states) {
     constexpr const char* op = "gdn_history_commit";
     const auto& spec         = history.spec;
-    if (spec.layers != 48 || spec.slots < 1 || spec.slots > 6 || spec.capacity != 4 ||
+    if (spec.layers != 48 || spec.slots < 1 || spec.slots > kMaximumRows || spec.capacity <= 0 ||
         spec.qk_heads != 16 || spec.value_heads != 48 || spec.key_dim != 128 ||
         spec.value_dim != 128 || spec.width != records.spec.width ||
         spec.slots != records.spec.record_capacity || states.spec.layers != 48 ||
@@ -342,10 +353,12 @@ void validate_history(const GdnHistory& history, const GdnReplayRecords& records
         throw std::invalid_argument("GDN accepted-history profile is unsupported");
     }
     const int outer = 48 * spec.slots;
-    require_tensor(history.key, DType::FP32, {128, 16, 4, outer}, 256, op, "retained keys");
-    require_tensor(history.innovation, DType::FP32, {128, 48, 4, outer}, 256, op,
+    require_tensor(history.key, DType::FP32, {128, 16, spec.capacity, outer}, 256, op,
+                   "retained keys");
+    require_tensor(history.innovation, DType::FP32, {128, 48, spec.capacity, outer}, 256, op,
                    "retained innovations");
-    require_tensor(history.alpha, DType::FP32, {48, 4, outer}, 256, op, "retained decay");
+    require_tensor(history.alpha, DType::FP32, {48, spec.capacity, outer}, 256, op,
+                   "retained decay");
     require_tensor(history.counts, DType::I32, {spec.slots}, 256, op, "retained lengths");
     require_tensor(history.provisional_key, DType::FP32, {128, 16, spec.width, outer}, 256, op,
                    "provisional keys");
@@ -423,14 +436,68 @@ void gated_delta_net_tree_schedule(const Tensor& parent_index, const Tensor& val
 }
 
 void gdn_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
-                     std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) {
-    validate_fold_records(records);
+                     std::span<const GdnReplayFoldRow> rows, cudaStream_t stream,
+                     GdnReplayFoldPart part) {
+    if (part != GdnReplayFoldPart::Complete && part != GdnReplayFoldPart::Convolution &&
+        part != GdnReplayFoldPart::Recurrence) {
+        throw std::invalid_argument("gdn_replay_fold: unknown state part");
+    }
+    const ConvRecords conv =
+        part == GdnReplayFoldPart::Recurrence ? ConvRecords::Unused : ConvRecords::Required;
+    validate_fold_records(records, 1, conv);
     validate_fold_states(records, states);
-    require_records_disjoint_from_states(records, states);
+    require_records_disjoint_from_states(records, states, conv);
     const detail::gated_delta_net::GdnReplayFoldKernelRows packed =
         validate_fold_rows(records, states, rows);
-    detail::gated_delta_net::launch_replay_fold(records, states, packed,
-                                                static_cast<std::int32_t>(rows.size()), stream);
+    detail::gated_delta_net::launch_replay_fold(
+        records, states, packed, static_cast<std::int32_t>(rows.size()),
+        part != GdnReplayFoldPart::Recurrence, part != GdnReplayFoldPart::Convolution, stream);
+}
+
+void gated_delta_net_replay_record_pending(const Tensor& q, const Tensor& k, const Tensor& v,
+                                           const Tensor& g, const Tensor& beta, float scale,
+                                           Tensor& ssm_states, const Tensor& valid_columns,
+                                           const Tensor& initial_state_slots, Tensor& key_record,
+                                           Tensor& value_record, Tensor& gate_record, Tensor& out,
+                                           const GdnPendingFold& pending, cudaStream_t stream) {
+    constexpr const char* kOp = "gated_delta_net_replay_record_pending";
+    validate_replay_record(q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots,
+                           key_record, value_record, gate_record, out, nullptr);
+    const GdnReplayRecordSpec& spec = pending.records.spec;
+    if (!is_registered_fold_geometry(spec) || spec.key_dim != kStateDim ||
+        spec.value_dim != kStateDim || spec.value_heads != v.ne[1] || spec.qk_heads != q.ne[1] ||
+        pending.layer < 0 || pending.layer >= spec.layers) {
+        throw std::invalid_argument(std::string(kOp) + ": unsupported pending bank geometry");
+    }
+    validate_fold_records(pending.records, 1, ConvRecords::Unused);
+    const std::int32_t rows = q.ne[3];
+    require_tensor(pending.rows, DType::I32, {4, rows}, 16, kOp, "pending rows");
+    const std::array<const Tensor*, 12> operands{&q,
+                                                 &k,
+                                                 &v,
+                                                 &g,
+                                                 &beta,
+                                                 &ssm_states,
+                                                 &valid_columns,
+                                                 &initial_state_slots,
+                                                 &key_record,
+                                                 &value_record,
+                                                 &gate_record,
+                                                 &out};
+    const std::array<MemoryRange, 4> bank{
+        tensor_range(pending.records.key, kOp), tensor_range(pending.records.value, kOp),
+        tensor_range(pending.records.gate, kOp), tensor_range(pending.rows, kOp)};
+    for (const MemoryRange& range : bank) {
+        for (const Tensor* operand : operands) {
+            if (operand->data != nullptr && overlaps(range, tensor_range(*operand, kOp))) {
+                throw std::invalid_argument(std::string(kOp) +
+                                            ": the pending bank overlaps another operand");
+            }
+        }
+    }
+    detail::gated_delta_net::launch_recurrent_record_pending(
+        q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+        value_record, gate_record, out, pending.records, pending.layer, pending.rows, stream);
 }
 
 void gated_delta_net_history_record(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -442,7 +509,7 @@ void gated_delta_net_history_record(const Tensor& q, const Tensor& k, const Tens
                                     const Tensor* tree_schedule) {
     validate_replay_record(q, k, v, g, beta, scale, states, valid_columns, initial_slots,
                            key_record, value_record, gate_record, out, tree_schedule);
-    if (q.ne[1] != 16 || v.ne[1] != 48 || states.ne[3] < history.counts.ne[0]) {
+    if (q.ne[1] != 16 || v.ne[1] != 48 || q.ne[2] < 2 || states.ne[3] < history.counts.ne[0]) {
         throw std::invalid_argument("GDN history record requires the D128/Hq16/Hv48 profile");
     }
     validate_history_layer(history, q.ne[3], q.ne[2]);
@@ -489,7 +556,7 @@ void gated_delta_net_history_record(const Tensor& q, const Tensor& k, const Tens
 void gdn_history_commit(const GdnReplayRecords& records, const GdnHistory& history,
                         LinearAttentionStateAllLayersView states,
                         std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) {
-    validate_fold_records(records);
+    validate_fold_records(records, 2);
     validate_fold_states(records, states);
     require_records_disjoint_from_states(records, states);
     validate_history(history, records, states);
@@ -509,11 +576,11 @@ void gdn_history_materialize(const GdnReplayRecords& records, const GdnHistory& 
     if (slots.empty() || slots.size() > static_cast<std::size_t>(history.spec.slots)) {
         throw std::invalid_argument("GDN history materialization slot count is invalid");
     }
-    validate_fold_records(records);
+    validate_fold_records(records, 2);
     validate_fold_states(records, states);
     require_records_disjoint_from_states(records, states);
     validate_history(history, records, states);
-    std::array<GdnReplayFoldRow, 6> rows{};
+    std::array<GdnReplayFoldRow, kMaximumRows> rows{};
     for (std::size_t index = 0; index < slots.size(); ++index) {
         if (slots[index] < 0 || slots[index] >= history.spec.slots) {
             throw std::invalid_argument("GDN history materialization slot is invalid");
@@ -538,8 +605,9 @@ void gdn_history_reset_slot(const GdnHistory& history, std::int32_t slot, cudaSt
 }
 
 void gdn_history_reset_all(const GdnHistory& history, cudaStream_t stream) {
-    if (history.spec.slots < 1 || history.spec.slots > 6 || history.counts.dtype != DType::I32 ||
-        history.counts.ne[0] != history.spec.slots || history.counts.data == nullptr) {
+    if (history.spec.slots < 1 || history.spec.slots > kMaximumRows ||
+        history.counts.dtype != DType::I32 || history.counts.ne[0] != history.spec.slots ||
+        history.counts.data == nullptr) {
         throw std::invalid_argument("GDN history reset extent is invalid");
     }
     CUDA_CHECK(cudaMemsetAsync(history.counts.data, 0, history.counts.bytes(), stream));

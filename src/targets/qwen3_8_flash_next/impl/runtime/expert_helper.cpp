@@ -1,0 +1,1146 @@
+#include "runtime/expert_helper.h"
+
+#include "config.h"
+#include "core/arena.h"
+#include "core/device.h"
+#include "load/binder.h"
+#include "ninfer/ops/moe_helper_contract.h"
+#include "ninfer/ops/moe_route.h"
+#include "runtime/expert_helper_device.h"
+#include "runtime/expert_helper_profile.h"
+#include "runtime/expert_helper_upload.h"
+#include "runtime/expert_residency.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <initializer_list>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace ninfer::targets::qwen3_8_flash_next {
+namespace {
+std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// The reserve for the helper's non-record device memory is the use measured after graph setup,
+// kernel warm-up and the mapped prefill-response warm-up (Impl::measured_use_bytes), plus the
+// upload checksums of the largest possible bank, plus 32 MiB of headroom for allocator rounding
+// and what no startup step exercises. The upload source (the record pass's read slots, registered
+// in place() before the measurement) and the mirror staging are pinned host memory.
+// The first service rounds report any further device use (Impl::report_service_memory).
+constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
+constexpr std::size_t kHelperUploadDeviceBytes =
+    ExpertHelperUploader::device_bytes(static_cast<std::size_t>(kLayers) * 512);
+// The bank is one allocation of at most the device's total VRAM less this many bytes. On the R9700
+// (34,208,743,424 bytes, ROCm 7.1) one hipMalloc above about total - 700 MB fails although that
+// much is free: the largest that succeeded varied between runs from 33.48 to 33.52 GB, and 33.55 GB
+// failed with 340 MB more free. A fixed bound keeps the placement a function of the device and the
+// reserve alone, so a restart reproduces it.
+constexpr std::size_t kBankUnallocatableBytes = std::size_t{768} << 20;
+// One probe registration of host memory; the RAM pool's registration is charged per started unit
+// of this size, plus one unit per pinned chunk for each registration's fixed cost.
+constexpr std::size_t kRegistrationProbeBytes = std::size_t{256} << 20;
+
+std::size_t units(std::size_t bytes, std::size_t unit) { return (bytes + unit - 1) / unit; }
+
+// Each mirror readback has its own deadline, as long as the mailbox's decode-round deadline
+// (ExpertMailbox::begin). Discarding a reservation does not change that deadline.
+constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
+// Sleep between completion queries of a waiting readback.
+constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
+
+// I32 entries of a pipelined half's per-row inputs (lanes, valid columns, PLE snapshot slots).
+constexpr std::size_t kHalfRowEntries = kMaxLanes;
+
+// One ring's ExpertRoundPanels for `capacity` packet columns, in allocation order; `split` adds
+// the pipelined halves' write scales and round inputs. Only the primary ring owns a local
+// partial, large enough for the whole round. Each allocation is 256-byte aligned.
+template <class Allocate>
+ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, ExpertDecodeRing ring, bool split,
+                                        Allocate&& allocate) {
+    const std::size_t c = capacity;
+    ExpertRoundPanels panels{};
+    panels.routed_local =
+        static_cast<std::uint32_t*>(allocate(ops::kMoeExpertMaskWords * sizeof(std::uint32_t)));
+    if (ring == ExpertDecodeRing::Primary) {
+        panels.local_partial = static_cast<float*>(allocate(c * kExpertPartialBytes));
+    }
+    panels.remote_partial =
+        static_cast<ExpertDecodeResult*>(allocate(c * kExpertDecodeResultBytes));
+    panels.compact_x       = static_cast<std::uint16_t*>(allocate(c * kExpertActivationBytes));
+    panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * (kExpertMetadataBytes / 2)));
+    panels.compact_weights = static_cast<float*>(allocate(c * (kExpertMetadataBytes / 2)));
+    panels.compact_map     = static_cast<std::int32_t*>(allocate(c * sizeof(std::int32_t)));
+    panels.compact_count   = static_cast<std::uint32_t*>(allocate(sizeof(std::uint32_t)));
+    if (split) {
+        constexpr auto kI32       = sizeof(std::int32_t);
+        panels.write_scale        = static_cast<float*>(allocate(c * 4 * sizeof(float)));
+        panels.lanes              = static_cast<std::int32_t*>(allocate(kHalfRowEntries * kI32));
+        panels.valid_columns      = static_cast<std::int32_t*>(allocate(kHalfRowEntries * kI32));
+        panels.ple_snapshot_slots = static_cast<std::int32_t*>(allocate(kHalfRowEntries * kI32));
+        panels.slots              = static_cast<std::int32_t*>(allocate(c * kI32));
+        panels.qsa_positions      = static_cast<std::int32_t*>(allocate(3 * c * kI32));
+        panels.rope_positions     = static_cast<std::int32_t*>(allocate(3 * c * kI32));
+    }
+    return panels;
+}
+
+std::size_t round_panel_bytes(std::uint32_t capacity, ExpertDecodeRing ring, bool split) {
+    std::size_t bytes = 0;
+    static_cast<void>(
+        allocate_round_panels(capacity, ring, split, [&bytes](std::size_t n) -> void* {
+            bytes += aligned(n);
+            return nullptr;
+        }));
+    return bytes;
+}
+
+std::uint32_t checked_prefill_tokens(std::uint32_t tokens) {
+    if (tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) ||
+        tokens > kHelperPrefillMaxTokens) {
+        throw std::invalid_argument("expert helper prefill tokens must be in [49,4096]");
+    }
+    return tokens;
+}
+
+std::vector<ops::MoeExpertCodec> codec_map(const ExpertRecordSource& records) {
+    if (records.layers() != 48) {
+        throw std::invalid_argument("expert helper needs all 48 expert layers");
+    }
+    return {records.codecs().begin(), records.codecs().end()};
+}
+} // namespace
+
+struct ExpertHelper::Impl {
+    HipDevice device;
+    HipDeviceInfo initial;
+    HipStream stream, prefill_response_stream;
+    void* const cuda_queue;
+    HelperPipeline pipeline;
+    // Columns of the split ring's packets; 0 when no round shape is pipelined.
+    std::uint32_t split_tokens;
+    ExpertHelperPlacement placement;
+    ExpertSlotPlan primary;
+    std::optional<HipBuffer> records, table, scales;
+    const std::int32_t lanes, round_width;
+    DeviceArena cuda_storage;
+    // Reverse destruction: graphs, mailbox registration/backing, then device banks/panels.
+    ExpertMailbox mailbox;
+    ExpertHelperCudaView cuda{};
+    ExpertHelperMemory memory;
+    // Startup measurement: the free VRAM of the latest sample, and the measured and requested
+    // device bytes before the record bank.
+    std::size_t sampled_free_bytes = initial.free_bytes;
+    std::size_t prepared_bytes = 0, prepared_requested_bytes = 0;
+    ExpertResidencyMode residency;
+    // The largest bank: total VRAM less kBankUnallocatableBytes.
+    std::size_t bank_limit_bytes = 0;
+    // Helper VRAM one kRegistrationProbeBytes registration took (adaptive residency), the
+    // registration reserve the placement implies, and what register_host has taken so far.
+    std::size_t registration_unit_bytes    = 0;
+    std::size_t registration_reserve_bytes = 0, registered_bytes = 0;
+    // Free VRAM once the upload released its checksums, and the widest decode packet and
+    // whether a prefill round completed since then, for report_service_memory.
+    std::size_t serving_free_bytes       = 0;
+    std::uint32_t reported_decode_tokens = 0;
+    bool reported_prefill                = false;
+    // Columns of the active decode round and of its first half (0: unsplit); round_tokens is 0 for
+    // a prefill round.
+    std::uint32_t round_tokens = 0, round_first_tokens = 0;
+    // The mailbox sequence of the last decode round, which its request words carry.
+    std::uint64_t round_sequence = 0;
+    // The R9700 wall-clock rate, ticks per microsecond.
+    double wall_clock_ticks_per_us = 0.0;
+    std::unique_ptr<ExpertHelperExecution> execution;
+    // Requests the active prefill round declared; its watchdog completes on the last of them.
+    std::uint32_t prefill_requests = 0;
+
+    // Position of each helper-owned record in the bank: its ordinal in layer-major order and its
+    // byte offset; ordinal -1 for every record the helper does not own. Records arrive from the
+    // loader in file order, so the bank layout is fixed here, before any record is read.
+    struct BankSlot {
+        std::int64_t ordinal = -1;
+        std::size_t offset   = 0;
+    };
+
+    // Host staging for one mirror readback at a time. A draining readback has no CUDA
+    // reservation but still owns the staging, the event and its original deadline. The copy
+    // stream is destroyed before the registration and the buffer; ExpertResidency is destroyed
+    // before the helper and drains the CUDA consumer of the bytes.
+    struct MirrorStaging {
+        enum class State : std::uint8_t { Idle, Pending, Draining };
+        PinnedHostBuffer bytes{ops::kMoeF3RecordBytes};
+        HipHostRegistration registration{bytes.data(), bytes.size()};
+        HipEvent done;
+        HipStream copy_stream;
+        std::chrono::steady_clock::time_point deadline{};
+        State state = State::Idle;
+    };
+
+    // An adaptive-residency bank copy queued on the staging's copy stream.
+    struct BulkCopy {
+        ExpertHelper::BankCopyId id{};
+        BankCopy direction{};
+        HipEvent done;
+        std::chrono::steady_clock::time_point deadline{};
+        // Qualification (inject_bulk_copy_fault Expiry): the deadline was moved to the injection
+        // time, so expiry does not mean the copy ran for kMirrorReadbackDeadline.
+        bool deadline_injected = false;
+        bool finished          = false;
+    };
+
+    std::vector<BankSlot> bank_slots;
+    std::unique_ptr<ExpertHelperUploader> uploader;
+    std::unique_ptr<MirrorStaging> mirror_staging;
+    // Queued bank copies in queue order; destroyed before mirror_staging and its stream.
+    std::deque<std::unique_ptr<BulkCopy>> bulk_copies;
+    std::uint64_t next_bulk_id = 1;
+    bool records_uploaded      = false;
+    // A mirror readback or bank copy failed or passed its deadline: the helper is poisoned for
+    // good.
+    bool mirror_failed = false;
+    // Qualification (inject_bulk_copy_fault): the next completion query of a copy fails.
+    bool injected_copy_failure = false;
+
+    // The bank's byte offset of a record-sized span at bank_address; std::logic_error unless the
+    // span is 256-byte aligned and lies within the bank.
+    [[nodiscard]] std::size_t bank_offset(std::uint64_t bank_address, std::size_t bytes) const {
+        const auto& bank = records.value();
+        const auto base  = reinterpret_cast<std::uintptr_t>(bank.data());
+        if (bank_address < base || bank_address % ops::kMoeRecordAlignment != 0 ||
+            bank_address - base > bank.size() || bytes > bank.size() - (bank_address - base)) {
+            throw std::logic_error("expert helper bank address outside the bank");
+        }
+        return static_cast<std::size_t>(bank_address - base);
+    }
+
+    // Polls one bank copy as mirror_readback_finished polls a readback.
+    [[nodiscard]] bool bulk_copy_finished(BulkCopy& copy) {
+        if (copy.finished) { return true; }
+        if (injected_copy_failure) {
+            mirror_failed = true;
+            throw HipError("expert helper bank copy failed (injected)");
+        }
+        try {
+            copy.finished = copy.done.ready();
+        } catch (...) {
+            mirror_failed = true;
+            throw;
+        }
+        if (!copy.finished && std::chrono::steady_clock::now() >= copy.deadline) {
+            mirror_failed = true;
+            throw HipError(copy.deadline_injected
+                               ? std::string("expert helper bank copy passed its injected deadline")
+                               : "expert helper bank copy exceeded its " +
+                                     std::to_string(kMirrorReadbackDeadline.count()) +
+                                     " s deadline");
+        }
+        return copy.finished;
+    }
+
+    [[nodiscard]] BulkCopy& bulk_copy(ExpertHelper::BankCopyId id) {
+        for (const auto& copy : bulk_copies) {
+            if (copy->id == id) { return *copy; }
+        }
+        throw std::logic_error("expert helper bank copy " +
+                               std::to_string(static_cast<std::uint64_t>(id)) + " is not queued");
+    }
+
+    void retire_bulk_copy(ExpertHelper::BankCopyId id) {
+        std::erase_if(bulk_copies, [id](const auto& copy) { return copy->id == id; });
+    }
+
+    // Poll the event before checking time: prefill may have delayed the poll, not the copy.
+    // A failed query or a still-pending copy at expiry poisons the helper.
+    [[nodiscard]] bool mirror_readback_finished() {
+        MirrorStaging& staging = *mirror_staging;
+        if (staging.state == MirrorStaging::State::Idle) { return true; }
+        bool finished = false;
+        try {
+            finished = staging.done.ready();
+        } catch (...) {
+            mirror_failed = true;
+            throw;
+        }
+        if (finished) {
+            staging.state = MirrorStaging::State::Idle;
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= staging.deadline) {
+            mirror_failed = true;
+            throw HipError("expert helper mirror readback exceeded its " +
+                           std::to_string(kMirrorReadbackDeadline.count()) + " s deadline");
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool finish_mirror_readback(MirrorReadback mode) {
+        if (mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
+        while (!mirror_readback_finished()) {
+            if (mode == MirrorReadback::Poll) { return false; }
+            std::this_thread::sleep_for(kMirrorReadbackPoll);
+        }
+        return true;
+    }
+
+    // Teardown: whether no readback can still write the staging or read the bank, waiting at
+    // most until the pending one's deadline. Never throws.
+    [[nodiscard]] bool mirror_staging_settled() noexcept {
+        if (!mirror_staging) { return true; }
+        try {
+            return finish_mirror_readback(MirrorReadback::Wait) && bulk_copies_settled();
+        } catch (...) { return false; }
+    }
+
+    // Waits for every queued bank copy until its deadline; false when one failed or expired.
+    [[nodiscard]] bool bulk_copies_settled() noexcept {
+        try {
+            for (const auto& copy : bulk_copies) {
+                while (!bulk_copy_finished(*copy)) {
+                    std::this_thread::sleep_for(kMirrorReadbackPoll);
+                }
+            }
+            return true;
+        } catch (...) { return false; }
+    }
+
+    void require_records() const {
+        if (!records_uploaded) {
+            throw std::logic_error("expert helper round before its records were uploaded");
+        }
+    }
+
+    Impl(const LoadedModel& model, std::string_view pci, std::int32_t lane_count,
+         std::int32_t width, std::uint32_t prefill_tokens, HelperPipeline round_pipeline,
+         const ExpertSideTable& sides, ExpertResidencyMode residency_mode, void* cuda_stream)
+        : device(pci), initial(device.info()), cuda_queue(cuda_stream), pipeline(round_pipeline),
+          split_tokens(ExpertHelper::split_capacity(round_pipeline, lane_count, width)),
+          lanes(lane_count), round_width(width),
+          cuda_storage(ExpertHelper::cuda_device_bytes(
+              ExpertHelper::round_capacity(lanes, round_width), split_tokens,
+              checked_prefill_tokens(prefill_tokens))),
+          mailbox(ExpertHelper::round_capacity(lanes, round_width), split_tokens, prefill_tokens),
+          residency(residency_mode) {
+        if (initial.wall_clock_khz <= 0) {
+            throw HipError("expert helper " + initial.pci + " has no constant wall clock");
+        }
+        wall_clock_ticks_per_us = static_cast<double>(initial.wall_clock_khz) * 1e-3;
+        const auto max_t        = ExpertHelper::round_capacity(lanes, round_width);
+        const auto allocate     = [this](std::size_t bytes) {
+            return cuda_storage.alloc_bytes(bytes).data;
+        };
+        const bool split = split_tokens != 0;
+        cuda.rounds[0]   = allocate_round_panels(max_t, ExpertDecodeRing::Primary, split, allocate);
+        cuda.rounds[0].mailbox = mailbox.cuda_view(ExpertDecodeRing::Primary);
+        if (split) {
+            cuda.rounds[1] =
+                allocate_round_panels(split_tokens, ExpertDecodeRing::Split, true, allocate);
+            cuda.rounds[1].mailbox = mailbox.cuda_view(ExpertDecodeRing::Split);
+            cuda.round_ids =
+                static_cast<std::int32_t*>(allocate(max_t * (kExpertMetadataBytes / 2)));
+            cuda.round_weights = static_cast<float*>(allocate(max_t * (kExpertMetadataBytes / 2)));
+            cuda.round_shared_scale = static_cast<float*>(allocate(max_t * sizeof(float)));
+        }
+        const auto side_words = sides.words();
+        cuda.mirror_sides     = static_cast<const std::int32_t*>(
+            cuda_storage.alloc_bytes(side_words.size_bytes()).data);
+        cuda.prefill_tokens = prefill_tokens;
+        cuda.prefill_codes  = static_cast<std::uint8_t*>(
+            cuda_storage.alloc_bytes(prefill_tokens * (kExpertActivationBytes / 2)).data);
+        cuda.prefill_scales = static_cast<float*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillScaleBytes).data);
+        cuda.prefill_ids = static_cast<std::int32_t*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillPlaneBytes).data);
+        cuda.prefill_weights = static_cast<float*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillPlaneBytes).data);
+        cuda.prefill_remote = static_cast<std::uint16_t*>(
+            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillResultBytes).data);
+        for (std::uint32_t entry = 0; entry < kExpertPrefillRing; ++entry) {
+            cuda.prefill_partial[entry] = static_cast<float*>(
+                cuda_storage.alloc_bytes(prefill_tokens * kExpertPartialBytes).data);
+            cuda.prefill_write_scale[entry] = static_cast<float*>(
+                cuda_storage.alloc_bytes(std::size_t{prefill_tokens} * 4 * sizeof(float)).data);
+        }
+        CUDA_CHECK(cudaMemsetAsync(cuda_storage.base(), 0, cuda_storage.capacity(),
+                                   static_cast<cudaStream_t>(cuda_stream)));
+        CUDA_CHECK(cudaMemcpyAsync(const_cast<std::int32_t*>(cuda.mirror_sides), side_words.data(),
+                                   side_words.size_bytes(), cudaMemcpyHostToDevice,
+                                   static_cast<cudaStream_t>(cuda_stream)));
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream)));
+        // The classes the round policy runs: for each row count up to `lanes` and width up to
+        // `round_width`, the Halves class when the round is pipelined and the Whole class
+        // otherwise. (The Whole class of a pipelined shape is reached only by an explicit unsplit
+        // schedule.)
+        std::int32_t helper_classes = 0, reachable = 0;
+        for (std::int32_t rows = 1; rows <= lanes; ++rows) {
+            for (std::int32_t columns = 1; columns <= round_width; ++columns) {
+                const HelperRoundSplit shape = helper_round_pipelined(pipeline, rows, columns)
+                                                   ? HelperRoundSplit::Halves
+                                                   : HelperRoundSplit::Whole;
+                ++reachable;
+                if (sides.side(rows, columns, shape) != ops::MoeMirrorSide::Primary) {
+                    ++helper_classes;
+                }
+            }
+        }
+        if (helper_classes > 0) {
+            std::fprintf(stderr,
+                         "expert-side: mirrored routes run on helper0 in %d of %d round classes\n",
+                         helper_classes, reachable);
+        }
+        qualify_expert_mailbox(mailbox, cuda_queue, stream);
+
+        // Graphs capture the stable address and scale tables, not their contents. They cannot
+        // execute until the bank's records and metadata are uploaded.
+        constexpr std::size_t entries = kLayers * 512;
+        table.emplace(entries * sizeof(std::uint64_t));
+        scales.emplace(entries * 3 * sizeof(float));
+        std::array<ExpertHelperBank, kLayers> banks{};
+        for (std::size_t l = 0; l < banks.size(); ++l) {
+            banks[l] = {.records       = static_cast<const std::uint64_t*>(table->data()) + l * 512,
+                        .matrix_scales = static_cast<const float*>(scales->data()) + l * 512 * 3,
+                        .f3_books      = model.view().layers[l].experts.f3_books};
+        }
+        execution = std::make_unique<ExpertHelperExecution>(
+            mailbox.hip_view(ExpertDecodeRing::Primary),
+            split ? std::optional<ExpertMailboxView>(mailbox.hip_view(ExpertDecodeRing::Split))
+                  : std::nullopt,
+            mailbox.hip_prefill_view(), banks, lanes, round_width, pipeline, stream,
+            prefill_response_stream);
+        prepared_requested_bytes = execution->device_bytes() + table->size() + scales->size();
+        prepared_bytes           = measured_use_bytes(prepared_requested_bytes, "graph setup");
+        memory.reserve_bytes     = prepared_bytes + kHelperUploadDeviceBytes + kHelperHeadroomBytes;
+        if (residency == ExpertResidencyMode::Adaptive) { probe_registration(); }
+        bank_limit_bytes = initial.total_bytes > kBankUnallocatableBytes
+                               ? (initial.total_bytes - kBankUnallocatableBytes) / 256 * 256
+                               : 0;
+    }
+
+    // Measures the helper VRAM that registering kRegistrationProbeBytes of CUDA-pinned host
+    // memory, as the RAM pool's chunks are, takes (GPU page tables of the mapping), then releases
+    // it, so free VRAM returns to its sample.
+    void probe_registration() {
+        PinnedHostBuffer host(kRegistrationProbeBytes, 4096);
+        device.bind();
+        const auto before = device.info().free_bytes;
+        const auto after  = [&] {
+            const HipHostRegistration registration(host.data(), kRegistrationProbeBytes);
+            return device.info().free_bytes;
+        }();
+        registration_unit_bytes = before > after ? before - after : 0;
+    }
+
+    // Helper VRAM the registration of a RAM pool of `pool_bytes` takes: per started probe unit,
+    // plus one unit per chunk for each registration's fixed cost. The store packs records into
+    // chunks of at most kExpertHostChunkBytes, so it has at most one chunk per started span of
+    // that size less the largest record; the slack is one more chunk.
+    [[nodiscard]] std::size_t registration_bytes(std::size_t pool_bytes) const {
+        const std::size_t chunks =
+            units(pool_bytes,
+                  kExpertHostChunkBytes - static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes)) +
+            1;
+        return (units(pool_bytes + kExpertRamSlackBytes, kRegistrationProbeBytes) + chunks) *
+               registration_unit_bytes;
+    }
+
+    // The placement for `fixed` and the registration reserve it implies: a fixed point, since a
+    // smaller bank leaves a larger tail to register. The reserve only grows, by a fraction of
+    // the bank it takes, so the iteration ends quickly.
+    [[nodiscard]] std::pair<ExpertHelperPlacement, std::size_t>
+    plan_with_registration(const LoadedModel& model, const ExpertSlotPlan& fixed,
+                           std::size_t primary_flex_slots) const {
+        const auto codecs        = codec_map(model.expert_records());
+        std::size_t registration = 0;
+        for (int iteration = 0; iteration < 32; ++iteration) {
+            if (initial.free_bytes < registration + memory.reserve_bytes) { break; }
+            const std::size_t free = std::min(initial.free_bytes - registration,
+                                              bank_limit_bytes + memory.reserve_bytes);
+            ExpertHelperPlacement candidate =
+                plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed.slots, free,
+                                   memory.reserve_bytes, primary_flex_slots);
+            if (residency != ExpertResidencyMode::Adaptive) { return {std::move(candidate), 0}; }
+            const std::size_t needed =
+                registration_bytes(candidate.tail_bytes[0] + candidate.tail_bytes[1]);
+            if (needed <= registration) { return {std::move(candidate), registration}; }
+            registration = needed;
+        }
+        throw HipError("expert helper " + initial.pci +
+                       " cannot reserve the RAM pool's "
+                       "registration beside its bank");
+    }
+
+    // Device memory this helper has taken since construction began: the drop in HIP free VRAM.
+    // Only this process's allocations can lower free VRAM deterministically, so the measurement
+    // is refused, with a HipError, when free VRAM grew since the previous sample or the drop is
+    // below `requested_bytes`, the requested size of the helper's own live device buffers: both
+    // prove that another process released device memory and that the drop understates this
+    // helper's use. Another process's allocations can only overstate it, which keeps the reserve
+    // conservative. Every startup sample follows its predecessor's allocations, and no device
+    // memory sampled before is released between samples.
+    [[nodiscard]] std::size_t measured_use_bytes(std::size_t requested_bytes,
+                                                 std::string_view stage) {
+        const auto free = device.info().free_bytes;
+        if (free > sampled_free_bytes || initial.free_bytes - free < requested_bytes) {
+            throw HipError("expert helper " + initial.pci + " free VRAM changed outside this " +
+                           "process during " + std::string(stage) + " (free " +
+                           std::to_string(sampled_free_bytes) + " -> " + std::to_string(free) +
+                           " bytes, " + std::to_string(requested_bytes) +
+                           " bytes requested); restart with the helper device otherwise idle");
+        }
+        sampled_free_bytes = free;
+        return initial.free_bytes - free;
+    }
+
+    // At the first completed prefill round and at each decode round wider than every earlier
+    // one, logs free VRAM and the device memory taken since the upload finished. Startup
+    // warm-up executed every kernel of those rounds at its widest grid, so the expected growth
+    // is zero; a nonzero value names runtime allocations the reserve did not measure, and one
+    // beyond the headroom shows the reserve was undersized. Other processes on the device also
+    // move this figure, so it is a diagnostic, not a licensing check.
+    void report_service_memory() {
+        const bool prefill = round_tokens == 0;
+        if (prefill ? reported_prefill : round_tokens <= reported_decode_tokens) { return; }
+        if (prefill) {
+            reported_prefill = true;
+        } else {
+            reported_decode_tokens = round_tokens;
+        }
+        const auto free = device.info().free_bytes;
+        const auto growth =
+            static_cast<long long>(serving_free_bytes) - static_cast<long long>(free);
+        std::fprintf(stderr,
+                     "expert-helper service-vram round=%s tokens=%u free=%zu "
+                     "growth-since-upload=%lld headroom=%zu%s\n",
+                     prefill ? "prefill" : "decode", round_tokens, free, growth,
+                     kHelperHeadroomBytes,
+                     growth > static_cast<long long>(kHelperHeadroomBytes)
+                         ? " (exceeds the reserve headroom)"
+                         : "");
+    }
+
+    [[nodiscard]] ExpertHelperPlacement plan(const LoadedModel& model, const ExpertSlotPlan& fixed,
+                                             std::size_t primary_flex_slots) const {
+        return plan_with_registration(model, fixed, primary_flex_slots).first;
+    }
+
+    void place(const LoadedModel& model, const ExpertSlotPlan& fixed,
+               std::size_t primary_flex_slots, std::span<std::byte> upload_source,
+               std::size_t upload_fences) {
+        if (records) { throw std::logic_error("expert helper placement is already set"); }
+        const auto max_t          = ExpertHelper::round_capacity(lanes, round_width);
+        const auto prefill_tokens = cuda.prefill_tokens;
+        const auto codecs         = codec_map(model.expert_records());
+        std::tie(placement, registration_reserve_bytes) =
+            plan_with_registration(model, fixed, primary_flex_slots);
+        primary                      = fixed;
+        const std::size_t bank_bytes = placement.helper_bytes[0] + placement.helper_bytes[1];
+        try {
+            records.emplace(bank_bytes);
+        } catch (const HipError& error) {
+            throw HipError(
+                "expert helper " + initial.pci + ": the bank of " + std::to_string(bank_bytes) +
+                " bytes (at most total VRAM less " + std::to_string(kBankUnallocatableBytes) +
+                " bytes) did not fit; another process may hold helper memory: " + error.what());
+        }
+        HipBuffer& bank               = records.value();
+        const HipBuffer& table_buffer = table.value();
+        const HipBuffer& scale_buffer = scales.value();
+
+        std::vector<std::uint64_t> addresses(codecs.size(), 0);
+        bank_slots.resize(addresses.size());
+        std::size_t offset = 0;
+        std::int64_t owned = 0;
+        const auto base    = reinterpret_cast<std::uintptr_t>(bank.data());
+        if (base % 256 != 0) {
+            throw HipError("expert helper record allocation is not 256-byte aligned");
+        }
+        for (std::size_t i = 0; i < addresses.size(); ++i) {
+            if (!placement.helper_owns(i)) { continue; }
+            bank_slots[i] = {owned++, offset};
+            addresses[i]  = (base + offset) | static_cast<std::uint64_t>(codecs[i]);
+            offset += static_cast<std::size_t>(ops::moe_expert_record_bytes(codecs[i]));
+        }
+        if (offset != bank.size() || static_cast<std::size_t>(owned) !=
+                                         static_cast<std::size_t>(placement.helper_counts[0]) +
+                                             static_cast<std::size_t>(placement.helper_counts[1])) {
+            throw HipError("expert helper record inventory mismatch");
+        }
+        uploader = std::make_unique<ExpertHelperUploader>(
+            bank, stream, static_cast<std::size_t>(owned), upload_source, upload_fences);
+        std::vector<float> matrix_scales(48 * 512 * 3);
+        for (std::size_t l = 0; l < kLayers; ++l) {
+            const auto& source = model.view().layers[l].experts;
+            CUDA_CHECK(cudaMemcpy(matrix_scales.data() + l * 512 * 3, source.matrix_scales.data,
+                                  512 * 3 * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        // Metadata is small, exact and kept alive through stream completion, including unwinds.
+        std::vector<std::uint64_t> check_table(addresses.size());
+        std::vector<float> check_scales(matrix_scales.size());
+        try {
+            hip_copy_to_device(table_buffer.data(), addresses.data(), table_buffer.size(), stream);
+            hip_copy_to_device(scale_buffer.data(), matrix_scales.data(), scale_buffer.size(),
+                               stream);
+            hip_copy_to_host(check_table.data(), table_buffer.data(), table_buffer.size(), stream);
+            hip_copy_to_host(check_scales.data(), scale_buffer.data(), scale_buffer.size(), stream);
+            stream.synchronize();
+            if (check_table != addresses ||
+                std::memcmp(check_scales.data(), matrix_scales.data(), scale_buffer.size()) != 0) {
+                throw HipError("expert helper metadata upload mismatch");
+            }
+        } catch (...) {
+            try {
+                stream.synchronize();
+            } catch (...) { std::terminate(); }
+            throw;
+        }
+        if (residency == ExpertResidencyMode::Adaptive ||
+            (primary_flex_slots != 0 && placement.mirror_count != 0)) {
+            mirror_staging = std::make_unique<MirrorStaging>();
+            // One D2H on the readback's own stream, so the measurement below includes that
+            // queue's first-copy allocations. The bank is not uploaded yet and the staging is
+            // Idle, so the copied bytes are never read.
+            hip_copy_to_host(mirror_staging->bytes.data(), bank.data(),
+                             mirror_staging->bytes.size(), mirror_staging->copy_stream);
+            mirror_staging->copy_stream.synchronize();
+        }
+        const auto requested  = prepared_requested_bytes + bank.size() +
+                                ExpertHelperUploader::device_bytes(static_cast<std::size_t>(owned));
+        const auto used       = measured_use_bytes(requested, "placement");
+        const auto nonrecords = used - bank.size();
+        const auto allowed    = memory.reserve_bytes;
+        if (nonrecords > allowed) {
+            throw HipError("expert helper non-record allocations exceed reserve: " +
+                           std::to_string(nonrecords) + " bytes used, " + std::to_string(allowed) +
+                           " bytes allowed");
+        }
+        memory = {.free_at_start_bytes    = initial.free_bytes,
+                  .reserve_bytes          = memory.reserve_bytes,
+                  .record_bytes           = bank.size(),
+                  .nonrecord_device_bytes = nonrecords,
+                  .prefill_device_bytes   = execution->prefill_device_bytes(),
+                  .cuda_device_bytes      = cuda_storage.capacity(),
+                  .mailbox_host_bytes     = mailbox.bytes(),
+                  .record_counts          = placement.helper_counts};
+        std::fprintf(
+            stderr,
+            "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
+            "nonrecord=%zu (requested=%zu, prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
+            "prebank=%zu (requested=%zu) decode-max=%u split-max=%u "
+            "transport=decode:T1-%u:mapped,T%u-:DMA "
+            "response=BF16 prefill:%u-token DMA ring nonce=ok\n",
+            initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
+            initial.runtime_version, initial.free_bytes, memory.reserve_bytes, used, bank.size(),
+            nonrecords, requested - bank.size(), memory.prefill_device_bytes, allowed,
+            memory.cuda_device_bytes, mailbox.bytes(), prepared_bytes, prepared_requested_bytes,
+            max_t, split_tokens, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
+            prefill_tokens);
+        std::fprintf(stderr,
+                     "expert-helper memory bank-limit=%zu registration-unit=%zu "
+                     "registration-reserve=%zu\n",
+                     bank_limit_bytes, registration_unit_bytes, registration_reserve_bytes);
+        // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share. P fills the fixed
+        // slots; the F3 records of T are admitted into the flex slots, and the F3 records of H
+        // (the mirror domain) can compete with the tail for cache-held flex slots.
+        std::fprintf(
+            stderr,
+            "expert-helper tiers P=%d/%d (%zu/%zu B, %llu routes) H=%d/%d (%zu/%zu B, %llu) "
+            "T=%d/%d (%zu/%zu B, %llu) of %llu routes; fixed-slots=%d/%d flex-slots-F3=%zu "
+            "admit-F3=%d mirror-domain-F3=%d full-coverage=%d bank-order=%s\n",
+            placement.primary_counts[0], placement.primary_counts[1], placement.primary_bytes[0],
+            placement.primary_bytes[1], static_cast<unsigned long long>(placement.primary_routes),
+            placement.helper_counts[0], placement.helper_counts[1], placement.helper_bytes[0],
+            placement.helper_bytes[1], static_cast<unsigned long long>(placement.helper_routes),
+            placement.tail_counts[0], placement.tail_counts[1], placement.tail_bytes[0],
+            placement.tail_bytes[1], static_cast<unsigned long long>(placement.tail_routes),
+            static_cast<unsigned long long>(placement.total_routes), primary.slots[0],
+            primary.slots[1], primary_flex_slots, placement.admission_count, placement.mirror_count,
+            placement.full_coverage,
+            placement.bank_order == ExpertBankOrder::Nvfp4First ? "nvfp4-first" : "ratio");
+        const auto toolchain = expert_helper_toolchain();
+        std::fprintf(stderr,
+                     "expert-helper HIP-clang=%.*s primary-flex-F3=%zu remaining-codecs=%d/%d\n",
+                     static_cast<int>(toolchain.size()), toolchain.data(), primary_flex_slots,
+                     placement.remaining_counts[0], placement.remaining_counts[1]);
+        for (std::size_t l = 0; l < 48; ++l) {
+            std::fprintf(
+                stderr, "expert-helper layer=%zu counts=%d/%d codec-bytes=%zu/%zu\n", l,
+                placement.layer_counts[l][0], placement.layer_counts[l][1],
+                static_cast<std::size_t>(placement.layer_counts[l][0]) * ops::kMoeNvfp4RecordBytes,
+                static_cast<std::size_t>(placement.layer_counts[l][1]) * ops::kMoeF3RecordBytes);
+        }
+    }
+};
+
+ExpertHelper::ExpertHelper(const LoadedModel& model, std::string_view pci, std::int32_t lanes,
+                           std::int32_t round_width, std::uint32_t prefill_tokens,
+                           HelperPipeline pipeline, const ExpertSideTable& sides,
+                           ExpertResidencyMode residency, void* cuda_stream)
+    : impl_(std::make_unique<Impl>(model, pci, lanes, round_width, prefill_tokens, pipeline, sides,
+                                   residency, cuda_stream)) {}
+
+ExpertHelperPlacement ExpertHelper::plan(const LoadedModel& model,
+                                         const ExpertSlotPlan& fixed_primary,
+                                         std::size_t primary_flex_slots) const {
+    return impl_->plan(model, fixed_primary, primary_flex_slots);
+}
+
+void ExpertHelper::place(const LoadedModel& model, const ExpertSlotPlan& fixed_primary,
+                         std::size_t primary_flex_slots, std::span<std::byte> upload_source,
+                         std::size_t upload_fences) {
+    impl_->place(model, fixed_primary, primary_flex_slots, upload_source, upload_fences);
+}
+
+ExpertHelper::~ExpertHelper() {
+    cancel_and_drain();
+    // Keep banks, graph storage, mirror staging and both runtimes' panels together if a join or
+    // a mirror readback failed. The mailbox stops its watchdog before retention; no resources
+    // can outlive their backing.
+    const bool staging_settled = impl_->mirror_staging_settled();
+    if (!impl_->mailbox.drained() || !staging_settled) {
+        std::fprintf(stderr, "expert helper retaining unjoined resources %p until process exit\n",
+                     static_cast<void*>(impl_.release()));
+    }
+}
+
+std::uint32_t ExpertHelper::round_capacity(std::int32_t lanes, std::int32_t round_width) {
+    if (lanes < 1 || lanes > kMaxLanes || round_width < 1 || round_width > kDflashWidth) {
+        throw std::invalid_argument("expert helper lanes must be in [1,12] and round width in "
+                                    "[1,8]");
+    }
+    return static_cast<std::uint32_t>(lanes * round_width);
+}
+
+std::uint32_t ExpertHelper::split_capacity(HelperPipeline pipeline, std::int32_t lanes,
+                                           std::int32_t round_width) {
+    static_cast<void>(round_capacity(lanes, round_width));
+    std::uint32_t widest = 0;
+    for (std::int32_t width = 1; width <= round_width; ++width) {
+        for (std::int32_t rows = 1; rows <= lanes; ++rows) {
+            if (helper_round_pipelined(pipeline, rows, width)) {
+                widest = std::max(widest, static_cast<std::uint32_t>(
+                                              (rows - helper_first_half_rows(rows)) * width));
+            }
+        }
+    }
+    return widest;
+}
+
+std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint32_t split_tokens,
+                                            std::uint32_t prefill_tokens) {
+    if (max_tokens == 0 || max_tokens > kExpertMailboxMaxTokens ||
+        split_tokens > kExpertMailboxMaxTokens) {
+        throw std::invalid_argument("expert helper CUDA capacities must be in [1,96] and [0,96]");
+    }
+    const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
+    const bool split          = split_tokens != 0;
+    return round_panel_bytes(max_tokens, ExpertDecodeRing::Primary, split) +
+           (split ? round_panel_bytes(split_tokens, ExpertDecodeRing::Split, true) +
+                        2 * aligned(std::size_t{max_tokens} * (kExpertMetadataBytes / 2)) +
+                        aligned(std::size_t{max_tokens} * sizeof(float))
+                  : 0) +
+           aligned(kExpertSideClasses * sizeof(ops::MoeMirrorSide)) +
+           aligned(prefill * (kExpertActivationBytes / 2)) +
+           aligned(prefill * kExpertPrefillScaleBytes) +
+           2 * aligned(prefill * kExpertPrefillPlaneBytes) +
+           aligned(prefill * kExpertPrefillResultBytes) +
+           kExpertPrefillRing *
+               (aligned(prefill * kExpertPartialBytes) + aligned(prefill * 4 * sizeof(float)));
+}
+
+const ExpertSlotPlan& ExpertHelper::primary_plan() const noexcept { return impl_->primary; }
+
+const ExpertHelperPlacement& ExpertHelper::placement() const noexcept { return impl_->placement; }
+
+ExpertHelperCudaView ExpertHelper::cuda_view() const noexcept { return impl_->cuda; }
+
+std::unique_ptr<HipHostRegistration> ExpertHelper::register_host(std::span<std::byte> memory) {
+    impl_->device.bind();
+    const std::size_t before = impl_->device.info().free_bytes;
+    auto registration        = std::make_unique<HipHostRegistration>(memory.data(), memory.size());
+    const std::size_t after  = impl_->device.info().free_bytes;
+    impl_->registered_bytes += before > after ? before - after : 0;
+    // The probe measures one CUDA-pinned registration, so a chunk's cost can differ by page-table
+    // rounding; the reserve's allocator headroom absorbs that, and more is a planning error.
+    if (impl_->registered_bytes > impl_->registration_reserve_bytes + kHelperHeadroomBytes) {
+        throw HipError("expert helper " + impl_->initial.pci + ": registering the RAM pool took " +
+                       std::to_string(impl_->registered_bytes) + " bytes of VRAM, more than the " +
+                       std::to_string(impl_->registration_reserve_bytes) + " reserved");
+    }
+    return registration;
+}
+
+std::uint64_t ExpertHelper::bank_record_checksum(std::int32_t code, std::size_t bytes) const {
+    impl_->require_records();
+    impl_->device.bind();
+    const HipBuffer out(sizeof(std::uint64_t));
+    launch_bank_record_checksum(static_cast<const std::uint64_t*>(impl_->table->data()), code,
+                                bytes, static_cast<std::uint64_t*>(out.data()), impl_->stream);
+    std::uint64_t value = 0;
+    hip_copy_to_host(&value, out.data(), sizeof(value), impl_->stream);
+    impl_->stream.synchronize();
+    return value;
+}
+
+std::vector<std::uint64_t> ExpertHelper::bank_table() const {
+    impl_->require_records();
+    impl_->device.bind();
+    std::vector<std::uint64_t> table(impl_->table->size() / sizeof(std::uint64_t));
+    hip_copy_to_host(table.data(), impl_->table->data(), impl_->table->size(), impl_->stream);
+    impl_->stream.synchronize();
+    return table;
+}
+
+std::vector<std::uint64_t> ExpertHelper::bank_addresses() const {
+    if (!impl_->records) {
+        throw std::logic_error("expert helper bank addresses before placement");
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(impl_->records->data());
+    std::vector<std::uint64_t> addresses(impl_->bank_slots.size(), 0);
+    for (std::size_t code = 0; code < addresses.size(); ++code) {
+        if (impl_->bank_slots[code].ordinal >= 0) {
+            addresses[code] = base + impl_->bank_slots[code].offset;
+        }
+    }
+    return addresses;
+}
+
+ExpertHelperMemory ExpertHelper::memory() const noexcept { return impl_->memory; }
+
+HelperRoundSplit ExpertHelper::round_split(std::int32_t rows, std::int32_t width) const noexcept {
+    return helper_round_pipelined(impl_->pipeline, rows, width) ? HelperRoundSplit::Halves
+                                                                : HelperRoundSplit::Whole;
+}
+
+std::uint64_t ExpertHelper::upload_record(std::int32_t index, std::span<const std::byte> bytes) {
+    const auto at = static_cast<std::size_t>(index);
+    if (index < 0 || at >= impl_->bank_slots.size() || impl_->bank_slots[at].ordinal < 0 ||
+        !impl_->uploader) {
+        throw std::logic_error("expert helper upload of a record the helper does not own");
+    }
+    const Impl::BankSlot& slot = impl_->bank_slots[at];
+    // The loader's worker threads each bind the helper device before their first HIP call.
+    impl_->device.bind();
+    return impl_->uploader->add(static_cast<std::size_t>(slot.ordinal), bytes, slot.offset);
+}
+
+std::function<void()> ExpertHelper::upload_fence(std::size_t key) {
+    if (!impl_->uploader) {
+        throw std::logic_error("expert helper upload fence without an upload");
+    }
+    impl_->uploader->fence(key);
+    return [uploader = impl_->uploader.get(), key] { uploader->wait_fence(key); };
+}
+
+void ExpertHelper::settle_upload() noexcept {
+    if (impl_->uploader) { impl_->uploader->settle(); }
+}
+
+void ExpertHelper::finish_upload() {
+    if (impl_->records_uploaded || !impl_->uploader) {
+        throw std::logic_error("expert helper records uploaded twice");
+    }
+    impl_->device.bind();
+    const ExpertHelperUploadStats upload = impl_->uploader->finish();
+    impl_->uploader.reset();
+    impl_->records_uploaded   = true;
+    impl_->serving_free_bytes = impl_->device.info().free_bytes;
+    std::fprintf(stderr,
+                 "expert-helper upload records=%zu bytes=%zu record-pass-seconds=%.3f checksum=ok "
+                 "free=%zu\n",
+                 upload.records, upload.bytes, upload.elapsed_seconds, impl_->serving_free_bytes);
+}
+
+void ExpertHelper::release_upload() noexcept {
+    // The uploader's destructor joins its stream before the source's registration ends; HIP
+    // owners rebind their device for both.
+    impl_->uploader.reset();
+}
+
+bool ExpertHelper::begin_mirror_readback(std::uint64_t bank_address) {
+    impl_->require_records();
+    if (!impl_->mirror_staging) {
+        throw std::logic_error("mirror readback without a readback stream");
+    }
+    const std::size_t offset = impl_->bank_offset(bank_address, ops::kMoeF3RecordBytes);
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by a mirror readback"); }
+    auto& staging = *impl_->mirror_staging;
+    if (staging.state == Impl::MirrorStaging::State::Pending) {
+        throw std::logic_error("expert helper mirror readback has not been retired");
+    }
+    if (!settle_mirror_drain(MirrorReadback::Poll)) { return false; }
+    const auto* source = static_cast<const std::byte*>(impl_->records->data()) + offset;
+    staging.deadline   = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
+    try {
+        hip_copy_to_host(staging.bytes.data(), source, staging.bytes.size(), staging.copy_stream);
+        staging.done.record(staging.copy_stream);
+    } catch (...) {
+        impl_->mirror_failed = true;
+        throw;
+    }
+    staging.state = Impl::MirrorStaging::State::Pending;
+    return true;
+}
+
+const void* ExpertHelper::mirror_readback(MirrorReadback mode) {
+    if (!impl_->mirror_staging ||
+        impl_->mirror_staging->state != Impl::MirrorStaging::State::Pending) {
+        throw std::logic_error("no active expert helper mirror readback");
+    }
+    return impl_->finish_mirror_readback(mode) ? impl_->mirror_staging->bytes.data() : nullptr;
+}
+
+void ExpertHelper::abandon_mirror_readback() noexcept {
+    auto& staging = *impl_->mirror_staging;
+    if (staging.state == Impl::MirrorStaging::State::Pending) {
+        staging.state = Impl::MirrorStaging::State::Draining;
+    }
+}
+
+ExpertHelper::BankCopyId ExpertHelper::begin_bank_copy(BankCopy direction,
+                                                       std::uint64_t bank_address, void* host,
+                                                       std::size_t bytes) {
+    impl_->require_records();
+    if (!impl_->mirror_staging || host == nullptr) {
+        throw std::logic_error("expert helper bank copy without a copy stream or host memory");
+    }
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by an x4 copy"); }
+    std::byte* const bank =
+        static_cast<std::byte*>(impl_->records->data()) + impl_->bank_offset(bank_address, bytes);
+    impl_->device.bind();
+    auto copy               = std::make_unique<Impl::BulkCopy>();
+    copy->id                = BankCopyId{impl_->next_bulk_id++};
+    copy->direction         = direction;
+    copy->deadline          = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
+    const HipStream& stream = impl_->mirror_staging->copy_stream;
+    try {
+        if (direction == BankCopy::ToHost) {
+            hip_copy_to_host(host, bank, bytes, stream);
+        } else {
+            hip_copy_to_device(bank, host, bytes, stream);
+        }
+        copy->done.record(stream);
+    } catch (...) {
+        impl_->mirror_failed = true;
+        throw;
+    }
+    const BankCopyId id = copy->id;
+    impl_->bulk_copies.push_back(std::move(copy));
+    return id;
+}
+
+bool ExpertHelper::bank_copy_done(BankCopyId id) {
+    if (impl_->mirror_failed) { throw HipError("expert helper poisoned by an x4 copy"); }
+    Impl::BulkCopy& copy = impl_->bulk_copy(id);
+    if (!impl_->bulk_copy_finished(copy)) { return false; }
+    if (copy.direction == BankCopy::ToHost) { impl_->retire_bulk_copy(id); }
+    return true;
+}
+
+void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t entry,
+                                    std::optional<BankCopyId> after) {
+    impl_->require_records();
+    impl_->device.bind();
+    if (after) {
+        Impl::BulkCopy& copy = impl_->bulk_copy(*after);
+        if (copy.direction != BankCopy::ToBank || !copy.finished) {
+            throw std::logic_error("a bank entry follows only a completed copy into the bank");
+        }
+        copy.done.wait(impl_->stream);
+    }
+    write_expert_bank_entry(static_cast<std::uint64_t*>(impl_->table->data()), code, entry,
+                            impl_->stream);
+    if (after) { impl_->retire_bulk_copy(*after); }
+}
+
+std::int32_t ExpertHelper::bulk_copies_in_flight() const noexcept {
+    const auto* staging = impl_->mirror_staging.get();
+    const bool readback = staging != nullptr && staging->state != Impl::MirrorStaging::State::Idle;
+    return static_cast<std::int32_t>(impl_->bulk_copies.size()) + (readback ? 1 : 0);
+}
+
+void ExpertHelper::inject_bulk_copy_fault(BulkCopyFault fault, std::chrono::microseconds hold) {
+    impl_->require_records();
+    switch (fault) {
+    case BulkCopyFault::Hold: {
+        if (!impl_->mirror_staging || hold.count() <= 0) {
+            throw std::logic_error("a copy-stream hold needs the copy stream and a duration");
+        }
+        const auto ticks = static_cast<std::uint64_t>(static_cast<double>(hold.count()) *
+                                                      impl_->wall_clock_ticks_per_us);
+        hold_stream(impl_->mirror_staging->copy_stream, ticks);
+        break;
+    }
+    case BulkCopyFault::Expiry:
+        for (const auto& copy : impl_->bulk_copies) {
+            copy->deadline          = std::chrono::steady_clock::now();
+            copy->deadline_injected = true;
+        }
+        break;
+    case BulkCopyFault::Failure:
+        impl_->injected_copy_failure = true;
+        break;
+    }
+}
+
+bool ExpertHelper::drain_bulk_copies() noexcept {
+    impl_->device.bind();
+    return impl_->bulk_copies_settled();
+}
+
+bool ExpertHelper::settle_mirror_drain(MirrorReadback mode) {
+    return !impl_->mirror_staging ||
+           impl_->mirror_staging->state != Impl::MirrorStaging::State::Draining ||
+           impl_->finish_mirror_readback(mode);
+}
+
+std::uint64_t ExpertHelper::begin_round(std::int32_t rows, std::int32_t width,
+                                        HelperRoundSplit split) {
+    impl_->require_records();
+    if (rows < 1 || width < 1 ||
+        (split == HelperRoundSplit::Halves &&
+         round_split(rows, width) != HelperRoundSplit::Halves)) {
+        throw std::invalid_argument("expert helper round shape or split outside the policy");
+    }
+    const auto tokens = static_cast<std::uint32_t>(rows * width);
+    const auto first  = split == HelperRoundSplit::Halves
+                            ? static_cast<std::uint32_t>(helper_first_half_rows(rows) * width)
+                            : 0U;
+    impl_->device.bind();
+    const auto sequence = impl_->mailbox.begin(tokens, first, impl_->cuda_queue, impl_->stream);
+    impl_->round_tokens = tokens;
+    impl_->round_first_tokens = first;
+    impl_->round_sequence     = sequence;
+    try {
+        impl_->execution->launch(tokens, first);
+    } catch (...) {
+        cancel_and_drain();
+        throw;
+    }
+    return sequence;
+}
+
+void ExpertHelper::finish_round() {
+    try {
+        impl_->device.bind();
+        impl_->mailbox.finish();
+        // The stream is already joined; retire the execution's pending event for the next round.
+        impl_->execution->join();
+        impl_->prefill_requests = 0;
+        impl_->report_service_memory();
+    } catch (...) {
+        cancel_and_drain();
+        throw;
+    }
+}
+
+RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
+                                     const TailDemand& tail, float replay_ms,
+                                     RoundEnds previous) const noexcept {
+    // The joined-boundary readers below cannot throw once the mailbox is drained.
+    const bool joined =
+        impl_->mailbox.drained() && impl_->round_tokens != 0 &&
+        impl_->round_tokens == static_cast<std::uint32_t>(shape.rows * shape.width) &&
+        shape.split == (impl_->round_first_tokens != 0);
+    // Each ring's request word names its packet's columns and compact count; the route plane
+    // holds ten I32 ids per compact token, kMoeHelperInactiveExpert for a route kept local. A word
+    // of another round, a Failed word or one whose width is not the ring's packet width this round
+    // (expert_packet_tokens of the round's shape) cannot belong to a completed round.
+    LayerPackets packets{};
+    bool headers_valid      = joined;
+    const std::size_t rings = shape.split ? 2 : 1;
+    for (std::size_t ring = 0; joined && ring < rings; ++ring) {
+        const ExpertMailboxView& view =
+            impl_->mailbox.host_view(static_cast<ExpertDecodeRing>(ring));
+        for (std::size_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+            const std::uint64_t word = view.slots[layer].request->word;
+            const std::uint32_t columns =
+                expert_packet_tokens(static_cast<ExpertDecodeRing>(ring), impl_->round_tokens,
+                                     impl_->round_first_tokens);
+            const std::uint32_t compact = expert_decode_compact(word);
+            if (expert_decode_sequence(word) != impl_->round_sequence ||
+                !expert_decode_packet_valid(word, static_cast<std::uint32_t>(layer), columns)) {
+                headers_valid = false;
+                continue;
+            }
+            const std::span<const std::int32_t> ids(
+                static_cast<const std::int32_t*>(view.slots[layer].ids),
+                std::size_t{compact} * ops::kMoeTopK);
+            packets[ring][layer] = {
+                .columns = columns,
+                .tokens  = compact,
+                .routes  = static_cast<std::uint32_t>(std::ranges::count_if(
+                    ids, [](std::int32_t id) { return id != ops::kMoeHelperInactiveExpert; }))};
+        }
+    }
+    if (!headers_valid) { return invalid_helper_round(shape, packets, tail, replay_ms, previous); }
+    return helper_round_sides(cuda, impl_->mailbox.hip_round_times(), packets, tail, shape,
+                              impl_->round_first_tokens, impl_->wall_clock_ticks_per_us, replay_ms,
+                              previous);
+}
+
+std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
+    impl_->require_records();
+    impl_->device.bind();
+    const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream,
+                                                       impl_->prefill_response_stream);
+    impl_->prefill_requests = requests;
+    impl_->round_tokens     = 0;
+    return sequence;
+}
+
+void ExpertHelper::submit_prefill(const ExpertPrefillShape& shape, const void* activations,
+                                  const void* scales, const void* ids, const void* weights) {
+    if (shape.request >= impl_->prefill_requests) {
+        throw std::logic_error("expert helper prefill request exceeds the round's declared count");
+    }
+    impl_->device.bind();
+    expert_mailbox_cuda_prefill_publish(impl_->mailbox.cuda_prefill_view(), shape, activations,
+                                        scales, ids, weights, impl_->cuda_queue);
+    // The helper's kernels may start waiting only for work already enqueued ahead of them on the
+    // CUDA stream, so the round can never wait on a publication the host has yet to enqueue.
+    impl_->execution->launch_prefill(shape);
+}
+
+void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result) {
+    if (shape.request >= impl_->prefill_requests) {
+        throw std::logic_error("expert helper prefill request exceeds the round's declared count");
+    }
+    expert_mailbox_cuda_prefill_acquire(impl_->mailbox.cuda_prefill_view(), shape, result,
+                                        impl_->cuda_queue);
+}
+
+void ExpertHelper::seal_prefill_round() {
+    impl_->device.bind();
+    impl_->execution->seal_prefill_round();
+}
+
+void ExpertHelper::check_failure() const {
+    if (impl_->mirror_failed) {
+        throw HipError("expert helper poisoned by a mirror readback or bank copy");
+    }
+    const auto error = impl_->mailbox.failure();
+    if (error.code != ExpertWireError::None) {
+        throw HipError("expert helper poisoned sequence=" + std::to_string(error.sequence) +
+                       " layer=" + std::to_string(error.layer) +
+                       " side=" + std::to_string(static_cast<unsigned>(error.side)) +
+                       " code=" + std::to_string(static_cast<unsigned>(error.code)));
+    }
+}
+
+void ExpertHelper::cancel_round() noexcept { impl_->mailbox.cancel(); }
+
+void ExpertHelper::cancel_and_drain() noexcept {
+    impl_->prefill_requests = 0;
+    impl_->mailbox.cancel_and_drain();
+    if (impl_->execution && impl_->mailbox.drained()) { impl_->execution->retire_joined_round(); }
+}
+} // namespace ninfer::targets::qwen3_8_flash_next
