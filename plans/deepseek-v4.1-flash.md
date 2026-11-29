@@ -90,6 +90,12 @@ number of token columns in one forward, and "W" the number of columns per lane (
     the core paged row store, the executor frontend types, the expert-offload runtime and the
     speculative policy and calibration (§5.4). The Engine executor takes its frontend types from
     the target instance.
+11. **Constrained output (D7, decided).** JSON-schema, `json_object` and grammar-constrained
+    output and schema-constrained DSML tool calls are in v1, as stage S7d after the Engine works
+    (S7b). S7d starts from every correctness and speed fix Flash-Next's grammar path needed and
+    proves each with a test on DeepSeek's tokenizer (§4.7). The S8 frontend code already builds
+    token masks over DeepSeek's vocabulary through the shared grammar owner, so S7d adds the DSML
+    tool syntax and the Engine wiring without redesigning either.
 
 ## 1. Contract changes
 
@@ -137,8 +143,11 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > per-batch table; without it the identity runs without speculation. Reasoning effort is the
 > model's numeric budget (`low` and `medium` 50, the default; `high` 75; `max` 100; `none`
 > disables thinking). Reasoning-token budgets apply, but cycle escape and framing repair do not
-> exist for this identity. It rejects Vision, JSON-schema and grammar constraints, DFlash2, MTP,
-> sparse or Sage attention and context-checkpoint options.
+> exist for this identity. JSON-schema, `json_object` and grammar output constraints and declared
+> tool schemas constrain decoding through the shared token-grammar owner over the identity's
+> vocabulary, on ordinary and DSpark rounds, with the Flash-Next whitespace, counted-string and
+> mask-overlap contracts. It rejects Vision, DFlash2, MTP, sparse or Sage attention and
+> context-checkpoint options.
 
 In "The workload is one NVIDIA primary, at most that one startup-selected helper, ...", replace
 "at most that one startup-selected helper" with "at most the startup-selected helpers (one for
@@ -184,7 +193,7 @@ Change these rows:
 | `README.md`, executable `--help` | the third identity, its artifact and companion sources, the helpers and the Engram table |
 | `docs/README.md` | links to the two new maintainer references |
 | `docs/cli.md` | per-identity option tables (§1.4); repeatable `--expert-helper-pci`; `--spec dspark`; the identity's `--reasoning-effort` values and default |
-| `docs/serving.md` | identity-dependent rejections (`response_format` with a JSON schema, `grammar`, images), `reasoning_effort` values `none`/`low`/`medium`/`high`/`max` with `medium` mapped to 50, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
+| `docs/serving.md` | identity-dependent rejections (images), the identity's constrained-output and DSML tool-grammar behavior (§4.7), `reasoning_effort` values `none`/`low`/`medium`/`high`/`max` with `medium` mapped to 50, DSML tool calls mapped onto the existing OpenAI and Anthropic tool-call schema |
 | `docs/performance.md` | the methodology and results once S11 measures them |
 | `docs/maintainer/concurrent-inference-architecture.md` | frontend types taken from the instance; DSpark chain rounds; lanes with model-defined state; the shared speculative policy owner |
 | `docs/maintainer/paged-kv-cache.md` | the DeepSeek pool planes, per-lane fixed slots and verify and prefill transactions (§4.2) |
@@ -206,6 +215,7 @@ Change these rows:
 | `--kv-capacity`, `--max-context` (default 131,072, at most 1,048,576), `--max-concurrency 1..12`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context: 1,572,864 tokens (1.40 GB) at C12 |
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
+| `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
 | `--reasoning-effort none\|low\|medium\|high\|max`, `--no-thinking`, `--thinking-token-budget` | default 50 (D2); `low` and `medium` map to 50, `high` to 75, `max` to 100; `xhigh` is rejected with `reasoning_effort_not_supported` |
 | `--speculation-log`, `--expert-route-profile` | telemetry, unchanged |
 
@@ -353,6 +363,10 @@ The DSpark formats are in §3.2.
 - **BPE engine.** The merge engine is shared with `qwen3_6` only if the merge loop is identical: it
   moves to a frontend-neutral owner in the same change. The DeepSeek pre-tokenizer and specials
   stay target-owned.
+- **Grammar vocabulary.** The tokenizer exposes its vocabulary to the shared token-grammar owner
+  as a target-neutral value: the token domain (129,280), the decoded bytes of every token and the
+  model stop ids. Mask width follows the domain at run time, not a compile-time Qwen constant, so
+  the same compiler, matcher state and mask fill serve Qwen and DeepSeek (§4.7).
 
 ### 2.5 Engram tier file
 
@@ -806,6 +820,76 @@ the compressor pending state, the Engram history and the DSpark rings, and gives
 between lanes for the cost of a page copy. This derivation ([RA] §4.5) needs confirmation against
 the reference (P5 against fresh prefill) before it is designed; it argues against designing
 context checkpoints for this identity.
+
+### 4.7 Constrained output (D7, decided)
+
+The user decided on 2026-11-29 that JSON-schema, `json_object` and grammar-constrained output and
+constrained tool calls are in v1. They land as stage S7d, after the Engine works (S7b), and S7d
+must start from every correctness and speed fix that Flash-Next's grammar path needed rather than
+rediscover them. It reuses the shared grammar machinery (today
+`src/targets/qwen3_6/impl/frontend/token_grammar.*`, the tool grammar and the mask exchange; S8
+moves the vocabulary-neutral part to a shared owner) with DeepSeek's tokenizer. Any
+DeepSeek-specific code keeps the properties below, each proven by a test before the stage is done.
+
+**Design inputs fixed in S8.**
+
+- The token-grammar compiler, the matcher state and the mask fill take a vocabulary value (domain,
+  decoded token bytes, stop ids) and size masks from its domain (§2.4). S8 tests mask construction
+  over DeepSeek's 129,280-token vocabulary against an independent mask oracle, including counted
+  strings (`maxLength` 120, 500, 4096) and bounded whitespace, and measures the per-round fill time
+  on the CPU against Flash-Next's 0.70 ms per C4 K5 round.
+- The reasoning prologue is the identity's: free text up to `</think>` (128822), then the
+  constrained document. `encoding.py` renders content directly after `</think>`; whether up to two
+  framing line feeds stay admitted, as for Qwen, is a measured S7d choice.
+- `encoding.py` renders a system message's `response_format` into the prompt (`## Response
+  Format:` and the schema). The Qwen frontend does not add the schema to the conversation. S7d
+  follows `encoding.py`, the normative format: the request's schema is rendered into the first
+  system message, and decoding is constrained as well.
+- DSML tool calls need their own structural-tag syntax: `<｜DSML｜ calls>` blocks of `invoke`
+  elements with a `name` attribute and `parameter` elements whose `string="true"` values are raw
+  text and whose `string="false"` values are JSON, checked against the declared schema. The
+  dispatch region reserves the DSML prefixes, as Qwen's grammar reserves `<tool_call` and its
+  close tags, and a call is not rehearsed inside reasoning.
+
+**Correctness (each with a test on DeepSeek's tokenizer).**
+
+- Bounded JSON whitespace: whitespace is allowed but bounded, so a model cannot emit
+  whitespace-only output forever (Flash-Next `521476aaa`, `612755495`; user reproduction:
+  thinking-off JSON was 6/6 whitespace-only before the fix, 48/48 valid after).
+- Request JSON member order preserved (`c88d194f5`).
+- Drafting under tool grammars and reasoning budgets; masked speculative verification compares
+  with the reference rather than requiring cross-width greedy identity (`3f87440c3`, `a36408950`,
+  `fbc66137b`).
+- The mask stream drained on every exception path (`0abfa90de`).
+- Mask-oracle tests: an independent oracle for token masks, including counted strings and large
+  string boundaries (`d5b0b3744`, `4fe5f7b0c`, `3d06807c2`).
+
+**Speed (stall classes seen in production).**
+
+- Counted JSON strings (`minLength`/`maxLength`) kept in the token-mask FSM: speculative mask
+  construction for bounded strings took 1.71 s per 4-lane K5 round before, 0.127 ms after
+  (`bbe28208b`).
+- `maxLength` above 64 must not fall back to the slow grammar-rule path: scalar per-string
+  budgets and shared counted-string generation (`a8d81e94a`, `bedd23c14`; production incident
+  2026-11-27 with a `maxLength` 120 schema: decode about 2 tok/s, CPU bench 508 ms per round
+  against 0.70 ms).
+- Bounded whitespace kept in the FSM (`d268d3863`).
+- Tool grammars compiled once and cached (`f4878ff7f`).
+- Mask exchange skipped for plain rounds and overlapped with the target forward for grammar
+  rounds (`3df0eee4c`, `5f221a947`); masks only gate sampling. Measured on Flash-Next production
+  (2026-11-28, `out/sol/mask-overlap`): fill p99 2.4 ms at 12 JSON rows, masks ready about 17 ms
+  before the head, 0 late rounds. DeepSeek must show the same: an nsys check that no grammar
+  round waits on masks.
+- Graph-safe host copies for mask uploads (`8b60bfb05`).
+
+**Acceptance tests for the stage.**
+
+- The Flash-Next grammar test suites ported to DeepSeek's tokenizer (mask oracles, counted
+  strings, whitespace bounds, tool calls, member order, exception drain).
+- Schemas shaped like the local news app's (bounded strings with `maxLength` 120, 500 and 4096,
+  nullable fields, `minLength`) at C1–C12 with DSpark on: all outputs valid, per-round mask fill
+  within the overlap slack, decode speed within noise of unconstrained decode.
+- Thinking on and off, reasoning budgets, p-less at temperature 1.5.
 
 ## 5. Ops and kernels
 
@@ -1272,7 +1356,8 @@ for a user decision before S7c (helper work) or S9 (DSpark integration), whichev
 | **S7b** batching, verify and Engine | B > 1, verify W, CUDA Graphs, `EngineProgram`, the S8 frontend integration, CLI and server options (§1.4) | P5; Engine tests; helper-off sanitizer and ASan; schema tests | 5090 only | after S7a and the S8 frontend code |
 | **S6b** offload and speculation extractions | §5.4 items 3 and 4, Flash-Next and Qwen3.6 moved onto them | Flash-Next helper Engine suite and Qwen3.6 Engine suite: exact output equality, speed within noise | 5090 + R9700 | after S6a |
 | **S7c** one helper | helper rounds (decode mailbox, prefill DMA ring), the interim placement from the solver, the split policy | P5 helper invariants; the model gate repeated on the helper route | 5090 + R9700, about 1–2 h per qualification | after S4, S6b, S7b |
-| **S8** frontend | tokenizer, encoding, DSML and reasoning output, effort mapping; `AGENTS.md` and documents (§1.3) | tokenizer and encoding oracles; P8 smoke prompts once integrated | none, then with S7b | frontend code **now** (CPU, against the S0 fixtures); integration in S7b |
+| **S8** frontend | tokenizer, encoding, DSML and reasoning output, effort mapping; the grammar vocabulary interface and the shared token-grammar owner, with DeepSeek mask construction tested against an independent oracle and its CPU fill time measured (§4.7); `AGENTS.md` and documents (§1.3) | tokenizer and encoding oracles; mask oracle exact; P8 smoke prompts once integrated | none, then with S7b | frontend code **now** (CPU, against the S0 fixtures); integration in S7b |
+| **S7d** constrained output | JSON-schema, `json_object` and grammar constraints, the DSML tool grammar and call decoding, `response_format` rendering, mask exchange overlapped with the target forward, drafting under grammars; every §4.7 item with its test | the §4.7 acceptance tests; Engine tests; schema tests; an nsys check that no grammar round waits on masks | 5090 (helper rounds after S7c) | after S7b; the DSpark cells after S9 |
 | **S9** DSpark | the §3.2 candidate M0 chose; its format admission if any; append converter; drafter Ops, `dspark_draft_sample`, the DSpark instance of `sparse_mqa_attention`; drafter Program, chain verify, ring maintenance in every committing forward, the K table per placement; c_i logging | P2; P7; P5 for verify against decode | 5090 (bring-up placement), then + R9700 | kernels after S5; integration after S7b and S6b |
 | **S10** two helpers | second `--expert-helper-pci`, three-side time-balanced placement, primary mirrors with the per-helper side table, link classes, the 5090 at Gen5 x8 | P5 helper invariants; Engine suite with two helpers | 5090 + both R9700s | **waits for the second card and the bifurcation cable** |
 | **S11** speed qualification and levers | per-batch K tables per placement under p-less 1.5 at C1–C12; L2 prefetch; the confidence-scheduler evaluation from S9 logs; the Engram 4 GiB against 16 GiB measurement; adaptive residency | no regression of P3–P5; speed at the claimed scope | per the qualification time budget (1–2 h per run) | after S9 (interim), again after S10 |
@@ -1327,6 +1412,7 @@ Decided (these replace the first version's D-items):
 | D2 | Default reasoning effort 50; `medium` maps to 50 rather than being rejected |
 | D3 | The GGUF and the Engram tier file stay on the SN850X; the user may free about 414 GB there (the BF16 checkpoint and an old GGUF); the converted artifact's location is configurable, defaulting to the SN850X if space allows and otherwise `ssdpool2nvme` |
 | D5 | Engram RAM tier 4 GiB by default, like Flash-Next's n-gram tier; measure hit rate and round time at 4 GiB against a larger tier once, and propose more only if the speedup is big; the ranking comes from corpus counts |
+| D7 | JSON-schema/grammar-constrained output and constrained tool calls are in v1 (2026-11-29), as stage S7d after the Engine works (S7b); S7d starts from every Flash-Next grammar correctness and speed fix and proves each with a test on DeepSeek's tokenizer (§4.7) |
 | D8 | No LiveCodeBench gate: ISTA benchmarked this quant (SWE-bench Verified 77.0, LiveCodeBench v6 88.57, effort 50; the card names llama.cpp instructions and Strata but not the scoring engine). The quality gates are the per-Op FP64 oracles, the FP64 reference with the reference's own FP8 activation profile as the primary model-level comparator, and a few coding smoke prompts. llama.cpp on the same GGUF is a secondary comparator (KL and top-1, its mixed per-op numerics documented). The user does not try the model through llama.cpp, and no llama.cpp serving is planned |
 | — | Bring-up runs on the 5090 plus a pinned host tail first (§7.4, S7a) |
 
@@ -1336,7 +1422,6 @@ Open:
 |---|---|---|
 | D4 | The drafter form (§3.2) and DSpark in the interim layout | decide from M0.4's acceptance per GB; drop DSpark from the interim layout if M0.2 finds a tail share above 6% |
 | D6 | Lossy NVFP4 re-quantization of the dense Q5_K tensors (about −0.7 ms per round) | no, unless quality evidence appears |
-| D7 | Structured output (JSON schema, grammar) in v1 | rejected in v1; worth a second look, since current Flash-Next work includes grammar features that a target-neutral port could reuse |
 | D9 | A 5090-only product mode (the bring-up placement, about 30–50 tok/s at C1) at registration, or a required helper | keep the helper required; the mode exists for bring-up and testing either way |
 | D10 | The four extractions touch Flash-Next and Qwen3.6 (S6a, S6b) | accept, scheduled after the current merge train |
 | D11 | M0's exit thresholds (§8.1) | accept as proposed, or set the bar the identity must reach against Flash-Next |
@@ -1414,5 +1499,5 @@ Open:
 | §4.4 prefer x8 for prefill | The solver includes the x4 prefill link term; mirrors are primary-only, so there is no x8 mirror choice | §4.5 |
 | §4.7 mirrors and adaptive residency not gating the first release | Adopted: static solver placement first | §4.5, §4.6 |
 | §4.7 graph capture after eager C1 | Adopted: S7a is eager C1, S7b adds graphs | §8.2 |
-| §4.7 D7 second look | Recorded in D7 | §9.3 |
+| §4.7 D7 second look | Decided by the user (D7): constrained output is in v1 as stage S7d | §4.7, §9.3 |
 | Corrected fact: R9700 int8 throughput per byte | The R9700 has about 600 int8 TOPS per TB/s against the 5090's 470, and more FP32 and LDS per byte; no claim of a structural IQ-decode deficit remains, and R2 is about reaching its peaks | §5.2, §9.1 |
