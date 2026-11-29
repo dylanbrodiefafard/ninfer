@@ -1,5 +1,8 @@
 #include "runtime/forward.h"
 #include "runtime/dflash.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_helper_set.h"
+#endif
 
 #include "core/device.h"
 #include "core/layout.h"
@@ -514,7 +517,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
                  Dflash* drafter
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
                  ,
-                 ExpertHelper* helper
+                 ExpertHelperSet* helpers
 #endif
                  )
     : model_(model), drafter_(drafter), state_(state), feeder_(feeder),
@@ -522,8 +525,9 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
       fill_table_(experts.fill_table()), cache_(experts.cache()),
       mirror_state_(experts.mirror_state()), options_(validated(options)), stream_(stream),
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-      local_bits_(experts.local_bits()), admission_bits_(experts.admission_bits()), helper_(helper),
-      helper_view_(helper ? helper->cuda_view() : ExpertHelperCudaView{}),
+      local_bits_(experts.local_bits()), admission_bits_(experts.admission_bits()),
+      helpers_(helpers), helper_(helpers ? &helpers->hot() : nullptr),
+      helper_view_(helper_ ? helper_->cuda_view() : ExpertHelperCudaView{}),
 #endif
       activations_(plan_activation_bytes(options_) + plan_verify_bytes(options_, state.lanes()) +
                    plan_staging_bytes(options_, state.lanes())),
@@ -643,7 +647,7 @@ Forward::Forward(const ModelView& model, State& state, PleRowFeeder& feeder,
 
 Forward::~Forward() {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_) { helper_->cancel_and_drain(); }
+    if (helpers_) { helpers_->cancel_and_drain(); }
 #endif
     // No enqueued work may outlive the buffers below; errors cannot propagate from here.
     static_cast<void>(cudaStreamSynchronize(stream_));
@@ -1072,12 +1076,12 @@ void Forward::run_super_chunk(std::int32_t lane, std::span<const std::int32_t> t
             (static_cast<std::int32_t>(tokens.size()) + options_.max_chunk_tokens - 1) /
             options_.max_chunk_tokens;
         try {
-            static_cast<void>(helper_->begin_prefill_round(
-                static_cast<std::uint32_t>(kLayers * sub_chunk_count)));
+            const std::array requests{static_cast<std::uint32_t>(kLayers * sub_chunk_count)};
+            helpers_->begin_prefill_round(requests);
             enqueue_super_chunk(lane, tokens, next_tokens, final_super_chunk, sink, observer,
                                 score_targets);
             helper_->seal_prefill_round();
-            helper_->finish_round();
+            helpers_->finish_round();
         } catch (...) {
             drain_helper_round();
             throw;
@@ -1511,7 +1515,7 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
     state_.order_after_gdn_writes(stream_);
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) { static_cast<void>(helper_->begin_round(batch, 1, round_split(batch, 1))); }
+        if (helpers_) { helpers_->begin_round(batch, 1, round_split(batch, 1)); }
 #endif
         CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
         if (execution == DecodeExecution::Graph) {
@@ -1519,6 +1523,9 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
         } else {
             enqueue_decode_a(batch, observer);
         }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helpers_) { helpers_->launch_cold_round(); }
+#endif
         const auto gather_start = std::chrono::steady_clock::now();
         feeder_.gather_now(
             lanes, tokens,
@@ -1545,11 +1552,11 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
         CUDA_CHECK(cudaEventSynchronize(replay_stop_.get()));
         CUDA_CHECK(cudaEventElapsedTime(&last_replay_ms_, replay_start_.get(), replay_stop_.get()));
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) { helper_->finish_round(); }
+        if (helpers_) { helpers_->finish_round(); }
 #endif
     } catch (...) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) {
+        if (helpers_) {
             drain_helper_round();
             throw;
         }
@@ -2186,7 +2193,7 @@ void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::u
 
 void Forward::drain_helper_round() {
     const auto original = std::current_exception();
-    helper_->cancel_and_drain();
+    helpers_->cancel_and_drain();
     // The fill and mask streams carry work no helper wait orders; the mask stream may still run the
     // token-mask exchange of a failed speculative round, over buffers the caller then releases.
     auto status = cudaStreamSynchronize(fill_stream_.get());
@@ -2201,7 +2208,7 @@ void Forward::drain_helper_round() {
     // Successful host-abort cleanup leaves the helper reusable and lets the caller rethrow
     // its original exception. A real cleanup failure keeps that root cause nested as well.
     try {
-        helper_->check_failure();
+        helpers_->check_failure();
         if (status != cudaSuccess) {
             throw HipError(std::string("expert helper fill/mask/priority-stream drain: ") +
                            cudaGetErrorString(status));
@@ -2221,7 +2228,7 @@ void Forward::drain_helper_round() {
 
 void Forward::require_resolved() const {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_) { helper_->check_failure(); }
+    if (helpers_) { helpers_->check_failure(); }
 #endif
     if (speculative_pending_) {
         throw std::logic_error(

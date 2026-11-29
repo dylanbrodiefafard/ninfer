@@ -45,6 +45,9 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 
 class Dflash;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+class ExpertHelperSet;
+#endif
 
 // Whether an internal prefill boundary needs a tail distribution for exact continuation.
 enum class PrefillTail : std::uint8_t { Skip, Capture };
@@ -281,7 +284,7 @@ public:
             const ForwardOptions& options, cudaStream_t stream, Dflash* drafter = nullptr
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
             ,
-            ExpertHelper* helper = nullptr
+            ExpertHelperSet* helpers = nullptr
 #endif
     );
 
@@ -298,7 +301,8 @@ public:
     [[nodiscard]] static std::size_t
     device_bytes(const ModelView& model, const ForwardOptions& options, const State& state);
 
-    // Cancels/drains the optional helper, then waits for compute/fill before releasing storage.
+    // Cancels/drains the optional helpers' rounds, then waits for compute/fill before releasing
+    // storage.
     ~Forward();
 
     Forward(const Forward&)            = delete;
@@ -870,8 +874,10 @@ private:
     [[nodiscard]] SampledRows sampled_rows(std::int32_t rows) const;
     [[nodiscard]] DecodeIngress& ingress_host() const noexcept;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    // Called from a catch handler with a live helper. Attempt all drains; preserve the original
-    // exception, nesting it with helper context only when cleanup itself fails.
+    // Called from a catch handler with live helpers. Attempt all drains (every helper's round
+    // through ExpertHelperSet::cancel_and_drain, then the 5090's side streams); preserve the
+    // original exception, nesting it with helper context only when cleanup itself fails or leaves
+    // a helper poisoned.
     void drain_helper_round();
 #endif
 
@@ -895,7 +901,10 @@ private:
     // partition and admits read (null tensors without a helper).
     Tensor local_bits_;
     Tensor admission_bits_;
-    // Program constructs this owner before Forward and destroys it after Forward's drain.
+    // Program constructs the set before Forward and destroys it after Forward's drain. The set
+    // coordinates every round over its helpers; helper_ is its hot helper, whose panels, round
+    // split policy and prefill ring the graphs use (both null without a helper).
+    ExpertHelperSet* helpers_;
     ExpertHelper* helper_;
     ExpertHelperCudaView helper_view_{};
 #endif

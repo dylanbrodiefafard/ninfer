@@ -84,7 +84,8 @@ struct ExpertHelperSetOptions {
  * outlives it. Mailboxes and mirror staging stay registered per helper (ExpertHelper).
  *
  * Teardown: the movement executor (ExpertMovementCudaHip) is destroyed first and drains every
- * helper's x4 copies; the set then joins every helper (ExpertHelper::settle_for_teardown) before
+ * helper's x4 copies; the set then drains every round (cancel_and_drain) and joins every helper
+ * (ExpertHelper::settle_for_teardown) before
  * destroying any, destroys the helpers (cold first), and ends its registrations last. When a drain
  * failed (retain_on_teardown) or any helper fails to join, the set instead retains every helper,
  * every registration and, through register_ram_pool's retain_backing, the backing memory under
@@ -158,6 +159,54 @@ public:
     // PerDevice roles the role rule's path capacities.
     [[nodiscard]] std::string describe() const;
 
+    // Rounds. Every round runs on every helper; each helper's mailbox keeps its own sequence and
+    // watchdog (ExpertMailbox), which disarms once every response word of that helper's round is
+    // published or at its own join, so neither helper's completion ends the other's deadline.
+    // Only the set acts across helpers, through the failure rules below.
+    //
+    // begin_round, before the 5090's first round graph (graph A): starts every helper's decode or
+    // verification round in role order (ExpertHelper::start_round), then launches the hot
+    // helper's HIP graph. If a start throws (a poisoned mailbox, the sequence limit) or the hot
+    // launch throws, every started round is cancelled and drained before the exception
+    // propagates, so the round fails before the 5090 has enqueued any of its work.
+    void begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split);
+    // After graph A: launches the cold helper's HIP graph, whose first request graph A publishes
+    // after its pre-layer work, so the launch leaves the host's critical path; a no-op with one
+    // helper. If the launch throws, the cold round is aborted at once (ExpertHostAbort::Runtime),
+    // so graph A's cold acquires drain instead of waiting out their layer deadline, and the
+    // exception propagates; the caller then drains the set (cancel_and_drain), which leaves the
+    // cold helper poisoned.
+    void launch_cold_round();
+    // A prefill round of requests[i] requests for the helper of role index i (one entry per
+    // helper, std::invalid_argument otherwise), started under begin_round's start rule.
+    void begin_prefill_round(std::span<const std::uint32_t> requests);
+    // Joins every helper's HIP streams in role order (ExpertHelper::join_helper_streams), then
+    // finishes every helper's round in role order (ExpertHelper::finish_round: the CUDA stream and
+    // the outcome). A runtime fault in one helper's HIP join aborts every other helper's round
+    // (ExpertHostAbort::OtherHelper) before the CUDA stream is joined. When a finish fails, every
+    // helper not yet finished has its round aborted the same way if the failure poisoned the
+    // failed helper, or cancelled if it was benign, so it drains at once instead of at its
+    // deadlines. Every helper is joined; the first failure propagates and no output of the round
+    // is licensed. A helper whose HIP join waits on 5090 work that waits on the other helper is
+    // still bounded only by the 5090's layer deadline or that helper's watchdog. With two
+    // helpers a successful finish leaves the hot device current, as launch_cold_round does.
+    void finish_round();
+    // Exception and teardown path: cancels every helper's active round, then drains them in role
+    // order (ExpertHelper::cancel_and_drain); a helper whose drain leaves it poisoned aborts the
+    // rounds of the helpers after it before their drains, as finish_round does. Benign
+    // cancellation leaves every helper reusable. Never throws; the current HIP device afterwards
+    // is unspecified, and every helper call binds its own.
+    void cancel_and_drain() noexcept;
+    // The first poisoned helper's failure in role order (ExpertHelper::check_failure); with two
+    // helpers the HipError names the helper's role and address. There is no fallback: a poisoned
+    // helper fails every later round of the set.
+    void check_failure() const;
+    // Qualification only: the next begin_round's or begin_prefill_round's start (Start) or the
+    // next launch (Launch) of the helper of `role` throws HipError in place of that call, once;
+    // std::logic_error for Cold in a one-helper set.
+    enum class RoundFault : std::uint8_t { Start, Launch };
+    void inject_round_fault(ExpertHelperRole role, RoundFault fault);
+
 private:
     struct Plan {
         ExpertHelperPlacement placement;
@@ -177,6 +226,15 @@ private:
     [[nodiscard]] std::array<const HipDevice*, kMaxExpertHelpers> devices() const noexcept;
     // Every helper's alias nonce of `registration`.
     void qualify_aliases(const HipSharedHostRegistration& registration);
+    // Calls start(index) for every role index in order; when one throws, drains the started
+    // rounds (cancel_and_drain) and rethrows.
+    template <class Start>
+    void start_every(Start&& start);
+    // Throws the injected HipError when `fault` is pending for role index `index`, clearing it.
+    void take_fault(std::size_t index, RoundFault fault);
+    // After the join or drain of role index `index`: aborts every later helper's round when that
+    // helper is poisoned, otherwise cancels it.
+    void stop_after(std::size_t index) noexcept;
 
     ExpertHelperInstances instances_;
     ExpertResidencyMode residency_;
@@ -192,6 +250,8 @@ private:
     std::vector<std::unique_ptr<HipSharedHostRegistration>> ram_registrations_;
     std::function<void()> retain_backing_;
     bool retain_ = false;
+    // Pending qualification faults by role index (inject_round_fault).
+    std::array<std::optional<RoundFault>, kMaxExpertHelpers> faults_{};
     std::array<std::unique_ptr<ExpertHelper>, kMaxExpertHelpers> helpers_;
 };
 } // namespace ninfer::targets::qwen3_8_flash_next

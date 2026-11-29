@@ -156,6 +156,8 @@ struct ExpertHelper::Impl {
     std::uint32_t round_tokens = 0, round_first_tokens = 0;
     // The mailbox sequence of the last decode round, which its request words carry.
     std::uint64_t round_sequence = 0;
+    // A started decode round whose graph launch_round has not launched yet.
+    bool launch_pending = false;
     // The R9700 wall-clock rate, ticks per microsecond.
     double wall_clock_ticks_per_us = 0.0;
     std::unique_ptr<ExpertHelperExecution> execution;
@@ -994,7 +996,7 @@ bool ExpertHelper::settle_mirror_drain(MirrorReadback mode) {
            impl_->finish_mirror_readback(mode);
 }
 
-std::uint64_t ExpertHelper::begin_round(std::int32_t rows, std::int32_t width,
+std::uint64_t ExpertHelper::start_round(std::int32_t rows, std::int32_t width,
                                         HelperRoundSplit split) {
     impl_->require_records();
     if (rows < 1 || width < 1 ||
@@ -1011,16 +1013,23 @@ std::uint64_t ExpertHelper::begin_round(std::int32_t rows, std::int32_t width,
     impl_->round_tokens = tokens;
     impl_->round_first_tokens = first;
     impl_->round_sequence     = sequence;
-    try {
-        impl_->execution->launch(tokens, first);
-    } catch (...) {
-        cancel_and_drain();
-        throw;
-    }
+    impl_->launch_pending     = true;
     return sequence;
 }
 
+void ExpertHelper::launch_round() {
+    if (!impl_->launch_pending) {
+        throw std::logic_error("expert helper launch outside a started, unlaunched decode round");
+    }
+    impl_->launch_pending = false;
+    impl_->device.bind();
+    impl_->execution->launch(impl_->round_tokens, impl_->round_first_tokens);
+}
+
+bool ExpertHelper::join_helper_streams() noexcept { return impl_->mailbox.join_helper_streams(); }
+
 void ExpertHelper::finish_round() {
+    impl_->launch_pending = false;
     try {
         impl_->device.bind();
         impl_->mailbox.finish();
@@ -1130,8 +1139,13 @@ void ExpertHelper::check_failure() const {
 
 void ExpertHelper::cancel_round() noexcept { impl_->mailbox.cancel(); }
 
+void ExpertHelper::abort_round(ExpertHostAbort cause) noexcept { impl_->mailbox.abort(cause); }
+
+bool ExpertHelper::round_poisoned() const noexcept { return impl_->mailbox.poisoned(); }
+
 void ExpertHelper::cancel_and_drain() noexcept {
     impl_->prefill_requests = 0;
+    impl_->launch_pending   = false;
     impl_->mailbox.cancel_and_drain();
     if (impl_->execution && impl_->mailbox.drained()) { impl_->execution->retire_joined_round(); }
 }

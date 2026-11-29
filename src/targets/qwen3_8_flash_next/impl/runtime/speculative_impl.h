@@ -262,9 +262,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     bool layers_submitted = false;
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) {
-            static_cast<void>(helper_->begin_round(rows, width, round_split(rows, width)));
-        }
+        if (helpers_) { helpers_->begin_round(rows, width, round_split(rows, width)); }
 #endif
         CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
         feature_offset_  = 0;
@@ -274,6 +272,10 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         layers_submitted = true;
         spec_a_graphs_.at(index).launch(fork_priority_stream());
         join_priority_stream();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        // After the join, so every mailbox's CUDA join (stream_) covers graph A if this throws.
+        if (helpers_) { helpers_->launch_cold_round(); }
+#endif
         // A K0 graph A runs no drafter, so it records no draft_head_done_, and its drafts_ready_
         // follows only the ingress uploads.
         if (k > 0) {
@@ -309,13 +311,13 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         if (exchange_masks) { mask_results = token_masks_->results(); }
         CUDA_CHECK(cudaEventElapsedTime(&last_replay_ms_, replay_start_.get(), replay_stop_.get()));
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) { helper_->finish_round(); }
+        if (helpers_) { helpers_->finish_round(); }
 #endif
     } catch (...) {
         // Graph A's first GDN layers may already have folded the rows' deferred prefixes.
         if (layers_submitted) { settle_round_prefixes(lanes, RoundOutcome::Failed); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) {
+        if (helpers_) {
             drain_helper_round();
             throw;
         }

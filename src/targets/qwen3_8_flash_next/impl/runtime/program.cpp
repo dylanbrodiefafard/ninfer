@@ -657,6 +657,94 @@ void qualify_two_instance_readbacks(const LoadedModel& model, ExpertHelperSet& h
     std::cerr << "expert-helper two-instance readbacks: hot abandoned beside cold, both exact\n";
 }
 
+// Qualification (SharedDeviceTest, before the two-helper refusal): the set's round coordination
+// over both instances, with the 5090's side of a round played by SKIP requests (no expert work)
+// on every layer of both helpers' primary rings. A clean round joins; a cancelled round drains
+// both helpers reusably; an injected cold start failure after the hot start and an injected hot
+// launch failure each fail the round and drain both helpers, which stay reusable; an injected
+// cold launch failure after the round began fails it, aborts the cold round and leaves only the
+// cold helper poisoned, so the set refuses the next round while the hot helper stays clean.
+// Throws std::runtime_error when a case ends otherwise; helper failures propagate.
+void qualify_two_instance_rounds(ExpertHelperSet& helpers, cudaStream_t stream) {
+    using Fault        = ExpertHelperSet::RoundFault;
+    ExpertHelper& hot  = helpers.helper(ExpertHelperRole::Hot);
+    ExpertHelper& cold = helpers.helper(ExpertHelperRole::Cold);
+    const std::array<ExpertRoundPanels, kMaxExpertHelpers> rings = {hot.cuda_view().rounds[0],
+                                                                    cold.cuda_view().rounds[0]};
+    // A zero compact count makes every request a SKIP packet of the round's one column.
+    for (const ExpertRoundPanels& ring : rings) {
+        CUDA_CHECK(cudaMemsetAsync(ring.compact_count, 0, sizeof(std::uint32_t), stream));
+    }
+    // As Forward orders a round: the 5090's requests are queued before the cold launch.
+    const auto clean_round = [&] {
+        helpers.begin_round(1, 1, HelperRoundSplit::Whole);
+        for (const ExpertRoundPanels& ring : rings) {
+            for (std::uint32_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+                expert_mailbox_cuda_publish(ring.mailbox, layer, nullptr, nullptr, nullptr,
+                                            ring.compact_count, 1, stream);
+            }
+        }
+        helpers.launch_cold_round();
+        helpers.finish_round();
+    };
+    const auto require = [](bool valid, const char* message) {
+        if (!valid) {
+            throw std::runtime_error(std::string("expert helper two-instance rounds: ") + message);
+        }
+    };
+    const auto clean = [](const ExpertHelper& helper) {
+        try {
+            helper.check_failure();
+        } catch (const HipError&) { return false; }
+        return true;
+    };
+    // The round fails with the injected fault's HipError; true when that is what it threw.
+    const auto fails_injected = [&](ExpertHelperRole role, Fault fault, bool launch_cold) {
+        helpers.inject_round_fault(role, fault);
+        try {
+            helpers.begin_round(1, 1, HelperRoundSplit::Whole);
+            if (launch_cold) { helpers.launch_cold_round(); }
+        } catch (const HipError& error) {
+            helpers.cancel_and_drain();
+            return std::string_view(error.what()).find("injected") != std::string_view::npos;
+        }
+        helpers.cancel_and_drain();
+        return false;
+    };
+    clean_round();
+    helpers.begin_round(1, 1, HelperRoundSplit::Whole);
+    helpers.launch_cold_round();
+    helpers.cancel_and_drain();
+    require(clean(hot) && clean(cold), "a cancelled round left a helper poisoned");
+    clean_round();
+    require(fails_injected(ExpertHelperRole::Cold, Fault::Start, false),
+            "a cold start failure did not fail the round");
+    require(clean(hot) && clean(cold), "a cold start failure left a helper poisoned");
+    clean_round();
+    require(fails_injected(ExpertHelperRole::Hot, Fault::Launch, false),
+            "a hot launch failure did not fail the round");
+    require(clean(hot) && clean(cold), "a hot launch failure left a helper poisoned");
+    clean_round();
+    require(fails_injected(ExpertHelperRole::Cold, Fault::Launch, true),
+            "a cold launch failure did not fail the round");
+    require(clean(hot) && !clean(cold) && cold.round_poisoned(),
+            "a cold launch failure did not poison the cold helper alone");
+    bool refused = false;
+    try {
+        helpers.check_failure();
+    } catch (const HipError& error) {
+        refused = std::string_view(error.what()).starts_with("cold expert helper");
+    }
+    require(refused, "the set did not report the poisoned cold helper");
+    refused = false;
+    try {
+        helpers.begin_round(1, 1, HelperRoundSplit::Whole);
+    } catch (const HipError&) { refused = true; }
+    require(refused && clean(hot), "a round began on a set with a poisoned helper");
+    std::cerr << "expert-helper two-instance rounds: clean, cancelled, cold start, hot launch and "
+                 "cold launch failures, both drained\n";
+}
+
 #endif
 
 // A primary-only Program shares the model's complete host store.
@@ -833,7 +921,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                                       device.stream, dflash_.get()
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
                                                                          ,
-                                                      helpers_ ? &helpers_->hot() : nullptr
+                                                      helpers_.get()
 #endif
                                        );
                                    })),
@@ -901,9 +989,11 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                         [this] { records_.release_on_teardown(); });
         }
         if (helpers_->size() == 2) {
-            if (adaptive &&
-                options.expert_helper_instances == ExpertHelperInstances::SharedDeviceTest) {
-                qualify_two_instance_readbacks(model, *helpers_, records_.checksums);
+            if (options.expert_helper_instances == ExpertHelperInstances::SharedDeviceTest) {
+                if (adaptive) {
+                    qualify_two_instance_readbacks(model, *helpers_, records_.checksums);
+                }
+                qualify_two_instance_rounds(*helpers_, device.stream);
             }
             // Both banks are allocated and their uploads verified; rounds over two helpers do
             // not exist, so the start stops here.

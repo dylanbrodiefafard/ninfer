@@ -7,6 +7,7 @@
 #include "runtime/expert_helper_profile.h"
 
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
@@ -66,6 +67,7 @@ ExpertHelperSet::ExpertHelperSet(const LoadedModel& model, const ExpertHelperSet
 ExpertHelperSet::~ExpertHelperSet() {
     // Every helper joins before any is destroyed: a helper's copies may use a shared range that
     // the other's failure would otherwise leave registered over freed memory, or unregister under.
+    cancel_and_drain();
     bool settled = !retain_;
     for (std::size_t index = 0; index < count_; ++index) {
         settled = helpers_[index]->settle_for_teardown() && settled;
@@ -323,6 +325,129 @@ void ExpertHelperSet::qualify_aliases(const HipSharedHostRegistration& registrat
         helpers_[index]->qualify_host_alias(registration.host(), registration.alias(index));
     }
     hot().bind_device();
+}
+
+void ExpertHelperSet::begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split) {
+    start_every([&](std::size_t index) {
+        static_cast<void>(helpers_[index]->start_round(rows, width, split));
+    });
+    try {
+        take_fault(kHot, RoundFault::Launch);
+        helpers_[kHot]->launch_round();
+    } catch (...) {
+        // Graph A has not been launched, so no 5090 work of the round waits on a helper.
+        cancel_and_drain();
+        throw;
+    }
+}
+
+void ExpertHelperSet::launch_cold_round() {
+    if (count_ < kMaxExpertHelpers) { return; }
+    try {
+        take_fault(kCold, RoundFault::Launch);
+        helpers_[kCold]->launch_round();
+    } catch (...) {
+        // Graph A already waits on the cold helper's responses: the abort ends those waits now.
+        helpers_[kCold]->abort_round(ExpertHostAbort::Runtime);
+        throw;
+    }
+    // Later HIP work of the Program expects the hot device current.
+    hot().bind_device();
+}
+
+void ExpertHelperSet::begin_prefill_round(std::span<const std::uint32_t> requests) {
+    if (requests.size() != count_) {
+        throw std::invalid_argument("expert helper set: a prefill round needs one request count "
+                                    "per helper");
+    }
+    start_every([&](std::size_t index) {
+        static_cast<void>(helpers_[index]->begin_prefill_round(requests[index]));
+    });
+}
+
+void ExpertHelperSet::finish_round() {
+    // Every helper's HIP streams first: a runtime fault there aborts every other helper's round
+    // before the shared CUDA stream is joined, so the 5090's waits on that helper end at once.
+    for (std::size_t index = 0; index < count_; ++index) {
+        if (helpers_[index]->join_helper_streams()) { continue; }
+        for (std::size_t other = 0; other < count_; ++other) {
+            if (other != index) { helpers_[other]->abort_round(ExpertHostAbort::OtherHelper); }
+        }
+    }
+    std::exception_ptr first;
+    for (std::size_t index = 0; index < count_; ++index) {
+        try {
+            helpers_[index]->finish_round();
+        } catch (...) {
+            if (!first) { first = std::current_exception(); }
+            stop_after(index);
+        }
+    }
+    if (first) { std::rethrow_exception(first); }
+    if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
+}
+
+void ExpertHelperSet::cancel_and_drain() noexcept {
+    // Every round is cancelled before the first join, so the helpers drain together.
+    for (std::size_t index = 0; index < count_; ++index) { helpers_[index]->cancel_round(); }
+    for (std::size_t index = 0; index < count_; ++index) {
+        helpers_[index]->cancel_and_drain();
+        stop_after(index);
+    }
+}
+
+void ExpertHelperSet::check_failure() const {
+    for (std::size_t index = 0; index < count_; ++index) {
+        if (count_ == 1) {
+            helpers_[index]->check_failure();
+            continue;
+        }
+        try {
+            helpers_[index]->check_failure();
+        } catch (const HipError& error) {
+            throw HipError(std::string(index == kHot ? "hot" : "cold") + " expert helper " +
+                           pcis_[index] + ": " + error.what());
+        }
+    }
+}
+
+void ExpertHelperSet::inject_round_fault(ExpertHelperRole role, RoundFault fault) {
+    static_cast<void>(helper(role));
+    faults_[role == ExpertHelperRole::Hot ? kHot : kCold] = fault;
+}
+
+template <class Start>
+void ExpertHelperSet::start_every(Start&& start) {
+    for (std::size_t index = 0; index < count_; ++index) {
+        try {
+            take_fault(index, RoundFault::Start);
+            start(index);
+        } catch (...) {
+            // The helpers started so far have no HIP work queued and the 5090 none for the round,
+            // so their cancelled rounds drain at once; the helper that threw has no round.
+            cancel_and_drain();
+            throw;
+        }
+    }
+}
+
+void ExpertHelperSet::take_fault(std::size_t index, RoundFault fault) {
+    if (faults_[index] != fault) { return; }
+    faults_[index].reset();
+    throw HipError(std::string("expert helper set: injected ") +
+                   (fault == RoundFault::Start ? "start" : "launch") + " failure of the " +
+                   (index == kHot ? "hot" : "cold") + " helper");
+}
+
+void ExpertHelperSet::stop_after(std::size_t index) noexcept {
+    const bool poisoned = helpers_[index]->round_poisoned();
+    for (std::size_t later = index + 1; later < count_; ++later) {
+        if (poisoned) {
+            helpers_[later]->abort_round(ExpertHostAbort::OtherHelper);
+        } else {
+            helpers_[later]->cancel_round();
+        }
+    }
 }
 
 std::string ExpertHelperSet::describe() const { return description_; }

@@ -801,7 +801,7 @@ The commit then:
 
 For bank-table entries, a commit into H writes the entry after the copy-event wait (H3), and a
 commit out of H clears it. Both kernels run on the HIP execution stream before the next
-`begin_round`. Prefill splits by the local bit, so each prefill round, super-chunk included, sees the
+round's launch (`ExpertHelper::launch_round`). Prefill splits by the local bit, so each prefill round, super-chunk included, sees the
 directory as it stands at its start (L2).
 
 **Side table (stage 4a, merged).** The startup-fixed per-class `MoeMirrorSide` word only chooses

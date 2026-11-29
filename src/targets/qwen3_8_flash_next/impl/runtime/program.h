@@ -119,7 +119,8 @@ struct ProgramOptions {
     // admitted PCI addresses (validate_expert_helper_option) and, exactly with two, the role
     // assignment that admission resolved from sysfs. OFF builds reject a supplied address before
     // allocating lane state; an empty list preserves the ordinary path. Two helpers (two
-    // addresses, or ExpertHelperInstances::SharedDeviceTest) are constructed, placed and uploaded,
+    // addresses, or ExpertHelperInstances::SharedDeviceTest) are constructed, placed and uploaded
+    // (SharedDeviceTest then also qualifies the set's round coordination over both instances),
     // then fail construction with the set's line: two-helper execution is not implemented.
     std::vector<std::string> expert_helper_pcis;
     std::optional<ExpertHelperRoleAssignment> expert_helper_roles;

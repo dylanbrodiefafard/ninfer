@@ -130,7 +130,28 @@ uploaded and verified, Program construction fails with the set's line. A qualifi
 option (`ExpertHelperInstances::SharedDeviceTest`, the Flash-Next real test's
 `--helper-two-instance-startup`) runs two instances on the one device of a single address, each
 planned with a fixed 14 GB bank budget; with adaptive residency it also reads a mirror record back
-on the cold instance beside an abandoned readback on the hot one before the refusal. The flag
+on the cold instance beside an abandoned readback on the hot one before the refusal, and in either
+residency it runs the round coordination below over both instances with SKIP requests: a clean
+round, a cancelled one, and injected cold start, hot launch and cold launch failures
+(`ExpertHelperSet::inject_round_fault`).
+
+Rounds belong to the set, which Forward calls for every round. Each helper's mailbox keeps its own
+sequence space and watchdog, which disarms once that helper's response words are all published or
+at its own join, so neither helper's completion ends the other's deadline; only the set acts
+across helpers. `begin_round` starts every helper's mailbox round in role order
+(`ExpertHelper::start_round`: sequence, shape, watchdog) and launches the hot helper's HIP graph,
+all before CUDA graph A; `launch_cold_round` launches the cold helper's graph after graph A, whose
+pre-layer work precedes the first request, so that launch leaves the host's critical path (a no-op
+with one helper). A start that throws after another succeeded, or a failed hot launch, cancels and
+drains every started round before graph A, and the round fails. A failed cold launch aborts the
+cold round at once through the mailbox's host abort (`ExpertMailbox::abort`, Host `Runtime`),
+which writes the abort and cancellation lines, so graph A's cold acquires drain instead of waiting
+out their 5 s layer deadline, and the cold helper is poisoned. `finish_round` joins the helpers in
+role order, each its HIP streams and then the CUDA stream; when one join fails, every helper not
+yet joined has its round aborted (Host `OtherHelper`) before its join if that failure was fatal,
+or cancelled if it was benign. `cancel_and_drain`, the exception and teardown path, cancels every
+round, then drains them in the same order with the same rule. A poisoned helper fails every later
+Forward entry with an error naming its role and address; there is no fallback. The flag
 remains recognized in OFF builds only to report "expert helper requires a build with
 NINFER_ENABLE_HIP_EXPERT_HELPER=ON"; that is validation, not an execution stub.
 `src/targets/registry.cpp::reject_flash_next_options` rejects it on the 27B identity. Flash-Next
@@ -402,7 +423,8 @@ scales, and the round's routed-id panel (`ExpertHelper::cuda_device_bytes`). Non
 host exchange allocation. Initialize backing storage once so
 fixed-capacity DMA never reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HIP.
 
-For every round, target `ExpertHelper::begin_round(rows, width, split)` launches the
+For every round, `ExpertHelper::start_round(rows, width, split)` begins the helper's mailbox round
+and `ExpertHelper::launch_round` (both called by `ExpertHelperSet::begin_round`) launches the
 pre-instantiated HIP graph of the round's shape (T, and for a pipelined round the first half's
 columns), serialized on one helper stream with reusable VRAM scratch: per layer L and packet (one
 packet per layer, or two for a pipelined round, §12), one import kernel

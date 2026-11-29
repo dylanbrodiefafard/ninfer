@@ -289,12 +289,21 @@ public:
     enum class BulkCopyFault : std::uint8_t { Hold, Expiry, Failure };
     void inject_bulk_copy_fault(BulkCopyFault fault,
                                 std::chrono::microseconds hold = std::chrono::microseconds{0});
-    // No CPU per-layer work. begin launches the round shape's pre-instantiated HIP graph (48
-    // layer programs, or 96 for a pipelined round: each layer's first half, then its second)
-    // before CUDA A; a Halves split must be one round_split selects. finish joins both streams and
-    // reports any first error before callers may license output.
-    [[nodiscard]] std::uint64_t begin_round(std::int32_t rows, std::int32_t width,
+    // A decode or verification round, coordinated by ExpertHelperSet; no CPU per-layer work.
+    // start_round begins the mailbox round (sequence, shape and watchdog) and returns its
+    // sequence; a Halves split must be one round_split selects. launch_round then launches the
+    // round shape's pre-instantiated HIP graph (48 layer programs, or 96 for a pipelined round:
+    // each layer's first half, then its second); std::logic_error without a started decode
+    // round or for a second launch of one. A failed launch leaves the round active for the caller
+    // to drain. join_helper_streams joins the round's HIP streams only
+    // (ExpertMailbox::join_helper_streams) and returns false on a runtime fault. finish_round
+    // joins whatever is left of the HIP streams and the CUDA stream and reports any first error
+    // before callers may license output; on failure it drains the round (cancel_and_drain) before
+    // rethrowing.
+    [[nodiscard]] std::uint64_t start_round(std::int32_t rows, std::int32_t width,
                                             HelperRoundSplit split);
+    void launch_round();
+    [[nodiscard]] bool join_helper_streams() noexcept;
     void finish_round();
     // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
@@ -318,7 +327,15 @@ public:
     void seal_prefill_round();
     // Idle-boundary check used by every Forward entry point; poisoned state cannot be reused.
     void check_failure() const;
+    // Benign cancellation of the active round (ExpertMailbox::cancel); a no-op at idle.
     void cancel_round() noexcept;
+    // Host abort of the active round (ExpertMailbox::abort): poisons the helper and ends every
+    // wait of the round at once; a no-op at idle.
+    void abort_round(ExpertHostAbort cause) noexcept;
+    // At an idle boundary: true when the mailbox can begin no further round (a fatal round
+    // failure or a failed runtime join). False while a round is active; mirror and bank-copy
+    // failures, which check_failure also reports, do not count.
+    [[nodiscard]] bool round_poisoned() const noexcept;
     // Host abort: joins both runtimes and retires execution tracking. Benign cancellation
     // leaves reusable idle storage; real failures remain visible through check_failure().
     void cancel_and_drain() noexcept;

@@ -2436,9 +2436,11 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
 // Two helper instances on the one R9700 (ExpertHelperInstances::SharedDeviceTest) at a 64K-token
 // KV pool, with the residency `inputs` selects: the 26.1 GB complement of P splits into a 14 GB
 // hot bank and a nonempty cold bank. Construction must place both banks, upload and verify both,
-// and then refuse with the set's line, since two-helper execution is not implemented. Any other
-// failure (a reserve or free-VRAM growth error from the instances' shared device, an empty cold
-// bank, an overflow) fails the test.
+// pass the set's two-instance round qualification (clean, cancelled and injected start and launch
+// failures, each draining both instances) and then refuse with the set's line, since two-helper
+// execution is not implemented. Any other failure (a reserve or free-VRAM growth error from the
+// instances' shared device, an empty cold bank, an overflow, a failed round case) fails the
+// test.
 void helper_two_instance_startup(const Inputs& inputs, std::string_view pci) {
     constexpr std::int32_t kContext = 65536;
     ninfer::DeviceContext device(0);
