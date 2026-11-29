@@ -27,8 +27,6 @@ constexpr std::int32_t kCopies    = ops::kMhcCopies;
 constexpr std::int32_t kWindowRow = 528;
 constexpr std::int32_t kCombMixes = kCopies * kCopies;
 
-// The workspace layout for T columns and H head columns: persistent buffers, then one region
-// shared by the phase buffers (each phase's scope restores the cursor).
 // Elements between consecutive layers' route ids: six per column, rounded up to whole 16-byte
 // units so every layer's I32 [6, T] block is 16-byte aligned (the router and expert Ops require
 // it).
@@ -52,6 +50,8 @@ std::size_t attention_op_workspace_bytes(State& state, std::int32_t t) {
     return bytes;
 }
 
+// The workspace layout for T columns and H head columns: persistent buffers, then one region
+// shared by the phase buffers (each phase's scope restores the cursor).
 template <class Allocator>
 ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops) {
     ForwardBuffers b;

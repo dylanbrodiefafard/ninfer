@@ -65,6 +65,8 @@ def engine_logits(path: Path, stride: int, n_tokens: int) -> tuple[np.ndarray, n
     causal)."""
     logits = np.load(path, mmap_mode="r")
     positions = np.arange(logits.shape[0]) * stride
+    if positions.size == 0:
+        raise SystemExit(f"{path}: no logits")
     if positions[-1] >= n_tokens:
         raise SystemExit(f"{path}: {logits.shape[0]} rows at stride {stride} exceed the panel")
     return logits, positions
