@@ -2433,26 +2433,44 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
               << " boundary bank reads, " << final_sweep << " records swept\n";
 }
 
-// Two helper instances on the one R9700 (ExpertHelperInstances::SharedDeviceTest) at a 64K-token
-// KV pool, with the residency `inputs` selects: the 26.1 GB complement of P splits into a 14 GB
+// The round shape of a two-instance startup: Narrow serves one 64K-token lane without
+// speculation; Wide serves six 4K-token lanes with DFlash K7, so its widest round has 48 columns
+// and both instances' requests take the request-DMA route with its writer guard and seal, which
+// the hot seal case holds on the hot instance.
+enum class TwoInstanceShape : std::uint8_t { Narrow, Wide };
+
+// Two helper instances on the one R9700 (ExpertHelperInstances::SharedDeviceTest), Narrow at a
+// 64K-token KV pool, with the residency `inputs` selects: the complement of P splits into a 14 GB
 // hot bank and a nonempty cold bank. Construction must place both banks, upload and verify both,
-// pass the set's two-instance round qualification (clean, cancelled and injected start and launch
-// failures, each draining both instances) and then refuse with the set's line, since two-helper
-// execution is not implemented. Any other failure (a reserve or free-VRAM growth error from the
-// instances' shared device, an empty cold bank, an overflow, a failed round case) fails the
-// test.
-void helper_two_instance_startup(const Inputs& inputs, std::string_view pci) {
+// pass the set's two-instance qualification (with adaptive residency the readbacks; the round cases
+// of qualify_two_instance_rounds, ending with `end`, the hot seal only in the Wide shape) and then
+// refuse with the set's line, since two-helper execution is not implemented. Any other failure (a
+// reserve or free-VRAM growth error from the instances' shared device, an empty cold bank, an
+// overflow, a failed case) fails the test.
+void helper_two_instance_startup(const Inputs& inputs, std::string_view pci,
+                                 fn::ExpertHelperTwoInstanceEnd end, TwoInstanceShape shape) {
     constexpr std::int32_t kContext = 65536;
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(inputs.artifact);
     const fn::LoadedModel model(reader, device);
     fn::ProgramOptions options;
-    options.ngram_table             = inputs.ngram_table;
-    options.context_tokens          = kContext;
-    options.lanes                   = 1;
-    options.kv_capacity_tokens      = kContext;
-    options.expert_helper_pcis      = {ninfer::normalize_helper_pci(pci)};
-    options.expert_helper_instances = fn::ExpertHelperInstances::SharedDeviceTest;
+    options.ngram_table                    = inputs.ngram_table;
+    options.context_tokens                 = kContext;
+    options.lanes                          = 1;
+    options.kv_capacity_tokens             = kContext;
+    options.expert_helper_pcis             = {ninfer::normalize_helper_pci(pci)};
+    options.expert_helper_instances        = fn::ExpertHelperInstances::SharedDeviceTest;
+    options.expert_helper_two_instance_end = end;
+    if (shape == TwoInstanceShape::Wide) {
+        require(model.view().dflash.has_value(), "the wide shape needs the DFlash companion");
+        // The drafter and six lanes take 5090 memory from P, which grows the complement both
+        // banks must hold; the smaller KV pool returns part of it.
+        options.lanes                    = 6;
+        options.context_tokens           = 4096;
+        options.kv_capacity_tokens       = std::int64_t{options.lanes} * options.context_tokens;
+        options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+        options.speculative.draft_tokens = fn::kDflashMaxK;
+    }
     apply_residency(options, inputs);
     bool refused = false;
     try {
@@ -2464,8 +2482,9 @@ void helper_two_instance_startup(const Inputs& inputs, std::string_view pci) {
         if (!refused) { throw; }
     }
     require(refused, "a two-instance Program started");
-    std::cout << "helper two-instance startup: both banks placed and uploaded at " << kContext
-              << " KV tokens, then refused\n";
+    std::cout << "helper two-instance startup: both banks placed and uploaded at "
+              << *options.kv_capacity_tokens << " KV tokens and " << options.lanes
+              << " lanes, qualified, then refused\n";
 }
 
 // A real startup and controlled refill: every warm mirror equals its bank record; then seed one
@@ -2771,13 +2790,40 @@ int main(int argc, char** argv) {
             helper_residency(inputs, pci, mode == "--helper-residency");
             return 0;
         }
-        if (mode == "--helper-two-instance-startup") {
+        // --helper-two-instance-startup [cold-launch|cold-deadline|cross-abort] [wide]: the case
+        // that ends the round qualification (cold-launch by default) and the round shape.
+        if (argc >= 2 && std::string_view(argv[1]) == "--helper-two-instance-startup") {
+            auto end   = fn::ExpertHelperTwoInstanceEnd::ColdLaunch;
+            auto shape = TwoInstanceShape::Narrow;
+            int arg    = 2;
+            if (arg < argc) {
+                const std::string_view name = argv[arg];
+                if (name == "cold-deadline") {
+                    end = fn::ExpertHelperTwoInstanceEnd::ColdDeadline;
+                    ++arg;
+                } else if (name == "cross-abort") {
+                    end = fn::ExpertHelperTwoInstanceEnd::CrossAbort;
+                    ++arg;
+                } else if (name == "cold-launch") {
+                    ++arg;
+                }
+            }
+            if (arg < argc && std::string_view(argv[arg]) == "wide") {
+                shape = TwoInstanceShape::Wide;
+                ++arg;
+            }
+            if (arg != argc) {
+                std::cerr << "usage: " << argv[0]
+                          << " [--with-helper [--adaptive]] --helper-two-instance-startup "
+                             "[cold-launch|cold-deadline|cross-abort] [wide]\n";
+                return 2;
+            }
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {
                 std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
                 return 77;
             }
-            helper_two_instance_startup(inputs, pci);
+            helper_two_instance_startup(inputs, pci, end, shape);
             return 0;
         }
         if (mode == "--helper-mirrors") {

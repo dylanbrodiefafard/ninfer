@@ -985,6 +985,14 @@ void ExpertHelper::inject_bulk_copy_fault(BulkCopyFault fault, std::chrono::micr
     }
 }
 
+void ExpertHelper::inject_round_hold(RoundHold stream, std::chrono::microseconds hold) {
+    if (hold.count() <= 0) { throw std::invalid_argument("a round hold needs a duration"); }
+    const auto ticks = static_cast<std::uint64_t>(static_cast<double>(hold.count()) *
+                                                  impl_->wall_clock_ticks_per_us);
+    hold_stream(stream == RoundHold::Import ? impl_->stream : impl_->prefill_response_stream,
+                ticks);
+}
+
 bool ExpertHelper::drain_bulk_copies() noexcept {
     impl_->device.bind();
     return impl_->bulk_copies_settled();
@@ -1135,6 +1143,21 @@ void ExpertHelper::check_failure() const {
                        " side=" + std::to_string(static_cast<unsigned>(error.side)) +
                        " code=" + std::to_string(static_cast<unsigned>(error.code)));
     }
+}
+
+ExpertWireFailure ExpertHelper::wire_failure() const { return impl_->mailbox.failure(); }
+
+std::chrono::microseconds ExpertHelper::import_wait(std::uint32_t layer) const {
+    if (layer >= kExpertMailboxLayers) {
+        throw std::invalid_argument("expert helper import stamp layer outside the ring");
+    }
+    const auto& stamps = impl_->mailbox.hip_round_times()
+                             .hip[static_cast<std::size_t>(ExpertDecodeRing::Primary)][layer];
+    const std::uint64_t ticks = stamps.import_acquired > stamps.import_start
+                                    ? stamps.import_acquired - stamps.import_start
+                                    : 0;
+    return std::chrono::microseconds{
+        static_cast<std::int64_t>(static_cast<double>(ticks) / impl_->wall_clock_ticks_per_us)};
 }
 
 void ExpertHelper::cancel_round() noexcept { impl_->mailbox.cancel(); }

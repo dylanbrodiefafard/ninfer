@@ -31,6 +31,12 @@ class LoadedModel;
 // the fixed kExpertHelperTestBankBytes bank budget, so the two-helper startup runs on one card.
 enum class ExpertHelperInstances : std::uint8_t { PerDevice, SharedDeviceTest };
 
+// Qualification only (SharedDeviceTest): the round case that ends the two-instance round
+// qualification. Each leaves a helper poisoned for good, so one startup runs exactly one of them:
+// a cold launch failure after the round began, a cold-only layer deadline, or a join fault of the
+// hot helper that aborts the cold helper's round.
+enum class ExpertHelperTwoInstanceEnd : std::uint8_t { ColdLaunch, ColdDeadline, CrossAbort };
+
 // The bank budget of each SharedDeviceTest instance. Two such banks and both instances' reserves
 // fit one 34.2 GB R9700, and at a 64K-token KV pool the 26.1 GB complement of P splits into a full
 // hot bank and a nonempty cold bank.
@@ -188,23 +194,33 @@ public:
     // failed helper, or cancelled if it was benign, so it drains at once instead of at its
     // deadlines. Every helper is joined; the first failure propagates and no output of the round
     // is licensed. A helper whose HIP join waits on 5090 work that waits on the other helper is
-    // still bounded only by the 5090's layer deadline or that helper's watchdog. With two
-    // helpers a successful finish leaves the hot device current, as launch_cold_round does.
+    // still bounded only by the 5090's layer deadline or that helper's watchdog. With two helpers
+    // a successful finish leaves the hot device current, as launch_cold_round does.
     void finish_round();
     // Exception and teardown path: cancels every helper's active round, then drains them in role
     // order (ExpertHelper::cancel_and_drain); a helper whose drain leaves it poisoned aborts the
     // rounds of the helpers after it before their drains, as finish_round does. Benign
-    // cancellation leaves every helper reusable. Never throws; the current HIP device afterwards
-    // is unspecified, and every helper call binds its own.
+    // cancellation leaves every helper reusable. Never throws.
+    //
+    // Current HIP device. Cancelling and aborting a round only store to the mailbox's mapped
+    // lines and make no HIP call; each drain's joins bind the device of the stream they join, so
+    // afterwards the current device is the last drained helper's. No later call relies on it:
+    // every ExpertHelper call that issues HIP work binds its helper's device first, and the
+    // Program binds the hot device before it constructs a HIP object, which takes the current
+    // device (Program::verify_expert_residency).
     void cancel_and_drain() noexcept;
     // The first poisoned helper's failure in role order (ExpertHelper::check_failure); with two
     // helpers the HipError names the helper's role and address. There is no fallback: a poisoned
     // helper fails every later round of the set.
     void check_failure() const;
-    // Qualification only: the next begin_round's or begin_prefill_round's start (Start) or the
-    // next launch (Launch) of the helper of `role` throws HipError in place of that call, once;
-    // std::logic_error for Cold in a one-helper set.
-    enum class RoundFault : std::uint8_t { Start, Launch };
+    // Qualification only, once per injection, for the helper of `role` (std::logic_error for Cold
+    // in a one-helper set): the next begin_round's or begin_prefill_round's start (Start) or the
+    // next launch (Launch) throws HipError in place of that call; the next finish_round's join of
+    // its HIP streams (Join) reports a runtime fault once the streams have joined, so the set
+    // aborts its round (ExpertHostAbort::Runtime, the abort a faulted join makes) and every other
+    // helper's round (ExpertHostAbort::OtherHelper). Unlike a real join fault, the injected one
+    // leaves the streams joined, so teardown need not retain the helper.
+    enum class RoundFault : std::uint8_t { Start, Launch, Join };
     void inject_round_fault(ExpertHelperRole role, RoundFault fault);
 
 private:
@@ -230,8 +246,10 @@ private:
     // rounds (cancel_and_drain) and rethrows.
     template <class Start>
     void start_every(Start&& start);
-    // Throws the injected HipError when `fault` is pending for role index `index`, clearing it.
-    void take_fault(std::size_t index, RoundFault fault);
+    // True, clearing it, when `fault` is pending for role index `index`.
+    [[nodiscard]] bool take_fault(std::size_t index, RoundFault fault) noexcept;
+    // The HipError an injected fault of role index `index` throws (Start and Launch).
+    [[nodiscard]] static HipError injected_failure(std::size_t index, RoundFault fault);
     // After the join or drain of role index `index`: aborts every later helper's round when that
     // helper is poisoned, otherwise cancels it.
     void stop_after(std::size_t index) noexcept;

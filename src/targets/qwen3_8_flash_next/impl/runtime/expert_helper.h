@@ -289,6 +289,15 @@ public:
     enum class BulkCopyFault : std::uint8_t { Hold, Expiry, Failure };
     void inject_bulk_copy_fault(BulkCopyFault fault,
                                 std::chrono::microseconds hold = std::chrono::microseconds{0});
+    // Qualification only: holds of this helper's side of the next round, each a kernel that keeps
+    // one helper stream busy for `hold` (positive; std::invalid_argument otherwise) ahead of the
+    // work queued on it later. Import holds the execution stream, so the next decode round's
+    // graph or the next prefill request's import starts late, and with it every response of that
+    // round; Response holds the prefill response stream, so the next prefill export, and so its
+    // response, is late while imports and compute proceed. A decode response has no separate
+    // hold: the helper Op publishes it inside the round's graph. Launch failures throw HipError.
+    enum class RoundHold : std::uint8_t { Import, Response };
+    void inject_round_hold(RoundHold stream, std::chrono::microseconds hold);
     // A decode or verification round, coordinated by ExpertHelperSet; no CPU per-layer work.
     // start_round begins the mailbox round (sequence, shape and watchdog) and returns its
     // sequence; a Halves split must be one round_split selects. launch_round then launches the
@@ -327,6 +336,14 @@ public:
     void seal_prefill_round();
     // Idle-boundary check used by every Forward entry point; poisoned state cannot be reused.
     void check_failure() const;
+    // The mailbox's latched failure record (ExpertMailbox::failure): code None when clean. Only at
+    // an idle boundary (std::logic_error during a round).
+    [[nodiscard]] ExpertWireFailure wire_failure() const;
+    // Qualification only: how long the last joined decode round's import of `layer` (< 48) on the
+    // primary ring waited, from its entry to the end of its acquire, seal included, from the
+    // helper's wall-clock stamps (ExpertMailbox::hip_round_times; std::logic_error unless at a
+    // joined boundary, std::invalid_argument for a layer outside the ring).
+    [[nodiscard]] std::chrono::microseconds import_wait(std::uint32_t layer) const;
     // Benign cancellation of the active round (ExpertMailbox::cancel); a no-op at idle.
     void cancel_round() noexcept;
     // Host abort of the active round (ExpertMailbox::abort): poisons the helper and ends every

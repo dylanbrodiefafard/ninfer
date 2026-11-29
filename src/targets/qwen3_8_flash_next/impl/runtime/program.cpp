@@ -617,75 +617,101 @@ std::pair<std::uint64_t, std::size_t> first_f3_bank_record(const LoadedModel& mo
 }
 
 // Qualification (SharedDeviceTest with adaptive residency, before the two-helper refusal): the
-// instances' mirror readbacks are independent. The hot instance abandons a readback still in
-// flight; the cold instance reads a record back beside that drain; the hot drain then settles
-// and a second hot readback completes. Both records read back equal their startup checksums.
-// Throws std::runtime_error on a mismatch; HIP failures propagate.
+// instances' mirror readbacks are independent. A 300 ms copy-stream hold keeps the hot instance's
+// readback in flight after the hot instance abandons it, so the hot instance refuses a new
+// readback while its own drains and the cold instance reads a record back beside that drain; the
+// hot drain then settles and a second hot readback completes. Whether the cold copy also
+// overlaps the held one depends on how the HIP runtime maps the instances' streams onto hardware
+// queues, so it is not asserted. Both records read back equal their startup checksums. Throws
+// std::runtime_error when a step ends otherwise; HIP failures propagate.
 void qualify_two_instance_readbacks(const LoadedModel& model, ExpertHelperSet& helpers,
                                     std::span<const std::uint64_t> checksums) {
+    constexpr std::chrono::milliseconds kDrainHold{300};
     ExpertHelper& hot                      = helpers.helper(ExpertHelperRole::Hot);
     ExpertHelper& cold                     = helpers.helper(ExpertHelperRole::Cold);
     const auto [hot_address, hot_record]   = first_f3_bank_record(model, hot);
     const auto [cold_address, cold_record] = first_f3_bank_record(model, cold);
-    const auto read_back                   = [](ExpertHelper& helper, std::uint64_t address) {
-        if (!helper.begin_mirror_readback(address)) {
-            throw std::runtime_error("expert helper two-instance check: a readback did not start");
+    const auto require                     = [](bool valid, const char* message) {
+        if (!valid) {
+            throw std::runtime_error(std::string("expert helper two-instance check: ") + message);
         }
+    };
+    const auto read_back = [&](ExpertHelper& helper, std::uint64_t address) {
+        require(helper.begin_mirror_readback(address), "a readback did not start");
         const void* const bytes = helper.mirror_readback(MirrorReadback::Wait);
-        if (bytes == nullptr) {
-            throw std::runtime_error("expert helper two-instance check: a waited readback did "
-                                     "not complete");
-        }
+        require(bytes != nullptr, "a waited readback did not complete");
         return expert_record_checksum({static_cast<const std::byte*>(bytes),
                                        static_cast<std::size_t>(ops::kMoeF3RecordBytes)});
     };
-    if (!hot.begin_mirror_readback(hot_address)) {
-        throw std::runtime_error("expert helper two-instance check: a readback did not start");
-    }
+    hot.inject_bulk_copy_fault(ExpertHelper::BulkCopyFault::Hold, kDrainHold);
+    require(hot.begin_mirror_readback(hot_address), "a readback did not start");
     hot.abandon_mirror_readback();
+    require(!hot.begin_mirror_readback(hot_address),
+            "the hot instance began a readback while its abandoned one drained");
     const bool cold_exact = read_back(cold, cold_address) == checksums[cold_record];
-    if (!hot.settle_mirror_drain(MirrorReadback::Wait)) {
-        throw std::runtime_error("expert helper two-instance check: the abandoned readback did "
-                                 "not settle");
-    }
+    require(hot.settle_mirror_drain(MirrorReadback::Wait), "the abandoned readback did not settle");
     const bool hot_exact = read_back(hot, hot_address) == checksums[hot_record];
-    if (!cold_exact || !hot_exact) {
-        throw std::runtime_error(std::string("expert helper two-instance check: the ") +
-                                 (cold_exact ? "hot" : "cold") +
-                                 " instance read back other bytes than its startup record");
-    }
-    std::cerr << "expert-helper two-instance readbacks: hot abandoned beside cold, both exact\n";
+    require(cold_exact && hot_exact,
+            cold_exact ? "the hot instance read back other bytes than its record"
+                       : "the cold instance read back other bytes than its record");
+    std::cerr << "expert-helper two-instance readbacks: hot abandoned and held beside cold, "
+                 "both exact\n";
 }
 
 // Qualification (SharedDeviceTest, before the two-helper refusal): the set's round coordination
-// over both instances, with the 5090's side of a round played by SKIP requests (no expert work)
-// on every layer of both helpers' primary rings. A clean round joins; a cancelled round drains
-// both helpers reusably; an injected cold start failure after the hot start and an injected hot
-// launch failure each fail the round and drain both helpers, which stay reusable; an injected
-// cold launch failure after the round began fails it, aborts the cold round and leaves only the
-// cold helper poisoned, so the set refuses the next round while the hot helper stays clean.
+// over both instances. The 5090's side of a decode round is played by SKIP requests (no expert
+// work) on every layer of both helpers' primary rings, each published, withheld or held as the
+// case needs; a prefill round sends each helper one-token requests whose routes are all inactive,
+// so every response is a zero row. Qualification holds on one instance order the instances'
+// work: ExpertHelper::inject_round_hold (a held import or a held prefill response) and
+// expert_mailbox_cuda_publish_held (a 5090 writer stalled mid-copy). The cases, in order:
+//  - a clean round; a cancelled one; an injected cold start failure after the hot start and an
+//    injected hot launch failure, each failing the round and draining both helpers reusably;
+//  - held import: the cold round starts 100 ms late, after the hot round's requests were all
+//    published, so its responses arrive after the hot helper's later layers; the round joins
+//    cleanly (the hold's length is checked, the cross-helper order is the hold's intent);
+//  - held response: in a prefill round of two requests per helper the 5090 collects the hot
+//    helper's next-layer response before the cold helper's first, which a 100 ms response hold
+//    delays; the round joins and the last collected row of each helper is zero;
+//  - cancellation mid-wait: the hot requests are published and the cold ones withheld, and a
+//    cancellation 50 ms later ends the cold imports' wait long before their 5 s layer deadline;
+//    both helpers stay reusable;
+//  - hot seal mid-copy, when the widest round (lanes x round_width) has kExpertMailboxDmaTokens
+//    or more columns: the hot writer of layer 0 claims its guard and holds 300 ms before its
+//    payload; a cancellation 100 ms in makes the hot import seal the slot and wait for that
+//    writer, which the import's own stamps show (it ends at least 200 ms after it began), not
+//    for its deadline; both drain reusably and a clean round of that width follows;
+//  - `end`, which poisons: ColdLaunch, an injected cold launch failure after the round began,
+//    leaves only the cold helper poisoned; ColdDeadline withholds the cold requests until the
+//    cold import's 5 s layer deadline poisons only the cold helper, while the hot round joins
+//    cleanly; CrossAbort withholds them and injects a hot join fault, whose abort of the cold
+//    round ends the cold waits before that deadline and poisons both. The set then reports the
+//    poisoned helper and refuses every round.
 // Throws std::runtime_error when a case ends otherwise; helper failures propagate.
-void qualify_two_instance_rounds(ExpertHelperSet& helpers, cudaStream_t stream) {
-    using Fault        = ExpertHelperSet::RoundFault;
+void qualify_two_instance_rounds(ExpertHelperSet& helpers, std::int32_t lanes,
+                                 std::int32_t round_width, ExpertHelperTwoInstanceEnd end,
+                                 cudaStream_t stream) {
+    using Clock = std::chrono::steady_clock;
+    using Fault = ExpertHelperSet::RoundFault;
+    using Hold  = ExpertHelper::RoundHold;
+    constexpr std::chrono::milliseconds kHold{100}, kWait{50}, kWriterHold{300};
     ExpertHelper& hot  = helpers.helper(ExpertHelperRole::Hot);
     ExpertHelper& cold = helpers.helper(ExpertHelperRole::Cold);
     const std::array<ExpertRoundPanels, kMaxExpertHelpers> rings = {hot.cuda_view().rounds[0],
                                                                     cold.cuda_view().rounds[0]};
-    // A zero compact count makes every request a SKIP packet of the round's one column.
+    // A zero compact count makes every request a SKIP packet.
     for (const ExpertRoundPanels& ring : rings) {
         CUDA_CHECK(cudaMemsetAsync(ring.compact_count, 0, sizeof(std::uint32_t), stream));
     }
-    // As Forward orders a round: the 5090's requests are queued before the cold launch.
-    const auto clean_round = [&] {
-        helpers.begin_round(1, 1, HelperRoundSplit::Whole);
-        for (const ExpertRoundPanels& ring : rings) {
-            for (std::uint32_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
-                expert_mailbox_cuda_publish(ring.mailbox, layer, nullptr, nullptr, nullptr,
-                                            ring.compact_count, 1, stream);
-            }
+    const auto publish = [&](const ExpertRoundPanels& ring, std::uint32_t first_layer,
+                             std::uint32_t columns) {
+        for (std::uint32_t layer = first_layer; layer < kExpertMailboxLayers; ++layer) {
+            expert_mailbox_cuda_publish(ring.mailbox, layer, nullptr, nullptr, nullptr,
+                                        ring.compact_count, columns, stream);
         }
-        helpers.launch_cold_round();
-        helpers.finish_round();
+    };
+    const auto seconds_since = [](Clock::time_point start) {
+        return std::chrono::duration<double>(Clock::now() - start).count();
     };
     const auto require = [](bool valid, const char* message) {
         if (!valid) {
@@ -697,6 +723,21 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, cudaStream_t stream) 
             helper.check_failure();
         } catch (const HipError&) { return false; }
         return true;
+    };
+    const auto failed_with = [](const ExpertHelper& helper, ExpertWireSide side,
+                                ExpertWireError code) {
+        const ExpertWireFailure failure = helper.wire_failure();
+        return failure.side == side && failure.code == code;
+    };
+    // A round of `rows` x `width` columns, ordered as Forward orders one: the 5090's requests are
+    // queued before the cold launch.
+    const auto clean_round = [&](std::int32_t rows, std::int32_t width) {
+        helpers.begin_round(rows, width, HelperRoundSplit::Whole);
+        for (const ExpertRoundPanels& ring : rings) {
+            publish(ring, 0, static_cast<std::uint32_t>(rows * width));
+        }
+        helpers.launch_cold_round();
+        helpers.finish_round();
     };
     // The round fails with the injected fault's HipError; true when that is what it threw.
     const auto fails_injected = [&](ExpertHelperRole role, Fault fault, bool launch_cold) {
@@ -711,38 +752,179 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, cudaStream_t stream) 
         helpers.cancel_and_drain();
         return false;
     };
-    clean_round();
+    // A one-column round whose cold requests are withheld; true when its finish failed.
+    const auto withheld_cold_round_fails = [&] {
+        helpers.begin_round(1, 1, HelperRoundSplit::Whole);
+        publish(rings[0], 0, 1);
+        helpers.launch_cold_round();
+        try {
+            helpers.finish_round();
+        } catch (const HipError&) { return true; }
+        return false;
+    };
+
+    clean_round(1, 1);
     helpers.begin_round(1, 1, HelperRoundSplit::Whole);
     helpers.launch_cold_round();
     helpers.cancel_and_drain();
     require(clean(hot) && clean(cold), "a cancelled round left a helper poisoned");
-    clean_round();
+    clean_round(1, 1);
     require(fails_injected(ExpertHelperRole::Cold, Fault::Start, false),
             "a cold start failure did not fail the round");
     require(clean(hot) && clean(cold), "a cold start failure left a helper poisoned");
-    clean_round();
+    clean_round(1, 1);
     require(fails_injected(ExpertHelperRole::Hot, Fault::Launch, false),
             "a hot launch failure did not fail the round");
     require(clean(hot) && clean(cold), "a hot launch failure left a helper poisoned");
-    clean_round();
-    require(fails_injected(ExpertHelperRole::Cold, Fault::Launch, true),
-            "a cold launch failure did not fail the round");
-    require(clean(hot) && !clean(cold) && cold.round_poisoned(),
-            "a cold launch failure did not poison the cold helper alone");
+
+    // Held import. The hold is queued on the cold execution stream ahead of the round's graph.
+    auto start = Clock::now();
+    cold.inject_round_hold(Hold::Import, kHold);
+    clean_round(1, 1);
+    require(seconds_since(start) >= std::chrono::duration<double>(kHold).count(),
+            "a held cold import did not delay the round");
+
+    // Held response.
+    {
+        const std::array<ExpertHelperCudaView, kMaxExpertHelpers> views = {hot.cuda_view(),
+                                                                           cold.cuda_view()};
+        static_assert(ops::kMoeHelperInactiveExpert == -1);
+        for (const ExpertHelperCudaView& view : views) {
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_codes, 0, kExpertActivationBytes / 2, stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_scales, 0, kExpertPrefillScaleBytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_ids, 0xff, kExpertPrefillPlaneBytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_weights, 0, kExpertPrefillPlaneBytes, stream));
+            CUDA_CHECK(
+                cudaMemsetAsync(view.prefill_remote, 0xff, kExpertPrefillResultBytes, stream));
+        }
+        const auto shape = [](std::uint32_t request) {
+            return ExpertPrefillShape{.request              = request,
+                                      .layer                = request,
+                                      .tokens               = 1,
+                                      .activation_row_bytes = kExpertActivationBytes / 2,
+                                      .row_scales           = true};
+        };
+        const auto submit = [&](std::size_t index, std::uint32_t request) {
+            ExpertHelper& helper = index == 0 ? hot : cold;
+            helper.submit_prefill(shape(request), views[index].prefill_codes,
+                                  views[index].prefill_scales, views[index].prefill_ids,
+                                  views[index].prefill_weights);
+        };
+        const auto collect = [&](std::size_t index, std::uint32_t request) {
+            (index == 0 ? hot : cold).collect_prefill(shape(request), views[index].prefill_remote);
+        };
+        start                                                    = Clock::now();
+        const std::array<std::uint32_t, kMaxExpertHelpers> count = {2, 2};
+        helpers.begin_prefill_round(count);
+        cold.inject_round_hold(Hold::Response, kHold);
+        submit(0, 0);
+        submit(1, 0);
+        collect(0, 0);
+        submit(0, 1);
+        collect(0, 1);
+        collect(1, 0);
+        submit(1, 1);
+        collect(1, 1);
+        hot.seal_prefill_round();
+        cold.seal_prefill_round();
+        helpers.finish_round();
+        require(seconds_since(start) >= std::chrono::duration<double>(kHold).count(),
+                "a held cold response did not delay the prefill round");
+        for (const ExpertHelperCudaView& view : views) {
+            std::array<std::byte, kExpertPrefillResultBytes> row{};
+            CUDA_CHECK(cudaMemcpyAsync(row.data(), view.prefill_remote, row.size(),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            require(std::ranges::all_of(row, [](std::byte value) { return value == std::byte{0}; }),
+                    "a prefill response of inactive routes was not a zero row");
+        }
+    }
+
+    // Cancellation mid-wait.
+    helpers.begin_round(1, 1, HelperRoundSplit::Whole);
+    publish(rings[0], 0, 1);
+    helpers.launch_cold_round();
+    std::this_thread::sleep_for(kWait);
+    start = Clock::now();
+    helpers.cancel_and_drain();
+    require(seconds_since(start) < 1.0, "a cancellation did not end the cold imports' wait");
+    require(clean(hot) && clean(cold), "a cancellation mid-wait left a helper poisoned");
+    clean_round(1, 1);
+
+    // Hot seal mid-copy. The cold requests go first, so the held hot writer delays none of them.
+    const auto columns = static_cast<std::uint32_t>(lanes * round_width);
+    if (columns >= kExpertMailboxDmaTokens) {
+        helpers.begin_round(lanes, round_width, HelperRoundSplit::Whole);
+        publish(rings[1], 0, columns);
+        start = Clock::now();
+        expert_mailbox_cuda_publish_held(
+            rings[0].mailbox, 0, nullptr, nullptr, nullptr, rings[0].compact_count, columns,
+            std::chrono::duration_cast<std::chrono::microseconds>(kWriterHold), stream);
+        publish(rings[0], 1, columns);
+        helpers.launch_cold_round();
+        std::this_thread::sleep_for(kHold);
+        helpers.cancel_and_drain();
+        require(seconds_since(start) < 4.0, "a sealed hot slot waited for a deadline");
+        require(clean(hot) && clean(cold), "a hot seal mid-copy left a helper poisoned");
+        require(hot.import_wait(0) >= std::chrono::milliseconds{200},
+                "a sealed hot slot did not wait for its held writer");
+        clean_round(lanes, round_width);
+    }
+
+    switch (end) {
+    case ExpertHelperTwoInstanceEnd::ColdLaunch:
+        require(fails_injected(ExpertHelperRole::Cold, Fault::Launch, true),
+                "a cold launch failure did not fail the round");
+        require(clean(hot) && !clean(cold) && cold.round_poisoned(),
+                "a cold launch failure did not poison the cold helper alone");
+        break;
+    case ExpertHelperTwoInstanceEnd::ColdDeadline: {
+        start              = Clock::now();
+        const bool failed  = withheld_cold_round_fails();
+        const double taken = seconds_since(start);
+        require(failed && clean(hot) && cold.round_poisoned() &&
+                    failed_with(cold, ExpertWireSide::Hip, ExpertWireError::Deadline),
+                "a cold-only deadline did not poison the cold helper alone");
+        require(taken >= 4.0 && taken < 8.0, "a cold-only deadline did not end at its deadline");
+        break;
+    }
+    case ExpertHelperTwoInstanceEnd::CrossAbort: {
+        helpers.inject_round_fault(ExpertHelperRole::Hot, Fault::Join);
+        start              = Clock::now();
+        const bool failed  = withheld_cold_round_fails();
+        const double taken = seconds_since(start);
+        require(failed && hot.round_poisoned() && cold.round_poisoned() &&
+                    failed_with(hot, ExpertWireSide::Host, ExpertWireError::Runtime) &&
+                    failed_with(cold, ExpertWireSide::Host, ExpertWireError::OtherHelper),
+                "a hot join fault did not abort the cold round");
+        require(taken < 2.0, "a cross-abort did not end the cold waits before their deadline");
+        break;
+    }
+    }
+    const char* const poisoned =
+        end == ExpertHelperTwoInstanceEnd::CrossAbort ? "hot expert helper" : "cold expert helper";
     bool refused = false;
     try {
         helpers.check_failure();
     } catch (const HipError& error) {
-        refused = std::string_view(error.what()).starts_with("cold expert helper");
+        refused = std::string_view(error.what()).starts_with(poisoned);
     }
-    require(refused, "the set did not report the poisoned cold helper");
+    require(refused, "the set did not report the poisoned helper");
     refused = false;
     try {
         helpers.begin_round(1, 1, HelperRoundSplit::Whole);
     } catch (const HipError&) { refused = true; }
-    require(refused && clean(hot), "a round began on a set with a poisoned helper");
-    std::cerr << "expert-helper two-instance rounds: clean, cancelled, cold start, hot launch and "
-                 "cold launch failures, both drained\n";
+    require(refused && (end == ExpertHelperTwoInstanceEnd::CrossAbort || clean(hot)),
+            "a round began on a set with a poisoned helper, or its refusal poisoned the hot one");
+    std::cerr << "expert-helper two-instance rounds: clean, cancelled, cold start and hot launch "
+                 "failures, held import, held prefill response, cancellation mid-wait, "
+              << (columns >= kExpertMailboxDmaTokens
+                      ? "hot seal mid-copy at " + std::to_string(columns) + " columns, "
+                      : std::string("no hot seal (narrow rounds), "))
+              << (end == ExpertHelperTwoInstanceEnd::ColdLaunch     ? "cold launch failure"
+                  : end == ExpertHelperTwoInstanceEnd::ColdDeadline ? "cold-only deadline"
+                                                                    : "hot join cross-abort")
+              << "; both drained\n";
 }
 
 #endif
@@ -993,7 +1175,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                 if (adaptive) {
                     qualify_two_instance_readbacks(model, *helpers_, records_.checksums);
                 }
-                qualify_two_instance_rounds(*helpers_, device.stream);
+                qualify_two_instance_rounds(*helpers_, options.lanes, round_width(options),
+                                            options.expert_helper_two_instance_end, device.stream);
             }
             // Both banks are allocated and their uploads verified; rounds over two helpers do
             // not exist, so the start stops here.
@@ -1256,6 +1439,8 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
         records = all;
     }
     PinnedHostBuffer buffer(static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes));
+    // The registration takes the current device, which a drained helper round leaves unspecified.
+    helpers_->hot().bind_device();
     const HipHostRegistration registration(buffer.data(), buffer.size());
     std::int32_t compared = 0;
     for (const std::int32_t record : records) {

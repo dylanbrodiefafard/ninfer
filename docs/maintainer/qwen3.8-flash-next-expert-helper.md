@@ -128,12 +128,21 @@ startup also logs the 5090's PCIe path and its current link speed sampled while 
 (`expert-helper primary-link`). Two-helper execution is not implemented: after both banks are
 uploaded and verified, Program construction fails with the set's line. A qualification-only Program
 option (`ExpertHelperInstances::SharedDeviceTest`, the Flash-Next real test's
-`--helper-two-instance-startup`) runs two instances on the one device of a single address, each
-planned with a fixed 14 GB bank budget; with adaptive residency it also reads a mirror record back
-on the cold instance beside an abandoned readback on the hot one before the refusal, and in either
-residency it runs the round coordination below over both instances with SKIP requests: a clean
-round, a cancelled one, and injected cold start, hot launch and cold launch failures
-(`ExpertHelperSet::inject_round_fault`).
+`--helper-two-instance-startup [cold-launch|cold-deadline|cross-abort] [wide]`) runs two instances
+on the one device of a single address, each planned with a fixed 14 GB bank budget. With adaptive
+residency it also reads a mirror record back on the cold instance beside an abandoned hot readback
+that a copy-stream hold keeps in flight, before the refusal. In either residency it runs the round
+coordination below over both instances, the 5090's side played by SKIP decode requests and
+one-token prefill requests whose routes are all inactive, with qualification holds on one instance
+(`ExpertHelper::inject_round_hold`: a held import or a held prefill response;
+`expert_mailbox_cuda_publish_held`: a 5090 writer stalled after claiming its guard): a clean round,
+a cancelled one, injected cold start and hot launch failures (`ExpertHelperSet::inject_round_fault`),
+a held cold import, a held cold prefill response that follows the hot helper's next request, a
+cancellation while the cold imports wait, and, in the `wide` shape (six lanes with DFlash K7, so
+48-column rounds take the request-DMA route), a hot seal mid-copy that must wait for the held
+writer. Each startup then ends with one poisoning case (`ExpertHelperTwoInstanceEnd`): an injected
+cold launch failure, a cold-only layer deadline, or an injected hot join fault whose cross-abort ends
+the cold waits before their deadline.
 
 Rounds belong to the set, which Forward calls for every round. Each helper's mailbox keeps its own
 sequence space and watchdog, which disarms once that helper's response words are all published or

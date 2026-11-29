@@ -138,8 +138,11 @@ struct ProgramOptions {
     ExpertResidencyMode expert_residency = ExpertResidencyMode::Static;
     ExpertMovementParams expert_movement;
     // Qualification only: ExpertHelperInstances::SharedDeviceTest runs two helper instances on
-    // the device of the single expert_helper_pcis address (ExpertHelperSet).
+    // the device of the single expert_helper_pcis address (ExpertHelperSet), and
+    // expert_helper_two_instance_end selects the poisoning case that ends its round qualification.
     ExpertHelperInstances expert_helper_instances = ExpertHelperInstances::PerDevice;
+    ExpertHelperTwoInstanceEnd expert_helper_two_instance_end =
+        ExpertHelperTwoInstanceEnd::ColdLaunch;
 #endif
     // Receives the startup record pass's "experts" phase (record bytes delivered so far, total)
     // from the constructing thread; empty for none.
