@@ -140,13 +140,18 @@ struct ResidentScan {
 };
 
 /**
- * Rows ranked outside the body, best first: entry i lies at offset_bytes + i * (record_bytes + 4)
- * and holds the row's verbatim record followed by its row id as a little-endian uint32 (the layout
- * of the DeepSeek Engram tier file's hot-row section). offset_bytes is 4 KiB-aligned.
+ * Rows ranked outside the body, best first, in whole pages from offset_bytes (4 KiB-aligned) on:
+ * page q holds entries [q n, q n + n), n = entries_per_page; entry j of a page has its row id as a
+ * little-endian uint32 at page byte 4 j and its verbatim record at page byte
+ * record_offset_bytes + j * record_bytes (the layout of the DeepSeek Engram tier file's hot-row
+ * section, docs/maintainer/deepseek-v4.1-flash-artifact.md Section 7). The ids of a full page end
+ * at or before record_offset_bytes and its records within the page; the last page may be partial.
  */
 struct RankedRows {
-    std::int64_t offset_bytes = 0;
-    std::int64_t entries      = 0;
+    std::int64_t offset_bytes        = 0;
+    std::int64_t entries             = 0;
+    std::int32_t entries_per_page    = 0;
+    std::int32_t record_offset_bytes = 0;
 };
 
 /**
@@ -250,14 +255,16 @@ public:
 
     /**
      * Loads the first `count` entries of `ranked` as the resident tier, once, before or between
-     * gathers: one sequential read of count * (record_bytes + 4) bytes into an anonymous,
-     * unlocked RAM region of count records, which are then placed in row order. Returns false
-     * when a stop request ended the call (no tier is loaded and its memory is released), true
-     * otherwise. Throws std::invalid_argument when count is outside [1, min(ranked.entries,
-     * rows())], the offset is not 4 KiB-aligned or lies inside the body, or the file has 2^32
-     * rows or more; std::logic_error when a tier is already loaded; and std::runtime_error when
-     * the entries extend past the file, an entry names a row outside the file or a row twice, on
-     * an I/O failure or a failed mapping (no tier is then loaded).
+     * gathers: one sequential read of the ceil(count / entries_per_page) pages that hold them
+     * into an anonymous, unlocked RAM region of count records, which are then placed in row
+     * order. Returns false when a stop request ended the call (no tier is loaded and its memory
+     * is released), true otherwise. Throws std::invalid_argument when count is outside
+     * [1, min(ranked.entries, rows())], the offset is not 4 KiB-aligned or lies inside the body,
+     * the page geometry does not fit a page (ids past record_offset_bytes or records past the
+     * page end), or the file has 2^32 rows or more; std::logic_error when a tier is already
+     * loaded; and std::runtime_error when the pages extend past the file, an entry names a row
+     * outside the file or a row twice, on an I/O failure or a failed mapping (no tier is then
+     * loaded).
      */
     [[nodiscard]] bool load_resident_ranked(const RankedRows& ranked, std::int64_t count,
                                             const std::stop_token& stop = {});

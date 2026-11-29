@@ -1,11 +1,12 @@
 // Core paged row store on a geometry other than the Flash-Next n-gram table's (whose own test
 // covers the store through its 162-byte records): 144-byte records, 28 per page with a padded page
-// tail, a two-page header and a ranked (record, row id) section past the body, as the DeepSeek
-// Engram tier file lays them out. Gathers of row lists with repeats are checked byte for byte and
-// against an independent LRU model of page reads, with both recency replays; a three-class
-// resident scan spanning several scan chunks against its admission rule; a tier loaded from the
-// ranked section; page sampling; and the store's argument and file-size checks. Set TMPDIR to an
-// ext4 directory to run the reads truly asynchronously (O_DIRECT on ZFS completes inside the call).
+// tail, a two-page header and a ranked section past the body (27 entries per page: row ids first,
+// records from byte 112), as the DeepSeek Engram tier file lays them out. Gathers of row lists with
+// repeats are checked byte for byte and against an independent LRU model of page reads, with both
+// recency replays; a three-class resident scan spanning several scan chunks against its admission
+// rule; a tier loaded from the ranked section; page sampling; and the store's argument and
+// file-size checks. Set TMPDIR to an ext4 directory to run the reads truly asynchronously (O_DIRECT
+// on ZFS completes inside the call).
 
 #include "core/paged_row_store.h"
 
@@ -35,9 +36,12 @@ using ninfer::kRowStorePageBytes;
 constexpr std::int32_t kRecordBytes = 144;
 constexpr std::int32_t kRowsPerPage = 28;
 constexpr std::int64_t kHeaderBytes = 2 * kRowStorePageBytes;
-// The ranked section past the body: more than one 16 MiB read of entries, ending mid-page.
-constexpr std::int64_t kRankedEntries = 120000;
-constexpr std::int64_t kRankedBytes   = kRankedEntries * (kRecordBytes + 4);
+// The ranked section past the body: more than one 16 MiB read of pages, ending mid-page.
+constexpr std::int64_t kRankedEntries      = 120000;
+constexpr std::int32_t kRankedPerPage      = 27;
+constexpr std::int32_t kRankedRecordOffset = 112;
+constexpr std::int64_t kRankedBytes =
+    (kRankedEntries + kRankedPerPage - 1) / kRankedPerPage * kRowStorePageBytes;
 // Two and a half resident-scan chunks of 4096 pages, so the scan takes several ordered turns.
 constexpr std::int64_t kRows = 10240 * kRowsPerPage - 13;
 
@@ -81,12 +85,14 @@ struct StoreFile {
         std::shuffle(rows.begin(), rows.end(), generator);
         ranked.assign(rows.begin(), rows.begin() + kRankedEntries);
         for (std::size_t i = 0; i < ranked.size(); ++i) {
-            const auto record = record_of(ranked[i]);
-            const auto row    = static_cast<std::uint32_t>(ranked[i]);
-            std::uint8_t* entry =
-                bytes.data() + ranked_offset + static_cast<std::int64_t>(i) * (kRecordBytes + 4);
-            std::memcpy(entry, record.data(), record.size());
-            std::memcpy(entry + kRecordBytes, &row, sizeof(row));
+            const auto record  = record_of(ranked[i]);
+            const auto row     = static_cast<std::uint32_t>(ranked[i]);
+            const auto j       = static_cast<std::int64_t>(i) % kRankedPerPage;
+            std::uint8_t* page = bytes.data() + ranked_offset +
+                                 static_cast<std::int64_t>(i) / kRankedPerPage * kRowStorePageBytes;
+            std::memcpy(page + j * 4, &row, sizeof(row));
+            std::memcpy(page + kRankedRecordOffset + j * kRecordBytes, record.data(),
+                        record.size());
         }
         std::ofstream stream(path, std::ios::binary | std::ios::trunc);
         stream.write(reinterpret_cast<const char*>(bytes.data()),
@@ -282,7 +288,10 @@ int check_ranked(const StoreFile& file) {
     int failures = 0;
     ninfer::PagedRowStore store(ninfer::PagedRowFile(file.path),
                                 {.layout = layout(), .cache_rows = 256, .io_threads = 4});
-    const ninfer::RankedRows ranked{.offset_bytes = file.ranked_offset, .entries = kRankedEntries};
+    const ninfer::RankedRows ranked{.offset_bytes        = file.ranked_offset,
+                                    .entries             = kRankedEntries,
+                                    .entries_per_page    = kRankedPerPage,
+                                    .record_offset_bytes = kRankedRecordOffset};
     bool rejected = false;
     try {
         static_cast<void>(store.load_resident_ranked(ranked, kRankedEntries + 1));
