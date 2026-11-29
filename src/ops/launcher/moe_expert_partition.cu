@@ -5,6 +5,7 @@
 #include "ninfer/ops/moe_helper_contract.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/kernel/moe_partition.cuh"
 
 #include <cuda_bf16.h>
 
@@ -13,131 +14,33 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int kPartitionThreads = 256;
-constexpr int kRoutes           = kMoeHelperRoutesPerToken;
-constexpr int kRowUnits         = kMoeHidden / 8; // 16-byte units of one BF16 activation row
-// Warps whose ballots cover every token of the widest round (three for 96 tokens).
-constexpr int kBallotWarps = (kMoeHelperMaxTokens + kWarpSize - 1) / kWarpSize;
-static_assert(kBallotWarps * kWarpSize <= kPartitionThreads);
+using FlashNextPartition =
+    MoePartitionGeometry<kMoeHelperExperts, kMoeHelperRoutesPerToken, kMoeHelperMaxTokens>;
+static_assert(FlashNextPartition::kMaskWords == kMoeExpertMaskWords &&
+              kMoePartitionInactiveExpert == kMoeHelperInactiveExpert &&
+              static_cast<int>(MoeMirrorSide::Primary) == 0);
 
-// The id moe_route promises ([0,512)), clamped so a violation still indexes the bitset.
-__device__ __forceinline__ int clamped_expert(int id) {
-    return min(max(id, 0), kMoeHelperExperts - 1);
-}
+// A compact row is the token's BF16 activation row [2560]: the block strides over the N rows'
+// 320 16-byte units, each a coalesced 16-byte copy.
+struct Bf16RowPayload {
+    struct Args {
+        const std::uint16_t* x;
+        std::uint16_t* compact_x;
+    };
 
-__device__ __forceinline__ bool is_local(const std::uint32_t* local_experts, int expert) {
-    return ((local_experts[expert / 32] >> (expert % 32)) & 1U) != 0;
-}
+    static constexpr int kRowUnits = kMoeHidden / 8;
 
-constexpr int kPartitionWarps = kPartitionThreads / kWarpSize;
-static_assert(kMoeExpertMaskWords == 2 * kPartitionWarps);
-
-// Grid 1, block 256. Thread t < T first loads its token's 10 route ids into registers, so their
-// latency overlaps phase 0. Phase 0: thread i decides locality of experts i and i + 256 (its
-// static bit, or, while mirror_side selects the primary and mirror_slots names a nonzero count,
-// resident: its table entry differs from its host record; with the helper's side or no mirror
-// slot the tables are not read); the ballot of warp w over
-// each half is word w, respectively w + 8, of the layer's local set, which lane 0 stores in
-// shared memory and in routed_local. Phase 1, after a block barrier: thread t < T decides whether
-// token t participates; the warp ballots of warps 0 .. kBallotWarps - 1, published in shared
-// memory, give t its compact row (participants of lower t: its own warp's lower lanes plus every
-// lower warp). It writes compact_map[t] and the inverse source[row] = t; thread 0 writes the
-// count. Phase 2, after a block barrier: the block strides over the N compact rows' 320 16-byte
-// activation units (each a coalesced 16-byte copy) and their 10 route entries.
-__global__ void __launch_bounds__(kPartitionThreads) moe_expert_partition_kernel(
-    const std::uint16_t* __restrict__ x, const std::int32_t* __restrict__ expert_ids,
-    const float* __restrict__ route_weights, const std::uint32_t* __restrict__ local_experts,
-    const std::uint64_t* __restrict__ expert_ptr, const std::uint64_t* __restrict__ host_ptr,
-    const std::int32_t* __restrict__ mirror_slots, const std::int32_t* __restrict__ mirror_side,
-    std::uint32_t* __restrict__ routed_local, std::int32_t* __restrict__ compact_map,
-    std::uint32_t* __restrict__ compact_count, std::uint16_t* __restrict__ compact_x,
-    std::int32_t* __restrict__ compact_ids, float* __restrict__ compact_weights, int tokens) {
-    __shared__ unsigned ballots[kBallotWarps];
-    __shared__ int source[kMoeHelperMaxTokens];
-    __shared__ std::uint32_t local[kMoeExpertMaskWords];
-    const int thread = static_cast<int>(threadIdx.x);
-    const int lane   = thread % kWarpSize;
-    const int warp   = thread / kWarpSize;
-
-    int routes[kRoutes];
-#pragma unroll
-    for (int j = 0; j < kRoutes; ++j) {
-        routes[j] = thread < tokens ? clamped_expert(expert_ids[thread * kRoutes + j]) : 0;
-    }
-    // Uniform across the block: residency can add an expert only while the round's mirrored
-    // routes run on the primary and a slot holds a mirror.
-    const bool mirrors = mirror_slots != nullptr &&
-                         *mirror_side == static_cast<std::int32_t>(MoeMirrorSide::Primary) &&
-                         *mirror_slots != 0;
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int expert      = thread + half * kPartitionThreads;
-        const bool local_bit  = is_local(local_experts, expert);
-        const bool resident   = mirrors && expert_ptr[expert] != host_ptr[expert];
-        const unsigned ballot = __ballot_sync(kFullWarpMask, local_bit || resident);
-        if (lane == 0) {
-            local[warp + half * kPartitionWarps]        = ballot;
-            routed_local[warp + half * kPartitionWarps] = ballot;
+    __device__ static void copy(const Args& a, const int* source, int count, int thread,
+                                int threads) {
+        for (int unit = thread; unit < count * kRowUnits; unit += threads) {
+            const int row    = unit / kRowUnits;
+            const int offset = 8 * (unit % kRowUnits);
+            store_vec(a.compact_x + static_cast<std::int64_t>(row) * kMoeHidden + offset,
+                      load_vec<uint4>(a.x + static_cast<std::int64_t>(source[row]) * kMoeHidden +
+                                      offset));
         }
     }
-    __syncthreads();
-
-    bool participates = false;
-    if (thread < tokens) {
-#pragma unroll
-        for (int j = 0; j < kRoutes; ++j) { participates |= !is_local(local, routes[j]); }
-    }
-    if (warp < kBallotWarps) {
-        const unsigned ballot = __ballot_sync(kFullWarpMask, participates);
-        if (lane == 0) { ballots[warp] = ballot; }
-    }
-    __syncthreads();
-    if (thread < tokens) {
-        const unsigned below = (1U << lane) - 1U;
-        int row              = __popc(ballots[warp] & below);
-        for (int lower = 0; lower < warp; ++lower) { row += __popc(ballots[lower]); }
-        compact_map[thread] = participates ? row : -1;
-        if (participates) { source[row] = thread; }
-    }
-    int count = 0;
-#pragma unroll
-    for (int w = 0; w < kBallotWarps; ++w) { count += __popc(ballots[w]); }
-    if (thread == 0) { *compact_count = static_cast<std::uint32_t>(count); }
-    __syncthreads();
-
-    for (int unit = thread; unit < count * kRowUnits; unit += kPartitionThreads) {
-        const int row    = unit / kRowUnits;
-        const int offset = 8 * (unit % kRowUnits);
-        store_vec(
-            compact_x + static_cast<std::int64_t>(row) * kMoeHidden + offset,
-            load_vec<uint4>(x + static_cast<std::int64_t>(source[row]) * kMoeHidden + offset));
-    }
-    for (int entry = thread; entry < count * kRoutes; entry += kPartitionThreads) {
-        const int row          = entry / kRoutes;
-        const int from         = source[row] * kRoutes + entry % kRoutes;
-        const int expert       = clamped_expert(expert_ids[from]);
-        const bool helper      = !is_local(local, expert);
-        compact_ids[entry]     = helper ? expert : kMoeHelperInactiveExpert;
-        compact_weights[entry] = helper ? route_weights[from] : 0.0F;
-    }
-}
-
-constexpr int kRoutesThreads = 256;
-
-// Grid ceil(10 T / 256), block 256: thread i owns entry i of the [10,T] route planes.
-__global__ void __launch_bounds__(kRoutesThreads)
-    moe_expert_prefill_routes_kernel(const std::int32_t* __restrict__ expert_ids,
-                                     const float* __restrict__ route_weights,
-                                     const std::uint32_t* __restrict__ local_experts,
-                                     std::int32_t* __restrict__ helper_ids,
-                                     float* __restrict__ helper_weights, int entries) {
-    const int i = static_cast<int>(blockIdx.x) * kRoutesThreads + static_cast<int>(threadIdx.x);
-    if (i >= entries) { return; }
-    const int expert  = clamped_expert(expert_ids[i]);
-    const bool helper = !is_local(local_experts, expert);
-    helper_ids[i]     = helper ? expert : kMoeHelperInactiveExpert;
-    helper_weights[i] = helper ? route_weights[i] : 0.0F;
-}
+};
 
 constexpr int kPrefillJoinThreads    = 256;
 constexpr int kJoinElementsPerThread = 8;
@@ -180,10 +83,11 @@ void moe_expert_prefill_routes_launch(const std::int32_t* expert_ids, const floa
                                       const std::uint32_t* local_experts, std::int32_t* helper_ids,
                                       float* helper_weights, std::int32_t tokens,
                                       cudaStream_t stream) {
-    const int entries = tokens * kRoutes;
-    moe_expert_prefill_routes_kernel<<<(entries + kRoutesThreads - 1) / kRoutesThreads,
-                                       kRoutesThreads, 0, stream>>>(
-        expert_ids, route_weights, local_experts, helper_ids, helper_weights, entries);
+    const int entries = tokens * kMoeHelperRoutesPerToken;
+    moe_prefill_routes_kernel<kMoeHelperExperts>
+        <<<(entries + kMoePrefillRoutesThreads - 1) / kMoePrefillRoutesThreads,
+           kMoePrefillRoutesThreads, 0, stream>>>(expert_ids, route_weights, local_experts,
+                                                  helper_ids, helper_weights, entries);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -205,10 +109,11 @@ void moe_expert_partition_launch(const std::uint16_t* x, const std::int32_t* exp
                                  std::uint32_t* compact_count, std::uint16_t* compact_x,
                                  std::int32_t* compact_ids, float* compact_weights,
                                  std::int32_t tokens, cudaStream_t stream) {
-    moe_expert_partition_kernel<<<1, kPartitionThreads, 0, stream>>>(
-        x, expert_ids, route_weights, local_experts, expert_ptr, host_ptr, mirror_slots,
-        mirror_side, routed_local, compact_map, compact_count, compact_x, compact_ids,
-        compact_weights, tokens);
+    moe_partition_kernel<FlashNextPartition, Bf16RowPayload>
+        <<<1, FlashNextPartition::kThreads, 0, stream>>>(
+            Bf16RowPayload::Args{x, compact_x}, expert_ids, route_weights, local_experts,
+            expert_ptr, host_ptr, mirror_slots, mirror_side, routed_local, compact_map,
+            compact_count, compact_ids, compact_weights, tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 
