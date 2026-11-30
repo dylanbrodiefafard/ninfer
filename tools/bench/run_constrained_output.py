@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Qualify constrained output of a running ninfer-serve at C concurrent requests per level.
+
+Each level submits C requests at once, cycling through four schema-constrained modes: a JSON
+schema with thinking and a reasoning-token budget, the same without thinking, a JSON object
+without thinking, and a forced tool call. The schemas are shaped like a news app's: bounded
+strings at 120, 500 and 4096 characters, nullable strings with minLength, an enum. Every output
+is checked against its schema; the matching unconstrained wave (the same prompts, without
+response_format or tools) gives the decode-rate reference. Sampling is the server default
+unless --temperature/--p-less are given. Writes one JSON record per level and wave.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import http.client
+import json
+import threading
+import time
+from pathlib import Path
+
+STORY = {
+    "type": "object",
+    "properties": {
+        "headline": {"type": "string", "minLength": 1, "maxLength": 120},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+        "body": {"type": "string", "minLength": 200, "maxLength": 4096},
+        "angle": {"type": ["string", "null"], "minLength": 30},
+        "kind": {"enum": ["news_report", "opinion_labeled", "review_or_advice", "other"]},
+    },
+    "required": ["headline", "summary", "body", "angle", "kind"],
+    "additionalProperties": False,
+}
+
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "save_story",
+        "description": "Store a news story.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "headline": {"type": "string"},
+                "words": {"type": "integer", "minimum": 1},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["headline", "words"],
+        },
+    },
+}
+
+TOPICS = [
+    "a city opening a new public library",
+    "a regional train line reopening after floods",
+    "a school robotics team winning a national prize",
+    "a museum returning artifacts to their country of origin",
+    "a coastal town banning single-use plastics",
+    "a hospital piloting four-day work weeks for nurses",
+]
+
+
+def check_schema(value, schema, path="$"):
+    """Validate the subset of JSON Schema the waves use; returns a list of violations."""
+    errors = []
+    if "enum" in schema:
+        return [] if value in schema["enum"] else [f"{path}: not in enum"]
+    types = schema.get("type")
+    types = [types] if isinstance(types, str) else types
+    kinds = {"string": str, "integer": int, "array": list, "object": dict, "null": type(None)}
+    if types and not any(
+        isinstance(value, kinds[t]) and not (t == "integer" and isinstance(value, bool))
+        for t in types
+    ):
+        return [f"{path}: type {type(value).__name__} not in {types}"]
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            errors.append(f"{path}: shorter than minLength")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: longer than maxLength")
+    if isinstance(value, int) and "minimum" in schema and value < schema["minimum"]:
+        errors.append(f"{path}: below minimum")
+    if isinstance(value, dict):
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append(f"{path}: missing {key}")
+        properties = schema.get("properties", {})
+        for key, item in value.items():
+            if key in properties:
+                errors.extend(check_schema(item, properties[key], f"{path}.{key}"))
+            elif schema.get("additionalProperties") is False:
+                errors.append(f"{path}: unexpected {key}")
+    if isinstance(value, list) and "items" in schema:
+        for index, item in enumerate(value):
+            errors.extend(check_schema(item, schema["items"], f"{path}[{index}]"))
+    return errors
+
+
+def request_body(mode: str, index: int, constrained: bool, args) -> dict:
+    topic = TOPICS[index % len(TOPICS)]
+    body: dict = {"model": "deepseek", "seed": 7000 + index, "max_tokens": args.max_tokens}
+    if args.temperature is not None:
+        body["temperature"] = args.temperature
+    if mode == "tool":
+        body["messages"] = [
+            {
+                "role": "user",
+                "content": f"Draft a one-paragraph news story about {topic} and save it with the save_story tool.",
+            }
+        ]
+        if constrained:
+            body["tools"] = [TOOL]
+        return body
+    body["messages"] = [
+        {
+            "role": "user",
+            "content": f"Write a news story about {topic}. Reply only with a JSON object with the fields headline, summary, body, angle (null or at least 30 characters) and kind.",
+        }
+    ]
+    body["enable_thinking"] = mode == "json_thinking"
+    if mode == "json_thinking":
+        body["thinking_token_budget"] = args.thinking_budget
+    if constrained:
+        body["response_format"] = (
+            {"type": "json_object"}
+            if mode == "json_object"
+            else {
+                "type": "json_schema",
+                "json_schema": {"name": "story", "strict": True, "schema": STORY},
+            }
+        )
+    return body
+
+
+def validate(mode: str, response: dict) -> list[str]:
+    choice = response["choices"][0]
+    message = choice["message"]
+    if mode == "tool":
+        calls = message.get("tool_calls") or []
+        problems = (
+            []
+            if choice["finish_reason"] in ("tool_calls", "stop")
+            else [f"finish {choice['finish_reason']}"]
+        )
+        for call in calls:
+            try:
+                arguments = json.loads(call["function"]["arguments"])
+            except ValueError:
+                problems.append("tool arguments are not JSON")
+                continue
+            if call["function"]["name"] != "save_story":
+                problems.append("undeclared tool")
+            problems.extend(check_schema(arguments, TOOL["function"]["parameters"]))
+        return problems
+    if choice["finish_reason"] != "stop":
+        return [f"finish {choice['finish_reason']}"]
+    try:
+        document = json.loads(message["content"])
+    except ValueError:
+        return ["content is not JSON"]
+    if mode == "json_object":
+        return [] if isinstance(document, dict) else ["not an object"]
+    return check_schema(document, STORY)
+
+
+def wave(args, level: int, constrained: bool) -> dict:
+    modes = ["json_thinking", "json", "json_object", "tool"]
+    barrier = threading.Barrier(level)
+
+    def one(index: int) -> dict:
+        mode = modes[index % len(modes)]
+        connection = http.client.HTTPConnection(args.host, args.port, timeout=3600)
+        payload = json.dumps(request_body(mode, index, constrained, args))
+        barrier.wait(timeout=60)
+        started = time.perf_counter()
+        connection.request(
+            "POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"}
+        )
+        response = json.loads(connection.getresponse().read())
+        seconds = time.perf_counter() - started
+        if "choices" not in response:
+            return {
+                "mode": mode,
+                "problems": [f"error {response}"],
+                "tokens": 0,
+                "seconds": seconds,
+            }
+        problems = validate(mode, response) if constrained else []
+        calls = response["choices"][0]["message"].get("tool_calls") or []
+        content = response["choices"][0]["message"].get("content") or ""
+        return {
+            # Line feeds the answer begins with: the framing the grammar admits after reasoning.
+            "leading_line_feeds": len(content) - len(content.lstrip("\n")),
+            "mode": mode,
+            "problems": problems,
+            "tool_calls": len(calls),
+            "tokens": response["usage"]["completion_tokens"],
+            "seconds": seconds,
+        }
+
+    started = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=level) as pool:
+        results = list(pool.map(one, range(level)))
+    wall = time.perf_counter() - started
+    tokens = sum(r["tokens"] for r in results)
+    return {
+        "C": level,
+        "constrained": constrained,
+        "requests": len(results),
+        "invalid": [r for r in results if r["problems"]],
+        "tool_calls": sum(r.get("tool_calls", 0) for r in results),
+        "thinking_leading_line_feeds": sorted(
+            r.get("leading_line_feeds", 0) for r in results if r["mode"] == "json_thinking"
+        ),
+        "tokens": tokens,
+        "seconds": round(wall, 2),
+        "aggregate_tok_s": round(tokens / wall, 2),
+        "per_request_tok_s": round(
+            sum(r["tokens"] / r["seconds"] for r in results) / len(results), 2
+        ),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8012)
+    parser.add_argument("--levels", type=int, nargs="+", default=[1, 4, 8, 12])
+    parser.add_argument("--rounds", type=int, default=1, help="waves per level and kind")
+    parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--thinking-budget", type=int, default=256)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    records = []
+    for level in args.levels:
+        for _ in range(args.rounds):
+            for constrained in (True, False):
+                record = wave(args, level, constrained)
+                records.append(record)
+                print(
+                    json.dumps(
+                        {k: v for k, v in record.items() if k != "invalid"}
+                        | {"invalid": len(record["invalid"])}
+                    ),
+                    flush=True,
+                )
+    args.output.write_text(json.dumps(records, indent=1))
+    invalid = sum(len(r["invalid"]) for r in records if r["constrained"])
+    print(f"invalid constrained outputs: {invalid}")
+    raise SystemExit(1 if invalid else 0)
+
+
+if __name__ == "__main__":
+    main()
