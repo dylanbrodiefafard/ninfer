@@ -15,7 +15,9 @@ using Json = nlohmann::ordered_json;
 // content/call phase; without excluding its opener, the model could rehearse complete calls
 // indefinitely inside reasoning, where they must never be published as calls.
 runtime::grammar::ReasoningPrologue qwen_reasoning_prologue() {
-    return {.close = "</think>", .framing_line_feeds = 2, .tool_excludes = {"<tool_call"}};
+    return {.close = runtime::grammar::TextReasoningClose{.close         = "</think>",
+                                                          .tool_excludes = {"<tool_call"}},
+            .framing_line_feeds = 2};
 }
 
 } // namespace

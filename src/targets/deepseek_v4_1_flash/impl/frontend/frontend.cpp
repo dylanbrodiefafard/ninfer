@@ -2,6 +2,7 @@
 
 #include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/output_parser.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/token_grammar.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
 
 #include <algorithm>
@@ -24,6 +25,8 @@ struct PreparedPromptData {
     bool starts_in_reasoning = false;
     // The declared tools, whose DSML calls the output session publishes.
     std::vector<std::string> tools;
+    // The request's response or tool grammar; nullptr when output is unconstrained.
+    std::shared_ptr<const fi::TokenGrammarData> grammar;
 };
 
 namespace {
@@ -98,16 +101,35 @@ std::uint32_t checked_token_count(std::size_t count) {
     return static_cast<std::uint32_t>(count);
 }
 
+// The schema `encoding.py` renders as the system message's response format: a JSON-schema
+// constraint's schema and a JSON-object constraint's {"type": "object"}. An EBNF grammar is not a
+// schema the model reads, so it constrains decoding without a prompt rendering.
+std::optional<std::string> response_format(const std::optional<OutputConstraint>& constraint) {
+    if (!constraint) { return std::nullopt; }
+    switch (constraint->kind) {
+    case OutputConstraintKind::JsonSchema:
+        return constraint->source;
+    case OutputConstraintKind::JsonObject:
+        return std::string(R"({"type": "object"})");
+    case OutputConstraintKind::Grammar:
+        return std::nullopt;
+    }
+    throw std::invalid_argument("DeepSeek frontend: unknown output constraint kind");
+}
+
 // Renders and tokenizes a chat input; returns the ids and the data an output session needs.
 PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input) {
     if (!input.options.add_generation_prompt) {
+        if (input.options.output_constraint) {
+            throw RequestError(RequestErrorKind::InvalidOutputConstraint,
+                               "output constraints require a generation prompt");
+        }
         throw std::invalid_argument(
             "deepseek-v4.1-flash/gsq-rco-coder requires add_generation_prompt");
     }
-    if (input.options.output_constraint) {
+    if (input.options.output_constraint && !input.options.tool_jsons.empty()) {
         throw RequestError(RequestErrorKind::InvalidOutputConstraint,
-                           "deepseek-v4.1-flash/gsq-rco-coder does not support output "
-                           "constraints yet");
+                           "output constraints cannot be combined with tools");
     }
     if (input.options.reasoning_effort && !input.options.enable_thinking) {
         throw std::invalid_argument("reasoning_effort requires thinking");
@@ -115,14 +137,18 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
     fi::ChatEncodingOptions options;
     options.thinking_mode =
         input.options.enable_thinking ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat;
-    options.reasoning_budget                       = effort_budget(input.options.reasoning_effort);
-    options.drop_thinking                          = !input.options.preserve_thinking;
-    options.tools                                  = input.options.tool_jsons;
+    options.reasoning_budget = effort_budget(input.options.reasoning_effort);
+    options.drop_thinking    = !input.options.preserve_thinking;
+    options.tools            = input.options.tool_jsons;
+    options.response_format  = response_format(input.options.output_constraint);
     const std::vector<fi::EncoderMessage> messages = encoder_messages(std::move(input.messages));
     fi::RenderedPrompt rendered                    = [&] {
         try {
             return fi::render_chat_prompt(messages, options);
         } catch (const std::invalid_argument& error) {
+            if (options.response_format) {
+                throw RequestError(RequestErrorKind::InvalidOutputConstraint, error.what());
+            }
             if (options.tools.empty()) { throw; }
             throw RequestError(RequestErrorKind::InvalidToolSchema, error.what());
         }
@@ -193,9 +219,17 @@ public:
     };
 
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, bool raw_,
-         State initial)
+         State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), state(initial),
-          preview_state(std::move(initial)) {}
+          preview_state(std::move(initial)), grammar(std::move(grammar_)) {
+        if (grammar) {
+            // A model stop the caller disabled continues generation; the grammar must not treat
+            // it as the end of the document.
+            std::vector<TokenId> ignored;
+            if (!stop_token(fi::kEosToken)) { ignored.push_back(fi::kEosToken); }
+            grammar_state.emplace(grammar, std::move(ignored));
+        }
+    }
 
     // Feeds parser publications through the stop strings of their channels into `out`. Returns
     // true when a stop string matched (the text after it is dropped).
@@ -307,6 +341,9 @@ public:
     runtime::PublishedOutput preview_output;
     std::vector<std::optional<OutputChannel>> preview_channels;
     bool preview_ready = false;
+    std::shared_ptr<const fi::TokenGrammarData> grammar;
+    // The grammar's matcher over committed tokens, with its own pending preview.
+    std::optional<runtime::grammar::TokenGrammarState> grammar_state;
 };
 
 OutputSession::OutputSession() noexcept                           = default;
@@ -336,6 +373,9 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
 
     const auto complete = [&](std::uint32_t count, FinishReason reason, bool reject = false) {
         m.preview_channels.resize(count);
+        // Every accepted token was sampled under the grammar's mask; a violation is a broken
+        // invariant (std::logic_error).
+        if (m.grammar_state) { m.grammar_state->preview(tokens.first(count)); }
         m.preview_ready = true;
         return runtime::OutputDecision{
             .accepted_tokens = count, .finish_reason = reason, .reject_generated_round = reject};
@@ -431,6 +471,7 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_channels.clear();
     // The caller's reason stands even when the flushed text completes a stop string.
     static_cast<void>(impl_->close(impl_->preview_state, impl_->preview_output, Impl::Flush::Yes));
+    if (impl_->grammar_state) { impl_->grammar_state->preview({}); }
     impl_->preview_ready = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
@@ -443,7 +484,8 @@ OutputSession::preview_token_channels() const noexcept {
 
 runtime::PublishedOutput OutputSession::commit_preview() noexcept {
     if (impl_ == nullptr || !impl_->preview_ready) { return {}; }
-    impl_->state         = std::move(impl_->preview_state);
+    impl_->state = std::move(impl_->preview_state);
+    if (impl_->grammar_state) { impl_->grammar_state->commit_preview(); }
     impl_->preview_ready = false;
     impl_->preview_channels.clear();
     return std::exchange(impl_->preview_output, {});
@@ -457,6 +499,7 @@ ReasoningReplayPublication OutputSession::filter_reasoning_replay(runtime::Publi
 
 void OutputSession::discard_preview() noexcept {
     if (impl_ == nullptr) { return; }
+    if (impl_->grammar_state) { impl_->grammar_state->discard_preview(); }
     impl_->preview_ready = false;
     impl_->preview_output.clear();
     impl_->preview_channels.clear();
@@ -484,7 +527,9 @@ bool OutputSession::has_answer_content() const noexcept {
 }
 
 bool OutputSession::preview_free_text_content() const noexcept {
-    return impl_ != nullptr && impl_->preview_ready && !impl_->raw &&
+    const bool response_grammar =
+        impl_ != nullptr && impl_->grammar != nullptr && impl_->grammar->definitions.empty();
+    return impl_ != nullptr && impl_->preview_ready && !impl_->raw && !response_grammar &&
            impl_->preview_state.parser.channel() == OutputChannel::Content;
 }
 
@@ -497,17 +542,71 @@ std::optional<TokenId> OutputSession::suppressed_reasoning_end_token() const noe
     return fi::kThinkCloseToken;
 }
 
-bool OutputSession::has_token_masks() const noexcept {
-    return impl_ != nullptr && Impl::at_limit(impl_->state);
+bool OutputSession::has_token_grammar() const noexcept {
+    return impl_ != nullptr && impl_->grammar_state.has_value();
 }
 
-void OutputSession::fill_token_masks(std::span<std::uint32_t> words) const {
-    if (!has_token_masks() || words.size() != kMaskWords) {
-        throw std::logic_error("fill_token_masks: no mask applies or the word count is wrong");
+bool OutputSession::has_token_masks() const noexcept {
+    return impl_ != nullptr && !impl_->state.terminal &&
+           (impl_->grammar_state || Impl::at_limit(impl_->state));
+}
+
+void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
+                                     std::span<const std::int32_t> parents,
+                                     std::span<std::uint32_t> words) const {
+    if (!has_token_masks()) { throw std::logic_error("output session has no token mask policy"); }
+    if (tokens.empty() || parents.size() != tokens.size() ||
+        words.size() != tokens.size() * kMaskWords) {
+        throw std::invalid_argument("invalid token mask hypothesis shape");
     }
-    std::fill(words.begin(), words.end(), 0U);
-    const auto close  = static_cast<std::size_t>(fi::kThinkCloseToken);
-    words[close / 32] = 1U << (close % 32);
+    const Impl& m = *impl_;
+    if (m.grammar_state) {
+        m.grammar_state->fill_masks(tokens, parents, words);
+    } else {
+        std::fill(words.begin(), words.end(), ~std::uint32_t{0});
+    }
+
+    // The session's own policy along each node's path: reasoning ends at the close token, each
+    // other reasoning token counts against the budget, and a node at the budget admits only the
+    // close. After reasoning the close token never publishes as content.
+    struct Node {
+        bool in_reasoning  = false;
+        std::uint32_t used = 0;
+    };
+
+    std::vector<Node> nodes(tokens.size());
+    nodes[0] = Node{.in_reasoning = m.state.in_reasoning, .used = m.state.limit.used_tokens};
+    const auto close      = static_cast<std::size_t>(fi::kThinkCloseToken);
+    const std::uint32_t c = std::uint32_t{1} << (close % 32);
+    for (std::size_t node = 0; node < tokens.size(); ++node) {
+        if (node != 0) {
+            const std::int32_t parent = parents[node];
+            if (parent < 0 || static_cast<std::size_t>(parent) >= node) {
+                throw std::invalid_argument("token mask parent must precede its child");
+            }
+            nodes[node] = nodes[static_cast<std::size_t>(parent)];
+            if (nodes[node].in_reasoning) {
+                if (tokens[node] == fi::kThinkCloseToken) {
+                    nodes[node].in_reasoning = false;
+                } else {
+                    ++nodes[node].used;
+                }
+            }
+        }
+        const std::span<std::uint32_t> row = words.subspan(node * kMaskWords, kMaskWords);
+        const Node& n                      = nodes[node];
+        if (!n.in_reasoning) {
+            if (!m.raw) { row[close / 32] &= ~c; }
+            continue;
+        }
+        if (m.state.limit.budget_tokens == 0 || n.used < m.state.limit.budget_tokens) { continue; }
+        if ((row[close / 32] & c) == 0) {
+            throw RequestError(RequestErrorKind::InvalidOutputConstraint,
+                               "reasoning-limit close conflicts with the output grammar");
+        }
+        std::fill(row.begin(), row.end(), 0U);
+        row[close / 32] = c;
+    }
 }
 
 std::span<const ToolCall> OutputSession::tool_calls() const noexcept {
@@ -537,13 +636,17 @@ std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_vie
 
 Frontend::Frontend(std::string_view bpe_vocabulary_json)
     : tokenizer_(std::make_shared<const fi::Tokenizer>(
-          fi::TokenizerResources{.bpe_vocabulary_json = bpe_vocabulary_json})) {
+          fi::TokenizerResources{.bpe_vocabulary_json = bpe_vocabulary_json})),
+      grammar_(std::make_shared<fi::TokenGrammarCompiler>(tokenizer_)) {
     default_stop_.token_ids = {fi::kEosToken};
 }
 
 PreparedPrompt Frontend::prepare(PromptInput input) const {
-    const auto start = std::chrono::steady_clock::now();
+    const auto start                                 = std::chrono::steady_clock::now();
+    const std::optional<OutputConstraint> constraint = input.options.output_constraint;
     auto data = std::make_unique<PreparedPromptData>(encode_chat(*tokenizer_, std::move(input)));
+    // The grammar's reasoning prologue follows the rendered generation header.
+    data->grammar = grammar_->compile(data->tools, data->starts_in_reasoning, constraint);
     static_cast<void>(checked_token_count(data->token_ids.size()));
     data->prepare_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -598,6 +701,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         for (const TokenId token : default_stop_.token_ids) { add(token); }
     }
     for (const TokenId token : caller_stop.token_ids) { add(token); }
+    if (data.grammar && output.raw) {
+        throw std::invalid_argument("constrained output cannot be published raw");
+    }
     const bool reasoning = data.starts_in_reasoning && !output.raw;
     if (output.thinking_token_budget && (*output.thinking_token_budget == 0 || !reasoning)) {
         throw std::invalid_argument("thinking_token_budget must be positive and needs a thinking "
@@ -606,7 +712,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     OutputSession::Impl::State initial{
         .parser = fi::OutputParser(tokenizer_,
                                    reasoning ? fi::ThinkingMode::Thinking : fi::ThinkingMode::Chat,
-                                   data.tools),
+                                   data.tools, data.grammar),
         .held   = {},
         .raw_pending = {},
         .calls       = {},
@@ -616,8 +722,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         .has_content      = false,
         .terminal         = false,
     };
-    return OutputSession(std::make_unique<OutputSession::Impl>(tokenizer_, std::move(policy),
-                                                               output.raw, std::move(initial)));
+    return OutputSession(std::make_unique<OutputSession::Impl>(
+        tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return default_stop_; }

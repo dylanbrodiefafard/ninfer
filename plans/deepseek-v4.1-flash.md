@@ -1490,6 +1490,39 @@ the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700
 - Short-prompt prefill is slow: 43 tokens take 0.78 s (55 tok/s) and 300 tokens 1.7 s, so twelve
   short arrivals queue 5 s of TTFT. S11 owns it.
 
+**S7d result** (2026-11-29, RTX 5090 alone, no speculation; the grammar suites,
+`ninfer_deepseek_v4_1_flash_mask_exchange_test`, the Engine real test,
+`tools/bench/run_constrained_output.py` against `ninfer-serve`):
+
+- Reasoning is a token-level grammar phase (`TokenReasoningClose`): every token with grammar bytes
+  except EOS (and the DSML token under tools) up to 128822, the parser's close. Text spelling
+  `</think>` with ordinary tokens stays reasoning in both; the close is admitted mid-UTF-8 and
+  at the budget. Framing line feeds after the close: none of 7 unconstrained thinking answers
+  (C1-C12, p-less 1.5) began with one, so the document starts at the close (0), as `encoding.py`
+  renders it.
+- DSML tools: `xgrammar-deepseek-dsml.patch` turns `deepseek_xml` into the V4.1 parameter format
+  with the string flag tied to the value form (raw unconstrained strings, JSON otherwise,
+  `$ref` rules per level), any order, exact line feeds; the dispatch triggers at
+  "\n\n<｜DSML｜", excludes `<｜DSML｜`, `</｜DSML｜`, `</think>` elsewhere, and ends the turn after
+  one block. Masks equal an independent DSML recognizer on all 129,280 tokens at every position
+  of a two-invoke response; calls are validated against the schema; a repeated declaration set
+  compiles from the cache in 0.14 ms. The response format renders into the first system message.
+- Mask exchange: a CUDA host node fills the round's masks while the forward runs (decode grammar
+  graphs captured at startup, prefill's last step eagerly); plain rounds keep the old graphs.
+  GPU test: a 20 ms fill beside a 20 ms stand-in forward adds 0 ms; memcheck clean. nsys at C12
+  (524 grammar rounds, node-traced): fill mean 0.33 ms, p99 1.6 ms; masks ready at least 43 ms
+  before the forward ended; 0 late rounds.
+- Validity and speed (p-less 1.5, news-app schema with maxLength 120/500/4096, nullable
+  minLength 30, enum; JSON with thinking and a 256-token budget, JSON without thinking,
+  `json_object`, a tool call): 0 invalid constrained outputs at C1, C4, C8 and C12 (25 requests,
+  every tool request called); aggregate tok/s constrained against the same prompts unconstrained
+  20.3/21.1, 27.2/27.3, 32.2/29.9, 33.7/35.2: within noise. The Engine real test's batch of
+  constrained thinking JSON, direct JSON, a tool call and a plain row passes.
+- DSpark cells wait for S9. Drafting under a grammar uses the same exchange with a D2H copy of the
+  draft ids ahead of the host node and one bitset per chain column from
+  `OutputSession::fill_token_masks` (already a tree fill), and withholds calibration past a mask
+  clamp per `src/runtime/speculation/chain_round.h`.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before

@@ -10,7 +10,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -63,6 +65,38 @@ LaneSampling lane_sampling(const ResolvedSamplingParameters& sampling,
     out.suppressed_tokens.assign(suppressed.begin(), suppressed.end());
     out.top_logprobs = token_logprobs;
     return out;
+}
+
+// The next token's eligibility under the output session's policy (its grammar and reasoning
+// budget), with the sampler's suppressed tokens removed: an empty domain fails the request.
+void fill_root_mask(const OutputSession& output, std::span<const TokenId> suppressed,
+                    std::span<std::uint32_t> words) {
+    constexpr std::array<TokenId, 1> kRoot{0};
+    constexpr std::array<std::int32_t, 1> kRootParent{-1};
+    output.fill_token_masks(kRoot, kRootParent, words);
+    std::array<std::uint32_t, kAllowedTokenWords> eligible{};
+    // Copied only to test the domain; the sampler applies the suppression itself.
+    std::copy(words.begin(), words.end(), eligible.begin());
+    for (const TokenId token : suppressed) {
+        eligible[static_cast<std::size_t>(token) / 32] &=
+            ~(std::uint32_t{1} << (static_cast<unsigned>(token) % 32));
+    }
+    // Bits past the vocabulary in the last word are not tokens.
+    constexpr std::uint32_t kTailBits = kVocab % 32;
+    if constexpr (kTailBits != 0) { eligible.back() &= (std::uint32_t{1} << kTailBits) - 1U; }
+    if (std::all_of(eligible.begin(), eligible.end(), [](std::uint32_t w) { return w == 0; })) {
+        throw RequestError(RequestErrorKind::InvalidOutputConstraint,
+                           "the output constraint leaves no eligible next token");
+    }
+}
+
+// Whether `error` holds a RequestError, which fails its request alone.
+bool request_error(const std::exception_ptr& error) {
+    try {
+        std::rethrow_exception(error);
+    } catch (const RequestError&) { return true; } catch (...) {
+        return false;
+    }
 }
 
 } // namespace
@@ -121,11 +155,19 @@ public:
         if (lane) { program.close_lane(*lane); }
     }
 
-    // Arms the output session's mask (the forced reasoning close) for the lane's next sample.
-    void arm_mask(const LaneRecord& entry) {
-        if (!entry.lane || entry.output == nullptr || !entry.output->has_token_masks()) { return; }
-        entry.output->fill_token_masks(mask_words);
-        program.set_allowed_tokens(*entry.lane, mask_words);
+    // Whether the lane's next sampled token is restricted by its output session.
+    [[nodiscard]] static bool masked(const LaneRecord& entry) noexcept {
+        return entry.output != nullptr && entry.output->has_token_masks();
+    }
+
+    // The mask fill of a round whose row r samples lane `rows[r]`'s next token. Runs on CUDA's
+    // callback thread while the round's forward runs; the sessions and records stay unchanged
+    // until the round returns.
+    [[nodiscard]] MaskExchange::Fill mask_fill(std::span<const std::uint32_t> rows) {
+        return [this, rows](std::size_t row, std::span<std::uint32_t> words) {
+            const LaneRecord& entry = records.at(rows[row]);
+            fill_root_mask(*entry.output, entry.sampling.suppressed_tokens, words);
+        };
     }
 
     [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
@@ -135,10 +177,18 @@ public:
         const auto started = Clock::now();
         const std::span<const TokenId> remaining =
             std::span<const TokenId>(entry.prompt).subspan(entry.appended);
-        if (remaining.size() <= static_cast<std::size_t>(Program::kSuperChunkTokens)) {
-            arm_mask(entry);
+        // Only the step that completes the prompt samples, under the session's first mask.
+        const std::uint8_t row_masked[] = {static_cast<std::uint8_t>(masked(entry) ? 1 : 0)};
+        prefill_rows.at(0)              = entry_lane(entry);
+        const RoundMasks masks{.masked = row_masked,
+                               .fill   = mask_fill(std::span(prefill_rows).first(1))};
+        const PrefillStep step =
+            program.prefill_step(*entry.lane, remaining, row_masked[0] != 0 ? &masks : nullptr);
+        if (step.complete && row_masked[0] != 0) {
+            if (const std::exception_ptr error = program.mask_errors()[0]) {
+                std::rethrow_exception(error);
+            }
         }
-        const PrefillStep step = program.prefill_step(*entry.lane, remaining);
         entry.appended += static_cast<std::size_t>(step.consumed);
         entry.timings.prefill_seconds += seconds_since(started);
 
@@ -162,11 +212,18 @@ public:
         return result;
     }
 
+    // The executor lane of a record.
+    [[nodiscard]] std::uint32_t entry_lane(const LaneRecord& entry) const noexcept {
+        return static_cast<std::uint32_t>(&entry - records.data());
+    }
+
     DeviceContext& device;
     const std::uint32_t capacity;
     Program program;
     std::array<LaneRecord, kMaximumConcurrency> records{};
-    std::array<std::uint32_t, kAllowedTokenWords> mask_words{};
+    // The executor lanes of a sampling call's rows, read by its mask fill.
+    std::array<std::uint32_t, 1> prefill_rows{};
+    std::array<std::uint8_t, kMaximumConcurrency> decode_masked{};
 
     // The pending decode round, rows in the executor's membership order.
     std::size_t pending_size = 0;
@@ -336,6 +393,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     }
     const std::size_t batch = lanes.size();
     bool logprobs           = false;
+    bool any_masked         = false;
     for (std::size_t row = 0; row < batch; ++row) {
         Impl::LaneRecord& entry = self.record(lanes[row]);
         if (std::find(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(row),
@@ -347,25 +405,48 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
             self.program.position(*entry.lane) >= self.program.reserved(*entry.lane)) {
             throw std::logic_error("deepseek-v4.1-flash decode row is not decode-ready");
         }
-        self.arm_mask(entry);
+        self.decode_masked.at(row) = Impl::masked(entry) ? 1U : 0U;
+        any_masked                 = any_masked || self.decode_masked.at(row) != 0;
         self.decode_lanes.at(row)  = *entry.lane;
         self.decode_inputs.at(row) = entry.sampled.token;
         logprobs                   = logprobs || entry.token_logprobs;
     }
     const auto started = Clock::now();
+    // Plain rounds skip the exchange; a round with any constrained row fills its masks on the
+    // host while the forward runs.
+    const RoundMasks masks{.masked = std::span<const std::uint8_t>(self.decode_masked).first(batch),
+                           .fill   = self.mask_fill(lanes)};
     self.program.decode(std::span<const Lane>(self.decode_lanes).first(batch),
                         std::span<const TokenId>(self.decode_inputs).first(batch),
-                        std::span<SampledToken>(self.decode_next).first(batch));
+                        std::span<SampledToken>(self.decode_next).first(batch),
+                        any_masked ? &masks : nullptr);
     const double seconds = seconds_since(started);
     runtime::BatchedGeneratedRound round;
+    // A mask failure other than a RequestError is a broken invariant: it fails the Engine before
+    // any record changes.
+    const std::span<const std::exception_ptr> mask_errors =
+        any_masked ? self.program.mask_errors().first(batch)
+                   : std::span<const std::exception_ptr>{};
+    for (const std::exception_ptr& error : mask_errors) {
+        if (error && !request_error(error)) { std::rethrow_exception(error); }
+    }
+    std::size_t pending = 0;
     for (std::size_t row = 0; row < batch; ++row) {
         Impl::LaneRecord& entry = self.records.at(lanes[row]);
-        entry.sampled           = self.decode_next.at(row);
-        entry.phase             = Impl::Phase::Sampled;
         entry.timings.decode_seconds += seconds;
-        self.pending_members.at(row) = lanes[row];
-        self.round_tokens.at(row)    = entry.sampled.token;
-        self.round_counts.at(row)    = 1;
+        if (!mask_errors.empty() && mask_errors[row]) {
+            // The row sampled unrestricted, so its token is discarded: it fails alone, holds no
+            // pending round and its lane is released, as row_errors requires.
+            round.row_errors.at(row) = mask_errors[row];
+            self.close(entry);
+            continue;
+        }
+        entry.sampled                    = self.decode_next.at(row);
+        entry.phase                      = Impl::Phase::Sampled;
+        self.pending_members.at(pending) = lanes[row];
+        ++pending;
+        self.round_tokens.at(row) = entry.sampled.token;
+        self.round_counts.at(row) = 1;
         if (logprobs) {
             self.round_logprobs.at(row) = entry.sampled.logprob;
             std::copy(entry.sampled.top_ids.begin(), entry.sampled.top_ids.end(),
@@ -376,7 +457,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
                           static_cast<std::ptrdiff_t>(row * kMaximumTopLogprobs));
         }
     }
-    self.pending_size = batch;
+    self.pending_size = pending;
     round.tokens      = std::span<const TokenId>(self.round_tokens).first(batch);
     round.row_counts  = std::span<const std::int32_t>(self.round_counts).first(batch);
     round.row_stride  = 1;

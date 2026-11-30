@@ -1,0 +1,305 @@
+--- a/json_schema_converter_ext.cc
++++ b/json_schema_converter_ext.cc
+@@ -22,12 +22,10 @@
+     XMLToolCallingConverter::kKeyWrapperMap = {
+         {JSONFormat::kQwenXML, {"<parameter=", ">", "", "</parameter>"}},
+         {JSONFormat::kMiniMaxXML, {"<parameter name=\\\"", "\\\">", "", "</parameter>"}},
++        // DeepSeek-V4.1 DSML (encoding.py revision 08c8657f): the key suffix ends inside the
++        // string flag, whose value each value rule supplies (see DSMLValue).
+         {JSONFormat::kDeepSeekXML,
+-         {"<｜DSML｜parameter name=\\\"",
+-          "\\\" string=\\\"\" (\"true\" | \"false\") \"\\\">",
+-          "",
+-          // TODO(Linzhang): we do not validate the string's value, and we accept both.
+-          "</｜DSML｜parameter>"}},
++         {"<｜DSML｜ parameter name=\\\"", "\\\" string=\\\"", "", "</｜DSML｜ parameter>"}},
+         {JSONFormat::kGlmXML, {"<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"}},
+ };
+ 
+@@ -44,7 +42,41 @@
+           indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+       ),
+       nested_object_level_(0),
+-      xml_wrapper_(kKeyWrapperMap.at(json_format)) {}
++      xml_wrapper_(kKeyWrapperMap.at(json_format)),
++      dsml_(json_format == JSONFormat::kDeepSeekXML),
++      dsml_ref_resolver_(ref_resolver) {}
++
++// DeepSeek-V4.1 writes a string value raw after string="true" and every other value as JSON
++// after string="false"; its parser reads the flag to decide. A value rule at the parameter level
++// therefore starts with its flag, so the grammar never pairs a flag with the other value form.
++std::string XMLToolCallingConverter::DSMLValue(bool is_string, const std::string& body) const {
++  return std::string(is_string ? "(\"true\\\">\" " : "(\"false\\\">\" ") + body + ")";
++}
++
++bool XMLToolCallingConverter::DSMLParameterLevel() const {
++  return dsml_ && nested_object_level_ == 1;
++}
++
++// The base converter keeps one rule per reference URI whatever the level, but a DSML parameter
++// value carries its string flag and the same schema inside JSON does not: a reference used as a
++// parameter gets its own rule, generated at the parameter level. References inside that value are
++// at a JSON level and use the base rules, recursive ones included.
++std::string XMLToolCallingConverter::GenerateRef(const RefSpec& spec, const std::string& rule_name) {
++  if (!DSMLParameterLevel()) {
++    return JSONSchemaConverter::GenerateRef(spec, rule_name);
++  }
++  if (const auto it = dsml_parameter_refs_.find(spec.uri); it != dsml_parameter_refs_.end()) {
++    return it->second;
++  }
++  if (!dsml_ref_resolver_) {
++    XGRAMMAR_LOG(FATAL) << "Ref resolver not set; cannot resolve $ref: " << spec.uri;
++  }
++  const std::string name = ebnf_script_creator_.AllocateRuleName("dsml_parameter_ref");
++  dsml_parameter_refs_[spec.uri] = name;
++  const SchemaSpecPtr resolved = dsml_ref_resolver_(spec.uri, name);
++  ebnf_script_creator_.AddRuleWithAllocatedName(name, GenerateFromSpec(resolved, name));
++  return name;
++}
+ 
+ Grammar XMLToolCallingConverter::Convert(const SchemaSpecPtr& spec) {
+   nested_object_level_ = 0;
+@@ -65,17 +97,23 @@
+   nested_object_level_ = 1;
+   // The outer part, xml format, is at level 1.
+   // Add XML string rule
++  // DeepSeek-V4.1's parser ends a raw value at the first "/｜DSML｜ parameter", so a raw value
++  // excludes that text rather than the full closing tag.
+   ebnf_script_creator_.AddRule(
+       kXMLString,
+       "TagDispatch("
+       "loop_after_dispatch=false,"
+       "excludes=(\"" +
+-          xml_wrapper_.parameter_suffix +
++          (dsml_ ? std::string("/｜DSML｜ parameter") : xml_wrapper_.parameter_suffix) +
+           "\")"
+           ")"
+   );
+   constexpr const char* kStringCacheKey = "{\"type\":\"string\"}";
+-  AddCache(kStringCacheKey, kXMLString);
++  if (dsml_) {
++    AddCache(kStringCacheKey, ebnf_script_creator_.AddRule("dsml_string", DSMLValue(true, kXMLString)));
++  } else {
++    AddCache(kStringCacheKey, kXMLString);
++  }
+ 
+   // Add XML any rule
+   auto any_spec = SchemaSpec::Make(AnySpec{}, "{}", kXMLAny);
+@@ -165,6 +203,8 @@
+ 
+ std::string XMLToolCallingConverter::NextSeparator(bool is_end) {
+   if (nested_object_level_ <= 1) {
++    // DSML parameters carry their own line-feed terminator (FormatProperty).
++    if (dsml_) { return "\"\""; }
+     return GetWhitespacePattern();
+   }
+   return JSONSchemaConverter::NextSeparator(is_end);
+@@ -173,10 +213,18 @@
+ std::string XMLToolCallingConverter::GenerateString(
+     const StringSpec& spec, const std::string& rule_name
+ ) {
++  const bool plain = !spec.pattern.has_value() && !spec.format.has_value() &&
++                     spec.min_length == 0 && spec.max_length == -1;
++  if (DSMLParameterLevel()) {
++    // A raw value cannot both count its characters and exclude the parameter stop in the
++    // token-mask FSM; a constrained string is written as a JSON string after string="false",
++    // which DeepSeek's decoder accepts, and keeps the counted JSON-string rules.
++    return plain ? DSMLValue(true, kXMLString)
++                 : DSMLValue(false, JSONSchemaConverter::GenerateString(spec, rule_name));
++  }
+   if (nested_object_level_ <= 1) {
+     // For XML format, use TagDispatch for strings
+-    if (!spec.pattern.has_value() && !spec.format.has_value() && spec.min_length == 0 &&
+-        spec.max_length == -1) {
++    if (plain) {
+       return kXMLString;
+     }
+     if (spec.format.has_value()) {
+@@ -217,6 +265,9 @@
+   if (nested_object_level_ == 0) {
+     return kXMLObject;
+   }
++  if (DSMLParameterLevel()) {
++    return DSMLValue(true, kXMLString) + " | " + DSMLValue(false, kBasicAny);
++  }
+   if (nested_object_level_ == 1) {
+     return kXMLString + " | " + kBasicArray + " | " + kBasicObject;
+   }
+@@ -226,10 +277,39 @@
+ std::string XMLToolCallingConverter::GenerateArray(
+     const ArraySpec& spec, const std::string& rule_name
+ ) {
++  const bool parameter = DSMLParameterLevel();
+   nested_object_level_++;
+   auto result = JSONSchemaConverter::GenerateArray(spec, rule_name);
+   nested_object_level_--;
+-  return result;
++  return parameter ? DSMLValue(false, result) : result;
++}
++
++std::string XMLToolCallingConverter::GenerateInteger(
++    const IntegerSpec& spec, const std::string& rule_name
++) {
++  auto result = JSONSchemaConverter::GenerateInteger(spec, rule_name);
++  return DSMLParameterLevel() ? DSMLValue(false, result) : result;
++}
++
++std::string XMLToolCallingConverter::GenerateNumber(
++    const NumberSpec& spec, const std::string& rule_name
++) {
++  auto result = JSONSchemaConverter::GenerateNumber(spec, rule_name);
++  return DSMLParameterLevel() ? DSMLValue(false, result) : result;
++}
++
++std::string XMLToolCallingConverter::GenerateBoolean(
++    const BooleanSpec& spec, const std::string& rule_name
++) {
++  auto result = JSONSchemaConverter::GenerateBoolean(spec, rule_name);
++  return DSMLParameterLevel() ? DSMLValue(false, result) : result;
++}
++
++std::string XMLToolCallingConverter::GenerateNull(
++    const NullSpec& spec, const std::string& rule_name
++) {
++  auto result = JSONSchemaConverter::GenerateNull(spec, rule_name);
++  return DSMLParameterLevel() ? DSMLValue(false, result) : result;
+ }
+ 
+ std::string XMLToolCallingConverter::GenerateConst(
+@@ -237,7 +317,14 @@
+ ) {
+   if (nested_object_level_ <= 1) {
+     const std::string& val = spec.json_value;
+-    if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
++    const bool is_string = val.size() >= 2 && val.front() == '"' && val.back() == '"';
++    if (DSMLParameterLevel()) {
++      return DSMLValue(
++          is_string,
++          is_string ? "\"" + val.substr(1, val.size() - 2) + "\"" : picojson::value(val).serialize()
++      );
++    }
++    if (is_string) {
+       return "\"" + val.substr(1, val.size() - 2) + "\"";
+     }
+     return "\"" + val + "\"";
+@@ -257,7 +344,13 @@
+         result += " | ";
+       }
+       const std::string& val = spec.json_values[i];
+-      if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
++      const bool is_string = val.size() >= 2 && val.front() == '"' && val.back() == '"';
++      if (DSMLParameterLevel()) {
++        result += DSMLValue(
++            is_string,
++            is_string ? "\"" + val.substr(1, val.size() - 2) + "\"" : picojson::value(val).serialize()
++        );
++      } else if (is_string) {
+         result += "(\"" + val.substr(1, val.size() - 2) + "\")";
+       } else {
+         result += "(\"" + val + "\")";
+@@ -282,6 +375,12 @@
+     // Qwen's artifact template puts exactly one LF on each side of the value.
+     // Make those framing bytes explicit instead of admitting arbitrary outer
+     // whitespace that a downstream parser would have to guess or strip.
++    // DeepSeek-V4.1 renders `<｜DSML｜ parameter name="KEY" string="FLAG">VALUE</｜DSML｜
++    // parameter>` and one line feed after each parameter, with no other whitespace.
++    if (dsml_) {
++      return picojson::value("<｜DSML｜ parameter name=\"" + key + "\" string=\"").serialize() +
++             " " + value_rule + " \"</｜DSML｜ parameter>\\n\"";
++    }
+     if (xml_wrapper_.key_wrapper_prefix == "<parameter=") {
+       return picojson::value(
+           xml_wrapper_.key_wrapper_prefix + key + xml_wrapper_.key_wrapper_suffix + "\n").serialize() +
+@@ -311,6 +410,10 @@
+     const std::string& rule_name_suffix
+ ) {
+   if (nested_object_level_ <= 1) {
++    if (dsml_) {
++      return "\"<｜DSML｜ parameter name=\\\"\" " + key_pattern + " \"\\\" string=\\\"\" " +
++             value_rule + " \"</｜DSML｜ parameter>\\n\"";
++    }
+     if (xml_wrapper_.key_wrapper_prefix == "<parameter=") {
+       return "\"<parameter=\" " + key_pattern + " \">\\n\" " + value_rule +
+           " \"\\n</parameter>\"";
+@@ -336,25 +439,44 @@
+ std::string XMLToolCallingConverter::GenerateObject(
+     const ObjectSpec& spec, const std::string& rule_name, bool dummy_need_braces
+ ) {
++  const bool parameter = DSMLParameterLevel();
+   nested_object_level_++;
+   bool need_brace = nested_object_level_ > 1;
+   auto result = JSONSchemaConverter::GenerateObject(spec, rule_name, need_brace);
+   nested_object_level_--;
+-  return result;
++  if (dsml_ && nested_object_level_ == 0) {
++    // An invoke without parameters is its header's line feed and the close, with no whitespace
++    // between them: the base converter's empty-object alternative is whitespace.
++    const std::string empty = GetWhitespacePattern();
++    const std::string suffix = ") | " + empty;
++    if (result == empty) {
++      result = "\"\"";
++    } else if (result.size() > suffix.size() &&
++               result.compare(result.size() - suffix.size(), suffix.size(), suffix) == 0) {
++      result.replace(result.size() - empty.size(), empty.size(), "\"\"");
++    }
++  }
++  return parameter ? DSMLValue(false, result) : result;
+ }
+ 
+ void XMLToolCallingConverter::AddCache(const std::string& key, const std::string& value) {
+   if (key.empty()) {
+     return;
+   }
+-  rule_cache_manager_.AddCache(key, nested_object_level_ > 1, value);
++  rule_cache_manager_.AddCache(CacheKey(key), nested_object_level_ > 1, value);
+ }
+ 
+ std::optional<std::string> XMLToolCallingConverter::GetCache(const std::string& key) const {
+   if (key.empty()) {
+     return std::nullopt;
+   }
+-  return rule_cache_manager_.GetCache(key, nested_object_level_ > 1);
++  return rule_cache_manager_.GetCache(CacheKey(key), nested_object_level_ > 1);
++}
++
++// The root object and parameter values share one cache level upstream. DSML parameter values carry
++// their string flag, so a root rule (the free XML object) must not stand in for a parameter value.
++std::string XMLToolCallingConverter::CacheKey(const std::string& key) const {
++  return dsml_ && nested_object_level_ == 0 ? "dsml_root:" + key : key;
+ }
+ 
+ }  // namespace xgrammar
+--- a/json_schema_converter_ext.h
++++ b/json_schema_converter_ext.h
+@@ -47,6 +47,11 @@
+   std::string GenerateArray(const ArraySpec& spec, const std::string& rule_name) override;
+   std::string GenerateConst(const ConstSpec& spec, const std::string& rule_name) override;
+   std::string GenerateEnum(const EnumSpec& spec, const std::string& rule_name) override;
++  std::string GenerateInteger(const IntegerSpec& spec, const std::string& rule_name) override;
++  std::string GenerateNumber(const NumberSpec& spec, const std::string& rule_name) override;
++  std::string GenerateBoolean(const BooleanSpec& spec, const std::string& rule_name) override;
++  std::string GenerateNull(const NullSpec& spec, const std::string& rule_name) override;
++  std::string GenerateRef(const RefSpec& spec, const std::string& rule_name) override;
+ 
+   // Override format hooks
+   std::string FormatPropertyKey(const std::string& key) override;
+@@ -91,9 +96,19 @@
+   static const std::string kXMLObject;
+   static const std::string kXMLVariableName;
+ 
++  // A parameter-level value rule prefixed with its DSML string flag.
++  std::string DSMLValue(bool is_string, const std::string& body) const;
++  // Whether rules generated now are DSML parameter values.
++  bool DSMLParameterLevel() const;
++  std::string CacheKey(const std::string& key) const;
++
+   // Track if we're at the root object level
+   int nested_object_level_ = 0;
+   const XMLWrapper xml_wrapper_;
++  const bool dsml_;
++  // The converter's resolver, kept for DSML parameter-level references, and their rules by URI.
++  const RefResolver dsml_ref_resolver_;
++  std::unordered_map<std::string, std::string> dsml_parameter_refs_;
+ };
+ 
+ }  // namespace xgrammar

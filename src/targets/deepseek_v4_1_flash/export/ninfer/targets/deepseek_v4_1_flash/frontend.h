@@ -2,9 +2,9 @@
 
 // The DeepSeek-V4.1-Flash frontend vocabulary of the Engine's ConcurrentExecutor: prepared prompts
 // (the native chat encoding, plans/deepseek-v4.1-flash.md Section 2.4), output sessions (reasoning,
-// content and DSML tool calls, stops, the reasoning-token budget) and the Frontend that makes
-// them. Text only; generation recovery is not part of this identity (supports_generation_recovery
-// is false, so the executor never asks for a recovery context).
+// content and DSML tool calls, stops, the reasoning-token budget, constrained output) and the
+// Frontend that makes them. Text only; generation recovery is not part of this identity
+// (supports_generation_recovery is false, so the executor never asks for a recovery context).
 
 #include "ninfer/types.h"
 #include "runtime/contract/published_output.h"
@@ -23,6 +23,7 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 
 namespace frontend_internal {
 class Tokenizer;
+class TokenGrammarCompiler;
 } // namespace frontend_internal
 
 inline constexpr std::size_t kFrontendTokenDomain = 129280;
@@ -31,7 +32,8 @@ struct PreparedPromptData;
 class Frontend;
 
 /** A tokenized prompt and what its output session needs: whether the generation header opens
- *  reasoning, and the declared tools whose DSML calls the session publishes. */
+ *  reasoning, the declared tools whose DSML calls the session publishes, and the request's
+ *  compiled response or tool grammar. */
 class PreparedPrompt {
 public:
     PreparedPrompt() noexcept;
@@ -76,7 +78,9 @@ struct ReasoningReplayPublication {
  * Eligibility the sampler applies: while in reasoning (not raw), model stops are not eligible
  * (model_stop_tokens_allowed false); after reasoning the dedicated close token is suppressed
  * (suppressed_reasoning_end_token); once the budget's reasoning tokens are used, the next token
- * is the close (has_token_masks true, fill_token_masks allows only it).
+ * is the close. A request with declared tools or an output constraint has a token grammar
+ * (frontend_internal::TokenGrammarCompiler) that masks every sampled token; its committed matcher
+ * advances with commit_preview only.
  */
 class OutputSession {
 public:
@@ -123,13 +127,25 @@ public:
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
     [[nodiscard]] std::optional<TokenId> suppressed_reasoning_end_token() const noexcept;
 
-    [[nodiscard]] bool has_token_grammar() const noexcept { return false; }
+    [[nodiscard]] bool has_token_grammar() const noexcept;
 
-    // Whether the next sampled token is restricted by fill_token_masks.
+    // Whether the next sampled token of a non-terminal session is restricted by
+    // fill_token_masks: under a token grammar, and at the reasoning budget.
     [[nodiscard]] bool has_token_masks() const noexcept;
-    // Writes the eligibility bitset of the next token (bit v % 32 of word v / 32) into `words`
-    // (ceil(129280 / 32) words); std::logic_error unless has_token_masks().
-    void fill_token_masks(std::span<std::uint32_t> words) const;
+    /**
+     * Eligibility bitsets (bit v % 32 of word v / 32, ceil(129280 / 32) words per node) of a
+     * hypothesis tree over the committed state, node-major into `words`. Node zero is the
+     * committed root (its token and parent are ignored); every other node consumes tokens[i]
+     * after its parent parents[i] < i, and its row is the eligibility of the token after it. The
+     * grammar's mask is intersected with the session's policy along each path: a node at the
+     * reasoning budget admits only the close, and a node after reasoning never the close. A node
+     * the grammar cannot reach has an unrestricted row (its parent forbids its acceptance). Reads
+     * committed state only, so it may run while no other call is made on the session. Throws
+     * std::logic_error unless has_token_masks(), std::invalid_argument for a malformed shape, and
+     * RequestError(InvalidOutputConstraint) when the budget's close conflicts with the grammar.
+     */
+    void fill_token_masks(std::span<const TokenId> tokens, std::span<const std::int32_t> parents,
+                          std::span<std::uint32_t> words) const;
     [[nodiscard]] std::span<const ToolCall> tool_calls() const noexcept;
     [[nodiscard]] bool terminal() const noexcept;
 
@@ -142,8 +158,9 @@ private:
 };
 
 /**
- * The DeepSeek-V4.1-Flash frontend: the identity's tokenizer and chat encoding. Copies share the
- * immutable tokenizer and are safe to use from several threads.
+ * The DeepSeek-V4.1-Flash frontend: the identity's tokenizer, chat encoding and grammar compiler.
+ * Copies share the immutable tokenizer and the compiler, and are safe to use from several
+ * threads.
  */
 class Frontend {
 public:
@@ -165,9 +182,13 @@ public:
      * Renders and tokenizes a chat (render_chat_prompt, client text as literal spans): thinking
      * follows enable_thinking with the budget of reasoning_effort (low and medium 50, high 75,
      * max 100, default 50), preserve_thinking keeps earlier turns' reasoning, tool_jsons are the
-     * declared tools. Throws std::invalid_argument for media parts, add_generation_prompt false,
-     * xhigh effort, a malformed tool declaration, and RequestError(InvalidOutputConstraint) for an
-     * output constraint.
+     * declared tools, whose DSML calls a tool grammar constrains, and an output constraint's
+     * schema is rendered as the response format (a JSON-object constraint as {"type": "object"},
+     * an EBNF grammar not at all) and constrains the answer after reasoning. Throws
+     * std::invalid_argument for media parts, add_generation_prompt false, xhigh effort,
+     * RequestError(InvalidToolSchema) for a malformed or unsupported tool declaration and
+     * RequestError(InvalidOutputConstraint) for an unsupported constraint or one combined with
+     * tools.
      */
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
@@ -175,6 +196,8 @@ public:
     // std::invalid_argument for an empty prompt or a token outside the vocabulary.
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
+    // std::invalid_argument for a thinking budget without a thinking prompt and for raw output
+    // of a constrained prompt.
     [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt,
                                                     const StopPolicy& caller_stop,
                                                     const OutputOptions& output = {}) const;
@@ -185,6 +208,8 @@ public:
 
 private:
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_;
+    // Shared by copies; compilation is serialized inside it.
+    std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;
     StopPolicy default_stop_;
 };
 

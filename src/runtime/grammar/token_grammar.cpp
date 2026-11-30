@@ -306,12 +306,31 @@ struct ReleaseCompileHeap {
     }
 };
 
-// The reasoning phase as a structural tag: free text, excluding `excludes`, up to the close.
-Json reasoning_tag(const ReasoningPrologue& prologue, const std::vector<std::string>& excludes) {
+// The reasoning phase as a structural tag up to the close; a tool grammar's reasoning also
+// excludes its call envelope.
+enum class ReasoningRole : std::uint8_t { Response, Tools };
+
+Json reasoning_tag(const ReasoningPrologue& prologue, ReasoningRole role) {
+    if (const auto* text = std::get_if<TextReasoningClose>(&prologue.close)) {
+        return Json{{"type", "tag"},
+                    {"begin", ""},
+                    {"content",
+                     Json{{"type", "any_text"},
+                          {"excludes", role == ReasoningRole::Tools ? text->tool_excludes
+                                                                    : std::vector<std::string>{}}}},
+                    {"end", text->close}};
+    }
+    const auto& token = std::get<TokenReasoningClose>(prologue.close);
+    // The close itself is excluded from the body, so it always ends the phase.
+    std::vector<TokenId> excluded{token.close};
+    excluded.insert(excluded.end(), token.excluded.begin(), token.excluded.end());
+    if (role == ReasoningRole::Tools) {
+        excluded.insert(excluded.end(), token.tool_excluded.begin(), token.tool_excluded.end());
+    }
     return Json{{"type", "tag"},
                 {"begin", ""},
-                {"content", Json{{"type", "any_text"}, {"excludes", excludes}}},
-                {"end", prologue.close}};
+                {"content", Json{{"type", "any_tokens"}, {"exclude_tokens", excluded}}},
+                {"end", Json{{"type", "token"}, {"token", token.close}}}};
 }
 
 } // namespace
@@ -539,9 +558,11 @@ TokenGrammarCompiler::compile_response(const OutputConstraint& constraint,
             return compiler.CompileGrammar(xgrammar::Grammar::Concat({json, tail}));
         }();
         if (prologue) {
-            const auto reasoning = compiler.CompileStructuralTag(
-                Json{{"type", "structural_tag"}, {"format", reasoning_tag(*prologue, {})}}.dump());
-            compiled = compiler.CompileGrammar(
+            const auto reasoning = compiler.CompileStructuralTag(Json{
+                {"type", "structural_tag"},
+                {"format",
+                 reasoning_tag(*prologue, ReasoningRole::Response)}}.dump());
+            compiled             = compiler.CompileGrammar(
                 xgrammar::Grammar::Concat({reasoning.GetGrammar(), compiled.GetGrammar()}));
         }
         return std::make_shared<const TokenGrammarData>(
@@ -566,7 +587,7 @@ TokenGrammarCompiler::compile_tools(std::vector<ToolDefinition> definitions, Jso
     if (prologue) {
         format = Json{
             {"type", "sequence"},
-            {"elements", Json::array({reasoning_tag(*prologue, prologue->tool_excludes), format})}};
+            {"elements", Json::array({reasoning_tag(*prologue, ReasoningRole::Tools), format})}};
     }
 
     std::scoped_lock lock(mutex_);

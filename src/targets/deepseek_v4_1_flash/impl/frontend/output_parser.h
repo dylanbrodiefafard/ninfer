@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/chat_encoding.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/token_grammar.h"
 #include "targets/deepseek_v4_1_flash/impl/frontend/tokenizer.h"
 
 #include <cstddef>
@@ -36,12 +37,15 @@ struct OutputPublication {
 // ToolCall values; any other block publishes its text as content. Text is published as soon as
 // it is unambiguous: an incomplete UTF-8 sequence and a possible block opener are held back.
 // Call names keep their "namespace::name" qualification and arguments are
-// `decode_dsml_to_arguments`'s JSON object text.
+// `decode_dsml_to_arguments`'s JSON object text. With a tool grammar, a call publishes only when
+// its arguments are also valid under the declared parameter schema.
 class OutputParser {
 public:
     // `tools` are the request's OpenAI tool declarations; without any, DSML text is content.
+    // `grammar` is the request's tool grammar or nullptr.
     OutputParser(std::shared_ptr<const Tokenizer> tokenizer, ThinkingMode mode,
-                 std::span<const std::string> tools);
+                 std::span<const std::string> tools,
+                 std::shared_ptr<const TokenGrammarData> grammar = nullptr);
 
     // Consumes committed tokens. Tokens after EOS are a logic error.
     void push(std::span<const TokenId> tokens, OutputPublication& out);
@@ -67,6 +71,7 @@ private:
     void close_block(Scan result, OutputPublication& out);
 
     std::shared_ptr<const Tokenizer> tokenizer_;
+    std::shared_ptr<const TokenGrammarData> grammar_;
     std::vector<std::string> tool_names_;
     Phase phase_;
     // Decoded bytes not yet published (reasoning or content) or the open block's text after its
