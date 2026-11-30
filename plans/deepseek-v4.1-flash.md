@@ -1635,9 +1635,9 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K1 | 5090 IQ experts, per-expert T = 1 | IQ1_M 67.3%, IQ2_XXS 60.9%, IQ2_XS 67.5% of 1,792 GB/s (S3, graph-chained) | ≥ 70–78%; IQ2_XXS ≥ 65% | instruction-bound weight decode: grid and sign tables in registers or shared memory, fold levels into the int8 A operand, fewer kernel boundaries between gate\|up, down and the merge |
 | K2 | 5090 IQ experts, T = 6–8 | 1.18–1.24× T = 1 for IQ1_M and IQ2_XS | ≤ 1.15× | a T ≤ 8 split-halves variant (four-token pairs) instead of two masked MMAs |
 | K3 | 5090 IQ experts, prefill T = 4,096 | 2.6–3.9× the int8 MMA floor; issue-bound, about 36 non-MMA instructions per IMMA | ≤ 2× | decode the weight tile once into shared memory and reuse it across column blocks; level folding; 2 CTAs per SM |
-| K4 | R9700 IQ experts, T = 1 | 81 / 70 / 75–76% of 640 GB/s (S4); random-record roof about 620 GB/s | IQ2_XXS ≥ 75% | fuse the group launch away (about 5 µs per call; needs coherent scale reads) |
-| K5 | R9700 IQ experts, T = 7–8 | 52–59.5% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | the unexplained gate\|up and down gap against the prototype at T = 8 (83 vs 76 µs, 44 vs 41 µs; LDS-bound at occupancy 8–9) |
-| K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | the per-32 FP32 scale epilogue costs twice the WMMA issue; down-kernel per-item overhead. Going further needs a coarser prefill activation scale (for example per 256), a cross-stage numerics decision made with P3/P4 evidence |
+| K4 | R9700 IQ experts, T = 1 | Skipping grouping: IQ2_XXS 119.88 → 116.36 µs in the S11e experiment (470.5 GB/s, 75.9% of the measured 620 GB/s cold-record roof, 73.5% of the 640 GB/s rating) | IQ2_XXS ≥ 75% of 640 GB/s | Retain the direct route-slot path; final K4-only timing and qualification pending |
+| K5 | R9700 IQ experts, T = 7–8 | Global A fragments improved uniform IQ2 T = 7–8 but regressed all routed N = 4/8/12 cells by 0.6–4.2% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | Candidate dropped; keep LDS-staged WMMA. An alternative is to distribute valid WMMA outputs across both wave halves to reduce the per-lane scale epilogue |
+| K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | Report only: tune the per-32 scale epilogue and down-kernel per-item issue; qualifying a coarser prefill-only scale (e.g. per 256) requires user approval and P3/P4 evidence |
 | K7 | Dense decode, small problems | q_a\|kv 66%, shexp gate\|up 67%, shexp_down 63%, router [192,5120] 36% | ≥ 70% | producer fusion or a split-row kernel; split-K small-T schedule for the BF16 projections |
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
@@ -1645,6 +1645,32 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | batched multi-request prefill in the DeepSeek Program, if the Engine's prefill admission allows it |
+
+**S11e results (2026-11-30, R9700 at 0000:13:00.0, gfx1201, ROCm core-10.0).** Paired
+`ninfer_iq_clamped_experts_helper_bench` measurements use chained HIP graphs and cold records.
+The uniform K4 T = 1 case uses six IQ2_XXS gate/up and down records (54,743,040 bytes), giving an
+88.30 µs floor at 620 GB/s. In the combined K4/K5 experiment, at T = 1 IQ1_M reached 89.9% of the
+640 GB/s rating (from 83.6%) and IQ2_XS reached 79.6% (from 76.9%). Uniform K5 T = 7/8 rates were
+62.3%/60.6% for IQ2_XXS and 66.9%/64.4% for IQ2_XS, but IQ1_M regressed at T = 8. The routed
+experiment used a Zipf-like six-way route and a 50% ownership mask (N is call width, not
+per-expert T):
+
+| Codec in both projections | N = 4 (µs) | N = 8 (µs) | N = 12 (µs) |
+|---|---:|---:|---:|
+| IQ1_M | 170.19 → 174.08 | 350.85 → 353.96 | 388.75 → 390.95 |
+| IQ2_XXS | 210.69 → 212.59 | 364.37 → 372.55 | 538.96 → 547.81 |
+| IQ2_XS | 220.77 → 230.01 | 365.08 → 377.80 | 523.46 → 537.23 |
+
+The combined experiment passed 344 synthetic and 144 real-artifact FP64 oracle cases across all
+eight layer codec pairs. Its output, including after register-target tuning, was byte-identical to
+baseline over 21,954,560 bytes of BF16 results (uniform T = 1–8, routed N = 1–72, including the
+cap-64 dispatch). The **unqualified K4-only selection** restores the grouped kernels and keeps
+only the one-column direct route-slot path. It builds with `-Werror` and passes the host checks;
+production resumed before repeat GPU checks. Pending: rerun exact output, synthetic and real
+FP64 oracles, and paired Op timing on the final selection; then run helper-on P5 B1/B4/B8/B12,
+helper parity and bit-identity checks, and served p-less 1.5 comparisons for coding and prose
+separately at C1/C4/C8/C12. No end-to-end speed improvement is claimed. The record layout and A8
+activation codec are unchanged. Device ASan is unavailable on this gfx1201 setup.
 
 ## 9. Risks, open questions and user decisions
 
