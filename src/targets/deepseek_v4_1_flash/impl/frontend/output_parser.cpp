@@ -159,8 +159,9 @@ void append_valid_utf8(std::string& out, std::string_view bytes) {
 }
 
 OutputParser::OutputParser(std::shared_ptr<const Tokenizer> tokenizer, ThinkingMode mode,
-                           std::span<const std::string> tools)
-    : tokenizer_(std::move(tokenizer)),
+                           std::span<const std::string> tools,
+                           std::shared_ptr<const TokenGrammarData> grammar)
+    : tokenizer_(std::move(tokenizer)), grammar_(std::move(grammar)),
       phase_(mode == ThinkingMode::Thinking ? Phase::Reasoning : Phase::Content) {
     tool_names_.reserve(tools.size());
     for (const std::string& tool : tools) { tool_names_.push_back(declared_tool_name(tool)); }
@@ -378,6 +379,9 @@ OutputParser::Scan OutputParser::scan_block(bool final) {
                 arguments.append(argument.value);
             }
             arguments.push_back('}');
+            if (grammar_ && !valid_tool_arguments(*grammar_, call_name_, arguments)) {
+                return Scan::Malformed;
+            }
             block_calls_.push_back(
                 ToolCall{.id = {}, .name = call_name_, .arguments_json = std::move(arguments)});
             block_state_ = BlockState::ExpectInvoke;

@@ -10,6 +10,7 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/engram_feeder.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/forward.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/mask_exchange.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/state.h"
 
 #include "core/arena.h"
@@ -21,6 +22,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -99,6 +101,19 @@ struct SampledToken {
     // probabilities.
     std::array<std::int32_t, kTopLogprobs> top_ids{};
     std::array<float, kTopLogprobs> top_logprobs{};
+};
+
+/**
+ * Eligibility bitsets of the tokens a prefill_step or decode samples, built on the host while
+ * the sampling forward runs (MaskExchange). masked[i] marks row i (the decode row, or the single
+ * prefill row 0) as restricted; `fill` writes its kAllowedTokenWords-word bitset, intersected
+ * with the lane's suppressed tokens by the sampler, on CUDA's callback thread (no CUDA calls).
+ * A row whose fill throws samples unrestricted and reports the exception in mask_errors(); its
+ * token must not be published. Log probabilities stay those of the unmodified distribution.
+ */
+struct RoundMasks {
+    std::span<const std::uint8_t> masked;
+    MaskExchange::Fill fill;
 };
 
 /** Result of one prefill_step: the prompt tokens it appended, and the first sampled token once the
@@ -191,12 +206,6 @@ public:
     // invalid parameters.
     void set_sampling(Lane lane, const LaneSampling& sampling);
 
-    // Arms an eligibility bitset (kAllowedTokenWords words, copied) for the lane's next sampled
-    // token, intersected with its suppressed tokens; the next prefill_step or decode that samples
-    // the lane consumes it. At least one eligible token must remain. Log probabilities stay those
-    // of the unmodified distribution.
-    void set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words);
-
     // Positions the lane holds (prompt and output so far), and its reservation.
     [[nodiscard]] std::int64_t position(Lane lane) const;
     [[nodiscard]] std::int64_t reserved(Lane lane) const;
@@ -204,18 +213,28 @@ public:
     /**
      * Appends the first min(remaining.size(), kSuperChunkTokens) tokens of `remaining` (the
      * prompt tokens not yet appended, non-empty) to the lane in prefill sub-chunks; when that
-     * completes the prompt, samples the first output token. Throws std::invalid_argument for a
-     * closed lane, a token outside the vocabulary or an append beyond the reservation.
+     * completes the prompt, samples the first output token, under `masks` (one row) when given.
+     * Throws std::invalid_argument for a closed lane, a token outside the vocabulary or an append
+     * beyond the reservation.
      */
-    [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining);
+    [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
+                                           const RoundMasks* masks = nullptr);
 
     /**
      * One decode round: lanes[i] (distinct, open, below its reservation) appends tokens[i], and
-     * next[i] receives the token sampled from the resulting distribution. 1 <= lanes.size() <=
-     * lanes(); one forward of lanes.size() columns (a graph replay in Graph execution).
+     * next[i] receives the token sampled from the resulting distribution, under `masks` (one
+     * row per lane) when given. 1 <= lanes.size() <= lanes(); one forward of lanes.size()
+     * columns (a graph replay in Graph execution). A round with masked rows replays its batch's
+     * grammar graph, which also forks the mask exchange; other rounds replay the plain graph.
+     * Both are captured at construction in Graph execution.
      */
     void decode(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
-                std::span<SampledToken> next);
+                std::span<SampledToken> next, const RoundMasks* masks = nullptr);
+
+    // After a prefill_step or decode given masks: each row's mask error, or nullptr.
+    [[nodiscard]] std::span<const std::exception_ptr> mask_errors() const noexcept {
+        return mask_exchange_->errors();
+    }
 
     /**
      * One verify forward: lane lanes[b] appends the `width` columns tokens[b width .. (b + 1)
@@ -262,8 +281,6 @@ private:
         LaneSampling sampling;
         // The last three tokens (the Engram n-gram history), oldest first.
         std::vector<std::int32_t> history;
-        // An eligibility bitset is in the lane's mask slot for its next sampled token.
-        bool mask_armed = false;
     };
 
     struct Graph {
@@ -279,18 +296,23 @@ private:
     // Gathers the Engram rows of `segments` and uploads them and the column inputs of `t`
     // columns from the pinned input words (filled by the caller).
     void upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t);
-    // Uploads the configurations of the next sampling call's rows (the lanes, in row order), and
+    // Uploads the configurations of the next sampling call's rows (the lanes, in row order), row
+    // i restricted to the mask exchange's row i where masked[i] is set (masked empty: none), and
     // returns whether any row reports log probabilities.
-    bool upload_sampling(std::span<const Lane> rows);
-    // Copies the sampling outputs of `count` rows to host memory and synchronizes; the rows' armed
-    // masks are consumed.
+    bool upload_sampling(std::span<const Lane> rows, std::span<const std::uint8_t> masked);
+    // Copies the sampling outputs of `count` rows to host memory and synchronizes.
     void read_sampled(std::span<const Lane> rows, bool logprobs, std::span<SampledToken> out);
+    // Binds the exchange to `masks` for a round of `rows` rows; false when no row is masked.
+    [[nodiscard]] bool bind_masks(const RoundMasks* masks, std::size_t rows);
+    // The decode forward of b columns with the mask exchange forked at its start and joined
+    // before sampling: the body of the grammar graphs.
+    void enqueue_grammar_decode(std::int32_t b, cudaStream_t s);
     // Runs `enqueue` as the graph `graph` (captured on first use) or eagerly.
     void run(Graph& graph, const std::function<void()>& enqueue);
     // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
     // all-position logits to the sinks; samples the next token when `sample` is set.
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                         bool last_logits, SampledToken* sample);
+                         bool last_logits, SampledToken* sample, const RoundMasks* masks = nullptr);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
     void emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink);
@@ -302,10 +324,8 @@ private:
     std::unique_ptr<State> state_;
     std::unique_ptr<ExpertPlacement> experts_;
     std::unique_ptr<Forward> forward_;
-    // Per-lane penalty counts, I32 [129280, lanes], and eligibility bitsets, U32
-    // [kAllowedTokenWords, lanes].
+    // Per-lane penalty counts, I32 [129280, lanes].
     DeviceBuffer token_counts_;
-    DeviceBuffer masks_;
     // Pinned inputs (token ids, positions and lanes I32 [3, T]; commit columns), sampling
     // configurations and logprob row flags, the sampled block and widened logits.
     PinnedHostBuffer inputs_;
@@ -314,7 +334,11 @@ private:
     PinnedHostBuffer logits_;
     PinnedHostBuffer routes_;
     std::vector<LaneControl> lanes_;
+    // Eligibility bitsets of up to `lanes` rows per sampling call, on the device's host stream.
+    std::unique_ptr<MaskExchange> mask_exchange_;
+    // Decode graphs per batch 1 .. lanes: plain, and with the mask exchange.
     std::vector<Graph> decode_graphs_;
+    std::vector<Graph> grammar_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> verify_graphs_;
     // The last verify's lanes, width and tokens, until commit_verify().
     std::vector<Lane> verify_lanes_;
