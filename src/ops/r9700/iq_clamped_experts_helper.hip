@@ -1837,11 +1837,13 @@ const void* down_entry(int cap) {
     }
 }
 
+// valid_codec() admits the IQ codecs only: MXFP4 records (the DSpark drafter) stay on the 5090.
 const void* gate_up_kernel_for(IqExpertCodec codec, int cap) {
     switch (codec) {
     case IqExpertCodec::Iq1M: return gate_up_entry<IqExpertCodec::Iq1M>(cap);
     case IqExpertCodec::Iq2Xxs: return gate_up_entry<IqExpertCodec::Iq2Xxs>(cap);
     case IqExpertCodec::Iq2Xs: return gate_up_entry<IqExpertCodec::Iq2Xs>(cap);
+    case IqExpertCodec::Mxfp4: break;
     }
     return nullptr;
 }
@@ -1851,6 +1853,7 @@ const void* down_kernel_for(IqExpertCodec codec, int cap) {
     case IqExpertCodec::Iq1M: return down_entry<IqExpertCodec::Iq1M>(cap);
     case IqExpertCodec::Iq2Xxs: return down_entry<IqExpertCodec::Iq2Xxs>(cap);
     case IqExpertCodec::Iq2Xs: return down_entry<IqExpertCodec::Iq2Xs>(cap);
+    case IqExpertCodec::Mxfp4: break;
     }
     return nullptr;
 }

@@ -1,11 +1,13 @@
 #pragma once
 
-// Test-side reference of the DeepSeek-V4.1-Flash IQ expert record (ninfer/ops/iq_expert_record.h):
-// synthetic GGUF super-blocks of IQ1_M, IQ2_XXS and IQ2_XS, their dequantization by the ggml
-// formulas (ggml-quants.c dequantize_row_*) straight from the normative codebooks, and a packer
-// that writes the record's chunk streams from the GGUF blocks as the header lays them out. The
-// dequantizer shares no code with the packer or any kernel decode beyond the codebooks and FP16
-// conversion; the unpacker inverts the packer for stored records. Pure host code.
+// Test-side reference of the DeepSeek-V4.1-Flash expert record (ninfer/ops/iq_expert_record.h):
+// synthetic GGUF super-blocks of IQ1_M, IQ2_XXS and IQ2_XS and MXFP4_E2M1 row segments (eight
+// UE8M0 scales, then 128 bytes of E2M1 code pairs; storage-layouts.md Section 8.6), their
+// dequantization by the ggml formulas (ggml-quants.c dequantize_row_*) straight from the
+// normative codebooks or by the OCP MX formula, and a packer that writes the record's chunk
+// streams from the segments as the header lays them out. The dequantizer shares no code with the
+// packer or any kernel decode beyond the codebooks and FP16 conversion; the unpacker inverts the
+// packer for stored records. Pure host code.
 
 #include "ninfer/ops/iq_expert_record.h"
 #include "ops/kernel/iq_grids.h"
@@ -34,6 +36,8 @@ inline constexpr int kTileRows = ops::kIqTileRows;
         return 66;
     case IqExpertCodec::Iq2Xs:
         return 74;
+    case IqExpertCodec::Mxfp4:
+        return 136;
     }
     throw std::invalid_argument("block_bytes: codec");
 }
@@ -140,6 +144,17 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
         }
         return;
     }
+    case IqExpertCodec::Mxfp4: {
+        // OCP MX: weight 32 ib + k is E2M1(code) * 2^(scale[ib] - 127); code of weight j in the
+        // low (j even) or high nibble of byte 8 + j / 2.
+        static constexpr double kE2m1[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+        for (int j = 0; j < kSuperK; ++j) {
+            const unsigned code = (b[8 + j / 2] >> (4 * (j % 2))) & 0xFU;
+            const double value  = (code & 8U) != 0 ? -kE2m1[code & 7U] : kE2m1[code & 7U];
+            *y++                = std::ldexp(value, static_cast<int>(b[j / 32]) - 127);
+        }
+        return;
+    }
     }
 }
 
@@ -156,9 +171,28 @@ inline std::uint16_t random_half(std::mt19937_64& rng, int min_exp, int max_exp)
 // A random GGUF super-block. The codes are uniform; the super-block scales (2^-12 .. 2^-9 for
 // IQ2, 2^-10 .. 2^-7 for IQ1_M, whose levels are eight times smaller) keep gate and up sums of
 // O(10) against unit activations, so the SwiGLU clamps bind for some rows and not others.
+//
+// An MXFP4 segment takes uniform codes and UE8M0 scales of 2^-6 .. 2^-4 (sums of the same order),
+// except that one sub-block in 64 takes 0 or 1 (the subnormal FP32 scales 2^-128, 2^-127), one in
+// 64 a scale 2^-12 .. 2^-7 and one in 64 a scale 2^-3 .. 2^0, so the decode of every scale class
+// is exercised without the large scales dominating the sums.
 inline void random_block(IqExpertCodec codec, std::mt19937_64& rng, std::uint8_t* b) {
     const int bytes = block_bytes(codec);
     for (int i = 0; i < bytes; ++i) { b[i] = static_cast<std::uint8_t>(rng()); }
+    if (codec == IqExpertCodec::Mxfp4) {
+        std::uniform_int_distribution<int> roll(0, 63);
+        std::uniform_int_distribution<int> typical(121, 123);
+        std::uniform_int_distribution<int> small(115, 120);
+        std::uniform_int_distribution<int> large(124, 127);
+        for (int ib = 0; ib < 8; ++ib) {
+            const int r = roll(rng);
+            b[ib]       = static_cast<std::uint8_t>(r == 0   ? roll(rng) % 2
+                                                    : r == 1 ? small(rng)
+                                                    : r == 2 ? large(rng)
+                                                             : typical(rng));
+        }
+        return;
+    }
     if (codec == IqExpertCodec::Iq1M) {
         const std::uint16_t d = random_half(rng, 5, 8);
         std::uint16_t sc[4];
@@ -293,6 +327,23 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
             }
             break;
         }
+        case IqExpertCodec::Mxfp4: {
+            for (int e = 0; e < 16; ++e) {
+                const std::uint8_t* b = rows[g + 8 * (e & 1)];
+                const int ib          = e >> 1;
+                std::memcpy(out + 512 * std::ptrdiff_t{e >> 2} + 16 * std::ptrdiff_t{lane} +
+                                4 * std::ptrdiff_t{e & 3},
+                            b + 8 + 16 * std::ptrdiff_t{ib} + 4 * std::ptrdiff_t{t}, 4);
+            }
+            if (t == 0) {
+                for (int r = 0; r < 2; ++r) {
+                    for (int ib = 0; ib < 8; ++ib) {
+                        out[2048 + 16 * g + 8 * r + ib] = rows[g + 8 * r][ib];
+                    }
+                }
+            }
+            break;
+        }
         case IqExpertCodec::Iq1M: {
             std::uint8_t qs[16] = {};
             std::uint64_t qh    = 0;
@@ -419,11 +470,11 @@ inline std::vector<std::int32_t> build_chunk_sources(IqExpertCodec codec) {
     return source;
 }
 
-// The permutations of the three codecs, built once (a thread-safe static initialization).
+// The permutations of the four codecs, built once (a thread-safe static initialization).
 inline const std::vector<std::int32_t>& chunk_sources(IqExpertCodec codec) {
-    static const std::array<std::vector<std::int32_t>, 3> sources = {
+    static const std::array<std::vector<std::int32_t>, 4> sources = {
         build_chunk_sources(IqExpertCodec::Iq1M), build_chunk_sources(IqExpertCodec::Iq2Xxs),
-        build_chunk_sources(IqExpertCodec::Iq2Xs)};
+        build_chunk_sources(IqExpertCodec::Iq2Xs), build_chunk_sources(IqExpertCodec::Mxfp4)};
     return sources[static_cast<std::size_t>(codec)];
 }
 
