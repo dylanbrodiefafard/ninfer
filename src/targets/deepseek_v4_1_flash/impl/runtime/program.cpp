@@ -2,6 +2,10 @@
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
 
+#include "ninfer/ops/argmax.h"
+#include "ninfer/ops/speculative_round.h"
+#include "runtime/speculation/chain_round.h"
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_offload/expert_helper_set.h"
 #    include "runtime/expert_offload/expert_model.h"
@@ -26,6 +30,43 @@ constexpr std::uint64_t kHelperBankMarginBytes = std::uint64_t{512} << 20;
 
 // Input words per column: token id, position, lane.
 constexpr std::int32_t kInputRows = 3;
+
+// DSpark rounds: at most 5 drafts, so a speculative verify is at most 6 columns per lane.
+constexpr std::int32_t kSpecMaxWidth = kDsparkBlock + 1;
+constexpr std::int32_t kSpecColumns  = kMaxLanes * kSpecMaxWidth;
+constexpr std::int32_t kCalibration  = ops::kPLessProposalCalibrationTemperatureCount;
+static_assert(kSpecColumns <= kFeatureColumns);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// The helper's round width covers a DSpark verify round.
+static_assert(kSpecMaxWidth <= runtime::expert_offload::kExpertRoundMaxWidth);
+#endif
+
+// Word offsets of the speculative round's device block (spec_device_) and of its pinned staging
+// (spec_host_). Each group the host uploads or reads back in one copy is contiguous in both.
+namespace spec {
+// Device and host: the accept ingress [extents, lengths, anchors] x 12.
+constexpr std::int32_t kIngress = 0;
+// Device and host: the accept egress [licensed 72, counts 12, accepted 12, calibration 480].
+constexpr std::int32_t kLicensed   = kIngress + 3 * kMaxLanes;
+constexpr std::int32_t kCounts     = kLicensed + kSpecColumns;
+constexpr std::int32_t kAccepted   = kCounts + kMaxLanes;
+constexpr std::int32_t kCalibrated = kAccepted + kMaxLanes;
+constexpr std::int32_t kEgressEnd  = kCalibrated + kCalibration * kDsparkBlock * kMaxLanes;
+// Device and host: the rollback ingress [produced, published, enabled, lanes] x 12.
+constexpr std::int32_t kRollback = kEgressEnd;
+// Device and host: the ring positions of a commit's verify columns (at most kFeatureColumns).
+constexpr std::int32_t kRingPositions = kRollback + 4 * kMaxLanes;
+// Device only: the target argmax of every verify column.
+constexpr std::int32_t kTargets   = kRingPositions + kFeatureColumns;
+constexpr std::int32_t kDeviceEnd = kTargets + kSpecColumns;
+// Host only: the drafter's inputs ([T, 4] block then [B, 2] rows, as DsparkBuffers), the drafts
+// [K, B] and confidence logits [K, B] read back.
+constexpr std::int32_t kDraftInputs = kRingPositions + kFeatureColumns;
+constexpr std::int32_t kDraftRows   = kDraftInputs + 4 * kDsparkBlock * kMaxLanes;
+constexpr std::int32_t kDrafts      = kDraftRows + 2 * kMaxLanes;
+constexpr std::int32_t kConfidence  = kDrafts + kDsparkBlock * kMaxLanes;
+constexpr std::int32_t kHostEnd     = kConfidence + kDsparkBlock * kMaxLanes;
+} // namespace spec
 
 ProgramOptions validated(const ProgramOptions& options) {
     if (options.lanes < 1 || options.lanes > kMaxLanes || options.prefill_chunk < 1 ||
@@ -116,21 +157,48 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       sampled_(1), logits_(1),
       routes_(static_cast<std::size_t>(kLayers) * kRoutes *
               static_cast<std::size_t>(options_.prefill_chunk) * sizeof(std::int32_t)),
-      lanes_(static_cast<std::size_t>(options_.lanes)) {
+      lanes_(static_cast<std::size_t>(options_.lanes)), spec_host_(1) {
     device_.bind_to_current_thread();
     feeder_ = std::make_unique<EngramFeeder>(options_.engram_tier, model.engram_binding(),
                                              model.engram_hash(), options_.engram_ram_bytes,
                                              options_.prefill_chunk);
     state_  = std::make_unique<State>(options_.lanes, pages_for(options_.kv_capacity_tokens),
                                       pages_for(options_.max_context));
-    // The head and sampler cover the widest of a prefill head call and a verify of every lane.
+    if (options_.dspark && !model.view().dspark) {
+        throw std::invalid_argument(
+            "DeepSeek program: DSpark needs the artifact's dspark/ companion");
+    }
+    const FeatureCapture capture = options_.dspark ? FeatureCapture::Dspark : FeatureCapture::None;
+    // The head and sampler cover the widest of a prefill head call, a verify of every lane and a
+    // DSpark round of every lane.
     const std::int32_t head_columns =
-        std::max(options_.head_columns, options_.lanes * options_.max_verify_width);
+        std::max({options_.head_columns, options_.lanes * options_.max_verify_width,
+                  options_.dspark ? options_.lanes * kSpecMaxWidth : 1});
+    if (head_columns > options_.prefill_chunk) {
+        throw std::invalid_argument(
+            "DeepSeek program: the prefill chunk must hold a DSpark round of every lane");
+    }
+    // Every committed verify column's features must reach the rings.
+    if (options_.dspark && options_.lanes * options_.max_verify_width > ops::kSparseMqaWindow) {
+        throw std::invalid_argument(
+            "DeepSeek program: with DSpark a verify covers at most 128 columns");
+    }
+    const std::size_t accept_bytes =
+        options_.dspark ? ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+                              kVocab, 1, kDsparkBlock, 1, options_.lanes)
+                        : 0;
+    const std::uint64_t dspark_bytes = options_.dspark
+                                           ? ExpertPlacement::dspark_bytes(model.expert_records()) +
+                                                 Dspark::device_bytes(options_.lanes) + accept_bytes
+                                           : 0;
 
     runtime::expert_offload::ExpertHelper* helper = nullptr;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (!options_.expert_helper_pci.empty()) {
-        namespace eo          = runtime::expert_offload;
+        namespace eo = runtime::expert_offload;
+        // The widest round: a verify of max_verify_width or a DSpark round of kSpecMaxWidth.
+        const std::int32_t round_width =
+            std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
         const auto model_view = expert_offload_model(kExpertRouteCounts);
         const std::array<std::string, 1> pcis{options_.expert_helper_pci};
         const std::optional<targets::ExpertHelperRoleAssignment> roles;
@@ -140,7 +208,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             eo::ExpertHelperSetOptions{.pcis        = pcis,
                                        .roles       = roles,
                                        .lanes       = options_.lanes,
-                                       .round_width = options_.max_verify_width,
+                                       .round_width = round_width,
                                        .prefill_tokens =
                                            static_cast<std::uint32_t>(options_.prefill_chunk),
                                        .pipeline  = eo::HelperPipeline::Disabled,
@@ -156,9 +224,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const std::uint64_t other =
-        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns) +
-        options_.device_reserve_bytes;
+        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture) +
+        dspark_bytes + options_.device_reserve_bytes;
     const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
+    // Without DSpark the placement must not read the companion's records.
+    ExpertRecordFiles records = model.expert_records();
+    if (!options_.dspark) { records.dspark.reset(); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
         const std::optional<runtime::expert_offload::ExpertBankBudget> bank =
@@ -181,16 +252,26 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             throw std::runtime_error("DeepSeek program: the expert placement gives the helper no "
                                      "records");
         }
-        experts_ = std::make_unique<ExpertPlacement>(model.expert_records(), plan, device,
-                                                     helpers_.get(), kExpertRouteCounts);
+        experts_ = std::make_unique<ExpertPlacement>(records, plan, device, helpers_.get(),
+                                                     kExpertRouteCounts);
     }
 #endif
     if (!experts_) {
         experts_ = std::make_unique<ExpertPlacement>(
-            model.expert_records(), plan_expert_placement(kExpertRouteCounts, budget), device);
+            records, plan_expert_placement(kExpertRouteCounts, budget), device);
     }
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
-                                         head_columns, helper);
+                                         head_columns, capture, helper);
+    if (options_.dspark) {
+        dspark_           = std::make_unique<Dspark>(model.view(), *experts_, options_.lanes);
+        spec_device_      = DeviceBuffer(spec::kDeviceEnd * sizeof(std::int32_t));
+        accept_workspace_ = DeviceBuffer(std::max<std::size_t>(accept_bytes, 256));
+        spec_host_        = PinnedHostBuffer(spec::kHostEnd * sizeof(std::int32_t));
+        constexpr std::size_t kMaskBytes =
+            static_cast<std::size_t>(kAllowedTokenWords) * kSpecColumns * sizeof(std::uint32_t);
+        spec_masks_     = DeviceBuffer(kMaskBytes);
+        spec_mask_host_ = std::make_unique<PinnedHostBuffer>(kMaskBytes);
+    }
     sampled_ = PinnedHostBuffer(forward_->sampled_layout().bytes);
     logits_  = PinnedHostBuffer(static_cast<std::size_t>(kVocab) *
                                 static_cast<std::size_t>(head_columns) * sizeof(std::uint16_t));
@@ -209,6 +290,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             graph.definition.capture(device_.stream, [this, b] {
                 forward_->layers(b, 0, 0, WindowWrite::Append, device_.stream);
                 forward_->commit(b, forward_->buffers().iota_columns, b, device_.stream);
+                project_features(b, forward_->buffers().positions.slice(0, 0, b));
                 forward_->head(0, b, device_.stream);
                 forward_->sample(0, b, ops::kSamplePurposeDecode, device_.stream);
             });
@@ -551,6 +633,10 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
         forward_->layers(t, lane, start, WindowWrite::Stage, s);
         forward_->commit(t, b.commit_columns, 1, s);
     });
+    {
+        const std::int32_t first = Forward::feature_first(t);
+        project_features(t, b.positions.slice(0, first, t - first));
+    }
 
     if (append.routes != nullptr) { emit_routes(p0, t, *append.routes); }
     if (append.logits != nullptr && (append.all_logits || last_logits)) {
@@ -644,6 +730,7 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         run(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b, s] {
             forward_->layers(b, 0, 0, WindowWrite::Append, s);
             forward_->commit(b, forward_->buffers().iota_columns, b, s);
+            project_features(b, forward_->buffers().positions.slice(0, 0, b));
             forward_->head(0, b, s);
             forward_->sample(0, b, ops::kSamplePurposeDecode, s);
         });
@@ -662,6 +749,7 @@ void Program::enqueue_grammar_decode(std::int32_t b, cudaStream_t s) {
     cudaEvent_t ready = mask_exchange_->enqueue(s, static_cast<std::size_t>(b));
     forward_->layers(b, 0, 0, WindowWrite::Append, s);
     forward_->commit(b, forward_->buffers().iota_columns, b, s);
+    project_features(b, forward_->buffers().positions.slice(0, 0, b));
     forward_->head(0, b, s);
     CUDA_CHECK(cudaStreamWaitEvent(s, ready, 0));
     forward_->sample(0, b, ops::kSamplePurposeDecode, s);
@@ -716,6 +804,10 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
 }
 
 void Program::commit_verify(std::span<const std::int32_t> accepted) {
+    if (spec_pending_) {
+        throw std::logic_error("DeepSeek program: a speculative round resolves through "
+                               "resolve_speculation()");
+    }
     if (verify_width_ == 0 || accepted.size() != verify_lanes_.size()) {
         throw std::invalid_argument("DeepSeek program: commit_verify needs one count per row");
     }
@@ -733,7 +825,28 @@ void Program::commit_verify(std::span<const std::int32_t> accepted) {
     CUDA_CHECK(cudaMemcpyAsync(forward_->buffers().commit_columns.data, list,
                                static_cast<std::size_t>(b) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
-    forward_->commit(b * verify_width_, forward_->buffers().commit_columns, b, s);
+    const std::int32_t t = b * verify_width_;
+    forward_->commit(t, forward_->buffers().commit_columns, b, s);
+    if (dspark_) {
+        // The committed columns' features enter the rings; the others are skipped.
+        auto* ring = static_cast<std::int32_t*>(spec_host_.data()) + spec::kRingPositions;
+        for (std::int32_t i = 0; i < b; ++i) {
+            const std::int64_t base =
+                lanes_[static_cast<std::size_t>(verify_lanes_[static_cast<std::size_t>(i)])]
+                    .position;
+            for (std::int32_t j = 0; j < verify_width_; ++j) {
+                ring[i * verify_width_ + j] = j < accepted[static_cast<std::size_t>(i)]
+                                                  ? static_cast<std::int32_t>(base + j)
+                                                  : -1;
+            }
+        }
+        Tensor positions(static_cast<std::int32_t*>(spec_device_.p) + spec::kRingPositions,
+                         DType::I32, {t});
+        CUDA_CHECK(cudaMemcpyAsync(positions.data, ring,
+                                   static_cast<std::size_t>(t) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, s));
+        project_features(t, positions);
+    }
     CUDA_CHECK(cudaStreamSynchronize(s));
     for (std::int32_t i = 0; i < b; ++i) {
         const auto row =
@@ -743,6 +856,288 @@ void Program::commit_verify(std::span<const std::int32_t> accepted) {
         advance(lanes_[static_cast<std::size_t>(verify_lanes_[static_cast<std::size_t>(i)])], row);
     }
     verify_width_ = 0;
+}
+
+void Program::project_features(std::int32_t tokens, const Tensor& positions) {
+    if (!dspark_) { return; }
+    const std::int32_t first = Forward::feature_first(tokens);
+    const std::int32_t count = tokens - first;
+    const ForwardBuffers& b  = forward_->buffers();
+    dspark_->project(b.features.slice(1, 0, count), positions, b.lanes.slice(0, first, count),
+                     device_.stream);
+}
+
+struct Program::SpecViews {
+    Tensor extents, lengths, anchors;
+    Tensor licensed, counts, accepted, calibration;
+    Tensor produced, published, enabled, lanes;
+    Tensor targets;
+};
+
+Program::SpecViews Program::spec_views(std::int32_t rows, std::int32_t width) const {
+    auto* w      = static_cast<std::int32_t*>(spec_device_.p);
+    const auto r = [&](std::int32_t offset) { return Tensor(w + offset, DType::I32, {rows}); };
+    SpecViews v;
+    v.extents     = r(spec::kIngress);
+    v.lengths     = r(spec::kIngress + kMaxLanes);
+    v.anchors     = r(spec::kIngress + 2 * kMaxLanes);
+    v.licensed    = Tensor(w + spec::kLicensed, DType::I32, {width, rows});
+    v.counts      = r(spec::kCounts);
+    v.accepted    = r(spec::kAccepted);
+    v.calibration = Tensor(reinterpret_cast<float*>(w + spec::kCalibrated), DType::FP32,
+                           {kCalibration, width - 1, rows});
+    v.produced    = r(spec::kRollback);
+    v.published   = r(spec::kRollback + kMaxLanes);
+    v.enabled     = r(spec::kRollback + 2 * kMaxLanes);
+    v.lanes       = r(spec::kRollback + 3 * kMaxLanes);
+    v.targets     = Tensor(w + spec::kTargets, DType::I32, {width * rows});
+    return v;
+}
+
+SpeculativeRound Program::speculate(std::span<const Lane> lanes,
+                                    std::span<const std::int32_t> anchors,
+                                    std::span<const std::int32_t> extents,
+                                    std::span<const float> draft_temperatures,
+                                    const ChainMasks* masks) {
+    require_no_pending_verify();
+    if (!dspark_) { throw std::logic_error("DeepSeek program: DSpark is not enabled"); }
+    const auto b = static_cast<std::int32_t>(lanes.size());
+    if (b < 1 || b > options_.lanes || anchors.size() != lanes.size() ||
+        extents.size() != lanes.size() || draft_temperatures.size() != lanes.size()) {
+        throw std::invalid_argument(
+            "DeepSeek program: speculate needs 1..lanes rows with one anchor, extent and draft "
+            "temperature each");
+    }
+    validate_tokens(anchors);
+    const std::int32_t k = *std::max_element(extents.begin(), extents.end());
+    if (k < 1 || k > kDsparkBlock ||
+        std::any_of(extents.begin(), extents.end(), [](std::int32_t e) { return e < 0; })) {
+        throw std::invalid_argument("DeepSeek program: speculative extents must be in 0..5 with "
+                                    "at least one drafted row");
+    }
+    for (std::int32_t i = 0; i < b; ++i) {
+        const Lane lane = lanes[static_cast<std::size_t>(i)];
+        LaneControl& l  = open_control(lane);
+        if (l.position + extents[static_cast<std::size_t>(i)] + 1 > l.reserved ||
+            std::count(lanes.begin(), lanes.begin() + i, lane) != 0) {
+            throw std::invalid_argument(
+                "DeepSeek program: speculative rows must be distinct lanes with room for the "
+                "extent and the anchor");
+        }
+    }
+    if (masks != nullptr && masks->masked.size() != lanes.size()) {
+        throw std::invalid_argument("DeepSeek program: chain masks need one flag per row");
+    }
+    const std::int32_t width = k + 1;
+    const std::int32_t t     = b * width;
+    cudaStream_t s           = device_.stream;
+    ForwardBuffers& fb       = forward_->buffers();
+    auto* host               = static_cast<std::int32_t*>(spec_host_.data());
+
+    // The rows' sampling, with the round's draft temperatures (read by the drafter for p-less
+    // rows and by nothing else).
+    auto* configs = static_cast<ops::SamplingConfig*>(configs_.data());
+    for (std::int32_t i = 0; i < b; ++i) {
+        configs[i]                   = sampling_config(lanes[static_cast<std::size_t>(i)]);
+        configs[i].draft_temperature = draft_temperatures[static_cast<std::size_t>(i)];
+    }
+    CUDA_CHECK(cudaMemcpyAsync(fb.sampling_configs.data, configs,
+                               static_cast<std::size_t>(b) * sizeof(ops::SamplingConfig),
+                               cudaMemcpyHostToDevice, s));
+    const auto* device_configs = static_cast<const ops::SamplingConfig*>(fb.sampling_configs.data);
+
+    // The draft block: row i at columns 5 i .. 5 i + 4, [x, noise x 4] at P .. P + 4.
+    const std::int32_t block   = kDsparkBlock * b;
+    std::int32_t* draft_inputs = host + spec::kDraftInputs;
+    std::int32_t* draft_rows   = host + spec::kDraftRows;
+    for (std::int32_t i = 0; i < b; ++i) {
+        const Lane lane = lanes[static_cast<std::size_t>(i)];
+        const auto p = static_cast<std::int32_t>(lanes_[static_cast<std::size_t>(lane)].position);
+        for (std::int32_t j = 0; j < kDsparkBlock; ++j) {
+            const std::int32_t c = i * kDsparkBlock + j;
+            draft_inputs[c] = j == 0 ? anchors[static_cast<std::size_t>(i)] : kDsparkNoiseToken;
+            draft_inputs[block + c]     = p + j;
+            draft_inputs[2 * block + c] = lane;
+            draft_inputs[3 * block + c] = p + kDsparkBlock - 1;
+        }
+        draft_rows[i]     = anchors[static_cast<std::size_t>(i)];
+        draft_rows[b + i] = p;
+    }
+    DsparkBuffers& db = dspark_->buffers();
+    const std::size_t block_pitch =
+        static_cast<std::size_t>(db.token_ids.ne[0]) * sizeof(std::int32_t);
+    const std::size_t row_pitch = static_cast<std::size_t>(db.anchors.ne[0]) * sizeof(std::int32_t);
+    CUDA_CHECK(cudaMemcpy2DAsync(db.inputs.data, block_pitch, draft_inputs,
+                                 static_cast<std::size_t>(block) * sizeof(std::int32_t),
+                                 static_cast<std::size_t>(block) * sizeof(std::int32_t), 4,
+                                 cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpy2DAsync(db.row_inputs.data, row_pitch, draft_rows,
+                                 static_cast<std::size_t>(b) * sizeof(std::int32_t),
+                                 static_cast<std::size_t>(b) * sizeof(std::int32_t), 2,
+                                 cudaMemcpyHostToDevice, s));
+    run(draft_graphs_[{b, k}],
+        [this, b, k, device_configs, s] { dspark_->draft(b, k, device_configs, s); });
+    const std::size_t draft_bytes = static_cast<std::size_t>(k) * b * sizeof(std::int32_t);
+    CUDA_CHECK(cudaMemcpyAsync(host + spec::kDrafts, db.drafts.data, draft_bytes,
+                               cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(host + spec::kConfidence, db.confidence.data, draft_bytes,
+                               cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    // The verify columns [x, d_0 .. d_{K-1}] of each row; columns past its extent are padding.
+    const std::int32_t* drafts = host + spec::kDrafts;
+    std::array<EngramFeeder::Segment, kMaxLanes> segments{};
+    auto* words = static_cast<std::int32_t*>(inputs_.data());
+    for (std::int32_t i = 0; i < b; ++i) {
+        for (std::int32_t j = 0; j < width; ++j) {
+            words[i * width + j] =
+                j == 0 ? anchors[static_cast<std::size_t>(i)] : drafts[(j - 1) + i * k];
+        }
+    }
+    // Constrained rows: one bitset per verify column, the extent clamped to the usable columns.
+    std::array<std::int32_t, kMaxLanes> row_extents{};
+    std::copy(extents.begin(), extents.end(), row_extents.begin());
+    if (masks != nullptr) {
+        auto* bits           = static_cast<std::uint32_t*>(spec_mask_host_->data());
+        const auto row_words = static_cast<std::size_t>(kAllowedTokenWords) * width;
+        for (std::int32_t i = 0; i < b; ++i) {
+            if (masks->masked[static_cast<std::size_t>(i)] == 0) { continue; }
+            const std::span<std::uint32_t> row_bits(bits + static_cast<std::size_t>(i) * row_words,
+                                                    row_words);
+            const std::int32_t usable =
+                masks->fill(static_cast<std::size_t>(i),
+                            std::span<const std::int32_t>(words + std::ptrdiff_t{i} * width,
+                                                          static_cast<std::size_t>(width)),
+                            row_bits);
+            if (usable < 1 || usable > width) {
+                throw std::logic_error("DeepSeek program: chain mask fill returned no column");
+            }
+            row_extents.at(static_cast<std::size_t>(i)) =
+                std::min(row_extents.at(static_cast<std::size_t>(i)), usable - 1);
+            // Columns past the usable ones are never accepted; they stay unrestricted so every
+            // column keeps an eligible token.
+            std::fill(row_bits.begin() + static_cast<std::ptrdiff_t>(usable) * kAllowedTokenWords,
+                      row_bits.end(), ~std::uint32_t{0});
+            configs[i].allowed_token_words =
+                static_cast<const std::uint32_t*>(spec_masks_.p) +
+                static_cast<std::ptrdiff_t>(i) * static_cast<std::ptrdiff_t>(row_words);
+            configs[i].allowed_token_column_stride = kAllowedTokenWords;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(spec_masks_.p, bits, row_words * b * sizeof(std::uint32_t),
+                                   cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(fb.sampling_configs.data, configs,
+                                   static_cast<std::size_t>(b) * sizeof(ops::SamplingConfig),
+                                   cudaMemcpyHostToDevice, s));
+    }
+    for (std::int32_t i = 0; i < b; ++i) {
+        const Lane lane      = lanes[static_cast<std::size_t>(i)];
+        const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
+        const std::int32_t e = row_extents.at(static_cast<std::size_t>(i));
+        for (std::int32_t j = 0; j < width; ++j) {
+            const std::int32_t c = i * width + j;
+            words[t + c]         = j <= e ? static_cast<std::int32_t>(l.position) + j : -1;
+            words[std::ptrdiff_t{2} * t + c] = lane;
+        }
+        segments.at(static_cast<std::size_t>(i)) = EngramFeeder::Segment{
+            l.history, std::span<const std::int32_t>(words + std::ptrdiff_t{i} * width,
+                                                     static_cast<std::size_t>(width))};
+        host[spec::kIngress + i]                 = e;
+        host[spec::kIngress + kMaxLanes + i]     = static_cast<std::int32_t>(l.position);
+        host[spec::kIngress + 2 * kMaxLanes + i] = anchors[static_cast<std::size_t>(i)];
+    }
+    verify_tokens_.assign(words, words + t);
+    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t);
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(spec_device_.p) + spec::kIngress,
+                               host + spec::kIngress, 3 * kMaxLanes * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice, s));
+    Graph& round_graph                        = speculative_graphs_[{b, width}];
+    const std::function<void()> round_enqueue = [this, b, k, width, t, device_configs, s] {
+        forward_->layers(t, 0, 0, WindowWrite::Append, s);
+        forward_->head(0, t, s);
+        const SpecViews v   = spec_views(b, width);
+        const Tensor logits = forward_->buffers().logits.slice(1, 0, t);
+        Tensor targets      = v.targets;
+        ops::argmax(logits, targets, kVocab, device_configs, width, s);
+        DsparkBuffers& d = dspark_->buffers();
+        const Tensor draft_ids(d.drafts.data, DType::I32, {k, b});
+        const Tensor selector_ids(d.selector_ids.data, DType::I32, {ops::kDsparkCandidates, k, b});
+        const Tensor selector_q(d.selector_q.data, DType::FP32, {ops::kDsparkCandidates, k, b});
+        SpecViews out = v;
+        DeviceArena workspace(DeviceSpan{accept_workspace_.p, accept_workspace_.bytes});
+        ops::speculative_accept_greedy_drafts(
+            targets.view({width, b}), logits.view({kVocab, width, b}), draft_ids, out.extents,
+            out.lengths, out.anchors, out.licensed, out.counts, out.accepted, kVocab,
+            device_configs, workspace, s, &selector_ids, &selector_q, &out.calibration);
+    };
+    // A first-use capture runs before the helper's round starts, outside its layer deadlines.
+    prepare(round_graph, round_enqueue);
+    run_round(b, width, [&] { run(round_graph, round_enqueue); });
+    CUDA_CHECK(cudaMemcpyAsync(
+        host + spec::kLicensed, static_cast<std::int32_t*>(spec_device_.p) + spec::kLicensed,
+        (spec::kEgressEnd - spec::kLicensed) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    last_head_columns_ = t;
+    verify_lanes_.assign(lanes.begin(), lanes.end());
+    verify_width_ = width;
+    spec_pending_ = true;
+    spec_counts_.assign(host + spec::kCounts, host + spec::kCounts + b);
+    for (std::int32_t i = 0; i < b; ++i) {
+        const std::int32_t count = spec_counts_[static_cast<std::size_t>(i)];
+        if (count < 1 || count > row_extents.at(static_cast<std::size_t>(i)) + 1) {
+            throw std::logic_error("DeepSeek program: the accept Op licensed an invalid prefix");
+        }
+    }
+    const auto* calibration = reinterpret_cast<const float*>(host + spec::kCalibrated);
+    const auto* confidence  = reinterpret_cast<const float*>(host + spec::kConfidence);
+    const auto rows         = static_cast<std::size_t>(b);
+    std::copy(row_extents.begin(), row_extents.begin() + b, spec_extents_.begin());
+    return SpeculativeRound{
+        .width       = width,
+        .extents     = {spec_extents_.data(), rows},
+        .tokens      = {host + spec::kLicensed, rows * static_cast<std::size_t>(width)},
+        .counts      = {host + spec::kCounts, rows},
+        .accepted    = {host + spec::kAccepted, rows},
+        .calibration = {calibration, rows * static_cast<std::size_t>(k) * kCalibration},
+        .confidence  = {confidence, rows * static_cast<std::size_t>(k)},
+    };
+}
+
+void Program::resolve_speculation(std::span<const std::int32_t> published) {
+    if (!spec_pending_ || published.size() != verify_lanes_.size()) {
+        throw std::invalid_argument(
+            "DeepSeek program: resolve_speculation needs one count per row of the last round");
+    }
+    const auto b        = static_cast<std::int32_t>(published.size());
+    cudaStream_t s      = device_.stream;
+    auto* host          = static_cast<std::int32_t*>(spec_host_.data());
+    const auto* configs = static_cast<const ops::SamplingConfig*>(configs_.data());
+    std::vector<std::int32_t> commit(published.size());
+    bool rollback = false;
+    for (std::int32_t i = 0; i < b; ++i) {
+        const std::int32_t n     = published[static_cast<std::size_t>(i)];
+        const std::int32_t count = spec_counts_[static_cast<std::size_t>(i)];
+        if (n < 0 || n > count) {
+            throw std::invalid_argument("DeepSeek program: published beyond the licensed prefix");
+        }
+        const bool undo = n < count && runtime::speculation::sampling_counts_roll_back(configs[i]);
+        host[spec::kRollback + i]                 = count;
+        host[spec::kRollback + kMaxLanes + i]     = n;
+        host[spec::kRollback + 2 * kMaxLanes + i] = undo ? 1 : 0;
+        host[spec::kRollback + 3 * kMaxLanes + i] = verify_lanes_[static_cast<std::size_t>(i)];
+        rollback                                  = rollback || undo;
+        commit[static_cast<std::size_t>(i)]       = std::max(n, 1);
+    }
+    if (rollback) {
+        const SpecViews v = spec_views(b, verify_width_);
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(spec_device_.p) + spec::kRollback,
+                                   host + spec::kRollback, 4 * kMaxLanes * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, s));
+        Tensor counts(token_counts_.p, DType::I32, {kVocab, options_.lanes});
+        ops::speculative_rollback_token_counts(v.licensed, v.produced, v.published, v.enabled,
+                                               v.lanes, counts, s);
+    }
+    spec_pending_ = false;
+    commit_verify(commit);
 }
 
 void Program::copy_logits(std::int32_t columns, std::span<float> out) {

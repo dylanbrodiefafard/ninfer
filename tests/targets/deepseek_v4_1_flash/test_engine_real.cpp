@@ -15,6 +15,11 @@
 //     reasoning budget, the same schema without thinking, a DSML tool call and a plain request,
 //     sampled with p-less at temperature 1.5: every constrained output is valid.
 //
+// A second Engine runs adaptive DSpark (the artifact must carry its dspark/ companion): a greedy
+// and a p-less request each draft, accept and publish whole speculative rounds; the concurrency,
+// cancellation and constrained-output cases repeat with DSpark rounds (constrained rows verify
+// under per-column masks).
+//
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
 // With NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build), every Engine splits its routed
 // experts with that R9700 expert helper and the same checks run on the helper route.
@@ -317,6 +322,30 @@ void constrained(ninfer::Engine& engine) {
               << (call.tool_calls.empty() ? "" : ": " + call.tool_calls[0].arguments_json) << '\n';
 }
 
+// DSpark rounds draft and accept, and the request statistics account for every output token.
+void dspark(ninfer::Engine& engine) {
+    const Tokens prompt = prompt_tokens(kShortPrompt, 900);
+    for (const bool sampled : {false, true}) {
+        ninfer::RequestOptions options      = sampled ? p_less(96, 21) : greedy(96);
+        options.stop.include_model_defaults = false;
+        const ninfer::GenerationResult result =
+            engine.generate(engine.prepare_tokens(prompt, false), std::move(options));
+        const ninfer::SpeculativeStats& spec = result.speculative;
+        const std::string label              = sampled ? "DSpark p-less" : "DSpark greedy";
+        require(result.generated_token_ids.size() == 96, label + ": output limit");
+        require(spec.enabled && spec.backend == ninfer::SpeculativeBackend::DSpark &&
+                    spec.rounds > 0 && spec.drafted_tokens > 0,
+                label + ": no speculative round ran");
+        // Without stops every round publishes in full: its accepted drafts and one more token.
+        // The first output token comes from prefill.
+        require(spec.accepted_tokens + spec.rounds + spec.fallback_steps == 95,
+                label + ": round statistics do not account for the output");
+        std::cout << label << ": " << spec.rounds << " rounds, " << spec.accepted_tokens << " of "
+                  << spec.drafted_tokens << " drafts accepted, " << spec.fallback_steps
+                  << " plain rounds\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -337,6 +366,17 @@ int main() {
             constrained(engine);
         }
         capacity_waits(artifact, engram);
+        {
+            ninfer::EngineOptions options    = engine_options(artifact, engram, kLanes * kContext);
+            options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+            options.speculative.draft_tokens = 5;
+            options.speculative.adaptive_draft = true;
+            ninfer::Engine engine(options);
+            dspark(engine);
+            concurrency(engine);
+            cancellation(engine);
+            constrained(engine);
+        }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

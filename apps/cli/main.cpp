@@ -2,6 +2,7 @@
 #include "product/context_checkpoint_format.h"
 #include "product/load_progress/load_progress.h"
 #include "product/prompt_input/prompt_input.h"
+#include "product/speculative_options.h"
 
 #include "ninfer/engine.h"
 #include <nlohmann/json.hpp>
@@ -337,7 +338,7 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 
     const ninfer::SpeculativeStats& speculative = result.speculative;
     if (speculative.enabled) {
-        const std::string backend = "dflash";
+        const std::string backend = ninfer::product::speculative_backend_name(speculative.backend);
         print_metric(backend + " draft window", std::to_string(speculative.draft_window));
         if (speculative.live_draft_tokens != 0) {
             print_metric(backend + " live draft tokens",

@@ -5,6 +5,7 @@
 // carry exactly these values). The Op headers own the geometry their contracts fix; this header
 // names the model-level composition and re-states nothing an Op already declares.
 
+#include "ninfer/ops/dspark_draft_sample.h"
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ninfer/ops/iq_expert_record.h"
@@ -159,6 +160,20 @@ static_assert(ops::kEngramInput == 6144 && kEngramOutputs == 25600);
         return {C::Iq1M, C::Iq1M};
     }
 }
+
+// The DSpark drafter companion (docs/maintainer/deepseek-v4.1-flash-artifact.md Section 10;
+// plans/deepseek-v4.1-flash.md Section 3): three V4.1 blocks over a five-column draft block, fed
+// by the mean of the four residual copies entering target layers 37, 38 and 39 (the features,
+// FP32 [3 x 5120] per position), each block attending over its own 128-row ring of projected
+// features. The drafter's routed experts are the 64 kept of 128 per stage, top 3.
+inline constexpr std::int32_t kDsparkStages       = 3;
+inline constexpr std::int32_t kDsparkFirstFeature = 37;
+inline constexpr std::int32_t kDsparkFeatureWidth = kDsparkStages * kHidden; // 15360
+inline constexpr std::int32_t kDsparkExperts      = ops::kDsparkExpertsPerStage;
+inline constexpr std::int32_t kDsparkRoutes       = ops::kDsparkExpertRoutesPerToken;
+inline constexpr std::int32_t kDsparkBlock        = ops::kDsparkBlock;
+inline constexpr std::int32_t kDsparkNoiseToken   = 128799;
+static_assert(kDsparkFirstFeature + kDsparkStages == kLayers);
 
 // The model's context (YaRN factor 16 over 65,536 positions); the state Ops admit positions
 // below 2^24.

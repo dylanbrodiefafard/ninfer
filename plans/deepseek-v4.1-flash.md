@@ -541,7 +541,8 @@ are NInfer's, chosen to fit the existing accept Op exactly.
 
 ### 3.4 Without DSpark until it works
 
-The identity runs without speculation (`--spec none` behavior) until S9 qualifies DSpark. An n-gram
+An artifact without the `dspark/` companion runs without speculation (`--spec none` behavior); with
+it, S9 runs adaptive DSpark K5 by default (§8.2 S9 result). An n-gram
 or prompt-lookup drafter would be a second, superseded path with no product future: AGENTS.md
 forbids building it, and its acceptance under p-less sampling at temperature 1.5 is low. Expected
 C1 speed (§7): about 118 (interim) and 134–138 (final) tok/s without speculation, and about 175 and
@@ -1519,6 +1520,21 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
 - Prefill of short prompts (parity driver, no logits): 43 tokens in 0.05–0.07 s and 300 tokens in
   0.18 s, against 0.23–0.29 s and 0.85 s on the 5090 alone (S7b's 0.78 s for 43 tokens was
   measured through the Engine).
+- With S7d and S9b merged: DSpark rounds use helper rounds of up to six columns per lane. The
+  DSpark driver on the helper route passes its greedy gate (verify against decode on four
+  prompts); fixed-arm p-less 1.5 Program speed (tok/s, K0 to K5): B = 1 99/121/152/182/205/203,
+  B = 4 200/271/302/345/378/370, B = 8 264/351/383/439/469/441, B = 12 318/398/477/498/524/546
+  (per-hop acceptance 0.87–0.92 at draft temperature 0.5). The 5090 K table (`dspark_policy.h`)
+  still drives adaptive DSpark on the helper route; a helper table is S11's.
+- Open: served decode with the helper stalls intermittently and can fail a round with a 5090-side
+  layer deadline (`expert mailbox failure code=2`), at random layers, in 2026-11-29 runs on a
+  host under memory pressure (12 GB swap in use, a CPU job resident). The kernel log shows
+  `amdgpu_amdkfd_restore_userptr_worker` and `svm_range_restore_work` activity at the stall
+  times: the R9700's queues stop for KFD userptr restores of the mailbox registration while the
+  5090 keeps waiting. Program-level runs (P5, 1,500-token generation, P3) and the Engine real
+  test do not stall. The invalidation source is not yet identified (a `bpftrace` probe on
+  `amdgpu_amdkfd_evict_userptr` would name it); a 5 s layer deadline cannot ride out such a
+  restore.
 
 **S7d result** (2026-11-29, RTX 5090 alone, no speculation; the grammar suites,
 `ninfer_deepseek_v4_1_flash_mask_exchange_test`, the Engine real test,
@@ -1553,6 +1569,42 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   `OutputSession::fill_token_masks` (already a tree fill), and withholds calibration past a mask
   clamp per `src/runtime/speculation/chain_round.h`.
 
+**S9 result** (2026-11-29, RTX 5090 alone, static 5090 plus pinned host tail placement; companion
+`deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer`, drafter D4 with 64 of 128 experts per stage;
+`ninfer_dspark_draft_sample_test`, `ninfer_deepseek_v4_1_flash_dspark` on the twelve M0 coding
+prompts of 1.6k-3.9k tokens, the Engine real test, `tools/bench/run_constrained_output.py`):
+
+- `dspark_draft_sample` against its FP64 oracle (Markov bias, top-16 with lower-id ties, NaN
+  rows, the degenerate-law guard, confidence): exact draws and selectors; a chi-square over 24,000
+  draws of 16.8; memcheck and racecheck clean.
+- P5 (verify against decode, greedy, 128 steps on 4 prompts): 2 streams agree in full, 2 part at
+  near-ties (top-2 margins 0.125 and 0.0 logits), 4.6-5.5 tokens per K5 round.
+- P7 (Program level, p-less 1.5, draft temperature 0.5, 12 rows, 96 K5 rounds): α 0.878 mean
+  against M0's 0.803; per hop 0.81, 0.86, 0.90, 0.90, 0.92; 4.23 tokens per round.
+- Confidence (c_i, 4,272 drafted hops): accepted at 0.40 for c < 0, 0.72 for 0 <= c < 2 and 0.98
+  for c >= 2, a usable signal for the S11 confidence scheduler.
+- Decode speed (Program level, same prompts, p-less 1.5, 32 rounds per arm interleaved on the same
+  lanes; tok/s without DSpark, then the best arm): C1 30.6/56.7 (K5), C2 44.1/67.5, C3 52.7/70.5,
+  C4 57.9/72.8, C5 55.2/72.2, C6 57.2/76.7, C7 55.5/72.5, C8 56.5/80.6, C9 58.3/85.2, C10
+  60.3/83.3 (K3), C11 59.6/86.9, C12 63.8/89.2: 1.26-1.85x. A K5 verify round costs 3.1-3.5 K0
+  rounds, mostly routed-expert decode kernels over the host tail. `dspark_policy.h` holds the
+  measured table (default arms K3-K5).
+- Engine: adaptive K5 by default with the companion (`--spec dspark|none`); C4 greedy rows equal
+  their solo runs; constrained rows verify under one mask per chain column from
+  `OutputSession::fill_token_masks`, and a mask clamp withholds the table observation.
+- §4.7 DSpark cells (news-app schemas, server default p-less 1.5): 0 invalid outputs at C1, C4,
+  C8 and C12 (25 requests, every tool request called); aggregate tok/s constrained/unconstrained
+  15.9/19.8, 24.5/23.8, 23.7/24.1, 27.1/22.3, within the single-wave noise. Without speculation
+  in the same build: 13.9/20.9 (C1), 22.5/22.7 (C4), 26.9/29.2 (C12). On this non-coding content,
+  acceptance is 25-46% per drafted token, and the coding-ranked VRAM placement sends more routes
+  to the host tail, so DSpark is about neutral there. The request step-down
+  (`src/runtime/speculation`, below 0.55 of the table's hop acceptance) does not react to an
+  acceptance that is merely too low for the arm's root cost.
+- Open: an Engine `--speculation-log` (the c_i sink is the driver's `--confidence-log`); logprob
+  rows run plain decode; DSpark weights are materialized under `--spec none`, and
+  `Program::memory` omits them; the W8 A8 config retune; R9700 helper tables (S7c/S11); a
+  root-cost-aware step-down (S11).
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -1570,6 +1622,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
+| K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
 
 ## 9. Risks, open questions and user decisions
 

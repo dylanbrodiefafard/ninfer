@@ -49,13 +49,19 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.enable_vision, "Vision (--vision)");
     reject(!options.context_checkpoint_marks.empty(),
            "context checkpoints (--context-checkpoints)");
-    reject(options.speculative.backend != SpeculativeBackend::None ||
-               options.speculative.draft_tokens != 0 || options.speculative.adaptive_draft ||
-               options.speculative.proposal_head != ProposalHead::Full ||
-               options.speculative.dflash_verify_width != 0 ||
-               options.speculative.dflash_p_less_draft_temperature.has_value(),
-           "speculative decoding yet (--spec, --draft-tokens, --adaptive-draft, --lm-head-draft, "
-           "--dflash-verify-width, --dflash-p-less-draft-temperature)");
+    const SpeculativeOptions& spec = options.speculative;
+    reject(spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::DSpark,
+           "a speculative backend other than DSpark (--spec dspark)");
+    reject(spec.backend == SpeculativeBackend::None &&
+               (spec.draft_tokens != 0 || spec.adaptive_draft),
+           "--draft-tokens or --adaptive-draft without --spec dspark");
+    reject(spec.proposal_head != ProposalHead::Full || spec.dflash_verify_width != 0 ||
+               spec.dflash_p_less_draft_temperature.has_value(),
+           "--lm-head-draft, --dflash-verify-width or --dflash-p-less-draft-temperature");
+    if (spec.draft_tokens > static_cast<std::uint32_t>(kDsparkBlock)) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder: --draft-tokens must be in [0,5] (0: 5)");
+    }
     reject(options.kv_ram_capacity_bytes != 0 || options.kv_ram_system_prompts != 0,
            "the KV RAM tier (--kv-ram-capacity, --kv-ram-system-prompts)");
     reject(options.kv_disk_capacity_bytes != 0 || !options.kv_disk_location.empty(),

@@ -5,6 +5,8 @@
 // expert helper, or in one pinned host tail that the 5090's expert Op reads through the device
 // mapping. Without a helper (bring-up) the most looked-up records per byte fill the 5090 slots;
 // with one, a solver over the speed model's rates balances the two GPUs' per-round expert time.
+// The DSpark drafter's records, when the artifact carries them, all live in 5090 memory (Section
+// 3.2: drafting needs no host or helper reads).
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
@@ -22,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -126,7 +129,9 @@ expert_offload_model(std::span<const std::uint64_t> counts);
  * records through the pinned read slots and `device.load_stream`, host records by a host copy and
  * helper records, part by part (the gate|up plane, then the down plane), by the helper's upload
  * DMA from the same read slots (ExpertHelperSet::place registers them, and finish_upload verifies
- * every part's checksum). It returns after every copy has completed. Helper records need a
+ * every part's checksum). With the DSpark companion (files.dspark), its 3 x 64 MXFP4 records are
+ * read the same way into one further device allocation outside the plan's budget
+ * (dspark_bytes()). It returns after every copy has completed. Helper records need a
  * `helpers` set (std::invalid_argument otherwise). Throws artifact::ArtifactError on a file
  * mismatch and propagates I/O, allocation, CUDA and HIP failures. The tables, bitsets and
  * records are immutable afterwards; the object must outlive every enqueued expert Op that reads
@@ -155,15 +160,23 @@ public:
 
     [[nodiscard]] const ExpertPlacementPlan& plan() const noexcept { return plan_; }
 
+    // The DSpark stage's table (Dspark routing); std::logic_error without the companion.
+    [[nodiscard]] const ops::IqExpertTable& dspark_table(std::int32_t stage) const;
+
+    // Device bytes the DSpark records take (0 without the companion).
+    [[nodiscard]] static std::uint64_t dspark_bytes(const ExpertRecordFiles& files) noexcept;
+
 private:
     ExpertPlacementPlan plan_;
     DeviceBuffer device_records_;
+    DeviceBuffer dspark_records_;
     std::unique_ptr<PinnedHostBuffer> host_records_;
-    // I64 [40 * 192]: record addresses, layer-major; U32 [40, 8]: local-expert bitsets, six words
-    // per layer at a 32-byte stride.
+    // I64 [40 * 192 + 3 * 64]: record addresses, layer-major, then the DSpark stages'; U32
+    // [40, 8]: local-expert bitsets, six words per layer at a 32-byte stride.
     DeviceBuffer addresses_;
     DeviceBuffer local_experts_;
     std::array<ops::IqExpertTable, kLayers> tables_{};
+    std::optional<std::array<ops::IqExpertTable, kDsparkStages>> dspark_tables_;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

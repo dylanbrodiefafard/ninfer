@@ -7,6 +7,7 @@
 // lane of a compact batch per forward; verify appends W columns to each lane of a batch.
 
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/dspark.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/engram_feeder.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/forward.h"
@@ -58,11 +59,15 @@ struct ProgramOptions {
     // width) on first use.
     std::int32_t max_verify_width = 1;
     DecodeExecution execution     = DecodeExecution::Graph;
+    // Runs the DSpark drafter (the artifact must carry the companion): every committing forward
+    // captures the drafter's features and maintains its rings, and speculate() is available.
+    bool dspark = false;
     // Device memory left free after the expert slots are allocated.
     std::uint64_t device_reserve_bytes = std::uint64_t{1} << 30;
     // The normalized PCI address of the one gfx1201 expert helper (empty: none). It requires a
     // build with NINFER_ENABLE_HIP_EXPERT_HELPER and a max_verify_width of at most 8 (the helper's
-    // widest round width); the helper's round capacity is lanes x max_verify_width columns.
+    // widest round width); the helper's round capacity is lanes x the widest round's columns
+    // (max_verify_width, or a DSpark round's 6 with dspark).
     std::string expert_helper_pci;
 };
 
@@ -120,6 +125,40 @@ struct SampledToken {
 struct RoundMasks {
     std::span<const std::uint8_t> masked;
     MaskExchange::Fill fill;
+};
+
+/**
+ * One speculative round's results in host memory, rows in the call's order, valid until the next
+ * Program call. Row b licensed counts[b] = accepted[b] + 1 tokens: its accepted drafts and the
+ * correction or bonus token, tokens[b width .. b width + counts[b]).
+ */
+struct SpeculativeRound {
+    std::int32_t width = 0; // drafts K + 1
+    // Each row's drafted extent: the requested one, clamped to a constrained row's usable columns.
+    std::span<const std::int32_t> extents;
+    std::span<const std::int32_t> tokens;
+    std::span<const std::int32_t> counts;
+    std::span<const std::int32_t> accepted;
+    // [B][K][8]: the accept Op's proposal calibration of each drafted hop (-1 elsewhere).
+    std::span<const float> calibration;
+    // [B][K]: the drafter's confidence logits c_i.
+    std::span<const float> confidence;
+};
+
+/**
+ * Per-column eligibility of a speculative round's constrained rows. masked[i] marks row i;
+ * `fill(i, chain, words)` receives the row's verify tokens chain = [anchor, d_0 .. d_{K-1}] and
+ * writes one kAllowedTokenWords-word bitset per column into words (column j: the eligibility of
+ * the token after chain[1..j]), on the calling thread after drafting, and returns how many leading
+ * columns are usable (1..K + 1; the row's extent is clamped to one less). A throw propagates
+ * out of speculate() before the verify forward and leaves no round pending (an Engine failure: the
+ * caller settles each row's root eligibility before the round).
+ */
+struct ChainMasks {
+    std::span<const std::uint8_t> masked;
+    std::function<std::int32_t(std::size_t row, std::span<const std::int32_t> chain,
+                               std::span<std::uint32_t> words)>
+        fill;
 };
 
 /** Result of one prefill_step: the prompt tokens it appended, and the first sampled token once the
@@ -259,8 +298,39 @@ public:
     void verify(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
                 std::int32_t width);
 
-    // Commits the first accepted[b] columns (1..width) of lane b of the last verify().
+    // Commits the first accepted[b] columns (1..width) of lane b of the last verify() and, with
+    // DSpark, projects their features into the drafter's rings.
     void commit_verify(std::span<const std::int32_t> accepted);
+
+    [[nodiscard]] bool dspark() const noexcept { return dspark_ != nullptr; }
+
+    /**
+     * One DSpark chain round (options().dspark): row b (lane lanes[b], distinct and open, whose
+     * last sampled token anchors[b] is not yet appended) drafts K = max(extents) hops from its
+     * rings at its position P_b; the verify forward appends [anchors[b], drafts] at P_b ..
+     * P_b + extents[b] (later columns are padding); speculative_accept_greedy_drafts licenses a
+     * prefix by block verification of the recorded proposal law under the row's sampling (greedy
+     * rows: longest argmax match), drawing the p-less rows' drafts at draft_temperatures[b]
+     * (ignored otherwise). With `masks`, each constrained row's verify columns and acceptance
+     * follow its per-column eligibility (ChainMasks). 1 <= K <= 5, 0 <= extents[b] <= K, P_b +
+     * extents[b] + 1 <= reserved. The accept Op counts the licensed tokens of sampled rows in their
+     * penalty counts. Commits nothing: resolve_speculation() must follow before any other forward
+     * or close_lane.
+     */
+    [[nodiscard]] SpeculativeRound speculate(std::span<const Lane> lanes,
+                                             std::span<const std::int32_t> anchors,
+                                             std::span<const std::int32_t> extents,
+                                             std::span<const float> draft_temperatures,
+                                             const ChainMasks* masks = nullptr);
+
+
+    /**
+     * Resolves the last speculate(): row b published `published[b]` (0..counts[b]) of its licensed
+     * tokens. Its first max(published[b], 1) verify columns are committed (the anchor and the
+     * published drafts; the last published token is the lane's next input), and penalty counts of
+     * licensed tokens beyond the published prefix are undone. A row published 0 must be closed.
+     */
+    void resolve_speculation(std::span<const std::int32_t> published);
 
     // Copies the first `columns` logits columns of the last head call (a decode round's lanes, a
     // verify's columns lane-major, a prefill's sampled or last head chunk) into `out` (FP32
@@ -331,6 +401,13 @@ private:
     void run_round(std::int32_t rows, std::int32_t width, const std::function<void()>& forward);
     void run_prefill_round(const std::function<void()>& forward);
     [[nodiscard]] std::optional<ExpertHelperMemorySummary> helper_memory() const noexcept;
+    // The SpecBuffers views of spec_device_ for `rows` rows of width `width`.
+    struct SpecViews;
+    [[nodiscard]] SpecViews spec_views(std::int32_t rows, std::int32_t width) const;
+    // With DSpark, ring maintenance of the columns whose features the last layers() call of
+    // `tokens` columns captured (forward columns feature_first(tokens) .. tokens - 1) at
+    // `positions` (device I32 over those columns; -1 skips a column). A no-op without DSpark.
+    void project_features(std::int32_t tokens, const Tensor& positions);
     // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
     // all-position logits to the sinks; samples the next token when `sample` is set.
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
@@ -367,6 +444,21 @@ private:
     std::vector<Graph> decode_graphs_;
     std::vector<Graph> grammar_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> verify_graphs_;
+    // DSpark: the drafter, its draft graphs and the speculative round graphs per (batch, K), the
+    // round's device buffers (SpecBuffers in program.cpp) and pinned staging, and the pending
+    // round's licensed counts.
+    std::unique_ptr<Dspark> dspark_;
+    std::map<std::pair<std::int32_t, std::int32_t>, Graph> draft_graphs_;
+    std::map<std::pair<std::int32_t, std::int32_t>, Graph> speculative_graphs_;
+    DeviceBuffer spec_device_;
+    DeviceBuffer accept_workspace_;
+    PinnedHostBuffer spec_host_;
+    std::vector<std::int32_t> spec_counts_;
+    std::array<std::int32_t, kMaxLanes> spec_extents_{};
+    // The constrained rows' column bitsets, U32 [kAllowedTokenWords, 6, 12], and their staging.
+    DeviceBuffer spec_masks_;
+    std::unique_ptr<PinnedHostBuffer> spec_mask_host_;
+    bool spec_pending_ = false;
     // The last verify's lanes, width and tokens, until commit_verify().
     std::vector<Lane> verify_lanes_;
     std::vector<std::int32_t> verify_tokens_;
