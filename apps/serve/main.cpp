@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
 
         options.speculative = ninfer::product::resolve_speculative_startup(
             options.artifact_path, options.speculative_selection, options.speculative,
-            options.expert_helper_pci);
+            options.expert_helper_pcis, options.expert_helper_roles);
         using Clock = std::chrono::steady_clock;
         ninfer::serve::HttpServer server(options);
         if (!server.bind()) {

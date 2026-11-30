@@ -9,11 +9,13 @@
 #include <cstring>
 #include <cstdio>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <exception>
 #include <limits>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace ninfer {
@@ -177,6 +179,11 @@ struct ExpertMailbox::Impl {
     // Indexed by ExpertDecodeRing; the split ring's entries are unused without a split ring.
     std::array<ExpertMailboxView, 2> host{}, cuda{}, hip{};
     ExpertPrefillView host_prefill, cuda_prefill, hip_prefill;
+    // The active round's helper-side join (join_helper_streams): done, the CUDA stream's status
+    // sampled before it, and the first HIP join failure. finish consumes and resets them.
+    bool helper_joined     = false;
+    cudaError_t cuda_query = cudaSuccess;
+    std::exception_ptr hip_error;
     // Requests of the active prefill round; 0 for a decode round.
     std::uint32_t prefill_requests = 0;
     // Decode rings the active decode round publishes on: 1 (unsplit) or 2 (split).
@@ -273,11 +280,14 @@ struct ExpertMailbox::Impl {
                 }
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= round_deadline) {
-                    host_failure = {.code     = ExpertWireError::Deadline,
-                                    .side     = ExpertWireSide::Host,
-                                    .sequence = sequence,
-                                    .layer    = pending,
-                                    .ring     = pending_ring};
+                    // A host abort's cause, latched first, stays the round's failure.
+                    if (!expert_wire_fatal(host_failure.code)) {
+                        host_failure = {.code     = ExpertWireError::Deadline,
+                                        .side     = ExpertWireSide::Host,
+                                        .sequence = sequence,
+                                        .layer    = pending,
+                                        .ring     = pending_ring};
+                    }
                     abort_round();
                     armed = false;
                     continue;
@@ -300,6 +310,9 @@ struct ExpertMailbox::Impl {
         if (sequence + 1 >= kExpertSequenceLimit) {
             throw HipError("expert mailbox sequence exhausted");
         }
+        helper_joined                 = false;
+        cuda_query                    = cudaSuccess;
+        hip_error                     = nullptr;
         cuda_stream                   = static_cast<cudaStream_t>(cuda_queue);
         hip_stream                    = &hip_queue;
         response_stream               = response_queue;
@@ -321,10 +334,10 @@ struct ExpertMailbox::Impl {
         return sequence;
     }
 
-    // Only for an active round that ends in a typed Host failure (round deadline or runtime
-    // fault), so it is never recovered: raises the cancellation line the decode waits stop on and
-    // the abort line that also ends the prefill ticket waits, which ignore cancellation. Both are
-    // host-only lines and guard no data.
+    // Only for an active round that ends in a typed Host failure (round deadline, runtime fault
+    // or host abort), so it is never recovered: raises the cancellation line the decode waits stop
+    // on and the abort line that also ends the prefill ticket waits, which ignore cancellation.
+    // Both are host-only lines and guard no data.
     void abort_round() noexcept {
         std::atomic_ref<std::uint64_t>(host[0].cancellation->abort)
             .store(sequence, std::memory_order_release);
@@ -381,6 +394,14 @@ struct ExpertMailbox::Impl {
         host_cancel_requested = false;
         return true;
     }
+
+    // True unless the helper-side join of the active round found a runtime fault.
+    [[nodiscard]] bool helper_join_clean() const noexcept {
+        return !hip_error && (cuda_query == cudaSuccess || cuda_query == cudaErrorNotReady);
+    }
+
+    // The failure record failure() reports; only at an idle boundary.
+    [[nodiscard]] ExpertWireFailure joined_failure() const noexcept;
 
     void stop_watchdog() {
         watchdog.request_stop();
@@ -511,43 +532,74 @@ void ExpertMailbox::cancel() noexcept {
     }
 }
 
+void ExpertMailbox::abort(ExpertHostAbort cause) noexcept {
+    if (!impl_->active) { return; }
+    {
+        // The watchdog latches its deadline under the same lock; the first fatal cause stays.
+        const std::lock_guard lock(impl_->mutex);
+        if (!expert_wire_fatal(impl_->host_failure.code)) {
+            impl_->host_failure = {.code     = cause == ExpertHostAbort::Runtime
+                                                   ? ExpertWireError::Runtime
+                                                   : ExpertWireError::OtherHelper,
+                                   .side     = ExpertWireSide::Host,
+                                   .sequence = impl_->sequence,
+                                   .layer    = 0};
+        }
+    }
+    impl_->abort_round();
+}
+
 ExpertWireFailure ExpertMailbox::failure() const {
     // Read only at a joined boundary; each side release-publishes its code after the details.
     if (impl_->active) {
         throw std::logic_error("mailbox failure details require a joined boundary");
     }
-    if (impl_->host_failure.code != ExpertWireError::None) { return impl_->host_failure; }
-    const auto& cuda = *impl_->host[0].failure;
-    const auto& hip  = *impl_->host[0].peer_failure;
-    if (cuda.code == ExpertWireError::None) { return hip; }
-    if (hip.code == ExpertWireError::None) { return cuda; }
-    // A cascading cancellation must not hide a peer's fatal cause.
-    if (cuda.code == ExpertWireError::Cancelled && hip.code != ExpertWireError::Cancelled) {
-        return hip;
+    return impl_->joined_failure();
+}
+
+bool ExpertMailbox::poisoned() const noexcept {
+    return !impl_->active && (!impl_->drained || expert_wire_fatal(impl_->joined_failure().code));
+}
+
+ExpertWireFailure ExpertMailbox::Impl::joined_failure() const noexcept {
+    const auto& cuda_side = *host[0].failure;
+    const auto& hip_side  = *host[0].peer_failure;
+    // A cross-helper abort is a consequence: this helper's own fatal device record of the round
+    // stays its first fatal record. Every other Host record is the cause.
+    if (host_failure.code != ExpertWireError::None &&
+        (host_failure.code != ExpertWireError::OtherHelper ||
+         (!expert_wire_fatal(cuda_side.code) && !expert_wire_fatal(hip_side.code)))) {
+        return host_failure;
     }
-    if (hip.code == ExpertWireError::Cancelled && cuda.code != ExpertWireError::Cancelled) {
-        return cuda;
+    if (cuda_side.code == ExpertWireError::None) { return hip_side; }
+    if (hip_side.code == ExpertWireError::None) { return cuda_side; }
+    // A cascading cancellation must not hide a peer's fatal cause.
+    if (cuda_side.code == ExpertWireError::Cancelled &&
+        hip_side.code != ExpertWireError::Cancelled) {
+        return hip_side;
+    }
+    if (hip_side.code == ExpertWireError::Cancelled &&
+        cuda_side.code != ExpertWireError::Cancelled) {
+        return cuda_side;
     }
     // Simultaneous independent faults have no cross-device happens-before order. Choose the
     // earliest layer, CUDA on a tie; neither record can be overwritten by a cascading error.
-    return hip.layer < cuda.layer ? hip : cuda;
+    return hip_side.layer < cuda_side.layer ? hip_side : cuda_side;
 }
 
-void ExpertMailbox::finish() {
-    if (!impl_->active) {
-        check_failure(failure());
-        return;
+bool ExpertMailbox::join_helper_streams() noexcept {
+    if (!impl_->active || impl_->helper_joined) { return impl_->helper_join_clean(); }
+    impl_->cuda_query = cudaStreamQuery(impl_->cuda_stream);
+    // A runtime fault always ends in a Host Runtime failure in finish, so it aborts the round:
+    // the peer's prefill waits then stop at once instead of each running out its own deadline.
+    if (impl_->cuda_query != cudaSuccess && impl_->cuda_query != cudaErrorNotReady) {
+        impl_->abort_round();
     }
-    const auto query = cudaStreamQuery(impl_->cuda_stream);
-    // A runtime fault always ends in a Host Runtime failure below, so it aborts the round: the
-    // peer's prefill waits then stop at once instead of each running out its own deadline.
-    if (query != cudaSuccess && query != cudaErrorNotReady) { impl_->abort_round(); }
-    std::exception_ptr hip_error;
-    const auto join_hip = [&](const HipStream& stream) {
+    const auto join_hip = [this](const HipStream& stream) {
         try {
             stream.synchronize();
         } catch (...) {
-            if (!hip_error) { hip_error = std::current_exception(); }
+            if (!impl_->hip_error) { impl_->hip_error = std::current_exception(); }
             impl_->abort_round();
         }
     };
@@ -555,6 +607,19 @@ void ExpertMailbox::finish() {
     if (impl_->response_stream != nullptr && impl_->response_stream != impl_->hip_stream) {
         join_hip(*impl_->response_stream);
     }
+    impl_->helper_joined = true;
+    return impl_->helper_join_clean();
+}
+
+void ExpertMailbox::finish() {
+    if (!impl_->active) {
+        check_failure(failure());
+        return;
+    }
+    static_cast<void>(join_helper_streams());
+    const auto query             = impl_->cuda_query;
+    std::exception_ptr hip_error = std::exchange(impl_->hip_error, nullptr);
+    impl_->helper_joined         = false;
     // No polling/sleep quantum on the completion path. The persistent watchdog remains armed
     // during the blocking joins, unless all response words of the round have already been
     // published.
@@ -693,6 +758,63 @@ void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream,
         if (!std::equal(metadata.begin(), metadata.end(), actual.begin())) {
             throw HipError("expert helper startup nonce metadata mismatch");
         }
+    }
+}
+
+void qualify_expert_host_alias(std::span<std::byte> host, const void* alias,
+                               const HipStream& stream) {
+    constexpr std::size_t kBytes = kExpertHostAliasProbeBytes;
+    constexpr std::size_t kWords = kBytes / sizeof(std::uint64_t);
+    if (host.size() < 2 * kBytes || reinterpret_cast<std::uintptr_t>(host.data()) % 8 != 0 ||
+        alias == nullptr || reinterpret_cast<std::uintptr_t>(alias) % 8 != 0) {
+        throw std::invalid_argument("expert helper alias check needs two aligned probe blocks");
+    }
+    const std::vector<std::byte> saved(host.begin(), host.begin() + 2 * kBytes);
+    // A position-dependent nonce, so neither a mapping at another offset nor untouched memory
+    // reproduces it.
+    std::vector<std::uint64_t> nonce(kWords);
+    for (std::size_t i = 0; i < kWords; ++i) {
+        nonce[i] = (0x9e3779b97f4a7c15ULL * (i + 1)) ^ 0xd1b54a32d192ed03ULL;
+    }
+    stream.bind();
+    std::memcpy(host.data(), nonce.data(), kBytes);
+    std::memset(host.data() + kBytes, 0, kBytes);
+    const auto restore = [&] { std::memcpy(host.data(), saved.data(), saved.size()); };
+    std::array<std::uint64_t, 2> sums{};
+    try {
+        const HipBuffer staged(kBytes), device_sums(sizeof(sums));
+        auto* const sum = static_cast<std::uint64_t*>(device_sums.data());
+        // Set when the final synchronization starts: once it returns or throws, nothing queued
+        // below still runs.
+        bool synchronizing = false;
+        try {
+            hip_copy_to_device(staged.data(), host.data(), kBytes, stream);
+            expert_mailbox_hip_checksum(staged.data(), kBytes, sum, stream);
+            expert_mailbox_hip_checksum(alias, kBytes, sum + 1, stream);
+            hip_copy_to_host(host.data() + kBytes, staged.data(), kBytes, stream);
+            hip_copy_to_host(sums.data(), sum, sizeof(sums), stream);
+            synchronizing = true;
+            stream.synchronize();
+        } catch (...) {
+            // A failed submission leaves earlier copies that may still read or write the probe
+            // blocks and the device buffers.
+            if (!synchronizing) {
+                try {
+                    stream.synchronize();
+                } catch (...) { std::terminate(); }
+            }
+            throw;
+        }
+    } catch (...) {
+        restore();
+        throw;
+    }
+    const bool returned = std::memcmp(host.data() + kBytes, nonce.data(), kBytes) == 0;
+    restore();
+    if (sums[0] != sums[1] || !returned) {
+        throw HipError(std::string("expert helper startup alias nonce mismatch: ") +
+                       (sums[0] != sums[1] ? "the alias reads other bytes than DMA"
+                                           : "DMA did not return the nonce"));
     }
 }
 } // namespace ninfer

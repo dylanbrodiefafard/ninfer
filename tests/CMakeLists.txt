@@ -227,6 +227,9 @@ ninfer_add_test(ninfer_paged_row_store_test
   SOURCES test_paged_row_store.cpp
   LIBRARIES ninfer_core)
 set_tests_properties(ninfer_paged_row_store_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_p_less_calibration_test
+  SOURCES test_p_less_calibration.cpp)
+set_tests_properties(ninfer_p_less_calibration_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)
@@ -915,6 +918,14 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> split)
   set_tests_properties(ninfer_expert_mailbox_split_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_shared_host_alias_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> shared-host-alias)
+  set_tests_properties(ninfer_expert_mailbox_shared_host_alias_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60)
+  add_test(NAME ninfer_expert_mailbox_host_abort_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-abort)
+  set_tests_properties(ninfer_expert_mailbox_host_abort_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60)
   # The decode publication word's 8-byte racing-read atomicity across both links, under copies.
   add_test(NAME ninfer_expert_mailbox_word_atomicity_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)
@@ -945,15 +956,26 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     LABELS "cuda;hip;slow" TIMEOUT 75)
 
   # Keep the placement oracle independent of both GPU runtimes.
-  set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl/runtime)
+  set(helper_runtime_dir ${PROJECT_SOURCE_DIR}/src/runtime/expert_offload)
   add_executable(ninfer_flash_next_helper_placement_test
     targets/test_flash_next_helper_placement.cpp
     ${helper_runtime_dir}/expert_helper_placement.cpp)
+  # The compiled routing counts the placement is checked on are Flash-Next's.
   target_include_directories(ninfer_flash_next_helper_placement_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/include ${helper_runtime_dir}/..)
+    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/impl)
   add_test(NAME ninfer_flash_next_helper_placement_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_placement_test>)
   set_tests_properties(ninfer_flash_next_helper_placement_test PROPERTIES LABELS cpu)
+
+  # The two-helper role rule over fake sysfs trees; no device runtime.
+  add_executable(ninfer_flash_next_helper_roles_test targets/test_flash_next_helper_roles.cpp)
+  target_link_libraries(ninfer_flash_next_helper_roles_test PRIVATE ninfer_target_startup)
+  target_include_directories(ninfer_flash_next_helper_roles_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+  add_test(NAME ninfer_flash_next_helper_roles_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_flash_next_helper_roles_test>)
+  set_tests_properties(ninfer_flash_next_helper_roles_test PROPERTIES LABELS cpu)
 
   # This executable must remain runnable with the NVIDIA device unavailable: no CUDA archive or
   # runtime dependency, including transitively through the complete Flash-Next runtime.
@@ -962,7 +984,6 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
       ${helper_runtime_dir}/expert_helper_upload.cpp
       ${helper_runtime_dir}/expert_helper_placement.cpp
     LIBRARIES ninfer_hip_core)
-  target_include_directories(ninfer_flash_next_helper_upload_test PRIVATE ${helper_runtime_dir}/..)
   set_target_properties(ninfer_flash_next_helper_upload_test PROPERTIES LINKER_LANGUAGE CXX)
   set_tests_properties(ninfer_flash_next_helper_upload_test PROPERTIES LABELS hip TIMEOUT 90)
 

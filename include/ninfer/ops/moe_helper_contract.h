@@ -37,9 +37,9 @@ inline constexpr std::int32_t kMoeHelperInactiveExpert = -1;
 inline constexpr std::int32_t kMoeExpertMaskWords = kMoeHelperExperts / 32;
 
 // The card that runs a decode or verification route whose record is resident both on the RTX 5090
-// (a mirror in one of its slots) and on helper h (its master copy), stored as the I32 word
-// moe_expert_partition reads: Primary is 0 and Helper(h) is h + 1. One helper exists, so Helper0
-// is the only helper value.
-enum class MoeMirrorSide : std::int32_t { Primary = 0, Helper0 = 1 };
+// (a mirror in one of its slots) and on a helper (its master copy), stored as the I32 word
+// moe_expert_partition reads: Primary (0) runs it on the 5090, Owner (1) on the helper that holds
+// the record's master copy.
+enum class MoeMirrorSide : std::int32_t { Primary = 0, Owner = 1 };
 
 } // namespace ninfer::ops

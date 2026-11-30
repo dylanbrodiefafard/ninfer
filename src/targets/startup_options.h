@@ -1,8 +1,12 @@
 #pragma once
 
+#include "ninfer/types.h"
+#include "targets/expert_helper_roles.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -31,12 +35,20 @@ inline constexpr std::int32_t kFlashNextHelperDraftCeiling  = 5;
                                                     std::size_t ram_bytes,
                                                     std::string_view model_id);
 
-// Checks lexical PCI and build capability before Engine creates any device context.
-void validate_expert_helper_build(const std::optional<std::string>& pci);
+// Checks the helper list (at most two normalized, distinct PCI addresses; a role rule only with
+// two) and build capability before Engine creates any device context. An empty list without a
+// role rule is a no-op. Throws std::invalid_argument.
+void validate_expert_helper_build(std::span<const std::string> pcis,
+                                  std::optional<ExpertHelperRoles> roles);
 
-// Host-only registry admission, shared with product preflight and the Flash-Next parity tool.
-// An absent option is a no-op. Rejects malformed PCI, wrong identity and unavailable build
-// capability without initializing either GPU runtime. Throws std::invalid_argument.
-void validate_expert_helper_option(const std::optional<std::string>& pci,
-                                   std::string_view model_id);
+// Host-only registry admission, shared with product preflight, Engine construction before the
+// model load, and the Flash-Next parity tool: validate_expert_helper_build plus the identity, and
+// with two addresses the role rule over this host's sysfs (resolve_expert_helper_roles, `auto`
+// when unset), so a topology error or an `ordered` contradiction fails before either GPU runtime
+// is initialized. Returns the role assignment with two addresses and nullopt otherwise. Throws
+// std::invalid_argument for invalid options and std::runtime_error, naming the file, for an
+// unreadable PCIe path.
+[[nodiscard]] std::optional<ExpertHelperRoleAssignment>
+validate_expert_helper_option(std::span<const std::string> pcis,
+                              std::optional<ExpertHelperRoles> roles, std::string_view model_id);
 } // namespace ninfer::targets

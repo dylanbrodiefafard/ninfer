@@ -656,14 +656,15 @@ slot set is fixed at startup.
 - Every move stays within a codec, so each location's occupied count per codec stays constant.
   Only slack slots are in use transiently. The admittable F3 count that `FlexDemand` uses stays
   `T_F3`.
-- **R9700 mapping of the RAM pool (adaptive only).** Each RAM chunk is registered with HIP. Its
+- **R9700 mapping of the RAM pool (adaptive only).** Each RAM chunk is registered with HIP once,
+  after the record pass, by `ExpertHelperSet::register_ram_pool`, which owns the registrations. Its
   R9700 page-table cost comes out of the helper's VRAM. Helper construction measures it by
   registering a 256 MiB CUDA-pinned probe and sampling free VRAM. `ExpertHelper::plan` charges
   each started 256 MiB of the pool plus one unit per chunk at that cost and finds the fixed point:
   a smaller bank leaves a larger tail to register, so it replans until the reserve covers its own
-  plan (M2). `register_host` checks the measured registrations against that reserve plus the
-  helper's 32 MiB allocator headroom. On the R9700 with ROCm 7.1 the probe measures 0 bytes (the
-  mapping does not lower reported free VRAM).
+  plan (M2). `ExpertHelper::charge_host_registration` checks the measured registrations against
+  that reserve plus the helper's 32 MiB allocator headroom. On the R9700 with ROCm 7.1 the probe
+  measures 0 bytes (the mapping does not lower reported free VRAM).
 - **Bank allocation limit (both modes).** One `hipMalloc` of the whole bank budget can fail with
   free VRAM to spare. On the R9700, 33.55 GB failed with about 340 MB more free, and the largest
   allocation that succeeded varied between runs from 33.48 GB to 33.54 GB (about total VRAM
@@ -800,13 +801,13 @@ The commit then:
 
 For bank-table entries, a commit into H writes the entry after the copy-event wait (H3), and a
 commit out of H clears it. Both kernels run on the HIP execution stream before the next
-`begin_round`. Prefill splits by the local bit, so each prefill round, super-chunk included, sees the
+round's launch (`ExpertHelper::launch_round`). Prefill splits by the local bit, so each prefill round, super-chunk included, sees the
 directory as it stands at its start (L2).
 
 **Side table (stage 4a, merged).** The startup-fixed per-class `MoeMirrorSide` word only chooses
 where a round runs routes of records that are resident in a flex slot while their durable copy is
 in H. The commit keeps that meaning exact: the mirror-domain bit is F3 ∧ H from the directory, a
-record leaving H loses its flex copy at the same commit, and with `Helper0` the partition reads
+record leaving H loses its flex copy at the same commit, and with `Owner` the partition reads
 only the local bits (P ∪ RAM), which the same commit sets. Neither the table nor its device word
 changes under movement.
 

@@ -8,7 +8,8 @@
 #include <stdexcept>
 
 namespace {
-namespace fn = ninfer::targets::qwen3_8_flash_next;
+namespace fn          = ninfer::targets::qwen3_8_flash_next;
+namespace speculation = ninfer::runtime::speculation;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -34,7 +35,7 @@ void cases() {
     fn::SpeculativeRequestPolicy uncalibrated;
     bool rejected = false;
     try {
-        uncalibrated.observe(kPrimary, 1, 4, 4, 4);
+        uncalibrated.observe(fn::speculative_batch_policy(kPrimary, 1), 4, 4, 4);
     } catch (const std::logic_error&) { rejected = true; }
     require(rejected && uncalibrated.ceiling == kOpen && uncalibrated.width == 0,
             "an unmeasured arm trained the request policy");
@@ -42,13 +43,17 @@ void cases() {
     // Helper rows measure arms with gaps; step-down lands on the widest measured arm below the
     // failing hop. C1 measures K1, K3, K5 and K7.
     fn::SpeculativeRequestPolicy gaps;
-    for (std::int32_t round = 0; round < 64; ++round) { gaps.observe(kHelper, 1, 5, 5, 3); }
+    for (std::int32_t round = 0; round < 64; ++round) {
+        gaps.observe(fn::speculative_batch_policy(kHelper, 1), 5, 5, 3);
+    }
     require(gaps.ceiling == 3, "a failing fourth hop did not step down to the measured K3");
-    for (std::int32_t round = 0; round < 64; ++round) { gaps.observe(kHelper, 1, 3, 3, 1); }
+    for (std::int32_t round = 0; round < 64; ++round) {
+        gaps.observe(fn::speculative_batch_policy(kHelper, 1), 3, 3, 1);
+    }
     require(gaps.ceiling == 1, "a failing second hop did not step down to the measured K1");
     bool unmeasured = false;
     try {
-        gaps.observe(kHelper, 1, 2, 2, 2);
+        gaps.observe(fn::speculative_batch_policy(kHelper, 1), 2, 2, 2);
     } catch (const std::logic_error&) { unmeasured = true; }
     require(unmeasured, "an arm the helper row did not measure trained the request policy");
     // A ceiling from another row maps to this row's widest measured arm below it: C12 measures
@@ -62,8 +67,8 @@ void cases() {
     fn::SpeculativeRequestPolicy helper_first, primary_first;
     for (std::int32_t round = 0; round < 64; ++round) {
         const std::int32_t accepted = round % 32 < 13 ? 3 : 0;
-        helper_first.observe(kHelper, 8, 3, 3, accepted);
-        primary_first.observe(kPrimary, 8, 3, 3, accepted);
+        helper_first.observe(fn::speculative_batch_policy(kHelper, 8), 3, 3, accepted);
+        primary_first.observe(fn::speculative_batch_policy(kPrimary, 8), 3, 3, accepted);
     }
     require(helper_first.ceiling == 1, "the helper's K3 root cost did not keep drafting at K1");
     require(primary_first.ceiling == 0, "the primary's K3 root cost did not fall back to K0");
@@ -71,12 +76,12 @@ void cases() {
     // An acceptance step-down holds kSpeculativeProbeRounds published rounds, then probes the
     // earlier ceiling; a probe that steps down again doubles the hold, and one that survives as
     // long as it waited restores the base hold.
-    constexpr auto kBase = fn::kSpeculativeProbeRounds;
+    constexpr auto kBase = speculation::kSpeculativeProbeRounds;
     fn::SpeculativeRequestPolicy probe;
     probe.ceiling       = 3;
     const auto collapse = [&probe] {
         for (std::int32_t round = 0; round < 64; ++round) {
-            probe.observe(kPrimary, 8, 3, 3, 0);
+            probe.observe(fn::speculative_batch_policy(kPrimary, 8), 3, 3, 0);
             probe.advance();
         }
     };
@@ -94,7 +99,7 @@ void cases() {
     for (std::uint32_t round = 0; round < 2 * kBase; ++round) { probe.advance(); }
     require(probe.ceiling == 3, "the doubled hold did not end in a probe");
     for (std::uint32_t round = 0; round < 2 * kBase; ++round) {
-        probe.observe(kPrimary, 8, 3, 3, 3);
+        probe.observe(fn::speculative_batch_policy(kPrimary, 8), 3, 3, 3);
         probe.advance();
     }
     require(probe.ceiling == 3 && probe.probing == 0, "a surviving probe did not end");
@@ -103,37 +108,52 @@ void cases() {
     fn::SpeculativeRequestPolicy healthy, poor;
     // Both requests see the same C5 rounds; the failed request cannot train the healthy one.
     for (std::int32_t round = 0; round < 63; ++round) {
-        healthy.observe(kPrimary, 5, 2, 2, 2);
-        poor.observe(kPrimary, 5, 2, 2, 0);
+        healthy.observe(fn::speculative_batch_policy(kPrimary, 5), 2, 2, 2);
+        poor.observe(fn::speculative_batch_policy(kPrimary, 5), 2, 2, 0);
     }
     require(poor.ceiling == kOpen, "step-down ignored two-window hysteresis");
-    poor.observe(kPrimary, 5, 2, 2, 0);
+    poor.observe(fn::speculative_batch_policy(kPrimary, 5), 2, 2, 0);
     require(poor.ceiling == 0, "first-hop collapse did not disable losing drafting");
     require(healthy.ceiling == kOpen, "another request's rejection changed healthy policy");
 
     fn::SpeculativeRequestPolicy tail;
-    for (std::int32_t round = 0; round < 64; ++round) { tail.observe(kPrimary, 1, 3, 3, 2); }
+    for (std::int32_t round = 0; round < 64; ++round) {
+        tail.observe(fn::speculative_batch_policy(kPrimary, 1), 3, 3, 2);
+    }
     require(tail.ceiling == 2, "poor third hop did not step down to K2");
-    for (std::int32_t round = 0; round < 64; ++round) { tail.observe(kPrimary, 1, 2, 2, 1); }
+    for (std::int32_t round = 0; round < 64; ++round) {
+        tail.observe(fn::speculative_batch_policy(kPrimary, 1), 2, 2, 1);
+    }
     require(tail.ceiling == 1, "poor second hop did not step down to K1");
 
     fn::SpeculativeRequestPolicy transient;
-    for (std::int32_t round = 0; round < 32; ++round) { transient.observe(kPrimary, 1, 3, 3, 0); }
-    for (std::int32_t round = 0; round < 32; ++round) { transient.observe(kPrimary, 1, 3, 3, 3); }
-    for (std::int32_t round = 0; round < 32; ++round) { transient.observe(kPrimary, 1, 3, 3, 0); }
+    for (std::int32_t round = 0; round < 32; ++round) {
+        transient.observe(fn::speculative_batch_policy(kPrimary, 1), 3, 3, 0);
+    }
+    for (std::int32_t round = 0; round < 32; ++round) {
+        transient.observe(fn::speculative_batch_policy(kPrimary, 1), 3, 3, 3);
+    }
+    for (std::int32_t round = 0; round < 32; ++round) {
+        transient.observe(fn::speculative_batch_policy(kPrimary, 1), 3, 3, 0);
+    }
     require(transient.ceiling == kOpen, "separated bad windows triggered a step-down");
-    for (std::int32_t round = 0; round < 32; ++round) { transient.observe(kPrimary, 5, 2, 2, 0); }
+    for (std::int32_t round = 0; round < 32; ++round) {
+        transient.observe(fn::speculative_batch_policy(kPrimary, 5), 2, 2, 0);
+    }
     require(transient.ceiling == kOpen, "different proposal widths shared hysteresis");
 
     fn::SpeculativeRequestPolicy conditional;
     // Unreached hops are not failures: every reached second/third hop accepts.
     for (std::int32_t round = 0; round < 320; ++round) {
-        conditional.observe(kPrimary, 1, 3, 3, round % 2 == 0 ? 0 : 3);
+        conditional.observe(fn::speculative_batch_policy(kPrimary, 1), 3, 3,
+                            round % 2 == 0 ? 0 : 3);
     }
     require(conditional.ceiling == kOpen,
             "conditional acceptance counted unreached hops as failures");
     fn::SpeculativeRequestPolicy bounded;
-    for (std::int32_t round = 0; round < 128; ++round) { bounded.observe(kPrimary, 1, 3, 1, 1); }
+    for (std::int32_t round = 0; round < 128; ++round) {
+        bounded.observe(fn::speculative_batch_policy(kPrimary, 1), 3, 1, 1);
+    }
     require(bounded.ceiling == kOpen && bounded.reached[1] == 0 && bounded.reached[2] == 0,
             "unlicensed proposal hops trained the request policy");
 }

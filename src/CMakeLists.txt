@@ -323,6 +323,8 @@ endif()
 add_library(ninfer_target_startup STATIC targets/startup_options.cpp)
 ninfer_internal_includes(ninfer_target_startup)
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # The two-helper role rule reads sysfs only, so admission resolves it before any device work.
+  target_sources(ninfer_target_startup PRIVATE targets/expert_helper_roles.cpp)
   target_compile_definitions(ninfer_target_startup PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
 endif()
 
@@ -367,6 +369,34 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     ops/r9700/moe_helper_experts_grouped.hip)
   ninfer_hip_target(ninfer_hip_ops)
   target_include_directories(ninfer_hip_ops PUBLIC ${PROJECT_SOURCE_DIR}/include)
+endif()
+
+# Target-neutral expert offload (runtime/expert_offload): residency, slot directories, movement
+# policy, round timing and side tables always; the R9700 helper set, its rounds and the movement
+# executor with the HIP expert helper.
+add_library(ninfer_expert_offload STATIC
+  runtime/expert_offload/expert_directory.cpp
+  runtime/expert_offload/expert_movement_policy.cpp
+  runtime/expert_offload/expert_residency.cpp
+  runtime/expert_offload/expert_route_profile.cpp
+  runtime/expert_offload/expert_side_table.cpp
+  runtime/expert_offload/round_timing.cpp)
+ninfer_internal_includes(ninfer_expert_offload)
+target_link_libraries(ninfer_expert_offload PUBLIC ninfer_core ninfer_ops)
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  add_library(ninfer_expert_offload_hip STATIC runtime/expert_offload/expert_helper.hip)
+  ninfer_hip_target(ninfer_expert_offload_hip)
+  target_link_libraries(ninfer_expert_offload_hip PRIVATE ninfer_hip_core ninfer_hip_ops)
+  target_sources(ninfer_expert_offload PRIVATE
+    runtime/expert_offload/expert_helper.cpp
+    runtime/expert_offload/expert_helper_placement.cpp
+    runtime/expert_offload/expert_helper_set.cpp
+    runtime/expert_offload/expert_helper_upload.cpp
+    runtime/expert_offload/expert_movement.cpp
+    runtime/expert_offload/expert_movement_cuda_hip.cpp)
+  # Residency's helper-mode paths; no offload header changes layout with it.
+  target_compile_definitions(ninfer_expert_offload PRIVATE NINFER_ENABLE_HIP_EXPERT_HELPER)
+  target_link_libraries(ninfer_expert_offload PRIVATE ninfer_expert_offload_hip ninfer_target_startup)
 endif()
 
 add_subdirectory(targets/qwen3_6)

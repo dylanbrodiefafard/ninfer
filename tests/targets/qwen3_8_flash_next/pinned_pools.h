@@ -5,7 +5,8 @@
 
 #include "core/arena.h"
 #include "ninfer/ops/moe_expert_cache.h"
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_residency.h"
 
 #include <cuda_runtime.h>
 

@@ -7,23 +7,26 @@
 #include "config.h"
 #include "load/binder.h"
 #include "ngram_table.h"
-#include "runtime/expert_movement_policy.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_movement_policy.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_movement.h"
+#    include "runtime/expert_offload/expert_movement.h"
 #endif
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload/expert_residency.h"
 #include "runtime/forward.h"
-#include "runtime/round_timing.h"
+#include "runtime/expert_offload/round_timing.h"
 #include "runtime/flex_demand.h"
+#include "runtime/flex_value.h"
 #include "runtime/kv_extents.h"
 #include "runtime/ple_feeder.h"
 #include "runtime/dflash.h"
 #include "ninfer/types.h"
+#include "targets/expert_helper_roles.h"
 #include "runtime/state.h"
 
 #include "core/device.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-#    include "runtime/expert_helper.h"
+#    include "runtime/expert_offload/expert_helper_set.h"
 #endif
 
 #include <cuda_runtime.h> // cudaStream_t
@@ -114,23 +117,34 @@ struct ProgramOptions {
     // Optional calibration routing count per expert, layer-major [48,512], for the cache's warm
     // start (ExpertResidency).
     std::span<const std::uint64_t> calib_counts;
-    // Startup-fixed helper placement, forwarded by Engine or the target parity driver. OFF
-    // builds reject a supplied PCI address before allocating lane state; nullopt preserves the
-    // ordinary path.
-    std::optional<std::string> expert_helper_pci;
+    // Startup-fixed helpers, forwarded by Engine or the target parity driver: zero, one or two
+    // admitted PCI addresses (validate_expert_helper_option) and, exactly with two, the role
+    // assignment that admission resolved from sysfs. OFF builds reject a supplied address before
+    // allocating lane state; an empty list preserves the ordinary path. Two helpers (two
+    // addresses, or ExpertHelperInstances::SharedDeviceTest) are constructed, placed and uploaded
+    // (SharedDeviceTest then also qualifies the set's round coordination over both instances),
+    // then fail construction with the set's line: two-helper execution is not implemented.
+    std::vector<std::string> expert_helper_pcis;
+    std::optional<ExpertHelperRoleAssignment> expert_helper_roles;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // With a helper, whether decode and verification rounds the policy admits run as two
     // pipelined halves (helper_round_split.h). Disabled serves the unsplit comparison.
     HelperPipeline helper_pipeline = HelperPipeline::Enabled;
     // With a helper, the card that runs a decode or verification route whose record is mirrored
     // on the 5090, per round shape class (expert_side_table.h): startup-fixed, Primary everywhere
-    // by default. A table with any helper class requires expert_helper_pci.
+    // by default. A table with any helper class requires an expert helper.
     ExpertSideTable expert_sides;
     // With a helper, whether records move between the 5090's fixed slots, the helper's bank and
     // host RAM while serving (--expert-residency; Static keeps the startup placement), and the
     // movement policy's startup parameters (Adaptive only).
     ExpertResidencyMode expert_residency = ExpertResidencyMode::Static;
     ExpertMovementParams expert_movement;
+    // Qualification only: ExpertHelperInstances::SharedDeviceTest runs two helper instances on
+    // the device of the single expert_helper_pcis address (ExpertHelperSet), and
+    // expert_helper_two_instance_end selects the poisoning case that ends its round qualification.
+    ExpertHelperInstances expert_helper_instances = ExpertHelperInstances::PerDevice;
+    ExpertHelperTwoInstanceEnd expert_helper_two_instance_end =
+        ExpertHelperTwoInstanceEnd::ColdLaunch;
 #endif
     // Receives the startup record pass's "experts" phase (record bytes delivered so far, total)
     // from the constructing thread; empty for none.
@@ -368,7 +382,9 @@ public:
     [[nodiscard]] ExpertMovement* expert_movement() noexcept { return movement_.get(); }
 
     // Qualification only: the helper, null without one (fault injection).
-    [[nodiscard]] ExpertHelper* expert_helper() noexcept { return helper_.get(); }
+    [[nodiscard]] ExpertHelper* expert_helper() noexcept {
+        return helpers_ ? &helpers_->hot() : nullptr;
+    }
 
     // Qualification only, adaptive residency, at a settled boundary with no exchange in flight:
     // checks every record's device table entries (expert_table against its durable entry or its
@@ -450,13 +466,14 @@ private:
     std::unique_ptr<Dflash> dflash_;
     // Withholds the pool's extents before residency_ writes warm records into them.
     KvExpertExtents extents_;
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    std::unique_ptr<ExpertHelper> helper_;
-#endif
+    // Declared before helpers_: the RAM pool's chunks outlive the helper set's registrations of
+    // them, and the set's failed teardown retains them (ExpertRecords::release_on_teardown).
     ExpertRecords records_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    std::unique_ptr<ExpertHelperSet> helpers_;
     // Adaptive residency's executor: destroyed after residency_ (whose commits it drove) and
-    // before records_ and helper_, so it drains the x4 copies that touch the RAM pool first.
+    // before helpers_ and records_, so it drains every helper's x4 copies that touch the RAM pool
+    // first.
     std::unique_ptr<ExpertMovement> movement_;
 #endif
     ExpertResidency residency_;

@@ -262,9 +262,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     bool layers_submitted = false;
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) {
-            static_cast<void>(helper_->begin_round(rows, width, round_split(rows, width)));
-        }
+        if (helpers_) { helpers_->begin_round(rows, width, round_split(rows, width)); }
 #endif
         CUDA_CHECK(cudaEventRecord(replay_start_.get(), stream_));
         feature_offset_  = 0;
@@ -274,6 +272,10 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         layers_submitted = true;
         spec_a_graphs_.at(index).launch(fork_priority_stream());
         join_priority_stream();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        // After the join, so every mailbox's CUDA join (stream_) covers graph A if this throws.
+        if (helpers_) { helpers_->launch_cold_round(); }
+#endif
         // A K0 graph A runs no drafter, so it records no draft_head_done_, and its drafts_ready_
         // follows only the ingress uploads.
         if (k > 0) {
@@ -309,13 +311,13 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         if (exchange_masks) { mask_results = token_masks_->results(); }
         CUDA_CHECK(cudaEventElapsedTime(&last_replay_ms_, replay_start_.get(), replay_stop_.get()));
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) { helper_->finish_round(); }
+        if (helpers_) { helpers_->finish_round(); }
 #endif
     } catch (...) {
         // Graph A's first GDN layers may already have folded the rows' deferred prefixes.
         if (layers_submitted) { settle_round_prefixes(lanes, RoundOutcome::Failed); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) {
+        if (helpers_) {
             drain_helper_round();
             throw;
         }
@@ -349,13 +351,11 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             if (safe == 0) { mask_row_errors_[row] = mask_results[row].error; }
             // Invalid columns carry no calibration evidence, even if the fallback
             // all-ones domain let device acceptance visit them before the CPU clamp.
-            for (std::int32_t hop = safe; hop < k; ++hop) {
-                const auto offset =
-                    (row * static_cast<std::size_t>(k) + static_cast<std::size_t>(hop)) *
-                    ops::kPLessProposalCalibrationTemperatureCount;
-                std::fill_n(output.calibration.data() + offset,
-                            ops::kPLessProposalCalibrationTemperatureCount, -1.0F);
-            }
+            const auto stride =
+                static_cast<std::size_t>(k) * ops::kPLessProposalCalibrationTemperatureCount;
+            runtime::speculation::withhold_chain_calibration(
+                std::span(output.calibration).subspan(row * stride, stride),
+                static_cast<std::size_t>(safe));
         }
         licensed_accepted_[row] = std::min(output.accepted[row], licensed_counts_[row]);
     }
@@ -396,11 +396,11 @@ void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
     // (resolve_speculative's contract); greedy rows and rows without counts counted nothing.
     std::array<std::int32_t, kMaxLanes> rollback{};
     for (std::size_t row = 0; row < counts.size(); ++row) {
-        rollback[row] = counts[row] != output.counts[row] &&
-                                ingress.configs[row].temperature > 0.0F &&
-                                ingress.configs[row].token_counts != nullptr
-                            ? 1
-                            : 0;
+        rollback[row] =
+            counts[row] != output.counts[row] &&
+                    runtime::speculation::sampling_counts_roll_back(ingress.configs[row])
+                ? 1
+                : 0;
     }
     const auto rows           = static_cast<std::int32_t>(counts.size());
     const Tensor backup_slots = at(verify_.spec_ingress, offsetof(SpecIngress, backup_slots),

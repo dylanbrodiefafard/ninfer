@@ -3,11 +3,19 @@
 #include "core/expert_mailbox_protocol.h"
 #include "core/hip_device.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace ninfer {
+// The fatal Host failure a host abort latches (ExpertMailbox::abort): Runtime when the mailbox's
+// own round faulted on the host (its helper's graph launch failed after the 5090 began the
+// round), OtherHelper when the round ends because the round of another helper's mailbox, begun
+// with it for the same 5090 round, failed.
+enum class ExpertHostAbort : std::uint8_t { Runtime, OtherHelper };
+
 class ExpertMailbox {
 public:
     // CUDA context and the selected HIP context must already exist. No expert-store registration.
@@ -56,6 +64,14 @@ public:
     // keep their ring slots leased and still end only on their tickets, their deadlines, or a
     // fatal failure or host abort of the round.
     void cancel() noexcept;
+    // Host abort of the active round, by its single host owner, for a cause the device sides
+    // cannot see. It latches `cause` as the round's Host failure unless a fatal Host failure (the
+    // watchdog's deadline) is latched already, then writes the abort and cancellation lines, so
+    // every decode wait and prefill ticket wait of the round ends at once instead of at its
+    // deadline. The round stays active: finish joins both runtimes and throws the latched
+    // failure, and the mailbox stays poisoned (cancel_and_drain does not recover it). A no-op at
+    // an idle boundary.
+    void abort(ExpertHostAbort cause) noexcept;
     // Exception/teardown path: request cancellation and join. If both joins succeed and only
     // cancellation was latched, clear its device codes/seals at idle for reuse. Fatal errors
     // remain sticky; failed runtime joins retain backing until process exit. No output from
@@ -68,7 +84,17 @@ public:
     // cancelled finish throws to prevent output licensing; cancel_and_drain may then recover benign
     // host cancellation. Protocol, deadline, helper and runtime failures stay sticky.
     void finish();
+    // The first phase of finish, for an owner that joins several mailboxes' helpers before the
+    // shared CUDA stream: samples the CUDA stream, joins both HIP streams of the active round
+    // (aborting the round on a runtime fault, as finish does) and returns false when either join
+    // or the sample found a runtime fault. finish then joins only the CUDA stream and reports the
+    // outcome. Repeated calls return the recorded outcome; true at an idle boundary.
+    [[nodiscard]] bool join_helper_streams() noexcept;
     [[nodiscard]] ExpertWireFailure failure() const;
+    // At an idle boundary: true when a fatal failure is latched or a runtime join failed, so no
+    // drain can make the mailbox reusable. A benign Cancelled record that recovery could not clear
+    // also refuses begin but is not counted. False while a round is active.
+    [[nodiscard]] bool poisoned() const noexcept;
     // True at idle/joined boundaries. After a failed drain, enclosing owners must also be retained.
     [[nodiscard]] bool drained() const noexcept;
 private:
@@ -82,6 +108,19 @@ private:
 // not qualify single-copy atomicity of racing reads (the mailbox test's word-atomicity fuzz does).
 // Leaves the mailbox idle; failures poison it.
 void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream, const HipStream& hip_stream);
+
+// Startup-only exact nonce check of one HIP alias of registered host memory, on the device of
+// `stream`: `host` is the registered range and `alias` the device's alias of it
+// (HipSharedHostRegistration::alias). It writes a nonce block into the first
+// kExpertHostAliasProbeBytes of the range, DMA-copies it into helper VRAM, checksums it there and
+// through the alias in one helper kernel each, DMA-copies it back into the next
+// kExpertHostAliasProbeBytes and requires equal checksums and the exact bytes back. Both blocks
+// are restored before it returns or throws. No other reader or writer, host or device, may touch
+// those bytes meanwhile. A range shorter than both blocks or an unaligned alias throws
+// std::invalid_argument; HIP failures and mismatches throw HipError.
+inline constexpr std::size_t kExpertHostAliasProbeBytes = 4096;
+void qualify_expert_host_alias(std::span<std::byte> host, const void* alias,
+                               const HipStream& stream);
 
 // Capturable raw transfers on the ring `view` names. These own no expert semantics. Input/output
 // are CUDA VRAM planes. Publish is one CTA and uses the current ingress sequence; `tokens` is the
@@ -101,6 +140,15 @@ void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, co
                                  std::uint32_t tokens, void* stream);
 void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
                                  const std::uint32_t* count, void* partial, void* stream);
+// Qualification only: expert_mailbox_cuda_publish whose writer, once it has read the ingress line
+// and, from kExpertMailboxDmaTokens columns on, claimed the writer guard, waits `hold` (1 to
+// 1,000,000 us, std::invalid_argument otherwise) on the global timer before its first payload
+// store. On the request-DMA route the guard stays claimed meanwhile, so a helper import that stops
+// in that window (cancellation, deadline) seals the slot and waits for the writer to finish.
+void expert_mailbox_cuda_publish_held(ExpertMailboxView view, std::uint32_t layer, const void* x,
+                                      const void* ids, const void* weights,
+                                      const std::uint32_t* count, std::uint32_t tokens,
+                                      std::chrono::microseconds hold, void* stream);
 
 // HIP side of a round, in stream order per layer L and ring: expert_mailbox_hip_import(L) acquires
 // request L of the view's ring, whose packet must have `tokens` columns, into caller-owned VRAM

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "runtime/expert_offload/flex_record.h"
+#include "runtime/expert_offload_names.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -15,12 +18,6 @@ namespace ninfer::targets::qwen3_8_flash_next {
 [[nodiscard]] constexpr std::int32_t flex_tail_weight(std::int32_t rows) noexcept {
     return 10 - ((std::clamp(rows, 1, 8) - 1) * 9 + 3) / 7;
 }
-
-struct WarmFlexRecord {
-    std::int32_t code;
-    std::size_t flex_slot;
-    bool mirror;
-};
 
 // Rank disjoint F3 domains by calibrated value, favoring tail on cross-class ties and lower
 // codes within a class. Zero-count tail records are fallback occupants; zero-count mirrors are

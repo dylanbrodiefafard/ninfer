@@ -66,7 +66,7 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.qsa_select_budget.has_value(), "--qsa-select-budget");
     reject(options.expert_prefill_activation.has_value(),
            "--expert-prefill-activation (the activation profile is fixed at A8)");
-    reject(options.expert_helper_pci.has_value(), "an expert helper yet (--expert-helper-pci)");
+    reject(!options.expert_helper_pcis.empty(), "an expert helper yet (--expert-helper-pci)");
     reject(options.expert_residency.mode != ExpertResidency::Static ||
                options.expert_residency.tuned(),
            "adaptive expert residency yet (--expert-residency)");

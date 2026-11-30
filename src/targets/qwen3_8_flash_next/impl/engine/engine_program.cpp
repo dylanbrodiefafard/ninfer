@@ -147,14 +147,18 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
 
 [[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
     ProgramOptions out;
-    out.ngram_table                                 = options.ngram_table_path;
-    out.ngram_ram_capacity_bytes                    = options.ngram_ram_capacity_bytes.value_or(0);
-    out.expert_route_profile_path                   = options.expert_route_profile_path;
-    out.speculation_log_path                        = options.speculation_log_path;
-    out.expert_helper_pci                           = options.expert_helper_pci;
+    out.ngram_table               = options.ngram_table_path;
+    out.ngram_ram_capacity_bytes  = options.ngram_ram_capacity_bytes.value_or(0);
+    out.expert_route_profile_path = options.expert_route_profile_path;
+    out.speculation_log_path      = options.speculation_log_path;
+    out.expert_helper_pcis        = options.expert_helper_pcis;
+    // Package::validate_options has admitted the list before the model load; this resolution
+    // reads the same sysfs files again to hand Program the role assignment.
+    out.expert_helper_roles = validate_expert_helper_option(
+        options.expert_helper_pcis, options.expert_helper_roles, Package::model_id);
     const ninfer::ExpertResidencyOptions& residency = options.expert_residency;
     if ((residency.mode == ninfer::ExpertResidency::Adaptive || residency.tuned()) &&
-        !options.expert_helper_pci) {
+        options.expert_helper_pcis.empty()) {
         throw std::invalid_argument("--expert-residency needs --expert-helper-pci");
     }
     if (residency.tuned() && residency.mode != ninfer::ExpertResidency::Adaptive) {

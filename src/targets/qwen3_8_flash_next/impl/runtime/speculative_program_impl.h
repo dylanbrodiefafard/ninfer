@@ -8,10 +8,10 @@ void Program::initialize_speculative(Lane lane, RestorePhase phase) {
         return;
     }
     if (phase == RestorePhase::Prompt) {
-        auto& calibration   = state_.dflash_lane(lane);
-        const auto pending  = calibration.pending;
-        calibration         = {};
-        calibration.pending = pending;
+        auto& metadata     = state_.dflash_lane(lane);
+        const auto pending = metadata.pending;
+        metadata           = {};
+        metadata.pending   = pending;
     }
     stats = {.backend      = SpeculativeBackend::DFlash,
              .enabled      = true,
@@ -30,7 +30,7 @@ void Program::flush_context(std::span<const Lane> lanes) {
 
 SpeculativePlacement Program::placement() const noexcept {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper_) { return SpeculativePlacement::ExpertHelper; }
+    if (helpers_) { return SpeculativePlacement::ExpertHelper; }
 #endif
     return SpeculativePlacement::PrimaryOnly;
 }
@@ -71,7 +71,7 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         if (dflash_ && config.p_less != 0 && config.temperature > 0.0F) {
             config.draft_temperature =
                 speculative_options_.dflash_p_less_draft_temperature.value_or(
-                    state_.dflash_lane(lanes[row]).draft_temperature);
+                    state_.dflash_lane(lanes[row]).calibration.draft_temperature);
         }
         round_sampling_[row] = config;
         const auto room      = state_.reserved_tokens(lanes[row]) - state_.committed(lanes[row]);
@@ -178,17 +178,9 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
         const auto extent       = pending_speculative_ ? pending_extents_[row] : 0;
         stats.live_draft_tokens = static_cast<std::uint32_t>(pending_k_);
         ++stats.rounds_per_draft[static_cast<std::size_t>(pending_k_)];
-        if (extent == 0) {
-            ++stats.fallback_steps;
-        } else {
-            ++stats.rounds;
-            stats.drafted_tokens += static_cast<std::uint32_t>(extent);
-            const auto accepted = std::min(pending_round_.accepted[row], counts[row]);
-            stats.accepted_tokens += static_cast<std::uint32_t>(accepted);
-            for (std::int32_t hop = 0; hop < accepted; ++hop) {
-                ++stats.accepted_per_position[static_cast<std::size_t>(hop)];
-            }
-        }
+        runtime::speculation::record_chain_round(
+            stats, static_cast<std::uint32_t>(extent),
+            static_cast<std::uint32_t>(std::min(pending_round_.accepted[row], counts[row])));
         if (speculative_options_.adaptive_draft && !forced_adaptive_k_) {
             // The request ceiling tracks acceptance evidence alone; the batch table's cap bounds
             // only the width a round executes (decode_round), so a request that shared a large
@@ -197,8 +189,8 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             // Matcher licensing can truncate a device walk even when every licensed
             // token is published. Such a prefix is not an acceptance observation.
             if (extent > 0 && counts[row] == pending_round_.raw_counts[row]) {
-                policy.observe(placement(), counts.size(), pending_k_, extent,
-                               pending_round_.accepted[row]);
+                policy.observe(speculative_batch_policy(placement(), counts.size()), pending_k_,
+                               extent, pending_round_.accepted[row]);
             }
             policy.advance();
         }
@@ -207,36 +199,12 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             config.temperature > 0.0F && config.draft_temperature > 0.0F) {
             stats.p_less_draft_temperature = config.draft_temperature;
             if (!speculative_options_.dflash_p_less_draft_temperature) {
-                auto& calibration   = state_.dflash_lane(pending_lanes_[row]);
-                constexpr auto grid = ops::kPLessProposalCalibrationTemperatures;
-                for (std::int32_t hop = 0; hop < extent; ++hop) {
-                    for (std::size_t g = 0; g < grid.size(); ++g) {
-                        const auto index = (row * static_cast<std::size_t>(pending_k_) +
-                                            static_cast<std::size_t>(hop)) *
-                                               grid.size() +
-                                           g;
-                        const auto value = pending_round_.calibration[index];
-                        if (value < 0.0F) { continue; }
-                        if (!std::isfinite(value) || value > 1.000001F) {
-                            throw std::logic_error("Flash-Next proposal calibration is invalid");
-                        }
-                        if (calibration.calibration_count[g] >= 256) {
-                            calibration.calibration_count[g] /= 2;
-                            calibration.calibration_sum[g] *= 0.5;
-                        }
-                        ++calibration.calibration_count[g];
-                        calibration.calibration_sum[g] += value;
-                    }
-                }
-                std::size_t best = 2; // The 0.4 prior until evidence separates the grid arms.
-                const auto score = [&](std::size_t g) {
-                    return (calibration.calibration_sum[g] + 16 * 0.65) /
-                           (static_cast<double>(calibration.calibration_count[g]) + 16);
-                };
-                for (std::size_t g = 0; g < grid.size(); ++g) {
-                    if (score(g) > score(best)) { best = g; }
-                }
-                calibration.draft_temperature = grid[best];
+                const auto grid =
+                    static_cast<std::size_t>(ops::kPLessProposalCalibrationTemperatureCount);
+                const auto stride = static_cast<std::size_t>(pending_k_) * grid;
+                state_.dflash_lane(pending_lanes_[row])
+                    .calibration.observe(pending_round_.calibration.subspan(row * stride, stride),
+                                         static_cast<std::size_t>(extent));
             }
         }
     }

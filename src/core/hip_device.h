@@ -7,7 +7,9 @@
 #include "core/expert_helper_pci.h"
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -115,6 +117,37 @@ private:
     void* host_  = nullptr;
     void* alias_ = nullptr;
     int device_  = -1;
+};
+
+// One process-wide HIP registration of CUDA-owned mapped memory that every helper device maps.
+// ROCm registrations are process-wide and portable (hip_runtime_api.h: hipHostRegisterPortable "is
+// always assumed true"), and a second registration of a registered range fails, so the range is
+// registered once, under devices[0], and its alias is resolved under each device with
+// hipHostGetDevicePointer. `devices` holds 1 to kMaxExpertHelpers entries and may name one device
+// twice (two helper instances on one card). Leaves the last device current. Must die before its
+// CUDA owner and only after every HIP user on every device has completed; it unregisters once,
+// under the registering device. Registration and alias failures throw HipError, after rolling
+// back the registration.
+class HipSharedHostRegistration {
+public:
+    HipSharedHostRegistration(void* host, std::size_t bytes,
+                              std::span<const HipDevice* const> devices);
+    ~HipSharedHostRegistration();
+    HipSharedHostRegistration(const HipSharedHostRegistration&)            = delete;
+    HipSharedHostRegistration& operator=(const HipSharedHostRegistration&) = delete;
+
+    [[nodiscard]] std::span<std::byte> host() const noexcept {
+        return {static_cast<std::byte*>(host_), bytes_};
+    }
+
+    // The alias devices[device] resolved; std::out_of_range beyond the devices given.
+    [[nodiscard]] const void* alias(std::size_t device) const;
+private:
+    void* host_        = nullptr;
+    std::size_t bytes_ = 0;
+    std::array<void*, kMaxExpertHelpers> aliases_{};
+    std::size_t devices_ = 0;
+    int device_          = -1;
 };
 
 // Explicit stream-capture transaction: destruction aborts an unfinished capture, and terminates if

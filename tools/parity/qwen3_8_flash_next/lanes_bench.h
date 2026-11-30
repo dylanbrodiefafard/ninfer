@@ -63,7 +63,7 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
         engine_options.artifact_path            = options.artifact;
         engine_options.ngram_table_path         = options.ngram_table;
         engine_options.ngram_ram_capacity_bytes = options.ngram_ram_capacity_bytes;
-        engine_options.expert_helper_pci        = options.expert_helper_pci;
+        engine_options.expert_helper_pcis       = options.expert_helper_pcis();
         engine_options.max_concurrency          = static_cast<std::uint32_t>(lanes);
         engine_options.max_context              = static_cast<std::uint32_t>(context);
         engine_options.prefill_chunk            = static_cast<std::uint32_t>(options.chunk);

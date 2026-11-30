@@ -1,4 +1,4 @@
-#include "runtime/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
 #include "runtime/expert_helper_profile.h"
 
 #include <algorithm>
@@ -8,9 +8,11 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
-using namespace ninfer::targets::qwen3_8_flash_next;
+using namespace ninfer::runtime::expert_offload;
+using ninfer::targets::qwen3_8_flash_next::kExpertHelperCalibCounts;
 using ninfer::ops::MoeExpertCodec;
 
 namespace {
@@ -200,6 +202,86 @@ ExpertBankOrder check(std::span<const MoeExpertCodec> codecs, std::span<const st
     return actual.bank_order;
 }
 
+// Checks a two-helper placement. P and the hot bank must be the one-helper placement for the hot
+// budget, which check() has just compared with the independent model at the same inputs; every
+// record that placement leaves in T must move to the cold bank, and every per-tier figure and
+// mask is recomputed here from the tiers. Returns the cold bank's bytes.
+std::size_t check_pair(std::span<const MoeExpertCodec> codecs,
+                       std::span<const std::uint64_t> counts, std::array<std::int32_t, 2> fixed,
+                       std::size_t hot_budget, std::size_t cold_budget,
+                       std::size_t flex = kUnboundedFlex) {
+    check(codecs, counts, fixed, hot_budget, false, flex);
+    const auto single = plan_expert_helper(codecs, counts, fixed, hot_budget + kSampleReserveBytes,
+                                           kSampleReserveBytes, flex);
+    const auto pair   = plan_expert_helper_pair(
+        codecs, counts, fixed, {hot_budget + kSampleReserveBytes, kSampleReserveBytes},
+        {cold_budget + kSampleReserveBytes + 255, kSampleReserveBytes}, flex);
+    require(pair.cold.has_value());
+    const ExpertColdBank& bank = pair.cold.value();
+    require(bank.budget_bytes == cold_budget / 256 * 256);
+    require(pair.bank_order == single.bank_order && pair.budget_bytes == single.budget_bytes);
+    std::array<std::int32_t, 2> cold_counts{}, remaining{};
+    std::array<std::size_t, 2> cold_bytes{};
+    std::array<std::size_t, 48> layer_bytes{};
+    std::array<std::array<std::int32_t, 2>, 48> layer_counts{};
+    std::uint64_t cold_routes = 0;
+    std::int32_t mirrors      = 0;
+    const auto bit            = [](const std::vector<std::uint32_t>& mask, std::size_t i) {
+        return ((mask[i / 32] >> (i % 32)) & 1U) != 0;
+    };
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        const auto before = single.tier(i);
+        const auto after  = pair.tier(i);
+        const auto tag    = static_cast<std::size_t>(codecs[i]);
+        const bool f3     = codecs[i] == MoeExpertCodec::F3G32;
+        require(after ==
+                (before == ExpertPlacementTier::Tail ? ExpertPlacementTier::ColdHelper : before));
+        require(bit(pair.primary_mask, i) == bit(single.primary_mask, i) &&
+                pair.primary_slot[i] == single.primary_slot[i]);
+        require(bit(pair.local_eligibility, i) == (after == ExpertPlacementTier::Primary));
+        require(!bit(pair.admission_mask, i));
+        require(bit(pair.mirror_mask, i) == (f3 && after != ExpertPlacementTier::Primary));
+        require(bit(bank.mask, i) == (after == ExpertPlacementTier::ColdHelper));
+        mirrors += bit(pair.mirror_mask, i) ? 1 : 0;
+        if (after == ExpertPlacementTier::ColdHelper) {
+            const auto bytes = static_cast<std::size_t>(f3 ? 1996800 : 2764800);
+            ++cold_counts[tag];
+            cold_bytes[tag] += bytes;
+            layer_bytes[i / 512] += bytes;
+            ++layer_counts[i / 512][tag];
+            cold_routes += counts[i];
+        } else if (after == ExpertPlacementTier::Primary) {
+            ++remaining[tag];
+        }
+    }
+    require(bank.counts == cold_counts && bank.bytes == cold_bytes &&
+            bank.layer_bytes == layer_bytes && bank.layer_counts == layer_counts &&
+            bank.routes == cold_routes);
+    require(pair.remaining_counts == remaining && pair.mirror_count == mirrors &&
+            pair.admission_count == 0 && pair.full_coverage);
+    require(pair.tail_counts == std::array<std::int32_t, 2>{} &&
+            pair.tail_bytes == std::array<std::size_t, 2>{} && pair.tail_routes == 0);
+    require(pair.helper_counts == single.helper_counts &&
+            pair.helper_bytes == single.helper_bytes && pair.layer_bytes == single.layer_bytes &&
+            pair.helper_routes == single.helper_routes &&
+            pair.primary_routes == single.primary_routes);
+    require(pair.primary_routes + pair.helper_routes + bank.routes == pair.total_routes);
+    pair.validate(codecs);
+    {
+        auto bad = pair;
+        bad.cold.value().mask.assign(bank.mask.size(), 0); // the cold records lose their bank
+        bool rejected = false;
+        try {
+            bad.validate(codecs);
+        } catch (const std::logic_error&) { rejected = true; }
+        require(rejected);
+    }
+    const std::size_t bytes = cold_bytes[0] + cold_bytes[1];
+    std::printf("pair hot=%d/%d cold=%d/%d cold-bytes=%zu exact=ok\n", pair.helper_counts[0],
+                pair.helper_counts[1], cold_counts[0], cold_counts[1], bytes);
+    return bytes;
+}
+
 // Independent restatement of the documented slot split: 11% of the budget to NVFP4 slots, F3 slots
 // take the rest, NVFP4 slots grow into what F3 cannot use; no pool exceeds its codec count.
 std::array<std::int32_t, 2> fixed_slots(std::uint64_t budget) {
@@ -265,6 +347,52 @@ int main() {
             // A bank below the NVFP4 complement would leave most F3 records in T: ratio order.
             require(check(codecs, kExpertHelperCalibCounts, fixed, std::size_t{2} << 30, false,
                           5376) == ExpertBankOrder::Ratio);
+        }
+        // Two helpers. 1M-token KV with 8 lanes: P near 12 GB, the hot bank at the R9700 bound,
+        // the cold bank holds the rest (today's T and more). Maximum KV: a small P. The
+        // two-instance test mode: 14 GB banks at the 64K shape.
+        constexpr std::size_t kRealBank = std::size_t{33'250'000'000} / 256 * 256;
+        {
+            const auto cold = check_pair(codecs, kExpertHelperCalibCounts,
+                                         fixed_slots(12'000'000'000), kRealBank, kRealBank, 5376);
+            require(cold > 0 && cold < kRealBank);
+            require(check_pair(codecs, kExpertHelperCalibCounts, fixed_slots(2'000'000'000),
+                               kRealBank, kRealBank, 5376) > cold);
+            require(check_pair(codecs, kExpertHelperCalibCounts, fixed_slots(24'200'000'000),
+                               14'000'000'000, 14'000'000'000) > 0);
+        }
+        {
+            // Small KV: the complement of P fits the hot bank, so the cold helper would get no
+            // record. The refusal names the P bound at which it would.
+            const auto fixed = fixed_slots(24'200'000'000);
+            const auto single =
+                plan_expert_helper(codecs, kExpertHelperCalibCounts, fixed,
+                                   kRealBank + kSampleReserveBytes, kSampleReserveBytes, 5376);
+            require(single.full_coverage);
+            bool refused = false;
+            try {
+                (void)plan_expert_helper_pair(
+                    codecs, kExpertHelperCalibCounts, fixed,
+                    {kRealBank + kSampleReserveBytes, kSampleReserveBytes},
+                    {kRealBank + kSampleReserveBytes, kSampleReserveBytes}, 5376);
+            } catch (const ExpertColdBankEmpty& error) {
+                const std::size_t all = 1583 * std::size_t{2764800} + 22993 * std::size_t{1996800};
+                refused = error.primary_bound_bytes() == all - single.budget_bytes &&
+                          std::string(error.what()).find("--kv-capacity") != std::string::npos;
+            }
+            require(refused);
+            // A cold bank too small for the leftover is a different error.
+            bool overflow = false;
+            try {
+                (void)plan_expert_helper_pair(
+                    codecs, kExpertHelperCalibCounts, fixed,
+                    {std::size_t{14'000'000'000} + kSampleReserveBytes, kSampleReserveBytes},
+                    {std::size_t{1'000'000'000} + kSampleReserveBytes, kSampleReserveBytes},
+                    kUnboundedFlex);
+            } catch (const ExpertColdBankEmpty&) {
+                throw std::runtime_error("an overflowing cold bank was reported as empty");
+            } catch (const std::invalid_argument&) { overflow = true; }
+            require(overflow);
         }
         std::vector<std::uint64_t> zeros(codecs.size(), 0);
         // H budget edge: exactly every record fits; 256 bytes less leaves a nonempty T.

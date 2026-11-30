@@ -37,7 +37,7 @@ struct MoePartitionMirrors {
  * mirrors and side[0] == MoeMirrorSide::Primary, S united with {e : expert_ptr[e] !=
  * host_ptr[e]}, the experts resident in an RTX 5090 slot: a resident helper-owned expert is a
  * mirror of the helper's record (MoeMirrorState), so its routes run locally. With any other side
- * word (MoeMirrorSide::Helper0) L = S: the mirrored routes run on the helper, which holds every
+ * word (MoeMirrorSide::Owner) L = S: the mirrored routes run on the helper, which holds every
  * master copy, and the Op reads neither the activity nor the table columns. While
  * activity[kMoeMirrorSlots] is 0 no slot holds a mirror, so L = S and the Op reads neither table
  * column: the static split for two extra word reads, so a cache that holds no mirror pays nothing

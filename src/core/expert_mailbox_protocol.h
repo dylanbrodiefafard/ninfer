@@ -67,7 +67,18 @@ enum class ExpertDecodeStatus : std::uint32_t { Work = 1, Skip = 2, Failed = 3 }
 // F columns on the primary ring and a second of T - F columns on the split ring, the same layer's
 // slot in each.
 enum class ExpertDecodeRing : std::uint32_t { Primary = 0, Split = 1 };
-enum class ExpertWireError : std::uint32_t { None, Cancelled, Deadline, Protocol, Helper, Runtime };
+// OtherHelper is host-only: the host aborted this mailbox's round because the round of another
+// helper's mailbox, begun with it for the same 5090 round, failed (ExpertMailbox::abort); no
+// device writes it.
+enum class ExpertWireError : std::uint32_t {
+    None,
+    Cancelled,
+    Deadline,
+    Protocol,
+    Helper,
+    Runtime,
+    OtherHelper
+};
 enum class ExpertWireSide : std::uint32_t { Cuda = 1, Hip = 2, Host = 3 };
 
 // Every error but cancellation poisons the round and the mailbox.

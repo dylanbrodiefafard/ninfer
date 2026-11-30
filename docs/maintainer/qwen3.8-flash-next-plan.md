@@ -803,7 +803,8 @@ Complete A/B tables, qualification and limitations: `out/sol/picker-table-report
 ### Helper-placement table (2026-11-20)
 
 With the R9700 expert helper the Program uses its own per-batch rows
-(`SpeculativePlacement::ExpertHelper` in `speculative_policy.h`): the helper keeps most expert
+(`SpeculativePlacement::ExpertHelper` in `speculative_policy.h`, whose rows use the shared table
+shape and step-down of `src/runtime/speculation/batch_policy.h`): the helper keeps most expert
 records in VRAM, so a wider verification round costs far less relative to K0 than on the primary
 alone, where it reads more of the routed tail from host memory. Each placement's rows carry
 their own conditional acceptance and root cost, so request-local step-down and the first-hop K0

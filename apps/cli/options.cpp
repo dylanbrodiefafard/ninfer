@@ -158,7 +158,8 @@ std::string usage_text(const char* argv0) {
            "       [--qsa-select-budget 512|1024|2048]\n"
            "       [--expert-prefill-activation a8|a16]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
-           "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]\n"
+           "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]...\n"
+           "       [--expert-helper-roles auto|ordered]\n"
            "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
            "       [--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N]\n"
            "       [--expert-residency-x4-rate N] [--expert-residency-gate on|off]\n"
@@ -190,7 +191,11 @@ std::string usage_text(const char* argv0) {
            "only; top-p, top-k, min-p, and penalties are ignored.\n"
            "--no-p-less-sampling opts into the registered production sampler.\n"
            "--expert-helper-pci selects one gfx1201 expert helper for Flash-Next decode and\n"
-           "prefill. Requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON; experimental.\n"
+           "prefill. Requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON; experimental. A second distinct\n"
+           "address is accepted: startup resolves the hot and cold roles (--expert-helper-roles\n"
+           "auto, the default, ranks the PCIe paths; ordered makes the first address hot) and "
+           "then\n"
+           "refuses, because two-helper execution is not implemented.\n"
            "--expert-residency adaptive (with --expert-helper-pci) moves expert records between\n"
            "the 5090, the helper and host RAM while serving; static (default) keeps the startup\n"
            "placement. The --expert-residency-* parameters tune adaptive movement.\n"
@@ -313,7 +318,9 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--context-checkpoints") {
             options.context_checkpoint_marks = parse_context_checkpoint_marks_flag(value(arg));
         } else if (arg == "--expert-helper-pci") {
-            options.expert_helper_pci = normalize_helper_pci(value(arg));
+            append_helper_pci(options.expert_helper_pcis, value(arg));
+        } else if (arg == "--expert-helper-roles") {
+            options.expert_helper_roles = parse_expert_helper_roles_flag(value(arg));
         } else if (is_expert_residency_flag(arg)) {
             parse_expert_residency_flag(options.expert_residency, arg, value(arg));
         } else if (arg == "--speculation-log") {

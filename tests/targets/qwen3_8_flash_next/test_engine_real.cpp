@@ -25,7 +25,8 @@
 #include "core/expert_helper_pci.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "core/hip_device.h"
-#    include "runtime/expert_helper.h"
+#    include "runtime/expert_offload_names.h"
+#    include "runtime/expert_offload/expert_helper.h"
 #endif
 #include "load/binder.h"
 #include "runtime/program.h"
@@ -160,10 +161,10 @@ ninfer::RequestOptions greedy(std::uint32_t outputs) {
 ninfer::EngineOptions engine_options(const Inputs& inputs, std::uint32_t lanes,
                                      std::uint32_t context, std::uint32_t kv_tokens) {
     ninfer::EngineOptions options;
-    options.artifact_path         = inputs.artifact;
-    options.ngram_table_path      = inputs.ngram_table;
-    options.speculative           = inputs.speculative;
-    options.expert_helper_pci     = inputs.expert_helper_pci;
+    options.artifact_path    = inputs.artifact;
+    options.ngram_table_path = inputs.ngram_table;
+    options.speculative      = inputs.speculative;
+    if (inputs.expert_helper_pci) { options.expert_helper_pcis = {*inputs.expert_helper_pci}; }
     options.expert_residency.mode = inputs.expert_residency;
     if (inputs.expert_residency == ninfer::ExpertResidency::Adaptive) {
         // §17.6 test 10: parameters that move records within a suite's traffic.
@@ -257,11 +258,11 @@ void flex_refill_parity(const Inputs& inputs) {
     options.context_tokens     = 32768;
     options.kv_capacity_tokens = (40 + 2 * 244) * 64;
     options.lanes              = 2;
-    options.expert_helper_pci  = inputs.expert_helper_pci;
+    if (inputs.expert_helper_pci) { options.expert_helper_pcis = {*inputs.expert_helper_pci}; }
     apply_residency(options, inputs);
     // With a helper, leave a real admitted tail even at this small KV capacity. After reclaim only
     // one extent returns, so the fixture still produces tail misses with weighted mirrors.
-    if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
+    if (!options.expert_helper_pcis.empty()) { options.expert_cache_bytes = std::size_t{5} << 30; }
     // Both runs share one Program and so one placement: a helper sizes its bank from the R9700's
     // free memory, which falls from one helper Program to the next in a process. Each run
     // reclaims every extent before its prefill, so its flex slots start empty. The refill run goes
@@ -340,7 +341,7 @@ void flex_refill_parity(const Inputs& inputs) {
                 miss_gate_exercised = true;
             }
             generated.push_back(next[0]);
-            if (!options.expert_helper_pci) {
+            if (options.expert_helper_pcis.empty()) {
                 const auto tensor = program.state().tail_logits(lane);
                 const auto offset = distributions.size();
                 distributions.resize(offset + fn::kTokenDomain);
@@ -357,7 +358,7 @@ void flex_refill_parity(const Inputs& inputs) {
         return std::pair{generated, distributions};
     };
     const auto refilled = execute(true);
-    if (options.expert_helper_pci) {
+    if (!options.expert_helper_pcis.empty()) {
         // Refill can change the mirror split even with a single extent. The miss-gate checks
         // above are exact; comparing logits across different splits would not be.
         std::cout << "helper flex refill: extent return and demand-miss gate checked\n";
@@ -1968,7 +1969,7 @@ void helper_residency_fault(const Inputs& inputs, std::string_view pci,
         options.context_tokens               = 32768;
         options.kv_capacity_tokens           = 4 * 32768;
         options.lanes                        = 8;
-        options.expert_helper_pci            = ninfer::normalize_helper_pci(pci);
+        options.expert_helper_pcis           = {ninfer::normalize_helper_pci(pci)};
         options.expert_cache_bytes           = std::size_t{5} << 30;
         options.expert_residency             = fn::ExpertResidencyMode::Adaptive;
         options.expert_movement.epoch_rounds = 1 << 30; // only the requested exchange runs
@@ -2049,7 +2050,7 @@ void helper_residency_schedule(const Inputs& inputs, std::string_view pci) {
     // needs the lent extents back once the long lane holds its reserve.
     options.kv_capacity_tokens       = (kScheduleLanes - 1) * 4096 + 2 * kContext;
     options.lanes                    = kScheduleLanes + 1;
-    options.expert_helper_pci        = ninfer::normalize_helper_pci(pci);
+    options.expert_helper_pcis       = {ninfer::normalize_helper_pci(pci)};
     options.expert_cache_bytes       = std::size_t{5} << 30;
     options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
     options.speculative.draft_tokens = 3;
@@ -2196,7 +2197,7 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
     // primary cache the bank takes all the R9700 memory the reserve leaves, and the two-lane
     // reserve is too small for the HIP runtime beside a full bank.
     options.lanes                    = 8;
-    options.expert_helper_pci        = ninfer::normalize_helper_pci(pci);
+    options.expert_helper_pcis       = {ninfer::normalize_helper_pci(pci)};
     options.expert_cache_bytes       = std::size_t{5} << 30;
     options.expert_residency         = fn::ExpertResidencyMode::Adaptive;
     fn::ExpertMovementParams& params = options.expert_movement;
@@ -2433,6 +2434,60 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
               << " boundary bank reads, " << final_sweep << " records swept\n";
 }
 
+// The round shape of a two-instance startup: Narrow serves one 64K-token lane without
+// speculation; Wide serves six 4K-token lanes with DFlash K7, so its widest round has 48 columns
+// and both instances' requests take the request-DMA route with its writer guard and seal, which
+// the hot seal case holds on the hot instance.
+enum class TwoInstanceShape : std::uint8_t { Narrow, Wide };
+
+// Two helper instances on the one R9700 (ExpertHelperInstances::SharedDeviceTest), Narrow at a
+// 64K-token KV pool, with the residency `inputs` selects: the complement of P splits into a 14 GB
+// hot bank and a nonempty cold bank. Construction must place both banks, upload and verify both,
+// pass the set's two-instance qualification (with adaptive residency the readbacks; the round cases
+// of qualify_two_instance_rounds, ending with `end`, the hot seal only in the Wide shape) and then
+// refuse with the set's line, since two-helper execution is not implemented. Any other failure (a
+// reserve or free-VRAM growth error from the instances' shared device, an empty cold bank, an
+// overflow, a failed case) fails the test.
+void helper_two_instance_startup(const Inputs& inputs, std::string_view pci,
+                                 fn::ExpertHelperTwoInstanceEnd end, TwoInstanceShape shape) {
+    constexpr std::int32_t kContext = 65536;
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(inputs.artifact);
+    const fn::LoadedModel model(reader, device);
+    fn::ProgramOptions options;
+    options.ngram_table                    = inputs.ngram_table;
+    options.context_tokens                 = kContext;
+    options.lanes                          = 1;
+    options.kv_capacity_tokens             = kContext;
+    options.expert_helper_pcis             = {ninfer::normalize_helper_pci(pci)};
+    options.expert_helper_instances        = fn::ExpertHelperInstances::SharedDeviceTest;
+    options.expert_helper_two_instance_end = end;
+    if (shape == TwoInstanceShape::Wide) {
+        require(model.view().dflash.has_value(), "the wide shape needs the DFlash companion");
+        // The drafter and six lanes take 5090 memory from P, which grows the complement both
+        // banks must hold; the smaller KV pool returns part of it.
+        options.lanes                    = 6;
+        options.context_tokens           = 4096;
+        options.kv_capacity_tokens       = std::int64_t{options.lanes} * options.context_tokens;
+        options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+        options.speculative.draft_tokens = fn::kDflashMaxK;
+    }
+    apply_residency(options, inputs);
+    bool refused = false;
+    try {
+        const fn::Program program(model, options, device);
+    } catch (const std::invalid_argument& error) {
+        const std::string message = error.what();
+        refused = message.find("two-instance test") != std::string::npos &&
+                  message.find("two-helper execution is not implemented") != std::string::npos;
+        if (!refused) { throw; }
+    }
+    require(refused, "a two-instance Program started");
+    std::cout << "helper two-instance startup: both banks placed and uploaded at "
+              << *options.kv_capacity_tokens << " KV tokens and " << options.lanes
+              << " lanes, qualified, then refused\n";
+}
+
 // A real startup and controlled refill: every warm mirror equals its bank record; then seed one
 // live frequency after KV has evicted every warm mirror, so copy timing cannot change the
 // identity of the selected bank record, and check the refilled bytes against the bank. Finally
@@ -2451,7 +2506,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     options.context_tokens     = kContext;
     options.lanes              = kReclaimLanes;
     options.kv_capacity_tokens = kCapacity;
-    options.expert_helper_pci  = ninfer::normalize_helper_pci(pci);
+    options.expert_helper_pcis = {ninfer::normalize_helper_pci(pci)};
     fn::Program program(model, options, device);
     auto& cache     = program.experts();
     const auto warm = program.verify_helper_mirrors();
@@ -2519,7 +2574,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
     auto* count            = static_cast<std::int32_t*>(cache.cache().frequency.counts.data) + code;
     const std::int32_t hot = fn::kMirrorAdmitCount;
     CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
-    cache.note_decode_round(kReclaimLanes);
+    cache.note_decode_round(fn::flex_tail_weight(kReclaimLanes));
     require(program.service_expert_refill(true).has_value(), "live count must start a refill");
     require(gate_and_slots(1, 1) && read_entry(expert) == 1,
             "reservation must count exactly but remain unpublished");
@@ -2539,7 +2594,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
         require(read_entry(expert) == 1 && activity()[ninfer::ops::kMoeMirrorSlots] == 0,
                 "a forced-join case must start without a resident mirror");
         CUDA_CHECK(cudaMemcpy(count, &hot, sizeof(hot), cudaMemcpyHostToDevice));
-        cache.note_decode_round(kReclaimLanes);
+        cache.note_decode_round(fn::flex_tail_weight(kReclaimLanes));
         require(program.service_expert_refill(true).has_value(), "the reservation must start");
         if (start_helper_leg) {
             device.synchronize_all();
@@ -2736,6 +2791,42 @@ int main(int argc, char** argv) {
             helper_residency(inputs, pci, mode == "--helper-residency");
             return 0;
         }
+        // --helper-two-instance-startup [cold-launch|cold-deadline|cross-abort] [wide]: the case
+        // that ends the round qualification (cold-launch by default) and the round shape.
+        if (argc >= 2 && std::string_view(argv[1]) == "--helper-two-instance-startup") {
+            auto end   = fn::ExpertHelperTwoInstanceEnd::ColdLaunch;
+            auto shape = TwoInstanceShape::Narrow;
+            int arg    = 2;
+            if (arg < argc) {
+                const std::string_view name = argv[arg];
+                if (name == "cold-deadline") {
+                    end = fn::ExpertHelperTwoInstanceEnd::ColdDeadline;
+                    ++arg;
+                } else if (name == "cross-abort") {
+                    end = fn::ExpertHelperTwoInstanceEnd::CrossAbort;
+                    ++arg;
+                } else if (name == "cold-launch") {
+                    ++arg;
+                }
+            }
+            if (arg < argc && std::string_view(argv[arg]) == "wide") {
+                shape = TwoInstanceShape::Wide;
+                ++arg;
+            }
+            if (arg != argc) {
+                std::cerr << "usage: " << argv[0]
+                          << " [--with-helper [--adaptive]] --helper-two-instance-startup "
+                             "[cold-launch|cold-deadline|cross-abort] [wide]\n";
+                return 2;
+            }
+            const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
+            if (pci == nullptr || *pci == '\0') {
+                std::cout << "skip: set NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI\n";
+                return 77;
+            }
+            helper_two_instance_startup(inputs, pci, end, shape);
+            return 0;
+        }
         if (mode == "--helper-mirrors") {
             const char* pci = std::getenv("NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI");
             if (pci == nullptr || *pci == '\0') {
@@ -2818,7 +2909,9 @@ int main(int argc, char** argv) {
         } else {
             std::cerr
                 << "usage: " << argv[0]
-                << " [--with-helper] [--helper-smoke|--helper-mirrors|--program-parity|"
+                << " [--with-helper] "
+                   "[--helper-smoke|--helper-mirrors|--helper-two-instance-startup|"
+                   "--program-parity|"
                    "--reuse-parity|--verify-parity|--gdn-deferral|--gdn-deferral-engine|"
                    "--dflash-program|--dflash-engine|--dflash-masks|--dflash-mask-program|"
                    "--retained|--dflash-retained|--ram-tiers|--disk-tiers|"

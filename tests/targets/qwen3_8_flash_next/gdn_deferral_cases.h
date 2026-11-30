@@ -26,9 +26,9 @@ fn::ProgramOptions gdn_deferral_options(const Inputs& inputs, std::size_t reques
     options.speculative.backend        = ninfer::SpeculativeBackend::DFlash;
     options.speculative.draft_tokens   = 3;
     options.speculative.adaptive_draft = true;
-    options.expert_helper_pci          = inputs.expert_helper_pci;
+    if (inputs.expert_helper_pci) { options.expert_helper_pcis = {*inputs.expert_helper_pci}; }
     apply_residency(options, inputs);
-    if (options.expert_helper_pci) { options.expert_cache_bytes = std::size_t{5} << 30; }
+    if (!options.expert_helper_pcis.empty()) { options.expert_cache_bytes = std::size_t{5} << 30; }
     return options;
 }
 

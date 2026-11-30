@@ -11,7 +11,9 @@
 #include "core/device.h"
 #include "pinned_pools.h"
 #include "ninfer/ops/moe_expert_cache.h"
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/flex_value.h"
+#include "runtime/expert_offload/expert_residency.h"
 
 #include <cuda_runtime.h>
 
@@ -120,8 +122,9 @@ void test_tiers(const fn::ExpertHostStore& store, std::span<const ops::MoeExpert
     const auto f3_base = reinterpret_cast<std::uint64_t>(pools[1].p);
     const auto nv_base = reinterpret_cast<std::uint64_t>(pools[0].p);
     const auto warm    = fn::plan_warm_flex(admit, {}, tier_counts, flex, 8);
-    fn::ExpertResidency tiered(store, fixed, flex_addresses, tier_counts, stream,
-                               {primary_slots, admit, &pools, {}, warm});
+    fn::ExpertResidency tiered(
+        store, fixed, flex_addresses, tier_counts, stream,
+        {primary_slots, admit, &pools, {}, warm, nullptr, fn::flex_tail_weight(1)});
     auto tier_cache  = tiered.cache();
     const auto index = download<std::int32_t>(tier_cache.slot_index.data, 512);
     const auto table = download<std::uint64_t>(tiered.expert_table().data, 512);
@@ -274,7 +277,9 @@ void test_full_coverage(const fn::ExpertHostStore& store,
     auto pools = fn::filled_pinned_pools(fixed, codecs, primary_slots, [&](std::size_t entry) {
         return store.record(0, static_cast<std::int32_t>(entry));
     });
-    fn::ExpertResidency full(store, fixed, {}, {}, stream, {primary_slots, admit, &pools});
+    fn::ExpertResidency full(
+        store, fixed, {}, {}, stream,
+        {primary_slots, admit, &pools, {}, {}, nullptr, fn::flex_tail_weight(1)});
     const ops::MoeExpertCache cache = full.cache();
     expect(full.flex_slots() == 0 && cache.pools[0].owner.data == nullptr &&
                cache.pools[1].owner.data == nullptr,
@@ -448,7 +453,8 @@ void test_store_and_residency() {
         flex_addresses.push_back(reinterpret_cast<std::uint64_t>(flex_memory.p) +
                                  (kFlex - j) * kF3Bytes);
     }
-    fn::ExpertResidency residency(store, plan, flex_addresses, counts, context.stream);
+    fn::ExpertResidency residency(store, plan, flex_addresses, counts, context.stream,
+                                  {.warm_primary_weight = fn::flex_tail_weight(1)});
     expect(residency.flex_slots() == static_cast<std::int32_t>(kFlex), "flex slot count");
     const std::array<std::size_t, 2> total_slots{6, 9 + kFlex};
 

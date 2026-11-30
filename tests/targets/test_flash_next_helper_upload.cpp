@@ -1,5 +1,5 @@
-#include "runtime/expert_helper_upload.h"
-#include "runtime/expert_helper_placement.h"
+#include "runtime/expert_offload/expert_helper_upload.h"
+#include "runtime/expert_offload/expert_helper_placement.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +12,7 @@
 #include <vector>
 
 using namespace ninfer;
-using namespace ninfer::targets::qwen3_8_flash_next;
+using namespace ninfer::runtime::expert_offload;
 
 int main() {
     try {
@@ -24,8 +24,8 @@ int main() {
             std::size_t destination_offset;
         };
 
-        // The records lie in one page-aligned host region, as the loader's read slots do; the
-        // uploader registers it with HIP and DMAs straight from it.
+        // The records lie in one page-aligned host region, as the loader's read slots do; it is
+        // registered with HIP once for every uploader below, which DMA straight from it.
         constexpr std::size_t kRecords = 7;
         constexpr std::size_t kRegion =
             kRecords * static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes);
@@ -33,6 +33,7 @@ int main() {
             static_cast<std::byte*>(std::aligned_alloc(4096, kRegion)), &std::free);
         if (!region) { throw std::bad_alloc(); }
         const std::span<std::byte> source_region(region.get(), kRegion);
+        const HipHostRegistration registration(source_region.data(), source_region.size());
         std::vector<Upload> uploads;
         std::size_t bytes  = 0;
         std::size_t staged = 0;

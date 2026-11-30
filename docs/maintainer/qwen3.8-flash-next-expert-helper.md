@@ -2,7 +2,10 @@
 
 Design and qualification notes for the optional Flash-Next expert helper. See the
 [target plan](qwen3.8-flash-next-plan.md) for the implementation status and §11 for the current
-placement, load and mirror contracts.
+placement, load and mirror contracts. The helper set, its rounds, residency, slot directories,
+movement and round timing live in the target-neutral `src/runtime/expert_offload`; Flash-Next
+supplies its model view and compiled routing counts, its warm flex ranking and the per-round
+refill weight (`flex_value.h`), and its KV-extent lending (`kv_extents.h`).
 
 ## 1. Selected design and evidence
 
@@ -80,15 +83,95 @@ mailboxes/profile tensors/scratch, change slot planning, or insert partition/pub
 The existing CUDA arithmetic and launch sequence remain intact.
 
 Public startup flag: **`--expert-helper-pci 0000:13:00.0`**; owning Engine value
-`std::optional<std::string> expert_helper_pci`. Parse a full PCI domain:bus:device.function,
-normalize once, and reject malformed/empty values. The flag remains recognized in OFF builds
-only to report "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON";
-that is validation, not an execution stub. `src/targets/registry.cpp::reject_flash_next_options`
-rejects it on the 27B identity. Flash-Next `Package::validate_options` validates configuration;
-core resolves the address and checks gfx1201, mapped-host/system-atomic support and available
-memory. Missing device, unsupported device, failed registration or failed startup exchange
-causes a contextual startup error, never silent CUDA-only fallback. No request-level toggle,
-helper ordinal selection, automatic device discovery policy or HTTP JSON field.
+`std::vector<std::string> expert_helper_pcis`. Parse a full PCI domain:bus:device.function,
+normalize once, and reject malformed/empty values. The flag may be repeated once with a distinct
+address (a duplicate or a third address is rejected); the Engine requires normalized, distinct
+addresses. With two addresses, `--expert-helper-roles auto|ordered`
+(`std::optional<ExpertHelperRoles> EngineOptions::expert_helper_roles`, `auto` when unset; any value
+is rejected with fewer than two addresses) selects the hot helper, the one that would hold the
+hottest records: for each address, sysfs is walked from the GPU function up to its root port, and
+the path capacity is the minimum over those devices of `max_link_speed` × `current_link_width`
+(`current_link_speed` downtrains at idle and is not read; each physical link is reported by both of
+its ends, both on the path). `auto` makes the larger capacity hot and the first address hot on a
+tie; `ordered` makes the first address hot and fails startup when its capacity is below the
+second's. Paths that share a device below the host bridge report `shared-uplink=yes`. A missing or
+unparsable link file fails startup with the file named (`targets/expert_helper_roles.h`). The rule
+reads sysfs only and runs in host admission (`targets::validate_expert_helper_option`: product
+preflight and `Package::validate_options`), before the model load or any device state; with one
+address it never runs. The Engine hands the resolved assignment to Program through
+`ProgramOptions::expert_helper_roles`. Program owns its helpers through `ExpertHelperSet`
+(`src/runtime/expert_offload/expert_helper_set.h`): it constructs them one after the other, hot first, each with its
+role, and around every construction and placement step of one helper samples the other helper's free
+VRAM. On a shared device (the test mode below) each drop is the stepping instance's allocation and
+is charged to the other as foreign use, which its measured use and bank budget exclude; on distinct
+devices a drop can only be page tables of host memory the step registered (a mailbox, mirror staging
+or a shared range), which every device maps, so it stays the other helper's own use and its
+placement check charges it to its reserve. The set plans the placement: one helper exactly as before
+(its measured budget and the RAM pool's registration fixed point), two with
+`plan_expert_helper_pair`, which keeps P and the hot bank exactly as `plan_expert_helper` plans them
+for the hot budget, moves every record that would remain in T to the cold helper's bank (T empty),
+and refuses with `ExpertColdBankEmpty`, naming the P bound, when the complement of P fits the hot
+bank. Each helper's `place()` allocates the bank of its role, and the record pass sends each record
+to P, the hot bank, the cold bank or a warm mirror. Host ranges that more than one helper maps
+belong to the set: ROCm registrations are process-wide and a second registration of a range fails,
+so `HipSharedHostRegistration` (`core/hip_device.h`) registers each range once, resolves its alias
+under every helper device and unregisters it once, and each helper checks its alias with a startup
+nonce (`qualify_expert_host_alias`: DMA in, a kernel checksum through the alias, DMA back, the
+range's bytes restored). The shared ranges are the record pass's read slots, registered in `place()`
+before the helpers' placement measurement and ended after every upload joined, and with adaptive
+residency every RAM-pool chunk, registered after the record pass by
+`ExpertHelperSet::register_ram_pool`, which charges each device's measured cost to its helper's
+registration reserve (once on a shared device). Mailboxes and mirror staging stay registered per
+helper. The read slots are a local of the Program constructor whose guard ends their registration
+after the uploads joined; the RAM pool (`ExpertRecords`) is declared in Program before the set, and
+the set before `ExpertMovementCudaHip`, which drains every helper's x4 copies; the set joins every
+helper before destroying any, then ends its registrations. A failed drain or join retains every
+helper, every set registration and the RAM pool's memory until process exit. With two helpers the
+startup also logs the 5090's PCIe path and its current link speed sampled while P streams
+(`expert-helper primary-link`). Two-helper execution is not implemented: after both banks are
+uploaded and verified, Program construction fails with the set's line. A qualification-only Program
+option (`ExpertHelperInstances::SharedDeviceTest`, the Flash-Next real test's
+`--helper-two-instance-startup [cold-launch|cold-deadline|cross-abort] [wide]`) runs two instances
+on the one device of a single address, each planned with a fixed 14 GB bank budget. With adaptive
+residency it also reads a mirror record back on the cold instance beside an abandoned hot readback
+that a copy-stream hold keeps in flight, before the refusal. In either residency it runs the round
+coordination below over both instances, the 5090's side played by SKIP decode requests and
+one-token prefill requests whose routes are all inactive, with qualification holds on one instance
+(`ExpertHelper::inject_round_hold`: a held import or a held prefill response;
+`expert_mailbox_cuda_publish_held`: a 5090 writer stalled after claiming its guard): a clean round,
+a cancelled one, injected cold start and hot launch failures (`ExpertHelperSet::inject_round_fault`),
+a held cold import, a held cold prefill response that follows the hot helper's next request, a
+cancellation while the cold imports wait, and, in the `wide` shape (six lanes with DFlash K7, so
+48-column rounds take the request-DMA route), a hot seal mid-copy that must wait for the held
+writer. Each startup then ends with one poisoning case (`ExpertHelperTwoInstanceEnd`): an injected
+cold launch failure, a cold-only layer deadline, or an injected hot join fault whose cross-abort ends
+the cold waits before their deadline.
+
+Rounds belong to the set, which Forward calls for every round. Each helper's mailbox keeps its own
+sequence space and watchdog, which disarms once that helper's response words are all published or
+at its own join, so neither helper's completion ends the other's deadline; only the set acts
+across helpers. `begin_round` starts every helper's mailbox round in role order
+(`ExpertHelper::start_round`: sequence, shape, watchdog) and launches the hot helper's HIP graph,
+all before CUDA graph A; `launch_cold_round` launches the cold helper's graph after graph A, whose
+pre-layer work precedes the first request, so that launch leaves the host's critical path (a no-op
+with one helper). A start that throws after another succeeded, or a failed hot launch, cancels and
+drains every started round before graph A, and the round fails. A failed cold launch aborts the
+cold round at once through the mailbox's host abort (`ExpertMailbox::abort`, Host `Runtime`),
+which writes the abort and cancellation lines, so graph A's cold acquires drain instead of waiting
+out their 5 s layer deadline, and the cold helper is poisoned. `finish_round` joins the helpers in
+role order, each its HIP streams and then the CUDA stream; when one join fails, every helper not
+yet joined has its round aborted (Host `OtherHelper`) before its join if that failure was fatal,
+or cancelled if it was benign. `cancel_and_drain`, the exception and teardown path, cancels every
+round, then drains them in the same order with the same rule. A poisoned helper fails every later
+Forward entry with an error naming its role and address; there is no fallback. The flag
+remains recognized in OFF builds only to report "expert helper requires a build with
+NINFER_ENABLE_HIP_EXPERT_HELPER=ON"; that is validation, not an execution stub.
+`src/targets/registry.cpp::reject_flash_next_options` rejects it on the 27B identity. Flash-Next
+`Package::validate_options` validates configuration; core resolves the address and checks gfx1201,
+mapped-host/system-atomic support and available memory. Missing device, unsupported device, failed
+registration or failed startup exchange causes a contextual startup error, never silent CUDA-only
+fallback. No request-level toggle, helper ordinal selection, automatic device discovery policy or
+HTTP JSON field.
 
 ## 3. Static placement: protect the primary hot core, cover its complement
 
@@ -352,7 +435,8 @@ scales, and the round's routed-id panel (`ExpertHelper::cuda_device_bytes`). Non
 host exchange allocation. Initialize backing storage once so
 fixed-capacity DMA never reads uninitialized padding. Do not register any `ExpertHostStore` chunk with HIP.
 
-For every round, target `ExpertHelper::begin_round(rows, width, split)` launches the
+For every round, `ExpertHelper::start_round(rows, width, split)` begins the helper's mailbox round
+and `ExpertHelper::launch_round` (both called by `ExpertHelperSet::begin_round`) launches the
 pre-instantiated HIP graph of the round's shape (T, and for a pipelined round the first half's
 columns), serialized on one helper stream with reusable VRAM scratch: per layer L and packet (one
 packet per layer, or two for a pipelined round, §12), one import kernel
@@ -1056,17 +1140,18 @@ NVFP4 records of H cannot be mirrored (flex slots are F3-only).
   It writes that set (`ExpertRoundPanels::routed_local`), which `moe_experts_local_partial` reads,
   so a mirrored route runs on the 5090 from the slot copy and is absent from the mailbox request.
   The tables are read on the device, so captured graphs need no recapture.
-- **Mirrored-route side.** A startup-fixed table (`runtime/expert_side_table.h`) names, per round
+- **Mirrored-route side.** A startup-fixed table (`src/runtime/expert_offload/expert_side_table.h`) names, per round
   shape class (rows, packed columns per row, split; the classes the round-timing ledger reports),
   the card that runs a route whose record is resident on both cards: `ops::MoeMirrorSide::Primary`
-  (the execution above, the default for every class) or `Helper0`, which leaves the partition's
+  (the execution above, the default for every class) or `Owner` (side-table token `owner`),
+  which runs the route on the helper that holds the record's master copy and leaves the partition's
   local set at P union T, so mirrored routes join the mailbox request and run on the R9700 from
   the master copy. The table is the parity tool's `--expert-side-table` file (format in the
   header), derived offline from the per-class coefficients `lanes-time` writes; the Engine always
   runs the default table. `ExpertHelper` uploads it once, before any graph is captured, as I32
   [192] beside the eligibility masks; each partition reads the word of its round's class, whose
   address the captured graph fixes, so the table adds one word read per layer and no feedback
-  loop. Admission is unchanged: it still protects and counts the mirrors a Helper0 round routes, so
+  loop. Admission is unchanged: it still protects and counts the mirrors an Owner round routes, so
   in such classes `mirror-hits` counts lookups the helper served and refill ranks mirrors by
   lookups that did not use them. A round's outputs are a pure function of its inputs, the
   residency at its start and the table; with the default table they are the base round's, bit for

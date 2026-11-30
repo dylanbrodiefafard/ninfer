@@ -1,7 +1,7 @@
 #include "core/expert_mailbox.h"
 #include "expert_mailbox_word_fuzz.h"
 #include "ninfer/ops/moe_helper_contract.h"
-#include "runtime/expert_helper_device.h"
+#include "runtime/expert_offload/expert_helper_device.h"
 
 #include <cuda_runtime_api.h>
 
@@ -10,8 +10,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1036,7 +1039,7 @@ void prefill_round(bool inject_failure) {
 // Submit only three of six packets, reusing the first slot with the real grouped helper path.
 // Hold the third export until cancellation, but let its import and compute finish normally.
 void prefill_cancel_mid_round() {
-    using namespace ninfer::targets::qwen3_8_flash_next;
+    using namespace ninfer::runtime::expert_offload;
     constexpr std::uint32_t kCapacity = 64, kSubmitted = 3, kLast = kSubmitted - 1;
     constexpr auto kResultBytes = kCapacity * kExpertPrefillResultBytes;
     CudaStream cuda;
@@ -1307,6 +1310,103 @@ void prefill_cuda_fault() {
     }
     std::printf("mailbox prefill CUDA fault requests=%u seconds=%.2f ok\n", kRequests, seconds);
 }
+
+// Two helpers' mailboxes in one 5090 round, on one CUDA stream as ExpertHelperSet runs them. The
+// 5090 publishes layer 0 to mailbox A, whose helper never launched (a failed launch), and waits
+// for its response; mailbox B's whole round is queued behind that wait. The host abort of A
+// (ExpertHostAbort::Runtime) ends the wait at once, far inside the 5 s layer deadline, so B's round
+// completes exactly; A's finish reports the stated cause on the Host side with both runtimes
+// joined, A stays poisoned and refuses the next round, and B, aborted only at idle (a no-op),
+// runs another round.
+void host_abort() {
+    CudaStream cuda;
+    HipStream hip_a, hip_b;
+    Panels a, b;
+    a.initialize(hip_a);
+    b.initialize(hip_b);
+    ExpertMailbox box_a(kTokens, 0, 0), box_b(kTokens, 0, 0);
+    constexpr std::uint32_t t = 4;
+    a.input(t, 0x0a0b0c0dU);
+    b.input(t, 0x1a1b1c1dU);
+    static_cast<void>(box_a.begin(t, 0, cuda.value, hip_a));
+    static_cast<void>(box_b.begin(t, 0, cuda.value, hip_b));
+    for (std::uint32_t l = 0; l < kLayers; ++l) { b.helper(box_b, l, t, hip_b); }
+    a.primary(box_a, 0, t, cuda.value);
+    for (std::uint32_t l = 0; l < kLayers; ++l) { b.primary(box_b, l, t, cuda.value); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    require(cudaStreamQuery(cuda.value) == cudaErrorNotReady,
+            "the 5090 did not wait for the unlaunched helper's response");
+    const auto start = std::chrono::steady_clock::now();
+    box_a.abort(ExpertHostAbort::Runtime);
+    box_b.finish();
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    b.output(t, 0x1a1b1c1dU, hip_b, kLayers);
+    bool typed = false;
+    try {
+        box_a.finish();
+    } catch (const HipError&) {
+        typed = box_a.failure().code == ExpertWireError::Runtime &&
+                box_a.failure().side == ExpertWireSide::Host;
+    }
+    require(typed && box_a.drained() && box_a.poisoned(),
+            "an aborted round did not report its stated cause or was licensed");
+    require(seconds < 2.0, "the 5090's wait did not end on the host abort");
+    bool refused = false;
+    try {
+        static_cast<void>(box_a.begin(t, 0, cuda.value, hip_a));
+    } catch (const HipError&) { refused = true; }
+    require(refused, "an aborted mailbox began another round");
+    box_b.abort(ExpertHostAbort::OtherHelper);
+    require(!box_b.poisoned(), "a host abort at idle poisoned the mailbox");
+    b.input(t, 0x2a2b2c2dU);
+    static_cast<void>(box_b.begin(t, 0, cuda.value, hip_b));
+    for (std::uint32_t l = 0; l < kLayers; ++l) { b.helper(box_b, l, t, hip_b); }
+    for (std::uint32_t l = 0; l < kLayers; ++l) { b.primary(box_b, l, t, cuda.value); }
+    box_b.finish();
+    b.output(t, 0x2a2b2c2dU, hip_b, kLayers);
+    std::printf("mailbox host abort beside a second mailbox seconds=%.3f ok\n", seconds);
+}
+
+// Two helper instances on one card map one host range, as ExpertHelperSet's shared ranges do:
+// one registration (HipSharedHostRegistration) with an alias per instance, each passing the startup
+// alias nonce on its own stream with the range's bytes restored. An alias into the range's second
+// half fails the nonce and still restores the bytes; a second registration of the range fails while
+// the shared one lives; destruction unregisters it once, so the range registers again afterwards.
+void shared_host_alias(const HipDevice& device) {
+    constexpr std::size_t kBytes = std::size_t{1} << 20;
+    void* host                   = nullptr;
+    cuda_check(cudaHostAlloc(&host, kBytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    const std::unique_ptr<void, void (*)(void*)> owner(
+        host, [](void* memory) { static_cast<void>(cudaFreeHost(memory)); });
+    const std::span<std::byte> range(static_cast<std::byte*>(host), kBytes);
+    for (std::size_t i = 0; i < kBytes; ++i) { range[i] = static_cast<std::byte>((i * 131) & 255); }
+    const std::vector<std::byte> pattern(range.begin(), range.end());
+    const auto intact = [&] { return std::equal(range.begin(), range.end(), pattern.begin()); };
+    device.bind();
+    const HipStream first, second;
+    const std::array<const HipDevice*, 2> instances{&device, &device};
+    {
+        const HipSharedHostRegistration shared(host, kBytes, instances);
+        qualify_expert_host_alias(shared.host(), shared.alias(0), first);
+        qualify_expert_host_alias(shared.host(), shared.alias(1), second);
+        require(intact(), "the alias nonce did not restore the range");
+        bool rejected = false;
+        try {
+            qualify_expert_host_alias(
+                shared.host(), static_cast<const std::byte*>(shared.alias(1)) + kBytes / 2, second);
+        } catch (const HipError&) { rejected = true; }
+        require(rejected, "an alias of other bytes passed the alias nonce");
+        require(intact(), "a failed alias nonce did not restore the range");
+        bool registered_twice = true;
+        try {
+            const HipHostRegistration again(host, kBytes);
+        } catch (const HipError&) { registered_twice = false; }
+        require(!registered_twice, "a shared range registered a second time");
+    }
+    { const HipHostRegistration again(host, kBytes); }
+    std::printf("mailbox shared host alias instances=2 bytes=%zu ok\n", kBytes);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1345,6 +1445,10 @@ int main(int argc, char** argv) {
             asynchronous_error();
         } else if (argc == 2 && std::string(argv[1]) == "split") {
             split_suite();
+        } else if (argc == 2 && std::string_view(argv[1]) == "shared-host-alias") {
+            shared_host_alias(device);
+        } else if (argc == 2 && std::string_view(argv[1]) == "host-abort") {
+            host_abort();
         } else if (argc == 2 && !skip_hip_deadline) {
             failure_case(argv[1]);
         } else if (argc == 3) {
@@ -1369,6 +1473,7 @@ int main(int argc, char** argv) {
             }
             teardown();
             host_exception_reuse();
+            host_abort();
             split_suite();
             stale_words();
             failed_response(true);

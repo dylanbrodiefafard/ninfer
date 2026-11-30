@@ -244,7 +244,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
     bool layers_submitted = false;
     try {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) { static_cast<void>(helper_->begin_round(rows, width, split)); }
+        if (helpers_) { helpers_->begin_round(rows, width, split); }
 #endif
         CUDA_CHECK(cudaMemcpyAsync(verify_.ingress.data, &ingress, sizeof(ingress),
                                    cudaMemcpyHostToDevice, stream_));
@@ -261,6 +261,9 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         layers_submitted = true;
         enqueue_layer_loop(enqueue_round_chunks(chunk, split), false, RowSource::Resident, {},
                            nullptr, 0, kPleLayer);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helpers_) { helpers_->launch_cold_round(); }
+#endif
 
         // Layer zero needs no n-gram rows. Its device work overlaps the host's gather; histories
         // are copied before drafting so rejected columns never advance the committed raw-token
@@ -283,7 +286,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         settle_round_prefixes(lanes, RoundOutcome::Completed);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) { helper_->finish_round(); }
+        if (helpers_) { helpers_->finish_round(); }
 #endif
         settle_round_cache_counts(chunk.rows);
         ++decode_profile_rounds_;
@@ -294,7 +297,7 @@ Tensor Forward::verify(std::span<const std::int32_t> lanes, std::span<const std:
         // Some layers may already have folded the rows' deferred prefixes.
         if (layers_submitted) { settle_round_prefixes(lanes, RoundOutcome::Failed); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        if (helper_) {
+        if (helpers_) {
             drain_helper_round();
             throw;
         }

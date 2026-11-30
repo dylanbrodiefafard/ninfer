@@ -1,8 +1,9 @@
 // Exact complete-state transport at real Flash-Next GDN/PLE/QSA geometry, without trained weights,
 // including continuations too large for the RAM tier, which the disk tier persists directly.
 #include "runtime/state.h"
+#include "runtime/flex_value.h"
 #include "runtime/kv_extents.h"
-#include "runtime/cuda_event.h"
+#include "core/cuda_event.h"
 #include "cuda_stream_gate.h"
 #include "core/device.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
@@ -50,26 +51,26 @@ void fill(fn::State& state, std::int32_t lane, ninfer::PinnedHostBuffer& image, 
             pattern(context.v);
         }
         pattern(state.dflash_pending_features());
-        auto& calibration = state.dflash_lane(lane);
+        auto& metadata = state.dflash_lane(lane);
         // Each of the seven policy hops carries its own counters and the pending count spans the
         // full eight-column range, so a truncated or shifted metadata field cannot round-trip.
-        calibration.pending           = static_cast<std::int32_t>(seed % (fn::kDflashWidth + 1));
-        calibration.draft_temperature = 0.6F;
-        calibration.calibration_sum.fill(static_cast<double>(seed) / 16.0);
-        calibration.calibration_count.fill(16);
-        for (std::size_t hop = 0; hop < calibration.policy.reached.size(); ++hop) {
-            const auto value                    = static_cast<std::uint32_t>(seed + hop);
-            calibration.policy.reached[hop]     = value % 32;
-            calibration.policy.accepted[hop]    = value % 8;
-            calibration.policy.low_windows[hop] = value % 2;
+        metadata.pending = static_cast<std::int32_t>(seed % (fn::kDflashWidth + 1));
+        metadata.calibration.draft_temperature = 0.6F;
+        metadata.calibration.sums.fill(static_cast<double>(seed) / 16.0);
+        metadata.calibration.counts.fill(16);
+        for (std::size_t hop = 0; hop < metadata.policy.reached.size(); ++hop) {
+            const auto value                 = static_cast<std::uint32_t>(seed + hop);
+            metadata.policy.reached[hop]     = value % 32;
+            metadata.policy.accepted[hop]    = value % 8;
+            metadata.policy.low_windows[hop] = value % 2;
         }
-        calibration.policy.width   = fn::kDflashMaxK;
-        calibration.policy.ceiling = static_cast<std::int32_t>(seed % fn::kDflashMaxK);
+        metadata.policy.width   = fn::kDflashMaxK;
+        metadata.policy.ceiling = static_cast<std::int32_t>(seed % fn::kDflashMaxK);
         // The probe schedule travels with the windows: a restored request resumes its hold.
-        calibration.policy.restore      = fn::kDflashMaxK;
-        calibration.policy.held         = static_cast<std::uint32_t>(seed % 200);
-        calibration.policy.probe_rounds = 2 * fn::kSpeculativeProbeRounds;
-        calibration.policy.probing      = static_cast<std::uint32_t>(seed % 2);
+        metadata.policy.restore      = fn::kDflashMaxK;
+        metadata.policy.held         = static_cast<std::uint32_t>(seed % 200);
+        metadata.policy.probe_rounds = 2 * ninfer::runtime::speculation::kSpeculativeProbeRounds;
+        metadata.policy.probing      = static_cast<std::uint32_t>(seed % 2);
     }
     state.pack_continuation(lane, image.data(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -572,7 +573,8 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
                                                           ninfer::ops::MoeExpertCodec::F3G32);
     const fn::ExpertHostStore store(codecs, std::size_t{256} << 20);
     const fn::ExpertSlotPlan plan;
-    fn::ExpertResidency residency(store, plan, extents.flex_addresses(), {}, device.stream);
+    fn::ExpertResidency residency(store, plan, extents.flex_addresses(), {}, device.stream,
+                                  {.warm_primary_weight = fn::flex_tail_weight(1)});
     extents.make_room(pool_pages, residency);
     for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
         const auto& tensor = pool.plane(plane);
@@ -595,7 +597,7 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
                                              device.stream);
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
     tier::KVRamCache ram(std::size_t{2048} << 20);
-    fn::CudaEvent closing_done(cudaEventDisableTiming), restore_done(cudaEventDisableTiming),
+    ninfer::CudaEvent closing_done(cudaEventDisableTiming), restore_done(cudaEventDisableTiming),
         returned(cudaEventDisableTiming);
     TierCopyGates gates;
     const auto capture = [&](std::int32_t lane, std::uint32_t frontier,
@@ -663,7 +665,7 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
                     host.ladder_images.front().flash_next_state.size() == restored_rollback.size(),
                 "detached rollback fixture geometry");
         std::memset(restored_rollback.data(), 203, restored_rollback.size());
-        const fn::CudaEvent detached_done(cudaEventDisableTiming);
+        const ninfer::CudaEvent detached_done(cudaEventDisableTiming);
         ninfer::test::StreamCopyGate detached;
         detached.launch(device.stream);
         CUDA_CHECK(cudaEventRecord(detached_done.get(), device.stream));

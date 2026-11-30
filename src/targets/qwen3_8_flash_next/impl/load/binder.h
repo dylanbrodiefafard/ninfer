@@ -6,7 +6,8 @@
 #include "model_view.h"
 #include "ngram_table.h"
 #include "load/expert_record_source.h"
-#include "runtime/expert_residency.h"
+#include "runtime/expert_offload_names.h"
+#include "runtime/expert_offload/expert_residency.h"
 
 #include "artifact/materializer.h"
 #include "core/arena.h"
