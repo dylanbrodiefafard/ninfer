@@ -24,4 +24,17 @@ void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float
                                      float* helper_weights, std::int32_t tokens,
                                      cudaStream_t stream);
 
+// The I8G32 activation's codes and group parameters with their group strides (bytes and floats)
+// into out_codes [T][5120] and out_scales [T][160].
+void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t code_stride,
+                                         const float* params, std::int64_t param_stride,
+                                         std::int8_t* out_codes, float* out_scales,
+                                         std::int32_t tokens, cudaStream_t stream);
+
+// y FP32 [T][5120] (+=) the BF16 remote columns [C][5120] that compact_map (null: identity)
+// names.
+void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
+                           const std::int32_t* compact_map, float* y, std::int32_t tokens,
+                           cudaStream_t stream);
+
 } // namespace ninfer::ops::detail
