@@ -1451,10 +1451,10 @@ the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700
   ratio-2 top-512 selection truncates (position 1,024 and beyond). NInfer's NLL equals the
   oracle's (2.22 against 2.22 nats beyond position 1,024), so this is the model's sensitivity to
   selection near-ties, not an implementation drift.
-- The full 40K-token P4 oracle was not computed: it runs at more than 9 minutes per layer and
-  profile (about 7 h each). The 40K NInfer outputs exist (prefill 4,096 and 512, decode, stride
-  4). Prefill against decode at 40K gives KL 0.16 and top-1 0.885; beyond position 16,384 (the
-  candidate-pool restriction) the KL is 0.12 to 0.28, the same range as at 1K to 8K.
+- P4 (40,960 tokens, stride 4, 10,240 positions; exact FP64 and ref_fp8 references, about 2.2 h
+  each on the CPU). Envelope E 0.209 (p99 2.88, top-1 0.871). NInfer prefill 4,096: 0.170 (2.37,
+  0.886); decode: 0.169 (2.32, 0.881). Both pass. NLL: oracle 1.652, ref_fp8 1.638, NInfer
+  prefill 1.638, decode 1.648 nats.
 - P5:
   - Prefill in 4,096- and 512-column sub-chunks is bit-identical over all positions (P3 8 x 1,024
     and P4 40,960).
