@@ -541,7 +541,8 @@ are NInfer's, chosen to fit the existing accept Op exactly.
 
 ### 3.4 Without DSpark until it works
 
-The identity runs without speculation (`--spec none` behavior) until S9 qualifies DSpark. An n-gram
+An artifact without the `dspark/` companion runs without speculation (`--spec none` behavior); with
+it, S9 runs adaptive DSpark K5 by default (§8.2 S9 result). An n-gram
 or prompt-lookup drafter would be a second, superseded path with no product future: AGENTS.md
 forbids building it, and its acceptance under p-less sampling at temperature 1.5 is low. Expected
 C1 speed (§7): about 118 (interim) and 134–138 (final) tok/s without speculation, and about 175 and
@@ -1522,6 +1523,42 @@ the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700
   draft ids ahead of the host node and one bitset per chain column from
   `OutputSession::fill_token_masks` (already a tree fill), and withholds calibration past a mask
   clamp per `src/runtime/speculation/chain_round.h`.
+
+**S9 result** (2026-11-29, RTX 5090 alone, static 5090 plus pinned host tail placement; companion
+`deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer`, drafter D4 with 64 of 128 experts per stage;
+`ninfer_dspark_draft_sample_test`, `ninfer_deepseek_v4_1_flash_dspark` on the twelve M0 coding
+prompts of 1.6k-3.9k tokens, the Engine real test, `tools/bench/run_constrained_output.py`):
+
+- `dspark_draft_sample` against its FP64 oracle (Markov bias, top-16 with lower-id ties, NaN
+  rows, the degenerate-law guard, confidence): exact draws and selectors; a chi-square over 24,000
+  draws of 16.8; memcheck and racecheck clean.
+- P5 (verify against decode, greedy, 128 steps on 4 prompts): 2 streams agree in full, 2 part at
+  near-ties (top-2 margins 0.125 and 0.0 logits), 4.6-5.5 tokens per K5 round.
+- P7 (Program level, p-less 1.5, draft temperature 0.5, 12 rows, 96 K5 rounds): α 0.878 mean
+  against M0's 0.803; per hop 0.81, 0.86, 0.90, 0.90, 0.92; 4.23 tokens per round.
+- Confidence (c_i, 4,272 drafted hops): accepted at 0.40 for c < 0, 0.72 for 0 <= c < 2 and 0.98
+  for c >= 2, a usable signal for the S11 confidence scheduler.
+- Decode speed (Program level, same prompts, p-less 1.5, 32 rounds per arm interleaved on the same
+  lanes; tok/s without DSpark, then the best arm): C1 30.6/56.7 (K5), C2 44.1/67.5, C3 52.7/70.5,
+  C4 57.9/72.8, C5 55.2/72.2, C6 57.2/76.7, C7 55.5/72.5, C8 56.5/80.6, C9 58.3/85.2, C10
+  60.3/83.3 (K3), C11 59.6/86.9, C12 63.8/89.2: 1.26-1.85x. A K5 verify round costs 3.1-3.5 K0
+  rounds, mostly routed-expert decode kernels over the host tail. `dspark_policy.h` holds the
+  measured table (default arms K3-K5).
+- Engine: adaptive K5 by default with the companion (`--spec dspark|none`); C4 greedy rows equal
+  their solo runs; constrained rows verify under one mask per chain column from
+  `OutputSession::fill_token_masks`, and a mask clamp withholds the table observation.
+- §4.7 DSpark cells (news-app schemas, server default p-less 1.5): 0 invalid outputs at C1, C4,
+  C8 and C12 (25 requests, every tool request called); aggregate tok/s constrained/unconstrained
+  15.9/19.8, 24.5/23.8, 23.7/24.1, 27.1/22.3, within the single-wave noise. Without speculation
+  in the same build: 13.9/20.9 (C1), 22.5/22.7 (C4), 26.9/29.2 (C12). On this non-coding content,
+  acceptance is 25-46% per drafted token, and the coding-ranked VRAM placement sends more routes
+  to the host tail, so DSpark is about neutral there. The request step-down
+  (`src/runtime/speculation`, below 0.55 of the table's hop acceptance) does not react to an
+  acceptance that is merely too low for the arm's root cost.
+- Open: an Engine `--speculation-log` (the c_i sink is the driver's `--confidence-log`); logprob
+  rows run plain decode; DSpark weights are materialized under `--spec none`, and
+  `Program::memory` omits them; the W8 A8 config retune; R9700 helper tables (S7c/S11); a
+  root-cost-aware step-down (S11).
 
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
