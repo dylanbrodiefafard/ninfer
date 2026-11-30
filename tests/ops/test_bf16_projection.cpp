@@ -139,10 +139,11 @@ int main() {
         for (const std::int32_t tokens : {1, 2, 3, 4, 8, 15, 16, 20, 48, 49, 130}) {
             failures += run_case(10240, 2560, tokens, 991U + static_cast<std::uint32_t>(tokens));
         }
-        // DeepSeek-V4.1-Flash: [32|192|512, 5120] and [4096, 1280] in every small-T token-tile
+        // DeepSeek-V4.1-Flash: [32|64|192|512, 5120] and [4096, 1280] in every small-T token-tile
         // count, the 512-row wide schedule and the GEMM.
-        for (const auto& [rows, input_rows] : {std::pair{32, 5120}, std::pair{192, 5120},
-                                               std::pair{512, 5120}, std::pair{4096, 1280}}) {
+        for (const auto& [rows, input_rows] :
+             {std::pair{32, 5120}, std::pair{64, 5120}, std::pair{192, 5120}, std::pair{512, 5120},
+              std::pair{4096, 1280}}) {
             for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 49, 128, 200}) {
                 failures += run_case(rows, input_rows, tokens,
                                      29U * static_cast<std::uint32_t>(rows + tokens));

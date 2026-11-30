@@ -135,7 +135,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-request-mib N] [--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8|nvfp4] [--sage] [--keep-frac F] [--xattn-tau F] "
-           "[--spec none|dflash --draft-tokens N] "
+           "[--spec none|dflash|dspark --draft-tokens N] "
            "[--adaptive-draft] "
            "[--dflash-verify-width N] [--dflash-p-less-draft-temperature T] "
            "[--default-max-tokens N] "

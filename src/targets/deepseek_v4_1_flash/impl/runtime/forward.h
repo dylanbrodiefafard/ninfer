@@ -33,6 +33,15 @@ enum class WindowWrite : std::uint8_t { Append, Stage };
 // Most lanes one forward or sampling call covers (the Engine's --max-concurrency bound).
 inline constexpr std::int32_t kMaxLanes = 12;
 
+// Whether a forward captures the DSpark drafter's features (the stream means of the residual
+// entering layers 37..39) of its last columns.
+enum class FeatureCapture : std::uint8_t { None, Dspark };
+
+// Feature columns a capturing forward keeps: at least its last min(T, 128) columns (the ring
+// window), from a column that is a multiple of 4 so the column views the ring projection takes
+// stay 16-byte aligned (at most 131 columns).
+inline constexpr std::int32_t kFeatureColumns = 132;
+
 /**
  * The device buffers of one forward of up to `max_tokens` columns. Cross-phase buffers persist;
  * the attention, MoE, Engram, embedding and head phases each take their buffers from one shared
@@ -77,6 +86,10 @@ struct ForwardBuffers {
     // Route ids of every layer: layer L's I32 [6, T] (each column's six ids contiguous) at
     // element L * Forward::route_stride().
     Tensor route_ids;
+    // FeatureCapture::Dspark: FP32 [15360, 132], column j the features of forward column
+    // Forward::feature_first(T) + j (rows 5120 (L - 37) .. of layer L's input mean); they persist
+    // until the next layers() call.
+    Tensor features;
 
     // Attention phase.
     Tensor q_a; // FP32 [1280, T]
@@ -141,7 +154,7 @@ struct SampledLayout {
 class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
-            std::int32_t max_tokens, std::int32_t head_columns);
+            std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture);
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -159,7 +172,15 @@ public:
 
     // The second form sizes the attention Ops' workspace for `state`'s capacity.
     [[nodiscard]] static std::size_t workspace_bytes(State& state, std::int32_t max_tokens,
-                                                     std::int32_t head_columns);
+                                                     std::int32_t head_columns,
+                                                     FeatureCapture capture);
+
+    // The first forward column whose features a capturing layers() call of `tokens` keeps.
+    [[nodiscard]] static constexpr std::int32_t feature_first(std::int32_t tokens) noexcept {
+        return tokens > ops::kSparseMqaWindow ? (tokens - ops::kSparseMqaWindow) / 4 * 4 : 0;
+    }
+
+    [[nodiscard]] FeatureCapture capture() const noexcept { return capture_; }
 
     // Elements between consecutive layers' route ids in buffers().route_ids.
     [[nodiscard]] std::int64_t route_stride() const noexcept;
@@ -171,7 +192,8 @@ public:
      * Append: columns of one lane hold consecutive positions after the lane's frontier, at most
      * 128 per lane (the caller guarantees it). Stage: every column belongs to lane `lane` at
      * positions start..start + tokens - 1. Afterwards the head input of every column, the route
-     * ids and the compressor projections are in buffers(); no compressor pending pair changes
+     * ids, the compressor projections and (FeatureCapture::Dspark) the features of the last
+     * last columns from feature_first(tokens) are in buffers(); no compressor pending pair changes
      * until commit(). Shapes depend only on the arguments, and no call keeps host state for a
      * later one, so every enqueue is graph-capturable and replays as captured.
      */
@@ -210,6 +232,7 @@ private:
     State& state_;
     std::int32_t max_tokens_;
     std::int32_t head_columns_;
+    FeatureCapture capture_;
     DeviceArena arena_;
     ForwardBuffers buffers_;
     SampledLayout sampled_layout_;

@@ -53,6 +53,9 @@ void validate_speculative_options(const SpeculativeOptions& options) {
         }
         return;
     }
+    if (options.backend != SpeculativeBackend::DFlash) {
+        throw std::invalid_argument("Flash-Next speculates only with --spec dflash");
+    }
     if (options.draft_tokens > kDflashMaxK) {
         throw std::invalid_argument("Flash-Next --draft-tokens must be in [0,7]");
     }

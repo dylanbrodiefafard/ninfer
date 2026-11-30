@@ -26,6 +26,11 @@ inline constexpr std::int64_t kDefaultKvIdleHeadroomTokens = 200000;
 inline constexpr std::int32_t kFlashNextPrimaryDraftCeiling = 3;
 inline constexpr std::int32_t kFlashNextHelperDraftCeiling  = 5;
 
+// DeepSeek-V4.1-Flash's adaptive DSpark startup ceiling: the widest default arm of its per-batch
+// table on the RTX 5090 placement (deepseek_v4_1_flash/impl/runtime/dspark_policy.h checks it at
+// compile time).
+inline constexpr std::int32_t kDeepseekDsparkDraftCeiling = 5;
+
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which
 // idle expiry continues (default 200000; 0 evicts only to cover the demand). An explicit value
 // requires the identity and an effective idle timeout (resolve_kv_idle_timeout of the same

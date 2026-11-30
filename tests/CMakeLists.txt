@@ -697,6 +697,10 @@ ninfer_add_op_test(ninfer_kv_row_encode_test
   SOURCES ops/test_kv_row_encode.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_sanitizer_cases(ninfer_kv_row_encode_test)
+ninfer_add_op_test(ninfer_dspark_draft_sample_test
+  SOURCES ops/test_dspark_draft_sample.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_sanitizer_cases(ninfer_dspark_draft_sample_test)
 ninfer_add_op_test(ninfer_sparse_mqa_state_test
   SOURCES ops/test_sparse_mqa_state.cpp
   LIBRARIES ninfer_ops)

@@ -107,6 +107,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/grouped_dynamic_conv.cu
   ops/launcher/hyper_connection.cu
   ops/launcher/stream_mean.cu
+  ops/launcher/dspark_draft_sample.cu
   ops/launcher/qsa.cu
   ops/launcher/bf16_projection.cu
   ops/launcher/moe_route.cu
@@ -264,6 +265,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/grouped_dynamic_conv.cpp
   ops/wrapper/hyper_connection.cpp
   ops/wrapper/stream_mean.cpp
+  ops/wrapper/dspark_draft_sample.cpp
   ops/wrapper/qsa.cpp
   ops/wrapper/bf16_projection.cpp
   ops/wrapper/moe_route.cpp

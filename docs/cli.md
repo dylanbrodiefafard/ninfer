@@ -35,11 +35,12 @@ template's default. An artifact whose template does not expose effort rejects th
 GPU residency is frozen when the Engine starts:
 
 - omitting `--spec` selects adaptive DFlash2 K7 with the optimized head for Qwen3.8-27B NVFP4,
-  or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next, when the
-  companion is present;
+  or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next, or adaptive
+  DSpark with a K5 ceiling for DeepSeek-V4.1-Flash, when the companion is present;
   a base artifact stays non-speculative;
 - `--spec none` disables speculation; Flash-Next still validates and materializes a stored companion;
-- `--spec dflash` requires the registered target's complete DFlash2 companion;
+- `--spec dflash` requires the registered target's complete DFlash2 companion, and `--spec dspark`
+  DeepSeek-V4.1-Flash's complete `dspark/` companion;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
@@ -173,8 +174,8 @@ The RTX 5090 tree investigation is in
 | `--sage` | Sage3 recipe on NVFP4 KV: V is stored with one scale per (dim, 16-key block), and prompt prefill runs PV as FP4 P × FP4 V (with SmoothQ); decode and verify keep BF16 P·V on the same cache. Requires `--kv-dtype nvfp4`; excludes `--keep-frac` / `--xattn-tau` | off |
 | `--keep-frac F` | Sparge prompt-prefill tile skipping on NVFP4 KV: per 128-query tile, keep the top fraction `F` `(0,1]` of 64-key tiles by mean-Q·mean-K score, plus forced leading-sink and local-window tiles. `1` is dense; decode, verify and ≤6-token chunks stay dense | `1` |
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
-| `--spec none\|dflash` | explicit backend override; MTP execution is disabled | DFlash2 if present, otherwise off |
-| `--draft-tokens N` | DFlash2 `1..7` | `7` with automatic DFlash2; otherwise unset |
+| `--spec none\|dflash\|dspark` | explicit backend override; MTP execution is disabled; `dspark` is DeepSeek-V4.1-Flash's drafter | DFlash2 or DSpark if present, otherwise off |
+| `--draft-tokens N` | DFlash2 `1..7`; DSpark `1..5` (the drafter's block; `0` selects 5) | `7` with automatic DFlash2, `5` with automatic DSpark; otherwise unset |
 | `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T; each captured arm measured once per batch size; 1 ms switch cost). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2; otherwise off |
 | `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |

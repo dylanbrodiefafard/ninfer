@@ -661,6 +661,8 @@ std::string speculative_backend_name(SpeculativeBackend backend) {
         return "mtp";
     case SpeculativeBackend::DFlash:
         return "dflash";
+    case SpeculativeBackend::DSpark:
+        return "dspark";
     }
     return "none";
 }

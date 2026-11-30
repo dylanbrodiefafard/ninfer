@@ -369,9 +369,7 @@ public:
 
     [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t lane) const noexcept;
 
-    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t /*lane*/) const noexcept {
-        return {};
-    }
+    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t lane) const noexcept;
 
     [[nodiscard]] std::uint32_t
     captured_context_checkpoint_tokens_lane(std::uint32_t /*lane*/) const noexcept {

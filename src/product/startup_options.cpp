@@ -18,6 +18,14 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path,
     static_cast<void>(targets::validate_expert_helper_option(
         expert_helper_pcis, expert_helper_roles, reader.identity().model_id));
     if (selection == SpeculativeSelection::Explicit) { return requested; }
+    if (reader.identity().model_id == "deepseek-v4.1-flash" &&
+        reader.find("dspark/main_proj") != nullptr) {
+        SpeculativeOptions resolved;
+        resolved.backend        = SpeculativeBackend::DSpark;
+        resolved.draft_tokens   = targets::kDeepseekDsparkDraftCeiling;
+        resolved.adaptive_draft = true;
+        return resolved;
+    }
     if (reader.find("dflash/feature_projection") == nullptr) { return requested; }
     if (reader.identity().model_id == "qwen3.8-flash-next" &&
         reader.identity().weights_id == "f3-fp8-nvfp4") {

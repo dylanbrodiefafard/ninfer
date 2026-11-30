@@ -12,6 +12,7 @@
 
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
@@ -29,6 +30,9 @@ struct ExpertLayerFiles {
 struct ExpertRecordFiles {
     std::filesystem::path artifact;
     std::array<ExpertLayerFiles, kLayers> layers;
+    // The DSpark stages' records (`dspark/stages/s/routed_experts/{gate_up,down}`, 64 MXFP4 planes
+    // each), present with the companion.
+    std::optional<std::array<ExpertLayerFiles, kDsparkStages>> dspark;
 };
 
 // The binding result the constructor materializes (load/model.cpp).
@@ -44,10 +48,12 @@ struct BoundModel;
  *
  * Construction accepts only deepseek-v4.1-flash/gsq-rco-coder, binds every one of the artifact's
  * 968 objects by its documented name, format, layout and shape (the expert codecs of each layer
- * included), and throws artifact::ArtifactError for another identity or a missing, extra or
- * mismatched object; I/O, allocation and CUDA failures propagate. The reader must outlive the
- * constructor only. A non-null `progress` receives the materializer's "weights" phase. The views
- * stay valid while the object lives; it is not movable because ModelView points into its storage.
+ * included) and, when `dspark/main_proj` is present, the 78 objects of the DSpark companion
+ * (Section 10; a partial companion leaves objects unbound and is rejected), and throws
+ * artifact::ArtifactError for another identity or a missing, extra or mismatched object; I/O,
+ * allocation and CUDA failures propagate. The reader must outlive the constructor only. A non-null
+ * `progress` receives the materializer's "weights" phase. The views stay valid while the object
+ * lives; it is not movable because ModelView points into its storage.
  */
 class LoadedModel {
 public:

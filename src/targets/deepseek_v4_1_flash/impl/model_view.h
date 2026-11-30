@@ -11,6 +11,7 @@
 #include "ninfer/ops/iq_expert_record.h"
 
 #include <array>
+#include <optional>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -69,11 +70,46 @@ struct LayerWeights {
     ops::IqExpertCodecPair expert_codecs;
 };
 
+// One DSpark stage (a V4.1 block with window-only attention at theta 10000): every matrix
+// W8G32_F16S, the router BF16 ne {5120, 64} over the kept experts with its FP32 bias [64]. The
+// routed experts are placed with the target's (runtime/expert_placement.h).
+struct DsparkStageWeights {
+    Tensor attention_norm; // FP32 [5120]
+    MhcWeights hc_attention;
+    MhcWeights hc_ffn;
+    Weight q_a;         // [1280, 5120]
+    Tensor q_a_norm;    // FP32 [1280]
+    Weight q_b;         // [32768, 1280]
+    Weight kv;          // [512, 5120]
+    Tensor kv_norm;     // FP32 [512]
+    Tensor sinks;       // FP32 [64]
+    Weight output_a;    // [8192, 4096]: 8 groups of [1024, 4096]
+    Weight output_b;    // [5120, 8192]
+    Tensor ffn_norm;    // FP32 [5120]
+    Tensor router_gate; // BF16 ne {5120, 64}
+    Tensor router_bias; // FP32 [64]
+    Weight shared_gate; // [2304, 5120]
+    Weight shared_up;   // [2304, 5120]
+    Weight shared_down; // [5120, 2304]
+};
+
+struct DsparkWeights {
+    Weight main_proj; // W8G32_F16S [5120, 15360]
+    Tensor main_norm; // FP32 [5120]
+    std::array<DsparkStageWeights, kDsparkStages> stages;
+    Tensor norm;         // FP32 [5120], the head read's norm
+    Tensor markov_embed; // BF16 ne {256, 129280}
+    Tensor markov_head;  // BF16 ne {256, 129280}
+    Tensor confidence;   // FP32 [5376]
+};
+
 struct ModelView {
     Weight embedding;   // GGML_Q5_K [129280, 5120], mapped host
     Tensor output_norm; // FP32 [5120]
     Weight head;        // GGML_Q5_K [129280, 5120]
     std::array<LayerWeights, kLayers> layers;
+    // Present when the artifact carries the dspark/ companion.
+    std::optional<DsparkWeights> dspark;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash
