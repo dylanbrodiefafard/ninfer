@@ -10,11 +10,16 @@
 //   - cancellation in decode and in prefill, after which a request reproduces its solo run;
 //   - chat: a thinking chat prompt publishes reasoning, and a reasoning-token budget forces the
 //     close after exactly that many reasoning tokens;
-//   - score: teacher-forced NLL over a prompt.
+//   - score: teacher-forced NLL over a prompt;
+//   - constrained output: one decode batch of a JSON-schema request with thinking and a
+//     reasoning budget, the same schema without thinking, a DSML tool call and a plain request,
+//     sampled with p-less at temperature 1.5: every constrained output is valid.
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
 
 #include "ninfer/engine.h"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -221,6 +226,91 @@ void score(ninfer::Engine& engine) {
               << " tokens\n";
 }
 
+// UTF-8 scalar count of valid UTF-8 text.
+std::size_t scalars(const std::string& text) {
+    return static_cast<std::size_t>(std::count_if(text.begin(), text.end(), [](char c) {
+        return (static_cast<unsigned char>(c) & 0xC0U) != 0x80U;
+    }));
+}
+
+ninfer::PromptInput user(std::string text, bool thinking) {
+    ninfer::PromptInput input;
+    input.messages.push_back(
+        ninfer::ChatMessage{.role  = ninfer::ChatRole::User,
+                            .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text,
+                                                          .text = std::move(text)}}});
+    input.options.enable_thinking = thinking;
+    return input;
+}
+
+ninfer::RequestOptions p_less(std::uint32_t outputs, std::uint64_t seed) {
+    ninfer::RequestOptions options;
+    options.execution.requested_output_tokens = outputs;
+    options.execution.sampling.temperature    = 1.5F;
+    options.execution.sampling.p_less         = true;
+    options.execution.sampling.seed           = seed;
+    return options;
+}
+
+// The news-app shape: bounded strings at 120 and 500 scalars, a nullable string of at least 30.
+constexpr const char* kStorySchema =
+    R"({"type":"object","properties":{"headline":{"type":"string","minLength":1,"maxLength":120},"summary":{"type":"string","minLength":1,"maxLength":500},"angle":{"type":["string","null"],"minLength":30},"kind":{"enum":["news_report","opinion_labeled","other"]}},"required":["headline","summary","angle","kind"],"additionalProperties":false})";
+
+void require_story(const ninfer::GenerationResult& result, const std::string& label) {
+    require(result.finish_reason == ninfer::FinishReason::StopToken,
+            label + ": the document did not complete");
+    const auto story     = nlohmann::json::parse(result.content);
+    const auto& headline = story.at("headline").get_ref<const std::string&>();
+    const auto& summary  = story.at("summary").get_ref<const std::string&>();
+    require(
+        story.size() == 4 && !headline.empty() && scalars(headline) <= 120 && !summary.empty() &&
+            scalars(summary) <= 500 &&
+            (story.at("angle").is_null() || scalars(story.at("angle").get<std::string>()) >= 30) &&
+            story.at("kind").is_string(),
+        label + ": the document violates its schema: " + result.content);
+}
+
+void constrained(ninfer::Engine& engine) {
+    const std::string task =
+        "Write a short news story about a city opening a new public library. Reply in JSON.";
+    ninfer::PromptInput thinking = user(task, true);
+    thinking.options.output_constraint =
+        ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonSchema, kStorySchema};
+    ninfer::RequestOptions budgeted       = p_less(1024, 11);
+    budgeted.output.thinking_token_budget = 48;
+    ninfer::PromptInput direct            = user(task, false);
+    direct.options.output_constraint =
+        ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonSchema, kStorySchema};
+    ninfer::PromptInput tool = user("Show me the first 40 lines of src/main.cpp.", false);
+    tool.options.tool_jsons  = {
+        R"({"type":"function","function":{"name":"read_file","description":"Read a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}})"};
+    std::vector<ninfer::GenerationHandle> handles;
+    handles.push_back(engine.submit(engine.prepare(thinking), std::move(budgeted)));
+    handles.push_back(engine.submit(engine.prepare(direct), p_less(1024, 12)));
+    handles.push_back(engine.submit(engine.prepare(tool), p_less(512, 13)));
+    handles.push_back(
+        engine.submit(engine.prepare(user("Name three prime numbers.", false)), p_less(64, 14)));
+    const ninfer::GenerationResult story_thinking = handles[0].wait();
+    require(story_thinking.reasoning_limit.used_tokens <= 48,
+            "the constrained thinking request crossed its reasoning budget");
+    require_story(story_thinking, "thinking JSON");
+    require_story(handles[1].wait(), "direct JSON");
+    const ninfer::GenerationResult call = handles[2].wait();
+    for (const ninfer::ToolCall& made : call.tool_calls) {
+        const auto arguments = nlohmann::json::parse(made.arguments_json);
+        require(
+            made.name == "read_file" && arguments.at("path").is_string() &&
+                (!arguments.contains("limit") || arguments.at("limit").get<std::int64_t>() >= 1),
+            "the tool call violates its schema: " + made.arguments_json);
+    }
+    require(call.finish_reason == ninfer::FinishReason::StopToken,
+            "the tool request did not end its turn");
+    static_cast<void>(handles[3].wait());
+    std::cout << "constrained: thinking JSON " << story_thinking.content
+              << "\nconstrained: " << call.tool_calls.size() << " tool call(s)"
+              << (call.tool_calls.empty() ? "" : ": " + call.tool_calls[0].arguments_json) << '\n';
+}
+
 } // namespace
 
 int main() {
@@ -238,6 +328,7 @@ int main() {
             cancellation(engine);
             chat(engine);
             score(engine);
+            constrained(engine);
         }
         capacity_waits(artifact, engram);
     } catch (const std::exception& error) {

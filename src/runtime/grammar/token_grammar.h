@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 // Target-neutral token grammars: request admission of tool and output schemas, compilation
@@ -40,16 +41,35 @@ struct TokenGrammarData {
     bool starts_in_reasoning = false;
 };
 
-// The free reasoning phase that precedes the constrained phase when a request starts in
-// reasoning: any text up to the reasoning close.
-struct ReasoningPrologue {
-    // The byte spelling of the reasoning close token.
+// A reasoning phase that ends at the first occurrence of the close's bytes, however the tokens
+// spell them: the close of a target whose output parser reads reasoning as text.
+struct TextReasoningClose {
+    // The byte spelling of the reasoning close.
     std::string close;
-    // Line feeds a response document may follow the close with; they are preserved as content.
-    std::uint32_t framing_line_feeds = 0;
     // Byte strings the reasoning text of a tool grammar excludes, so a call envelope is never
     // rehearsed inside reasoning, where it would not be published as a call.
     std::vector<std::string> tool_excludes;
+};
+
+// A reasoning phase of whole tokens that ends only at the close token: the close of a target
+// whose output parser ends reasoning at that token, so text spelling the close's bytes stays
+// reasoning in the grammar as in the parser. Tokens with no grammar bytes (control tokens) are
+// never admitted.
+struct TokenReasoningClose {
+    TokenId close = -1;
+    // Tokens reasoning never admits, such as the model's stop tokens.
+    std::vector<TokenId> excluded;
+    // Tokens the reasoning of a tool grammar also excludes, so a call envelope is never rehearsed
+    // inside reasoning with them.
+    std::vector<TokenId> tool_excluded;
+};
+
+// The free reasoning phase that precedes the constrained phase when a request starts in
+// reasoning: any text up to the reasoning close.
+struct ReasoningPrologue {
+    std::variant<TextReasoningClose, TokenReasoningClose> close;
+    // Line feeds a response document may follow the close with; they are preserved as content.
+    std::uint32_t framing_line_feeds = 0;
 };
 
 // Parses one OpenAI tool declaration ({"function":{"name","parameters"}}) and admits its
