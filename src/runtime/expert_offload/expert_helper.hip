@@ -1,5 +1,6 @@
 #include "runtime/expert_offload/expert_helper_device.h"
 
+#include "ninfer/ops/iq_clamped_experts_helper.h"
 #include "ninfer/ops/moe_helper_experts.h"
 
 #include <hip/hip_runtime.h>
@@ -7,10 +8,13 @@
 #include <algorithm>
 #include <exception>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace ninfer::runtime::expert_offload {
 std::string_view expert_helper_toolchain() noexcept { return __clang_version__; }
@@ -70,10 +74,11 @@ void hold_stream(const HipStream& stream, std::uint64_t ticks) {
     }
 }
 
-void launch_bank_record_checksum(const std::uint64_t* table, std::int32_t code, std::size_t bytes,
-                                 std::uint64_t* out, const HipStream& stream) {
-    if (table == nullptr || out == nullptr || code < 0 || code >= 48 * 512 || bytes == 0 ||
-        bytes % 8 != 0) {
+void launch_bank_record_checksum(const std::uint64_t* table, std::size_t entries,
+                                 std::int32_t code, std::size_t bytes, std::uint64_t* out,
+                                 const HipStream& stream) {
+    if (table == nullptr || out == nullptr || code < 0 || static_cast<std::size_t>(code) >= entries ||
+        bytes == 0 || bytes % 8 != 0) {
         throw std::invalid_argument("bank record checksum needs the table, a code and U64 bytes");
     }
     stream.bind();
@@ -86,9 +91,9 @@ void launch_bank_record_checksum(const std::uint64_t* table, std::int32_t code, 
     }
 }
 
-void write_expert_bank_entry(std::uint64_t* table, std::int32_t code, std::uint64_t entry,
-                             const HipStream& stream) {
-    if (table == nullptr || code < 0 || code >= 48 * 512) {
+void write_expert_bank_entry(std::uint64_t* table, std::size_t entries, std::int32_t code,
+                             std::uint64_t entry, const HipStream& stream) {
+    if (table == nullptr || code < 0 || static_cast<std::size_t>(code) >= entries) {
         throw std::invalid_argument("bank entry write needs the table and a record code");
     }
     stream.bind();
@@ -99,26 +104,54 @@ void write_expert_bank_entry(std::uint64_t* table, std::int32_t code, std::uint6
     }
 }
 
+namespace {
+// The decode and prefill packet widths at which the IQ helper Op selects distinct kernels or
+// grids (its item cap is the width itself up to 8, then 8 up to 96, then 64), clipped to
+// `capacity`: the widths warm-up runs so every kernel a call of up to `capacity` columns can
+// dispatch has executed once.
+std::set<std::uint32_t> iq_kernel_widths(std::uint32_t capacity) {
+    std::set<std::uint32_t> widths;
+    for (const std::uint32_t width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 96U, 97U}) {
+        if (width <= capacity) { widths.insert(width); }
+    }
+    widths.insert(capacity);
+    return widths;
+}
+} // namespace
+
 struct ExpertHelperExecution::Impl {
     const HipStream& stream;
     const HipStream& response_stream;
+    ExpertMailboxGeometry geometry;
     std::uint32_t capacity;
-    // Import staging: request planes, the compact count and the response publication value.
-    HipBuffer x, ids, weights, count, publication;
-    ops::MoeHelperExpertsWorkspace workspace;
+    // Import staging: request planes (the scale plane holds at least one unit, so its address is
+    // valid without one), the compact count and the response publication value.
+    HipBuffer x, scales, ids, weights, count, publication;
+    // The workspace of the family's helper Op; exactly one of each pair exists.
+    std::unique_ptr<ops::MoeHelperExpertsWorkspace> moe_workspace, moe_prefill_workspace;
+    std::unique_ptr<ops::IqClampedExpertsHelperWorkspace> iq_workspace, iq_prefill_workspace;
     // Prefill import and compute share staging and workspace on the fixed stream. The response
     // stream reads the BF16 output and count for each ring entry while the next packet computes.
     ExpertPrefillView prefill;
-    std::array<ExpertHelperBank, 48> banks;
+    ExpertHelperBanks banks;
     std::uint32_t prefill_capacity;
     HipBuffer prefill_x, prefill_scales, prefill_ids, prefill_weights;
     HipBuffer prefill_y, prefill_counts;
-    ops::MoeHelperExpertsWorkspace prefill_workspace;
     std::array<HipEvent, kExpertPrefillRing> computed, exported;
     HipEvent completion;
     bool pending = false;
     // Keyed by (T, F): the round's columns and its first half's (0: unsplit).
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<HipGraph>> graphs;
+
+    [[nodiscard]] bool moe() const noexcept {
+        return std::holds_alternative<std::vector<ExpertHelperBank>>(banks);
+    }
+
+    // Whether the helper Op publishes a decode response of `tokens` columns itself, as its
+    // completion signal: the IQ Op at every width, the MoE Op on its persistent route (T <= 48).
+    [[nodiscard]] bool signalled(std::uint32_t tokens) const noexcept {
+        return !moe() || tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
+    }
 
     // The helper Op over `tokens` columns of the decode staging, into ring slot `layer`'s
     // payload, with the compact count read from `compact_tokens` on the device.
@@ -126,28 +159,61 @@ struct ExpertHelperExecution::Impl {
                          const std::int32_t* compact_tokens,
                          const ops::MoeHelperCompletionSignal& signal) {
         static_assert(sizeof(ExpertDecodeResult) == 2);
-        const auto& bank = banks[layer];
-        ops::moe_helper_experts(
-            ops::MoeHelperExpertsArgs{
-                .tokens       = compact_tokens,
-                .max_tokens   = static_cast<std::int32_t>(tokens),
-                .x            = static_cast<const std::uint16_t*>(x.data()),
-                .routes       = {.experts = static_cast<const std::int32_t*>(ids.data()),
-                                 .weights = static_cast<const float*>(weights.data())},
-                .bank         = {.expert_table  = bank.records,
-                                 .matrix_scales = bank.matrix_scales,
-                                 .f3_books      = bank.f3_books},
-                .y            = ring.slots[layer].partial,
-                .output_dtype = ops::MoeHelperOutputDtype::Bf16,
-                .completion   = signal},
-            workspace, static_cast<hipStream_t>(stream.get()));
+        const auto queue = static_cast<hipStream_t>(stream.get());
+        if (moe()) {
+            const auto& bank = std::get<std::vector<ExpertHelperBank>>(banks)[layer];
+            ops::moe_helper_experts(
+                ops::MoeHelperExpertsArgs{
+                    .tokens       = compact_tokens,
+                    .max_tokens   = static_cast<std::int32_t>(tokens),
+                    .x            = static_cast<const std::uint16_t*>(x.data()),
+                    .routes       = {.experts = static_cast<const std::int32_t*>(ids.data()),
+                                     .weights = static_cast<const float*>(weights.data())},
+                    .bank         = {.expert_table  = bank.records,
+                                     .matrix_scales = bank.matrix_scales,
+                                     .f3_books      = bank.f3_books},
+                    .y            = ring.slots[layer].partial,
+                    .output_dtype = ops::MoeHelperOutputDtype::Bf16,
+                    .completion   = signal},
+                *moe_workspace, queue);
+            return;
+        }
+        const auto& bank = std::get<std::vector<IqHelperBank>>(banks)[layer];
+        ops::iq_clamped_experts_helper(
+            ops::IqClampedExpertsHelperArgs{
+                .tokens     = compact_tokens,
+                .max_tokens = static_cast<std::int32_t>(tokens),
+                .x          = {.codes  = static_cast<const std::int8_t*>(x.data()),
+                               .scales = static_cast<const float*>(scales.data())},
+                .routes     = {.experts = static_cast<const std::int32_t*>(ids.data()),
+                               .weights = static_cast<const float*>(weights.data())},
+                .bank       = {.records = bank.records, .codecs = bank.codecs},
+                .y          = static_cast<std::uint16_t*>(ring.slots[layer].partial),
+                .completion = signal},
+            *iq_workspace, queue);
     }
 
     // The helper Op over one prefill request of up to max_tokens columns from the prefill
     // staging into `result`, with the compact count read from `compact_tokens` on the device.
     void enqueue_prefill_experts(std::uint32_t layer, std::uint32_t max_tokens, bool a8,
                                  const std::uint32_t* compact_tokens, void* result) {
-        const auto& bank = banks[layer];
+        const auto queue = static_cast<hipStream_t>(stream.get());
+        if (!moe()) {
+            const auto& bank = std::get<std::vector<IqHelperBank>>(banks)[layer];
+            ops::iq_clamped_experts_helper(
+                ops::IqClampedExpertsHelperArgs{
+                    .tokens     = reinterpret_cast<const std::int32_t*>(compact_tokens),
+                    .max_tokens = static_cast<std::int32_t>(max_tokens),
+                    .x          = {.codes  = static_cast<const std::int8_t*>(prefill_x.data()),
+                                   .scales = static_cast<const float*>(prefill_scales.data())},
+                    .routes = {.experts = static_cast<const std::int32_t*>(prefill_ids.data()),
+                               .weights = static_cast<const float*>(prefill_weights.data())},
+                    .bank   = {.records = bank.records, .codecs = bank.codecs},
+                    .y      = static_cast<std::uint16_t*>(result)},
+                *iq_prefill_workspace, queue);
+            return;
+        }
+        const auto& bank = std::get<std::vector<ExpertHelperBank>>(banks)[layer];
         ops::moe_helper_experts(
             ops::MoeHelperExpertsArgs{
                 .tokens     = reinterpret_cast<const std::int32_t*>(compact_tokens),
@@ -168,30 +234,29 @@ struct ExpertHelperExecution::Impl {
                                .f3_books      = bank.f3_books},
                 .y          = result,
                 .output_dtype = ops::MoeHelperOutputDtype::Bf16},
-            prefill_workspace, static_cast<hipStream_t>(stream.get()));
+            *moe_prefill_workspace, queue);
     }
 
     // A round graph is the layer programs in publication order, then the round-end stamp.
     // One layer's program for the `tokens`-column packet on `ring`: the import kernel (acquiring
     // the request and staging the response) and the helper Op, which writes the response payload
-    // in place through the ring's HIP alias. On the persistent route (T <= 48) the Op publishes
-    // the response word as its completion signal; a wider call takes no signal, so a
-    // one-thread publish kernel follows it in stream order. Staging, count, publication and
-    // workspace are reused by the next program in stream order.
+    // in place through the ring's HIP alias. When the Op takes a completion signal (signalled) it
+    // publishes the response word itself; otherwise (the MoE Op above 48 columns) a one-thread
+    // publish kernel follows it in stream order. Staging, count, publication and workspace are
+    // reused by the next program in stream order.
     void enqueue_layer(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens) {
-        const bool signalled =
-            tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
-        const auto* staged   = static_cast<const std::uint64_t*>(publication.data());
-        auto* const word = &ring.slots[layer].response->word;
-        const ops::MoeHelperCompletionSignal signal =
-            signalled ? ops::MoeHelperCompletionSignal{.flag = word, .value = staged}
-                      : ops::MoeHelperCompletionSignal{};
-        expert_mailbox_hip_import(ring, layer, x.data(), ids.data(), weights.data(),
+        const bool signal  = signalled(tokens);
+        const auto* staged = static_cast<const std::uint64_t*>(publication.data());
+        auto* const word   = &ring.slots[layer].response->word;
+        const ops::MoeHelperCompletionSignal published =
+            signal ? ops::MoeHelperCompletionSignal{.flag = word, .value = staged}
+                   : ops::MoeHelperCompletionSignal{};
+        expert_mailbox_hip_import(ring, layer, x.data(), scales.data(), ids.data(), weights.data(),
                                   static_cast<std::uint32_t*>(count.data()),
                                   static_cast<std::uint64_t*>(publication.data()), tokens, stream);
         enqueue_experts(ring, layer, tokens, static_cast<const std::int32_t*>(count.data()),
-                        signal);
-        if (!signalled) { expert_mailbox_hip_publish(ring, layer, staged, tokens, stream); }
+                        published);
+        if (!signal) { expert_mailbox_hip_publish(ring, layer, staged, tokens, stream); }
     }
 
     // Executes, before the owner measures its reserve, every helper Op kernel that service can
@@ -199,45 +264,79 @@ struct ExpertHelperExecution::Impl {
     // hardware queue's scratch, which the runtime grows on the first dispatch whose private segment
     // and grid need more than the queue holds, and the lazily loaded code objects. A dispatch in
     // service would otherwise allocate that memory after the bank filled the device, and its
-    // failure would poison the Engine. Each decode packet width the graphs use and the widest
-    // prefill request of both activation profiles run once on `stream`, the queue that serves
-    // them; the Op's kernel selection and grids depend only on max_tokens and the profile, so a
-    // zero compact count (N = 0) executes the same kernels at the same grids without reading a
-    // route, record or activation or writing an output row, and leaves the workspaces zeroed.
-    // The mailbox import, store-partial and prefill export kernels ran during the startup nonce
-    // and the export warm-up; the publish, round-end and prefill import kernels share their code
-    // object and are single-thread launches. The instantiated graphs are already uploaded.
+    // failure would poison the Engine. The Op's kernel selection and grids depend only on
+    // max_tokens, the activation profile (MoE) and the codec pair (IQ), so a zero compact count
+    // (N = 0) executes the same kernels at the same grids without reading a route, record or
+    // activation or writing an output row, and leaves the workspaces zeroed. MoE: each decode
+    // packet width the graphs use and the widest prefill request of both activation profiles, on
+    // layer 0 (every layer runs the same kernels). IQ: on one layer of every codec pair the banks
+    // hold, each decode packet width and each width at which the Op changes kernels or grids
+    // (iq_kernel_widths) up to the decode and prefill capacities. All run on `stream`, the queue
+    // that serves them. The mailbox import, store-partial and prefill export kernels ran during
+    // the startup nonce and the export warm-up; the publish, round-end and prefill import kernels
+    // share their code object and are single-thread launches. The instantiated graphs are already
+    // uploaded.
     void warm_up_kernels(ExpertMailboxView mailbox, const std::set<std::uint32_t>& packet_tokens) {
-        const auto* zero_decode = static_cast<const std::int32_t*>(count.data());
+        const auto* zero_decode  = static_cast<const std::int32_t*>(count.data());
         const auto* zero_prefill = static_cast<const std::uint32_t*>(prefill_counts.data());
-        for (const std::uint32_t tokens : packet_tokens) {
-            enqueue_experts(mailbox, 0, tokens, zero_decode, {});
-        }
-        for (const bool a8 : {false, true}) {
-            enqueue_prefill_experts(0, prefill_capacity, a8, zero_prefill, prefill_y.data());
+        if (moe()) {
+            for (const std::uint32_t tokens : packet_tokens) {
+                enqueue_experts(mailbox, 0, tokens, zero_decode, {});
+            }
+            for (const bool a8 : {false, true}) {
+                enqueue_prefill_experts(0, prefill_capacity, a8, zero_prefill, prefill_y.data());
+            }
+        } else {
+            std::set<std::uint32_t> decode = iq_kernel_widths(capacity);
+            decode.insert(packet_tokens.begin(), packet_tokens.end());
+            const std::set<std::uint32_t> prefill_widths = iq_kernel_widths(prefill_capacity);
+            const auto& layers = std::get<std::vector<IqHelperBank>>(banks);
+            std::set<std::pair<ops::IqExpertCodec, ops::IqExpertCodec>> pairs;
+            for (std::uint32_t layer = 0; layer < layers.size(); ++layer) {
+                const auto codecs = layers[layer].codecs;
+                if (!pairs.insert({codecs.gate_up, codecs.down}).second) { continue; }
+                for (const std::uint32_t tokens : decode) {
+                    enqueue_experts(mailbox, layer, tokens, zero_decode, {});
+                }
+                for (const std::uint32_t tokens : prefill_widths) {
+                    enqueue_prefill_experts(layer, tokens, true, zero_prefill, prefill_y.data());
+                }
+            }
         }
         stream.synchronize();
     }
 
     Impl(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
-         ExpertPrefillView prefill_view, const std::array<ExpertHelperBank, 48>& bank_table,
-         std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,
-         const HipStream& queue, const HipStream& response_queue)
-        : stream(queue), response_stream(response_queue), capacity(mailbox.capacity),
-          x(capacity * kExpertActivationBytes), ids(static_cast<std::size_t>(capacity) * 40),
-          weights(static_cast<std::size_t>(capacity) * 40), count(sizeof(std::int32_t)),
-          publication(sizeof(std::uint64_t)), workspace(static_cast<std::int32_t>(capacity)),
-          prefill(prefill_view), banks(bank_table), prefill_capacity(prefill_view.capacity),
+         ExpertPrefillView prefill_view, const ExpertHelperBanks& bank_table, std::int32_t lanes,
+         std::int32_t round_width, HelperPipeline pipeline, const HipStream& queue,
+         const HipStream& response_queue)
+        : stream(queue), response_stream(response_queue), geometry(mailbox.geometry),
+          capacity(mailbox.capacity), x(capacity * kExpertActivationBytes),
+          scales(std::max<std::size_t>(std::size_t{capacity} * geometry.scale_bytes, 16)),
+          ids(capacity * expert_route_plane_bytes(geometry)),
+          weights(capacity * expert_route_plane_bytes(geometry)), count(sizeof(std::int32_t)),
+          publication(sizeof(std::uint64_t)), prefill(prefill_view), banks(bank_table),
+          prefill_capacity(prefill_view.capacity),
           prefill_x(std::size_t{prefill_capacity} * kExpertActivationBytes),
-          prefill_scales(std::size_t{prefill_capacity} * kExpertPrefillScaleBytes),
-          prefill_ids(std::size_t{prefill_capacity} * kExpertPrefillPlaneBytes),
-          prefill_weights(std::size_t{prefill_capacity} * kExpertPrefillPlaneBytes),
-          prefill_y(kExpertPrefillRing * std::size_t{prefill_capacity} * kExpertPrefillResultBytes),
-          prefill_counts(kExpertPrefillRing * sizeof(std::uint32_t)),
-          prefill_workspace(static_cast<std::int32_t>(prefill_capacity)) {
+          prefill_scales(std::size_t{prefill_capacity} * geometry.prefill_a8.scale_bytes),
+          prefill_ids(std::size_t{prefill_capacity} * expert_route_plane_bytes(geometry)),
+          prefill_weights(std::size_t{prefill_capacity} * expert_route_plane_bytes(geometry)),
+          prefill_y(kExpertPrefillRing * std::size_t{prefill_capacity} * geometry.result_bytes),
+          prefill_counts(kExpertPrefillRing * sizeof(std::uint32_t)) {
+        if (moe()) {
+            moe_workspace = std::make_unique<ops::MoeHelperExpertsWorkspace>(
+                static_cast<std::int32_t>(capacity));
+            moe_prefill_workspace = std::make_unique<ops::MoeHelperExpertsWorkspace>(
+                static_cast<std::int32_t>(prefill_capacity));
+        } else {
+            iq_workspace = std::make_unique<ops::IqClampedExpertsHelperWorkspace>(
+                static_cast<std::int32_t>(capacity));
+            iq_prefill_workspace = std::make_unique<ops::IqClampedExpertsHelperWorkspace>(
+                static_cast<std::int32_t>(prefill_capacity));
+        }
         try {
-            for (auto* p : {&x, &ids, &weights, &count, &publication, &prefill_x, &prefill_scales,
-                            &prefill_ids, &prefill_weights, &prefill_y}) {
+            for (auto* p : {&x, &scales, &ids, &weights, &count, &publication, &prefill_x,
+                            &prefill_scales, &prefill_ids, &prefill_weights, &prefill_y}) {
                 hip_zero(p->data(), p->size(), stream);
             }
             // Prime the events, mapped D2H and export kernel before measuring the reserve.
@@ -249,11 +348,11 @@ struct ExpertHelperExecution::Impl {
                 auto* count_slot = static_cast<std::uint32_t*>(prefill_counts.data()) + slot;
                 hip_zero(count_slot, sizeof(*count_slot), response_stream);
                 const auto* result = static_cast<const std::byte*>(prefill_y.data()) +
-                                     slot * std::size_t{prefill_capacity} * kExpertPrefillResultBytes;
+                                     slot * std::size_t{prefill_capacity} * geometry.result_bytes;
                 expert_mailbox_hip_prefill_export(
-                    prefill, ExpertPrefillShape{.request = slot, .layer = 0, .tokens = 1,
-                                               .activation_row_bytes = kExpertActivationBytes,
-                                               .row_scales = false},
+                    prefill,
+                    ExpertPrefillShape{
+                        .request = slot, .layer = 0, .tokens = 1, .form = geometry.prefill_a8},
                     result, count_slot, response_stream);
                 exported[slot].record(response_stream);
                 exported[slot].wait(stream);
@@ -291,7 +390,7 @@ struct ExpertHelperExecution::Impl {
                 packet_tokens.insert(first == 0 ? t : first);
                 if (first != 0) { packet_tokens.insert(t - first); }
                 auto graph = std::make_unique<HipGraph>(stream);
-                for (std::uint32_t layer = 0; layer < 48; ++layer) {
+                for (std::uint32_t layer = 0; layer < geometry.layers; ++layer) {
                     if (first == 0) {
                         enqueue_layer(mailbox, layer, t);
                     } else {
@@ -316,18 +415,31 @@ struct ExpertHelperExecution::Impl {
 ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox,
                                              std::optional<ExpertMailboxView> split,
                                              ExpertPrefillView prefill,
-                                             const std::array<ExpertHelperBank, 48>& banks,
-                                             std::int32_t lanes, std::int32_t round_width,
-                                             HelperPipeline pipeline, const HipStream& stream,
+                                             const ExpertHelperBanks& banks, std::int32_t lanes,
+                                             std::int32_t round_width, HelperPipeline pipeline,
+                                             const HipStream& stream,
                                              const HipStream& prefill_response_stream) {
     if (lanes < 1 || round_width < 1 ||
         mailbox.capacity != static_cast<std::uint32_t>(lanes * round_width) ||
         mailbox.capacity > kExpertMailboxMaxTokens) {
         throw std::invalid_argument("expert helper graph capacity/lanes/round width");
     }
-    if (prefill.capacity <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) ||
-        prefill.capacity > static_cast<std::uint32_t>(ops::kMoeHelperExpertsMaxTokens)) {
-        throw std::invalid_argument("expert helper prefill capacity must exceed 48");
+    const bool moe = std::holds_alternative<std::vector<ExpertHelperBank>>(banks);
+    const std::size_t layers =
+        moe ? std::get<std::vector<ExpertHelperBank>>(banks).size()
+            : std::get<std::vector<IqHelperBank>>(banks).size();
+    if (layers != mailbox.geometry.layers) {
+        throw std::invalid_argument("expert helper banks must cover every geometry layer");
+    }
+    const std::uint32_t min_prefill =
+        moe ? static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) + 1 : 1;
+    const std::uint32_t max_prefill = static_cast<std::uint32_t>(
+        moe ? ops::kMoeHelperExpertsMaxTokens : ops::kIqHelperMaxTokens);
+    if (prefill.capacity < min_prefill || prefill.capacity > max_prefill) {
+        throw std::invalid_argument("expert helper prefill capacity outside the helper Op's range");
+    }
+    if (!moe && pipeline == HelperPipeline::Enabled) {
+        throw std::invalid_argument("expert helper pipelined rounds serve the MoE family only");
     }
     impl_ = std::make_unique<Impl>(mailbox, split, prefill, banks, lanes, round_width, pipeline,
                                    stream, prefill_response_stream);
@@ -352,18 +464,21 @@ void ExpertHelperExecution::launch(std::uint32_t tokens, std::uint32_t first_tok
 }
 
 void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape) {
-    if (shape.layer >= 48) { throw std::invalid_argument("expert helper prefill layer"); }
-    const auto slot = shape.request % kExpertPrefillRing;
-    auto* const count = static_cast<std::uint32_t*>(impl_->prefill_counts.data()) + slot;
+    if (shape.layer >= impl_->geometry.layers) {
+        throw std::invalid_argument("expert helper prefill layer");
+    }
+    const auto slot    = shape.request % kExpertPrefillRing;
+    auto* const count  = static_cast<std::uint32_t*>(impl_->prefill_counts.data()) + slot;
     auto* const result = static_cast<std::byte*>(impl_->prefill_y.data()) +
-                         slot * std::size_t{impl_->prefill_capacity} * kExpertPrefillResultBytes;
+                         slot * std::size_t{impl_->prefill_capacity} * impl_->geometry.result_bytes;
     // Reuse only after the previous export finished reading this slot, including on cancel.
     // The first lap needs no wait: the preceding round already drained both streams.
     if (shape.request >= kExpertPrefillRing) { impl_->exported[slot].wait(impl_->stream); }
     expert_mailbox_hip_prefill_import(impl_->prefill, shape, impl_->prefill_x.data(),
                                       impl_->prefill_scales.data(), impl_->prefill_ids.data(),
                                       impl_->prefill_weights.data(), count, impl_->stream);
-    impl_->enqueue_prefill_experts(shape.layer, shape.tokens, shape.row_scales, count, result);
+    impl_->enqueue_prefill_experts(shape.layer, shape.tokens, shape.form.scale_bytes != 0, count,
+                                   result);
     impl_->computed[slot].record(impl_->stream);
     impl_->computed[slot].wait(impl_->response_stream);
     expert_mailbox_hip_prefill_export(impl_->prefill, shape, result, count, impl_->response_stream);
@@ -376,11 +491,19 @@ void ExpertHelperExecution::seal_prefill_round() {
     impl_->pending = true;
 }
 
+namespace {
+// Device bytes of the family's helper Op workspace for calls of up to `tokens` columns.
+std::size_t helper_workspace_bytes(bool moe, std::uint32_t tokens) {
+    const auto columns = static_cast<std::int32_t>(tokens);
+    return moe ? ops::MoeHelperExpertsWorkspace::device_bytes(columns)
+               : ops::IqClampedExpertsHelperWorkspace::device_bytes(columns);
+}
+} // namespace
+
 std::size_t ExpertHelperExecution::device_bytes() const noexcept {
-    std::size_t bytes = ops::MoeHelperExpertsWorkspace::device_bytes(
-        static_cast<std::int32_t>(impl_->capacity));
-    for (const HipBuffer* buffer : {&impl_->x, &impl_->ids, &impl_->weights, &impl_->count,
-                                    &impl_->publication}) {
+    std::size_t bytes = helper_workspace_bytes(impl_->moe(), impl_->capacity);
+    for (const HipBuffer* buffer : {&impl_->x, &impl_->scales, &impl_->ids, &impl_->weights,
+                                    &impl_->count, &impl_->publication}) {
         bytes += buffer->size();
     }
     return bytes + prefill_device_bytes();
@@ -389,8 +512,7 @@ std::size_t ExpertHelperExecution::device_bytes() const noexcept {
 std::size_t ExpertHelperExecution::prefill_device_bytes() const noexcept {
     return impl_->prefill_x.size() + impl_->prefill_scales.size() + impl_->prefill_ids.size() +
            impl_->prefill_weights.size() + impl_->prefill_y.size() + impl_->prefill_counts.size() +
-           ops::MoeHelperExpertsWorkspace::device_bytes(
-               static_cast<std::int32_t>(impl_->prefill_capacity));
+           helper_workspace_bytes(impl_->moe(), impl_->prefill_capacity);
 }
 
 void ExpertHelperExecution::retire_joined_round() noexcept { impl_->pending = false; }

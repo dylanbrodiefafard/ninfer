@@ -85,7 +85,7 @@ int main() {
             }
             expected_bytes += record.source.size();
         }
-        if (result.bytes != expected_bytes || result.records != 7) {
+        if (result.bytes != expected_bytes || result.parts != 7) {
             throw std::runtime_error("helper upload byte accounting mismatch");
         }
         bool invalid = false;
@@ -154,7 +154,7 @@ int main() {
         }
         std::printf("upload records=%zu bytes=%zu elapsed=%.6f checksum=ok exact-readback=ok "
                     "untouched-gaps=ok stray-source=rejected settle=ok\n",
-                    result.records, result.bytes, result.elapsed_seconds);
+                    result.parts, result.bytes, result.elapsed_seconds);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

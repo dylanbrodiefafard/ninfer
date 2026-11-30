@@ -43,7 +43,32 @@ void mailbox_test_fuzz_reader(const std::uint64_t*, const std::uint64_t*, double
 void mailbox_test_hip_copy_loop(const std::atomic<bool>&, const HipStream&);
 
 namespace {
-constexpr std::uint32_t kLayers = kExpertMailboxLayers;
+// The MoE family's mailbox geometry (runtime/expert_offload/expert_model.h), which every case but
+// iq-geometry runs: 48 layers, BF16 [2560] activations, ten routes, BF16 [2560] partials; A8
+// prefill is E4M3 [2560] with one FP32 row scale, and A16 prefill rows are BF16 [2560].
+constexpr ExpertMailboxGeometry kGeometry{
+    .layers       = 48,
+    .routes       = 10,
+    .scale_bytes  = 0,
+    .result_bytes = 5120,
+    .prefill_a8   = {.activation_bytes = 2560, .scale_bytes = 4},
+    .prefill_a16  = true};
+// The IQ family's (DeepSeek-V4.1-Flash): 40 layers, int8 [5120] codes with 160 FP32 group scales
+// per column, six routes, BF16 [5120] partials, and prefill in that A8 form only.
+constexpr ExpertMailboxGeometry kIqGeometry{
+    .layers       = 40,
+    .routes       = 6,
+    .scale_bytes  = 640,
+    .result_bytes = 10240,
+    .prefill_a8   = {.activation_bytes = 5120, .scale_bytes = 640},
+    .prefill_a16  = false};
+static_assert(expert_mailbox_geometry_valid(kGeometry) &&
+              expert_mailbox_geometry_valid(kIqGeometry));
+constexpr std::size_t kExpertDecodeResultBytes  = kGeometry.result_bytes;
+constexpr std::size_t kExpertPrefillResultBytes = kGeometry.result_bytes;
+constexpr std::size_t kExpertPrefillPlaneBytes  = expert_route_plane_bytes(kGeometry);
+constexpr std::size_t kExpertPrefillScaleBytes  = kGeometry.prefill_a8.scale_bytes;
+constexpr std::uint32_t kLayers                 = kGeometry.layers;
 // Every panel is sized for the widest round; rounds use a prefix of each layer's slice.
 constexpr std::uint32_t kTokens = kExpertMailboxMaxTokens;
 
@@ -158,7 +183,7 @@ struct Panels {
         const ExpertMailboxView view = box.hip_view(ring);
         const auto* staged           = static_cast<const std::uint64_t*>(publication.data());
         const bool signalled = t <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
-        expert_mailbox_hip_import(view, layer, hx.data(), hi.data(), hw.data(),
+        expert_mailbox_hip_import(view, layer, hx.data(), nullptr, hi.data(), hw.data(),
                                   static_cast<std::uint32_t*>(hn.data()),
                                   static_cast<std::uint64_t*>(publication.data()), t, stream);
         mailbox_test_nonce(hx.data(), hi.data(), hw.data(), view.slots[layer].partial,
@@ -177,7 +202,7 @@ struct Panels {
         expert_mailbox_cuda_publish(
             view, layer,
             static_cast<std::byte*>(x.data) + layer_index * kTokens * kExpertActivationBytes,
-            static_cast<std::byte*>(ids.data) + layer_index * kTokens * 40,
+            nullptr, static_cast<std::byte*>(ids.data) + layer_index * kTokens * 40,
             static_cast<std::byte*>(weights.data) + layer_index * kTokens * 40,
             static_cast<std::uint32_t*>(count.data), t, stream);
     }
@@ -259,7 +284,7 @@ void replay() {
     const DeviceStamps stamps;
     panels.stamps = stamps.data;
     StampEnds ends;
-    ExpertMailbox box(kTokens, 0, 0);
+    ExpertMailbox box(kGeometry, kTokens, 0, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     // Changing packed T reuses the same slots/ingress; graph shape is fixed within each replay.
     // 47 is the widest mapped-copy round, 48 the narrowest DMA round and 96 the widest one. On
@@ -298,7 +323,7 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(t, 0, 0);
+    ExpertMailbox box(kGeometry, t, 0, 0);
     // Above T1, nine compact tokens make three active CTAs (the last partial) of the T20 import's
     // five and of the response acquire's ceil(T / 4), so every failure mode also covers the
     // observing CTAs' exit, those with tokens and those without, without a payload read.
@@ -316,7 +341,7 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
     if (mode != "cuda-deadline") { panels.helper(box, 0, t, hip); }
     if (mode == "late-cancel") {
         expert_mailbox_cuda_publish(box.cuda_view(ExpertDecodeRing::Primary), 0, panels.x.data,
-                                    panels.ids.data, panels.weights.data,
+                                    nullptr, panels.ids.data, panels.weights.data,
                                     static_cast<std::uint32_t*>(panels.count.data), t, cuda.value);
         cuda_check(cudaStreamSynchronize(cuda.value));
         hip.synchronize(); // response exists, but CUDA has not acquired it
@@ -381,7 +406,7 @@ void teardown() {
     panels.initialize(hip);
     panels.input(1, 0x12345678U);
     {
-        ExpertMailbox box(kTokens, 0, 0);
+        ExpertMailbox box(kGeometry, kTokens, 0, 0);
         HipGraph helper(hip);
         for (std::uint32_t l = 0; l < kLayers; ++l) { panels.helper(box, l, kTokens, hip); }
         helper.instantiate();
@@ -393,7 +418,7 @@ void teardown() {
     }
     panels.output(1, 0x12345678U, hip);
     {
-        ExpertMailbox box(1, 0, 0);
+        ExpertMailbox box(kGeometry, 1, 0, 0);
         static_cast<void>(box.begin(1, 0, cuda.value, hip));
         panels.helper(box, 0, 1, hip);
         // Active destructor must cancel and join before alias unregistration.
@@ -408,7 +433,7 @@ void host_exception_reuse() {
     Panels panels;
     panels.initialize(hip);
     for (const auto tokens : {1U, 48U, kTokens}) {
-        ExpertMailbox box(tokens, 0, 0);
+        ExpertMailbox box(kGeometry, tokens, 0, 0);
         HipGraph helper(hip);
         for (std::uint32_t layer = 0; layer < 48; ++layer) {
             panels.helper(box, layer, tokens, hip);
@@ -487,7 +512,7 @@ void split_rounds() {
         half.stamps = stamps.data;
     }
     StampEnds ends;
-    ExpertMailbox box(kTokens, kSplitCapacity, 0);
+    ExpertMailbox box(kGeometry, kTokens, kSplitCapacity, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     for (const auto& [t, first] :
          {std::pair{18U, 6U}, std::pair{32U, 16U}, std::pair{40U, 16U}, std::pair{96U, 48U}}) {
@@ -523,7 +548,7 @@ void split_failure(const std::string& mode) {
     HipStream hip;
     std::array<Panels, 2> panels;
     for (auto& half : panels) { half.initialize(hip); }
-    ExpertMailbox box(kTokens, kSplitCapacity, 0);
+    ExpertMailbox box(kGeometry, kTokens, kSplitCapacity, 0);
     constexpr std::uint32_t t = 32, first = 16;
     const std::array<std::uint32_t, 2> packet{first, t - first};
     for (std::size_t h = 0; h < 2; ++h) { panels[h].input(packet[h], split_seed(h, 0)); }
@@ -584,7 +609,7 @@ void split_host_abort() {
     HipStream hip;
     std::array<Panels, 2> panels;
     for (auto& half : panels) { half.initialize(hip); }
-    ExpertMailbox box(kTokens, kSplitCapacity, 0);
+    ExpertMailbox box(kGeometry, kTokens, kSplitCapacity, 0);
     constexpr std::uint32_t t = 32, first = 16;
     const std::array<std::uint32_t, 2> packet{first, t - first};
     for (std::size_t h = 0; h < 2; ++h) { panels[h].input(packet[h], split_seed(h, 0)); }
@@ -637,7 +662,7 @@ void stale_words() {
     HipStream hip;
     std::array<Panels, 2> panels;
     for (auto& half : panels) { half.initialize(hip); }
-    ExpertMailbox box(kTokens, kSplitCapacity, 0);
+    ExpertMailbox box(kGeometry, kTokens, kSplitCapacity, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     const std::array<ExpertMailboxView, 2> host{box.host_view(ExpertDecodeRing::Primary),
                                                 box.host_view(ExpertDecodeRing::Split)};
@@ -689,7 +714,7 @@ void failed_response(bool host_cancel) {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(1, 0, 0);
+    ExpertMailbox box(kGeometry, 1, 0, 0);
     ExpertDecodeHeader* const response = box.host_view(ExpertDecodeRing::Primary).slots[0].response;
     panels.input(1, 0x0badf00dU);
     const auto sequence = box.begin(1, 0, cuda.value, hip);
@@ -763,7 +788,7 @@ void cuda_copy_loop(const std::atomic<bool>& stop) {
 void word_atomicity(double seconds) {
     CudaStream cuda;
     HipStream hip, hip_copies;
-    const ExpertMailbox box(1, 0, 0);
+    const ExpertMailbox box(kGeometry, 1, 0, 0);
     const ExpertMailboxView c = box.cuda_view(ExpertDecodeRing::Primary);
     const ExpertMailboxView h = box.hip_view(ExpertDecodeRing::Primary);
     CudaBuffer cuda_result(sizeof(mailbox_fuzz::FuzzResult)), cuda_steps(sizeof(std::uint64_t));
@@ -851,7 +876,7 @@ void late_finish() {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(1, 0, 0);
+    ExpertMailbox box(kGeometry, 1, 0, 0);
     panels.input(1, 0x31415926U);
     for (int round = 0; round < 2; ++round) {
         static_cast<void>(box.begin(1, 0, cuda.value, hip));
@@ -878,7 +903,7 @@ void asynchronous_error() {
     cuda_check(cudaStreamCreateWithFlags(&cuda, cudaStreamNonBlocking));
     HipStream hip;
     {
-        ExpertMailbox box(1, 0, 0);
+        ExpertMailbox box(kGeometry, 1, 0, 0);
         static_cast<void>(box.begin(1, 0, cuda, hip));
         mailbox_test_delay(hip); // The CUDA fault must still join independently queued HIP work.
         const auto launch = mailbox_test_cuda_error(cuda);
@@ -905,7 +930,7 @@ void asynchronous_error() {
 void round_deadline() {
     CudaStream cuda;
     HipStream hip;
-    ExpertMailbox box(1, 0, 0);
+    ExpertMailbox box(kGeometry, 1, 0, 0);
     static_cast<void>(box.begin(1, 0, cuda.value, hip));
     std::this_thread::sleep_for(std::chrono::seconds(31));
     bool deadline = false;
@@ -927,7 +952,7 @@ void prefill_round(bool inject_failure) {
     constexpr std::uint32_t kRequests = 6, kCapacity = 64;
     CudaStream cuda;
     HipStream hip, response;
-    ExpertMailbox box(1, 0, kCapacity);
+    ExpertMailbox box(kGeometry, 1, 0, kCapacity);
     HipBuffer ax(kCapacity * kExpertActivationBytes), sc(kCapacity * kExpertPrefillScaleBytes),
         hi(kCapacity * kExpertPrefillPlaneBytes), hw(kCapacity * kExpertPrefillPlaneBytes),
         out(std::size_t{kExpertPrefillRing} * kCapacity * kExpertPrefillResultBytes),
@@ -963,11 +988,11 @@ void prefill_round(bool inject_failure) {
         }
     }
     const auto shape = [&](std::uint32_t k) {
-        return ExpertPrefillShape{.request              = k,
-                                  .layer                = 40 + k,
-                                  .tokens               = width[k],
-                                  .activation_row_bytes = kExpertActivationBytes,
-                                  .row_scales           = false};
+        return ExpertPrefillShape{
+            .request = k,
+            .layer   = 40 + k,
+            .tokens  = width[k],
+            .form    = {.activation_bytes = kExpertActivationBytes, .scale_bytes = 0}};
     };
     static_cast<void>(box.begin_prefill(kRequests, cuda.value, hip, response));
     if (inject_failure) { mailbox_test_fail(box.hip_view(ExpertDecodeRing::Primary), hip); }
@@ -1049,7 +1074,7 @@ void prefill_cancel_mid_round() {
     CudaBuffer x(kCapacity * kExpertActivationBytes), ids(kCapacity * kExpertPrefillPlaneBytes),
         weights(kCapacity * kExpertPrefillPlaneBytes), result(kResultBytes),
         unseen_cancel(sizeof(ExpertWireCancellation));
-    ExpertMailbox box(1, 0, kCapacity);
+    ExpertMailbox box(kGeometry, 1, 0, kCapacity);
     const auto cuda_view = box.cuda_prefill_view();
     const auto hip_view  = box.hip_prefill_view();
     // The third acquire models a primary that cannot see the host cancel line yet. It still
@@ -1063,17 +1088,18 @@ void prefill_cancel_mid_round() {
     cuda_check(cudaDeviceSynchronize());
     hip_zero(table.data(), table.size(), hip);
     hip_zero(scales.data(), scales.size(), hip);
-    std::array<ExpertHelperBank, kLayers> banks;
-    banks.fill({.records       = static_cast<const std::uint64_t*>(table.data()),
-                .matrix_scales = static_cast<const float*>(scales.data())});
+    std::vector<ExpertHelperBank> banks(
+        kLayers, {.records       = static_cast<const std::uint64_t*>(table.data()),
+                  .matrix_scales = static_cast<const float*>(scales.data())});
     ExpertHelperExecution execution(box.hip_view(ExpertDecodeRing::Primary), std::nullopt, hip_view,
-                                    banks, 1, 1, HelperPipeline::Disabled, hip, response);
+                                    ExpertHelperBanks(banks), 1, 1, HelperPipeline::Disabled, hip,
+                                    response);
     const auto shape = [](std::uint32_t k) {
-        return ExpertPrefillShape{.request              = k,
-                                  .layer                = k,
-                                  .tokens               = kCapacity,
-                                  .activation_row_bytes = kExpertActivationBytes,
-                                  .row_scales           = false};
+        return ExpertPrefillShape{
+            .request = k,
+            .layer   = k,
+            .tokens  = kCapacity,
+            .form    = {.activation_bytes = kExpertActivationBytes, .scale_bytes = 0}};
     };
     const auto submit = [&](std::uint32_t k) {
         expert_mailbox_cuda_prefill_publish(cuda_view, shape(k), x.data, nullptr, ids.data,
@@ -1141,11 +1167,11 @@ void prefill_cancel_mid_round() {
 
 // One shape per request of a fault test round: full 64-token A16 packets, layer k.
 ExpertPrefillShape fault_shape(std::uint32_t k) {
-    return ExpertPrefillShape{.request              = k,
-                              .layer                = k,
-                              .tokens               = 64,
-                              .activation_row_bytes = kExpertActivationBytes,
-                              .row_scales           = false};
+    return ExpertPrefillShape{
+        .request = k,
+        .layer   = k,
+        .tokens  = 64,
+        .form    = {.activation_bytes = kExpertActivationBytes, .scale_bytes = 0}};
 }
 
 // Six requests queued in the production order (publish k, collect k - 1) against a helper that
@@ -1156,7 +1182,7 @@ void prefill_stalled_helper() {
     constexpr std::uint32_t kRequests = 6, kCapacity = 64;
     CudaStream cuda;
     HipStream hip, response;
-    ExpertMailbox box(1, 0, kCapacity);
+    ExpertMailbox box(kGeometry, 1, 0, kCapacity);
     CudaBuffer x(kCapacity * kExpertActivationBytes), ids(kCapacity * kExpertPrefillPlaneBytes),
         weights(kCapacity * kExpertPrefillPlaneBytes),
         result(kCapacity * kExpertPrefillResultBytes);
@@ -1208,7 +1234,7 @@ void prefill_stalled_primary() {
     constexpr std::uint32_t kRequests = 6, kCapacity = 64;
     CudaStream cuda;
     HipStream hip, response;
-    ExpertMailbox box(1, 0, kCapacity);
+    ExpertMailbox box(kGeometry, 1, 0, kCapacity);
     HipBuffer ax(kCapacity * kExpertActivationBytes), sc(kCapacity * kExpertPrefillScaleBytes),
         hi(kCapacity * kExpertPrefillPlaneBytes), hw(kCapacity * kExpertPrefillPlaneBytes),
         out(std::size_t{kExpertPrefillRing} * kCapacity * kExpertPrefillResultBytes),
@@ -1268,7 +1294,7 @@ void prefill_cuda_fault() {
     HipStream hip, response;
     double seconds = 0;
     {
-        ExpertMailbox box(1, 0, kCapacity);
+        ExpertMailbox box(kGeometry, 1, 0, kCapacity);
         HipBuffer ax(kCapacity * kExpertActivationBytes), sc(kCapacity * kExpertPrefillScaleBytes),
             hi(kCapacity * kExpertPrefillPlaneBytes), hw(kCapacity * kExpertPrefillPlaneBytes),
             out(std::size_t{kExpertPrefillRing} * kCapacity * kExpertPrefillResultBytes),
@@ -1324,7 +1350,7 @@ void host_abort() {
     Panels a, b;
     a.initialize(hip_a);
     b.initialize(hip_b);
-    ExpertMailbox box_a(kTokens, 0, 0), box_b(kTokens, 0, 0);
+    ExpertMailbox box_a(kGeometry, kTokens, 0, 0), box_b(kGeometry, kTokens, 0, 0);
     constexpr std::uint32_t t = 4;
     a.input(t, 0x0a0b0c0dU);
     b.input(t, 0x1a1b1c1dU);
@@ -1409,6 +1435,179 @@ void shared_host_alias(const HipDevice& device) {
 }
 } // namespace
 
+// The IQ family's geometry end to end: decode rounds over its 40 layers at mapped (T < 48) and
+// request-DMA (T >= 48) widths, with partial, full and empty compact counts, then a prefill round
+// in its A8 form. Every layer's request carries its own int8 code, FP32 scale, id and weight
+// rows; the HIP side records what each import staged (activations, scales and both route planes,
+// copied out in stream order before the next layer's import reuses the staging) and answers with
+// its own BF16 rows through expert_mailbox_hip_store_partial. The CUDA acquire must land exactly
+// those rows and leave every row past the compact count untouched; the prefill request's planes
+// and response must arrive exactly.
+void iq_geometry() {
+    constexpr const ExpertMailboxGeometry& g = kIqGeometry;
+    constexpr std::uint32_t kIqLayers        = g.layers;
+    constexpr std::size_t kScaleBytes        = g.scale_bytes;
+    constexpr std::size_t kRouteBytes        = expert_route_plane_bytes(g);
+    constexpr std::size_t kResultBytes       = g.result_bytes;
+    CudaStream cuda;
+    HipStream hip, response;
+    constexpr std::uint32_t kPrefill = 64;
+    ExpertMailbox box(g, kTokens, 0, kPrefill);
+    qualify_expert_mailbox(box, cuda.value, hip);
+    const std::size_t rows = std::size_t{kIqLayers} * kTokens;
+    // Plane p of row r (layer-major rows of kTokens) holds words pattern(p, r, i).
+    const auto pattern = [](std::uint32_t plane, std::size_t row, std::size_t word,
+                            std::uint32_t seed) {
+        return static_cast<std::uint32_t>(seed ^ (plane << 28U) ^ (row << 11U) ^ word);
+    };
+    const std::array<std::size_t, 5> row_bytes = {kExpertActivationBytes, kScaleBytes, kRouteBytes,
+                                                  kRouteBytes, kResultBytes};
+    const auto fill = [&](std::uint32_t plane, std::size_t count, std::uint32_t seed) {
+        std::vector<std::uint32_t> words(count * row_bytes[plane] / 4);
+        const std::size_t per_row = row_bytes[plane] / 4;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            words[i] = pattern(plane, i / per_row, i % per_row, seed);
+        }
+        return words;
+    };
+    CudaBuffer x(rows * kExpertActivationBytes), sc(rows * kScaleBytes), ids(rows * kRouteBytes),
+        weights(rows * kRouteBytes), out(rows * kResultBytes), count(4);
+    HipBuffer hx(kTokens * kExpertActivationBytes), hs(kTokens * kScaleBytes),
+        hi(kTokens * kRouteBytes), hw(kTokens * kRouteBytes), hn(4), publication(8),
+        partials(rows * kResultBytes);
+    for (const auto t : {1U, 5U, 46U, 47U, 48U, 60U, kTokens}) {
+        for (const std::uint32_t n : {t, t - 1, 0U}) {
+            const std::uint32_t seed                = 0x5a000000U ^ (t << 8U) ^ n;
+            const std::array<CudaBuffer*, 4> planes = {&x, &sc, &ids, &weights};
+            for (std::uint32_t p = 0; p < planes.size(); ++p) {
+                const auto words = fill(p, rows, seed);
+                cuda_check(cudaMemcpy(planes[p]->data, words.data(), words.size() * 4,
+                                      cudaMemcpyHostToDevice));
+            }
+            const auto answer = fill(4, rows, ~seed);
+            hip_copy_to_device(partials.data(), answer.data(), answer.size() * 4, hip);
+            hip.synchronize();
+            cuda_check(cudaMemcpy(count.data, &n, 4, cudaMemcpyHostToDevice));
+            cuda_check(cudaMemset(out.data, 0xcd, rows * kResultBytes));
+            static_cast<void>(box.begin(t, 0, cuda.value, hip));
+            const auto at = [](const CudaBuffer& buffer, std::size_t offset) {
+                return static_cast<std::byte*>(buffer.data) + offset;
+            };
+            for (std::uint32_t l = 0; l < kIqLayers; ++l) {
+                const std::size_t row        = std::size_t{l} * kTokens;
+                const ExpertMailboxView view = box.cuda_view(ExpertDecodeRing::Primary);
+                expert_mailbox_cuda_publish(view, l, at(x, row * kExpertActivationBytes),
+                                            at(sc, row * kScaleBytes), at(ids, row * kRouteBytes),
+                                            at(weights, row * kRouteBytes),
+                                            static_cast<std::uint32_t*>(count.data), t, cuda.value);
+                expert_mailbox_cuda_acquire(view, l, static_cast<std::uint32_t*>(count.data),
+                                            at(out, row * kResultBytes), cuda.value);
+            }
+            // What every layer's import staged, rows [0, n) of each plane.
+            std::vector<std::vector<std::uint32_t>> staged(std::size_t{kIqLayers} * 4);
+            const std::array<const HipBuffer*, 4> staging = {&hx, &hs, &hi, &hw};
+            const ExpertMailboxView view                  = box.hip_view(ExpertDecodeRing::Primary);
+            for (std::uint32_t l = 0; l < kIqLayers; ++l) {
+                expert_mailbox_hip_import(view, l, hx.data(), hs.data(), hi.data(), hw.data(),
+                                          static_cast<std::uint32_t*>(hn.data()),
+                                          static_cast<std::uint64_t*>(publication.data()), t, hip);
+                for (std::uint32_t p = 0; p < staging.size(); ++p) {
+                    auto& copy = staged[std::size_t{l} * 4 + p];
+                    copy.resize(n * row_bytes[p] / 4);
+                    if (n != 0) {
+                        hip_copy_to_host(copy.data(), staging[p]->data(), copy.size() * 4, hip);
+                    }
+                }
+                expert_mailbox_hip_store_partial(
+                    view, l,
+                    static_cast<const std::byte*>(partials.data()) +
+                        std::size_t{l} * kTokens * kResultBytes,
+                    static_cast<std::uint32_t*>(hn.data()),
+                    static_cast<const std::uint64_t*>(publication.data()), t, hip);
+            }
+            expert_mailbox_hip_round_end(view, hip);
+            box.finish();
+            const std::array<std::vector<std::uint32_t>, 4> sent = {
+                fill(0, rows, seed), fill(1, rows, seed), fill(2, rows, seed), fill(3, rows, seed)};
+            for (std::uint32_t l = 0; l < kIqLayers; ++l) {
+                for (std::uint32_t p = 0; p < staging.size(); ++p) {
+                    const std::size_t first = std::size_t{l} * kTokens * row_bytes[p] / 4;
+                    require(std::equal(staged[std::size_t{l} * 4 + p].begin(),
+                                       staged[std::size_t{l} * 4 + p].end(),
+                                       sent[p].begin() + static_cast<std::ptrdiff_t>(first)),
+                            "IQ import staged other request bytes");
+                }
+            }
+            std::vector<std::uint32_t> landed(rows * kResultBytes / 4);
+            cuda_check(
+                cudaMemcpy(landed.data(), out.data, landed.size() * 4, cudaMemcpyDeviceToHost));
+            constexpr std::size_t kResultWords = kResultBytes / 4;
+            for (std::size_t r = 0; r < rows; ++r) {
+                const bool written = r % kTokens < n;
+                for (std::size_t i = 0; i < kResultWords; ++i) {
+                    require(landed[r * kResultWords + i] ==
+                                (written ? answer[r * kResultWords + i] : 0xcdcdcdcdU),
+                            "IQ response rows mismatch or untouched tail written");
+                }
+            }
+        }
+        std::printf("mailbox iq T=%u layers=%u counts=T,T-1,0 planes=ok\n", t, kIqLayers);
+    }
+
+    // One A8 prefill request: codes, scales and route planes in, BF16 rows out.
+    constexpr std::uint32_t kN = 37;
+    const ExpertPrefillShape shape{
+        .request = 0, .layer = kIqLayers - 1, .tokens = kN, .form = g.prefill_a8};
+    CudaBuffer px(kN * kExpertActivationBytes), ps(kN * kScaleBytes), pi(kN * kRouteBytes),
+        pw(kN * kRouteBytes), result(kN * kResultBytes);
+    HipBuffer ax(kPrefill * kExpertActivationBytes), as(kPrefill * kScaleBytes),
+        ai(kPrefill * kRouteBytes), aw(kPrefill * kRouteBytes), reply(kN * kResultBytes), pn(4);
+    const std::array<CudaBuffer*, 4> sources = {&px, &ps, &pi, &pw};
+    for (std::uint32_t p = 0; p < sources.size(); ++p) {
+        const auto words = fill(p, kN, 0x77000000U);
+        cuda_check(
+            cudaMemcpy(sources[p]->data, words.data(), words.size() * 4, cudaMemcpyHostToDevice));
+    }
+    const auto answer = fill(4, kN, 0x99000000U);
+    hip_copy_to_device(reply.data(), answer.data(), answer.size() * 4, hip);
+    hip.synchronize();
+    static_cast<void>(box.begin_prefill(1, cuda.value, hip, response));
+    expert_mailbox_cuda_prefill_publish(box.cuda_prefill_view(), shape, px.data, ps.data, pi.data,
+                                        pw.data, cuda.value);
+    expert_mailbox_hip_prefill_import(box.hip_prefill_view(), shape, ax.data(), as.data(),
+                                      ai.data(), aw.data(), static_cast<std::uint32_t*>(pn.data()),
+                                      hip);
+    HipEvent imported;
+    imported.record(hip);
+    imported.wait(response);
+    expert_mailbox_hip_prefill_export(box.hip_prefill_view(), shape, reply.data(),
+                                      static_cast<std::uint32_t*>(pn.data()), response);
+    expert_mailbox_cuda_prefill_acquire(box.cuda_prefill_view(), shape, result.data, cuda.value);
+    box.finish();
+    const std::array<const HipBuffer*, 4> imports = {&ax, &as, &ai, &aw};
+    for (std::uint32_t p = 0; p < imports.size(); ++p) {
+        std::vector<std::uint32_t> got(kN * row_bytes[p] / 4);
+        hip_copy_to_host(got.data(), imports[p]->data(), got.size() * 4, hip);
+        hip.synchronize();
+        require(got == fill(p, kN, 0x77000000U), "IQ prefill request plane mismatch");
+    }
+    std::vector<std::uint32_t> got(answer.size());
+    cuda_check(cudaMemcpy(got.data(), result.data, got.size() * 4, cudaMemcpyDeviceToHost));
+    require(got == answer, "IQ prefill response mismatch");
+    // The A16 form is not the IQ geometry's.
+    bool refused = false;
+    try {
+        expert_mailbox_cuda_prefill_publish(box.cuda_prefill_view(),
+                                            {.request = 0,
+                                             .layer   = 0,
+                                             .tokens  = 1,
+                                             .form = {.activation_bytes = 5120, .scale_bytes = 0}},
+                                            px.data, nullptr, pi.data, pw.data, cuda.value);
+    } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "an A16 prefill request passed the IQ geometry's shape check");
+    std::printf("mailbox iq prefill tokens=%u planes=ok bytes=%zu\n", kN, box.bytes());
+}
+
 int main(int argc, char** argv) {
     try {
         HipDevice device("0000:13:00.0");
@@ -1449,6 +1648,8 @@ int main(int argc, char** argv) {
             shared_host_alias(device);
         } else if (argc == 2 && std::string_view(argv[1]) == "host-abort") {
             host_abort();
+        } else if (argc == 2 && std::string_view(argv[1]) == "iq-geometry") {
+            iq_geometry();
         } else if (argc == 2 && !skip_hip_deadline) {
             failure_case(argv[1]);
         } else if (argc == 3) {
@@ -1457,6 +1658,7 @@ int main(int argc, char** argv) {
             failure_case(argv[1], static_cast<std::uint32_t>(std::stoul(argv[2])));
         } else {
             replay();
+            iq_geometry();
             prefill_round(false);
             prefill_round(true);
             prefill_cancel_mid_round();
@@ -1479,7 +1681,7 @@ int main(int argc, char** argv) {
             failed_response(true);
             failed_response(false);
             round_deadline();
-            { ExpertMailbox idle(1, 0, 0); }
+            { ExpertMailbox idle(kGeometry, 1, 0, 0); }
             std::puts("mailbox idle teardown=ok");
         }
         return EXIT_SUCCESS;

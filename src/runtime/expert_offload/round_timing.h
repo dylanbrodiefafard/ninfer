@@ -6,6 +6,7 @@
 // other. Pure host code; the Program feeds it at settled round boundaries.
 
 #include "core/expert_mailbox_protocol.h"
+#include "runtime/expert_offload/expert_model.h"
 
 #include <array>
 #include <cstdint>
@@ -29,7 +30,7 @@ struct RoundShape {
 
 // Per-layer durations of a helper round, microseconds, indexed [ring][layer]; ring 1 is used
 // only by split rounds.
-using LayerTimes = std::array<std::array<double, kExpertMailboxLayers>, 2>;
+using LayerTimes = std::array<std::array<double, kMoeOffloadLayers>, 2>;
 
 // One helper packet, from its request header and route plane in the mailbox: its packet columns
 // T, its compact tokens N (the tokens with a helper route) and its active helper routes.
@@ -37,7 +38,7 @@ struct PacketCounts {
     std::uint32_t columns = 0, tokens = 0, routes = 0;
 };
 
-using LayerPackets = std::array<std::array<PacketCounts, kExpertMailboxLayers>, 2>;
+using LayerPackets = std::array<std::array<PacketCounts, kMoeOffloadLayers>, 2>;
 
 // The round's lookups and demand misses in the 5090 cache's admission domain (decode admit
 // counters), per codec (ops::MoeExpertCodec order: NVFP4, F3). With a helper the domain is the F3

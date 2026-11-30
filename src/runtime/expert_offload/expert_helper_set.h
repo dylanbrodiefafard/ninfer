@@ -125,14 +125,19 @@ public:
     [[nodiscard]] ExpertHelperPlacement plan(const ExpertOffloadModel& model,
                                              const ExpertSlotPlan& fixed_primary,
                                              std::size_t primary_flex_slots) const;
-    // Called once, after capture and before uploading any records: plans, registers
-    // upload_source (the record pass's read slots, upload_fences of them, which must outlive the
-    // upload and which nothing may read or write during this call) for every helper device, runs
-    // every helper's alias nonce on it and places every helper's bank in role order.
+    // Called once, after capture and before uploading any records, for the MoE family: plans,
+    // registers upload_source (the record pass's read slots, upload_fences of them, which must
+    // outlive the upload and which nothing may read or write during this call) for every helper
+    // device, runs every helper's alias nonce on it and places every helper's bank in role order.
     void place(const ExpertOffloadModel& model, const ExpertSlotPlan& fixed_primary,
                std::size_t primary_flex_slots, std::span<std::byte> upload_source,
                std::size_t upload_fences);
-    // Require place.
+    // The same, once, for another family, whose target planned the banks itself from the helpers'
+    // bank_budget: banks[i] names the records of the helper of role index i (one bank per helper,
+    // every record, disjoint; std::invalid_argument otherwise). Static residency, no flex slots.
+    void place(const ExpertOffloadModel& model, std::span<const std::vector<bool>> banks,
+               std::span<std::byte> upload_source, std::size_t upload_fences);
+    // MoE family only; require the MoE place.
     [[nodiscard]] const ExpertHelperPlacement& placement() const;
     [[nodiscard]] const ExpertSlotPlan& primary_plan() const;
 
@@ -232,6 +237,13 @@ private:
 
     [[nodiscard]] Plan plan_banks(const ExpertOffloadModel& model, const ExpertSlotPlan& fixed,
                                   std::size_t primary_flex_slots) const;
+    // Both place forms after planning: registers the upload source for every helper device,
+    // qualifies its aliases and places each helper's bank with its registration reserve.
+    void place_banks(const ExpertOffloadModel& model,
+                     const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
+                     std::size_t primary_flex_slots,
+                     const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
+                     std::span<std::byte> upload_source, std::size_t upload_fences);
     // Runs one startup step of the helper of role index `owner` (its construction or placement,
     // or the read slots' registration) and charges every drop of another helper's free VRAM
     // during it to that helper: as foreign use on a shared device, as registration use on a
@@ -260,6 +272,8 @@ private:
     // Each helper's address by role index (0 hot, 1 cold), and describe()'s line.
     std::array<std::string, kMaxExpertHelpers> pcis_;
     std::string description_;
+    // Set by either place form; placement_ and primary_ only by the MoE one.
+    bool placed_ = false;
     std::optional<ExpertHelperPlacement> placement_;
     std::optional<ExpertSlotPlan> primary_;
     // Ended after every helper's upload joined (finish_upload, release_upload).

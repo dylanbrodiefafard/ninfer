@@ -253,16 +253,14 @@ std::size_t tail_store_mapping_bytes(const LoadedModel& model,
 // The expert-offload view of the model's routed experts: their codecs and per-layer record
 // metadata, with the compiled routing counts that place them (expert_helper_profile.h).
 ExpertOffloadModel expert_offload_model(const LoadedModel& model) {
-    ExpertOffloadModel view{.codecs           = model.expert_records().codecs(),
-                            .layers           = {},
-                            .placement_counts = kExpertHelperCalibCounts};
-    view.layers.reserve(model.view().layers.size());
+    MoeExpertRecords records{.codecs = model.expert_records().codecs(), .layers = {}};
+    records.layers.reserve(model.view().layers.size());
     for (const auto& layer : model.view().layers) {
-        view.layers.push_back(
+        records.layers.push_back(
             {.matrix_scales = static_cast<const float*>(layer.experts.matrix_scales.data),
              .f3_books      = layer.experts.f3_books});
     }
-    return view;
+    return {.records = std::move(records), .placement_counts = kExpertHelperCalibCounts};
 }
 
 // The helper's fixed pools from the free bytes after graph upload. Besides the runtime headroom
@@ -532,7 +530,7 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
                     uploaded[bank]         = true;
                     const std::uint64_t checksum =
                         helpers.helper(hot ? ExpertHelperRole::Hot : ExpertHelperRole::Cold)
-                            .upload_record(record.index, record.bytes);
+                            .upload_record(record.index, 0, record.bytes);
                     if (adaptive) { records.checksums[index] = checksum; }
                     bank_written[bank].fetch_add(1, std::memory_order_relaxed);
                     if (mirror_destination[index] != 0) {
@@ -723,8 +721,8 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, std::int32_t lanes,
     }
     const auto publish = [&](const ExpertRoundPanels& ring, std::uint32_t first_layer,
                              std::uint32_t columns) {
-        for (std::uint32_t layer = first_layer; layer < kExpertMailboxLayers; ++layer) {
-            expert_mailbox_cuda_publish(ring.mailbox, layer, nullptr, nullptr, nullptr,
+        for (std::uint32_t layer = first_layer; layer < kMoeOffloadLayers; ++layer) {
+            expert_mailbox_cuda_publish(ring.mailbox, layer, nullptr, nullptr, nullptr, nullptr,
                                         ring.compact_count, columns, stream);
         }
     };
@@ -807,20 +805,22 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, std::int32_t lanes,
         const std::array<ExpertHelperCudaView, kMaxExpertHelpers> views = {hot.cuda_view(),
                                                                            cold.cuda_view()};
         static_assert(ops::kMoeHelperInactiveExpert == -1);
+        // One A8 token: E4M3 codes [2560] with one FP32 row scale, ten routes, BF16 [2560] back.
+        constexpr std::size_t kRouteBytes  = std::size_t{4} * ops::kMoeTopK;
+        constexpr std::size_t kResultBytes = std::size_t{2} * kHidden;
         for (const ExpertHelperCudaView& view : views) {
-            CUDA_CHECK(cudaMemsetAsync(view.prefill_codes, 0, kExpertActivationBytes / 2, stream));
-            CUDA_CHECK(cudaMemsetAsync(view.prefill_scales, 0, kExpertPrefillScaleBytes, stream));
-            CUDA_CHECK(cudaMemsetAsync(view.prefill_ids, 0xff, kExpertPrefillPlaneBytes, stream));
-            CUDA_CHECK(cudaMemsetAsync(view.prefill_weights, 0, kExpertPrefillPlaneBytes, stream));
-            CUDA_CHECK(
-                cudaMemsetAsync(view.prefill_remote, 0xff, kExpertPrefillResultBytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_codes, 0, kHidden, stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_scales, 0, sizeof(float), stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_ids, 0xff, kRouteBytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_weights, 0, kRouteBytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(view.prefill_remote, 0xff, kResultBytes, stream));
         }
         const auto shape = [](std::uint32_t request) {
-            return ExpertPrefillShape{.request              = request,
-                                      .layer                = request,
-                                      .tokens               = 1,
-                                      .activation_row_bytes = kExpertActivationBytes / 2,
-                                      .row_scales           = true};
+            return ExpertPrefillShape{
+                .request = request,
+                .layer   = request,
+                .tokens  = 1,
+                .form    = {.activation_bytes = kHidden, .scale_bytes = sizeof(float)}};
         };
         const auto submit = [&](std::size_t index, std::uint32_t request) {
             ExpertHelper& helper = index == 0 ? hot : cold;
@@ -849,7 +849,7 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, std::int32_t lanes,
         require(seconds_since(start) >= std::chrono::duration<double>(kHold).count(),
                 "a held cold response did not delay the prefill round");
         for (const ExpertHelperCudaView& view : views) {
-            std::array<std::byte, kExpertPrefillResultBytes> row{};
+            std::array<std::byte, kResultBytes> row{};
             CUDA_CHECK(cudaMemcpyAsync(row.data(), view.prefill_remote, row.size(),
                                        cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -876,8 +876,8 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, std::int32_t lanes,
         publish(rings[1], 0, columns);
         start = Clock::now();
         expert_mailbox_cuda_publish_held(
-            rings[0].mailbox, 0, nullptr, nullptr, nullptr, rings[0].compact_count, columns,
-            std::chrono::duration_cast<std::chrono::microseconds>(kWriterHold), stream);
+            rings[0].mailbox, 0, nullptr, nullptr, nullptr, nullptr, rings[0].compact_count,
+            columns, std::chrono::duration_cast<std::chrono::microseconds>(kWriterHold), stream);
         publish(rings[0], 1, columns);
         helpers.launch_cold_round();
         std::this_thread::sleep_for(kHold);

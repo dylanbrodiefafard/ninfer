@@ -1,7 +1,8 @@
 #pragma once
 
-// The round geometry the expert-offload runtime serves: the mailbox's expert layers, the Engine's
-// request rows per round and the packed columns per row its decode ring carries.
+// The round geometry the expert-offload runtime serves: the Engine's request rows per round and the
+// packed columns per row a decode ring carries. The expert layers belong to the model's family
+// (expert_model.h).
 
 #include "core/expert_mailbox_protocol.h"
 #include "ninfer/types.h"
@@ -10,9 +11,6 @@
 
 namespace ninfer::runtime::expert_offload {
 
-// Expert layers of a helper round (the mailbox protocol's layer field).
-inline constexpr std::int32_t kExpertOffloadLayers =
-    static_cast<std::int32_t>(kExpertMailboxLayers);
 // Request rows of one decode or verification round: the Engine's concurrency ceiling.
 inline constexpr std::int32_t kExpertRoundMaxRows = static_cast<std::int32_t>(kMaximumConcurrency);
 // Packed columns per row of the widest round: the decode ring's tokens over its rows.

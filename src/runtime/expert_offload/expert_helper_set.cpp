@@ -6,25 +6,30 @@
 #include "runtime/expert_offload/expert_model.h"
 #include "runtime/expert_offload/round_geometry.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <exception>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
 namespace {
-// The helper placement covers every record of every mailbox layer, and its routing counts are the
+// The MoE helper placement covers every record of every layer, and its routing counts are the
 // same shape.
 std::vector<ops::MoeExpertCodec> codec_map(const ExpertOffloadModel& model) {
-    constexpr auto records = static_cast<std::size_t>(kExpertOffloadLayers) * 512;
-    if (model.codecs.size() != records || model.layers.size() != kExpertOffloadLayers ||
+    const MoeExpertRecords& moe = moe_records(model);
+    const std::size_t records   = expert_record_count(model);
+    if (moe.codecs.size() != records ||
+        moe.layers.size() != static_cast<std::size_t>(kMoeOffloadLayers) ||
         model.placement_counts.size() != records) {
         throw std::invalid_argument("expert helper needs all 48 expert layers and their counts");
     }
-    return {model.codecs.begin(), model.codecs.end()};
+    return {moe.codecs.begin(), moe.codecs.end()};
 }
 
 constexpr std::size_t kHot  = 0;
@@ -192,27 +197,23 @@ ExpertHelperPlacement ExpertHelperSet::plan(const ExpertOffloadModel& model,
 void ExpertHelperSet::place(const ExpertOffloadModel& model, const ExpertSlotPlan& fixed_primary,
                             std::size_t primary_flex_slots, std::span<std::byte> upload_source,
                             std::size_t upload_fences) {
-    if (placement_) { throw std::logic_error("expert helper placement is already set"); }
+    if (placed_) { throw std::logic_error("expert helper placement is already set"); }
     Plan plan = plan_banks(model, fixed_primary, primary_flex_slots);
     // Every helper's bank and the record pass rest on the tiers' invariant.
-    plan.placement.validate(model.codecs);
+    plan.placement.validate(moe_records(model).codecs);
     const ExpertHelperPlacement& placement = placement_.emplace(std::move(plan.placement));
     const ExpertSlotPlan& primary          = primary_.emplace(fixed_primary);
-    // Registered as the hot helper's step: on a shared device the cold instance counts it as
-    // foreign, on a distinct one as its own registration use.
-    attributed(kHot, [&] {
-        upload_registration_ = std::make_unique<HipSharedHostRegistration>(
-            upload_source.data(), upload_source.size(),
-            std::span<const HipDevice* const>(devices().data(), count_));
-    });
-    // The check's VRAM is freed again before each helper's placement measurement.
-    qualify_aliases(*upload_registration_);
+    std::array<std::vector<bool>, kMaxExpertHelpers> banks;
     for (std::size_t index = 0; index < count_; ++index) {
-        attributed(index, [&] {
-            helpers_[index]->place(model, placement, primary_flex_slots,
-                                   plan.registration_bytes[index], upload_source, upload_fences);
-        });
+        const ExpertPlacementTier tier =
+            index == kHot ? ExpertPlacementTier::Helper : ExpertPlacementTier::ColdHelper;
+        banks[index].resize(expert_record_count(model));
+        for (std::size_t i = 0; i < banks[index].size(); ++i) {
+            banks[index][i] = placement.tier(i) == tier;
+        }
     }
+    place_banks(model, banks, primary_flex_slots, plan.registration_bytes, upload_source,
+                upload_fences);
     // P, H and T per codec (NVFP4/F3): counts, bytes and CALIB route share, and with two helpers
     // the cold bank (T is then empty). P fills the fixed slots; the F3 records of T are admitted
     // into the flex slots, and the F3 records of the banks (the mirror domain) can compete with
@@ -247,12 +248,66 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model, const ExpertSlotPla
                  static_cast<int>(toolchain.size()), toolchain.data(), primary_flex_slots,
                  placement.remaining_counts[0], placement.remaining_counts[1]);
     // The hot (or only) helper's bank per layer.
-    for (std::size_t l = 0; l < 48; ++l) {
+    for (std::size_t l = 0; l < static_cast<std::size_t>(kMoeOffloadLayers); ++l) {
         std::fprintf(
             stderr, "expert-helper layer=%zu counts=%d/%d codec-bytes=%zu/%zu\n", l,
             placement.layer_counts[l][0], placement.layer_counts[l][1],
             static_cast<std::size_t>(placement.layer_counts[l][0]) * ops::kMoeNvfp4RecordBytes,
             static_cast<std::size_t>(placement.layer_counts[l][1]) * ops::kMoeF3RecordBytes);
+    }
+}
+
+void ExpertHelperSet::place(const ExpertOffloadModel& model,
+                            std::span<const std::vector<bool>> banks,
+                            std::span<std::byte> upload_source, std::size_t upload_fences) {
+    if (moe_family(model)) {
+        throw std::logic_error("the MoE family's banks are planned by the set (place with a "
+                               "fixed primary plan)");
+    }
+    if (placed_ || banks.size() != count_) {
+        throw std::logic_error("expert helper banks are placed once, one bank per helper");
+    }
+    std::array<std::vector<bool>, kMaxExpertHelpers> owned;
+    std::size_t total = 0;
+    for (std::size_t index = 0; index < count_; ++index) {
+        if (banks[index].size() != expert_record_count(model)) {
+            throw std::invalid_argument("expert helper bank must name every record");
+        }
+        owned[index] = banks[index];
+        total += static_cast<std::size_t>(std::ranges::count(banks[index], true));
+    }
+    // The banks are disjoint: each record has exactly one durable copy.
+    for (std::size_t i = 0; count_ == kMaxExpertHelpers && i < owned[kHot].size(); ++i) {
+        if (owned[kHot][i] && owned[kCold][i]) {
+            throw std::invalid_argument("expert helper banks overlap at record " +
+                                        std::to_string(i));
+        }
+    }
+    place_banks(model, owned, 0, {}, upload_source, upload_fences);
+    std::fprintf(stderr, "expert-helper banks records=%zu of %zu\n", total,
+                 expert_record_count(model));
+}
+
+void ExpertHelperSet::place_banks(
+    const ExpertOffloadModel& model, const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
+    std::size_t primary_flex_slots,
+    const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
+    std::span<std::byte> upload_source, std::size_t upload_fences) {
+    placed_ = true;
+    // Registered as the hot helper's step: on a shared device the cold instance counts it as
+    // foreign, on a distinct one as its own registration use.
+    attributed(kHot, [&] {
+        upload_registration_ = std::make_unique<HipSharedHostRegistration>(
+            upload_source.data(), upload_source.size(),
+            std::span<const HipDevice* const>(devices().data(), count_));
+    });
+    // The check's VRAM is freed again before each helper's placement measurement.
+    qualify_aliases(*upload_registration_);
+    for (std::size_t index = 0; index < count_; ++index) {
+        attributed(index, [&] {
+            helpers_[index]->place(model, banks[index], primary_flex_slots,
+                                   registration_bytes[index], upload_source, upload_fences);
+        });
     }
 }
 

@@ -6,35 +6,79 @@
 #include <cstdint>
 
 namespace ninfer {
-inline constexpr std::uint32_t kExpertWireVersion   = 4;
-inline constexpr std::uint32_t kExpertMailboxLayers = 48;
-// Packed columns of the widest round: twelve requests of eight DFlash2 chain columns.
+inline constexpr std::uint32_t kExpertWireVersion = 5;
+// Expert layers one mailbox can serve: the publication word's layer field and the slot table of a
+// ring view. A mailbox allocates slots for its geometry's layers only.
+inline constexpr std::uint32_t kExpertMailboxMaxLayers = 48;
+// Packed columns of the widest round: twelve requests of eight chain columns.
 inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
 // Rounds of at least this many packed columns move all T request rows by DMA, whatever the compact
 // count (the measured faster route at 48); narrower rounds copy their populated prefix through
 // the mapped aliases.
 inline constexpr std::uint32_t kExpertMailboxDmaTokens = 48;
-inline constexpr std::size_t kExpertActivationBytes    = 5120;
-inline constexpr std::size_t kExpertMetadataBytes      = 80;
-// Local accumulation and the mapped decode response are distinct representations.
-inline constexpr std::size_t kExpertPartialBytes = 10240; // FP32 local row
-using ExpertDecodeResult = std::uint16_t;                 // BF16 bits on both runtime aliases
-inline constexpr std::size_t kExpertDecodeResultBytes = 2560 * sizeof(ExpertDecodeResult);
+// Activation bytes of one request column or A16 prefill token, for every geometry: BF16 [2560]
+// (Flash-Next) or int8 codes [5120] (DeepSeek-V4.1-Flash), whose FP32 scales then follow in their
+// own plane.
+inline constexpr std::size_t kExpertActivationBytes = 5120;
+// Route entries per column a geometry may carry (an I32 expert id and an FP32 weight each).
+inline constexpr std::uint32_t kExpertMailboxMaxRoutes = 10;
+// Largest BF16 response row of a geometry, and largest FP32 scale row of a request column.
+inline constexpr std::size_t kExpertMailboxMaxResultBytes = 10240;
+inline constexpr std::size_t kExpertMailboxMaxScaleBytes  = 640;
+using ExpertDecodeResult = std::uint16_t; // BF16 bits on both runtime aliases
 inline constexpr std::uint64_t kExpertLayerDeadlineNs = 5'000'000'000ULL;
+
+// The activation form of one prefill ring request: activation bytes and FP32 scale bytes per
+// token (scale bytes 0: no scale plane).
+struct ExpertPrefillForm {
+    std::uint32_t activation_bytes;
+    std::uint32_t scale_bytes;
+};
+
+// The payload dimensions of one mailbox, fixed at construction by the expert family it carries
+// (runtime/expert_offload/round_geometry.h names the two). Per decode column a request holds
+// kExpertActivationBytes of activations, `scale_bytes` of FP32 activation scales (0: none) and
+// `routes` route entries in two planes (I32 ids, then FP32 weights); a response holds
+// `result_bytes` of BF16 partials. A prefill token's request takes one of the geometry's
+// activation forms (the A8 form `prefill_a8`, and with prefill_a16 also kExpertActivationBytes of
+// BF16 and no scales) and the same route planes; its response is `result_bytes`. Passed by value
+// to the transfer kernels inside every view.
+struct ExpertMailboxGeometry {
+    std::uint32_t layers;
+    std::uint32_t routes;
+    std::uint32_t scale_bytes;
+    std::uint32_t result_bytes;
+    ExpertPrefillForm prefill_a8;
+    bool prefill_a16;
+};
+
+// Bytes per column of one route plane.
+[[nodiscard]] constexpr std::size_t expert_route_plane_bytes(const ExpertMailboxGeometry& g) {
+    return std::size_t{4} * g.routes;
+}
+
+// The geometries the transfer kernels serve: 1..48 layers, 1..10 routes, a scale plane of whole
+// 16-byte units up to 640 bytes, a response of whole 1024-byte units up to 10240 bytes (the
+// acquire kernel moves four columns per CTA in whole 16-byte units per thread), and an A8 prefill
+// form of whole 16-byte activation units with scales of 4 to 640 bytes in whole 4-byte units.
+[[nodiscard]] constexpr bool expert_mailbox_geometry_valid(const ExpertMailboxGeometry& g) {
+    return g.layers >= 1 && g.layers <= kExpertMailboxMaxLayers && g.routes >= 1 &&
+           g.routes <= kExpertMailboxMaxRoutes && g.scale_bytes % 16 == 0 &&
+           g.scale_bytes <= kExpertMailboxMaxScaleBytes && g.result_bytes >= 1024 &&
+           g.result_bytes % 1024 == 0 && g.result_bytes <= kExpertMailboxMaxResultBytes &&
+           g.prefill_a8.activation_bytes >= 16 && g.prefill_a8.activation_bytes % 16 == 0 &&
+           g.prefill_a8.activation_bytes <= kExpertActivationBytes &&
+           g.prefill_a8.scale_bytes >= 4 && g.prefill_a8.scale_bytes % 4 == 0 &&
+           g.prefill_a8.scale_bytes <= kExpertMailboxMaxScaleBytes;
+}
 
 // Prefill link: one ring of kExpertPrefillRing request/response entries, shared by every layer
 // and sub-chunk of a prefill round. A request is named by its round-local index k; entry k % 2
 // is reused by request k + 2, which the producer publishes only after the response of request k
 // was consumed (the schedule in docs/maintainer/qwen3.8-flash-next-expert-helper.md, 11.2).
-// Its payload per token is 5120 BF16 activation bytes (or 2560 E4M3 code bytes plus a 4-byte row
-// scale) and two 40-byte route planes (ten I32 expert ids, ten FP32 weights); the response is 5120
-// BF16 bytes.
-inline constexpr std::uint32_t kExpertPrefillRing      = 2;
-inline constexpr std::size_t kExpertPrefillPlaneBytes  = 40;
-inline constexpr std::size_t kExpertPrefillResultBytes = 5120;
-inline constexpr std::size_t kExpertPrefillScaleBytes  = 4;
-inline constexpr std::uint64_t kExpertPrefillWaitNs    = 30'000'000'000ULL;
-inline constexpr std::uint64_t kExpertPrefillRoundNs   = 300'000'000'000ULL;
+inline constexpr std::uint32_t kExpertPrefillRing    = 2;
+inline constexpr std::uint64_t kExpertPrefillWaitNs  = 30'000'000'000ULL;
+inline constexpr std::uint64_t kExpertPrefillRoundNs = 300'000'000'000ULL;
 // Request indices of one prefill round fit the low 20 bits of its tickets.
 inline constexpr std::uint32_t kExpertPrefillMaxRequests = (1U << 20) - 1;
 // Round sequences (decode and prefill share one counter) stay below this bound, the width of the
@@ -126,7 +170,7 @@ inline constexpr std::uint64_t kExpertDecodeStatusMask  = 0x3;
 inline constexpr std::uint64_t kExpertDecodeColumnsMask = 0x7f;
 inline constexpr std::uint64_t kExpertDecodeCompactMask = 0x7f;
 static_assert(kExpertMailboxMaxTokens <= kExpertDecodeColumnsMask &&
-              kExpertMailboxLayers <= kExpertDecodeLayerMask + 1);
+              kExpertMailboxMaxLayers <= kExpertDecodeLayerMask + 1);
 
 [[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
 expert_decode_word(std::uint64_t sequence, std::uint32_t layer, ExpertDecodeStatus status,
@@ -252,17 +296,20 @@ struct ExpertHipPacketTimes {
 
 // Indexed [ring][layer].
 struct ExpertCudaRoundTimes {
-    ExpertCudaPacketTimes cuda[2][kExpertMailboxLayers];
+    ExpertCudaPacketTimes cuda[2][kExpertMailboxMaxLayers];
 };
 
 struct alignas(128) ExpertHipRoundTimes {
-    ExpertHipPacketTimes hip[2][kExpertMailboxLayers];
+    ExpertHipPacketTimes hip[2][kExpertMailboxMaxLayers];
     // The end of the HIP round graph: after the last layer's response publication.
     std::uint64_t round_end;
 };
 
-// Runtime-neutral aliases: these addresses are valid only on the named runtime. Input planes
-// are BF16[T,2560], I32[T,10], FP32[T,10]; output BF16[T,2560]. All bases are 16-byte aligned.
+// Runtime-neutral aliases: these addresses are valid only on the named runtime. For a ring of
+// capacity C and geometry g, the request planes are the activations [C, kExpertActivationBytes]
+// with, when g.scale_bytes != 0, the FP32 scales [C, g.scale_bytes] directly after them
+// (expert_slot_scales), the I32 ids [C, g.routes] and the FP32 weights [C, g.routes]; the response
+// payload `partial` is BF16 [C, g.result_bytes / 2]. All bases are 16-byte aligned.
 struct ExpertMailboxSlot {
     ExpertDecodeHeader* request;
     ExpertDecodeHeader* response;
@@ -277,11 +324,22 @@ struct ExpertMailboxSlot {
     void* host_weights     = nullptr;
 };
 
-// One prefill ring entry. Request planes: `activations` holds BF16 [n,2560] (A16) or E4M3 codes
-// [n,2560] (A8), `scales` the FP32 row scales [n] (A8 only), `ids` and `weights` the n x 10 helper
-// route entries (I32 expert id or the inactive id -1, FP32 weight); `result` receives BF16
-// [n,2560]. Every plane is 128-byte aligned. CUDA and HIP aliases address the same pinned memory;
-// the host_* CPU aliases are only for DMA enqueue, never kernel dereference.
+// The scale plane of a slot whose activation plane starts at `activations` in a ring of
+// `capacity` columns: it follows the activations, whose bytes are a multiple of 128. It is part of
+// the slot, so a view need not carry a pointer per slot (the view is a kernel argument).
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE inline void*
+expert_slot_scales(void* activations, std::uint32_t capacity) noexcept {
+    return static_cast<unsigned char*>(activations) +
+           std::size_t{capacity} * kExpertActivationBytes;
+}
+
+// One prefill ring entry for a ring of capacity n tokens and geometry g. Request planes:
+// `activations` holds [n, kExpertActivationBytes] bytes (A16 BF16, or the A8 form's codes),
+// `scales` the A8 form's FP32 scales [n, g.prefill_a8.scale_bytes / 4], `ids` and `weights` the n x
+// g.routes helper route entries (I32 expert id or the inactive id -1, FP32 weight); `result`
+// receives BF16 [n, g.result_bytes / 2]. Every plane is 128-byte aligned. CUDA and HIP aliases
+// address the same pinned memory; the host_* CPU aliases are only for DMA enqueue, never kernel
+// dereference.
 struct ExpertPrefillSlot {
     ExpertWireHeader* request;
     ExpertWireHeader* response;
@@ -306,23 +364,28 @@ struct ExpertWireLines {
     ExpertWireFailure* peer_failure;
 };
 
-// One decode ring: one slot per layer, each sized for `capacity` packet columns. Both rings share
-// the lines. Passed by value to kernels, so it must stay below the kernel argument limit; the
-// prefill ring has its own view.
+// One decode ring: one slot per layer of its geometry (slots past geometry.layers are null), each
+// sized for `capacity` packet columns. Both rings share the lines. Passed by value to kernels, so
+// it must stay below the 4 KiB kernel argument limit both runtimes share; the prefill ring has its
+// own view.
 struct ExpertMailboxView : ExpertWireLines {
-    ExpertMailboxSlot slots[kExpertMailboxLayers];
+    ExpertMailboxSlot slots[kExpertMailboxMaxLayers];
     // The round timestamps both rings share; the kernels write the view's ring's entries.
     // cuda_times (CUDA views only) is caller-owned device memory, null for no stamps (the
     // mailbox's own views); hip_times (HIP and host views) is the mailbox's mapped region.
     ExpertCudaRoundTimes* cuda_times;
     ExpertHipRoundTimes* hip_times;
+    ExpertMailboxGeometry geometry;
     std::uint32_t capacity;
     ExpertDecodeRing ring;
 };
 
+static_assert(sizeof(ExpertMailboxView) <= 4096);
+
 // Prefill ring and its shared lines; capacity is the tokens per ring entry (0: no ring).
 struct ExpertPrefillView : ExpertWireLines {
     ExpertPrefillSlot slots[kExpertPrefillRing];
+    ExpertMailboxGeometry geometry;
     std::uint32_t capacity;
 };
 } // namespace ninfer

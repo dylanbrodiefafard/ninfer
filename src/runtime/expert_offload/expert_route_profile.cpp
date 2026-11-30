@@ -1,4 +1,5 @@
 #include "runtime/expert_offload/expert_route_profile.h"
+#include "runtime/expert_offload/expert_model.h"
 #include "runtime/expert_offload/round_geometry.h"
 
 #include <array>
@@ -22,7 +23,7 @@ namespace ninfer::runtime::expert_offload {
 
 namespace {
 
-constexpr auto kLayers         = static_cast<std::size_t>(kExpertOffloadLayers);
+constexpr auto kLayers         = static_cast<std::size_t>(kMoeOffloadLayers);
 constexpr std::size_t kExperts = 512;
 
 // Writes `bytes` to a new file at `path` and fsyncs it, so a rename that publishes the file

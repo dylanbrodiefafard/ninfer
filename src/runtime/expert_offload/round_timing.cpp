@@ -1,16 +1,18 @@
 #include "runtime/expert_offload/round_timing.h"
 
 #include "ninfer/ops/moe_expert_record.h"
+#include "ninfer/ops/moe_route.h"
 
 #include <cstdio>
 #include <stdexcept>
 
 namespace ninfer::runtime::expert_offload {
 namespace {
-// Request row bytes: BF16 activation and the ten-entry I32 id and FP32 weight planes.
+// The MoE family's request row bytes (BF16 activation and the ten-entry I32 id and FP32 weight
+// planes) and response row bytes (BF16 [2560]).
 constexpr double kRequestRowBytes =
-    static_cast<double>(kExpertActivationBytes + kExpertMetadataBytes);
-constexpr double kResponseRowBytes           = static_cast<double>(kExpertDecodeResultBytes);
+    static_cast<double>(kExpertActivationBytes + std::size_t{8} * ops::kMoeTopK);
+constexpr double kResponseRowBytes = static_cast<double>(std::size_t{2} * ops::kMoeHidden);
 constexpr std::array<double, 2> kRecordBytes = {static_cast<double>(ops::kMoeNvfp4RecordBytes),
                                                 static_cast<double>(ops::kMoeF3RecordBytes)};
 
@@ -79,7 +81,7 @@ RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda, const ExpertHipR
     // Every packet's 5090 stamps follow the previous round's; the R9700 chain below links every
     // program, so its first import following the previous round end covers all of them.
     bool ordered = hip.hip[0][0].import_start > previous.hip;
-    for (std::size_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+    for (std::size_t layer = 0; layer < kMoeOffloadLayers; ++layer) {
         for (std::size_t ring = 0; ring < rings; ++ring) {
             const auto& stamps = cuda.cuda[ring][layer];
             ordered &= stamps.publish_end > previous.cuda;
@@ -93,7 +95,7 @@ RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda, const ExpertHipR
             // The next program in publication order: the other ring's packet of this layer, or
             // the first packet of the next layer; the round-end stamp follows the last.
             const bool last_ring     = ring + 1 == rings;
-            const bool last_layer    = layer + 1 == kExpertMailboxLayers;
+            const bool last_layer    = layer + 1 == kMoeOffloadLayers;
             const std::uint64_t next = !last_ring    ? hip.hip[ring + 1][layer].import_start
                                        : !last_layer ? hip.hip[0][layer + 1].import_start
                                                      : hip.round_end;
@@ -111,7 +113,7 @@ RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda, const ExpertHipR
             sides.hip_busy_us += busy;
         }
     }
-    const auto& last = cuda.cuda[rings - 1][kExpertMailboxLayers - 1];
+    const auto& last = cuda.cuda[rings - 1][kMoeOffloadLayers - 1];
     sides.cuda_layer_us =
         elapsed_us(cuda.cuda[0][0].publish_end, last.acquire_end, kCudaPerUs, ordered);
     sides.hip_span_us =
@@ -162,7 +164,7 @@ void RoundTimingLedger::add(const RoundSides& round) {
     add_layers(totals.hip_wait, round.hip_wait);
     add_layers(totals.hip_busy, round.hip_busy);
     for (std::size_t ring = 0; ring < round.packets.size(); ++ring) {
-        for (std::size_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+        for (std::size_t layer = 0; layer < kMoeOffloadLayers; ++layer) {
             totals.tokens[ring][layer] += round.packets[ring][layer].tokens;
             totals.routes[ring][layer] += round.packets[ring][layer].routes;
         }
