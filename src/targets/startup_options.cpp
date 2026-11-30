@@ -63,9 +63,14 @@ std::optional<ExpertHelperRoleAssignment>
 validate_expert_helper_option(std::span<const std::string> pcis,
                               std::optional<ExpertHelperRoles> roles, std::string_view model_id) {
     if (pcis.empty() && !roles) { return std::nullopt; }
-    if (model_id != "qwen3.8-flash-next") {
+    if (model_id == "deepseek-v4.1-flash") {
+        if (roles || pcis.size() > 1) {
+            throw std::invalid_argument("deepseek-v4.1-flash takes one --expert-helper-pci "
+                                        "address and no --expert-helper-roles");
+        }
+    } else if (model_id != "qwen3.8-flash-next") {
         throw std::invalid_argument("--expert-helper-pci and --expert-helper-roles apply only to "
-                                    "qwen3.8-flash-next, not '" +
+                                    "qwen3.8-flash-next and deepseek-v4.1-flash, not '" +
                                     std::string(model_id) + "'");
     }
     validate_expert_helper_build(pcis, roles);

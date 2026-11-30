@@ -60,6 +60,16 @@ constexpr float kGdnScale = 0.08838834764831845F;
 // at the DRAM roof (one weight read per group), small enough that the logits stay 32 MB.
 constexpr std::int32_t kScoreColumns = 64;
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// The prefill ring form of a helper request: E4M3 codes [2560] with one FP32 row scale (A8), or
+// BF16 [2560] rows (A16).
+ExpertPrefillForm prefill_form(bool a8) {
+    return a8 ? ExpertPrefillForm{.activation_bytes = kHidden, .scale_bytes = sizeof(float)}
+              : ExpertPrefillForm{.activation_bytes = kHidden * sizeof(std::uint16_t),
+                                  .scale_bytes      = 0};
+}
+#endif
+
 // Columns of every sub-chunk tensor: the widest sub-chunk or the widest decode round.
 std::int32_t batch_columns(const ForwardOptions& options) {
     return std::max(options.max_chunk_tokens, kMaxLanes * std::max(1, options.max_verify_width));
@@ -1976,12 +1986,10 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         ops::moe_expert_prefill_routes(s.expert_ids, s.route_weights, eligible, helper_ids,
                                        helper_weights, stream_);
         const bool a8 = profile == ops::MoeActivationProfile::A8;
-        const ExpertPrefillShape shape{.request              = request,
-                                       .layer                = static_cast<std::uint32_t>(layer),
-                                       .tokens               = static_cast<std::uint32_t>(tokens),
-                                       .activation_row_bytes = a8 ? kHidden * std::size_t{1}
-                                                                  : kHidden * sizeof(std::uint16_t),
-                                       .row_scales           = a8};
+        const ExpertPrefillShape shape{.request = request,
+                                       .layer   = static_cast<std::uint32_t>(layer),
+                                       .tokens  = static_cast<std::uint32_t>(tokens),
+                                       .form    = prefill_form(a8)};
         if (a8) {
             Tensor codes(helper_view_.prefill_codes, DType::FP8_E4M3FN, {kHidden, tokens});
             Tensor scales(helper_view_.prefill_scales, DType::FP32, {tokens});
@@ -2017,7 +2025,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                   mirrored ? &residency : nullptr, routed_local, map, count,
                                   compact_x, compact_ids, compact_weights, stream_);
         expert_mailbox_cuda_publish(panels.mailbox, static_cast<std::uint32_t>(layer),
-                                    compact_x.data, compact_ids.data, compact_weights.data,
+                                    compact_x.data, nullptr, compact_ids.data, compact_weights.data,
                                     panels.compact_count, static_cast<std::uint32_t>(tokens),
                                     stream_);
     }
@@ -2176,13 +2184,11 @@ void Forward::moe_join_round(std::int32_t layer, const SubChunk& chunk) {
 void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request) {
     const std::int32_t tokens = chunk.tokens();
     const bool a8             = options_.prefill_activation == ops::MoeActivationProfile::A8;
-    helper_->collect_prefill(
-        {.request              = request,
-         .layer                = static_cast<std::uint32_t>(layer),
-         .tokens               = static_cast<std::uint32_t>(tokens),
-         .activation_row_bytes = a8 ? kHidden * std::size_t{1} : kHidden * sizeof(std::uint16_t),
-         .row_scales           = a8},
-        helper_view_.prefill_remote);
+    helper_->collect_prefill({.request = request,
+                              .layer   = static_cast<std::uint32_t>(layer),
+                              .tokens  = static_cast<std::uint32_t>(tokens),
+                              .form    = prefill_form(a8)},
+                             helper_view_.prefill_remote);
     const std::size_t entry = request % kExpertPrefillRing;
     const Tensor partial(helper_view_.prefill_partial[entry], DType::FP32, {kHidden, tokens});
     const Tensor remote(helper_view_.prefill_remote, DType::BF16, {kHidden, tokens});

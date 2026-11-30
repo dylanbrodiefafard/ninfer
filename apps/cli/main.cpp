@@ -292,7 +292,8 @@ void print_generation_summary(const ninfer::GenerationResult& result,
         print_metric("helper GPU reserve", format_bytes(helper.reserve_bytes));
         print_metric("helper GPU free at start", format_bytes(helper.free_at_start_bytes));
         print_metric("helper CUDA panels",
-                     format_bytes(helper.cuda_device_bytes) + " (in workspace)");
+                     format_bytes(helper.cuda_device_bytes) +
+                         (helper.cuda_panels_in_workspace ? " (in workspace)" : ""));
         print_metric("helper host mailbox", format_bytes(helper.mailbox_host_bytes));
     }
     print_metric("checkpoint host pinned", format_bytes(memory.checkpoint_image_host_bytes) + " (" +

@@ -1911,13 +1911,14 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
     if (memory.helper) {
         const auto& helper = *memory.helper;
         out.expert_helper  = ExpertHelperMemorySummary{
-            .free_at_start_bytes    = helper.free_at_start_bytes,
-            .reserve_bytes          = helper.reserve_bytes,
-            .record_bytes           = helper.record_bytes,
-            .nonrecord_device_bytes = helper.nonrecord_device_bytes,
-            .cuda_device_bytes      = helper.cuda_device_bytes,
-            .mailbox_host_bytes     = helper.mailbox_host_bytes,
-            .record_counts          = helper.record_counts,
+            .free_at_start_bytes      = helper.free_at_start_bytes,
+            .reserve_bytes            = helper.reserve_bytes,
+            .record_bytes             = helper.record_bytes,
+            .nonrecord_device_bytes   = helper.nonrecord_device_bytes,
+            .cuda_device_bytes        = helper.cuda_device_bytes,
+            .mailbox_host_bytes       = helper.mailbox_host_bytes,
+            .record_counts            = helper.record_counts,
+            .cuda_panels_in_workspace = true,
         };
     }
 #endif

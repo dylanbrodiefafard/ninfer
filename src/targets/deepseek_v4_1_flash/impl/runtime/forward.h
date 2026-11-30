@@ -13,6 +13,9 @@
 
 #include "core/arena.h"
 #include "ninfer/ops/i8g32_activation.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_offload/expert_helper.h"
+#endif
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/token_logprobs.h"
 
@@ -22,6 +25,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+
+namespace ninfer::runtime::expert_offload {
+class ExpertHelper;
+}
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -150,11 +157,24 @@ struct SampledLayout {
  * are borrowed and must outlive the object. Construction allocates the workspace for `max_tokens`
  * columns (1..kMaxForwardTokens) and a head and sampler of up to `head_columns` columns per call
  * (1..max_tokens).
+ *
+ * With `helper` (the expert helper that holds the placement's helper records; borrowed, it must
+ * outlive the object) every layer splits its routed experts (plan Section 4.5): the 5090 computes
+ * the routes of its local experts (ExpertPlacement::local_experts) while the helper computes the
+ * rest, and the helper's BF16 partial is added to the 5090's FP32 sum (ops::iq_expert_join).
+ * Append forwards (decode and verify) exchange through the helper's decode mailbox: the partition
+ * packs the columns with a helper route, and the round's columns must fit the helper's round
+ * capacity. Stage forwards (prefill) send every column through its prefill DMA ring, one request
+ * per layer (request index = layer), at most the helper's prefill tokens. The caller brackets
+ * each forward in the helper's round (ExpertHelperSet::begin_round or begin_prefill_round, then
+ * seal and finish_round); a Stage forward with a helper makes host calls per layer and is not
+ * graph-capturable.
  */
 class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
-            std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture);
+            std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
+            runtime::expert_offload::ExpertHelper* helper = nullptr);
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -227,9 +247,23 @@ public:
     void logprobs(std::int32_t count, cudaStream_t stream);
 
 private:
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // The helper's half of layer `layer`'s routed experts, before the 5090's local share: an
+    // Append forward partitions and publishes the helper columns, a Stage forward sends every
+    // column. helper_join, after the local share, adds the helper's partial into `routed`.
+    void helper_send(std::int32_t layer, std::int32_t t, WindowWrite window, const Tensor& ids,
+                     const Tensor& weights, const ops::I8G32Activation& x, cudaStream_t stream);
+    void helper_join(std::int32_t layer, std::int32_t t, WindowWrite window, Tensor& routed,
+                     cudaStream_t stream);
+#endif
+
     const ModelView& model_;
     const ExpertPlacement& experts_;
     State& state_;
+    runtime::expert_offload::ExpertHelper* helper_;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    runtime::expert_offload::ExpertHelperCudaView helper_view_{};
+#endif
     std::int32_t max_tokens_;
     std::int32_t head_columns_;
     FeatureCapture capture_;

@@ -19,11 +19,13 @@ enum class ExpertHostAbort : std::uint8_t { Runtime, OtherHelper };
 class ExpertMailbox {
 public:
     // CUDA context and the selected HIP context must already exist. No expert-store registration.
-    // capacity is the primary decode ring's packet capacity in [1,96] (the widest round);
-    // split_capacity is the split ring's, in [0,96] (0: no split ring, every round is unsplit);
-    // prefill_capacity is the token capacity of one prefill ring entry (0: no prefill ring).
-    ExpertMailbox(std::uint32_t capacity, std::uint32_t split_capacity,
-                  std::uint32_t prefill_capacity);
+    // geometry is the payload dimensions (expert_mailbox_geometry_valid, std::invalid_argument
+    // otherwise); capacity is the primary decode ring's packet capacity in [1,96] (the widest
+    // round); split_capacity is the split ring's, in [0,96] (0: no split ring, every round is
+    // unsplit); prefill_capacity is the token capacity of one prefill ring entry (0: no prefill
+    // ring).
+    ExpertMailbox(const ExpertMailboxGeometry& geometry, std::uint32_t capacity,
+                  std::uint32_t split_capacity, std::uint32_t prefill_capacity);
     ~ExpertMailbox();
     ExpertMailbox(const ExpertMailbox&)            = delete;
     ExpertMailbox& operator=(const ExpertMailbox&) = delete;
@@ -42,16 +44,18 @@ public:
     // Host alias of `ring` (request headers and payload planes of the last joined decode round),
     // under the same boundary rule as hip_round_times; std::logic_error for a missing split ring.
     [[nodiscard]] const ExpertMailboxView& host_view(ExpertDecodeRing ring) const;
-    [[nodiscard]] static std::size_t allocation_bytes(std::uint32_t capacity,
+    [[nodiscard]] static std::size_t allocation_bytes(const ExpertMailboxGeometry& geometry,
+                                                      std::uint32_t capacity,
                                                       std::uint32_t split_capacity,
                                                       std::uint32_t prefill_capacity);
+    [[nodiscard]] const ExpertMailboxGeometry& geometry() const noexcept;
     // Decode round of `tokens` packed columns. first_tokens 0 sends every layer's request on the
     // primary ring (tokens <= capacity); otherwise the round is split, the primary ring carrying
     // packets of first_tokens columns and the split ring packets of tokens - first_tokens columns
-    // (each within its ring's capacity), and the round completes when both rings' 48 responses
-    // are published. Single host owner, idle boundary only; flags are never reset. Stream owners
-    // must outlive this mailbox. GPU submissions follow begin; finish joins both before
-    // slot/ingress reuse.
+    // (each within its ring's capacity), and the round completes when both rings' responses of
+    // every geometry layer are published. Single host owner, idle boundary only; flags are never
+    // reset. Stream owners must outlive this mailbox. GPU submissions follow begin; finish joins
+    // both before slot/ingress reuse.
     [[nodiscard]] std::uint64_t begin(std::uint32_t tokens, std::uint32_t first_tokens,
                                       void* cuda_stream, const HipStream& hip_stream);
     // Prefill round of `requests` ring requests (one per layer and sub-chunk, in publication
@@ -102,9 +106,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Startup-only exact nonce exchange qualifying both aliases, payload directions and the transfer of
-// 64-bit publication words with both halves nonzero before graph capture/readiness, on the primary
-// ring and, when present, on both rings of a split round. The exchange does not race, so it does
+// Startup-only exact nonce exchange qualifying both aliases, every payload plane of the mailbox's
+// geometry in both directions and the transfer of 64-bit publication words with both halves
+// nonzero before graph capture/readiness, on the primary ring and, when present, on both rings of
+// a split round. The exchange does not race, so it does
 // not qualify single-copy atomicity of racing reads (the mailbox test's word-atomicity fuzz does).
 // Leaves the mailbox idle; failures poison it.
 void qualify_expert_mailbox(ExpertMailbox& mailbox, void* cuda_stream, const HipStream& hip_stream);
@@ -127,17 +132,18 @@ void qualify_expert_host_alias(std::span<std::byte> host, const void* alias,
 // columns of the packet the captured graph sends on the view's ring (in [1, view.capacity],
 // std::invalid_argument otherwise), which must equal expert_packet_tokens of the ingress line: a
 // mismatch, including a ring without a packet this round, or a count above tokens records Protocol
-// and publishes a Failed word. Packets of at least kExpertMailboxDmaTokens columns take the
-// writer-guard handshake that excludes the helper's request DMA. Acquire spreads the response
-// copy over ceil(capacity / 4) CTAs of four columns, each acquiring the publication word before it
-// reads; it skips
-// N=0 without polling/reading a response. Both aliases and `partial` hold BF16 bits. With a
+// and publishes a Failed word. `scales` is the request's FP32 scale plane [N, scale_bytes / 4]
+// when the view's geometry has one (ignored otherwise). Packets of at least
+// kExpertMailboxDmaTokens columns take the writer-guard handshake that excludes the helper's
+// request DMA. Acquire spreads the response copy over ceil(capacity / 4) CTAs of four columns,
+// each acquiring the publication word before it reads; it skips N=0 without polling/reading a
+// response. Both aliases and `partial` hold BF16 [N, result_bytes / 2] bits. With a
 // non-null view.cuda_times, publish stamps the packet's publish_end after its release store and
 // the acquire's first CTA stamps acquire_start at entry and acquire_end once its wait ends (at
 // entry for N=0).
 void expert_mailbox_cuda_publish(ExpertMailboxView view, std::uint32_t layer, const void* x,
-                                 const void* ids, const void* weights, const std::uint32_t* count,
-                                 std::uint32_t tokens, void* stream);
+                                 const void* scales, const void* ids, const void* weights,
+                                 const std::uint32_t* count, std::uint32_t tokens, void* stream);
 void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
                                  const std::uint32_t* count, void* partial, void* stream);
 // Qualification only: expert_mailbox_cuda_publish whose writer, once it has read the ingress line
@@ -146,13 +152,14 @@ void expert_mailbox_cuda_acquire(ExpertMailboxView view, std::uint32_t layer,
 // store. On the request-DMA route the guard stays claimed meanwhile, so a helper import that stops
 // in that window (cancellation, deadline) seals the slot and waits for the writer to finish.
 void expert_mailbox_cuda_publish_held(ExpertMailboxView view, std::uint32_t layer, const void* x,
-                                      const void* ids, const void* weights,
+                                      const void* scales, const void* ids, const void* weights,
                                       const std::uint32_t* count, std::uint32_t tokens,
                                       std::chrono::microseconds hold, void* stream);
 
 // HIP side of a round, in stream order per layer L and ring: expert_mailbox_hip_import(L) acquires
 // request L of the view's ring, whose packet must have `tokens` columns, into caller-owned VRAM
-// staging (x, ids and weights planes; count is always zero on SKIP/error,
+// staging (x, the scale plane when the geometry has one, ids and weights; count is always zero on
+// SKIP/error,
 // and downstream Op kernels must consume it) and stages, in the caller-owned VRAM word
 // *publication, response L's publication word (expert_decode_word: Failed when the import failed
 // or was cancelled). The helper Op then writes rows [0, count) of response L in place through the
@@ -164,9 +171,10 @@ void expert_mailbox_cuda_publish_held(ExpertMailboxView view, std::uint32_t laye
 // serves calls of at most ops::kMoeHelperPersistentMaxTokens; a wider round's helper call is
 // followed by expert_mailbox_hip_publish, which publishes response L the same way. The import's
 // request acquirer stamps import_start at entry and import_acquired when its wait ends.
-void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* ids,
-                               void* weights, std::uint32_t* count, std::uint64_t* publication,
-                               std::uint32_t tokens, const HipStream& stream);
+void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* scales,
+                               void* ids, void* weights, std::uint32_t* count,
+                               std::uint64_t* publication, std::uint32_t tokens,
+                               const HipStream& stream);
 // Publishes response `layer` of a round whose helper call takes no completion signal (more than
 // ops::kMoeHelperPersistentMaxTokens columns): one thread, queued after that call in stream order,
 // release-stores *publication (the import's staged publication word) into the response word at
@@ -191,31 +199,38 @@ void expert_mailbox_hip_checksum(const void* data, std::size_t bytes, std::uint6
 
 // Prefill ring transfers (one request per layer and sub-chunk, ExpertMailbox::begin_prefill).
 // Shape of one prefill ring request: its round-local index, layer, token count n in
-// [1, prefill_capacity] and activation bytes per token (5120 BF16, or 2560 E4M3 codes with FP32
-// row scales). Both ends of a request must use the same shape.
+// [1, prefill_capacity] and its activation form (the geometry's A8 form, or with prefill_a16 the
+// A16 form of kExpertActivationBytes BF16 bytes and no scales). Both ends of a request must use the
+// same shape.
 struct ExpertPrefillShape {
     std::uint32_t request, layer, tokens;
-    std::size_t activation_row_bytes;
-    bool row_scales;
+    ExpertPrefillForm form;
 };
 
-// True when the shape fits a ring of `capacity` tokens per entry and names one of the two
-// activation forms the ring's planes hold. Both ends reject any other shape before queueing work.
+// True when the shape fits a ring of `capacity` tokens per entry over `geometry`'s layers and
+// names one of the activation forms the geometry's planes hold. Both ends reject any other shape
+// before queueing work.
 [[nodiscard]] constexpr bool expert_prefill_shape_valid(const ExpertPrefillShape& shape,
+                                                        const ExpertMailboxGeometry& geometry,
                                                         std::uint32_t capacity) noexcept {
-    return shape.tokens != 0 && shape.tokens <= capacity && shape.layer < kExpertMailboxLayers &&
-           shape.request < kExpertPrefillMaxRequests &&
-           shape.activation_row_bytes ==
-               (shape.row_scales ? kExpertActivationBytes / 2 : kExpertActivationBytes);
+    const bool a8  = shape.form.activation_bytes == geometry.prefill_a8.activation_bytes &&
+                     shape.form.scale_bytes == geometry.prefill_a8.scale_bytes;
+    const bool a16 = geometry.prefill_a16 &&
+                     shape.form.activation_bytes == kExpertActivationBytes &&
+                     shape.form.scale_bytes == 0;
+    return shape.tokens != 0 && shape.tokens <= capacity && shape.layer < geometry.layers &&
+           shape.request < kExpertPrefillMaxRequests && (a8 || a16);
 }
 
 // CUDA end of one prefill request, on `stream`: DMA of the VRAM planes into the ring entry's
-// pinned request payload (activations [n, activation_row_bytes], scales [n] FP32 when
-// row_scales, route ids I32 [n,10] and weights FP32 [n,10]), then one kernel that
+// pinned request payload (activations [n, form.activation_bytes], scales [n, form.scale_bytes]
+// when the form has them, route ids I32 [n, routes] and weights FP32 [n, routes]), then one kernel
+// that
 // release-publishes the header (Failed after a latched error or cancellation). The acquire
 // waits for the matching response (bounded by kExpertPrefillWaitNs and ended early only by a fatal
 // failure or host abort of the round, not by cancellation; a failure latches its error and the
-// round must not be licensed) and then DMA-copies BF16 [n,2560] into `result`. The copy
+// round must not be licensed) and then DMA-copies BF16 [n, result_bytes / 2] into `result`. The
+// copy
 // runs even after a failed wait, so the bytes of a failed round are unspecified and never
 // licensed. Planes are 16-byte aligned.
 void expert_mailbox_cuda_prefill_publish(ExpertPrefillView view, const ExpertPrefillShape& shape,
@@ -225,10 +240,11 @@ void expert_mailbox_cuda_prefill_acquire(ExpertPrefillView view, const ExpertPre
                                          void* result, void* stream);
 
 // HIP end: import waits (bounded) for the request, writes *count = n (0 after a failure), then
-// DMA-copies the payload planes into VRAM; export DMA-copies BF16 [n,2560] from `result` into the
+// DMA-copies the payload planes into VRAM; export DMA-copies the BF16 response rows from `result`
+// into the
 // ring entry and release-publishes the response (Failed after a latched error or when *count is
 // not n). Between them the caller runs the expert Op, which reads *count. Unlike the decode
-// ring's in-place response, the prefill response is DMA-staged: its [n,2560] payload is far
+// ring's in-place response, the prefill response is DMA-staged: its n-row payload is far
 // larger than a decode round's, and one host-enqueued copy moves it at link bandwidth.
 void expert_mailbox_hip_prefill_import(ExpertPrefillView view, const ExpertPrefillShape& shape,
                                        void* activations, void* scales, void* ids, void* weights,

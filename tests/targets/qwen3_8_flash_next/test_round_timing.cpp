@@ -36,7 +36,7 @@ Stamps synthetic_round(std::size_t rings, std::uint64_t cuda_wait_ns, std::uint6
     Stamps times;
     std::uint64_t cuda = 7'000'000'000'000ULL;
     std::uint64_t hip  = 3'000'000'000ULL;
-    for (std::size_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+    for (std::size_t layer = 0; layer < kMoeOffloadLayers; ++layer) {
         for (std::size_t ring = 0; ring < rings; ++ring) {
             auto& c = times.cuda.cuda[ring][layer];
             cuda += 40'000;

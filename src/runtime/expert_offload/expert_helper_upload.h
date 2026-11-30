@@ -11,30 +11,32 @@
 
 namespace ninfer::runtime::expert_offload {
 struct ExpertHelperUploadStats {
-    std::size_t bytes = 0, records = 0;
+    std::size_t bytes = 0, parts = 0;
     // Wall time from the uploader's construction to the end of finish(): the whole record pass
     // the caller ran in between (reading, other destinations and waiting included), not the
-    // transfer time of these records alone.
+    // transfer time of these parts alone.
     double elapsed_seconds = 0;
 };
 
 /**
- * Streams exact immutable expert records into one helper bank, in any order and from any thread,
- * by DMA straight from the caller's host bytes.
+ * Streams the parts of exact immutable expert records (whole records, or the separately stored
+ * planes of one) into one helper bank, in any order and from any thread, by DMA straight from the
+ * caller's host bytes.
  *
  * `source` is the host region every record handed to add() lies in (the loader's read slots). The
  * caller registers it with HIP (HipHostRegistration) before constructing the uploader and keeps
  * the registration, and the region, until the uploader is destroyed; several uploaders may share
  * one registration.
- * The uploader expects `records` records. add() takes record number `ordinal` < records, either
- * supported codec's exact span inside `source`, and its 256-byte-aligned destination offset in
- * the bank; each ordinal arrives exactly once. It computes the record's CPU checksum on the
- * calling thread, then queues the H2D copy from the span and a GPU per-record U64 checksum on the
- * stream. The span stays borrowed until a fence recorded after the add() has completed: fence(key)
- * records event `key` (< fences) after every copy queued so far, and wait_fence(key) blocks until
- * those copies have finished. finish() joins the stream and requires the independently computed
- * CPU and GPU checksums of every record to agree and the destinations to be disjoint. No staging
- * copy, host-store registration, repacking or codec conversion.
+ * The uploader expects `parts` parts. add() takes part number `ordinal` < parts, its exact
+ * nonempty span (a multiple of 8 bytes) inside `source`, and its destination offset (a multiple of
+ * 8) in the bank, which the caller derives from the bank layout; each ordinal arrives exactly
+ * once. It computes the part's CPU checksum on the calling thread, then queues the H2D copy from
+ * the span and a GPU per-part U64 checksum on the stream. The span stays borrowed until a fence
+ * recorded after the add() has completed: fence(key) records event `key` (< fences) after every
+ * copy queued so far, and wait_fence(key) blocks until those copies have finished. finish() joins
+ * the stream and requires the independently computed CPU and GPU checksums of every record to agree
+ * and the destinations to be disjoint. No staging copy, host-store registration, repacking or codec
+ * conversion.
  *
  * Invalid geometry, a source outside the region, a repeated ordinal or an unfinished upload throw
  * std::invalid_argument or std::logic_error; API failures and checksum mismatches throw HipError.
@@ -47,7 +49,7 @@ struct ExpertHelperUploadStats {
  */
 class ExpertHelperUploader {
 public:
-    ExpertHelperUploader(HipBuffer& destination, const HipStream& stream, std::size_t records,
+    ExpertHelperUploader(HipBuffer& destination, const HipStream& stream, std::size_t parts,
                          std::span<std::byte> source, std::size_t fences);
     ~ExpertHelperUploader();
     ExpertHelperUploader(const ExpertHelperUploader&)            = delete;
@@ -60,12 +62,13 @@ public:
     void wait_fence(std::size_t key) const;
     void settle() noexcept;
 
-    // Device bytes an uploader of `records` records allocates: one U64 checksum per record.
-    [[nodiscard]] static constexpr std::size_t device_bytes(std::size_t records) noexcept {
-        return records * sizeof(std::uint64_t);
+    // Device bytes an uploader of `parts` parts allocates: one U64 checksum per part.
+    [[nodiscard]] static constexpr std::size_t device_bytes(std::size_t parts) noexcept {
+        return parts * sizeof(std::uint64_t);
     }
 
-    // Joins the stream and verifies every record; after all `records` were added.
+    // Joins the stream and verifies every part; after all `parts` were added. The statistics
+    // count bytes and parts.
     [[nodiscard]] ExpertHelperUploadStats finish();
 
 private:

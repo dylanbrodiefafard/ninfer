@@ -27,24 +27,32 @@ struct ExpertHelperMemory {
     // Of the non-record bytes, the prefill workspace and planes on the helper.
     std::size_t prefill_device_bytes = 0;
     std::size_t cuda_device_bytes = 0, mailbox_host_bytes = 0;
+    // The bank's records; for the MoE family also by codec (NVFP4, F3), zero for another family.
+    std::size_t records = 0;
     std::array<std::int32_t, 2> record_counts{};
 };
 
-// The 5090 panels of one decode ring's packets, all for the ring's packet capacity C: an unsplit
-// round uses the primary ring's, the halves of a pipelined round one ring each (first half on the
-// primary ring). Compact VRAM sources: partition writes compact_*, then core owns the guarded
-// mapped copy; the FP32 local partial and BF16 remote partial feed the join.
+// The 5090 panels of one decode ring's packets, all for the ring's packet capacity C and the
+// model family's mailbox geometry g (expert_mailbox_geometry): an unsplit round uses the primary
+// ring's, the halves of a pipelined round one ring each (first half on the primary ring). Compact
+// VRAM sources: the target's partition Op writes compact_*, then core owns the guarded mapped
+// copy; the BF16 remote partial feeds the join.
 struct ExpertRoundPanels {
     ExpertMailboxView mailbox;
-    // U32[16]: the layer's routed local set of this ring's packet, P union T union the resident
-    // mirrors, that moe_expert_partition writes and moe_experts_local_partial reads (stream ordered
-    // per layer and half).
+    // U32[experts / 32] (16 MoE, 6 IQ): the layer's routed local set of this ring's packet that the
+    // partition Op writes and the local experts Op reads (stream ordered per layer and half); for
+    // MoE P union T union the resident mirrors.
     std::uint32_t* routed_local;
-    // Whole-round FP32 sums in token order. The split ring reads its slice from the primary
-    // ring's panel instead, so its own local_partial is null.
+    // MoE only (null otherwise): whole-round FP32 [2560, C] sums in token order. The split ring
+    // reads its slice from the primary ring's panel instead, so its own local_partial is null.
     float* local_partial;
+    // BF16 [g.result_bytes / 2, C].
     ExpertDecodeResult* remote_partial;
-    std::uint16_t* compact_x;
+    // The packet's activation plane [kExpertActivationBytes, C]: BF16 [2560, C] (MoE) or int8 codes
+    // [5120, C] (IQ); compact_scales the FP32 scale plane [g.scale_bytes / 4, C], null without one.
+    void* compact_x;
+    float* compact_scales;
+    // I32 and FP32 [g.routes, C].
     std::int32_t* compact_ids;
     float* compact_weights;
     std::int32_t* compact_map;
@@ -78,10 +86,12 @@ struct ExpertHelperCudaView {
     // I32 [kExpertSideClasses]: the startup side table's words (ExpertSideTable::words), written
     // once before any graph is captured; each round's partitions read the word of its class.
     const std::int32_t* mirror_sides;
-    // Prefill link panels, all for `prefill_tokens` columns. The sub-chunk's activation codes and
-    // scales (A8 only), its helper route planes, the landing buffer of the helper's BF16
-    // partial and two rings (indexed by request parity) of the FP32 local partial and the
-    // hyper-connection write scales a deferred join still needs.
+    // Prefill link panels, all for `prefill_tokens` columns and the geometry's A8 prefill form:
+    // the sub-chunk's activation codes [g.prefill_a8.activation_bytes, T] and scales
+    // [g.prefill_a8.scale_bytes / 4, T] (A8 only), its helper route planes [g.routes, T], the
+    // landing buffer of the helper's BF16 partial [g.result_bytes / 2, T] and, for the MoE family
+    // only (null otherwise), two rings (indexed by request parity) of the FP32 local partial and
+    // the hyper-connection write scales a deferred join still needs.
     std::uint32_t prefill_tokens;
     std::uint8_t* prefill_codes;
     float* prefill_scales;
@@ -105,10 +115,13 @@ enum class ExpertHelperRole : std::uint8_t { Hot, Cold };
 // deadline.
 enum class MirrorReadback : std::uint8_t { Poll, Wait };
 
-// One helper bank of the Program's immutable placement and one serialized round owner. Construct
-// the link before Forward captures its graphs; the addresses are final, but the graphs cannot run
-// yet. Construction allocates the HIP scratch, captures and uploads its per-shape graphs and
-// executes every helper kernel once without work, so the helper can measure non-record use,
+// One helper bank of the Program's immutable placement and one serialized round owner, for the
+// expert family of the model it is constructed with (expert_model.h): its mailbox geometry, its
+// helper Op (ops::moe_helper_experts for MoE, ops::iq_clamped_experts_helper for IQ) and its
+// record layout. Mirrors, adaptive residency and pipelined rounds serve the MoE family only.
+// Construct the link before Forward captures its graphs; the addresses are final, but the graphs
+// cannot run yet. Construction allocates the HIP scratch, captures and uploads its per-shape graphs
+// and executes every helper kernel once without work, so the helper can measure non-record use,
 // runtime first-execution allocations included, before planning; construction and place throw
 // HipError when free VRAM shows that another process released device memory during that
 // measurement. The first completed prefill round and each wider decode round log the helper's
@@ -126,10 +139,12 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 // (ExpertHelperCudaView::mirror_sides), which never changes afterwards.
 class ExpertHelper {
 public:
-    // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens].
-    // Construction measures the helper's non-record device memory; with adaptive residency it also
-    // measures what registering host memory with HIP costs in helper VRAM (the RAM pool's
-    // registration, ExpertHelperSet::register_ram_pool).
+    // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens] (MoE) or
+    // [1, kHelperPrefillMaxTokens] (IQ). An IQ model requires HelperPipeline::Disabled, a default
+    // side table and static residency (std::invalid_argument otherwise). Construction measures
+    // the helper's non-record device memory; with adaptive residency it also measures what
+    // registering host memory with HIP costs in helper VRAM (the RAM pool's registration,
+    // ExpertHelperSet::register_ram_pool).
     ExpertHelper(const ExpertOffloadModel& model, std::string_view pci, ExpertHelperRole role,
                  std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
                  HelperPipeline pipeline, const ExpertSideTable& sides,
@@ -163,15 +178,17 @@ public:
     // The startup alias nonce (qualify_expert_host_alias) of `alias`, this device's alias of the
     // registered `host` range, on the helper's execution stream.
     void qualify_host_alias(std::span<std::byte> host, const void* alias);
-    // Called once, after capture and before uploading any records, with the set's placement,
-    // validated against the model's codec map: allocates and uploads the metadata of the bank of
-    // this helper's role (H for Hot, placement.cold for Cold) and reserves
-    // registration_reserve_bytes for charge_host_registration. With adaptive residency the x4 copy
-    // stream exists even without mirrors. upload_source is the host region every upload_record span
-    // lies in (the record pass's read slots, upload_fences of them); the caller has registered it
-    // with HIP before this call and keeps it registered until finish_upload or release_upload, so
-    // the helper's memory measurement includes the registration.
-    void place(const ExpertOffloadModel& model, const ExpertHelperPlacement& placement,
+    // Called once, after capture and before uploading any records, with this helper's bank:
+    // owned[i] for every record (layer-major, expert_record_count entries) the bank holds, from a
+    // placement validated against the model. Allocates the bank, uploads its record table (and the
+    // MoE matrix scales) and reserves registration_reserve_bytes for charge_host_registration. The
+    // x4 copy stream and its record of pinned staging exist when the bank's F3 records can be
+    // mirrored (MoE: primary_flex_slots != 0) or with adaptive residency; primary_flex_slots is 0
+    // for another family. upload_source is the host region every upload_record span lies in (the
+    // record pass's read slots, upload_fences of them); the caller has registered it with HIP
+    // before this call and keeps it registered until finish_upload or release_upload, so the
+    // helper's memory measurement includes the registration.
+    void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                std::span<std::byte> upload_source, std::size_t upload_fences);
     // Destruction calls settle_for_teardown and retains every resource of the helper until
@@ -184,14 +201,16 @@ public:
     [[nodiscard]] bool settle_for_teardown() noexcept;
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
-    // CUDA device bytes of the helper's panels: each ring's ExpertRoundPanels (routed local set,
-    // partials and compact sources; with a split ring also the halves' round inputs and write
-    // scales) for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens] columns
-    // and second halves of pipelined rounds of up to split_tokens in [0, kExpertMailboxMaxTokens]
-    // columns (0: no pipelined round, no split ring). Only the split ring needs the round-wide
-    // routed-id panel of max_tokens columns the second half admits from. The total also includes
-    // the side table and the prefill panels for requests of prefill_tokens.
-    [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,
+    // CUDA device bytes of the helper's panels for `model`'s family: each ring's ExpertRoundPanels
+    // (routed local set, partials and compact sources; with a split ring also the halves' round
+    // inputs and write scales) for decode/verify rounds of up to max_tokens in
+    // [1, kExpertMailboxMaxTokens] columns and second halves of pipelined rounds of up to
+    // split_tokens in [0, kExpertMailboxMaxTokens] columns (0: no pipelined round, no split ring).
+    // Only the split ring needs the round-wide routed-id panel of max_tokens columns the second
+    // half admits from. The total also includes the side table and the prefill panels for
+    // requests of prefill_tokens.
+    [[nodiscard]] static std::size_t cuda_device_bytes(const ExpertOffloadModel& model,
+                                                       std::uint32_t max_tokens,
                                                        std::uint32_t split_tokens,
                                                        std::uint32_t prefill_tokens);
     // Columns of the widest second half among the round shapes (batch in [1, lanes], width in
@@ -202,13 +221,13 @@ public:
     // lanes outside [1, kExpertRoundMaxRows] or round_width outside [1,
     // kExpertRoundMaxWidth].
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
-    // The R9700 device address of every record's bank slot, layer-major [48 * 512], 0 for a record
-    // the startup placement does not give this helper: for the hot helper, the H slots of the
-    // residency directory.
-    // Requires place.
+    // The R9700 device address of every record's bank slot, layer-major [expert_record_count], 0
+    // for a record the startup placement does not give this helper: for the hot MoE helper, the H
+    // slots of the residency directory. Requires place.
     [[nodiscard]] std::vector<std::uint64_t> bank_addresses() const;
-    // Qualification only: the bank table the rounds read (address | codec, or 0), layer-major
-    // [48 * 512], copied after the execution stream's queued work.
+    // Qualification only: the bank table the rounds read (MoE: address | codec; IQ: address; 0 for
+    // a record outside the bank), layer-major [expert_record_count], copied after the execution
+    // stream's queued work.
     [[nodiscard]] std::vector<std::uint64_t> bank_table() const;
     // Qualification only: the checksum of `code`'s bank record of `bytes` bytes as a helper kernel
     // reads it on the execution stream after its queued work (launch_bank_record_checksum).
@@ -222,10 +241,12 @@ public:
     // The split this Program's policy selects for a round of `rows` rows of `width` columns.
     [[nodiscard]] HelperRoundSplit round_split(std::int32_t rows,
                                                std::int32_t width) const noexcept;
-    // Startup record upload (ExpertHelperUploader). upload_record queues the DMA of the record with
-    // layer-major index `layer * 512 + expert` into the helper's bank (std::logic_error unless the
-    // placement gives it to the helper) straight from `bytes`, which must lie in place()'s
-    // upload_source, and returns its CPU checksum; calls are thread-safe. The span stays borrowed
+    // Startup record upload (ExpertHelperUploader). upload_record queues the DMA of part `part` of
+    // the record with layer-major index `layer * experts + expert` into the helper's bank
+    // (std::logic_error unless the placement gives it to the helper; std::invalid_argument for a
+    // part outside expert_record_parts or of another size) straight from `bytes`, which must lie
+    // in place()'s upload_source, and returns the part's CPU checksum (for MoE's single part, the
+    // record's expert_record_checksum); calls are thread-safe. The span stays borrowed
     // until a fence recorded after the call has completed: upload_fence(key) records fence `key`
     // (< upload_fences) after every queued copy and returns the wait for it. settle_upload, for a
     // failure path, poisons the upload and waits until no borrowed span is read. finish_upload
@@ -236,7 +257,8 @@ public:
     // the free-VRAM sample the service-memory diagnostic compares against. A failed wait in
     // settle_upload or release_upload terminates, since the borrowed memory could otherwise be
     // freed under the DMA.
-    std::uint64_t upload_record(std::int32_t index, std::span<const std::byte> bytes);
+    std::uint64_t upload_record(std::int32_t index, std::size_t part,
+                                std::span<const std::byte> bytes);
     [[nodiscard]] std::function<void()> upload_fence(std::size_t key);
     void settle_upload() noexcept;
     void finish_upload();
@@ -303,10 +325,10 @@ public:
     // A decode or verification round, coordinated by ExpertHelperSet; no CPU per-layer work.
     // start_round begins the mailbox round (sequence, shape and watchdog) and returns its
     // sequence; a Halves split must be one round_split selects. launch_round then launches the
-    // round shape's pre-instantiated HIP graph (48 layer programs, or 96 for a pipelined round:
-    // each layer's first half, then its second); std::logic_error without a started decode
-    // round or for a second launch of one. A failed launch leaves the round active for the caller
-    // to drain. join_helper_streams joins the round's HIP streams only
+    // round shape's pre-instantiated HIP graph (one layer program per geometry layer, or two for
+    // a pipelined round: each layer's first half, then its second); std::logic_error without a
+    // started decode round or for a second launch of one. A failed launch leaves the round active
+    // for the caller to drain. join_helper_streams joins the round's HIP streams only
     // (ExpertMailbox::join_helper_streams) and returns false on a runtime fault. finish_round
     // joins whatever is left of the HIP streams and the CUDA stream and reports any first error
     // before callers may license output; on failure it drains the round (cancel_and_drain) before
@@ -320,8 +342,9 @@ public:
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
     // request headers and route planes (helper_round_sides; previous is the last settled
-    // round's ends). Any inconsistency (not at a joined decode boundary, another shape, a request
-    // header outside its packet) gives an invalid round.
+    // round's ends). MoE family only: another family's round is invalid. Any inconsistency (not at
+    // a joined decode boundary, another shape, a request header outside its packet) gives an
+    // invalid round.
     [[nodiscard]] RoundSides round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
                                          const TailDemand& tail, float replay_ms,
                                          RoundEnds previous) const noexcept;
@@ -341,10 +364,11 @@ public:
     // The mailbox's latched failure record (ExpertMailbox::failure): code None when clean. Only at
     // an idle boundary (std::logic_error during a round).
     [[nodiscard]] ExpertWireFailure wire_failure() const;
-    // Qualification only: how long the last joined decode round's import of `layer` (< 48) on the
-    // primary ring waited, from its entry to the end of its acquire, seal included, from the
-    // helper's wall-clock stamps (ExpertMailbox::hip_round_times; std::logic_error unless at a
-    // joined boundary, std::invalid_argument for a layer outside the ring).
+    // Qualification only: how long the last joined decode round's import of `layer` (below the
+    // geometry's layers) on the primary ring waited, from its entry to the end of its acquire, seal
+    // included, from the helper's wall-clock stamps (ExpertMailbox::hip_round_times;
+    // std::logic_error unless at a joined boundary, std::invalid_argument for a layer outside the
+    // ring).
     [[nodiscard]] std::chrono::microseconds import_wait(std::uint32_t layer) const;
     // Benign cancellation of the active round (ExpertMailbox::cancel); a no-op at idle.
     void cancel_round() noexcept;

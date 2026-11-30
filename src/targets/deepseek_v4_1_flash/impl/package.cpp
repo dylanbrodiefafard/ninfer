@@ -5,6 +5,7 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 
 #include "artifact/reader.h"
+#include "targets/startup_options.h"
 
 #include <memory>
 #include <stdexcept>
@@ -72,7 +73,8 @@ void Package::validate_options(const EngineOptions& options) {
     reject(options.qsa_select_budget.has_value(), "--qsa-select-budget");
     reject(options.expert_prefill_activation.has_value(),
            "--expert-prefill-activation (the activation profile is fixed at A8)");
-    reject(!options.expert_helper_pcis.empty(), "an expert helper yet (--expert-helper-pci)");
+    static_cast<void>(validate_expert_helper_option(
+        options.expert_helper_pcis, options.expert_helper_roles, Package::model_id));
     reject(options.expert_residency.mode != ExpertResidency::Static ||
                options.expert_residency.tuned(),
            "adaptive expert residency yet (--expert-residency)");

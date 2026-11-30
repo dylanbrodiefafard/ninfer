@@ -398,8 +398,8 @@ the base artifact wins the measured high-concurrency HTTP cases.
 
 ### Experimental R9700 expert helper
 
-Flash-Next alone accepts `--expert-helper-pci 0000:13:00.0` in a build configured with
-`-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 that computes
+Flash-Next (and, in development, DeepSeek-V4.1-Flash) accepts `--expert-helper-pci 0000:13:00.0`
+in a build configured with `-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 that computes
 an immutable subset of the routed experts in decode, verification and prefill; one RTX 5090
 remains the primary. Routing, shared experts, the draft network and all request state stay on
 CUDA. This is not a general ROCm port or
@@ -417,8 +417,8 @@ expert records without repacking, checks their bytes and a mailbox nonce, and fa
 falling back if the selected device or exchange is unusable. Extra host memory includes two
 16 MiB upload buffers (released after upload) and exchange storage sized to the prefill ring and
 decode packet capacities. Helper VRAM is separate from the CUDA KV budget. The helper rounds its
-FP32 sum to BF16 on export; the primary widens it for the FP32 join and rounds the sum to BF16
-before residual injection. Cross-mode arithmetic need not be bitwise identical. Helper-enabled inference,
+FP32 sum to BF16 on export; Flash-Next's primary widens it for the FP32 join and rounds the sum to
+BF16 before residual injection, and DeepSeek's adds it in FP32 to its FP32 expert sum. Cross-mode arithmetic need not be bitwise identical. Helper-enabled inference,
 startup/lifecycle and end-to-end performance qualification are **pending**; no speedup or
 production-readiness claim is made. Ordinary Flash-Next measurements above are CUDA-only.
 

@@ -3,30 +3,46 @@
 // Narrow HIP graph owner used only by the optional expert helper. Runtime headers remain private
 // to expert_helper.hip, never a target Program/Forward or ordinary CUDA Ops.
 #include "core/expert_mailbox.h"
+#include "ninfer/ops/iq_expert_record.h"
 #include "runtime/expert_offload/helper_round_split.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <variant>
+#include <vector>
 
 namespace ninfer::runtime::expert_offload {
 [[nodiscard]] std::string_view expert_helper_toolchain() noexcept;
 
+// One MoE layer's bank as ops::moe_helper_experts reads it: the layer's 512 table entries
+// (address | codec, or 0), its matrix scales and its F3 books.
 struct ExpertHelperBank {
     const std::uint64_t* records = nullptr;
     const float* matrix_scales   = nullptr;
     std::array<std::uint32_t, 3> f3_books{};
 };
 
+// One IQ layer's bank as ops::iq_clamped_experts_helper reads it: the layer's 192 record
+// addresses (0 outside the bank) and its codec pair.
+struct IqHelperBank {
+    const std::uint64_t* records = nullptr;
+    ops::IqExpertCodecPair codecs;
+};
+
+// Every geometry layer's bank, of the model's family.
+using ExpertHelperBanks = std::variant<std::vector<ExpertHelperBank>, std::vector<IqHelperBank>>;
+
 // Writes table[code] = entry on `stream` with one thread: the bank-table entry of a record that
 // adaptive residency moved into (entry = bank address | codec) or out of (entry = 0) the helper's
 // bank. The stream's later rounds read the entry; the caller orders the record's bank copy before
-// the write (HipEvent::wait on the same stream). table holds 48 * 512 entries and code indexes it;
-// std::invalid_argument otherwise. Launch failures throw HipError.
-void write_expert_bank_entry(std::uint64_t* table, std::int32_t code, std::uint64_t entry,
-                             const HipStream& stream);
+// the write (HipEvent::wait on the same stream). table holds `entries` entries and code indexes
+// it; std::invalid_argument otherwise. Launch failures throw HipError.
+void write_expert_bank_entry(std::uint64_t* table, std::size_t entries, std::int32_t code,
+                             std::uint64_t entry, const HipStream& stream);
 
 // Qualification only: keeps `stream` busy for `ticks` of the constant wall clock (wall_clock64)
 // with one thread, so work queued behind it starts later. Launch failures throw HipError.
@@ -35,25 +51,27 @@ void hold_stream(const HipStream& stream, std::uint64_t ticks);
 // Qualification only: writes to *out, on `stream`, the expert_record_checksum of the `bytes`-byte
 // record the bank table names for `code` (0 for an empty entry), read by a helper kernel through
 // the R9700's caches as the expert kernels read it. Ordered after the stream's earlier bank-entry
-// writes and rounds. std::invalid_argument for a null pointer, a code outside 48 * 512 or a size
-// that is not a positive multiple of 8; launch failures throw HipError.
-void launch_bank_record_checksum(const std::uint64_t* table, std::int32_t code, std::size_t bytes,
-                                 std::uint64_t* out, const HipStream& stream);
+// writes and rounds. std::invalid_argument for a null pointer, a code outside the table's
+// `entries` or a size that is not a positive multiple of 8; launch failures throw HipError.
+void launch_bank_record_checksum(const std::uint64_t* table, std::size_t entries, std::int32_t code,
+                                 std::size_t bytes, std::uint64_t* out, const HipStream& stream);
 
 class ExpertHelperExecution {
 public:
-    // Instantiates one 48-layer decode graph per round width T = batch * width, batch in
-    // [1, lanes] and width in [1, round_width], and one 96-program graph per pipelined round
-    // shape (helper_round_pipelined under `pipeline`), keyed by (T, F) with F the first half's
-    // columns: per layer, the first half on the primary ring, then the second half on the split
-    // ring, followed by the round-end timestamp. mailbox.capacity must equal lanes * round_width;
-    // `split` is the split ring's view, required exactly when some shape is pipelined.
-    // prefill_tokens is the token capacity of one prefill request, in [49, 4096]; the prefill
-    // workspace and planes are allocated for it. Construction then executes every helper Op kernel
-    // of those graphs and of prefill once, with no work, so the runtime's first-execution
-    // allocations precede the owner's measurement.
+    // Instantiates one decode graph of a layer program per geometry layer for every round width
+    // T = batch * width, batch in [1, lanes] and width in [1, round_width], and one graph of two
+    // programs per layer for every pipelined round shape (helper_round_pipelined under
+    // `pipeline`, MoE only), keyed by (T, F) with F the first half's columns: per layer, the first
+    // half on the primary ring, then the second half on the split ring, followed by the round-end
+    // timestamp. mailbox.capacity must equal lanes * round_width; `split` is the split ring's
+    // view, required exactly when some shape is pipelined. banks holds one bank per geometry
+    // layer, of the family the helper Op serves. prefill_tokens is the token capacity of one
+    // prefill request, in [49, 4096] (MoE) or [1, 4096] (IQ); the prefill workspace and planes are
+    // allocated for it. Construction then executes every helper Op kernel of those graphs and of
+    // prefill once, with no work, so the runtime's first-execution allocations precede the
+    // owner's measurement.
     ExpertHelperExecution(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
-                          ExpertPrefillView prefill, const std::array<ExpertHelperBank, 48>& banks,
+                          ExpertPrefillView prefill, const ExpertHelperBanks& banks,
                           std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,
                           const HipStream& stream, const HipStream& prefill_response_stream);
     ~ExpertHelperExecution();

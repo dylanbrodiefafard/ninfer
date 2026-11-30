@@ -8,6 +8,7 @@
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/grouped_linear.h"
 #include "ninfer/ops/iq_clamped_experts.h"
+#include "ninfer/ops/iq_expert_partition.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/mhc.h"
@@ -156,14 +157,18 @@ ops::I8G32Activation columns(const ops::I8G32Activation& activation, std::int32_
 } // namespace
 
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
-                 std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture)
-    : model_(model), experts_(experts), state_(state), max_tokens_(max_tokens),
+                 std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
+                 runtime::expert_offload::ExpertHelper* helper)
+    : model_(model), experts_(experts), state_(state), helper_(helper), max_tokens_(max_tokens),
       head_columns_(head_columns), capture_(capture),
       arena_(workspace_bytes(state, max_tokens, head_columns, capture)) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
         head_columns > max_tokens) {
         throw std::invalid_argument("DeepSeek forward: invalid token or head column bound");
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper_ != nullptr) { helper_view_ = helper_->cuda_view(); }
+#endif
     buffers_          = layout(arena_, max_tokens, head_columns,
                                attention_op_workspace_bytes(state, max_tokens), capture);
     ForwardBuffers& b = buffers_;
@@ -355,18 +360,33 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                    DType::I32, {kRoutes, t});
         ops::bf16_projection(ffn_input, w.router_gate, logits, stream);
         ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream);
-        Tensor gate = columns(b.shared_gate, 1, t);
-        Tensor up   = columns(b.shared_up, 1, t);
-        ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
+        Tensor gate                 = columns(b.shared_gate, 1, t);
+        Tensor up                   = columns(b.shared_up, 1, t);
         ops::I8G32Activation hidden = columns(b.shared_hidden_i8, t);
-        ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
-        Tensor shared = columns(b.shared_output, 1, t);
-        ops::linear(hidden, w.shared_down, shared, stream);
-        Tensor routed = columns(b.routed_output, 1, t);
+        Tensor shared               = columns(b.shared_output, 1, t);
+        Tensor routed               = columns(b.routed_output, 1, t);
         DeviceArena expert_workspace(b.expert_workspace);
-        ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer), nullptr, routed,
-                                expert_workspace, stream);
-        ops::residual_add(shared, routed, stream);
+        if (helper_ == nullptr) {
+            ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
+            ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
+            ops::linear(hidden, w.shared_down, shared, stream);
+            ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer), nullptr,
+                                    routed, expert_workspace, stream);
+            ops::residual_add(shared, routed, stream);
+        } else {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            // The local share and the shared expert run while the helper computes its share.
+            helper_send(layer, t, window, ids, weights, ffn_input_i8, stream);
+            ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
+            ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
+            ops::linear(hidden, w.shared_down, shared, stream);
+            const Tensor local = experts_.local_experts(layer);
+            ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer), &local,
+                                    routed, expert_workspace, stream);
+            ops::residual_add(shared, routed, stream);
+            helper_join(layer, t, window, routed, stream);
+#endif
+        }
 
         // The FFN write, fused with the next read: the next layer's attention input, or the head
         // input after the last layer. An Engram layer reads after its injection instead.
@@ -384,6 +404,78 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         }
     }
 }
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+namespace {
+
+constexpr std::int32_t kGroups = kHidden / 32;
+
+} // namespace
+
+void Forward::helper_send(std::int32_t layer, std::int32_t t, WindowWrite window, const Tensor& ids,
+                          const Tensor& weights, const ops::I8G32Activation& x,
+                          cudaStream_t stream) {
+    const Tensor local = experts_.local_experts(layer);
+    if (window == WindowWrite::Append) {
+        const runtime::expert_offload::ExpertRoundPanels& p = helper_view_.rounds[0];
+        const auto capacity = static_cast<std::int32_t>(p.mailbox.capacity);
+        if (t > capacity) {
+            throw std::invalid_argument(
+                "DeepSeek forward: the round exceeds the helper's capacity");
+        }
+        Tensor routed_local(p.routed_local, DType::I32, {ops::kIqExpertMaskWords});
+        Tensor map(p.compact_map, DType::I32, {t});
+        Tensor count(p.compact_count, DType::I32, {1});
+        Tensor codes(p.compact_x, DType::I8, {kHidden, capacity});
+        Tensor scales(p.compact_scales, DType::FP32, {kGroups, capacity});
+        Tensor compact_ids(p.compact_ids, DType::I32, {kRoutes, capacity});
+        Tensor compact_weights(p.compact_weights, DType::FP32, {kRoutes, capacity});
+        ops::iq_expert_partition(x, ids, weights, local, routed_local, map, count, codes, scales,
+                                 compact_ids, compact_weights, stream);
+        expert_mailbox_cuda_publish(p.mailbox, static_cast<std::uint32_t>(layer), p.compact_x,
+                                    p.compact_scales, p.compact_ids, p.compact_weights,
+                                    p.compact_count, static_cast<std::uint32_t>(t), stream);
+        return;
+    }
+    const runtime::expert_offload::ExpertHelperCudaView& v = helper_view_;
+    if (static_cast<std::uint32_t>(t) > v.prefill_tokens) {
+        throw std::invalid_argument("DeepSeek forward: the sub-chunk exceeds the helper's prefill");
+    }
+    Tensor helper_ids(v.prefill_ids, DType::I32, {kRoutes, t});
+    Tensor helper_weights(v.prefill_weights, DType::FP32, {kRoutes, t});
+    Tensor codes(v.prefill_codes, DType::I8, {kHidden, t});
+    Tensor scales(v.prefill_scales, DType::FP32, {kGroups, t});
+    ops::iq_expert_prefill_routes(ids, weights, local, helper_ids, helper_weights, stream);
+    ops::iq_expert_prefill_activation(x, codes, scales, stream);
+    helper_->submit_prefill(ExpertPrefillShape{.request = static_cast<std::uint32_t>(layer),
+                                               .layer   = static_cast<std::uint32_t>(layer),
+                                               .tokens  = static_cast<std::uint32_t>(t),
+                                               .form    = v.rounds[0].mailbox.geometry.prefill_a8},
+                            v.prefill_codes, v.prefill_scales, v.prefill_ids, v.prefill_weights);
+}
+
+void Forward::helper_join(std::int32_t layer, std::int32_t t, WindowWrite window, Tensor& routed,
+                          cudaStream_t stream) {
+    if (window == WindowWrite::Append) {
+        const runtime::expert_offload::ExpertRoundPanels& p = helper_view_.rounds[0];
+        const auto capacity = static_cast<std::int32_t>(p.mailbox.capacity);
+        expert_mailbox_cuda_acquire(p.mailbox, static_cast<std::uint32_t>(layer), p.compact_count,
+                                    p.remote_partial, stream);
+        const Tensor remote(p.remote_partial, DType::BF16, {kHidden, capacity});
+        const Tensor map(p.compact_map, DType::I32, {t});
+        ops::iq_expert_join(remote, &map, routed, stream);
+        return;
+    }
+    const runtime::expert_offload::ExpertHelperCudaView& v = helper_view_;
+    helper_->collect_prefill(ExpertPrefillShape{.request = static_cast<std::uint32_t>(layer),
+                                                .layer   = static_cast<std::uint32_t>(layer),
+                                                .tokens  = static_cast<std::uint32_t>(t),
+                                                .form    = v.rounds[0].mailbox.geometry.prefill_a8},
+                             v.prefill_remote);
+    const Tensor remote(v.prefill_remote, DType::BF16, {kHidden, t});
+    ops::iq_expert_join(remote, nullptr, routed, stream);
+}
+#endif
 
 void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
                      cudaStream_t stream) {

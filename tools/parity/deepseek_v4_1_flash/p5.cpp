@@ -17,6 +17,7 @@
 // JSON summary and exits 2 when a gate fails.
 
 #include "artifact/reader.h"
+#include "core/expert_helper_pci.h"
 #include "core/device.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
@@ -48,13 +49,15 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kUsage =
     R"(usage: ninfer_deepseek_v4_1_flash_p5 --weights PATH --engram-tier PATH --out FILE.json
-                                     [--prompt N] [--steps S] [--speed-rounds R] PANEL.json x 12
+                                     [--prompt N] [--steps S] [--speed-rounds R]
+                                     [--expert-helper-pci ADDRESS] PANEL.json x 12
 
   PANEL.json   twelve token-id lists; stream l is panel l: its first N + 8 l tokens are the
                prompt and the next S tokens the teacher-forced decode inputs
   --prompt N   shortest prompt (default 1100)
   --steps S    decode steps per stream (default 32)
   --speed-rounds R  p-less decode rounds per speed cell (default 64)
+  --expert-helper-pci ADDRESS  run the routed experts split with this R9700 expert helper
 )";
 
 constexpr std::int32_t kLanes = 12;
@@ -71,6 +74,7 @@ struct Options {
     std::int32_t prompt       = 1100;
     std::int32_t steps        = 32;
     std::int32_t speed_rounds = 64;
+    std::string helper_pci;
     std::vector<fs::path> panels;
 };
 
@@ -94,6 +98,8 @@ Options parse(int argc, char** argv) {
             o.steps = std::stoi(take());
         } else if (a == "--speed-rounds") {
             o.speed_rounds = std::stoi(take());
+        } else if (a == "--expert-helper-pci") {
+            o.helper_pci = ninfer::normalize_helper_pci(take());
         } else if (a.starts_with("--")) {
             throw std::invalid_argument("unknown option " + std::string(a));
         } else {
@@ -353,9 +359,14 @@ int run(const Options& o) {
                                            .lanes              = kLanes,
                                            .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
                                            .max_context        = kMaxContext,
-                                           .max_verify_width   = 8},
+                                           .max_verify_width   = 8,
+                                           .expert_helper_pci  = o.helper_pci},
                         device);
     nlohmann::json summary;
+    const ds::Program::Memory memory = program.memory();
+    summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
+                                        {"helper_bytes", memory.expert_helper_bytes},
+                                        {"host_bytes", memory.expert_host_bytes}};
     Check check;
     bool ok = true;
 

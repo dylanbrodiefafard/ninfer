@@ -6,6 +6,13 @@
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/speculation/chain_round.h"
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_offload/expert_helper_set.h"
+#    include "runtime/expert_offload/expert_model.h"
+#    include "runtime/expert_offload/expert_side_table.h"
+#    include "runtime/expert_offload/round_geometry.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -16,6 +23,11 @@
 namespace ninfer::targets::deepseek_v4_1_flash {
 namespace {
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// Helper VRAM the bank leaves free of the helper's bank budget (Program constructor).
+constexpr std::uint64_t kHelperBankMarginBytes = std::uint64_t{512} << 20;
+#endif
+
 // Input words per column: token id, position, lane.
 constexpr std::int32_t kInputRows = 3;
 
@@ -24,6 +36,10 @@ constexpr std::int32_t kSpecMaxWidth = kDsparkBlock + 1;
 constexpr std::int32_t kSpecColumns  = kMaxLanes * kSpecMaxWidth;
 constexpr std::int32_t kCalibration  = ops::kPLessProposalCalibrationTemperatureCount;
 static_assert(kSpecColumns <= kFeatureColumns);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// The helper's round width covers a DSpark verify round.
+static_assert(kSpecMaxWidth <= runtime::expert_offload::kExpertRoundMaxWidth);
+#endif
 
 // Word offsets of the speculative round's device block (spec_device_) and of its pinned staging
 // (spec_host_). Each group the host uploads or reads back in one copy is contiguous in both.
@@ -63,6 +79,17 @@ ProgramOptions validated(const ProgramOptions& options) {
             "DeepSeek program: lanes (1..12), prefill chunk (1..4096, at least lanes x verify "
             "width), head columns (1..prefill chunk), verify width (1..128), max context "
             "(1..1048576) and a KV capacity of at least one max context are required");
+    }
+    if (!options.expert_helper_pci.empty()) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (options.max_verify_width > runtime::expert_offload::kExpertRoundMaxWidth) {
+            throw std::invalid_argument(
+                "DeepSeek program: with an expert helper the verify width is at most 8");
+        }
+#else
+        throw std::invalid_argument(
+            "DeepSeek program: an expert helper requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
     }
     return options;
 }
@@ -165,6 +192,34 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                                  Dspark::device_bytes(options_.lanes) + accept_bytes
                                            : 0;
 
+    runtime::expert_offload::ExpertHelper* helper = nullptr;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (!options_.expert_helper_pci.empty()) {
+        namespace eo = runtime::expert_offload;
+        // The widest round: a verify of max_verify_width or a DSpark round of kSpecMaxWidth.
+        const std::int32_t round_width =
+            std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
+        const auto model_view = expert_offload_model(kExpertRouteCounts);
+        const std::array<std::string, 1> pcis{options_.expert_helper_pci};
+        const std::optional<targets::ExpertHelperRoleAssignment> roles;
+        const eo::ExpertSideTable sides;
+        helpers_ = std::make_unique<eo::ExpertHelperSet>(
+            model_view,
+            eo::ExpertHelperSetOptions{.pcis        = pcis,
+                                       .roles       = roles,
+                                       .lanes       = options_.lanes,
+                                       .round_width = round_width,
+                                       .prefill_tokens =
+                                           static_cast<std::uint32_t>(options_.prefill_chunk),
+                                       .pipeline  = eo::HelperPipeline::Disabled,
+                                       .sides     = sides,
+                                       .residency = eo::ExpertResidencyMode::Static},
+            device_.stream);
+        helper = &helpers_->hot();
+    }
+#endif
+
+    // Measured after the helper's construction, which allocates its 5090 panels.
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -175,10 +230,38 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     // Without DSpark the placement must not read the companion's records.
     ExpertRecordFiles records = model.expert_records();
     if (!options_.dspark) { records.dspark.reset(); }
-    experts_ = std::make_unique<ExpertPlacement>(
-        records, plan_expert_placement(kExpertRouteCounts, budget), device);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helpers_) {
+        const std::optional<runtime::expert_offload::ExpertBankBudget> bank =
+            helper->bank_budget(0);
+        if (!bank) {
+            throw std::runtime_error(
+                "DeepSeek program: the expert helper's free VRAM does not cover its reserve");
+        }
+        // The bank is one allocation beside the helper's reserve. On the R9700 a bank of the
+        // whole budget can fail although the budget is free (33.24 GB beside a 4,096-token prefill
+        // reserve failed, 33.03 GB succeeded), so the bank leaves kHelperBankMarginBytes unused.
+        const std::uint64_t free_bank     = bank->free_bytes - bank->reserve_bytes;
+        const std::uint64_t helper_budget = free_bank > kHelperBankMarginBytes
+                                                ? (free_bank - kHelperBankMarginBytes) / 256 * 256
+                                                : 0;
+        const ExpertPlacementPlan plan =
+            plan_helper_expert_placement(kExpertRouteCounts, budget, helper_budget);
+        // A helper without records would fail every round; the option asks for a split.
+        if (plan.helper_bytes == 0) {
+            throw std::runtime_error("DeepSeek program: the expert placement gives the helper no "
+                                     "records");
+        }
+        experts_ = std::make_unique<ExpertPlacement>(records, plan, device, helpers_.get(),
+                                                     kExpertRouteCounts);
+    }
+#endif
+    if (!experts_) {
+        experts_ = std::make_unique<ExpertPlacement>(
+            records, plan_expert_placement(kExpertRouteCounts, budget), device);
+    }
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
-                                         head_columns, capture);
+                                         head_columns, capture, helper);
     if (options_.dspark) {
         dspark_           = std::make_unique<Dspark>(model.view(), *experts_, options_.lanes);
         spec_device_      = DeviceBuffer(spec::kDeviceEnd * sizeof(std::int32_t));
@@ -385,6 +468,13 @@ void Program::read_sampled(std::span<const Lane> rows, bool logprobs, std::span<
     }
 }
 
+void Program::prepare(Graph& graph, const std::function<void()>& enqueue) {
+    if (options_.execution == DecodeExecution::Eager || graph.executable.ready()) { return; }
+    graph.definition.capture(device_.stream, enqueue);
+    graph.executable.instantiate(graph.definition);
+    graph.executable.upload(device_.stream);
+}
+
 bool Program::bind_masks(const RoundMasks* masks, std::size_t rows) {
     if (masks == nullptr) { return false; }
     if (masks->masked.size() != rows) {
@@ -429,11 +519,7 @@ void Program::run(Graph& graph, const std::function<void()>& enqueue) {
         enqueue();
         return;
     }
-    if (!graph.executable.ready()) {
-        graph.definition.capture(device_.stream, enqueue);
-        graph.executable.instantiate(graph.definition);
-        graph.executable.upload(device_.stream);
-    }
+    prepare(graph, enqueue);
     graph.executable.launch(device_.stream);
 }
 
@@ -474,6 +560,47 @@ void Program::emit_logits(std::int64_t first, std::int32_t count, const LogitsSi
     }
 }
 
+void Program::run_round(std::int32_t rows, std::int32_t width,
+                        const std::function<void()>& forward) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helpers_) {
+        helpers_->check_failure();
+        try {
+            helpers_->begin_round(rows, width, runtime::expert_offload::HelperRoundSplit::Whole);
+            forward();
+            helpers_->finish_round();
+        } catch (...) {
+            helpers_->cancel_and_drain();
+            throw;
+        }
+        return;
+    }
+#endif
+    static_cast<void>(rows);
+    static_cast<void>(width);
+    forward();
+}
+
+void Program::run_prefill_round(const std::function<void()>& forward) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helpers_) {
+        helpers_->check_failure();
+        try {
+            const std::array requests{static_cast<std::uint32_t>(kLayers)};
+            helpers_->begin_prefill_round(requests);
+            forward();
+            helpers_->hot().seal_prefill_round();
+            helpers_->finish_round();
+        } catch (...) {
+            helpers_->cancel_and_drain();
+            throw;
+        }
+        return;
+    }
+#endif
+    forward();
+}
+
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
                               bool last_logits, SampledToken* sample, const RoundMasks* masks) {
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
@@ -498,11 +625,14 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit, sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
 
-    // The mask of the sampled token is built while the sub-chunk's forward runs.
+    // The mask of the sampled token is built while the sub-chunk's forward runs; the helper's
+    // round joins only the compute stream, so the host branch keeps running past it.
     const MaskDrain drain(*mask_exchange_, s, masked);
     cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
-    forward_->layers(t, lane, start, WindowWrite::Stage, s);
-    forward_->commit(t, b.commit_columns, 1, s);
+    run_prefill_round([&] {
+        forward_->layers(t, lane, start, WindowWrite::Stage, s);
+        forward_->commit(t, b.commit_columns, 1, s);
+    });
     {
         const std::int32_t first = Forward::feature_first(t);
         project_features(t, b.positions.slice(0, first, t - first));
@@ -589,10 +719,14 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         upload_sampling(lanes, masked ? masks->masked : std::span<const std::uint8_t>{});
     cudaStream_t s = device_.stream;
     const MaskDrain drain(*mask_exchange_, s, masked);
-    if (masked) {
-        run(grammar_graphs_[static_cast<std::size_t>(b - 1)],
-            [this, b, s] { enqueue_grammar_decode(b, s); });
-    } else {
+    // The grammar graph's mask exchange runs inside the helper's round: its sampling waits for
+    // the masks, and finish_round waits for that sampling.
+    run_round(b, 1, [&] {
+        if (masked) {
+            run(grammar_graphs_[static_cast<std::size_t>(b - 1)],
+                [this, b, s] { enqueue_grammar_decode(b, s); });
+            return;
+        }
         run(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b, s] {
             forward_->layers(b, 0, 0, WindowWrite::Append, s);
             forward_->commit(b, forward_->buffers().iota_columns, b, s);
@@ -600,7 +734,7 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
             forward_->head(0, b, s);
             forward_->sample(0, b, ops::kSamplePurposeDecode, s);
         });
-    }
+    });
     last_head_columns_ = b;
     if (report) { forward_->logprobs(b, s); }
     read_sampled(lanes, report, next);
@@ -653,11 +787,15 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
         segments.at(static_cast<std::size_t>(i)) = EngramFeeder::Segment{l.history, row};
     }
     upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t);
-    cudaStream_t s = device_.stream;
-    run(verify_graphs_[{b, width}], [this, t, s] {
+    cudaStream_t s                      = device_.stream;
+    Graph& graph                        = verify_graphs_[{b, width}];
+    const std::function<void()> enqueue = [this, t, s] {
         forward_->layers(t, 0, 0, WindowWrite::Append, s);
         forward_->head(0, t, s);
-    });
+    };
+    // A first-use capture runs before the helper's round starts, outside its layer deadlines.
+    prepare(graph, enqueue);
+    run_round(b, width, [&] { run(graph, enqueue); });
     CUDA_CHECK(cudaStreamSynchronize(s));
     last_head_columns_ = t;
     verify_lanes_.assign(lanes.begin(), lanes.end());
@@ -912,7 +1050,8 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
     CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(spec_device_.p) + spec::kIngress,
                                host + spec::kIngress, 3 * kMaxLanes * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
-    run(speculative_graphs_[{b, width}], [this, b, k, width, t, device_configs, s] {
+    Graph& round_graph                        = speculative_graphs_[{b, width}];
+    const std::function<void()> round_enqueue = [this, b, k, width, t, device_configs, s] {
         forward_->layers(t, 0, 0, WindowWrite::Append, s);
         forward_->head(0, t, s);
         const SpecViews v   = spec_views(b, width);
@@ -929,7 +1068,10 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
             targets.view({width, b}), logits.view({kVocab, width, b}), draft_ids, out.extents,
             out.lengths, out.anchors, out.licensed, out.counts, out.accepted, kVocab,
             device_configs, workspace, s, &selector_ids, &selector_q, &out.calibration);
-    });
+    };
+    // A first-use capture runs before the helper's round starts, outside its layer deadlines.
+    prepare(round_graph, round_enqueue);
+    run_round(b, width, [&] { run(round_graph, round_enqueue); });
     CUDA_CHECK(cudaMemcpyAsync(
         host + spec::kLicensed, static_cast<std::int32_t*>(spec_device_.p) + spec::kLicensed,
         (spec::kEgressEnd - spec::kLicensed) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, s));
@@ -1071,6 +1213,23 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
     }
 }
 
+std::optional<ExpertHelperMemorySummary> Program::helper_memory() const noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helpers_) {
+        const runtime::expert_offload::ExpertHelperMemory m = helpers_->hot().memory();
+        return ExpertHelperMemorySummary{.free_at_start_bytes      = m.free_at_start_bytes,
+                                         .reserve_bytes            = m.reserve_bytes,
+                                         .record_bytes             = m.record_bytes,
+                                         .nonrecord_device_bytes   = m.nonrecord_device_bytes,
+                                         .cuda_device_bytes        = m.cuda_device_bytes,
+                                         .mailbox_host_bytes       = m.mailbox_host_bytes,
+                                         .record_counts            = {},
+                                         .cuda_panels_in_workspace = false};
+    }
+#endif
+    return std::nullopt;
+}
+
 Program::Memory Program::memory() const noexcept {
     return Memory{
         .workspace_bytes      = forward_->workspace_bytes(),
@@ -1079,7 +1238,9 @@ Program::Memory Program::memory() const noexcept {
         .lane_bytes           = token_counts_.bytes,
         .expert_device_bytes  = experts_->plan().device_bytes,
         .expert_host_bytes    = experts_->plan().host_bytes,
+        .expert_helper_bytes  = experts_->plan().helper_bytes,
         .engram_resident_rows = feeder_->resident_rows(),
+        .expert_helper        = helper_memory(),
     };
 }
 

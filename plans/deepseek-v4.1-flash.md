@@ -1491,6 +1491,71 @@ the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700
 - Short-prompt prefill is slow: 43 tokens take 0.78 s (55 tok/s) and 300 tokens 1.7 s, so twelve
   short arrivals queue 5 s of TTFT. S11 owns it.
 
+**S7c result** (2026-11-29, RTX 5090 + one R9700 at 0000:13:00.0; `ninfer_deepseek_v4_1_flash_p5`
+and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
+
+- Shared runtime: the expert mailbox takes a per-family geometry and the expert-offload runtime
+  serves the Flash-Next MoE records and DeepSeek's IQ records (40 layers, 5,760-byte A8 columns
+  up, 10,240-byte BF16 partials down, eight per-layer byte classes, gate|up and down uploaded as
+  two parts). Flash-Next lanes-bench output (C1 and C8; greedy and p-less with and without the
+  helper, adaptive K5 with it) is token-identical to the S6b build, and its helper Engine test
+  passes.
+- Placement (`plan_helper_expert_placement`, the §7.1 rates and decode weights): the tail takes
+  the coldest records by weighted distinct-hit probability until the rest fits both GPUs; the
+  5090 takes the hottest prefix plus the coldest suffix that fills its budget, the helper the
+  middle. At 12 lanes x 4K: 24.9 GB in 5090 slots, 32.5 GB in the R9700 bank (3,778 of 7,680
+  records), 8.7 GB in the host tail. The bank leaves 512 MiB of its budget unused: one 33.24 GB
+  allocation beside the prefill reserve failed although free.
+- Rounds: decode and verification through the decode mailbox (partition, publish, shared and
+  local experts, acquire, join); prefill through the DMA ring, one request per layer of each
+  sub-chunk (up to 4,096 tokens). Split pipelining stays off: it needs rounds of at least three
+  columns per lane, which only speculation (S9) produces. Residency is static.
+- P5 on the helper route (twelve panels): graph and eager decode and verify bit-identical; B = 2
+  bit-identical to solo; B = 4 and 12 against solo KL 5.3e-4 and 7.3e-4 (top-1 1.00 and 0.99);
+  verify W = 2, 4 and 8 KL 6–8e-4; no sampling mismatch.
+- P3 model gate on the helper route: prefill 4,096 mean KL 0.0229 (p99 0.407, top-1 0.964) and
+  decode 0.0229 (0.411, 0.963) against the envelope 0.0343 (0.546, 0.952); both pass.
+- Program decode, p-less 1.5 (P5 speed cells): 109, 274, 401 and 471 tok/s at B = 1, 4, 8 and 12,
+  against 39, 65, 79 and 85 on the 5090 alone (same tool and build).
+- Prefill of short prompts (parity driver, no logits): 43 tokens in 0.05–0.07 s and 300 tokens in
+  0.18 s, against 0.23–0.29 s and 0.85 s on the 5090 alone (S7b's 0.78 s for 43 tokens was
+  measured through the Engine).
+- With S7d and S9b merged: DSpark rounds use helper rounds of up to six columns per lane. The
+  DSpark driver on the helper route passes its greedy gate (verify against decode on four
+  prompts); fixed-arm p-less 1.5 Program speed (tok/s, K0 to K5): B = 1 99/121/152/182/205/203,
+  B = 4 200/271/302/345/378/370, B = 8 264/351/383/439/469/441, B = 12 318/398/477/498/524/546
+  (per-hop acceptance 0.87–0.92 at draft temperature 0.5). The 5090 K table (`dspark_policy.h`)
+  still drives adaptive DSpark on the helper route; a helper table is S11's.
+- Output contract: a model stop the caller disabled (`include_model_defaults` false) is an ordinary
+  generated token with no text; the output session previews and accepts it without ending the
+  turn. The DSpark Engine test with the helper had aborted with "output continued after EOS"
+  when one C = 4 greedy request, parting from its solo stream at token 3 (helper BF16 partials
+  under batching), drew EOS at token 7 in a multi-token verification round; helper-off the same
+  requests match their solo runs and draw no EOS. With the fix the DSpark Engine test passes
+  helper on and off, and `test_output_session` covers the round.
+- Served stalls: on a host under memory pressure (12 GB swap in use, a CPU job holding about
+  28 GB resident at about 740% CPU) served decode with the helper stalled at random layers and
+  could fail a round with a 5090-side layer deadline (`expert mailbox failure code=2`). The
+  kernel log showed `amdgpu_amdkfd_restore_userptr_worker` and `svm_range_restore_work` at the
+  stall times, and the helper record upload took 199 s instead of 11 s: KFD evicts and restores
+  the userptr registration of the mailbox under reclaim while the 5090 keeps waiting. On a
+  quiet host no run stalls, the kernel log stays empty, and no round fails:
+  served smoke (chat, tool, JSON with `maxLength` 120, streaming, Anthropic), the tables below,
+  and a 20-minute C8 soak (helper + adaptive DSpark, 28 waves, 94,920 tokens, 80.9–85.6 tok/s,
+  0 invalid). No structural mailbox change is made; a deadline of 5 s cannot ride out a KFD
+  restore under reclaim, so the helper route requires host-memory headroom.
+- Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
+  everywhere:
+
+  | Configuration | C1 | C4 | C8 | C12 |
+  |---|---|---|---|---|
+  | helper, `--spec none` | 43.4 / 45.0 | 69.5 / 71.6 | 94.7 / 94.2 | 108.1 / 105.5 |
+  | helper, adaptive DSpark (5090 K table) | 37.0 / 36.0 | 61.5 / 61.9 | 84.4 / 81.1 | 90.9 / 89.8 |
+  | 5090 alone, adaptive DSpark | 16.1 / 19.8 | 24.6 / 23.9 | 28.9 / 29.3 | 31.1 / 30.2 |
+
+  Adaptive DSpark on the helper route trails `--spec none` because the 5090 K table picks its
+  arms; the helper table is S11's.
+
 **S7d result** (2026-11-29, RTX 5090 alone, no speculation; the grammar suites,
 `ninfer_deepseek_v4_1_flash_mask_exchange_test`, the Engine real test,
 `tools/bench/run_constrained_output.py` against `ninfer-serve`):

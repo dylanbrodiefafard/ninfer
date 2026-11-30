@@ -52,6 +52,82 @@ struct I8G32RowPayload {
     }
 };
 
+// iq_expert_prefill_activation: one thread per 16-byte unit. Units [0, T * 320) are the code
+// halves (unit u: token u / 320, group (u / 2) % 160, half u % 2), then units of four scales
+// (token v / 40, groups 4 (v % 40) .. 4 (v % 40) + 3). Every index stays below 2^31: T <= 4096.
+constexpr int kActivationThreads = 256;
+constexpr int kScaleUnits        = kGroups / 4;
+
+__global__ void __launch_bounds__(kActivationThreads)
+    prefill_activation_kernel(const std::int8_t* __restrict__ codes, std::int64_t code_stride,
+                              const float* __restrict__ params, std::int64_t param_stride,
+                              std::int8_t* __restrict__ out_codes, float* __restrict__ out_scales,
+                              int tokens) {
+    const int unit =
+        static_cast<int>(blockIdx.x) * kActivationThreads + static_cast<int>(threadIdx.x);
+    const int code_units = tokens * kGroups * 2;
+    if (unit < code_units) {
+        const int token  = unit / (kGroups * 2);
+        const int group  = (unit / 2) % kGroups;
+        const int half   = unit % 2;
+        const auto* from = reinterpret_cast<const uint4*>(
+            codes + group * code_stride + 32 * static_cast<std::int64_t>(token) + 16 * half);
+        *reinterpret_cast<uint4*>(out_codes + static_cast<std::int64_t>(token) * kIqExpertHidden +
+                                  32 * group + 16 * half) = __ldg(from);
+        return;
+    }
+    const int scale_unit = unit - code_units;
+    if (scale_unit >= tokens * kScaleUnits) { return; }
+    const int token = scale_unit / kScaleUnits;
+    const int first = 4 * (scale_unit % kScaleUnits);
+    float4 value;
+    value.x = __ldg(params + first * param_stride + 2 * static_cast<std::int64_t>(token));
+    value.y = __ldg(params + (first + 1) * param_stride + 2 * static_cast<std::int64_t>(token));
+    value.z = __ldg(params + (first + 2) * param_stride + 2 * static_cast<std::int64_t>(token));
+    value.w = __ldg(params + (first + 3) * param_stride + 2 * static_cast<std::int64_t>(token));
+    *reinterpret_cast<float4*>(out_scales + static_cast<std::int64_t>(token) * kGroups + first) =
+        value;
+}
+
+// iq_expert_join: grid (5120 / (8 x 128), T), block 128; thread i of block (b, t) owns hidden rows
+// [8 (128 b + i), +8) of token t: one 16-byte BF16 load and two FP32 float4 read-modify-writes.
+constexpr int kJoinThreads = 128;
+constexpr int kJoinBlocks  = kIqExpertHidden / (8 * kJoinThreads);
+static_assert(kJoinBlocks * 8 * kJoinThreads == kIqExpertHidden);
+
+__device__ inline float widen_low(std::uint32_t pair) { return __uint_as_float(pair << 16U); }
+
+__device__ inline float widen_high(std::uint32_t pair) {
+    return __uint_as_float(pair & 0xFFFF0000U);
+}
+
+__global__ void __launch_bounds__(kJoinThreads)
+    join_kernel(const std::uint16_t* __restrict__ remote, int columns,
+                const std::int32_t* __restrict__ compact_map, float* __restrict__ y) {
+    const int token = static_cast<int>(blockIdx.y);
+    const int c =
+        compact_map == nullptr ? token : max(-1, min(__ldg(compact_map + token), columns - 1));
+    if (c < 0) { return; }
+    const int row =
+        8 * (static_cast<int>(blockIdx.x) * kJoinThreads + static_cast<int>(threadIdx.x));
+    const uint4 bits = __ldg(reinterpret_cast<const uint4*>(
+        remote + static_cast<std::int64_t>(c) * kIqExpertHidden + row));
+    auto* out =
+        reinterpret_cast<float4*>(y + static_cast<std::int64_t>(token) * kIqExpertHidden + row);
+    float4 lo = out[0];
+    float4 hi = out[1];
+    lo.x += widen_low(bits.x);
+    lo.y += widen_high(bits.x);
+    lo.z += widen_low(bits.y);
+    lo.w += widen_high(bits.y);
+    hi.x += widen_low(bits.z);
+    hi.y += widen_high(bits.z);
+    hi.z += widen_low(bits.w);
+    hi.w += widen_high(bits.w);
+    out[0] = lo;
+    out[1] = hi;
+}
+
 } // namespace
 
 void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_stride,
@@ -79,6 +155,25 @@ void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float
         <<<(entries + kMoePrefillRoutesThreads - 1) / kMoePrefillRoutesThreads,
            kMoePrefillRoutesThreads, 0, stream>>>(expert_ids, route_weights, local_experts,
                                                   helper_ids, helper_weights, entries);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t code_stride,
+                                         const float* params, std::int64_t param_stride,
+                                         std::int8_t* out_codes, float* out_scales,
+                                         std::int32_t tokens, cudaStream_t stream) {
+    const int units = tokens * (kGroups * 2 + kScaleUnits);
+    prefill_activation_kernel<<<(units + kActivationThreads - 1) / kActivationThreads,
+                                kActivationThreads, 0, stream>>>(
+        codes, code_stride, params, param_stride, out_codes, out_scales, tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
+                           const std::int32_t* compact_map, float* y, std::int32_t tokens,
+                           cudaStream_t stream) {
+    join_kernel<<<dim3(kJoinBlocks, static_cast<unsigned>(tokens)), kJoinThreads, 0, stream>>>(
+        remote, columns, compact_map, y);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -21,6 +21,16 @@ using namespace ninfer;
 using namespace ninfer::runtime::expert_offload;
 
 namespace {
+// The MoE family's mailbox geometry (expert_mailbox_geometry): 48 layers, BF16 [2560] activations,
+// ten routes, BF16 [2560] partials; A8 prefill is E4M3 [2560] with one FP32 row scale.
+constexpr ExpertMailboxGeometry kGeometry{
+    .layers       = 48,
+    .routes       = 10,
+    .scale_bytes  = 0,
+    .result_bytes = 5120,
+    .prefill_a8   = {.activation_bytes = 2560, .scale_bytes = 4},
+    .prefill_a16  = true};
+constexpr std::size_t kExpertDecodeResultBytes = kGeometry.result_bytes;
 static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 4, 4));
 static_assert(helper_round_pipelined(HelperPipeline::Enabled, 5, 3));
 static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 5, 2));
@@ -109,8 +119,8 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
                 execution.launch(t, 0);
                 for (std::uint32_t l = 0; l < kLayers; ++l) {
                     expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
-                                                x.data, ids.data, weights.data, primary.count, t,
-                                                primary.stream);
+                                                x.data, nullptr, ids.data, weights.data,
+                                                primary.count, t, primary.stream);
                     expert_mailbox_cuda_acquire(
                         mailbox.cuda_view(ExpertDecodeRing::Primary), l, primary.count,
                         static_cast<std::byte*>(partial.data) + l * layer_bytes, primary.stream);
@@ -200,8 +210,8 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
             execution.launch(t, 0);
             for (std::uint32_t l = 0; l < kLayers; ++l) {
                 const ExpertMailboxView view = mailbox.cuda_view(ExpertDecodeRing::Primary);
-                expert_mailbox_cuda_publish(view, l, x.data, ids.data, weights.data, count_planes,
-                                            t, primary.stream);
+                expert_mailbox_cuda_publish(view, l, x.data, nullptr, ids.data, weights.data,
+                                            count_planes, t, primary.stream);
                 expert_mailbox_cuda_acquire(view, l, count_planes, at(reference, l * layer_bytes),
                                             primary.stream);
             }
@@ -238,7 +248,7 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
         const std::array<std::size_t, 2> offset{0, first};
         const auto publish = [&](std::size_t r, std::uint32_t l) {
             expert_mailbox_cuda_publish(mailbox.cuda_view(rings[r]), l,
-                                        at(x, offset[r] * kExpertActivationBytes),
+                                        at(x, offset[r] * kExpertActivationBytes), nullptr,
                                         at(ids, offset[r] * kRoutes * sizeof(std::int32_t)),
                                         at(weights, offset[r] * kRoutes * sizeof(float)),
                                         count_planes + 1 + r, packet[r + 1], primary.stream);
@@ -311,12 +321,12 @@ int main() {
         // Twelve requests of eight-column K7 chains: the widest round, whose T49..96 shapes take
         // the DMA request route and the helper Op's grouped route.
         constexpr std::uint32_t kLanes = 12, kWidth = 8, kWidest = kLanes * kWidth;
-        ExpertMailbox mailbox(kWidest,
+        ExpertMailbox mailbox(kGeometry, kWidest,
                               ExpertHelper::split_capacity(HelperPipeline::Enabled,
                                                            static_cast<std::int32_t>(kLanes),
                                                            static_cast<std::int32_t>(kWidth)),
                               64);
-        std::array<ExpertHelperBank, 48> banks{};
+        std::vector<ExpertHelperBank> banks(48);
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
                         .matrix_scales = static_cast<const float*>(scales.data()) + l * 512 * 3,
@@ -324,8 +334,8 @@ int main() {
         }
         ExpertHelperExecution execution(mailbox.hip_view(ExpertDecodeRing::Primary),
                                         mailbox.hip_view(ExpertDecodeRing::Split),
-                                        mailbox.hip_prefill_view(), banks, kLanes, kWidth,
-                                        HelperPipeline::Enabled, hip, response);
+                                        mailbox.hip_prefill_view(), ExpertHelperBanks(banks),
+                                        kLanes, kWidth, HelperPipeline::Enabled, hip, response);
         std::set<std::uint32_t> shapes;
         for (std::uint32_t c = 1; c <= kLanes; ++c) {
             for (std::uint32_t w = 1; w <= kWidth; ++w) { shapes.insert(c * w); }
@@ -339,8 +349,8 @@ int main() {
                     const auto queued = std::chrono::steady_clock::now();
                     for (std::uint32_t l = 0; l < 48; ++l) {
                         expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
-                                                    nullptr, nullptr, nullptr, primary.count, t,
-                                                    primary.stream);
+                                                    nullptr, nullptr, nullptr, nullptr,
+                                                    primary.count, t, primary.stream);
                     }
                     const auto drain_start = std::chrono::steady_clock::now();
                     execution.join();
@@ -386,8 +396,8 @@ int main() {
                     static_cast<void>(mailbox.begin(tokens, 0, primary.stream, hip));
                     execution.launch(tokens, 0);
                     expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), 0,
-                                                nullptr, nullptr, nullptr, primary.count, tokens,
-                                                primary.stream);
+                                                nullptr, nullptr, nullptr, nullptr, primary.count,
+                                                tokens, primary.stream);
                     throw std::runtime_error("injected host gather failure");
                 } catch (...) {
                     mailbox.cancel_and_drain();
@@ -406,8 +416,8 @@ int main() {
             execution.launch(tokens, 0);
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
                 expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), layer,
-                                            nullptr, nullptr, nullptr, primary.count, tokens,
-                                            primary.stream);
+                                            nullptr, nullptr, nullptr, nullptr, primary.count,
+                                            tokens, primary.stream);
             }
             mailbox.finish();
             execution.retire_joined_round();

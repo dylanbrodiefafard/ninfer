@@ -1,6 +1,6 @@
 // Engine integration of deepseek-v4.1-flash/gsq-rco-coder on the real artifact and Engram tier
-// file (RTX 5090 alone; the routed experts the device cannot hold stay in about 41 GB of pinned
-// host memory). One Engine of four lanes runs:
+// file (by default the RTX 5090 alone; the routed experts the device cannot hold stay in about 41
+// GB of pinned host memory). One Engine of four lanes runs:
 //
 //   - concurrency: four greedy requests in one decode batch against their solo runs (the first
 //     token, from the same prefill route, is exact; batched decode is a different route, so the
@@ -21,6 +21,8 @@
 // under per-column masks).
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
+// With NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build), every Engine splits its routed
+// experts with that R9700 expert helper and the same checks run on the helper route.
 
 #include "ninfer/engine.h"
 
@@ -84,6 +86,10 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
     options.max_context      = kContext;
     options.kv_capacity      = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
     options.mixed_forward    = 0;
+    if (const char* pci = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI");
+        pci != nullptr && *pci != '\0') {
+        options.expert_helper_pcis = {pci};
+    }
     return options;
 }
 
@@ -125,11 +131,17 @@ void concurrency(ninfer::Engine& engine) {
         require(result.generated_token_ids.front() == solo[row].front(),
                 label + ": first token differs from its solo run");
         const auto parted = std::ranges::mismatch(result.generated_token_ids, solo[row]).in1;
+        // Model stops are disabled, so a stream may pass EOS and continue.
+        constexpr ninfer::TokenId kEos = 1;
+        const auto eos                 = std::ranges::find(result.generated_token_ids, kEos);
         std::cout << label << ": "
                   << (parted == result.generated_token_ids.end()
                           ? std::string("equal to its solo run")
                           : "parts from its solo run at " +
                                 std::to_string(parted - result.generated_token_ids.begin()))
+                  << (eos == result.generated_token_ids.end()
+                          ? std::string()
+                          : ", EOS at " + std::to_string(eos - result.generated_token_ids.begin()))
                   << '\n';
     }
     const ninfer::RuntimeStats after = engine.runtime_stats();

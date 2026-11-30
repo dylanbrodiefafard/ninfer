@@ -28,11 +28,12 @@
 
 namespace ninfer::targets::qwen3_8_flash_next {
 
-using ::ninfer::runtime::expert_offload::kExpertOffloadLayers;
+using ::ninfer::runtime::expert_offload::kMoeOffloadLayers;
 using ::ninfer::runtime::expert_offload::kExpertRoundMaxRows;
 using ::ninfer::runtime::expert_offload::kExpertRoundMaxWidth;
 using ::ninfer::runtime::expert_offload::WarmFlexRecord;
 using ::ninfer::runtime::expert_offload::ExpertLayerRecords;
+using ::ninfer::runtime::expert_offload::MoeExpertRecords;
 using ::ninfer::runtime::expert_offload::ExpertCommitEntry;
 using ::ninfer::runtime::expert_offload::ExpertResidency;
 using ::ninfer::runtime::expert_offload::ExpertOffloadModel;
@@ -127,7 +128,7 @@ using ::ninfer::runtime::expert_offload::ExpertMovementCudaHip;
 #endif
 
 // Flash-Next's expert layers, lanes and widest verification chain are the offload round geometry.
-static_assert(kLayers == kExpertOffloadLayers && kMaxLanes == kExpertRoundMaxRows &&
+static_assert(kLayers == kMoeOffloadLayers && kMaxLanes == kExpertRoundMaxRows &&
               kDflashWidth == kExpertRoundMaxWidth);
 
 } // namespace ninfer::targets::qwen3_8_flash_next

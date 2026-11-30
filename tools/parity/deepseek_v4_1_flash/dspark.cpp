@@ -17,6 +17,7 @@
 
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/expert_helper_pci.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 
@@ -45,7 +46,7 @@ constexpr std::string_view kUsage =
     R"(usage: ninfer_deepseek_v4_1_flash_dspark --weights PATH --engram-tier PATH --out FILE.json
          [--confidence-log FILE.jsonl] [--greedy-steps S] [--accept-rounds R]
          [--speed-rounds R] [--draft-temperature T] [--skip-greedy] [--skip-speed]
-         [--skip-accept] [--no-dspark] PROMPT.json...)";
+         [--skip-accept] [--no-dspark] [--expert-helper-pci ADDRESS] PROMPT.json...)";
 
 // Top-2 logit margins below this are near-ties at which batched or verify columns may legitimately
 // pick the other token (the route floor: verify against decode KL ~5e-4, BF16 logits).
@@ -59,6 +60,8 @@ struct Options {
     std::int32_t speed_rounds  = 24;
     float draft_temperature    = 0.5F;
     bool greedy = true, speed = true, accept = true, dspark = true;
+    // The R9700 expert helper's address, empty for the 5090 alone.
+    std::string helper_pci;
 };
 
 Options parse(int argc, char** argv) {
@@ -91,6 +94,8 @@ Options parse(int argc, char** argv) {
             o.speed = false;
         } else if (a == "--skip-accept") {
             o.accept = false;
+        } else if (a == "--expert-helper-pci") {
+            o.helper_pci = ninfer::normalize_helper_pci(value());
         } else if (a == "--no-dspark") {
             // The reference without the drafter: the speed table's K0 arm only.
             o.dspark = false;
@@ -400,7 +405,8 @@ int run(const Options& o) {
                                            .lanes              = kLanes,
                                            .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
                                            .max_context        = kMaxContext,
-                                           .dspark             = o.dspark},
+                                           .dspark             = o.dspark,
+                                           .expert_helper_pci  = o.helper_pci},
                         device);
     nlohmann::json summary;
     bool ok = true;

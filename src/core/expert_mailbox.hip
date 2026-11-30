@@ -105,18 +105,19 @@ __device__ void copy_units(CopyUnit* __restrict__ destination,
     }
 }
 
-// Copies whole 5120-byte activation or response rows with a CTA of kThreads threads: bases are
-// 16-byte aligned, `bytes` is a multiple of 16 and at most 96 * 5120, so 32-bit unit indices
-// cannot overflow.
+// Copies whole activation, scale or response rows (multiples of 16 bytes for every valid
+// geometry) with a CTA of kThreads threads: bases are 16-byte aligned and `bytes` is at most
+// 96 * 10240, so 32-bit unit indices cannot overflow.
 template <std::uint32_t kThreads, std::uint32_t kBatch>
 __device__ void copy_rows(void* destination, const void* source, std::uint32_t bytes) {
-    static_assert(kExpertActivationBytes % 16 == 0 && kExpertDecodeResultBytes % 16 == 0);
+    static_assert(kExpertActivationBytes % 16 == 0 && kExpertMailboxMaxResultBytes % 16 == 0);
     copy_units<kThreads, kBatch>(static_cast<CopyUnit*>(destination),
                                  static_cast<const CopyUnit*>(source), bytes / 16);
 }
 
 // Compact tokens whose activation rows one import CTA copies below kExpertMailboxDmaTokens, and
 // the CTA's threads: 4 x 5120 bytes are 1280 units, all loaded in one batch of kImportBatch per
+// thread. Their scale rows (at most 4 x 640 bytes, 160 units) take one more batch of one unit per
 // thread.
 constexpr std::uint32_t kImportTokens  = 4;
 constexpr std::uint32_t kImportThreads = 256;
@@ -135,20 +136,21 @@ constexpr std::uint32_t import_blocks(std::uint32_t tokens) {
     return tokens >= kExpertMailboxDmaTokens ? 1 : (tokens + kImportTokens - 1) / kImportTokens + 1;
 }
 
-// Bytes per compact token of each route plane (ten I32 expert ids, or ten FP32 weights).
-constexpr std::uint32_t kRoutePlaneBytes = kExpertMetadataBytes / 2;
-static_assert(kRoutePlaneBytes == 40 && kRoutePlaneBytes % 8 == 0);
-// The mapped import's widest plane, (kExpertMailboxDmaTokens - 1) x 40 bytes, is at most one
-// uint4 unit per thread of the route-plane CTA.
-static_assert((kExpertMailboxDmaTokens - 1) * kRoutePlaneBytes / 16 <= kImportThreads);
+static_assert(4 * kExpertMailboxMaxScaleBytes / 16 <= kImportThreads);
+// The mapped import's widest route plane, (kExpertMailboxDmaTokens - 1) x 4 x 10 bytes, is at most
+// one uint4 unit per thread of the route-plane CTA.
+static_assert((kExpertMailboxDmaTokens - 1) * 4 * kExpertMailboxMaxRoutes / 16 <= kImportThreads);
 
-// The route-plane CTA's copy of compact tokens [0, n), n < kExpertMailboxDmaTokens: thread i
-// loads unit i of both planes before storing either, so the two planes cost one mapped round
-// trip. An odd n leaves an 8-byte tail per plane (40 n = 16 units + 8), which threads 0-1 copy
-// as two U32 words each. Bases are 16-byte aligned.
+// The route-plane CTA's copy of compact tokens [0, n), n < kExpertMailboxDmaTokens, with
+// `plane_bytes` = 4 routes bytes per token: thread i loads unit i of both planes before storing
+// either, so the two planes cost one mapped round trip. A plane of n rows that is not a multiple
+// of 16 bytes leaves a tail of one to three U32 words, which threads 0-2 copy. Bases are 16-byte
+// aligned.
 __device__ void copy_route_planes(void* ids, void* weights, const void* id_source,
-                                  const void* weight_source, std::uint32_t n) {
-    const std::uint32_t units = n * kRoutePlaneBytes / 16;
+                                  const void* weight_source, std::uint32_t n,
+                                  std::uint32_t plane_bytes) {
+    const std::uint32_t bytes = n * plane_bytes;
+    const std::uint32_t units = bytes / 16;
     const std::uint32_t i     = threadIdx.x;
     if (i < units) {
         const uint4 id                  = static_cast<const uint4*>(id_source)[i];
@@ -156,7 +158,7 @@ __device__ void copy_route_planes(void* ids, void* weights, const void* id_sourc
         static_cast<uint4*>(ids)[i]     = id;
         static_cast<uint4*>(weights)[i] = weight;
     }
-    if (n % 2 != 0 && i < 2) {
+    if (i < (bytes % 16) / 4) {
         const std::uint32_t word = units * 4 + i;
         const auto id            = static_cast<const std::uint32_t*>(id_source)[word];
         const auto weight        = static_cast<const std::uint32_t*>(weight_source)[word];
@@ -302,13 +304,13 @@ __device__ std::uint32_t observe_request(const ExpertMailboxView& view, std::uin
 // Grid import_blocks(tokens), block kImportThreads. The leader of CTA b acquires request `layer`
 // itself (CTA 0 as the failure writer and response stager, the others as observers), and a
 // shared count and barrier transfer that acquisition to the CTA's payload readers. Below
-// kExpertMailboxDmaTokens, CTA b of the first ceil(T / 4) copies the activation rows of compact
-// tokens [4 b, min(4 b + 4, N)), and the last CTA copies the ID and weight planes, so neither
-// plane waits behind a CTA's activation rows; from there on the request DMA follows the kernel.
-// No mapped payload access on SKIP/error.
+// kExpertMailboxDmaTokens, CTA b of the first ceil(T / 4) copies the activation rows (and the
+// scale rows, when the geometry has them) of compact tokens [4 b, min(4 b + 4, N)), and the last
+// CTA copies the ID and weight planes, so neither plane waits behind a CTA's activation rows; from
+// there on the request DMA follows the kernel. No mapped payload access on SKIP/error.
 __global__ void __launch_bounds__(kImportThreads)
-    import_packet(ExpertMailboxView view, std::uint32_t layer, std::byte* x, void* ids,
-                  void* weights, std::uint32_t* count, std::uint64_t* publication,
+    import_packet(ExpertMailboxView view, std::uint32_t layer, std::byte* x, std::byte* scales,
+                  void* ids, void* weights, std::uint32_t* count, std::uint64_t* publication,
                   std::uint32_t tokens, std::uint64_t deadline_ticks) {
     __shared__ std::uint32_t n;
     if (threadIdx.x == 0) {
@@ -325,9 +327,19 @@ __global__ void __launch_bounds__(kImportThreads)
         copy_rows<kImportThreads, kImportBatch>(
             x + offset, static_cast<const std::byte*>(view.slots[layer].activations) + offset,
             rows * kExpertActivationBytes);
+        if (const std::uint32_t scale_bytes = view.geometry.scale_bytes; scale_bytes != 0) {
+            const auto scale_offset = static_cast<std::size_t>(first) * scale_bytes;
+            copy_rows<kImportThreads, 1>(
+                scales + scale_offset,
+                static_cast<const std::byte*>(
+                    expert_slot_scales(view.slots[layer].activations, view.capacity)) +
+                    scale_offset,
+                rows * scale_bytes);
+        }
     }
     if (blockIdx.x == gridDim.x - 1) {
-        copy_route_planes(ids, weights, view.slots[layer].ids, view.slots[layer].weights, n);
+        copy_route_planes(ids, weights, view.slots[layer].ids, view.slots[layer].weights, n,
+                          4 * view.geometry.routes);
     }
 }
 
@@ -339,7 +351,7 @@ __global__ void __launch_bounds__(kStoreThreads)
     store_partial(ExpertMailboxView view, std::uint32_t layer, const void* partial,
                   const std::uint32_t* count, const std::uint64_t* publication) {
     copy_rows<kStoreThreads, kStoreBatch>(view.slots[layer].partial, partial,
-                                          *count * kExpertDecodeResultBytes);
+                                          *count * view.geometry.result_bytes);
     __syncthreads();
     if (threadIdx.x == 0) {
         __hip_atomic_store(&view.slots[layer].response->word, *publication, __ATOMIC_RELEASE,
@@ -470,16 +482,17 @@ void check(hipError_t status, const char* operation) {
     }
 }
 
-void validate(std::uint32_t layer, std::uint32_t tokens, ExpertMailboxView view) {
-    if (layer >= kExpertMailboxLayers || tokens == 0 || tokens > view.capacity) {
+void validate(std::uint32_t layer, std::uint32_t tokens, const ExpertMailboxView& view) {
+    if (layer >= view.geometry.layers || tokens == 0 || tokens > view.capacity) {
         throw std::invalid_argument("expert HIP mailbox shape out of range");
     }
 }
 } // namespace
 
-void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* ids,
-                               void* weights, std::uint32_t* count, std::uint64_t* publication,
-                               std::uint32_t tokens, const HipStream& stream) {
+void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* scales,
+                               void* ids, void* weights, std::uint32_t* count,
+                               std::uint64_t* publication, std::uint32_t tokens,
+                               const HipStream& stream) {
     stream.bind();
     validate(layer, tokens, view);
     int device = 0, khz = 0;
@@ -488,17 +501,22 @@ void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void
     if (khz <= 0) { throw HipError("expert helper has no constant wall clock"); }
     const auto ticks = static_cast<std::uint64_t>(khz) * (kExpertLayerDeadlineNs / 1'000'000);
     import_packet<<<import_blocks(tokens), kImportThreads, 0,
-                    static_cast<hipStream_t>(stream.get())>>>(view, layer, static_cast<std::byte*>(x),
-                                                              ids, weights, count, publication,
-                                                              tokens, ticks);
+                    static_cast<hipStream_t>(stream.get())>>>(
+        view, layer, static_cast<std::byte*>(x), static_cast<std::byte*>(scales), ids, weights,
+        count, publication, tokens, ticks);
     check(hipGetLastError(), "import launch");
     if (tokens >= kExpertMailboxDmaTokens) {
-        hip_copy_to_device(x, view.slots[layer].host_activations, tokens * kExpertActivationBytes,
+        const std::size_t columns     = tokens;
+        const std::size_t route_bytes = expert_route_plane_bytes(view.geometry);
+        hip_copy_to_device(x, view.slots[layer].host_activations, columns * kExpertActivationBytes,
                            stream);
-        hip_copy_to_device(ids, view.slots[layer].host_ids, static_cast<std::size_t>(tokens) * 40,
-                           stream);
-        hip_copy_to_device(weights, view.slots[layer].host_weights,
-                           static_cast<std::size_t>(tokens) * 40, stream);
+        if (view.geometry.scale_bytes != 0) {
+            hip_copy_to_device(
+                scales, expert_slot_scales(view.slots[layer].host_activations, view.capacity),
+                columns * view.geometry.scale_bytes, stream);
+        }
+        hip_copy_to_device(ids, view.slots[layer].host_ids, columns * route_bytes, stream);
+        hip_copy_to_device(weights, view.slots[layer].host_weights, columns * route_bytes, stream);
     }
 }
 
@@ -532,7 +550,7 @@ void expert_mailbox_hip_prefill_import(ExpertPrefillView view, const ExpertPrefi
                                        void* activations, void* scales, void* ids, void* weights,
                                        std::uint32_t* count, const HipStream& stream) {
     stream.bind();
-    if (!expert_prefill_shape_valid(shape, view.capacity)) {
+    if (!expert_prefill_shape_valid(shape, view.geometry, view.capacity)) {
         throw std::invalid_argument("expert HIP mailbox prefill shape out of range");
     }
     int device = 0, khz = 0;
@@ -543,26 +561,27 @@ void expert_mailbox_hip_prefill_import(ExpertPrefillView view, const ExpertPrefi
     prefill_import_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
         view, shape.request, shape.layer, shape.tokens, count, ticks);
     check(hipGetLastError(), "prefill import launch");
-    const auto& entry = view.slots[shape.request % kExpertPrefillRing];
-    hip_copy_to_device(activations, entry.host_activations,
-                       shape.tokens * shape.activation_row_bytes, stream);
-    if (shape.row_scales) {
-        hip_copy_to_device(scales, entry.host_scales, shape.tokens * kExpertPrefillScaleBytes,
-                           stream);
+    const auto& entry             = view.slots[shape.request % kExpertPrefillRing];
+    const std::size_t tokens      = shape.tokens;
+    const std::size_t route_bytes = expert_route_plane_bytes(view.geometry);
+    hip_copy_to_device(activations, entry.host_activations, tokens * shape.form.activation_bytes,
+                       stream);
+    if (shape.form.scale_bytes != 0) {
+        hip_copy_to_device(scales, entry.host_scales, tokens * shape.form.scale_bytes, stream);
     }
-    hip_copy_to_device(ids, entry.host_ids, shape.tokens * kExpertPrefillPlaneBytes, stream);
-    hip_copy_to_device(weights, entry.host_weights, shape.tokens * kExpertPrefillPlaneBytes, stream);
+    hip_copy_to_device(ids, entry.host_ids, tokens * route_bytes, stream);
+    hip_copy_to_device(weights, entry.host_weights, tokens * route_bytes, stream);
 }
 
 void expert_mailbox_hip_prefill_export(ExpertPrefillView view, const ExpertPrefillShape& shape,
                                        const void* result, const std::uint32_t* count,
                                        const HipStream& stream) {
     stream.bind();
-    if (!expert_prefill_shape_valid(shape, view.capacity)) {
+    if (!expert_prefill_shape_valid(shape, view.geometry, view.capacity)) {
         throw std::invalid_argument("expert HIP mailbox prefill shape out of range");
     }
     hip_copy_to_host(view.slots[shape.request % kExpertPrefillRing].host_result, result,
-                     shape.tokens * kExpertPrefillResultBytes, stream);
+                     std::size_t{shape.tokens} * view.geometry.result_bytes, stream);
     prefill_export_packet<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
         view, shape.request, shape.layer, shape.tokens, count);
     check(hipGetLastError(), "prefill export launch");

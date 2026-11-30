@@ -11,6 +11,7 @@
 
 #include "core/cuda_event.h"
 #include "runtime/expert_offload/flex_record.h"
+#include "runtime/expert_offload/expert_model.h"
 #include "runtime/expert_offload/round_geometry.h"
 #include "runtime/expert_offload/expert_directory.h"
 
@@ -30,7 +31,7 @@
 
 namespace ninfer::runtime::expert_offload {
 
-inline constexpr std::int32_t kExpertLayers  = kExpertOffloadLayers;
+inline constexpr std::int32_t kExpertLayers  = kMoeOffloadLayers;
 inline constexpr std::int32_t kRoutedExperts = ops::kMoeExperts;
 
 // Bytes of one pinned host chunk of the production store: 13 chunks for the 50.3 GB store.

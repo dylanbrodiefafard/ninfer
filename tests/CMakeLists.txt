@@ -316,6 +316,11 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_output_session_test
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
+# The DeepSeek-V4.1-Flash expert placement plans (with and without the helper) on the compiled
+# route counts. Host only.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test
+  SOURCES targets/deepseek_v4_1_flash/test_expert_placement.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash)
 # The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
@@ -935,6 +940,11 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-abort)
   set_tests_properties(ninfer_expert_mailbox_host_abort_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 60)
+  # The DeepSeek-V4.1-Flash geometry: scale planes, six routes, 10,240-byte responses, 40 layers.
+  add_test(NAME ninfer_expert_mailbox_iq_geometry_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> iq-geometry)
+  set_tests_properties(ninfer_expert_mailbox_iq_geometry_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 120)
   # The decode publication word's 8-byte racing-read atomicity across both links, under copies.
   add_test(NAME ninfer_expert_mailbox_word_atomicity_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)
