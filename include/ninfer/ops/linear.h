@@ -164,7 +164,9 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
  * - GGML_Q5_K in `ggml-block-rows-v1` (QuantLayout::Contiguous), [N,K] in {[32768,1280],
  * [5120,8192], [2304,5120], [5120,2304], [25600,6144], [129280,5120]}. The normative weight of row
  * n, column k is the FP32 rounding of (d sc) q - (dmin m) of its super-block and sub-block.
- * - W8G32_F16S, RowSplit with FP16 scales, [N,K] in {[1280,5120], [512,5120]}: code times scale.
+ * - W8G32_F16S, RowSplit with FP16 scales, [N,K] in {[1280,5120], [512,5120]} (the target) and
+ * {[32768,1280], [5120,8192], [2304,5120], [5120,2304], [5120,15360]} (the DSpark drafter):
+ * code times scale.
  * Every positive T up to 4,718,520 is admitted; other problems throw std::invalid_argument. The
  * grouped Q5_K problem [8192,4096] runs through `grouped_linear`.
  *

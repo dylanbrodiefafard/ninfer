@@ -19,6 +19,8 @@ using ninfer::test::s8_a8::ProblemCase;
 
 constexpr ProblemCase kAttnOutputA{
     "Q5_K attn_output_a [8x1024,4096]", QType::GGML_Q5_K, 8192, 4096, 8, 201U};
+constexpr ProblemCase kDsparkOutputA{
+    "W8 dspark attn_output_a [8x1024,4096]", QType::W8G32_F16S, 8192, 4096, 8, 202U};
 constexpr std::array<std::int32_t, 18> kFp32Tokens{1,  2,  3,  4,  6,  8,  9,  12,  16,
                                                    17, 24, 36, 48, 64, 72, 73, 137, 4096};
 constexpr std::array<std::int32_t, 6> kBf16Tokens{1, 9, 16, 17, 72, 4096};
@@ -30,11 +32,14 @@ int main(int argc, char** argv) {
     if (const int status = ninfer::test::require_cuda(); status != 0) { return status; }
     int failures = 0;
     try {
-        if (ninfer::test::sanitizer_scope(argc, argv)) {
-            failures += ninfer::test::s8_a8::run_problem(kAttnOutputA, kSanitizerTokens, {}, false);
-        } else {
-            failures +=
-                ninfer::test::s8_a8::run_problem(kAttnOutputA, kFp32Tokens, kBf16Tokens, true);
+        const bool sanitizer = ninfer::test::sanitizer_scope(argc, argv);
+        for (const ProblemCase& problem : {kAttnOutputA, kDsparkOutputA}) {
+            if (sanitizer) {
+                failures += ninfer::test::s8_a8::run_problem(problem, kSanitizerTokens, {}, false);
+            } else {
+                failures +=
+                    ninfer::test::s8_a8::run_problem(problem, kFp32Tokens, kBf16Tokens, true);
+            }
         }
     } catch (const std::exception& error) {
         std::cerr << "grouped_linear: " << error.what() << '\n';

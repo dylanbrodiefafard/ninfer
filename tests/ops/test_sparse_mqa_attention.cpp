@@ -1,7 +1,9 @@
 // sparse_mqa_attention: FP64 oracle of the sink attention over the decoded window and selected
 // compressed rows (forward.py _attention), at the 64 x 512 geometry, through the cluster-split
 // decode band (T <= 64) and the one-CTA band, with ring or staged window rows, BF16 and I8G32
-// outputs.
+// outputs; and sparse_mqa_block_attention, the DSpark drafter's 133-row block window
+// (inference/model.py DSparkAttention: the 128 committed rows and the five block rows, each block
+// column rotated at its own position), at one to twelve lanes of five-column blocks.
 
 #include "ninfer/ops/sparse_mqa.h"
 
@@ -54,6 +56,7 @@ struct Scenario {
     int lanes    = 0;     // ring lanes; 0: one more than the largest column lane
     int selected = kTopK; // selection entries per column
     std::vector<Column> columns;
+    std::vector<int> window_ends; // non-empty: sparse_mqa_block_attention with these ends
 };
 
 struct State {
@@ -153,7 +156,10 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
         const Column col = sc.columns[c];
         if (col.position < 0 || col.lane < 0 || col.lane >= st.lanes) { continue; }
         std::vector<std::vector<double>> keys;
-        for (int k = std::max(0, col.position - 127); k <= col.position; ++k) {
+        const bool block = !sc.window_ends.empty();
+        const int end    = block ? sc.window_ends[static_cast<std::size_t>(c)] : col.position;
+        const int window = block ? ops::kSparseMqaBlockWindow : ops::kSparseMqaWindow;
+        for (int k = std::max(0, end - (window - 1)); k <= end; ++k) {
             ref::decode_swa_row(window_row(sc, st, col.lane, k), key.data());
             keys.push_back(key);
         }
@@ -242,8 +248,13 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
     const ops::SwaStaging* staging_ptr           = sc.staged ? &staging : nullptr;
     const ops::SparseMqaSelection* selection_ptr = sc.ratio > 0 ? &selection : nullptr;
 
+    const bool block    = !sc.window_ends.empty();
+    DeviceBuffer d_ends = block ? to_device_i32(sc.window_ends) : DeviceBuffer();
+    Tensor ends_t(d_ends.p, DType::I32, {t});
     WorkspaceArena workspace(std::max<std::size_t>(
-        ops::sparse_mqa_attention_workspace_bytes(t, sc.ratio > 0 ? sc.selected : 0), 256));
+        block ? ops::sparse_mqa_block_attention_workspace_bytes(t)
+              : ops::sparse_mqa_attention_workspace_bytes(t, sc.ratio > 0 ? sc.selected : 0),
+        256));
     const std::size_t outputs = static_cast<std::size_t>(t) * kHeads * kDim;
     int failures              = 0;
     if (!quantized) {
@@ -261,8 +272,13 @@ int run_scenario(const Scenario& sc, bool quantized, std::uint32_t seed, const s
         GuardedDeviceBuffer params(static_cast<std::size_t>(t) * kGroups * 8);
         ops::I8G32Activation out{Tensor(codes.data(), DType::I8, {32, t, kGroups}),
                                  Tensor(params.data(), DType::FP32, {2, t, kGroups})};
-        ops::sparse_mqa_attention(q_t, pos_t, lanes_t, ring, staging_ptr, selection_ptr, sinks_t,
-                                  rope, out, workspace, nullptr);
+        if (block) {
+            ops::sparse_mqa_block_attention(q_t, pos_t, ends_t, lanes_t, ring, sinks_t, rope, out,
+                                            workspace, nullptr);
+        } else {
+            ops::sparse_mqa_attention(q_t, pos_t, lanes_t, ring, staging_ptr, selection_ptr,
+                                      sinks_t, rope, out, workspace, nullptr);
+        }
         cuda_synchronize();
         std::vector<std::int8_t> got_codes(static_cast<std::size_t>(t) * kGroups * 32);
         codes.copy_to_host(got_codes.data(), got_codes.size());
@@ -349,6 +365,31 @@ int main(int argc, char** argv) {
             failures += run_scenario(prefill, width > 64, 16U + static_cast<std::uint32_t>(width),
                                      "sparse_mqa_attention staged T=" + std::to_string(width));
             if (sanitizer) { break; }
+        }
+        // DSpark draft blocks: B lanes of five columns after committed positions a (one inside
+        // the first window, one at 127, the others deep), the window ending at a + 5.
+        for (const int lanes : {1, 4, 12}) {
+            Scenario block;
+            block.ratio = 0;
+            block.yarn  = false;
+            block.lanes = lanes;
+            for (int lane = 0; lane < lanes; ++lane) {
+                const int a = lane == 0 ? 3 : lane == 1 ? 127 : 1000 + 77 * lane;
+                for (int i = 1; i <= 5; ++i) {
+                    block.columns.push_back({lane, a + i});
+                    block.window_ends.push_back(a + 5);
+                }
+            }
+            if (lanes == 4) {
+                // A padding block.
+                for (int i = 0; i < 5; ++i) {
+                    block.columns.push_back({0, -1});
+                    block.window_ends.push_back(-1);
+                }
+            }
+            failures += run_scenario(block, true, 40U + static_cast<std::uint32_t>(lanes),
+                                     "sparse_mqa_block_attention B=" + std::to_string(lanes));
+            if (sanitizer && lanes == 4) { break; }
         }
     } catch (const std::exception& error) {
         std::cerr << "sparse_mqa_attention: " << error.what() << '\n';

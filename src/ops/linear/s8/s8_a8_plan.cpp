@@ -34,6 +34,15 @@ constexpr Registered kRegistered[] = {
     {{QType::GGML_Q5_K, 129280, 5120, 1}, 1, 8, 1}, // output head
     {{QType::W8G32_F16S, 1280, 5120, 1}, 10, 4, 2}, // attn_q_a
     {{QType::W8G32_F16S, 512, 5120, 1}, 10, 4, 2},  // attn_kv
+    // The DSpark drafter's requantized projections (plans/deepseek-v4.1-flash.md Section 3.2) at
+    // the shapes of the target's Q5_K problems above, with their configurations, plus main_proj.
+    // Not separately tuned: the drafter runs at T = 5 B (B lanes) and T <= 72 (ring maintenance).
+    {{QType::W8G32_F16S, 32768, 1280, 1}, 5, 8, 1},  // dspark attn_q_b
+    {{QType::W8G32_F16S, 8192, 4096, 8}, 2, 4, 2},   // dspark attn_output_a (grouped)
+    {{QType::W8G32_F16S, 5120, 8192, 1}, 3, 4, 2},   // dspark attn_output_b
+    {{QType::W8G32_F16S, 2304, 5120, 1}, 8, 4, 2},   // dspark shared expert gate, up
+    {{QType::W8G32_F16S, 5120, 2304, 1}, 3, 8, 1},   // dspark shared expert down
+    {{QType::W8G32_F16S, 5120, 15360, 1}, 10, 4, 2}, // dspark main_proj
 };
 
 [[nodiscard]] constexpr bool is_staged_config(std::int32_t row_warps, std::int32_t k_split) {
@@ -148,15 +157,17 @@ void validate_s8_a8_pair(const S8A8Problem& first, const Weight& first_weight,
     const auto fail = [op](const char* what) {
         throw std::invalid_argument(std::string(op) + ": " + what);
     };
-    // The registered pairs: attn_q_a with attn_kv, and the shared expert's gate with up. Both
-    // share their decode-band K split (10 and 8 in kRegistered), which the single launch requires.
+    // The registered pairs: attn_q_a with attn_kv, and the shared expert's gate with up (GGML_Q5_K
+    // for the target, W8G32_F16S for DSpark). Each shares its decode-band K split (10 and 8 in
+    // kRegistered), which the single launch requires.
     const auto is = [](const S8A8Problem& p, QType qtype, std::int32_t n, std::int32_t k) {
         return p.qtype == qtype && p.n == n && p.k == k && p.groups == 1;
     };
     const bool q_a_kv =
         is(first, QType::W8G32_F16S, 1280, 5120) && is(second, QType::W8G32_F16S, 512, 5120);
     const bool gate_up =
-        is(first, QType::GGML_Q5_K, 2304, 5120) && is(second, QType::GGML_Q5_K, 2304, 5120);
+        (is(first, QType::GGML_Q5_K, 2304, 5120) && is(second, QType::GGML_Q5_K, 2304, 5120)) ||
+        (is(first, QType::W8G32_F16S, 2304, 5120) && is(second, QType::W8G32_F16S, 2304, 5120));
     if (!q_a_kv && !gate_up) { fail("unregistered pair of weight problems"); }
     if (find_registered(first)->decode_k_split != find_registered(second)->decode_k_split) {
         fail("the pair's problems must share their decode-band K split");
