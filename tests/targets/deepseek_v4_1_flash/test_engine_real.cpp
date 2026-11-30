@@ -131,11 +131,17 @@ void concurrency(ninfer::Engine& engine) {
         require(result.generated_token_ids.front() == solo[row].front(),
                 label + ": first token differs from its solo run");
         const auto parted = std::ranges::mismatch(result.generated_token_ids, solo[row]).in1;
+        // Model stops are disabled, so a stream may pass EOS and continue.
+        constexpr ninfer::TokenId kEos = 1;
+        const auto eos                 = std::ranges::find(result.generated_token_ids, kEos);
         std::cout << label << ": "
                   << (parted == result.generated_token_ids.end()
                           ? std::string("equal to its solo run")
                           : "parts from its solo run at " +
                                 std::to_string(parted - result.generated_token_ids.begin()))
+                  << (eos == result.generated_token_ids.end()
+                          ? std::string()
+                          : ", EOS at " + std::to_string(eos - result.generated_token_ids.begin()))
                   << '\n';
     }
     const ninfer::RuntimeStats after = engine.runtime_stats();

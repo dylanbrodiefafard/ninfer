@@ -103,7 +103,9 @@ public:
     // held-back text.
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
     // The channel each token of the pending preview publishes to (nullopt for framing: the
-    // reasoning close, DSML block markup and arguments, stop tokens whose text is not published).
+    // reasoning close, DSML block markup and arguments, stop tokens whose text is not published,
+    // and an EOS that is not a stop token outside raw output and reasoning, which has no text and
+    // does not end the turn).
     [[nodiscard]] std::span<const std::optional<OutputChannel>>
     preview_token_channels() const noexcept;
     [[nodiscard]] runtime::PublishedOutput commit_preview() noexcept;

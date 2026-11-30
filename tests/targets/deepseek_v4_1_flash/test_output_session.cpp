@@ -384,6 +384,30 @@ int main() {
                   !session.has_token_masks() && !session.in_reasoning(),
               "the forced close ends reasoning and is counted");
     }
+    {
+        // With model stops disabled, EOS is an ordinary generated token: it publishes no text and
+        // the turn continues, whether it arrives in a round of its own or inside a multi-token
+        // (speculative) round.
+        ninfer::StopPolicy stop;
+        stop.include_model_defaults = false;
+        auto single = frontend.make_output_session(frontend.prepare_tokens(chat_prompt), stop, {});
+        const Published one = run(single, concat({content, eos, content}));
+        check(one.finish == ninfer::FinishReason::None && !single.terminal() &&
+                  one.content == "Hello world, done.Hello world, done.",
+              "a disabled EOS continues the turn: '" + one.content + "'");
+        auto chained = frontend.make_output_session(frontend.prepare_tokens(chat_prompt), stop, {});
+        const Tokens round = concat({content, eos, content});
+        const ninfer::runtime::OutputDecision decision =
+            chained.preview(round, 1000, ninfer::FinishReason::OutputLimit);
+        const auto channels = chained.preview_token_channels();
+        check(channels.size() == round.size() && !channels[content.size()].has_value(),
+              "a disabled EOS takes one channel entry and publishes to none");
+        std::string text;
+        for (const ninfer::OutputDelta& delta : chained.commit_preview()) { text += delta.text; }
+        check(decision.accepted_tokens == round.size() && !decision.finished() &&
+                  text == "Hello world, done.Hello world, done.",
+              "a disabled EOS inside one round continues the turn: '" + text + "'");
+    }
     constrained_output(frontend, *tokenizer);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;

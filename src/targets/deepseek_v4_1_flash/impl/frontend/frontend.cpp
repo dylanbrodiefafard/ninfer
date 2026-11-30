@@ -421,6 +421,11 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             s.raw_pending.append(m.tokenizer->token_bytes(token));
             matched = m.feed_text(s, OutputChannel::Content, Impl::take_raw_text(s, false),
                                   m.preview_output);
+        } else if (token == fi::kEosToken) {
+            // An EOS that is not a stop token (model stops disabled, EOS not listed) is an ordinary
+            // generated token: it has no text and the turn continues, so it never reaches the
+            // parser, whose EOS ends the turn. In reasoning it was rejected above.
+            m.preview_channels.push_back(std::nullopt);
         } else {
             const bool closes = s.in_reasoning && token == fi::kThinkCloseToken;
             m.preview_channels.push_back(closes ? std::nullopt : s.parser.channel());
