@@ -109,15 +109,23 @@ EngramFeeder::EngramFeeder(const std::filesystem::path& tier, const std::string&
                  static_cast<std::size_t>(max_tokens));
 }
 
-void EngramFeeder::gather(std::span<const std::int32_t> history,
-                          std::span<const std::int32_t> tokens) {
-    const auto t = static_cast<std::int64_t>(tokens.size());
+void EngramFeeder::gather(std::span<const Segment> segments) {
+    std::int64_t t = 0;
+    for (const Segment& segment : segments) {
+        t += static_cast<std::int64_t>(segment.tokens.size());
+    }
     if (t < 1 || t > max_tokens_) {
         throw std::invalid_argument("Engram feeder: 1 to max_tokens columns per gather");
     }
     const auto per_layer = static_cast<std::size_t>(t) * kEngramColumns;
     const std::span<std::int64_t> rows(rows_.data(), kEngramLayers * per_layer);
-    hash_.rows(history, tokens, {rows.subspan(0, per_layer), rows.subspan(per_layer, per_layer)});
+    std::size_t first = 0;
+    for (const Segment& segment : segments) {
+        const std::size_t count = segment.tokens.size() * kEngramColumns;
+        hash_.rows(segment.history, segment.tokens,
+                   {rows.subspan(first, count), rows.subspan(per_layer + first, count)});
+        first += count;
+    }
     staged_bytes_ = rows.size() * ops::kEngramRowBytes;
     store_->gather(rows, {static_cast<std::uint8_t*>(staging_.data()), staged_bytes_},
                    RowReplay::Immediate);

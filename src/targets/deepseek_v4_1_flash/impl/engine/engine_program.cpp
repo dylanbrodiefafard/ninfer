@@ -1,0 +1,541 @@
+#include <ninfer/targets/deepseek_v4_1_flash/package.h>
+
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+#include "targets/qwen3_6/impl/runtime/score_index.h"
+
+#include "core/device.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ninfer::targets::deepseek_v4_1_flash {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double seconds_since(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+std::uint32_t pages_for_tokens(std::uint64_t tokens) {
+    return static_cast<std::uint32_t>((tokens + ops::kCompressedPageTokens - 1) /
+                                      ops::kCompressedPageTokens);
+}
+
+// The Program options of the Engine options (validated by Package::validate_options).
+ProgramOptions program_options(const EngineOptions& options) {
+    const std::int64_t capacity = options.kv_capacity.mode == KvCapacityMode::Automatic
+                                      ? std::int64_t{options.max_concurrency} * options.max_context
+                                      : std::int64_t{options.kv_capacity.explicit_tokens};
+    return ProgramOptions{
+        .engram_tier = options.ngram_table_path,
+        .engram_ram_bytes =
+            options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
+        .lanes              = static_cast<std::int32_t>(options.max_concurrency),
+        .kv_capacity_tokens = std::max<std::int64_t>(capacity, options.max_context),
+        .max_context        = static_cast<std::int32_t>(options.max_context),
+        .prefill_chunk      = static_cast<std::int32_t>(options.prefill_chunk),
+        .head_columns       = 1,
+        .max_verify_width   = 1,
+        .execution          = DecodeExecution::Graph,
+    };
+}
+
+LaneSampling lane_sampling(const ResolvedSamplingParameters& sampling,
+                           std::span<const TokenId> suppressed, bool token_logprobs) {
+    LaneSampling out;
+    out.temperature       = sampling.temperature;
+    out.top_k             = sampling.top_k;
+    out.top_p             = sampling.top_p;
+    out.min_p             = sampling.min_p;
+    out.presence_penalty  = sampling.presence_penalty;
+    out.frequency_penalty = sampling.frequency_penalty;
+    out.p_less            = sampling.p_less;
+    out.seed              = sampling.seed;
+    out.suppressed_tokens.assign(suppressed.begin(), suppressed.end());
+    out.top_logprobs = token_logprobs;
+    return out;
+}
+
+} // namespace
+
+class EngineProgram::Impl {
+public:
+    enum class Phase : std::uint8_t {
+        // No request: the executor lane is free and binds no Program lane.
+        Idle,
+        // Prompt tokens remain to append.
+        Prefill,
+        // A sampled token awaits the executor's resolution.
+        Sampled,
+        // The last published token is the next decode input.
+        Ready,
+    };
+
+    struct LaneRecord {
+        Phase phase = Phase::Idle;
+        std::optional<Lane> lane;
+        std::vector<TokenId> prompt;
+        std::size_t appended        = 0;
+        const OutputSession* output = nullptr;
+        LaneSampling sampling;
+        std::uint32_t reserve_tokens = 0;
+        bool token_logprobs          = false;
+        runtime::BeginSummary begin;
+        // The sampled token and its log probabilities, until resolution; then the next input.
+        SampledToken sampled;
+        GenerationTimings timings;
+    };
+
+    Impl(const LoadedModel& model, const EngineOptions& options, DeviceContext& device_context)
+        : device(device_context), capacity(options.max_context),
+          program(model, program_options(options), device_context) {}
+
+    [[nodiscard]] LaneRecord& record(std::uint32_t lane) {
+        if (lane >= static_cast<std::uint32_t>(program.lanes())) {
+            throw std::out_of_range("deepseek-v4.1-flash executor lane is out of range");
+        }
+        return records.at(lane);
+    }
+
+    [[nodiscard]] const LaneRecord& record(std::uint32_t lane) const {
+        if (lane >= static_cast<std::uint32_t>(program.lanes())) {
+            throw std::out_of_range("deepseek-v4.1-flash executor lane is out of range");
+        }
+        return records.at(lane);
+    }
+
+    void close(LaneRecord& entry) {
+        const std::optional<Lane> lane = std::exchange(entry.lane, std::nullopt);
+        entry.phase                    = Phase::Idle;
+        entry.output                   = nullptr;
+        entry.prompt.clear();
+        if (lane) { program.close_lane(*lane); }
+    }
+
+    // Arms the output session's mask (the forced reasoning close) for the lane's next sample.
+    void arm_mask(const LaneRecord& entry) {
+        if (!entry.lane || entry.output == nullptr || !entry.output->has_token_masks()) { return; }
+        entry.output->fill_token_masks(mask_words);
+        program.set_allowed_tokens(*entry.lane, mask_words);
+    }
+
+    [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
+        if (entry.phase != Phase::Prefill || !entry.lane || entry.appended >= entry.prompt.size()) {
+            throw std::logic_error("deepseek-v4.1-flash lane has no prompt left to prefill");
+        }
+        const auto started = Clock::now();
+        const std::span<const TokenId> remaining =
+            std::span<const TokenId>(entry.prompt).subspan(entry.appended);
+        if (remaining.size() <= static_cast<std::size_t>(Program::kSuperChunkTokens)) {
+            arm_mask(entry);
+        }
+        const PrefillStep step = program.prefill_step(*entry.lane, remaining);
+        entry.appended += static_cast<std::size_t>(step.consumed);
+        entry.timings.prefill_seconds += seconds_since(started);
+
+        runtime::PrefillStepResult result;
+        result.summary                 = entry.begin;
+        result.processed_prompt_tokens = static_cast<std::uint32_t>(step.consumed);
+        // The prompt was copied when the lane opened; no host payload outlives it.
+        result.host_input_consumed = true;
+        result.complete            = step.complete;
+        if (!step.complete) { return result; }
+        entry.phase         = Phase::Sampled;
+        entry.sampled       = step.next;
+        result.round.tokens = std::span<const TokenId>(&entry.sampled.token, 1);
+        if (entry.token_logprobs) {
+            result.round.logprobs = runtime::RoundLogprobs{
+                .token_logprobs = std::span<const float>(&entry.sampled.logprob, 1),
+                .top_ids        = entry.sampled.top_ids,
+                .top_logprobs   = entry.sampled.top_logprobs,
+            };
+        }
+        return result;
+    }
+
+    DeviceContext& device;
+    const std::uint32_t capacity;
+    Program program;
+    std::array<LaneRecord, kMaximumConcurrency> records{};
+    std::array<std::uint32_t, kAllowedTokenWords> mask_words{};
+
+    // The pending decode round, rows in the executor's membership order.
+    std::size_t pending_size = 0;
+    std::array<std::uint32_t, kMaximumConcurrency> pending_members{};
+    std::array<Lane, kMaximumConcurrency> decode_lanes{};
+    std::array<TokenId, kMaximumConcurrency> decode_inputs{};
+    std::array<SampledToken, kMaximumConcurrency> decode_next{};
+    std::array<TokenId, kMaximumConcurrency> round_tokens{};
+    std::array<std::int32_t, kMaximumConcurrency> round_counts{};
+    std::array<float, kMaximumConcurrency> round_logprobs{};
+    static constexpr std::size_t kTopSlots = std::size_t{kMaximumConcurrency} * kMaximumTopLogprobs;
+    std::array<TokenId, kTopSlots> round_top_ids{};
+    std::array<float, kTopSlots> round_top_logprobs{};
+};
+
+EngineProgram::EngineProgram(const LoadedModel& model, const EngineOptions& options,
+                             DeviceContext& device)
+    : impl_(std::make_unique<Impl>(model, options, device)) {}
+
+EngineProgram::~EngineProgram() = default;
+
+RequestBasePlan
+EngineProgram::plan_request_base(const PreparedPrompt& prompt,
+                                 const runtime::ResolvedExecutionOptions& options) const {
+    const std::span<const TokenId> tokens = prompt.token_ids();
+    if (tokens.empty()) { throw std::invalid_argument("prompt must contain tokens"); }
+    if (tokens.size() > impl_->capacity) {
+        throw std::invalid_argument("prompt exceeds configured context capacity");
+    }
+    if (options.capture_context_checkpoint) {
+        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder has no context checkpoints");
+    }
+    if (options.suppressed_token_count > ops::SamplingConfig::kMaximumSuppressedTokens) {
+        throw std::invalid_argument("too many suppressed sampling tokens");
+    }
+    RequestBasePlan base;
+    runtime::RequestPlanSummary& summary = base.summary_;
+    summary.prompt_tokens                = static_cast<std::uint32_t>(tokens.size());
+    summary.requested_output_tokens      = options.requested_output_tokens;
+    const std::uint32_t capacity_output  = impl_->capacity - summary.prompt_tokens + 1U;
+    summary.effective_output_tokens = std::min(options.requested_output_tokens, capacity_output);
+    summary.effective_limit_reason  = options.requested_output_tokens <= capacity_output
+                                          ? FinishReason::OutputLimit
+                                          : FinishReason::ContextCapacity;
+    // Every output token but the last is appended to the lane.
+    base.reserve_tokens_ =
+        summary.prompt_tokens + std::max(summary.effective_output_tokens, 1U) - 1U;
+    summary.lifetime_admission = runtime::AdmissionResources{
+        .active_lanes     = 1,
+        .main_kv_pages    = pages_for_tokens(base.reserve_tokens_),
+        .backend_kv_pages = 0,
+    };
+    summary.admission            = summary.lifetime_admission;
+    summary.window_output_tokens = summary.effective_output_tokens;
+    summary.transient_bytes      = 0;
+    summary.transient_alignment  = 1;
+    // One quantum per prefill step (super-chunk) and per decoded token after the first.
+    const std::uint64_t prefill_steps =
+        (summary.prompt_tokens + Program::kSuperChunkTokens - 1) / Program::kSuperChunkTokens;
+    summary.service_work_quanta =
+        prefill_steps +
+        (summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U);
+
+    base.sampling_ = options.sampling;
+    base.suppressed_tokens_.reserve(options.suppressed_token_count);
+    for (std::uint32_t i = 0; i < options.suppressed_token_count; ++i) {
+        const TokenId token = options.suppressed_token_ids.at(i);
+        if (token < 0 || token >= kVocab) {
+            throw std::invalid_argument("suppressed sampling token is outside the vocabulary");
+        }
+        base.suppressed_tokens_.push_back(token);
+    }
+    base.token_logprobs_ = options.token_logprobs;
+    Program::validate_sampling(
+        lane_sampling(base.sampling_, base.suppressed_tokens_, base.token_logprobs_));
+    return base;
+}
+
+RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane,
+                                                 const PreparedPrompt& /*prompt*/,
+                                                 const RequestBasePlan& base) const {
+    RequestPlan plan;
+    plan.base_ = base;
+    plan.lane_ = lane;
+    return plan;
+}
+
+RequestPlan EngineProgram::plan_ram_reuse(const PreparedPrompt& prompt,
+                                          const RequestBasePlan& base) const {
+    return plan_request_for_lane(0, prompt, base);
+}
+
+RequestPlan EngineProgram::plan_disk_reuse(const PreparedPrompt& prompt,
+                                           const RequestBasePlan& base) const {
+    return plan_request_for_lane(0, prompt, base);
+}
+
+bool EngineProgram::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept {
+    if (lane >= static_cast<std::uint32_t>(impl_->program.lanes())) { return false; }
+    return impl_->records.at(lane).phase == Impl::Phase::Idle &&
+           impl_->program.can_admit(plan.base_.reserve_tokens_);
+}
+
+runtime::AdmissionResources EngineProgram::admission_capacity() const noexcept {
+    return runtime::AdmissionResources{
+        .active_lanes     = static_cast<std::uint32_t>(impl_->program.lanes()),
+        .main_kv_pages    = static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens() /
+                                                       ops::kCompressedPageTokens),
+        .backend_kv_pages = 0,
+    };
+}
+
+runtime::PrefillStepResult
+EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan&& plan,
+                                  runtime::TransientRegion transient, runtime::PrefillPace /*pace*/,
+                                  const OutputSession* output) {
+    Impl::LaneRecord& entry = impl_->record(lane);
+    const RequestPlan owned = std::move(plan);
+    if (entry.phase != Impl::Phase::Idle || entry.lane) {
+        throw std::logic_error("deepseek-v4.1-flash prefill lane is occupied");
+    }
+    if (owned.lane_ != lane || transient) {
+        throw std::logic_error("deepseek-v4.1-flash prefill plan does not match its lane");
+    }
+    const PreparedPrompt owned_prompt     = std::move(prompt);
+    const std::span<const TokenId> tokens = owned_prompt.token_ids();
+    const RequestBasePlan& base           = owned.base_;
+    if (tokens.size() != base.summary_.prompt_tokens) {
+        throw std::logic_error("deepseek-v4.1-flash prefill prompt differs from its plan");
+    }
+    entry.sampling = lane_sampling(base.sampling_, base.suppressed_tokens_, base.token_logprobs_);
+    entry.lane     = impl_->program.open_lane(base.reserve_tokens_, entry.sampling);
+    if (!entry.lane) {
+        throw std::logic_error("deepseek-v4.1-flash admitted a lane the Program cannot open");
+    }
+    entry.prompt.assign(tokens.begin(), tokens.end());
+    entry.appended       = 0;
+    entry.output         = output;
+    entry.reserve_tokens = base.reserve_tokens_;
+    entry.token_logprobs = base.token_logprobs_;
+    entry.timings        = {};
+    entry.begin          = runtime::BeginSummary{.prompt_tokens = base.summary_.prompt_tokens};
+    entry.phase          = Impl::Phase::Prefill;
+    try {
+        return impl_->run_prefill_step(entry);
+    } catch (...) {
+        impl_->close(entry);
+        throw;
+    }
+}
+
+runtime::PrefillStepResult EngineProgram::advance_prefill_lane(std::uint32_t lane,
+                                                               runtime::PrefillPace /*pace*/) {
+    return impl_->run_prefill_step(impl_->record(lane));
+}
+
+runtime::BatchedGeneratedRound
+EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
+                            std::span<const runtime::RoundBudget> budgets) {
+    Impl& self = *impl_;
+    if (lanes.empty() || lanes.size() > static_cast<std::size_t>(self.program.lanes()) ||
+        budgets.size() != lanes.size()) {
+        throw std::invalid_argument("deepseek-v4.1-flash decode membership is invalid");
+    }
+    if (self.pending_size != 0) {
+        throw std::logic_error("deepseek-v4.1-flash decode round is unresolved");
+    }
+    const std::size_t batch = lanes.size();
+    bool logprobs           = false;
+    for (std::size_t row = 0; row < batch; ++row) {
+        Impl::LaneRecord& entry = self.record(lanes[row]);
+        if (std::find(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(row),
+                      lanes[row]) != lanes.begin() + static_cast<std::ptrdiff_t>(row)) {
+            throw std::invalid_argument("deepseek-v4.1-flash decode repeats a lane");
+        }
+        if (entry.phase != Impl::Phase::Ready || !entry.lane ||
+            budgets[row].generated_tokens_remaining == 0 ||
+            self.program.position(*entry.lane) >= self.program.reserved(*entry.lane)) {
+            throw std::logic_error("deepseek-v4.1-flash decode row is not decode-ready");
+        }
+        self.arm_mask(entry);
+        self.decode_lanes.at(row)  = *entry.lane;
+        self.decode_inputs.at(row) = entry.sampled.token;
+        logprobs                   = logprobs || entry.token_logprobs;
+    }
+    const auto started = Clock::now();
+    self.program.decode(std::span<const Lane>(self.decode_lanes).first(batch),
+                        std::span<const TokenId>(self.decode_inputs).first(batch),
+                        std::span<SampledToken>(self.decode_next).first(batch));
+    const double seconds = seconds_since(started);
+    runtime::BatchedGeneratedRound round;
+    for (std::size_t row = 0; row < batch; ++row) {
+        Impl::LaneRecord& entry = self.records.at(lanes[row]);
+        entry.sampled           = self.decode_next.at(row);
+        entry.phase             = Impl::Phase::Sampled;
+        entry.timings.decode_seconds += seconds;
+        self.pending_members.at(row) = lanes[row];
+        self.round_tokens.at(row)    = entry.sampled.token;
+        self.round_counts.at(row)    = 1;
+        if (logprobs) {
+            self.round_logprobs.at(row) = entry.sampled.logprob;
+            std::copy(entry.sampled.top_ids.begin(), entry.sampled.top_ids.end(),
+                      self.round_top_ids.begin() +
+                          static_cast<std::ptrdiff_t>(row * kMaximumTopLogprobs));
+            std::copy(entry.sampled.top_logprobs.begin(), entry.sampled.top_logprobs.end(),
+                      self.round_top_logprobs.begin() +
+                          static_cast<std::ptrdiff_t>(row * kMaximumTopLogprobs));
+        }
+    }
+    self.pending_size = batch;
+    round.tokens      = std::span<const TokenId>(self.round_tokens).first(batch);
+    round.row_counts  = std::span<const std::int32_t>(self.round_counts).first(batch);
+    round.row_stride  = 1;
+    if (logprobs) {
+        round.logprobs = runtime::RoundLogprobs{
+            .token_logprobs = std::span<const float>(self.round_logprobs).first(batch),
+            .top_ids =
+                std::span<const TokenId>(self.round_top_ids).first(batch * kMaximumTopLogprobs),
+            .top_logprobs =
+                std::span<const float>(self.round_top_logprobs).first(batch * kMaximumTopLogprobs),
+        };
+    }
+    return round;
+}
+
+std::uint32_t EngineProgram::prefill_remaining_tokens(std::uint32_t lane) const {
+    const Impl::LaneRecord& entry = impl_->record(lane);
+    if (entry.phase != Impl::Phase::Prefill) { return 0; }
+    return static_cast<std::uint32_t>(entry.prompt.size() - entry.appended);
+}
+
+void EngineProgram::set_suppressed_tokens_lane(std::uint32_t lane,
+                                               std::span<const TokenId> tokens) {
+    Impl::LaneRecord& entry = impl_->record(lane);
+    if (!entry.lane) { throw std::logic_error("deepseek-v4.1-flash lane is not open"); }
+    entry.sampling.suppressed_tokens.assign(tokens.begin(), tokens.end());
+    impl_->program.set_sampling(*entry.lane, entry.sampling);
+}
+
+void EngineProgram::clear_suppressed_tokens_lane(std::uint32_t lane) {
+    set_suppressed_tokens_lane(lane, {});
+}
+
+void EngineProgram::resolve_prefill_lane(std::uint32_t lane, bool terminal) {
+    Impl::LaneRecord& entry = impl_->record(lane);
+    if (entry.phase != Impl::Phase::Sampled) {
+        throw std::logic_error("deepseek-v4.1-flash prefill lane has no sampled token");
+    }
+    if (terminal) {
+        impl_->close(entry);
+        return;
+    }
+    entry.phase = Impl::Phase::Ready;
+}
+
+void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
+                                          std::span<const std::uint32_t> accepted_tokens,
+                                          std::span<const std::uint8_t> terminal,
+                                          std::span<const std::uint8_t> cancelled,
+                                          std::span<const std::uint8_t> rejected) {
+    Impl& self = *impl_;
+    if (lanes.empty() || lanes.size() != self.pending_size ||
+        accepted_tokens.size() != lanes.size() || terminal.size() != lanes.size() ||
+        cancelled.size() != lanes.size() ||
+        (!rejected.empty() && rejected.size() != lanes.size())) {
+        throw std::invalid_argument("deepseek-v4.1-flash resolution differs from its round");
+    }
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        const Impl::LaneRecord& entry = self.record(lanes[row]);
+        const bool cancel             = cancelled[row] != 0;
+        if (lanes[row] != self.pending_members.at(row) || entry.phase != Impl::Phase::Sampled ||
+            accepted_tokens[row] > 1 || (!rejected.empty() && rejected[row] != 0) ||
+            (cancel && (accepted_tokens[row] != 0 || terminal[row] == 0)) ||
+            (!cancel && accepted_tokens[row] == 0)) {
+            throw std::logic_error("deepseek-v4.1-flash publication is not a valid round prefix");
+        }
+    }
+    self.pending_size = 0;
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        Impl::LaneRecord& entry = self.record(lanes[row]);
+        if (terminal[row] != 0) {
+            self.close(entry);
+        } else {
+            entry.phase = Impl::Phase::Ready;
+        }
+    }
+}
+
+void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
+    if (lane >= kMaximumConcurrency) { return; }
+    Impl& self = *impl_;
+    // The executor aborts only once an outcome is decided (cancellation, a failed request, or
+    // fail_all after a device fault). Releasing the Program lane issues device work; if that
+    // fails, the device error is sticky and the next Program call reports it, while the record
+    // is already Idle.
+    try {
+        self.close(self.records.at(lane));
+        // NOLINTNEXTLINE(bugprone-empty-catch): reported by the next device call; see above.
+    } catch (...) {}
+}
+
+qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
+    const Program& program = impl_->program;
+    const auto page_tokens = std::int64_t{ops::kCompressedPageTokens};
+    const auto pages       = static_cast<std::uint32_t>(program.kv_capacity_tokens() / page_tokens);
+    const auto free_pages  = static_cast<std::uint32_t>(program.kv_free_tokens() / page_tokens);
+    qwen3_6::detail::KvGpuSnapshot snapshot;
+    snapshot.main = qwen3_6::detail::KvGpuPoolSnapshot{
+        .page_group_count = pages,
+        .entitled_pages   = pages - free_pages,
+        .mapped_pages     = pages - free_pages,
+        .free_pages       = free_pages,
+    };
+    return snapshot;
+}
+
+void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
+
+GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) const noexcept {
+    if (lane >= kMaximumConcurrency) { return {}; }
+    return impl_->records.at(lane).timings;
+}
+
+MemorySummary EngineProgram::memory_summary() const noexcept {
+    const Program::Memory memory = impl_->program.memory();
+    MemorySummary out;
+    out.device       = impl_->device.device;
+    out.max_context  = impl_->capacity;
+    out.kv_capacity  = static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens());
+    const auto state = memory.state_slot_bytes + memory.state_pool_bytes + memory.lane_bytes;
+    out.sequence     = ArenaMemorySummary{state, state, state};
+    out.workspace =
+        ArenaMemorySummary{memory.workspace_bytes, memory.workspace_bytes, memory.workspace_bytes};
+    out.kv_payload_bytes   = memory.state_pool_bytes;
+    out.expert_cache_bytes = memory.expert_device_bytes;
+    return out;
+}
+
+ScoreResult EngineProgram::score(PreparedPrompt&& prompt, RequestPlan&& plan,
+                                 runtime::TransientRegion transient, ScoreOptions options) {
+    const RequestPlan owned = std::move(plan);
+    if (transient) { throw std::logic_error("deepseek-v4.1-flash score has no transient region"); }
+    if (options.schedule != ScoreSchedule::Prefill) {
+        throw std::invalid_argument("deepseek-v4.1-flash scores only with the prefill schedule");
+    }
+    const auto started                    = Clock::now();
+    const PreparedPrompt owned_prompt     = std::move(prompt);
+    const std::span<const TokenId> tokens = owned_prompt.token_ids();
+    const auto prompt_tokens              = static_cast<std::uint32_t>(tokens.size());
+    if (prompt_tokens != owned.summary().prompt_tokens) {
+        throw std::logic_error("deepseek-v4.1-flash score prompt differs from its plan");
+    }
+    const std::uint32_t skip = resolve_score_skip(prompt_tokens, options.skip_tokens);
+    ScoreResult result;
+    result.schedule      = options.schedule;
+    result.prompt_tokens = prompt_tokens;
+    result.skip_tokens   = skip;
+    // logprobs[i - 1] = log p(token i | tokens [0, i)); position p scores token p + 1.
+    const std::vector<float> logprobs = impl_->program.score(tokens);
+    result.token_nlls.reserve(prompt_tokens - skip - 1U);
+    for (std::uint32_t position = skip; position + 1 < prompt_tokens; ++position) {
+        record_score_nll(result, -static_cast<double>(logprobs.at(position)));
+    }
+    result.score_seconds = seconds_since(started);
+    if (result.tokens_scored > 0) {
+        result.mean_nll   = result.sum_nll / static_cast<double>(result.tokens_scored);
+        result.perplexity = std::exp(result.mean_nll);
+    }
+    return result;
+}
+
+} // namespace ninfer::targets::deepseek_v4_1_flash

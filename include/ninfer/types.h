@@ -322,10 +322,11 @@ struct EngineOptions {
     // qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file. Other
     // targets reject a non-empty path.
     std::filesystem::path ngram_table_path;
-    // qwen3.8-flash-next only: bytes of host RAM (records plus index) for a scale-ranked subset of
-    // the n-gram table's rows, loaded at startup; 0 keeps every row on the SSD. Other targets
-    // reject a nonzero value.
-    std::uint64_t ngram_ram_capacity_bytes = 0;
+    // qwen3.8-flash-next and deepseek-v4.1-flash: bytes of host RAM for a ranked subset of the
+    // n-gram table's rows (Flash-Next: records plus index, scale-ranked; DeepSeek: the Engram tier
+    // file's hot rows), loaded at startup; 0 keeps every row on the SSD. Unset selects the
+    // target's default (Flash-Next 0, DeepSeek 4 GiB). Other targets reject a value.
+    std::optional<std::uint64_t> ngram_ram_capacity_bytes;
     // Flash-Next only: stem for a private timestamped per-start directory of cumulative
     // routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A snapshot
     // is added at startup, at settled five-minute boundaries and at clean shutdown.
@@ -576,13 +577,17 @@ struct ChatMessage {
 enum class ReasoningEffort : std::uint8_t {
     Low,
     Medium,
+    High,
     XHigh,
+    Max,
 };
 
 struct ReasoningEffortCapabilities {
     bool low    = false;
     bool medium = false;
+    bool high   = false;
     bool xhigh  = false;
+    bool max    = false;
     std::optional<ReasoningEffort> default_effort;
 
     [[nodiscard]] constexpr bool supports(ReasoningEffort effort) const noexcept {
@@ -591,8 +596,12 @@ struct ReasoningEffortCapabilities {
             return low;
         case ReasoningEffort::Medium:
             return medium;
+        case ReasoningEffort::High:
+            return high;
         case ReasoningEffort::XHigh:
             return xhigh;
+        case ReasoningEffort::Max:
+            return max;
         }
         return false;
     }

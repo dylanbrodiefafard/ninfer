@@ -1469,6 +1469,27 @@ the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700
   - On the P3 teacher-forced text it serves 70.1% and 82.3%, against M0's 71.0% and 82.1%.
 - P6 (llama.cpp on the same streams) is not recorded: the M0 dump tool takes text, not token ids.
 
+**S7b result** (2026-11-29, RTX 5090 alone; `ninfer_deepseek_v4_1_flash_p5`, the Engine real test,
+`ninfer-serve`):
+
+- P5 on the twelve panels (1,100-token prompts, 32 decode steps): graph and eager decode are
+  bit-identical at B = 1 and 4 and for verify 2 x 4; B = 2 is bit-identical to solo; B = 4 and 12
+  against solo give mean KL 4.7e-4 and 5.6e-4 (top-1 1.00 and 0.99); verify W = 2, 4 and 8 against
+  sequential decode give KL 5–6e-4 (top-1 1.00), with distractor tokens in rejected columns; the
+  on-device sampler matches its host reference in every row.
+- Program decode with p-less 1.5 after those code prompts: 39, 65, 79 and 84 tok/s at B = 1, 4,
+  8 and 12 (S7a eager C1: 25–27).
+- Engine: four concurrent greedy requests equal their solo runs; capacity waits, decode and
+  prefill cancellation, the reasoning budget's forced close and scoring pass. The server smoke
+  (chat, OpenAI and Anthropic tool calls, streaming, `xhigh` rejected) passes.
+- Served decode, p-less 1.5, 256-token chat replies with thinking, aggregate over the run
+  (including prefill and queueing): 16.3, 37.6, 42.9 and 56.5 tok/s at C1, C4, C8 and C12; per-request
+  decode is 21 tok/s at C1 and the steady C12 rate 60–65 tok/s. A CLI A/B at C1 gives 29 tok/s
+  continuing a code file and 22 tok/s on an English explanation, so content (the expert-placement
+  hit rate) explains most of the gap to the Program measurement; the remainder is unattributed.
+- Short-prompt prefill is slow: 43 tokens take 0.78 s (55 tok/s) and 300 tokens 1.7 s, so twelve
+  short arrivals queue 5 s of TTFT. S11 owns it.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before

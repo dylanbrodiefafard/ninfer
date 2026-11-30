@@ -60,6 +60,26 @@ void run_secondary_cleanup(Step&& step) noexcept {
 template <class Instance>
 class ConcurrentExecutor;
 
+namespace detail {
+
+// A frontend's generation-recovery vocabulary. A frontend without generation recovery
+// (supports_generation_recovery false) never provides a recovery context, so the executor's
+// recovery paths are compiled out and Context only names the absent value.
+template <class Frontend, bool = Frontend::supports_generation_recovery>
+struct RecoveryVocabulary {
+    using Context = typename Frontend::RecoveryContext;
+    using Notice  = typename Frontend::RecoveryNotice;
+};
+
+template <class Frontend>
+struct RecoveryVocabulary<Frontend, false> {
+    struct Context {};
+
+    using Notice = void;
+};
+
+} // namespace detail
+
 // Plants one queued retry and lets the worker run start_generation_recovery for
 // the script selected on the probe program. Production has no other caller.
 template <class ProbeInstance>
@@ -76,11 +96,12 @@ public:
     using Plan     = typename Package::RequestPlan;
     using Clock    = std::chrono::steady_clock;
     // The target's frontend vocabulary: prompts, output sessions and generation recovery.
-    using Frontend        = typename Package::Frontend;
-    using PreparedPrompt  = typename Frontend::PreparedPrompt;
-    using OutputSession   = typename Frontend::OutputSession;
-    using RecoveryContext = typename Frontend::RecoveryContext;
-    using RecoveryNotice  = typename Frontend::RecoveryNotice;
+    using Frontend                            = typename Package::Frontend;
+    using PreparedPrompt                      = typename Frontend::PreparedPrompt;
+    using OutputSession                       = typename Frontend::OutputSession;
+    static constexpr bool kGenerationRecovery = Frontend::supports_generation_recovery;
+    using RecoveryContext = typename detail::RecoveryVocabulary<Frontend>::Context;
+    using RecoveryNotice  = typename detail::RecoveryVocabulary<Frontend>::Notice;
 
     ConcurrentExecutor(Instance& instance, const EngineOptions& options,
                        ReasoningLimitAction reasoning_limit_action = ReasoningLimitAction::Close)
@@ -90,7 +111,8 @@ public:
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           admission_capacity_(instance.program->admission_capacity()),
           context_capacity_(options.max_context), load_progress_(options.load_progress),
-          generation_recovery_(options.generation_recovery),
+          // Without a recovery vocabulary there is no retry for a detected cycle to escape to.
+          generation_recovery_(kGenerationRecovery && options.generation_recovery),
           reasoning_limit_action_(reasoning_limit_action),
           shared_prefill_(options.mixed_forward != 0),
           mixed_forward_rounds_(options.mixed_forward_rounds),
@@ -220,9 +242,16 @@ public:
 
         std::shared_ptr<Request> request;
         try {
-            auto output = instance_.loaded->frontend.make_output_session(
-                prompt, options.stop, options.output, generation_recovery_, nullptr,
-                reasoning_limit_action_);
+            auto output = [&] {
+                if constexpr (kGenerationRecovery) {
+                    return instance_.loaded->frontend.make_output_session(
+                        prompt, options.stop, options.output, generation_recovery_, nullptr,
+                        reasoning_limit_action_);
+                } else {
+                    return instance_.loaded->frontend.make_output_session(prompt, options.stop,
+                                                                          options.output);
+                }
+            }();
             configure_output_suppression(output, options.execution,
                                          !output.model_stop_tokens_allowed());
             request = std::make_shared<Request>(request_id, std::move(prompt), std::move(output),
@@ -231,7 +260,9 @@ public:
                                                 std::move(host_input), generation_recovery_);
             if (request->options.output.thinking_token_budget &&
                 reasoning_limit_action_ == ReasoningLimitAction::Retry) {
-                request->recovery_context = request->output.generation_recovery_context();
+                if constexpr (kGenerationRecovery) {
+                    request->recovery_context = request->output.generation_recovery_context();
+                }
                 if (!request->recovery_context) {
                     throw std::invalid_argument(
                         "reasoning-limit retry requires a text-only thinking chat prompt");
@@ -247,9 +278,11 @@ public:
                     (generation_recovery_ ||
                      (request->options.output.thinking_token_budget &&
                       reasoning_limit_action_ == ReasoningLimitAction::Retry));
-                if (retry_enabled) {
-                    prompt_bound = instance_.loaded->frontend.recovery_prompt_token_bound(
-                        request->prompt, *request->recovery_context);
+                if constexpr (kGenerationRecovery) {
+                    if (retry_enabled) {
+                        prompt_bound = instance_.loaded->frontend.recovery_prompt_token_bound(
+                            request->prompt, *request->recovery_context);
+                    }
                 }
                 request->completion_resources =
                     instance_.program->completion_resources(*request->base_plan, prompt_bound);
@@ -567,7 +600,9 @@ private:
               submitted(submit_time), pending_since(submit_time),
               stop_suppression_active(!output.model_stop_tokens_allowed()) {
             if (generation_recovery && !options.output.raw) {
-                recovery_context         = output.generation_recovery_context();
+                if constexpr (kGenerationRecovery) {
+                    recovery_context = output.generation_recovery_context();
+                }
                 guard_repeated_reasoning = true;
                 guard_repeated_content   = true;
             }
@@ -1264,7 +1299,35 @@ private:
     // Recovery starts only after the generated round is committed. Tool calls
     // remain unpublished; reasoning retries pause an otherwise active lane.
     // The retry keeps this lane and splices onto the resident prompt.
+    [[nodiscard]] static constexpr std::uint32_t maximum_recovery_attempts() noexcept {
+        if constexpr (kGenerationRecovery) {
+            return RecoveryContext::maximum_attempts;
+        } else {
+            return 0;
+        }
+    }
+
+    // Whether a replacement repeats the tool cycle its recovery context proved.
+    [[nodiscard]] bool repeats_recovery_cycle(const Request& request,
+                                              std::span<const ToolCall> calls,
+                                              std::string_view reasoning) const {
+        if constexpr (kGenerationRecovery) {
+            return generation_recovery_ && request.recovery_context &&
+                   request.recovery_context->repeats(calls, reasoning);
+        } else {
+            return false;
+        }
+    }
+
     [[nodiscard]] bool start_generation_recovery() {
+        if constexpr (kGenerationRecovery) {
+            return start_queued_recovery();
+        } else {
+            return false;
+        }
+    }
+
+    [[nodiscard]] bool start_queued_recovery() {
         for (auto remaining = recovery_queue_.size(); remaining != 0; --remaining) {
             auto request = std::move(recovery_queue_.front());
             recovery_queue_.pop_front();
@@ -1579,7 +1642,7 @@ private:
                                cause);
             return true;
         }
-        if (request->recovery.attempts >= RecoveryContext::maximum_attempts ||
+        if (request->recovery.attempts >= maximum_recovery_attempts() ||
             request->budget->remaining() == 0) {
             recovery_exhausted(request, "no retry or output-token budget remains");
             return true;
@@ -1706,8 +1769,7 @@ private:
         const auto calls = request->output.tool_calls();
         const auto reasoning =
             std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
-        if (generation_recovery_ && request->recovery_context &&
-            request->recovery_context->repeats(calls, reasoning)) {
+        if (repeats_recovery_cycle(*request, calls, reasoning)) {
             discard_replacement(request);
             request->recovery.discarded_tool_calls += static_cast<std::uint32_t>(calls.size());
             request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
@@ -1719,7 +1781,7 @@ private:
                 return;
             }
             publish_recovery(request, RecoveryEventKind::RetryTriggered, request->recovery_cause);
-            if (request->recovery.attempts >= RecoveryContext::maximum_attempts ||
+            if (request->recovery.attempts >= maximum_recovery_attempts() ||
                 request->budget->remaining() == 0) {
                 recovery_exhausted(request, "no retry or output-token budget remains");
                 return;

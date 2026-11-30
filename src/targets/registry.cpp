@@ -10,7 +10,9 @@
 #include "runtime/engine/kv_capacity.h"
 
 #include "load/binder.h"
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "ninfer/ops/qsa.h"
+#include "ninfer/ops/sparse_mqa.h"
 
 #include <chrono>
 #include <cstdint>
@@ -130,7 +132,7 @@ void reject_flash_next_options(const EngineOptions& options, std::string_view ta
                                     "to target '" +
                                     std::string(target_key) + "'");
     }
-    if (!options.ngram_table_path.empty() || options.ngram_ram_capacity_bytes != 0 ||
+    if (!options.ngram_table_path.empty() || options.ngram_ram_capacity_bytes.has_value() ||
         options.qsa_select_budget.has_value() || options.expert_prefill_activation.has_value()) {
         throw std::invalid_argument("--ngram-table, --ngram-ram-capacity, --qsa-select-budget and "
                                     "--expert-prefill-activation apply only to "
@@ -282,7 +284,76 @@ ConstructedTarget construct_flash_next(const EngineOptions& options, DeviceConte
                              .sampling_defaults = sampling_defaults};
 }
 
+// deepseek-v4.1-flash/gsq-rco-coder materializes its dense model, then builds its Program over
+// the remaining device memory: lane state for the Engine's KV capacity (Automatic:
+// max_concurrency * max_context), the workspace, and the expert slots in what is left (the other
+// records stay in pinned host memory).
+ConstructedTarget construct_deepseek(const EngineOptions& options, DeviceContext& device,
+                                     const artifact::Reader& reader, Clock::time_point load_start) {
+    DeepSeekV4_1Flash::validate_options(options);
+    const auto& identity = reader.identity();
+    if (identity.weights_id != DeepSeekV4_1Flash::weights_id) {
+        throw std::runtime_error("artifact identity '" + identity.model_id + "/" +
+                                 identity.weights_id + "' is not supported by target '" +
+                                 std::string(DeepSeekV4_1Flash::target_key) + "'");
+    }
+    auto progress                             = artifact_progress(options.load_progress);
+    auto model                                = timed_startup_phase("dense-weights", [&] {
+        return DeepSeekV4_1Flash::load(reader, device, progress.callback ? &progress : nullptr);
+    });
+    const std::size_t available_after_weights = current_free_device_bytes();
+    auto instance = std::make_unique<DeepSeekV4_1FlashInstance>(std::move(model), options, device);
+    device.synchronize();
+
+    const artifact::MaterializationStats stats = instance->loaded->model->materialization_stats();
+    const MemorySummary memory                 = instance->program->memory_summary();
+    const std::uint32_t pages =
+        memory.kv_capacity / static_cast<std::uint32_t>(ops::kCompressedPageTokens);
+    runtime::KvCapacityResolution& resolved    = instance->kv_capacity_resolution;
+    resolved.mode                              = options.kv_capacity.mode;
+    resolved.main_page_groups                  = pages;
+    resolved.maximum_main_page_groups          = pages;
+    resolved.resolved_tokens                   = memory.kv_capacity;
+    resolved.minimum_runtime_reservation_bytes = memory.sequence.capacity_bytes;
+    resolved.runtime_reservation_bytes         = memory.sequence.capacity_bytes;
+    resolved.available_after_weights_bytes     = available_after_weights;
+    resolved.available_after_startup_bytes     = current_free_device_bytes();
+
+    LoadSummary summary;
+    summary.target               = std::string(DeepSeekV4_1Flash::target_key);
+    summary.model_id             = identity.model_id;
+    summary.weights_id           = identity.weights_id;
+    summary.load_seconds         = std::chrono::duration<double>(Clock::now() - load_start).count();
+    summary.upload_seconds       = stats.upload_seconds;
+    summary.artifact_bytes_read  = stats.file_bytes;
+    summary.host_to_device_bytes = stats.h2d_bytes;
+    summary.mapped_host_bytes    = stats.mapped_host_bytes;
+    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.tensor_count         = stats.tensor_count;
+    summary.resource_count       = stats.resource_count;
+    return ConstructedTarget{.active            = std::move(instance),
+                             .load              = std::move(summary),
+                             .sampling_defaults = DeepSeekV4_1Flash::sampling_defaults()};
+}
+
 } // namespace
+
+LoadedDeepSeekV4_1Flash::LoadedDeepSeekV4_1Flash(
+    std::unique_ptr<DeepSeekV4_1Flash::LoadedModel> stable_model)
+    : model(std::move(stable_model)), frontend(DeepSeekV4_1Flash::make_frontend(*model)) {}
+
+LoadedDeepSeekV4_1Flash::~LoadedDeepSeekV4_1Flash() = default;
+
+DeepSeekV4_1FlashInstance::DeepSeekV4_1FlashInstance(
+    std::unique_ptr<DeepSeekV4_1Flash::LoadedModel> stable_model, const EngineOptions& options,
+    DeviceContext& device)
+    : loaded(std::make_unique<LoadedDeepSeekV4_1Flash>(std::move(stable_model))),
+      request_memory(device, 0), capacity(options.max_context),
+      program(timed_startup_phase("deepseek-program", [&] {
+          return DeepSeekV4_1Flash::create_program(*loaded->model, options, device);
+      })) {}
+
+DeepSeekV4_1FlashInstance::~DeepSeekV4_1FlashInstance() = default;
 
 LoadedQwen3_8FlashNext::LoadedQwen3_8FlashNext(
     std::unique_ptr<Qwen3_8FlashNext::LoadedModel> stable_model,
@@ -342,6 +413,9 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     }
     if (identity.model_id == Qwen3_8FlashNext::model_id) {
         return construct_flash_next(options, device, reader, load_start);
+    }
+    if (identity.model_id == DeepSeekV4_1Flash::model_id) {
+        return construct_deepseek(options, device, reader, load_start);
     }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");

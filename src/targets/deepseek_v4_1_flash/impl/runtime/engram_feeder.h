@@ -5,6 +5,7 @@
 // core row store with an optional RAM tier of its highest-ranked rows, staged in pinned host
 // memory for the forward's Engram projections.
 
+#include "targets/deepseek_v4_1_flash/impl/config.h"
 #include "targets/deepseek_v4_1_flash/impl/engram/hash.h"
 
 #include "core/arena.h"
@@ -21,9 +22,6 @@
 #include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
-
-// Bytes of one column's 24 rows of one Engram layer.
-inline constexpr std::int32_t kEngramColumnBytes = ops::kEngramRowsPerColumn * ops::kEngramRowBytes;
 
 /**
  * Owns the tier file's row store and the pinned staging of up to `max_tokens` columns.
@@ -47,15 +45,29 @@ public:
     EngramFeeder(const EngramFeeder&)            = delete;
     EngramFeeder& operator=(const EngramFeeder&) = delete;
 
+    // One lane's columns of a gather: the lane's last tokens (at most three, oldest first) and the
+    // tokens the columns append.
+    struct Segment {
+        std::span<const std::int32_t> history;
+        std::span<const std::int32_t> tokens;
+    };
+
     /**
-     * Hashes positions |history| .. |history| + T - 1 of the sequence history ++ tokens
-     * (EngramHash::rows) and gathers their rows in one store gather into the pinned staging:
-     * Engram layer e's rows of column t at byte (e T + t) * kEngramColumnBytes, the 24 rows in
-     * column order (per layer, the U8 [3456, T] layout engram_activation reads).
-     * 1 <= T <= max_tokens. Propagates the hash's std::invalid_argument and the store's I/O
-     * failures.
+     * Gathers the rows of the columns of `segments`, in order (the segments' tokens are the
+     * forward's consecutive columns, T in total), in one store gather into the pinned staging:
+     * segment s's columns are positions |history| .. |history| + T_s - 1 of the sequence
+     * history ++ tokens (EngramHash::rows), and Engram layer e's rows of column t lie at byte
+     * (e T + t) * kEngramColumnBytes, the 24 rows in column order (per layer, the U8 [3456, T]
+     * layout engram_activation reads). 1 <= T <= max_tokens. Propagates the hash's
+     * std::invalid_argument and the store's I/O failures.
      */
-    void gather(std::span<const std::int32_t> history, std::span<const std::int32_t> tokens);
+    void gather(std::span<const Segment> segments);
+
+    // One segment.
+    void gather(std::span<const std::int32_t> history, std::span<const std::int32_t> tokens) {
+        const Segment segment{history, tokens};
+        gather(std::span(&segment, 1));
+    }
 
     // The staged rows of the last gather: [2][T][3456] bytes, pinned host memory.
     [[nodiscard]] std::span<const std::uint8_t> staging() const noexcept {

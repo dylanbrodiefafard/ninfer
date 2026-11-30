@@ -1,0 +1,113 @@
+#include <ninfer/targets/deepseek_v4_1_flash/package.h>
+
+#include "targets/deepseek_v4_1_flash/impl/config.h"
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+
+#include "artifact/reader.h"
+
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::targets::deepseek_v4_1_flash {
+namespace {
+
+// The presets of requests that opt out of p-less sampling (the product default, which runs at
+// temperature 1.5 unless a request sets one): temperature 1.0 and top-p 1.0 in both modes.
+constexpr ModelSamplingDefaults kDeepSeekDefaults{
+    .thinking     = {.temperature       = 1.0F,
+                     .top_k             = 0,
+                     .top_p             = 1.0F,
+                     .min_p             = 0.0F,
+                     .presence_penalty  = 0.0F,
+                     .frequency_penalty = 0.0F},
+    .non_thinking = {.temperature       = 1.0F,
+                     .top_k             = 0,
+                     .top_p             = 1.0F,
+                     .min_p             = 0.0F,
+                     .presence_penalty  = 0.0F,
+                     .frequency_penalty = 0.0F},
+};
+
+void reject(bool unsupported, const char* what) {
+    if (unsupported) {
+        throw std::invalid_argument(std::string("deepseek-v4.1-flash/gsq-rco-coder does not "
+                                                "support ") +
+                                    what);
+    }
+}
+
+} // namespace
+
+ModelSamplingDefaults Package::sampling_defaults() { return kDeepSeekDefaults; }
+
+void Package::validate_options(const EngineOptions& options) {
+    reject(options.kv_cache != KvCacheStorage::Nvfp4,
+           "--kv-dtype (the state codecs are fixed by the model)");
+    reject(options.enable_vision, "Vision (--vision)");
+    reject(!options.context_checkpoint_marks.empty(),
+           "context checkpoints (--context-checkpoints)");
+    reject(options.speculative.backend != SpeculativeBackend::None ||
+               options.speculative.draft_tokens != 0 || options.speculative.adaptive_draft ||
+               options.speculative.proposal_head != ProposalHead::Full ||
+               options.speculative.dflash_verify_width != 0 ||
+               options.speculative.dflash_p_less_draft_temperature.has_value(),
+           "speculative decoding yet (--spec, --draft-tokens, --adaptive-draft, --lm-head-draft, "
+           "--dflash-verify-width, --dflash-p-less-draft-temperature)");
+    reject(options.kv_ram_capacity_bytes != 0 || options.kv_ram_system_prompts != 0,
+           "the KV RAM tier (--kv-ram-capacity, --kv-ram-system-prompts)");
+    reject(options.kv_disk_capacity_bytes != 0 || !options.kv_disk_location.empty(),
+           "the KV disk tier (--kv-disk-capacity, --kv-disk-location)");
+    reject(options.kv_idle_timeout.has_value() || options.kv_idle_headroom.has_value(),
+           "idle KV eviction (--kv-idle-timeout, --kv-idle-headroom)");
+    reject(options.sage_attn || options.keep_frac < 1.0F || options.xattn_tau < 1.0F,
+           "sparse or Sage attention (--sage, --keep-frac, --xattn-tau)");
+    reject(options.qsa_select_budget.has_value(), "--qsa-select-budget");
+    reject(options.expert_prefill_activation.has_value(),
+           "--expert-prefill-activation (the activation profile is fixed at A8)");
+    reject(options.expert_helper_pci.has_value(), "an expert helper yet (--expert-helper-pci)");
+    reject(options.expert_residency.mode != ExpertResidency::Static ||
+               options.expert_residency.tuned(),
+           "adaptive expert residency yet (--expert-residency)");
+    reject(!options.expert_route_profile_path.empty(), "--expert-route-profile yet");
+    reject(!options.speculation_log_path.empty(), "--speculation-log");
+    reject(!options.use_cuda_graph, "eager decode (--no-cuda-graph)");
+    if (options.ngram_table_path.empty()) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder requires its Engram tier file (--ngram-table)");
+    }
+    if (options.prefill_chunk == 0 ||
+        options.prefill_chunk > static_cast<std::uint32_t>(kMaxForwardTokens)) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder --prefill-chunk must be in [1, " +
+            std::to_string(kMaxForwardTokens) + "]");
+    }
+    if (options.max_context > static_cast<std::uint32_t>(kMaxContext)) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder max_context must be at most " +
+            std::to_string(kMaxContext));
+    }
+    if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
+        options.kv_capacity.explicit_tokens < options.max_context) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder --kv-capacity must hold at least one max context");
+    }
+}
+
+std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, DeviceContext& device,
+                                           artifact::LoadProgress* progress) {
+    return std::make_unique<LoadedModel>(reader, device, progress);
+}
+
+Package::Frontend Package::make_frontend(const LoadedModel& model) {
+    return Frontend(model.bpe_vocabulary_json());
+}
+
+std::unique_ptr<Package::Program> Package::create_program(const LoadedModel& model,
+                                                          const EngineOptions& options,
+                                                          DeviceContext& device) {
+    return std::make_unique<Program>(model, options, device);
+}
+
+} // namespace ninfer::targets::deepseek_v4_1_flash

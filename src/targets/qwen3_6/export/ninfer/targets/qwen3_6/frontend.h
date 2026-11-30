@@ -134,6 +134,8 @@ public:
     using RecoveryContext = GenerationRecoveryContext;
     using RecoveryNotice  = GenerationRecoveryNotice;
 
+    static constexpr bool supports_generation_recovery = true;
+
     // A replacement profile for proved reasoning failure; standard/greedy inputs stay unchanged.
     [[nodiscard]] static ResolvedSamplingParameters
     replay_recovery_sampling(ResolvedSamplingParameters original);

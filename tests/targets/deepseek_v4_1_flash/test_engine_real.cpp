@@ -1,0 +1,249 @@
+// Engine integration of deepseek-v4.1-flash/gsq-rco-coder on the real artifact and Engram tier
+// file (RTX 5090 alone; the routed experts the device cannot hold stay in about 41 GB of pinned
+// host memory). One Engine of four lanes runs:
+//
+//   - concurrency: four greedy requests in one decode batch against their solo runs (the first
+//     token, from the same prefill route, is exact; batched decode is a different route, so the
+//     rest is reported, not required equal), and the batch must share decode rounds;
+//   - capacity waits: requests whose reservations exceed the pool wait and then reproduce their
+//     solo tokens exactly;
+//   - cancellation in decode and in prefill, after which a request reproduces its solo run;
+//   - chat: a thinking chat prompt publishes reasoning, and a reasoning-token budget forces the
+//     close after exactly that many reasoning tokens;
+//   - score: teacher-forced NLL over a prompt.
+//
+// Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
+
+#include "ninfer/engine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using Tokens = std::vector<ninfer::TokenId>;
+
+constexpr std::uint32_t kLanes           = 4;
+constexpr std::uint32_t kContext         = 20480;
+constexpr std::uint32_t kShortPrompt     = 600;
+constexpr std::uint32_t kShortOutputs    = 32;
+constexpr std::uint32_t kLongPrompt      = 18000; // two prefill steps
+constexpr std::uint32_t kWaitPrompt      = 12000;
+constexpr std::uint32_t kWaitOutputs     = 16;
+constexpr std::uint32_t kReasoningBudget = 8;
+
+void require(bool condition, const std::string& message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+// Deterministic in-vocabulary tokens after BOS; the content only needs to differ between prompts.
+Tokens prompt_tokens(std::uint32_t count, std::uint32_t seed) {
+    Tokens tokens(count);
+    std::uint32_t state = seed;
+    tokens[0]           = 0;
+    for (std::size_t i = 1; i < tokens.size(); ++i) {
+        state     = state * 1664525U + 1013904223U;
+        tokens[i] = static_cast<ninfer::TokenId>(1000U + (state >> 8) % 100000U);
+    }
+    return tokens;
+}
+
+ninfer::RequestOptions greedy(std::uint32_t outputs) {
+    ninfer::RequestOptions options;
+    options.execution.requested_output_tokens = outputs;
+    options.execution.sampling.temperature    = 0.0F;
+    options.execution.sampling.p_less         = false;
+    options.stop.include_model_defaults       = false;
+    return options;
+}
+
+ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
+                                     std::uint32_t kv_tokens) {
+    ninfer::EngineOptions options;
+    options.artifact_path    = artifact;
+    options.ngram_table_path = engram;
+    options.max_concurrency  = kLanes;
+    options.max_context      = kContext;
+    options.kv_capacity      = ninfer::KvCapacityPolicy::explicit_capacity(kv_tokens);
+    options.mixed_forward    = 0;
+    return options;
+}
+
+Tokens generate(ninfer::Engine& engine, const Tokens& prompt, std::uint32_t outputs,
+                const std::string& label) {
+    const ninfer::GenerationResult result =
+        engine.generate(engine.prepare_tokens(prompt, false), greedy(outputs));
+    require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                result.generated_token_ids.size() == outputs,
+            label + ": output limit");
+    return result.generated_token_ids;
+}
+
+void require_equal(const Tokens& actual, const Tokens& expected, const std::string& label) {
+    if (actual == expected) { return; }
+    const auto parted = std::ranges::mismatch(actual, expected).in1;
+    throw std::runtime_error(label + ": tokens differ from the solo run at " +
+                             std::to_string(parted - actual.begin()));
+}
+
+void concurrency(ninfer::Engine& engine) {
+    std::vector<Tokens> prompts;
+    std::vector<Tokens> solo;
+    for (std::uint32_t i = 0; i < kLanes; ++i) {
+        prompts.push_back(prompt_tokens(kShortPrompt + 17 * i, 100 + i));
+        solo.push_back(generate(engine, prompts.back(), kShortOutputs, "solo request"));
+    }
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    std::vector<ninfer::GenerationHandle> handles;
+    handles.reserve(prompts.size());
+    for (const Tokens& prompt : prompts) {
+        handles.push_back(
+            engine.submit(engine.prepare_tokens(prompt, false), greedy(kShortOutputs)));
+    }
+    for (std::size_t row = 0; row < handles.size(); ++row) {
+        const ninfer::GenerationResult result = handles[row].wait();
+        const std::string label               = "C=4 request " + std::to_string(row);
+        require(result.generated_token_ids.size() == kShortOutputs, label + ": output limit");
+        require(result.generated_token_ids.front() == solo[row].front(),
+                label + ": first token differs from its solo run");
+        const auto parted = std::ranges::mismatch(result.generated_token_ids, solo[row]).in1;
+        std::cout << label << ": "
+                  << (parted == result.generated_token_ids.end()
+                          ? std::string("equal to its solo run")
+                          : "parts from its solo run at " +
+                                std::to_string(parted - result.generated_token_ids.begin()))
+                  << '\n';
+    }
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    require(after.decode_row_rounds - before.decode_row_rounds >
+                after.decode_rounds - before.decode_rounds,
+            "concurrent requests never shared a decode round");
+}
+
+void capacity_waits(const char* artifact, const char* engram) {
+    // One reservation of kWaitPrompt + kWaitOutputs - 1 positions fits the pool at a time.
+    ninfer::Engine engine(engine_options(artifact, engram, kContext));
+    std::vector<Tokens> prompts;
+    std::vector<Tokens> solo;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        prompts.push_back(prompt_tokens(kWaitPrompt, 200 + i));
+        solo.push_back(generate(engine, prompts.back(), kWaitOutputs, "solo capacity request"));
+    }
+    std::vector<ninfer::GenerationHandle> handles;
+    handles.reserve(prompts.size());
+    for (const Tokens& prompt : prompts) {
+        handles.push_back(
+            engine.submit(engine.prepare_tokens(prompt, false), greedy(kWaitOutputs)));
+    }
+    std::uint32_t waited = 0;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        const ninfer::GenerationResult result = handles[i].wait();
+        require_equal(result.generated_token_ids, solo[i],
+                      "capacity-waiting request " + std::to_string(i));
+        waited += result.timings.queued_seconds > 0.5 ? 1U : 0U;
+    }
+    require(waited >= 2, "requests beyond the KV capacity did not wait for admission");
+    std::cout << "capacity waits: " << waited << " requests waited, tokens equal to solo\n";
+}
+
+void cancellation(ninfer::Engine& engine) {
+    const Tokens reference_prompt = prompt_tokens(kShortPrompt, 400);
+    const Tokens reference        = generate(engine, reference_prompt, kShortOutputs, "reference");
+
+    const std::uint64_t decoded = engine.runtime_stats().committed_decode_tokens;
+    const ninfer::CancellationView decode_cancel(
+        [&] { return engine.runtime_stats().committed_decode_tokens >= decoded + 8; });
+    const ninfer::GenerationResult cancelled_decode =
+        engine.generate(engine.prepare_tokens(prompt_tokens(kShortPrompt, 401), false),
+                        greedy(1000), nullptr, decode_cancel);
+    require(cancelled_decode.finish_reason == ninfer::FinishReason::Cancelled &&
+                cancelled_decode.generated_token_ids.size() < 1000,
+            "decode cancellation did not stop the request");
+
+    const std::uint64_t prefilled = engine.runtime_stats().computed_prefill_tokens;
+    const ninfer::CancellationView prefill_cancel(
+        [&] { return engine.runtime_stats().computed_prefill_tokens > prefilled; });
+    const ninfer::GenerationResult cancelled_prefill =
+        engine.generate(engine.prepare_tokens(prompt_tokens(kLongPrompt, 402), false), greedy(16),
+                        nullptr, prefill_cancel);
+    require(cancelled_prefill.finish_reason == ninfer::FinishReason::Cancelled &&
+                cancelled_prefill.generated_token_ids.empty(),
+            "prefill cancellation produced output");
+
+    require_equal(generate(engine, reference_prompt, kShortOutputs, "after cancellations"),
+                  reference, "request after cancellations");
+    const ninfer::RuntimeStats stats = engine.runtime_stats();
+    require(stats.running_requests == 0 && stats.waiting_requests == 0,
+            "cancelled requests still hold lanes");
+    std::cout << "cancellation: decode after " << cancelled_decode.generated_token_ids.size()
+              << " tokens; later request equal to its reference\n";
+}
+
+void chat(ninfer::Engine& engine) {
+    ninfer::PromptInput input;
+    input.messages.push_back(ninfer::ChatMessage{
+        .role  = ninfer::ChatRole::User,
+        .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text,
+                                      .text = "Write a C function that returns the larger of two "
+                                              "ints."}}});
+    input.options.enable_thinking = true;
+    ninfer::RequestOptions options;
+    options.execution.requested_output_tokens = 256;
+    options.output.thinking_token_budget      = kReasoningBudget;
+    const ninfer::GenerationResult result =
+        engine.generate(engine.prepare(input), std::move(options));
+    require(!result.reasoning.empty(), "the thinking chat published no reasoning");
+    require(result.reasoning_limit.forced_closes == 1 &&
+                result.reasoning_limit.used_tokens == kReasoningBudget,
+            "the reasoning budget did not force the close after " +
+                std::to_string(kReasoningBudget) + " tokens (used " +
+                std::to_string(result.reasoning_limit.used_tokens) + ")");
+    std::cout << "chat: " << result.generated_token_ids.size() << " tokens, reasoning '"
+              << result.reasoning << "', content '" << result.content.substr(0, 200) << "'\n";
+}
+
+void score(ninfer::Engine& engine) {
+    ninfer::ScoreOptions options;
+    options.skip_tokens = 0;
+    const ninfer::ScoreResult result =
+        engine.score(engine.prepare_tokens(prompt_tokens(300, 500), false), options);
+    require(result.tokens_scored == 299 && std::isfinite(result.mean_nll),
+            "score did not report every position");
+    std::cout << "score: mean NLL " << result.mean_nll << " over " << result.tokens_scored
+              << " tokens\n";
+}
+
+} // namespace
+
+int main() {
+    const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
+    const char* engram   = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM");
+    if (artifact == nullptr || engram == nullptr) {
+        std::cout << "skip: NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and "
+                     "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM are required\n";
+        return 77;
+    }
+    try {
+        {
+            ninfer::Engine engine(engine_options(artifact, engram, kLanes * kContext));
+            concurrency(engine);
+            cancellation(engine);
+            chat(engine);
+            score(engine);
+        }
+        capacity_waits(artifact, engram);
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "PASS\n";
+    return 0;
+}

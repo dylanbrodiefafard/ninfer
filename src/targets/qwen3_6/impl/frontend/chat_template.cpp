@@ -658,8 +658,11 @@ std::string_view resolve_reasoning_instructions(ChatTemplateSemantics semantics,
         return {};
     case ReasoningEffort::XHigh:
         return kXHighReasoningInstructions;
+    case ReasoningEffort::High:
+    case ReasoningEffort::Max:
+        break;
     }
-    throw std::invalid_argument("invalid reasoning effort");
+    throw std::invalid_argument("reasoning effort is not supported by the loaded chat template");
 }
 
 void append_rendered_messages(RenderBuffer& rendered, const std::vector<ChatMessage>& messages,

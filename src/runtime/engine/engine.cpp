@@ -91,7 +91,13 @@ struct RegisteredTargets {
                                typename Instances::Package::Frontend::PreparedPrompt...>::type;
 };
 
-using Targets = RegisteredTargets<targets::Qwen3_6_27BInstance, targets::Qwen3_8FlashNextInstance>;
+using Targets = RegisteredTargets<targets::Qwen3_6_27BInstance, targets::Qwen3_8FlashNextInstance,
+                                  targets::DeepSeekV4_1FlashInstance>;
+
+// Whether a frontend alternative is the shared Qwen3.6 frontend (with its encoded-history cache).
+template <class Frontend>
+inline constexpr bool kQwen3_6Frontend =
+    std::is_same_v<std::remove_cvref_t<Frontend>, targets::qwen3_6::Frontend>;
 using FrontendRef          = Targets::FrontendRef;
 using TargetPreparedPrompt = Targets::TargetPreparedPrompt;
 
@@ -204,7 +210,7 @@ public:
     };
 
     using ActiveRuntime = Targets::Active<TargetRuntime>;
-    static_assert(std::variant_size_v<ActiveRuntime> == 2);
+    static_assert(std::variant_size_v<ActiveRuntime> == 3);
 
     explicit Impl(EngineOptions engine_options)
         : options(checked_startup_options(std::move(engine_options))),
@@ -289,6 +295,7 @@ public:
     void for_each_runtime(Fn&& fn) noexcept {
         if (auto* target = std::get_if<0>(&active)) { fn(*target); }
         if (auto* target = std::get_if<1>(&active)) { fn(*target); }
+        if (auto* target = std::get_if<2>(&active)) { fn(*target); }
     }
 
     [[nodiscard]] bool available() const {
@@ -350,9 +357,13 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
         input.options.enable_thinking ? SamplingMode::Thinking : SamplingMode::NonThinking;
     const bool system_prompt_frontier = impl_->options.kv_ram_system_prompts != 0;
     TargetPreparedPrompt prepared     = std::visit(
-        [&](const targets::qwen3_6::Frontend* frontend) -> TargetPreparedPrompt {
-            return targets::qwen3_6::EncodedHistoryPrepare::prepare(
-                *frontend, std::move(input), impl_->host_encode_cache, system_prompt_frontier);
+        [&](const auto* frontend) -> TargetPreparedPrompt {
+            if constexpr (kQwen3_6Frontend<decltype(*frontend)>) {
+                return targets::qwen3_6::EncodedHistoryPrepare::prepare(
+                    *frontend, std::move(input), impl_->host_encode_cache, system_prompt_frontier);
+            } else {
+                return frontend->prepare(std::move(input));
+            }
         },
         impl_->frontend());
     return impl_->admit_prepared(std::move(prepared), sampling_mode);
@@ -363,7 +374,12 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     TargetPreparedPrompt prepared = std::visit(
         [&](const auto* frontend) -> TargetPreparedPrompt {
-            return frontend->prepare_tokens(std::move(token_ids), allow_prefix_identity);
+            if constexpr (kQwen3_6Frontend<decltype(*frontend)>) {
+                return frontend->prepare_tokens(std::move(token_ids), allow_prefix_identity);
+            } else {
+                // DeepSeek prompts carry no prefix-reuse identity.
+                return frontend->prepare_tokens(std::move(token_ids));
+            }
         },
         impl_->frontend());
     return impl_->admit_prepared(std::move(prepared), SamplingMode::Thinking);
@@ -372,9 +388,13 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
 std::uint32_t Engine::count_tokens(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(
-        [&](const targets::qwen3_6::Frontend* frontend) {
-            return targets::qwen3_6::EncodedHistoryPrepare::count_tokens(
-                *frontend, std::move(input), impl_->host_encode_cache);
+        [&](const auto* frontend) {
+            if constexpr (kQwen3_6Frontend<decltype(*frontend)>) {
+                return targets::qwen3_6::EncodedHistoryPrepare::count_tokens(
+                    *frontend, std::move(input), impl_->host_encode_cache);
+            } else {
+                return frontend->count_tokens(std::move(input));
+            }
         },
         impl_->frontend());
 }
