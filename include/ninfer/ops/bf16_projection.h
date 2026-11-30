@@ -24,9 +24,9 @@ namespace ninfer::ops {
  * (router, shared-expert gate, zero padding; see moe_route), and the PLE key [10240,2560] and value
  * [2560,2560] projections; the QSA indexer query [512,2560] and key [128,2560] projections feed
  * the BF16 inputs of the QSA Ops and produce BF16. DeepSeek-V4.1-Flash, all FP32: the router
- * logits [192,5120], the indexer head weights [32,5120], the compressor kv and gate [512,5120]
- * and the indexer query [4096,1280]. Only these exact shapes, each with its fixed output dtype
- * (bf16_projection_output_dtype), are admitted.
+ * logits [192,5120], the DSpark drafter's router logits [64,5120], the indexer head weights
+ * [32,5120], the compressor kv and gate [512,5120] and the indexer query [4096,1280]. Only these
+ * exact shapes, each with its fixed output dtype (bf16_projection_output_dtype), are admitted.
  *
  * x is BF16 [K,T]; weight is BF16 [N,K] stored row-major (Tensor ne {K, N}); y is [N,T]. All three
  * are contiguous and 16-byte aligned, y is disjoint from x and weight, and T >= 1; x and weight are
