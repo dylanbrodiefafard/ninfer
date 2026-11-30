@@ -35,19 +35,28 @@ void check(bool ok, const std::string& message) {
 
 constexpr std::size_t at(ExpertLocation location) { return static_cast<std::size_t>(location); }
 
+// An epoch without RAM lookups.
+ExpertRamLookups no_ram() {
+    return {.flex   = std::vector<std::int64_t>(kMoeExpertClasses, 0),
+            .mapped = std::vector<std::int64_t>(kMoeExpertClasses, 0)};
+}
+
 // A directory placing record `code` at locations[code], with no slack.
 ExpertDirectory make_directory(const std::vector<MoeExpertCodec>& codecs,
                                const std::vector<ExpertLocation>& locations) {
     ExpertDirectory::Pools pools;
+    for (auto& location : pools) { location.resize(kMoeExpertClasses); }
     static std::vector<std::byte> host(kRecords);
+    std::vector<ExpertRecordClass> classes;
     for (std::int32_t code = 0; code < kRecords; ++code) {
         const auto c = static_cast<std::size_t>(code);
-        auto& pool   = pools[at(locations[c])][static_cast<std::size_t>(codecs[c])];
+        classes.push_back(moe_record_class(codecs[c]));
+        auto& pool = pools[at(locations[c])][static_cast<std::size_t>(codecs[c])];
         ExpertSlot slot{.address = (c + 1) * 256, .record = code};
         if (locations[c] == ExpertLocation::Ram) { slot.host = &host[c]; }
         pool.push_back(slot);
     }
-    return ExpertDirectory(codecs, std::move(pools));
+    return ExpertDirectory(classes, kMoeClassBytes, std::move(pools));
 }
 
 // The oracle: for each codec and pair, repeatedly take the hottest remaining lo record and the
@@ -70,7 +79,10 @@ ExpertMovementPlan oracle(const ExpertMovementParams& params, const std::vector<
     std::vector<ExpertExchange> candidates;
     for (int codec = 0; codec < 2; ++codec) {
         for (const Pair& pair : pairs) {
-            if (pair.kind == ExpertExchangeKind::PrimaryHelper && !gate_open) { continue; }
+            if (pair.kind == ExpertExchangeKind::PrimaryHelper &&
+                (!gate_open || !params.primary_helper_exchanges)) {
+                continue;
+            }
             std::vector<bool> used(kRecords, false);
             for (;;) {
                 int hot = -1, cold = -1;
@@ -150,16 +162,16 @@ void check_prior_and_decay() {
     std::vector<std::uint64_t> prior(kRecords, 0);
     prior[3] = 3;
     prior[7] = 1;
-    ExpertMovementPolicy policy(params, prior);
+    ExpertMovementPolicy policy(params, prior, kMoeExpertClasses);
     check(policy.rate(3) == 768.0 && policy.rate(7) == 256.0 && policy.rate(0) == 0.0, "prior");
     std::vector<std::int64_t> counts(kRecords, 0);
     counts[0] = 1024; // one half-life of volume in total
-    policy.observe(counts, {});
+    policy.observe(counts, no_ram());
     check(policy.rate(3) == 384.0 && policy.rate(7) == 128.0 && policy.rate(0) == 1024.0, "decay");
     check(policy.volume() == 1024.0, "volume");
     counts.assign(kRecords, 0);
     counts[1] = 2048;
-    policy.observe(counts, {});
+    policy.observe(counts, no_ram());
     check(policy.rate(3) == 96.0 && policy.rate(0) == 256.0 && policy.rate(1) == 2048.0,
           "two half-lives");
 }
@@ -194,18 +206,19 @@ void check_fixed_point(std::mt19937& rng) {
         }
     }
     const ExpertDirectory directory = make_directory(codecs, locations);
-    const ExpertMovementPolicy policy(ExpertMovementParams{}, prior);
+    const ExpertMovementPolicy policy(ExpertMovementParams{}, prior, kMoeExpertClasses);
     const ExpertMovementPlan plan = policy.plan(directory, true);
     check(plan.gen5.empty() && plan.x4.empty(), "the startup placement must be a fixed point");
 }
 
 void check_random(std::mt19937& rng, int trial) {
     ExpertMovementParams params;
-    params.half_life_lookups = 4096.0;
-    params.guard_lookups     = 1000.0;
-    params.margin_lookups    = static_cast<double>(trial % 3) * 4.0;
-    params.hysteresis        = 1.0 + 0.125 * (trial % 4);
-    params.epoch_exchanges   = trial % 5 == 0 ? 3 : 64;
+    params.half_life_lookups        = 4096.0;
+    params.guard_lookups            = 1000.0;
+    params.margin_lookups           = static_cast<double>(trial % 3) * 4.0;
+    params.hysteresis               = 1.0 + 0.125 * (trial % 4);
+    params.epoch_exchanges          = trial % 5 == 0 ? 3 : 64;
+    params.primary_helper_exchanges = trial % 2 == 0;
     std::vector<MoeExpertCodec> codecs(kRecords);
     std::vector<ExpertLocation> locations(kRecords);
     std::vector<std::uint64_t> prior(kRecords);
@@ -216,13 +229,14 @@ void check_random(std::mt19937& rng, int trial) {
         prior[c]     = std::uniform_int_distribution<int>(0, 200)(rng);
     }
     ExpertDirectory directory = make_directory(codecs, locations);
-    ExpertMovementPolicy policy(params, prior);
+    ExpertMovementPolicy policy(params, prior, kMoeExpertClasses);
     std::vector<std::int64_t> counts(kRecords);
     for (auto& count : counts) {
         count = std::uniform_int_distribution<int>(0, 3)(rng) == 0 ? 40 : 0;
     }
     // Per codec, flex-served and mapped RAM lookups (the F3 ratio varies by trial; NVFP4 has none).
-    ExpertRamLookups ram;
+    ExpertRamLookups ram{.flex   = std::vector<std::int64_t>(kMoeExpertClasses, 0),
+                         .mapped = std::vector<std::int64_t>(kMoeExpertClasses, 0)};
     ram.flex[1]   = std::int64_t{40} * (trial % 4) * 3;
     ram.mapped[1] = trial % 6 == 5 ? 0 : 120;
     ram.mapped[0] = 90;
@@ -255,11 +269,12 @@ void check_random(std::mt19937& rng, int trial) {
         check(got.gen5 == want.gen5 && got.x4 == want.x4, "trial " + std::to_string(trial) +
                                                               (gate ? " open" : " closed") +
                                                               ": the plan differs from the oracle");
-        check(gate || std::ranges::none_of(got.x4,
-                                           [](const ExpertExchange& x) {
-                                               return x.kind == ExpertExchangeKind::PrimaryHelper;
-                                           }),
-              "a closed gate must plan no P <-> H exchange");
+        check((gate && params.primary_helper_exchanges) ||
+                  std::ranges::none_of(got.x4,
+                                       [](const ExpertExchange& x) {
+                                           return x.kind == ExpertExchangeKind::PrimaryHelper;
+                                       }),
+              "a closed or disabled P <-> H path must not plan P <-> H exchanges");
         check(got.gen5.size() + got.x4.size() > 0 || trial % 4 == 3, "a random plan is empty");
     }
 }
@@ -283,13 +298,14 @@ void check_ram_cost_per_codec() {
     }
     const ExpertDirectory directory = make_directory(codecs, locations);
     const auto run                  = [&](std::int64_t p_count, std::int64_t h_count) {
-        ExpertMovementPolicy policy(params, prior);
+        ExpertMovementPolicy policy(params, prior, kMoeExpertClasses);
         std::vector<std::int64_t> counts(kRecords, 0);
         counts[3] = counts[7] = 1000; // hot RAM records
         counts[2] = counts[6] = 100;  // warm RAM records
         counts[0] = counts[4] = p_count;
         counts[1] = counts[5] = h_count;
-        ExpertRamLookups ram;
+        ExpertRamLookups ram{.flex   = std::vector<std::int64_t>(kMoeExpertClasses, 0),
+                             .mapped = std::vector<std::int64_t>(kMoeExpertClasses, 0)};
         ram.flex[1]   = 990;
         ram.mapped[1] = 10;
         ram.mapped[0] = 1100;
@@ -303,10 +319,10 @@ void check_ram_cost_per_codec() {
     };
     // Hot P and H records leave only the cold ones of the other boundary to trade.
     const ExpertMovementPolicy over_p = run(0, 100000);
-    const double f3_ram               = over_p.cost_us(ExpertLocation::Ram, 1);
+    const double f3_ram               = over_p.cost_us(ExpertLocation::Ram, ExpertRecordClass{1});
     check(std::abs(f3_ram - (0.99 * 1.7 + 0.01 * 42.0)) < 1e-9 &&
-              over_p.cost_us(ExpertLocation::Ram, 0) == 42.0 &&
-              over_p.cost_us(ExpertLocation::Helper, 1) == 4.5,
+              over_p.cost_us(ExpertLocation::Ram, ExpertRecordClass{0}) == 42.0 &&
+              over_p.cost_us(ExpertLocation::Helper, ExpertRecordClass{1}) == 4.5,
           "per-codec costs");
     const ExpertMovementPlan to_p = over_p.plan(directory, false); // gate closed: no P <-> H
     check(of_codec(to_p.gen5, 0) == 1 && of_codec(to_p.gen5, 1) == 1 && to_p.x4.empty(),
@@ -334,26 +350,32 @@ void check_ram_cost_per_codec() {
 void check_ram_ratio_decay() {
     ExpertMovementParams params;
     params.half_life_lookups = 1024.0;
-    ExpertMovementPolicy policy(params, std::vector<std::uint64_t>(kRecords, 0));
+    ExpertMovementPolicy policy(params, std::vector<std::uint64_t>(kRecords, 0), kMoeExpertClasses);
     std::vector<std::int64_t> counts(kRecords, 0);
     counts[0] = 1024; // one half-life of volume
-    ExpertRamLookups ram;
+    ExpertRamLookups ram{.flex   = std::vector<std::int64_t>(kMoeExpertClasses, 0),
+                         .mapped = std::vector<std::int64_t>(kMoeExpertClasses, 0)};
     ram.flex[1]   = 300;
     ram.mapped[1] = 100;
     policy.observe(counts, ram);
-    check(policy.ram_flex_lookups(1) == 300.0 && policy.ram_mapped_lookups(1) == 100.0 &&
-              policy.ram_flex_lookups(0) == 0.0 && policy.cost_us(ExpertLocation::Ram, 0) == 42.0,
+    check(policy.ram_flex_lookups(ExpertRecordClass{1}) == 300.0 &&
+              policy.ram_mapped_lookups(ExpertRecordClass{1}) == 100.0 &&
+              policy.ram_flex_lookups(ExpertRecordClass{0}) == 0.0 &&
+              policy.cost_us(ExpertLocation::Ram, ExpertRecordClass{0}) == 42.0,
           "first epoch");
     ram.flex[1]   = 0;
     ram.mapped[1] = 100;
     policy.observe(counts, ram);
-    check(policy.ram_flex_lookups(1) == 150.0 && policy.ram_mapped_lookups(1) == 150.0,
+    check(policy.ram_flex_lookups(ExpertRecordClass{1}) == 150.0 &&
+              policy.ram_mapped_lookups(ExpertRecordClass{1}) == 150.0,
           "decay by half a half-life of volume");
-    check(std::abs(policy.cost_us(ExpertLocation::Ram, 1) - (0.5 * 1.7 + 0.5 * 42.0)) < 1e-12,
+    check(std::abs(policy.cost_us(ExpertLocation::Ram, ExpertRecordClass{1}) -
+                   (0.5 * 1.7 + 0.5 * 42.0)) < 1e-12,
           "cost at h = 0.5");
     counts.assign(kRecords, 0);
-    policy.observe(counts, {});
-    check(policy.ram_flex_lookups(1) == 150.0 && policy.ram_mapped_lookups(1) == 150.0,
+    policy.observe(counts, no_ram());
+    check(policy.ram_flex_lookups(ExpertRecordClass{1}) == 150.0 &&
+              policy.ram_mapped_lookups(ExpertRecordClass{1}) == 150.0,
           "an epoch without lookups keeps the ratio's mass");
 }
 

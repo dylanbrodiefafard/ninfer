@@ -14,6 +14,7 @@
 #include "runtime/expert_offload/expert_model.h"
 #include "runtime/expert_offload/round_geometry.h"
 #include "runtime/expert_offload/expert_directory.h"
+#include "runtime/expert_offload/expert_residency_tables.h"
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -294,7 +295,7 @@ inline constexpr std::int32_t kMirrorAdmitCount = 2;
  * for its lifetime; the Program passes them to the moe_expert_cache Ops and moe_experts, which own
  * every later state change.
  */
-class ExpertResidency {
+class ExpertResidency final : public ExpertResidencyTables {
 public:
     ExpertResidency(const ExpertHostStore& store, const ExpertSlotPlan& plan,
                     std::span<const std::uint64_t> flex_addresses,
@@ -320,7 +321,7 @@ public:
     ExpertResidency& operator=(const ExpertResidency&) = delete;
     ExpertResidency(ExpertResidency&&)                 = delete;
     ExpertResidency& operator=(ExpertResidency&&)      = delete;
-    ~ExpertResidency();
+    ~ExpertResidency() override;
 
     [[nodiscard]] ops::MoeExpertCache cache();
     [[nodiscard]] Tensor expert_table();
@@ -389,14 +390,15 @@ public:
         return directory_ ? &*directory_ : nullptr;
     }
 
-    // Commits moved records (§17.3) on `stream`, a stream ordered after every round that read the
-    // old table entries: ops::moe_expert_residency_commit over `entries` (ExpertDirectory::commit
-    // results, distinct records, at most kMaxCommits), then a synchronous read of its error word.
-    // Updates the host mirror shadow and requests a refill (a released flex slot). Throws
-    // ExpertMoveError when the Op skipped an entry, and std::invalid_argument for an empty or
-    // oversized batch. Requires a directory.
-    static constexpr std::size_t kMaxCommits = 64;
-    void commit_moves(std::span<const ExpertCommitEntry> entries, cudaStream_t stream);
+    // Commits moved records (§17.3; ExpertResidencyTables) on `stream`:
+    // ops::moe_expert_residency_commit over their entries (moe_commit_entry), then a synchronous
+    // read of its error word. Updates the host mirror shadow and requests a refill (a released
+    // flex slot). Throws ExpertMoveError when the Op skipped an entry, and std::invalid_argument
+    // for an empty or oversized batch. Requires a directory.
+    void commit_moves(std::span<const ExpertCommit> moves, cudaStream_t stream) override;
+
+    // The cache's slot_index (ExpertResidencyTables).
+    [[nodiscard]] Tensor flex_slot_index() const override;
 
     // Mirror records resident in flex slots now; synchronizes the stream. Diagnostics only.
     [[nodiscard]] std::int32_t resident_mirrors(cudaStream_t stream);

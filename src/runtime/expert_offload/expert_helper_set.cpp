@@ -4,6 +4,7 @@
 #include "ninfer/ops/moe_expert_record.h"
 #include "runtime/expert_offload/expert_helper_device.h"
 #include "runtime/expert_offload/expert_model.h"
+#include "runtime/expert_offload/moe_residency_entries.h"
 #include "runtime/expert_offload/round_geometry.h"
 
 #include <algorithm>
@@ -19,6 +20,17 @@
 
 namespace ninfer::runtime::expert_offload {
 namespace {
+
+// Helper VRAM the MoE family's RAM pool registration takes for a host tail of `tail_bytes`: the
+// store packs records into chunks of at most kExpertHostChunkBytes, so it has at most one chunk
+// per started span of that size less the largest record, and the slack is one more chunk.
+std::size_t moe_pool_registration(const ExpertHelper& helper, std::size_t tail_bytes) {
+    constexpr std::size_t kSpan =
+        kExpertHostChunkBytes - static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes);
+    const std::size_t chunks = (tail_bytes + kSpan - 1) / kSpan + 1;
+    return helper.registration_bytes(tail_bytes + kMoeRamSlackBytes, chunks);
+}
+
 // The MoE helper placement covers every record of every layer, and its routing counts are the
 // same shape.
 std::vector<ops::MoeExpertCodec> codec_map(const ExpertOffloadModel& model) {
@@ -153,7 +165,7 @@ ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const ExpertOffloadModel& mode
                                    budget->reserve_bytes, primary_flex_slots);
             if (!adaptive) { return {.placement = std::move(candidate)}; }
             const std::size_t needed =
-                helper.registration_bytes(candidate.tail_bytes[0] + candidate.tail_bytes[1]);
+                moe_pool_registration(helper, candidate.tail_bytes[0] + candidate.tail_bytes[1]);
             if (needed <= registration) {
                 return {.placement = std::move(candidate), .registration_bytes = {registration, 0}};
             }
@@ -170,7 +182,7 @@ ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const ExpertOffloadModel& mode
         // register_ram_pool charges a shared device's registration once, to the hot instance.
         const bool charged =
             adaptive && (index == kHot || instances_ != ExpertHelperInstances::SharedDeviceTest);
-        const std::size_t registration = charged ? helpers_[index]->registration_bytes(0) : 0;
+        const std::size_t registration = charged ? moe_pool_registration(*helpers_[index], 0) : 0;
         const std::optional<ExpertBankBudget> budget = helpers_[index]->bank_budget(registration);
         if (!budget) {
             throw HipError("expert helper " + pcis_[index] +
@@ -259,13 +271,19 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model, const ExpertSlotPla
 
 void ExpertHelperSet::place(const ExpertOffloadModel& model,
                             std::span<const std::vector<bool>> banks,
+                            std::span<const std::size_t> registration_bytes,
                             std::span<std::byte> upload_source, std::size_t upload_fences) {
     if (moe_family(model)) {
         throw std::logic_error("the MoE family's banks are planned by the set (place with a "
                                "fixed primary plan)");
     }
-    if (placed_ || banks.size() != count_) {
-        throw std::logic_error("expert helper banks are placed once, one bank per helper");
+    if (placed_ || banks.size() != count_ || registration_bytes.size() != count_) {
+        throw std::logic_error("expert helper banks are placed once, with one bank and one "
+                               "registration reserve per helper");
+    }
+    if (residency_ != ExpertResidencyMode::Adaptive &&
+        std::ranges::any_of(registration_bytes, [](std::size_t bytes) { return bytes != 0; })) {
+        throw std::logic_error("only adaptive residency registers a RAM pool");
     }
     std::array<std::vector<bool>, kMaxExpertHelpers> owned;
     std::size_t total = 0;
@@ -283,7 +301,9 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
                                         std::to_string(i));
         }
     }
-    place_banks(model, owned, 0, {}, upload_source, upload_fences);
+    std::array<std::size_t, kMaxExpertHelpers> reserves{};
+    std::ranges::copy(registration_bytes, reserves.begin());
+    place_banks(model, owned, 0, reserves, upload_source, upload_fences);
     std::fprintf(stderr, "expert-helper banks records=%zu of %zu\n", total,
                  expert_record_count(model));
 }
@@ -335,7 +355,7 @@ void ExpertHelperSet::release_upload() noexcept {
 
 void ExpertHelperSet::register_ram_pool(std::span<const std::span<std::byte>> chunks,
                                         std::function<void()> retain_backing) {
-    if (residency_ != ExpertResidencyMode::Adaptive || !placement_ || retain_backing_ ||
+    if (residency_ != ExpertResidencyMode::Adaptive || !placed_ || retain_backing_ ||
         !retain_backing) {
         throw std::logic_error("the RAM pool is registered once, after placement, with adaptive "
                                "residency and a retention callback");

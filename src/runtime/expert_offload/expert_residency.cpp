@@ -1,4 +1,5 @@
 #include "runtime/expert_offload/expert_residency.h"
+#include "runtime/expert_offload/moe_residency_entries.h"
 
 #include "core/stream_delay.h"
 
@@ -377,7 +378,7 @@ void ExpertResidency::populate_tiers(ExpertHostStore& store, const ExpertSlotPla
     std::vector<std::uint32_t> local(local_bits_.bytes() / sizeof(std::uint32_t));
     std::vector<std::uint32_t> eligible(local.size());
     std::vector<std::uint32_t> mirror(local.size());
-    directory_.value().write_bitsets(local, eligible, mirror);
+    moe_write_bitsets(directory_.value(), local, eligible, mirror);
     if (!std::ranges::equal(local, tiers.local) ||
         !std::ranges::equal(eligible, tiers.admit_eligibility) ||
         !std::ranges::equal(mirror, tiers.mirror_domain)) {
@@ -392,6 +393,7 @@ void ExpertResidency::populate_tiers(ExpertHostStore& store, const ExpertSlotPla
 
 void ExpertResidency::build_directory(ExpertHostStore& store, const ExpertTiers& tiers) {
     ExpertDirectory::Pools pools;
+    for (auto& location : pools) { location.resize(kCodecs); }
     for (std::size_t tag = 0; tag < kCodecs; ++tag) {
         const auto fixed = static_cast<std::size_t>(plan_.slots[tag]);
         pools[static_cast<std::size_t>(ExpertLocation::Primary)][tag].resize(fixed);
@@ -429,17 +431,28 @@ void ExpertResidency::build_directory(ExpertHostStore& store, const ExpertTiers&
         ram.insert(ram.end(), tiers.ram_slack[tag].begin(), tiers.ram_slack[tag].end());
     }
     // The constructor rejects a record with no slot or with two.
-    directory_.emplace(std::span<const MoeExpertCodec>(store.codecs()), std::move(pools));
+    std::vector<ExpertRecordClass> classes;
+    classes.reserve(store.codecs().size());
+    for (const MoeExpertCodec codec : store.codecs()) {
+        classes.push_back(moe_record_class(codec));
+    }
+    directory_.emplace(classes, kMoeClassBytes, std::move(pools));
     commit_host_.emplace(kMaxCommits * sizeof(ExpertCommitEntry) + sizeof(std::int32_t));
     commit_device_ = DeviceBuffer(kMaxCommits * sizeof(ExpertCommitEntry) + 256);
 }
 
-void ExpertResidency::commit_moves(std::span<const ExpertCommitEntry> entries,
-                                   cudaStream_t stream) {
-    if (!directory_ || entries.empty() || entries.size() > kMaxCommits) {
+Tensor ExpertResidency::flex_slot_index() const {
+    return Tensor(slot_index_.data, DType::I32, {kRoutedExperts, layers_});
+}
+
+void ExpertResidency::commit_moves(std::span<const ExpertCommit> moves, cudaStream_t stream) {
+    if (!directory_ || moves.empty() || moves.size() > kMaxCommits) {
         throw std::invalid_argument("ExpertResidency: a commit needs a directory and 1 to 64 "
                                     "entries");
     }
+    std::array<ExpertCommitEntry, kMaxCommits> encoded{};
+    for (std::size_t i = 0; i < moves.size(); ++i) { encoded[i] = moe_commit_entry(moves[i]); }
+    const std::span<const ExpertCommitEntry> entries(encoded.data(), moves.size());
     auto* host                   = static_cast<std::byte*>(commit_host_.value().data());
     const std::size_t list_bytes = entries.size_bytes();
     std::memcpy(host, entries.data(), list_bytes);

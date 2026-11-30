@@ -382,6 +382,7 @@ add_library(ninfer_expert_offload STATIC
   runtime/expert_offload/expert_residency.cpp
   runtime/expert_offload/expert_route_profile.cpp
   runtime/expert_offload/expert_side_table.cpp
+  runtime/expert_offload/moe_residency_entries.cpp
   runtime/expert_offload/round_timing.cpp)
 ninfer_internal_includes(ninfer_expert_offload)
 target_link_libraries(ninfer_expert_offload PUBLIC ninfer_core ninfer_ops)

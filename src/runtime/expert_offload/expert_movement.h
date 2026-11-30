@@ -5,8 +5,9 @@
 // (H) and the pinned host pool (RAM) at settled boundaries, one primitive move at a time (reserve,
 // copy, complete, commit, fence, free), and drives the policy's epochs. The executor is host
 // logic over the directory; every copy, fence, table commit and snapshot it needs goes through
-// ExpertMovementDevice (ExpertMovementCudaHip in a Program). Helper Programs with adaptive
-// residency only; compiled with the HIP expert helper.
+// ExpertMovementDevice (ExpertMovementCudaHip in a Program). Programs with adaptive residency
+// only (Flash-Next with its helper; DeepSeek-V4.1-Flash with or without one); compiled with the HIP
+// expert helper.
 
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_movement_policy.h"
@@ -68,22 +69,24 @@ public:
     virtual void retire(Ticket ticket) = 0;
 
     // On `stream`, ordered after every round that read the old table entries: waits for the
-    // copies `after` (done RamToPrimary copies), applies the entries
-    // (ops::moe_expert_residency_commit; at most kMaxCommitEntries) and reads the Op's error
-    // word synchronously. Throws ExpertMoveError when the device refused an entry.
-    virtual void commit(std::span<const ExpertCommitEntry> entries, std::span<const Ticket> after,
+    // copies `after` (done RamToPrimary copies), then has the family's table owner apply the
+    // moves (ExpertResidencyTables::commit_moves; at most kMaxCommitEntries), synchronously
+    // checked. Throws ExpertMoveError when the device refused a move.
+    virtual void commit(std::span<const ExpertCommit> moves, std::span<const Ticket> after,
                         cudaStream_t stream) = 0;
-    // Queues before the next round the R9700 bank-table entry of `code`: bank address | codec for
-    // a record committed into H, 0 for one committed out of it. With `after` (a done RamToHelper
-    // copy) the round that reads the entry observes that copy's bytes.
-    virtual void write_bank_entry(std::int32_t code, std::uint64_t entry,
+    // Queues before the next round the R9700 bank-table entry of `code`: its bank slot's address
+    // for a record committed into H, 0 for one committed out of it (the helper encodes the entry
+    // for its family). With `after` (a done RamToHelper copy) the round that reads the entry
+    // observes that copy's bytes.
+    virtual void write_bank_entry(std::int32_t code, std::uint64_t bank_address,
                                   std::optional<Ticket> after) = 0;
-    // A ticket done once every stream that reads mapped host records (`stream`, the demand fill
-    // stream and the refill copy stream) has passed the work queued on it so far: the fence of a
-    // RAM slot freed by a commit queued before it.
+    // A ticket done once every stream that reads mapped host records (`stream`, and for the MoE
+    // family the demand fill stream and the refill copy stream) has passed the work queued on it
+    // so far: the fence of a RAM slot freed by a commit queued before it.
     [[nodiscard]] virtual Ticket fence_host_readers(cudaStream_t stream) = 0;
-    // Queues on `stream` the copy of the lifetime decode/verification route counts and of the
-    // cache's slot_index (both [L * 512], layer-major). Once the ticket is done, snapshot_counts
+    // Queues on `stream` the copy of the lifetime decode/verification route counts (one per
+    // record, record code order) and, where the family has a flex cache, of its slot_index (the
+    // same order; snapshot_slots is empty without one). Once the ticket is done, snapshot_counts
     // and snapshot_slots hold them until the next snapshot.
     [[nodiscard]] virtual Ticket snapshot(cudaStream_t stream)                  = 0;
     [[nodiscard]] virtual std::span<const std::int64_t> snapshot_counts() const = 0;
@@ -110,7 +113,8 @@ public:
     // directory is the Program's durable placement, with the RAM pool's slack slots; it outlives
     // every call, and the destructor does not touch it. device carries out the executor's device
     // work; the executor owns it and destroys it after its own state. checksums holds every
-    // record's startup checksum (expert_record_checksum), layer-major.
+    // record's startup checksum (expert_record_checksum), record code order; with
+    // ExpertMovementParams::verify_moves off it may be empty.
     struct Resources {
         ExpertDirectory* directory = nullptr;
         std::unique_ptr<ExpertMovementDevice> device;
@@ -119,8 +123,8 @@ public:
         bool record_epochs = false;
     };
 
-    // prior: the startup profile's counts (ExpertMovementPolicy). Throws std::invalid_argument for
-    // invalid parameters or resources.
+    // prior: the startup profile's counts, one per directory record (ExpertMovementPolicy). Throws
+    // std::invalid_argument for invalid parameters or resources.
     ExpertMovement(const ExpertMovementParams& params, std::span<const std::uint64_t> prior,
                    Resources resources);
     ~ExpertMovement();
@@ -141,14 +145,13 @@ public:
 
     // Queues an exchange as if the policy had planned it (scripted qualification). It starts at
     // a later service when its records are idle, still at the locations its kind names, and of
-    // one codec; otherwise it is dropped.
+    // one class; otherwise it is dropped.
     void request(const ExpertExchange& exchange);
 
     [[nodiscard]] const ExpertMovementStats& stats() const noexcept { return stats_; }
 
-    [[nodiscard]] std::uint64_t checksum(std::int32_t code) const {
-        return resources_.checksums.at(static_cast<std::size_t>(code));
-    }
+    // The record's startup checksum; std::logic_error without checksums.
+    [[nodiscard]] std::uint64_t checksum(std::int32_t code) const;
 
     [[nodiscard]] const ExpertMovementPolicy& policy() const noexcept { return policy_; }
 

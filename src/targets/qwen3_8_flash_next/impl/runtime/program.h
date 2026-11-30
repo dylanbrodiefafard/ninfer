@@ -58,7 +58,7 @@ struct ExpertRecords {
     const ExpertHostStore* shared = nullptr;
     std::array<DeviceBuffer, ops::kMoeCacheCodecTags> pinned_pools;
     std::vector<WarmFlexRecord> warm_flex;
-    // Adaptive residency only: the RAM pool's slack slots, kExpertRamSlackSlots of each codec in
+    // Adaptive residency only: the RAM pool's slack slots, kMoeRamSlackSlots of each codec in
     // one pinned, CUDA-mapped chunk (F3 slots first), and every record's startup checksum
     // (expert_record_checksum), layer-major.
     std::optional<HostPinnedArena> slack;
