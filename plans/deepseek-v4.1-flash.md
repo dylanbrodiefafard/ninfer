@@ -1526,15 +1526,35 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   B = 4 200/271/302/345/378/370, B = 8 264/351/383/439/469/441, B = 12 318/398/477/498/524/546
   (per-hop acceptance 0.87–0.92 at draft temperature 0.5). The 5090 K table (`dspark_policy.h`)
   still drives adaptive DSpark on the helper route; a helper table is S11's.
-- Open: served decode with the helper stalls intermittently and can fail a round with a 5090-side
-  layer deadline (`expert mailbox failure code=2`), at random layers, in 2026-11-29 runs on a
-  host under memory pressure (12 GB swap in use, a CPU job resident). The kernel log shows
-  `amdgpu_amdkfd_restore_userptr_worker` and `svm_range_restore_work` activity at the stall
-  times: the R9700's queues stop for KFD userptr restores of the mailbox registration while the
-  5090 keeps waiting. Program-level runs (P5, 1,500-token generation, P3) and the Engine real
-  test do not stall. The invalidation source is not yet identified (a `bpftrace` probe on
-  `amdgpu_amdkfd_evict_userptr` would name it); a 5 s layer deadline cannot ride out such a
-  restore.
+- Output contract: a model stop the caller disabled (`include_model_defaults` false) is an ordinary
+  generated token with no text; the output session previews and accepts it without ending the
+  turn. The DSpark Engine test with the helper had aborted with "output continued after EOS"
+  when one C = 4 greedy request, parting from its solo stream at token 3 (helper BF16 partials
+  under batching), drew EOS at token 7 in a multi-token verification round; helper-off the same
+  requests match their solo runs and draw no EOS. With the fix the DSpark Engine test passes
+  helper on and off, and `test_output_session` covers the round.
+- Served stalls: on a host under memory pressure (12 GB swap in use, a CPU job holding about
+  28 GB resident at about 740% CPU) served decode with the helper stalled at random layers and
+  could fail a round with a 5090-side layer deadline (`expert mailbox failure code=2`). The
+  kernel log showed `amdgpu_amdkfd_restore_userptr_worker` and `svm_range_restore_work` at the
+  stall times, and the helper record upload took 199 s instead of 11 s: KFD evicts and restores
+  the userptr registration of the mailbox under reclaim while the 5090 keeps waiting. On a
+  quiet host no run stalls, the kernel log stays empty, and no round fails:
+  served smoke (chat, tool, JSON with `maxLength` 120, streaming, Anthropic), the tables below,
+  and a 20-minute C8 soak (helper + adaptive DSpark, 28 waves, 94,920 tokens, 80.9–85.6 tok/s,
+  0 invalid). No structural mailbox change is made; a deadline of 5 s cannot ride out a KFD
+  restore under reclaim, so the helper route requires host-memory headroom.
+- Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
+  everywhere:
+
+  | Configuration | C1 | C4 | C8 | C12 |
+  |---|---|---|---|---|
+  | helper, `--spec none` | 43.4 / 45.0 | 69.5 / 71.6 | 94.7 / 94.2 | 108.1 / 105.5 |
+  | helper, adaptive DSpark (5090 K table) | 37.0 / 36.0 | 61.5 / 61.9 | 84.4 / 81.1 | 90.9 / 89.8 |
+  | 5090 alone, adaptive DSpark | 16.1 / 19.8 | 24.6 / 23.9 | 28.9 / 29.3 | 31.1 / 30.2 |
+
+  Adaptive DSpark on the helper route trails `--spec none` because the 5090 K table picks its
+  arms; the helper table is S11's.
 
 **S7d result** (2026-11-29, RTX 5090 alone, no speculation; the grammar suites,
 `ninfer_deepseek_v4_1_flash_mask_exchange_test`, the Engine real test,
