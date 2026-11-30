@@ -1,4 +1,5 @@
 #include "artifact_fixture.h"
+#include "ninfer/engine.h"
 #include "product/startup_options.h"
 #include "targets/startup_options.h"
 
@@ -7,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -180,27 +182,43 @@ int main() {
             }
             if (!malformed) { throw std::runtime_error("helper preflight accepted malformed PCI"); }
         }
-        // In a HIP build, preflight resolves two distinct helpers' roles from this host's sysfs
-        // before any device work: an address with no PCI device fails there, naming it.
+        // Two normalized, distinct addresses reach host topology validation in a HIP build.
+        // Use absent addresses so this preflight neither requires nor inspects a real card.
+        directory["identity"] = {{"model_id", "deepseek-v4.1-flash"},
+                                 {"weights_id", "gsq-rco-coder"}};
+        const auto deepseek   = write_fixture(directory, "startup_deepseek_base");
+        const std::vector<std::string> absent_helpers{"fffe:ff:1f.7", "fffe:ff:1f.6"};
+        const auto expect_pair_refusal = [](auto start) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-        {
-            bool topology_rejected = false;
-            try {
-                (void)resolve_speculative_startup(
-                    flash_next.path, SpeculativeSelection::ArtifactDefault, {},
-                    std::vector<std::string>{"0000:13:00.0", "fffe:ff:1f.7"},
-                    ninfer::ExpertHelperRoles::Ordered);
-            } catch (const std::invalid_argument&) {
-                throw;
-            } catch (const std::runtime_error& error) {
-                topology_rejected =
-                    std::string(error.what()).find("fffe:ff:1f.7") != std::string::npos;
-            }
-            if (!topology_rejected) {
-                throw std::runtime_error("helper preflight did not resolve the two helpers' roles");
-            }
-        }
+            const std::string_view expected = "fffe:ff:1f.7";
+#else
+            const std::string_view expected =
+                "requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON";
 #endif
+            try {
+                start();
+            } catch (const std::exception& error) {
+                if (std::string_view(error.what()).find(expected) != std::string_view::npos) {
+                    return;
+                }
+                throw;
+            }
+            throw std::runtime_error("two-helper preflight admitted absent PCI addresses");
+        };
+        for (const auto* path : {&flash_next.path, &deepseek.path}) {
+            expect_pair_refusal([&] {
+                (void)resolve_speculative_startup(*path, SpeculativeSelection::Explicit, {},
+                                                  absent_helpers);
+            });
+        }
+        // Direct Engine clients must reach the same DeepSeek refusal before DeviceContext or
+        // target binding, even without CLI/server preflight.
+        expect_pair_refusal([&] {
+            EngineOptions options;
+            options.artifact_path      = deepseek.path;
+            options.expert_helper_pcis = absent_helpers;
+            const Engine engine(std::move(options));
+        });
         // A duplicate, a third address, an unnormalized one, and a role rule, `auto` included,
         // with fewer than two helpers never pass.
         using Roles = std::optional<ninfer::ExpertHelperRoles>;

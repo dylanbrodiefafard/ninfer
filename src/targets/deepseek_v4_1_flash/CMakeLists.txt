@@ -52,7 +52,8 @@ if(BUILD_TESTING)
   add_executable(ninfer_deepseek_v4_1_flash_parity
     ${PROJECT_SOURCE_DIR}/tools/parity/deepseek_v4_1_flash/parity.cpp
     ${PROJECT_SOURCE_DIR}/tools/parity/npy.cpp)
-  target_link_libraries(ninfer_deepseek_v4_1_flash_parity PRIVATE ninfer_deepseek_v4_1_flash)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_parity
+    PRIVATE ninfer_deepseek_v4_1_flash ninfer_target_startup)
   target_include_directories(ninfer_deepseek_v4_1_flash_parity PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/parity)
   ninfer_internal_includes(ninfer_deepseek_v4_1_flash_parity)
@@ -60,12 +61,14 @@ if(BUILD_TESTING)
   # DSpark: greedy verify against decode, Program-level acceptance and the fixed-arm speed table.
   add_executable(ninfer_deepseek_v4_1_flash_dspark
     ${PROJECT_SOURCE_DIR}/tools/parity/deepseek_v4_1_flash/dspark.cpp)
-  target_link_libraries(ninfer_deepseek_v4_1_flash_dspark PRIVATE ninfer_deepseek_v4_1_flash)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_dspark
+    PRIVATE ninfer_deepseek_v4_1_flash ninfer_target_startup)
   ninfer_internal_includes(ninfer_deepseek_v4_1_flash_dspark)
 
   # P5 route invariants (batched, graph, verify) and Program decode speed.
   add_executable(ninfer_deepseek_v4_1_flash_p5
     ${PROJECT_SOURCE_DIR}/tools/parity/deepseek_v4_1_flash/p5.cpp)
-  target_link_libraries(ninfer_deepseek_v4_1_flash_p5 PRIVATE ninfer_deepseek_v4_1_flash)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_p5
+    PRIVATE ninfer_deepseek_v4_1_flash ninfer_target_startup)
   ninfer_internal_includes(ninfer_deepseek_v4_1_flash_p5)
 endif()

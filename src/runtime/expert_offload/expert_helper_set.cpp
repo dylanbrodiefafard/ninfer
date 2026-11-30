@@ -4,6 +4,7 @@
 #include "ninfer/ops/moe_expert_record.h"
 #include "runtime/expert_offload/expert_helper_device.h"
 #include "runtime/expert_offload/expert_model.h"
+#include "runtime/expert_offload/helper_round_coordination.h"
 #include "runtime/expert_offload/round_geometry.h"
 
 #include <algorithm>
@@ -387,33 +388,20 @@ void ExpertHelperSet::qualify_aliases(const HipSharedHostRegistration& registrat
 }
 
 void ExpertHelperSet::begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split) {
-    start_every([&](std::size_t index) {
+    const auto helpers = std::span(helpers_).first(count_);
+    helper_round::start_all(helpers, [&](std::size_t index) {
+        check_start_fault(index);
         static_cast<void>(helpers_[index]->start_round(rows, width, split));
     });
-    try {
-        if (take_fault(kHot, RoundFault::Launch)) {
-            throw injected_failure(kHot, RoundFault::Launch);
-        }
-        helpers_[kHot]->launch_round();
-    } catch (...) {
-        // Graph A has not been launched, so no 5090 work of the round waits on a helper.
-        cancel_and_drain();
-        throw;
-    }
+    helper_round::launch(helpers, kHot, helper_round::LaunchBoundary::BeforePrimary,
+                         [&] { launch_checked(kHot); });
 }
 
 void ExpertHelperSet::launch_cold_round() {
     if (count_ < kMaxExpertHelpers) { return; }
-    try {
-        if (take_fault(kCold, RoundFault::Launch)) {
-            throw injected_failure(kCold, RoundFault::Launch);
-        }
-        helpers_[kCold]->launch_round();
-    } catch (...) {
-        // Graph A already waits on the cold helper's responses: the abort ends those waits now.
-        helpers_[kCold]->abort_round(ExpertHostAbort::Runtime);
-        throw;
-    }
+    helper_round::launch(std::span(helpers_).first(count_), kCold,
+                         helper_round::LaunchBoundary::AfterPrimary,
+                         [&] { launch_checked(kCold); });
     // The Program's later HIP work on the hot helper expects its device current.
     hot().bind_device();
 }
@@ -423,44 +411,25 @@ void ExpertHelperSet::begin_prefill_round(std::span<const std::uint32_t> request
         throw std::invalid_argument("expert helper set: a prefill round needs one request count "
                                     "per helper");
     }
-    start_every([&](std::size_t index) {
+    helper_round::start_all(std::span(helpers_).first(count_), [&](std::size_t index) {
+        check_start_fault(index);
         static_cast<void>(helpers_[index]->begin_prefill_round(requests[index]));
     });
 }
 
 void ExpertHelperSet::finish_round() {
-    // Every helper's HIP streams first: a runtime fault there aborts every other helper's round
-    // before the shared CUDA stream is joined, so the 5090's waits on that helper end at once.
-    for (std::size_t index = 0; index < count_; ++index) {
+    helper_round::finish(std::span(helpers_).first(count_), [&](std::size_t index) noexcept {
         const bool joined  = helpers_[index]->join_helper_streams();
         const bool faulted = take_fault(index, RoundFault::Join);
-        // An injected fault ends the helper's round as the join's own abort of a runtime fault.
+        // Give the simulated join fault the same local abort as a runtime failure.
         if (faulted) { helpers_[index]->abort_round(ExpertHostAbort::Runtime); }
-        if (joined && !faulted) { continue; }
-        for (std::size_t other = 0; other < count_; ++other) {
-            if (other != index) { helpers_[other]->abort_round(ExpertHostAbort::OtherHelper); }
-        }
-    }
-    std::exception_ptr first;
-    for (std::size_t index = 0; index < count_; ++index) {
-        try {
-            helpers_[index]->finish_round();
-        } catch (...) {
-            if (!first) { first = std::current_exception(); }
-            stop_after(index);
-        }
-    }
-    if (first) { std::rethrow_exception(first); }
+        return joined && !faulted;
+    });
     if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
 }
 
 void ExpertHelperSet::cancel_and_drain() noexcept {
-    // Every round is cancelled before the first join, so the helpers drain together.
-    for (std::size_t index = 0; index < count_; ++index) { helpers_[index]->cancel_round(); }
-    for (std::size_t index = 0; index < count_; ++index) {
-        helpers_[index]->cancel_and_drain();
-        stop_after(index);
-    }
+    helper_round::cancel_and_drain(std::span(helpers_).first(count_));
 }
 
 void ExpertHelperSet::check_failure() const {
@@ -483,21 +452,15 @@ void ExpertHelperSet::inject_round_fault(ExpertHelperRole role, RoundFault fault
     faults_[role == ExpertHelperRole::Hot ? kHot : kCold] = fault;
 }
 
-template <class Start>
-void ExpertHelperSet::start_every(Start&& start) {
-    for (std::size_t index = 0; index < count_; ++index) {
-        try {
-            if (take_fault(index, RoundFault::Start)) {
-                throw injected_failure(index, RoundFault::Start);
-            }
-            start(index);
-        } catch (...) {
-            // The helpers started so far have no HIP work queued and the 5090 none for the round,
-            // so their cancelled rounds drain at once; the helper that threw has no round.
-            cancel_and_drain();
-            throw;
-        }
+void ExpertHelperSet::check_start_fault(std::size_t index) {
+    if (take_fault(index, RoundFault::Start)) { throw injected_failure(index, RoundFault::Start); }
+}
+
+void ExpertHelperSet::launch_checked(std::size_t index) {
+    if (take_fault(index, RoundFault::Launch)) {
+        throw injected_failure(index, RoundFault::Launch);
     }
+    helpers_[index]->launch_round();
 }
 
 bool ExpertHelperSet::take_fault(std::size_t index, RoundFault fault) noexcept {
@@ -512,17 +475,6 @@ HipError ExpertHelperSet::injected_failure(std::size_t index, RoundFault fault) 
                      : fault == RoundFault::Launch ? "launch"
                                                    : "join") +
                     " failure of the " + (index == kHot ? "hot" : "cold") + " helper");
-}
-
-void ExpertHelperSet::stop_after(std::size_t index) noexcept {
-    const bool poisoned = helpers_[index]->round_poisoned();
-    for (std::size_t later = index + 1; later < count_; ++later) {
-        if (poisoned) {
-            helpers_[later]->abort_round(ExpertHostAbort::OtherHelper);
-        } else {
-            helpers_[later]->cancel_round();
-        }
-    }
 }
 
 std::string ExpertHelperSet::describe() const { return description_; }

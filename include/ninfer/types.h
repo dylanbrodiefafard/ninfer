@@ -351,12 +351,12 @@ struct EngineOptions {
     std::filesystem::path expert_route_profile_path;
     // Flash-Next DFlash2 only. Numeric lane-round and request statistics, appended as JSONL.
     std::filesystem::path speculation_log_path;
-    // Flash-Next only: zero, one or two startup-selected gfx1201 expert-compute helpers, each a
-    // full normalized PCI domain:bus:device.function, all distinct. Empty leaves ordinary CUDA-only
-    // execution unchanged.
+    // Flash-Next and DeepSeek: up to two distinct full normalized PCI addresses for gfx1201
+    // expert-compute helpers. Two addresses enter startup validation, but two-helper execution
+    // is not available. Empty leaves ordinary CUDA-only execution unchanged.
     std::vector<std::string> expert_helper_pcis;
-    // Flash-Next with two expert helpers only: the role rule (ExpertHelperRoles); unset selects
-    // Auto. A value with fewer than two helpers is rejected.
+    // With two expert helper addresses only: the role rule (ExpertHelperRoles); unset selects
+    // Auto. A value with fewer than two addresses is rejected.
     std::optional<ExpertHelperRoles> expert_helper_roles;
     // Flash-Next with an expert helper only: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;

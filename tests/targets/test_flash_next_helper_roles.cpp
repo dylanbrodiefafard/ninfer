@@ -2,14 +2,16 @@
 // development host (R9700 #1 behind two chipset switches on the Gen4 x4 uplink). The production
 // layout bifurcates the 5090's CPU x16 slot into two Gen5 x8 root ports, the 5090 on one and
 // R9700 #2 on the other. No device runtime is used.
-#include "targets/expert_helper_roles.h"
+#include "targets/startup_options.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace ninfer::targets;
@@ -95,6 +97,16 @@ bool throws(Fn&& fn) {
     return false;
 }
 
+bool reject_deepseek(const fs::path& root, const std::vector<std::string>& addresses,
+                     std::optional<ExpertHelperRoles> role, std::string_view expected) {
+    try {
+        (void)validate_expert_helper_option(addresses, role, "deepseek-v4.1-flash", root);
+    } catch (const std::invalid_argument& error) {
+        return std::string_view(error.what()).find(expected) != std::string_view::npos;
+    }
+    return false;
+}
+
 class TempTree {
 public:
     TempTree() {
@@ -165,6 +177,32 @@ int main() {
                                                         ExpertHelperRoles::Ordered);
                   }),
                   "ordered accepted a chipset hot helper against a faster CPU path");
+            check(reject_deepseek(tree.path(), reversed, {},
+                                  "not GPU-qualified; expert-helper roles:"),
+                  "DeepSeek did not refuse a valid two-helper topology at the qualification gate");
+            check(reject_deepseek(tree.path(), reversed, ExpertHelperRoles::Ordered, "is slower"),
+                  "DeepSeek did not validate ordered roles before the qualification gate");
+            check(!validate_expert_helper_option({&chipset, 1}, {}, "deepseek-v4.1-flash",
+                                                 tree.path()),
+                  "DeepSeek one-helper startup unexpectedly resolved roles");
+            check(reject_deepseek(tree.path(), {chipset, chipset}, {}, "given twice"),
+                  "DeepSeek did not validate duplicates before topology discovery");
+            auto same_capacity         = cpu_chain("0000:00:01.4", "16", 0x30);
+            same_capacity[0].max_speed = kGen4;
+            same_capacity[1].max_speed = kGen4;
+            add_chain(tree.path(), same_capacity);
+            check(
+                reject_deepseek(tree.path(), {"0000:32:00.0", chipset}, {}, "at least Gen5 x8 hot"),
+                "DeepSeek accepted equal path capacity despite the wrong link class");
+            add_chain(tree.path(), cpu_chain("0000:00:01.5", "16", 0x40));
+            add_chain(tree.path(), cpu_chain("0000:00:01.6", "8", 0x50));
+            check(reject_deepseek(tree.path(), {"0000:42:00.0", "0000:52:00.0"}, {},
+                                  "not GPU-qualified"),
+                  "DeepSeek refused independent paths faster than the minimum classes");
+            add_chain(tree.path(), cpu_chain("0000:00:01.5", "16", 0x60));
+            check(reject_deepseek(tree.path(), {"0000:42:00.0", "0000:62:00.0"}, {},
+                                  "needs independent paths"),
+                  "DeepSeek accepted a shared uplink whose devices both meet link minima");
         }
         {
             // Both cards behind the chipset: equal paths that share the uplink, so the first
@@ -178,6 +216,8 @@ int main() {
                 const std::vector<std::string> order{"0000:23:00.0", chipset};
                 const auto roles = resolve_expert_helper_roles(tree.path(), order, rule);
                 check(roles.hot == 0 && roles.shared_uplink, "a tie is not the first address");
+                check(reject_deepseek(tree.path(), order, rule, "needs independent paths"),
+                      "DeepSeek accepted two chipset paths instead of the bifurcated layout");
             }
         }
         {

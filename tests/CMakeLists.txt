@@ -316,11 +316,12 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_output_session_test
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
-# The DeepSeek-V4.1-Flash expert placement plans (with and without the helper) on the compiled
-# route counts. Host only.
+# DeepSeek-V4.1-Flash placement on the compiled counts, optionally checked against the real
+# artifact's record descriptors (NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS). Host only.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test
   SOURCES targets/deepseek_v4_1_flash/test_expert_placement.cpp
-  LIBRARIES ninfer_deepseek_v4_1_flash)
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
+set_tests_properties(ninfer_deepseek_v4_1_flash_expert_placement_test PROPERTIES LABELS cpu)
 # The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
@@ -532,7 +533,7 @@ ninfer_add_test(ninfer_cli_options_test
 target_include_directories(ninfer_cli_options_test PRIVATE ${PROJECT_SOURCE_DIR}/apps)
 ninfer_add_test(ninfer_product_startup_test
   SOURCES test_product_startup.cpp
-  LIBRARIES ninfer_product_startup)
+  LIBRARIES ninfer_product_startup ninfer_engine)
 ninfer_add_test(ninfer_serve_system_prepend_real_test
   SOURCES test_serve_system_prepend_real.cpp
   LIBRARIES ninfer_serve ninfer_engine)
@@ -896,6 +897,13 @@ target_include_directories(ninfer_expert_mailbox_word_test PRIVATE ${PROJECT_SOU
 add_test(NAME ninfer_expert_mailbox_word_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
 set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
+
+# The helper set's host-side ordering, against mock mailboxes with no device runtimes.
+add_executable(ninfer_expert_helper_round_coordination_test test_expert_helper_round_coordination.cpp)
+target_include_directories(ninfer_expert_helper_round_coordination_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME ninfer_expert_helper_round_coordination_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_helper_round_coordination_test>)
+set_tests_properties(ninfer_expert_helper_round_coordination_test PROPERTIES LABELS cpu)
 
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   # Adaptive residency's executor against a simulated device: host code only, no GPU.

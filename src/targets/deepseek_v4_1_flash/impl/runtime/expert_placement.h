@@ -115,6 +115,51 @@ struct HelperPlacementTimes {
 model_helper_placement(const ExpertPlacementPlan& plan, std::span<const std::uint64_t> counts,
                        const HelperPlacementModel& model = {});
 
+// The three durable owners in the bifurcated layout. No pinned tail or mirrors.
+enum class PairExpertTier : std::uint8_t { Primary, Hot, Cold };
+
+struct PairExpertPlacement {
+    std::vector<PairExpertTier> tiers;    // [40, 192], layer-major
+    std::array<std::uint64_t, 3> bytes{}; // by PairExpertTier
+};
+
+struct PairExpertPlacementModel {
+    struct Helper {
+        double read_bytes_per_second;
+        double link_bytes_per_second;
+        double exchange_seconds; // fixed per decode layer, excluding its wire time
+    };
+
+    double primary_read_bytes_per_second = 1.2e12;
+    double primary_link_bytes_per_second = 26e9;    // CPU Gen5 x8, both mailboxes
+    double shared_expert_seconds         = 0.68e-3; // per decode round
+    Helper hot{0.45e12, 26e9, 30e-6};               // CPU Gen5 x8
+    Helper cold{0.45e12, 6.5e9, 30e-6};             // chipset Gen4 x4
+    std::array<HelperPlacementModel::Round, 4> rounds = HelperPlacementModel{}.rounds;
+    double prefill_columns_per_decode_round           = 2.0; // upper bound before decode cap
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Use the independently resolved, qualified PCIe paths, with provisional effective payload
+    // efficiency. The caller may replace these bounds with measured concurrent payload rates.
+    [[nodiscard]] static PairExpertPlacementModel
+    for_links(const PciLinkPath& primary, const ExpertHelperRoleAssignment& helpers);
+#endif
+};
+
+/**
+ * S10 two-helper placement with usable byte budgets in Primary, Hot, Cold order. Rank records
+ * by the one-helper distinct-hit score, then seed with a P prefix and maximal P suffix and the
+ * feasible global hot/cold cut minimizing the sum of per-layer critical paths. Prefill can
+ * cost at most 1% of the fastest band's decode time. Equal costs keep the longest P prefix,
+ * then the greatest hot-bank end. With P fixed, try adding cold suffixes per layer in marginal
+ * cost/byte order (ties: first layer, then shortest extension), and accept only a feasible
+ * split with lower combined cost and at least 6% lower modelled decode time than the band.
+ * Throws std::invalid_argument for an invalid model/count shape or no feasible ranked seed.
+ */
+[[nodiscard]] PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
+                                                      const std::array<std::uint64_t, 3>& budgets,
+                                                      const PairExpertPlacementModel& model = {});
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // The expert-offload runtime's view of the routed experts: the IQ family with every layer's codec
 // pair, and `counts` as the placement counts (borrowed).

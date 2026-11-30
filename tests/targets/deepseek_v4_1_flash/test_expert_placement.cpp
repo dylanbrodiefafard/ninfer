@@ -1,17 +1,22 @@
-// The DeepSeek-V4.1-Flash expert placement plans on the compiled route counts: every record in
-// exactly one tier, each tier's bytes within its budget and equal to its records' sum, the host
-// tail the coldest records by weighted hit probability, and the 5090 the hottest prefix of the
-// residents plus a coldest suffix. Host only.
+// Exact DeepSeek-V4.1-Flash expert placement on the compiled counts and real record inventory.
+// The optional artifact check reads its directory only, not any tensor payload.
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
 
+#include "artifact/reader.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <variant>
 #include <vector>
 
 namespace ds = ninfer::targets::deepseek_v4_1_flash;
@@ -49,11 +54,119 @@ void require(bool ok, const char* what) {
     if (!ok) { throw std::runtime_error(what); }
 }
 
-void check_helper_plan(std::uint64_t device_budget, std::uint64_t helper_budget) {
+using Inventory = std::array<std::uint64_t, ds::kLayers>;
+
+Inventory record_inventory() {
+    const char* path = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
+    Inventory result{};
+    for (std::size_t layer = 0; layer < result.size(); ++layer) {
+        result[layer] = bytes_of(layer * ds::kExperts);
+    }
+    if (path == nullptr || *path == '\0') { return result; }
+    const ninfer::artifact::Reader metadata(path);
+    require(metadata.identity() ==
+                ninfer::artifact::ArtifactIdentity{"deepseek-v4.1-flash", "gsq-rco-coder"},
+            "wrong placement-test artifact identity");
+    for (std::size_t layer = 0; layer < result.size(); ++layer) {
+        const std::string prefix     = "text/layers/" + std::to_string(layer) + "/routed_experts/";
+        std::uint64_t artifact_bytes = 0;
+        for (const auto* plane : {"gate_up", "down"}) {
+            const auto* desc =
+                std::get_if<ninfer::artifact::TensorDescriptor>(metadata.find(prefix + plane));
+            require(desc != nullptr && desc->shape.size() == 3 && desc->shape[0] == ds::kExperts &&
+                        desc->layout == ninfer::artifact::StorageLayout::IqLaneTilesV1 &&
+                        desc->bytes % ds::kExperts == 0,
+                    "missing or invalid IQ record plane descriptor");
+            artifact_bytes += desc->bytes / ds::kExperts;
+        }
+        require(artifact_bytes == result[layer],
+                "model record size differs from artifact directory");
+        result[layer] = artifact_bytes;
+    }
+    std::puts("  PASS metadata: 80 IQ descriptors, no tensor payload reads");
+    return result;
+}
+
+// FNV-1a over the ordered tier bytes. Hash the semantic map, not struct padding or float costs.
+template <class Tier>
+std::uint64_t tier_digest(std::span<const Tier> tiers) {
+    std::uint64_t digest = 0xcbf29ce484222325ULL;
+    for (Tier tier : tiers) {
+        digest = (digest ^ static_cast<std::uint8_t>(tier)) * 0x100000001b3ULL;
+    }
+    return digest;
+}
+
+void check_pair(const Inventory& inventory, const std::array<std::uint64_t, 3>& budgets,
+                const std::array<std::uint64_t, 3>& expected, std::uint64_t expected_digest,
+                const ds::PairExpertPlacementModel& model = {}) {
+    const auto plan = ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, model);
+    require(plan.tiers.size() == kRecords, "pair covers every record");
+    std::array<std::uint64_t, 3> bytes{};
+    for (std::size_t r = 0; r < kRecords; ++r) {
+        bytes.at(static_cast<std::size_t>(plan.tiers[r])) += inventory[r / ds::kExperts];
+    }
+    require(bytes == plan.bytes && bytes == expected && bytes[1] != 0 && bytes[2] != 0,
+            "pair bank byte totals, used capacity or rounded record selection differs");
+    for (std::size_t side = 0; side < bytes.size(); ++side) {
+        require(bytes[side] <= budgets[side], "pair exceeded a usable byte budget");
+    }
+    require(tier_digest(std::span(plan.tiers)) == expected_digest,
+            "pair tier map differs from the exact oracle");
+}
+
+void check_pairs(const Inventory& inventory) {
+    // Maps from the conformance oracle in tools/reference/deepseek_v4_1_flash: the nominal and
+    // slow cases keep the band, while tight budgets clear the suffix refinement's decode margin.
+    constexpr std::array<std::uint64_t, 3> nominal{16'800'000'000, 32'800'000'000, 32'800'000'000};
+    check_pair(inventory, nominal, {16'794'869'760, 16'445'583'360, 32'796'241'920},
+               0x66850e791d03330bULL);
+    check_pair(inventory, {9'500'000'000, 31'000'000'000, 26'000'000'000},
+               {9'495'889'920, 30'546'984'960, 25'993'820'160}, 0x6a5b68a1aabb5c9dULL);
+    ds::PairExpertPlacementModel slow;
+    slow.cold.link_bytes_per_second = 1e9;
+    check_pair(inventory, nominal, {16'795'791'360, 16'445'583'360, 32'795'320'320},
+               0x72dc7ac8b35a82f9ULL, slow);
+    // Aggregate budget equals the inventory, but packed records cannot fit these exact limits.
+    // Also reject sufficient total capacity with one explicitly requested bank empty.
+    for (const auto& budgets :
+         {std::array<std::uint64_t, 3>{9'500'000'000, 31'000'000'000, 25'536'695'040},
+          std::array<std::uint64_t, 3>{40'000'000'000, 40'000'000'000, 0}}) {
+        bool refused = false;
+        try {
+            (void)ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets);
+        } catch (const std::invalid_argument&) { refused = true; }
+        require(refused, "pair silently admitted a host tail or empty bank");
+    }
+}
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+void check_link_rates() {
+    using ninfer::targets::ExpertHelperRoleAssignment;
+    using ninfer::targets::PciLinkPath;
+    const PciLinkPath primary{{{"0000:01:00.0", 320, 16}, {"0000:00:01.1", 320, 8}}};
+    const ExpertHelperRoleAssignment roles{
+        .hot           = 1,
+        .paths         = {PciLinkPath{{{"0000:13:00.0", 320, 16}, {"0000:04:08.0", 160, 8}}},
+                          PciLinkPath{{{"0000:2c:00.0", 320, 16}, {"0000:00:01.3", 320, 16}}}},
+        .shared_uplink = false};
+    const auto model = ds::PairExpertPlacementModel::for_links(primary, roles);
+    require(model.primary_link_bytes_per_second == 26e9 &&
+                model.hot.link_bytes_per_second == 52e9 && model.cold.link_bytes_per_second == 13e9,
+            "pair wire model did not use the resolved role order and the path bottlenecks");
+}
+#endif
+
+void check_helper_plan(std::uint64_t device_budget, std::uint64_t helper_budget,
+                       std::uint64_t expected_digest = 0) {
     const ds::HelperPlacementModel model;
     const ds::ExpertPlacementPlan plan = ds::plan_helper_expert_placement(
         ds::kExpertRouteCounts, device_budget, helper_budget, model);
     require(plan.tiers.size() == kRecords, "plan covers every record");
+    if (expected_digest != 0) {
+        require(tier_digest(std::span(plan.tiers)) == expected_digest,
+                "one-helper tier bytes changed");
+    }
     std::uint64_t device = 0, helper = 0, host = 0, all = 0;
     for (std::size_t r = 0; r < kRecords; ++r) {
         all += bytes_of(r);
@@ -123,15 +236,20 @@ int main() {
                                  [](ds::ExpertTier t) { return t == ds::ExpertTier::Helper; }),
                 "bring-up plan has no helper records");
         // The S7b layout's 5090 budget with a full R9700 bank, a tight pair and no tail.
-        check_helper_plan(9'500'000'000ULL, 31'000'000'000ULL);
+        // Exact tier maps from the one-helper path, with and without a tail.
+        check_helper_plan(9'500'000'000ULL, 31'000'000'000ULL, 0x824642d704f31a95ULL);
         check_helper_plan(2'000'000'000ULL, 2'000'000'000ULL);
-        check_helper_plan(40'000'000'000ULL, 40'000'000'000ULL);
+        check_helper_plan(40'000'000'000ULL, 40'000'000'000ULL, 0x6a0c235d5a743ce9ULL);
         // Budgets that are not record multiples: the split must still fit both.
         check_helper_plan(9'500'000'001ULL, 5'000'003ULL);
         check_helper_plan(3'000'000'007ULL, 12'345'678'901ULL);
         // Zero budgets leave every record in the tail.
         require(ds::plan_helper_expert_placement(ds::kExpertRouteCounts, 0, 0).host_bytes > 0,
                 "an all-tail plan");
+        check_pairs(record_inventory());
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        check_link_rates();
+#endif
         std::printf("OK expert placement\n");
         return 0;
     } catch (const std::exception& e) {

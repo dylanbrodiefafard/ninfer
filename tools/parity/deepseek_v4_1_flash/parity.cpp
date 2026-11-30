@@ -11,6 +11,7 @@
 #include "ninfer/ops/sampling.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+#include "targets/startup_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -77,7 +78,7 @@ struct Options {
     double temperature             = 1.5;
     std::uint64_t seed             = 1;
     std::int32_t max_context       = 65536;
-    std::string helper_pci;
+    std::vector<std::string> helper_pcis;
     std::vector<fs::path> panels;
 };
 
@@ -139,7 +140,7 @@ Options parse(int argc, char** argv) {
             o.max_context = static_cast<std::int32_t>(integer_argument(a, next));
             ++i;
         } else if (a == "--expert-helper-pci") {
-            o.helper_pci = ninfer::normalize_helper_pci(take());
+            ninfer::append_helper_pci(o.helper_pcis, take());
         } else if (a == "--help" || a == "-h") {
             std::cout << kUsage;
             std::exit(0);
@@ -243,6 +244,8 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
 }
 
 int run(const Options& o) {
+    static_cast<void>(
+        ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
     fs::create_directories(o.out);
     ninfer::DeviceContext device(0);
     const auto load_start = std::chrono::steady_clock::now();
@@ -257,7 +260,7 @@ int run(const Options& o) {
         .max_context        = o.max_context,
         .prefill_chunk      = o.chunk,
         .head_columns       = all_logits ? std::min(o.chunk, 256) : 1,
-        .expert_helper_pci  = o.helper_pci,
+        .expert_helper_pci  = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front(),
     };
     ds::Program program(model, program_options, device);
     const double load_seconds        = seconds_since(load_start);
