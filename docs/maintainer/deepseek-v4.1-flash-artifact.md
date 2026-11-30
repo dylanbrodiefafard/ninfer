@@ -27,8 +27,8 @@ layers, the head and the Engram hash constants. Ingest is value-exact: every sto
 decodes to exactly the GGUF's value. Not stored: the 110.6 GB Engram table (the tier file of
 Section 7 carries it), the router's image-token bias `exp_probs_b_vl` and the vision projector
 (Vision is deferred), and the GGUF's Jinja chat template (the native `encoding.py` format is
-normative). The DSpark drafter is not part of this weights contract; its companion objects are
-defined when the drafter is converted.
+normative). The DSpark drafter is an optional companion: an artifact may append the 78 `dspark/`
+objects of Section 10 after these, under the same identity.
 
 ## 2. Fixed target facts
 
@@ -253,3 +253,70 @@ byte. `GGML_Q5_K` row views are contiguous byte ranges (`storage-layouts.md` Sec
 grouped `attention/output_a` is 8 consecutive `[1024, 4096]` matrices. At startup the Engram
 reader opens the tier file, parses its header, and requires `artifact_binding` to equal the
 artifact's content identity of the four Engram tensors before any row is read.
+
+## 10. DSpark drafter companion
+
+The drafter is the `mtp.0`..`mtp.2` namespace of `deepseek-ai/DeepSeek-V4.1-Flash-1017` (shards 44
+to 46 at revision `08c8657f`, sizes and SHA-256 checked by the converter), in the form decision D4
+of plans/deepseek-v4.1-flash.md Section 3.2 selected: 64 of the 128 routed experts per stage
+(`tools/convert/deepseek_v4_1_flash/dspark_kept_experts.json`), stored exactly in
+`MXFP4_E2M1`; every dense FP8 matrix (E4M3 with UE8M0 32x32 block scales, decoded exactly) requantized
+once to `W8G32_F16S` by the registered encoder (`tensor-formats.md` Section 7); BF16 norm vectors
+widened exactly to FP32; the router restricted to the kept rows. Not stored: the 64 other experts
+per stage and the vision-span router bias `ffn.gate.bias_vl` (drafts are text). The stages share
+the target's token embedding and head.
+
+The objects follow the base objects in this order (`s` = stage 0, 1, 2; W8 = `W8G32_F16S`
+`row-split-k128-v1`, MXFP4 = `MXFP4_E2M1` `iq-lane-tiles-v1`, others `contiguous-le-v1`):
+
+| Object | Shape | Format | Source (`mtp.<s>.`) |
+|---|---|---|---|
+| `dspark/main_proj` | [5120, 15360] | W8 | `mtp.0.main_proj` |
+| `dspark/main_norm` | [5120] | FP32 | `mtp.0.main_norm.weight` (BF16) |
+| `dspark/stages/s/attention_norm` | [5120] | FP32 | `attn_norm.weight` (BF16) |
+| `dspark/stages/s/hc_attention/{fn,scale,base}` | [24, 20480], [3], [24] | FP32 | `hc_attn_{fn,scale,base}` |
+| `dspark/stages/s/hc_ffn/{fn,scale,base}` | [24, 20480], [3], [24] | FP32 | `hc_ffn_{fn,scale,base}` |
+| `dspark/stages/s/attention/q_a` | [1280, 5120] | W8 | `attn.wq_a` |
+| `dspark/stages/s/attention/q_a_norm` | [1280] | FP32 | `attn.q_norm.weight` (BF16) |
+| `dspark/stages/s/attention/q_b` | [32768, 1280] | W8 | `attn.wq_b` |
+| `dspark/stages/s/attention/kv` | [512, 5120] | W8 | `attn.wkv` |
+| `dspark/stages/s/attention/kv_norm` | [512] | FP32 | `attn.kv_norm.weight` (BF16) |
+| `dspark/stages/s/attention/sinks` | [64] | FP32 | `attn.attn_sink` |
+| `dspark/stages/s/attention/output_a` | [8192, 4096] | W8 | `attn.wo_a` (8 groups of [1024, 4096]) |
+| `dspark/stages/s/attention/output_b` | [5120, 8192] | W8 | `attn.wo_b` |
+| `dspark/stages/s/ffn_norm` | [5120] | FP32 | `ffn_norm.weight` (BF16) |
+| `dspark/stages/s/router/gate` | [64, 5120] | BF16 | kept rows of `ffn.gate.weight` |
+| `dspark/stages/s/router/bias` | [64] | FP32 | kept entries of `ffn.gate.bias` |
+| `dspark/stages/s/shared_expert/{gate,up,down}` | [2304, 5120], [2304, 5120], [5120, 2304] | W8 | `ffn.shared_experts.{w1,w3,w2}` |
+| `dspark/stages/s/routed_experts/gate_up` | [64, 4608, 5120] | MXFP4 | kept `ffn.experts.<e>.{w1,w3}`, rows interleaved as `storage-layouts.md` Section 8.5 |
+| `dspark/stages/s/routed_experts/down` | [64, 5120, 2304] | MXFP4 | kept `ffn.experts.<e>.w2` |
+| `dspark/stages/s/routed_experts/kept_experts` | [64] | I32 | the checkpoint expert id of each local expert, ascending |
+| `dspark/norm` | [5120] | FP32 | `mtp.2.norm.weight` (BF16) |
+| `dspark/markov_embed` | [129280, 256] | BF16 | `mtp.2.markov_head.embed.weight` |
+| `dspark/markov_head` | [129280, 256] | BF16 | `mtp.2.markov_head.head.weight` |
+| `dspark/confidence` | [5376] | FP32 | `mtp.2.confidence_head.proj.weight` (BF16 [1, 5376]) |
+
+Local expert `j` of a stage is checkpoint expert `kept_experts[j]`; the router scores and selects
+among the 64 local experts only. The routed-expert record of a local expert is Section 3's
+gate_up plane followed by its down plane (18,800,640 bytes).
+
+```text
+python3 -m tools.convert.deepseek_v4_1_flash.append_dspark \
+  --base-artifact BASE.ninfer --dspark-dir DIR --out OUT.ninfer
+python3 -m tools.reference.deepseek_v4_1_flash.verify_dspark \
+  --dspark-dir DIR --base-artifact BASE.ninfer --artifact OUT.ninfer
+```
+
+The converter checks the checkpoint closed (every tensor consumed or one of the excluded ones) and
+the configuration against the compiled values, copies the base objects unchanged and writes
+create-only. `verify_dspark` is independent of it: a raw safetensors parser and bit-level FP8 and
+E2M1 decoders on the checkpoint side, `ninfer_decode.py` on the artifact side. It requires the
+MXFP4 values and scale words, copied and widened words and kept rows to be exact, the W8 codes and
+scale words to equal the registered encoder law evaluated from the exact FP8 values, and the base
+objects to be byte-identical to the base artifact.
+
+Recorded result (2026-11-29): the companion artifact
+`deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer` is 76,478,166,016 bytes (4,356,041,984 bytes
+over the base). `verify_dspark` (6 workers, 83 s) found no difference in 6,794,772,480 MXFP4
+values, 564,658,176 W8 codes, 67,174,400 BF16 and 3,001,378 FP32 words, 192 I32 ids and the
+72,121,935,392 base payload bytes.
