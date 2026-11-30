@@ -689,6 +689,7 @@ add_test(NAME ninfer_iq_clamped_experts_real_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --real)
 set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
   LABELS "kernel;slow" SKIP_RETURN_CODE 77)
+ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu)
 ninfer_add_op_test(ninfer_iq_expert_partition_test
   SOURCES ops/test_iq_expert_partition.cpp
   LIBRARIES ninfer_ops)
