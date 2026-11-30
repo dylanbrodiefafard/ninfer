@@ -1644,7 +1644,36 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
 | K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
-| K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | batched multi-request prefill in the DeepSeek Program, if the Engine's prefill admission allows it |
+| K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | bounded cold-prompt packing; the one-helper throughput proxy is below the gate (see below) |
+
+**K13 / S11c, 2026-11-30.** The shared executor admits a single prefill owner and runs its first
+step synchronously. Flash-Next uses the same admission path: its expert prefill batches columns of
+one request, not multiple prompts. Spare-lane interruption does not combine forwards. DeepSeek
+also needs per-lane SWA staging and commit endpoints and per-lane DSpark feature tails to pack a
+forward without mixing request state.
+
+Baseline Program prefill on four matched code-panel pairs, RTX 5090 with and without an R9700,
+GSQ-RCO base artifact without DSpark, 4,096-column sub-chunks, 8,192-token context, no logit
+readback. Throughput pools tokens and elapsed prefill time across the four panels per length;
+6,000 tokens take two sub-chunks. The ratio is a packing proxy, not a served TTFT measurement.
+
+| Baseline placement | Host expert tail | 748-token prompt (tok/s) | 6,000-token prompt (tok/s) | Long/short |
+|---|---:|---:|---:|---:|
+| RTX 5090 | 41.0 GB | 648 | 1,341 | 2.07× |
+| RTX 5090 + R9700 | 8.31 GB | 2,331 | 2,551 | 1.09× |
+
+The one-helper result misses the 1.5× gate. No served C4/C8/C12 A/B was run. The probe does not
+separate expert reads from per-token work. For the planned tail-free two-helper layout, one 66 GB
+expert sweep at about 2 TB/s effective aggregate bandwidth costs about 33 ms. Amortizing this
+fixed cost across five 748-token prompts with about 0.10–0.12 ms/token of proportional work
+(§4.3) gives about 1.3×. This is an illustrative expert-read model, not a measured speedup or a
+bound on the total gain.
+
+The packed candidate passed the HIP-enabled `-Werror` build, five focused CPU tests and
+primary-only packed P5 with the DSpark companion. B2/B4/B12 matched all 162 wide-route logit rows
+bit-for-bit and matched all fixed K3 comparisons, including the zero-frontier lane. The explicit
+short/wide crossover passed the existing route floor (35/36 top-1 agreement, max KL 0.0585).
+Helper-on packed P5, the real Engine check and sparse-MQA GPU correctness checks remain pending.
 
 ## 9. Risks, open questions and user decisions
 
