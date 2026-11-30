@@ -116,6 +116,7 @@ NumericFormat parse_format(std::string_view name) {
     if (name == "GGML_IQ2_XXS") { return NumericFormat::GGML_IQ2_XXS; }
     if (name == "GGML_IQ2_XS") { return NumericFormat::GGML_IQ2_XS; }
     if (name == "GGML_Q5_K") { return NumericFormat::GGML_Q5_K; }
+    if (name == "MXFP4_E2M1") { return NumericFormat::MXFP4_E2M1; }
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
 

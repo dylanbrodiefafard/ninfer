@@ -330,6 +330,11 @@ set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4
   ninfer_deepseek_v4_1_flash_output_session_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
 set_property(TEST ninfer_deepseek_v4_1_flash_grammar_test APPEND PROPERTY LABELS slow)
+# The decode-round mask exchange on the GPU (no artifact): eager and graph rounds, row errors and
+# overlap with a stand-in forward.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_mask_exchange_test
+  SOURCES targets/deepseek_v4_1_flash/test_mask_exchange.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash)
 ninfer_add_test(ninfer_qwen3_6_tool_mask_exchange_test
   SOURCES targets/qwen3_6/test_tool_mask_exchange.cpp
   NEEDS_SOURCE_DIR

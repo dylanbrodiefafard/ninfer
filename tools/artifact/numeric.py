@@ -67,8 +67,24 @@ class GgmlBlockFormat:
     block_elems: int
 
 
+@dataclass(frozen=True, slots=True)
+class MicroscalingFormat:
+    """An OCP microscaling block format (``tensor-formats.md`` Section 3.7): one UE8M0 scale per
+    ``group_size`` K-consecutive weights, each weight a ``code_bits``-bit element code."""
+
+    name: str
+    code_bits: int
+    group_size: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | ExpertCodeFormat | GgmlBlockFormat
+    DirectFormat
+    | QuantFormat
+    | Nvfp4Format
+    | Fp8RowFormat
+    | ExpertCodeFormat
+    | GgmlBlockFormat
+    | MicroscalingFormat
 )
 
 
@@ -88,6 +104,7 @@ GGML_IQ1_M = GgmlBlockFormat("GGML_IQ1_M", 56, 256)
 GGML_IQ2_XXS = GgmlBlockFormat("GGML_IQ2_XXS", 66, 256)
 GGML_IQ2_XS = GgmlBlockFormat("GGML_IQ2_XS", 74, 256)
 GGML_Q5_K = GgmlBlockFormat("GGML_Q5_K", 176, 256)
+MXFP4_E2M1 = MicroscalingFormat("MXFP4_E2M1", 4, 32)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, I32)})
@@ -100,6 +117,7 @@ EXPERT_CODE_FORMATS = MappingProxyType({item.name: item for item in (F3G32_E4M3F
 GGML_BLOCK_FORMATS = MappingProxyType(
     {item.name: item for item in (GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_Q5_K)}
 )
+MICROSCALING_FORMATS = MappingProxyType({MXFP4_E2M1.name: MXFP4_E2M1})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -108,6 +126,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **FP8_ROW_FORMATS,
         **EXPERT_CODE_FORMATS,
         **GGML_BLOCK_FORMATS,
+        **MICROSCALING_FORMATS,
     }
 )
 
@@ -195,6 +214,8 @@ __all__ = [
     "GGML_IQ2_XXS",
     "GGML_Q5_K",
     "I32",
+    "MICROSCALING_FORMATS",
+    "MXFP4_E2M1",
     "NUMERIC_FORMATS",
     "NVFP4",
     "NVFP4_FORMATS",
@@ -207,6 +228,7 @@ __all__ = [
     "ExpertCodeFormat",
     "Fp8RowFormat",
     "GgmlBlockFormat",
+    "MicroscalingFormat",
     "NumericFormat",
     "Nvfp4Format",
     "QuantFormat",

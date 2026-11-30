@@ -1,12 +1,15 @@
 // The DeepSeek-V4.1-Flash output session the Engine drives: reasoning and content publication,
-// stop tokens and stop strings, model-stop and close eligibility, and the reasoning-token budget
-// that forces the close. Binds the vocabulary of the artifact named by
+// stop tokens and stop strings, model-stop and close eligibility, the reasoning-token budget
+// that forces the close, and constrained output (response formats rendered into the prompt,
+// grammar masks, schema-checked DSML calls). Binds the vocabulary of the artifact named by
 // NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and skips without it.
 
 #include "vocabulary.h"
 
 #include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
@@ -63,6 +66,250 @@ Tokens concat(std::initializer_list<Tokens> parts) {
     return out;
 }
 
+bool admits(std::span<const std::uint32_t> words, ninfer::TokenId token) {
+    const auto at = static_cast<std::size_t>(token);
+    return (words[at / 32] >> (at % 32) & 1U) != 0;
+}
+
+// The root eligibility of the session's next token.
+std::vector<std::uint32_t> root_mask(const ds::OutputSession& session) {
+    std::vector<std::uint32_t> words((ds::kFrontendTokenDomain + 31) / 32);
+    const std::array<ninfer::TokenId, 1> root{0};
+    const std::array<std::int32_t, 1> parent{-1};
+    session.fill_token_masks(root, parent, words);
+    return words;
+}
+
+// Previews one token per round after checking that the session's mask admits it.
+Published run_masked(ds::OutputSession& session, const Tokens& tokens) {
+    Published out;
+    for (const ninfer::TokenId token : tokens) {
+        check(admits(root_mask(session), token),
+              "the grammar mask admits generated token " + std::to_string(token));
+        const Published step = run(session, Tokens{token});
+        out.reasoning += step.reasoning;
+        out.content += step.content;
+        out.tokens += step.tokens;
+        if (step.finish != ninfer::FinishReason::None) {
+            out.finish = step.finish;
+            break;
+        }
+    }
+    return out;
+}
+
+ninfer::PromptInput user_prompt(std::string text, bool thinking) {
+    ninfer::PromptInput input;
+    input.messages.push_back(
+        ninfer::ChatMessage{.role  = ninfer::ChatRole::User,
+                            .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text,
+                                                          .text = std::move(text)}},
+                            .reasoning_content = {},
+                            .tool_calls        = {},
+                            .tool_call_id      = {}});
+    input.options.enable_thinking = thinking;
+    return input;
+}
+
+std::string decode(const fi::Tokenizer& tokenizer, std::span<const ninfer::TokenId> ids) {
+    std::string text;
+    for (const ninfer::TokenId id : ids) { text += tokenizer.token_bytes(id); }
+    return text;
+}
+
+// Constrained output through Frontend::prepare: response formats, the grammar's reasoning and
+// document, DSML calls decoded against their schemas, and the requests the frontend rejects.
+void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    const std::string schema =
+        R"({"type":"object","properties":{"zeta":{"type":"string","maxLength":8},"alpha":{"type":["integer","null"]}},"required":["zeta","alpha"],"additionalProperties":false})";
+    {
+        ninfer::PromptInput input = user_prompt("Fill it.", true);
+        input.options.output_constraint =
+            ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonSchema, schema};
+        const ds::PreparedPrompt prompt = frontend.prepare(std::move(input));
+        const std::string text          = decode(tokenizer, prompt.token_ids());
+        // encoding.py renders json.dumps of the schema; the client's member order is kept.
+        check(text.find("## Response Format:\n\nYou MUST strictly adhere to the following schema "
+                        "to reply:\n{\"type\": \"object\", \"properties\": {\"zeta\": "
+                        "{\"type\": \"string\", \"maxLength\": 8}, \"alpha\"") != std::string::npos,
+              "the schema renders as the response format in its member order");
+        auto session = frontend.make_output_session(prompt, {}, {});
+        check(session.has_token_grammar() && session.has_token_masks() && session.in_reasoning(),
+              "a constrained thinking turn starts in grammar-masked reasoning");
+        // Text that spells the close with ordinary tokens stays reasoning.
+        const std::string thought = "Check </think> spelled out.";
+        const std::array<fi::ByteSpan, 1> spans{fi::ByteSpan{0, thought.size()}};
+        const Tokens reasoning_ids               = tokenizer.encode(thought, spans);
+        const Published thinking                 = run_masked(session, reasoning_ids);
+        const std::vector<std::uint32_t> in_text = root_mask(session);
+        check(session.in_reasoning() && thinking.reasoning == thought &&
+                  admits(in_text, fi::kThinkCloseToken) &&
+                  admits(in_text, tokenizer.encode_trusted("{")[0]) &&
+                  !admits(in_text, fi::kEosToken),
+              "ordinary-token </think> stays reasoning in the parser and the grammar");
+        const Published answer = run_masked(
+            session, concat({Tokens{fi::kThinkCloseToken},
+                             tokenizer.encode_trusted("{\"zeta\": \"ok\", \"alpha\": null}"),
+                             Tokens{fi::kEosToken}}));
+        check(answer.finish == ninfer::FinishReason::StopToken &&
+                  answer.content == "{\"zeta\": \"ok\", \"alpha\": null}",
+              "the document publishes as content directly after the close: '" + answer.content +
+                  "'");
+    }
+    {
+        // The JSON object constraint renders {"type": "object"}; a grammar renders nothing.
+        ninfer::PromptInput object = user_prompt("Fill it.", false);
+        object.options.output_constraint =
+            ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonObject, {}};
+        const std::string object_text =
+            decode(tokenizer, frontend.prepare(std::move(object)).token_ids());
+        check(object_text.find("to reply:\n{\"type\": \"object\"}") != std::string::npos,
+              "a JSON-object constraint renders its schema");
+        ninfer::PromptInput ebnf       = user_prompt("Fill it.", false);
+        ebnf.options.output_constraint = ninfer::OutputConstraint{
+            ninfer::OutputConstraintKind::Grammar, R"(root ::= "yes" | "no")"};
+        const ds::PreparedPrompt prompt = frontend.prepare(std::move(ebnf));
+        check(decode(tokenizer, prompt.token_ids()).find("Response Format") == std::string::npos,
+              "an EBNF grammar renders no response format");
+        auto session                           = frontend.make_output_session(prompt, {}, {});
+        const std::vector<std::uint32_t> first = root_mask(session);
+        check(!admits(first, fi::kThinkCloseToken) && !admits(first, fi::kEosToken) &&
+                  admits(first, tokenizer.encode_trusted("yes")[0]),
+              "a chat-mode grammar constrains the first token");
+        const Published out =
+            run_masked(session, concat({tokenizer.encode_trusted("no"), Tokens{fi::kEosToken}}));
+        check(out.content == "no" && out.finish == ninfer::FinishReason::StopToken,
+              "the grammar's sentence publishes and ends at EOS");
+        bool raw_rejected = false;
+        try {
+            static_cast<void>(frontend.make_output_session(prompt, {}, {.raw = true}));
+        } catch (const std::invalid_argument&) { raw_rejected = true; }
+        check(raw_rejected, "constrained output cannot be published raw");
+    }
+    {
+        ninfer::OutputOptions output;
+        output.thinking_token_budget = 2;
+        ninfer::PromptInput input    = user_prompt("Fill it.", true);
+        input.options.output_constraint =
+            ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonSchema, schema};
+        auto session = frontend.make_output_session(frontend.prepare(std::move(input)), {}, output);
+        static_cast<void>(run_masked(session, tokenizer.encode_trusted("Two words")));
+        const std::vector<std::uint32_t> forced = root_mask(session);
+        std::uint32_t set                       = 0;
+        for (const std::uint32_t word : forced) { set += std::popcount(word); }
+        check(set == 1 && admits(forced, fi::kThinkCloseToken),
+              "at the budget the grammar session admits only the close");
+        const Published answer = run_masked(
+            session, concat({Tokens{fi::kThinkCloseToken},
+                             tokenizer.encode_trusted("{\"zeta\": \"abcdefgh\", \"alpha\": 7}"),
+                             Tokens{fi::kEosToken}}));
+        check(answer.finish == ninfer::FinishReason::StopToken &&
+                  session.reasoning_limit_stats().forced_closes == 1,
+              "the forced close continues into the constrained document");
+    }
+    const std::string read_file =
+        R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}})";
+    {
+        ninfer::PromptInput input = user_prompt("Read main.cpp.", false);
+        input.options.tool_jsons  = {read_file};
+        auto session = frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
+        check(session.has_token_grammar(), "declared tools constrain the output");
+        const std::string call =
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n"
+            "<｜DSML｜ parameter name=\"limit\" string=\"false\">40</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.cpp</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        Published out = run_masked(session, tokenizer.encode_trusted("Reading." + call));
+        const std::vector<std::uint32_t> after = root_mask(session);
+        check(admits(after, fi::kEosToken) &&
+                  std::count_if(after.begin(), after.end(),
+                                [](std::uint32_t w) { return w != 0; }) == 1,
+              "only EOS follows the block");
+        const Published end = run_masked(session, Tokens{fi::kEosToken});
+        out.content += end.content;
+        const auto calls = session.tool_calls();
+        check(out.content == "Reading." && end.finish == ninfer::FinishReason::StopToken &&
+                  calls.size() == 1 && calls[0].name == "read_file" &&
+                  calls[0].arguments_json == R"({"limit": 40, "path": "src/main.cpp"})",
+              "a DSML call decodes against its schema: '" +
+                  (calls.empty() ? std::string("none") : calls[0].arguments_json) + "'");
+        check(!session.has_token_masks(), "a finished session has no mask");
+    }
+    {
+        // A $defs schema used both as a parameter and inside JSON, in both generation orders,
+        // and a recursive one: the parameter form carries the flag, the nested form does not.
+        const std::string tools[] = {
+            R"({"type":"function","function":{"name":"plot","parameters":{"type":"object","properties":{"route":{"type":"array","items":{"$ref":"#/$defs/P"}},"start":{"$ref":"#/$defs/P"}},"required":["route","start"],"additionalProperties":false,"$defs":{"P":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}}}}})",
+            R"({"type":"function","function":{"name":"plot","parameters":{"type":"object","properties":{"start":{"$ref":"#/$defs/P"},"route":{"type":"array","items":{"$ref":"#/$defs/P"}}},"required":["route","start"],"additionalProperties":false,"$defs":{"P":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}}}}})"};
+        for (const std::string& declaration : tools) {
+            ninfer::PromptInput input = user_prompt("Plot it.", false);
+            input.options.tool_jsons  = {declaration};
+            auto session = frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
+            const Published out = run_masked(
+                session, concat({tokenizer.encode_trusted(
+                                     "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"plot\">\n"
+                                     "<｜DSML｜ parameter name=\"start\" string=\"false\">{\"x\": "
+                                     "1}</｜DSML｜ parameter>\n"
+                                     "<｜DSML｜ parameter name=\"route\" string=\"false\">[{\"x\": "
+                                     "2}]</｜DSML｜ parameter>\n"
+                                     "</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+                                 Tokens{fi::kEosToken}}));
+            const auto calls = session.tool_calls();
+            check(out.finish == ninfer::FinishReason::StopToken && calls.size() == 1 &&
+                      calls[0].arguments_json == R"({"start": {"x": 1}, "route": [{"x": 2}]})",
+                  "a shared $defs schema decodes as a parameter and inside JSON");
+        }
+        ninfer::PromptInput input = user_prompt("Tree.", false);
+        input.options.tool_jsons  = {
+            R"({"type":"function","function":{"name":"tree","parameters":{"type":"object","properties":{"root":{"$ref":"#/$defs/N"}},"required":["root"],"additionalProperties":false,"$defs":{"N":{"type":"object","properties":{"kids":{"type":"array","items":{"$ref":"#/$defs/N"}}},"required":["kids"],"additionalProperties":false}}}}})"};
+        auto session = frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
+        static_cast<void>(run_masked(
+            session, concat({tokenizer.encode_trusted(
+                                 "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"tree\">\n"
+                                 "<｜DSML｜ parameter name=\"root\" string=\"false\">{\"kids\": "
+                                 "[{\"kids\": []}]}</｜DSML｜ parameter>\n"
+                                 "</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+                             Tokens{fi::kEosToken}})));
+        check(session.tool_calls().size() == 1, "a recursive $defs schema decodes as a call");
+    }
+    {
+        // The string flag of an integer parameter is outside the grammar.
+        ninfer::PromptInput input = user_prompt("Read main.cpp.", false);
+        input.options.tool_jsons  = {read_file};
+        auto session = frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
+        const Tokens prefix =
+            tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n"
+                                     "<｜DSML｜ parameter name=\"limit\" string=\"");
+        static_cast<void>(run_masked(session, prefix));
+        check(!admits(root_mask(session), tokenizer.encode_trusted("true")[0]),
+              "an integer parameter cannot take the raw string flag");
+    }
+    {
+        ninfer::PromptInput input = user_prompt("Both.", false);
+        input.options.tool_jsons  = {read_file};
+        input.options.output_constraint =
+            ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonObject, {}};
+        bool rejected = false;
+        try {
+            static_cast<void>(frontend.prepare(std::move(input)));
+        } catch (const ninfer::RequestError& error) {
+            rejected = error.kind() == ninfer::RequestErrorKind::InvalidOutputConstraint;
+        }
+        check(rejected, "tools with an output constraint are rejected");
+        ninfer::PromptInput bad = user_prompt("Bad.", false);
+        bad.options.output_constraint =
+            ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonSchema,
+                                     R"({"type":"object","patternProperties":{"a":{}}})"};
+        bool unsupported = false;
+        try {
+            static_cast<void>(frontend.prepare(std::move(bad)));
+        } catch (const ninfer::RequestError& error) {
+            unsupported = error.kind() == ninfer::RequestErrorKind::InvalidOutputConstraint;
+        }
+        check(unsupported, "an unsupported schema is a request error");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -117,7 +364,9 @@ int main() {
                   session.reasoning_limit_forced_close_token() == fi::kThinkCloseToken,
               "the budget forces the close after two reasoning tokens");
         std::vector<std::uint32_t> words((ds::kFrontendTokenDomain + 31) / 32);
-        session.fill_token_masks(words);
+        const std::array<ninfer::TokenId, 1> root{0};
+        const std::array<std::int32_t, 1> parent{-1};
+        session.fill_token_masks(root, parent, words);
         std::uint32_t set = 0;
         for (const std::uint32_t word : words) { set += std::popcount(word); }
         const auto at = static_cast<std::size_t>(fi::kThinkCloseToken);
@@ -135,6 +384,7 @@ int main() {
                   !session.has_token_masks() && !session.in_reasoning(),
               "the forced close ends reasoning and is counted");
     }
+    constrained_output(frontend, *tokenizer);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }

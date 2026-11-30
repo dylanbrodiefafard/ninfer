@@ -1,10 +1,11 @@
-# The DeepSeek-V4.1-Flash frontend: tokenizer, chat encoding, reasoning effort and output
-# semantics. CPU only. The Engine's prompt and output-session vocabulary over it (export/,
+# The DeepSeek-V4.1-Flash frontend: tokenizer, chat encoding, reasoning effort, output semantics
+# and the constrained-output grammars. CPU only. The Engine's prompt and output-session vocabulary over it (export/,
 # impl/frontend/frontend.cpp) compiles into ninfer_engine, which owns the published-output type.
 add_library(ninfer_deepseek_v4_1_flash_frontend STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/chat_encoding.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/output_parser.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/python_json.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/token_grammar.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/tokenizer.cpp)
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash_frontend)
 target_include_directories(ninfer_deepseek_v4_1_flash_frontend PUBLIC
@@ -25,6 +26,7 @@ add_library(ninfer_deepseek_v4_1_flash STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/engram_feeder.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_placement.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/mask_exchange.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/program.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/state.cpp)
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash)

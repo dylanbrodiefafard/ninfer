@@ -5,19 +5,22 @@
 // surrogate pairs and UTF-8, at most 65 of [ \t\n] per gap between syntax elements, the root
 // value first and at most four of [ \t\r\n] after it). At every checked position, every token's
 // bit must equal whether the recognizer stays viable over the token's bytes, and EOS's bit must
-// equal completion, on the root and along five-token speculative chains. A second oracle,
-// XGrammar's byte matcher (AcceptString on a fresh fork), covers the reasoning prologue. The
+// equal completion, on the root and along five-token speculative chains. The thinking-mode
+// grammar has its own oracle: a token-level reasoning phase that only the close token ends,
+// framing line feeds, then the recognizer. The
 // test also prints the per-round CPU fill time of four lanes of K5 chains, the shape of
 // Flash-Next's 0.70 ms C4 K5 round; `--bench` runs only that measurement and fails a schema whose
 // mean round exceeds 10 ms, the signature of the grammar-rule fallback.
 
 #include "runtime/grammar/token_grammar.h"
+#include "targets/deepseek_v4_1_flash/impl/frontend/token_grammar.h"
 #include "targets/deepseek_v4_1_flash/vocabulary.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -429,10 +432,6 @@ struct Fixture {
     std::unique_ptr<grammar::TokenGrammarCompiler> compiler;
 };
 
-grammar::ReasoningPrologue deepseek_prologue() {
-    return {.close = "</think>", .framing_line_feeds = 0, .tool_excludes = {}};
-}
-
 bool allowed(std::span<const std::uint32_t> row, TokenId token) {
     return (row[static_cast<std::size_t>(token) / 32] >> (static_cast<unsigned>(token) % 32) &
             1U) != 0;
@@ -610,54 +609,352 @@ void mask_oracle(const Fixture& fx) {
     walk(fx, flat, "bounded whitespace", spaced, all_positions(fx, spaced));
 }
 
-// XGrammar's byte matcher as the oracle of a thinking-mode grammar: the reasoning prologue, its
-// close and the document after it.
-void reasoning_prologue(const Fixture& fx) {
-    const auto data = fx.compiler->compile_response(
-        OutputConstraint{
-            OutputConstraintKind::JsonSchema,
-            R"({"type":"object","properties":{"a":{"type":"string","maxLength":3}},"required":["a"],"additionalProperties":false})"},
-        deepseek_prologue());
-    std::vector<TokenId> ids = fx.tokenizer->encode_trusted("Short plan: answer with a.");
-    ids.push_back(fi::kThinkCloseToken);
-    const auto document = fx.tokenizer->encode_trusted(R"({"a": "xyz"})");
-    ids.insert(ids.end(), document.begin(), document.end());
-    std::vector<std::uint32_t> mask(grammar::mask_words(fi::kTokenDomain));
-    for (const std::size_t pos : {std::size_t{0}, std::size_t{3}, ids.size() - document.size() - 1,
-                                  ids.size() - document.size(), ids.size() - 2, ids.size()}) {
-        grammar::TokenGrammarState probe(data);
-        std::string text;
-        for (std::size_t i = 0; i < pos; ++i) {
-            probe.preview(std::span(&ids[i], 1));
-            probe.commit_preview();
-            text += fx.vocabulary.token_bytes[static_cast<std::size_t>(ids[i])];
+// The oracle of a thinking-mode response grammar: reasoning admits every token with grammar bytes
+// except EOS, and only the close token 128822 ends it (text spelling "</think>" with other tokens
+// stays reasoning, as in the output parser); then kResponseFramingLineFeeds (zero) line feeds and
+// the document, under the byte-level recognizer.
+class PrologueOracle {
+public:
+    explicit PrologueOracle(const Schema* root) : document_(root) {}
+
+    void feed(const Fixture& fx, TokenId token) {
+        if (reasoning_) {
+            if (token == fi::kThinkCloseToken) { reasoning_ = false; }
+            return;
         }
-        const std::vector<TokenId> root{0};
-        const std::vector<std::int32_t> parent{-1};
-        probe.fill_masks(root, parent, mask);
-        xgrammar::GrammarMatcher matcher(data->compiled);
-        check(matcher.AcceptString(text), "reasoning prefix accepted at " + std::to_string(pos));
-        std::size_t mismatches = 0;
-        for (std::size_t id = 0; id < fi::kTokenDomain; ++id) {
-            const std::string& bytes = fx.vocabulary.token_bytes[id];
-            bool expected            = false;
-            if (static_cast<TokenId>(id) == fi::kEosToken) {
-                expected = matcher.IsCompleted();
-            } else if (!bytes.empty()) {
-                auto fork = matcher.Fork();
-                expected  = fork.AcceptString(bytes);
+        for (const char c : fx.vocabulary.token_bytes[static_cast<std::size_t>(token)]) {
+            if (!started_ && c == '\n' && framing_ < fi::kResponseFramingLineFeeds) {
+                ++framing_;
+                continue;
             }
-            if (allowed(mask, static_cast<TokenId>(id)) != expected && ++mismatches <= 3) {
-                std::cerr << "prologue mismatch at " << pos << " token " << id << '\n';
-            }
-        }
-        check(mismatches == 0, "prologue mask equals the byte matcher at " + std::to_string(pos));
-        if (pos == 0) {
-            check(allowed(mask, fi::kThinkCloseToken) && !allowed(mask, fi::kUserToken) &&
-                      !allowed(mask, fi::kEosToken),
-                  "reasoning admits its close and no control token");
+            started_ = true;
+            document_.feed(std::string_view(&c, 1));
         }
     }
+
+    [[nodiscard]] bool admits(const Fixture& fx, TokenId token) const {
+        const std::string& bytes = fx.vocabulary.token_bytes[static_cast<std::size_t>(token)];
+        if (reasoning_) { return token != fi::kEosToken && !bytes.empty(); }
+        if (token == fi::kEosToken) { return document_.complete(); }
+        if (bytes.empty()) { return false; }
+        PrologueOracle probe = *this;
+        probe.feed(fx, token);
+        return probe.document_.viable();
+    }
+
+private:
+    bool reasoning_        = true;
+    bool started_          = false;
+    std::uint32_t framing_ = 0;
+    Recognizer document_;
+};
+
+void reasoning_prologue(const Fixture& fx) {
+    Schema a          = string_schema(0, 3);
+    const Schema root = object_schema({{"a", &a}});
+    fi::TokenGrammarCompiler compiler(fx.tokenizer);
+    const auto data = compiler.compile(
+        {}, true, OutputConstraint{OutputConstraintKind::JsonSchema, json_schema(root)});
+    // Reasoning that spells the close with ordinary tokens and ends inside a UTF-8 sequence.
+    const std::string reasoning = "Plan: no </think> yet, answer with a. ";
+    const std::vector<fi::ByteSpan> literal{fi::ByteSpan{0, reasoning.size()}};
+    std::vector<TokenId> ids = fx.tokenizer->encode(reasoning, literal);
+    const auto lead = std::find(fx.vocabulary.token_bytes.begin(), fx.vocabulary.token_bytes.end(),
+                                std::string("\xe6"));
+    check(lead != fx.vocabulary.token_bytes.end(), "the vocabulary has a lone lead-byte token");
+    ids.push_back(static_cast<TokenId>(lead - fx.vocabulary.token_bytes.begin()));
+    const std::size_t close_at = ids.size();
+    ids.push_back(fi::kThinkCloseToken);
+    const auto document = fx.tokenizer->encode_trusted("{\"a\": \"xyz\"}");
+    ids.insert(ids.end(), document.begin(), document.end());
+    check(std::find(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(close_at),
+                    fi::kThinkCloseToken) == ids.begin() + static_cast<std::ptrdiff_t>(close_at),
+          "the reasoning text spells the close with ordinary tokens");
+
+    grammar::TokenGrammarState state(data);
+    PrologueOracle oracle(&root);
+    const std::size_t words = state.mask_words();
+    for (std::size_t pos = 0; pos <= ids.size(); ++pos) {
+        // A chain of up to five drafts from every position, crossing the close where it lies
+        // ahead.
+        const std::size_t width = std::min<std::size_t>(6, ids.size() - pos + 1);
+        std::vector<TokenId> nodes(width, 0);
+        std::vector<std::int32_t> parents(width, -1);
+        for (std::size_t n = 1; n < width; ++n) {
+            nodes[n]   = ids[pos + n - 1];
+            parents[n] = static_cast<std::int32_t>(n - 1);
+        }
+        std::vector<std::uint32_t> masks(width * words);
+        state.fill_masks(nodes, parents, masks);
+        PrologueOracle chain = oracle;
+        for (std::size_t n = 0; n < width; ++n) {
+            if (n != 0) { chain.feed(fx, nodes[n]); }
+            const std::span<const std::uint32_t> row = std::span(masks).subspan(n * words, words);
+            std::size_t mismatches                   = 0;
+            for (std::size_t id = 0; id < fi::kTokenDomain; ++id) {
+                const auto token = static_cast<TokenId>(id);
+                if (allowed(row, token) != chain.admits(fx, token) && ++mismatches <= 3) {
+                    std::cerr << "prologue mismatch at " << pos << " node " << n << " token " << id
+                              << '\n';
+                }
+            }
+            check(mismatches == 0, "prologue mask equals the oracle at " + std::to_string(pos) +
+                                       " node " + std::to_string(n));
+        }
+        if (pos == ids.size()) { break; }
+        state.preview(std::span(&ids[pos], 1));
+        state.commit_preview();
+        oracle.feed(fx, ids[pos]);
+    }
+    check(oracle.admits(fx, fi::kEosToken), "the constrained document completes");
+}
+
+// An independent prefix recognizer of the DSML tool-call language of two declared tools:
+// read_file {path: string (required), limit: integer, mode: "text" | "bytes", follow: boolean}
+// and ls {}. Free content text excludes "<｜DSML｜", "</｜DSML｜" and "</think>" except as part
+// of the block opener "\n\n<｜DSML｜ calls>\n", which starts the block; the block holds invokes
+// separated by "\n" and closes with "\n</｜DSML｜ calls>", after which only EOS follows. Each
+// parameter appears at most once, in any order, ends with a line feed, and a raw string excludes
+// "/｜DSML｜ parameter". Written in continuation-passing style: a matcher consumes a prefix of
+// the text and calls its continuation at each position it can end at; running out of text inside
+// a matcher makes the text viable.
+class DsmlOracle {
+public:
+    struct Verdict {
+        bool viable   = false;
+        bool complete = false;
+
+        Verdict& operator|=(const Verdict& other) {
+            viable   = viable || other.viable;
+            complete = complete || other.complete;
+            return *this;
+        }
+    };
+
+    explicit DsmlOracle(std::string_view text) : s_(text) {}
+
+    [[nodiscard]] Verdict run() const { return free(0); }
+
+private:
+    using K = std::function<Verdict(std::size_t)>;
+
+    static constexpr std::string_view kOpener     = "\n\n<｜DSML｜ calls>\n";
+    static constexpr std::string_view kBlockClose = "\n</｜DSML｜ calls>";
+    static constexpr std::string_view kParamClose = "</｜DSML｜ parameter>\n";
+    static constexpr std::string_view kRawStop    = "/｜DSML｜ parameter";
+    static constexpr std::array<std::string_view, 3> kExcluded{"<｜DSML｜", "</｜DSML｜",
+                                                               "</think>"};
+
+    struct Param {
+        std::string_view name;
+        enum class Type : std::uint8_t { String, Integer, Mode, Boolean } type;
+        bool required;
+    };
+
+    static constexpr std::array<Param, 4> kReadFile{{{"path", Param::Type::String, true},
+                                                     {"limit", Param::Type::Integer, false},
+                                                     {"mode", Param::Type::Mode, false},
+                                                     {"follow", Param::Type::Boolean, false}}};
+
+    // `literal` at i: its continuation, or viable when the text ends inside it.
+    Verdict lit(std::size_t i, std::string_view literal, const K& k) const {
+        const std::string_view rest = s_.substr(std::min(i, s_.size()));
+        if (rest.size() >= literal.size()) {
+            return rest.starts_with(literal) ? k(i + literal.size()) : Verdict{};
+        }
+        return literal.starts_with(rest) ? Verdict{.viable = true} : Verdict{};
+    }
+
+    // A prefix of the text that is also a prefix of `literal` ending at the text's end.
+    [[nodiscard]] bool partial(std::size_t i, std::string_view literal) const {
+        const std::string_view rest = s_.substr(i);
+        return rest.size() < literal.size() && literal.starts_with(rest);
+    }
+
+    Verdict end(std::size_t i) const {
+        return i == s_.size() ? Verdict{.viable = true, .complete = true} : Verdict{};
+    }
+
+    // Free text up to the first opener. An excluded string ends it, unless the text from an
+    // earlier position is still a prefix of the opener.
+    Verdict free(std::size_t i) const {
+        bool opener_ahead = false;
+        for (std::size_t j = i;; ++j) {
+            if (j == s_.size()) { return Verdict{.viable = true, .complete = true}; }
+            const std::string_view rest = s_.substr(j);
+            if (rest.starts_with(kOpener)) { return block(j + kOpener.size()); }
+            opener_ahead = opener_ahead || partial(j, kOpener);
+            for (const std::string_view excluded : kExcluded) {
+                if (rest.starts_with(excluded)) { return Verdict{.viable = opener_ahead}; }
+            }
+        }
+    }
+
+    Verdict block(std::size_t i) const {
+        return invoke(i, [this](std::size_t j) { return after_invoke(j); });
+    }
+
+    Verdict after_invoke(std::size_t i) const {
+        Verdict v = lit(i, kBlockClose, [this](std::size_t j) { return end(j); });
+        v |= lit(i, "\n", [this](std::size_t j) {
+            return invoke(j, [this](std::size_t m) { return after_invoke(m); });
+        });
+        return v;
+    }
+
+    Verdict invoke(std::size_t i, const K& k) const {
+        Verdict v = lit(i, "<｜DSML｜ invoke name=\"read_file\">\n",
+                        [&](std::size_t j) { return params(j, 0, k); });
+        v |= lit(i, "<｜DSML｜ invoke name=\"ls\">\n</｜DSML｜ invoke>", k);
+        return v;
+    }
+
+    Verdict params(std::size_t i, unsigned used, const K& k) const {
+        Verdict v;
+        if ((used & 1U) != 0) { v |= lit(i, "</｜DSML｜ invoke>", k); }
+        for (std::size_t p = 0; p < kReadFile.size(); ++p) {
+            if ((used >> p & 1U) != 0) { continue; }
+            const Param& param = kReadFile[p];
+            const std::string head =
+                "<｜DSML｜ parameter name=\"" + std::string(param.name) + "\" string=\"";
+            v |= lit(i, head, [&, p](std::size_t j) {
+                return value(j, param.type, [&, p](std::size_t m) {
+                    return lit(m, kParamClose,
+                               [&, p](std::size_t r) { return params(r, used | 1U << p, k); });
+                });
+            });
+        }
+        return v;
+    }
+
+    Verdict value(std::size_t i, Param::Type type, const K& k) const {
+        switch (type) {
+        case Param::Type::String:
+            return lit(i, "true\">", [&](std::size_t j) { return raw(j, k); });
+        case Param::Type::Mode: {
+            Verdict v = lit(i, "true\">text", k);
+            v |= lit(i, "true\">bytes", k);
+            return v;
+        }
+        case Param::Type::Boolean: {
+            Verdict v = lit(i, "false\">true", k);
+            v |= lit(i, "false\">false", k);
+            return v;
+        }
+        case Param::Type::Integer:
+            return lit(i, "false\">", [&](std::size_t j) { return integer(j, k); });
+        }
+        return {};
+    }
+
+    Verdict raw(std::size_t i, const K& k) const {
+        Verdict v;
+        for (std::size_t j = i;; ++j) {
+            v |= k(j);
+            if (j == s_.size()) {
+                v.viable = true;
+                return v;
+            }
+            if (s_.substr(j).starts_with(kRawStop)) { return v; }
+        }
+    }
+
+    Verdict integer(std::size_t i, const K& k) const {
+        std::size_t j = i;
+        if (j < s_.size() && s_[j] == '-') { ++j; }
+        if (j == s_.size()) { return Verdict{.viable = true}; }
+        if (s_[j] == '0') { return k(j + 1); }
+        if (s_[j] < '1' || s_[j] > '9') { return {}; }
+        Verdict v;
+        for (++j;; ++j) {
+            v |= k(j);
+            if (j == s_.size()) {
+                v.viable = true;
+                return v;
+            }
+            if (s_[j] < '0' || s_[j] > '9') { return v; }
+        }
+    }
+
+    std::string_view s_;
+};
+
+std::string declared_tool(std::string_view name, std::string_view parameters) {
+    return R"({"type":"function","function":{"name":")" + std::string(name) + R"(","parameters":)" +
+           std::string(parameters) + "}}";
+}
+
+const std::vector<std::string>& dsml_tools() {
+    static const std::vector<std::string> tools{
+        declared_tool(
+            "read_file",
+            R"({"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"mode":{"enum":["text","bytes"]},"follow":{"type":"boolean"}},"required":["path"],"additionalProperties":false})"),
+        declared_tool("ls", R"({"type":"object","properties":{},"additionalProperties":false})")};
+    return tools;
+}
+
+// Chat-mode tool masks (content from the first token) against the oracle over every token at
+// every position of a response with free text, a two-invoke block and EOS.
+void dsml_tool_masks(const Fixture& fx) {
+    fi::TokenGrammarCompiler compiler(fx.tokenizer);
+    const auto data = compiler.compile(dsml_tools(), false, std::nullopt);
+    const std::string response =
+        "Reading it now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n"
+        "<｜DSML｜ parameter name=\"limit\" string=\"false\">120</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">src/a <b>.cpp</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"mode\" string=\"true\">text</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"ls\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    // The model writes the markup with the DSML token; the encoder's framing spells it so.
+    const std::vector<TokenId> ids = fx.tokenizer->encode_trusted(response);
+    grammar::TokenGrammarState state(data);
+    std::string prefix;
+    const std::size_t words = state.mask_words();
+    std::vector<std::uint32_t> mask(words);
+    for (std::size_t pos = 0; pos <= ids.size(); ++pos) {
+        const std::array<TokenId, 1> root{0};
+        const std::array<std::int32_t, 1> parent{-1};
+        state.fill_masks(root, parent, mask);
+        std::size_t mismatches = 0;
+        for (std::size_t id = 0; id < fi::kTokenDomain; ++id) {
+            const auto token         = static_cast<TokenId>(id);
+            const std::string& bytes = fx.vocabulary.token_bytes[id];
+            bool expected            = false;
+            if (token == fi::kEosToken) {
+                expected = DsmlOracle(prefix).run().complete;
+            } else if (!bytes.empty()) {
+                expected = DsmlOracle(prefix + bytes).run().viable;
+            }
+            if (allowed(mask, token) != expected && ++mismatches <= 3) {
+                std::cerr << "dsml mismatch at " << pos << " token " << id << " ("
+                          << nlohmann::json(bytes).dump() << ") expected=" << expected << '\n';
+            }
+        }
+        check(mismatches == 0, "DSML mask equals the oracle at " + std::to_string(pos) + " after " +
+                                   nlohmann::json(prefix).dump());
+        if (pos == ids.size()) { break; }
+        state.preview(std::span(&ids[pos], 1));
+        state.commit_preview();
+        prefix += fx.vocabulary.token_bytes[static_cast<std::size_t>(ids[pos])];
+    }
+
+    // The thinking-mode prologue keeps the DSML token out of reasoning; the close ends it.
+    const auto thinking = compiler.compile(dsml_tools(), true, std::nullopt);
+    grammar::TokenGrammarState reasoning(thinking);
+    const std::array<TokenId, 1> root{0};
+    const std::array<std::int32_t, 1> parent{-1};
+    reasoning.fill_masks(root, parent, mask);
+    check(!allowed(mask, fi::kDsmlToken) && allowed(mask, fi::kThinkCloseToken) &&
+              !allowed(mask, fi::kEosToken),
+          "tool reasoning excludes the DSML token and EOS and admits the close");
+
+    // Tool grammars are compiled once: the same declarations hit the compiler's cache.
+    const auto again_begin = std::chrono::steady_clock::now();
+    static_cast<void>(compiler.compile(dsml_tools(), false, std::nullopt));
+    const double again_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - again_begin)
+            .count();
+    std::cout << "dsml tool grammar recompile_ms=" << again_ms << '\n';
+    check(again_ms < 50.0, "a repeated tool declaration set compiles from the cache");
 }
 
 // Per-round CPU fill time of four lanes of K5 chains (root plus five drafts each) walking a
@@ -741,6 +1038,7 @@ int main(int argc, char** argv) {
     if (!bench_only) {
         mask_oracle(fx);
         reasoning_prologue(fx);
+        dsml_tool_masks(fx);
     }
     benches(fx, bench_only);
     std::cout << "deepseek grammar failures=" << failures << '\n';

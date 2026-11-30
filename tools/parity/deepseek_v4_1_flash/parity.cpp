@@ -6,6 +6,7 @@
 #include "npy.h"
 
 #include "artifact/reader.h"
+#include "core/expert_helper_pci.h"
 #include "core/device.h"
 #include "ninfer/ops/sampling.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
@@ -138,7 +139,7 @@ Options parse(int argc, char** argv) {
             o.max_context = static_cast<std::int32_t>(integer_argument(a, next));
             ++i;
         } else if (a == "--expert-helper-pci") {
-            o.helper_pci = take();
+            o.helper_pci = ninfer::normalize_helper_pci(take());
         } else if (a == "--help" || a == "-h") {
             std::cout << kUsage;
             std::exit(0);

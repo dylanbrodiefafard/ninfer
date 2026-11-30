@@ -73,8 +73,9 @@ or will be changed, proportionately and without performative apology or praise.
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum inference performance on one
 NVIDIA primary GPU, compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Flash-Next
-alone may use one optional startup-selected gfx1201 expert-compute helper, as described below;
-this is not a general ROCm port or multi-GPU Engine. Two identities are supported. The
+and DeepSeek-V4.1-Flash may each use one optional startup-selected gfx1201 expert-compute helper,
+as described below; this is not a general ROCm port or multi-GPU Engine. Three identities are
+supported. The
 recommended one is `qwen3.8-27b/nvfp4`; its recommended artifact is the DFlash2 variant (NVFP4
 matrices, BF16 selector codebook) over the base Ostfralla NVFP4 shell. CLI/server default to
 automatic KV capacity and enable adaptive DFlash2 K7 with the optimized proposal head when that
@@ -140,6 +141,27 @@ Helper completion joins settled rounds; failures poison execution without fallba
 Compiled routing counts are placement policy, not artifact metadata or continuation state; they
 set the initial placement and the adaptive policy's prior.
 Helper-enabled inference/performance qualification remains pending; default execution is unchanged.
+The third is `deepseek-v4.1-flash/gsq-rco-coder`, text only, in development: DeepSeek-V4.1-Flash
+as ISTA-DASLab's GSQ-RCO Coder GGUF quantized and pruned it (192 of 384 routed experts per layer),
+ingested losslessly, with GGUF IQ1_M, IQ2_XXS and IQ2_XS routed experts and Q5_K, Q8_0, BF16 and
+FP32 dense tensors, run with int8 activations quantized per 32. It requires its external IQ4_NL
+Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-
+ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a primary
+slot, the bank of its optional single `--expert-helper-pci` gfx1201 helper (HIP-enabled build) or a
+startup-pinned host tail; the static startup placement balances the two GPUs' modelled busy times,
+and residency is static. With the helper, decode and verification exchange each layer's helper
+routes through the decode mailbox and prefill sends every sub-chunk through the DMA ring; the
+primary retains everything else and all request state, and the helper returns its FP32 partial
+rounded to BF16, which the primary adds in FP32 to its unrounded sum of the local routed and
+shared experts. Request state has
+model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (`auto` reserves
+`max_concurrency × max_context`); `--kv-dtype` is rejected. Prefill runs the full forward in
+sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
+serves one to twelve requests under the same Engine scheduling without lane retention, reuse, RAM
+or SSD tiers, suspension, speculation or context checkpoints, and reserves output KV to
+completion. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
+constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse
+or Sage attention.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active
 requests. The Engine forms one compact decode batch per round boundary with bounded FIFO

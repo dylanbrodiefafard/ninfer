@@ -22,6 +22,10 @@ constexpr ProblemCase kQa{"W8 attn_q_a [1280,5120]", QType::W8G32_F16S, 1280, 51
 constexpr ProblemCase kKv{"W8 attn_kv [512,5120]", QType::W8G32_F16S, 512, 5120, 1, 208U};
 constexpr ProblemCase kGate{"Q5_K shexp_gate [2304,5120]", QType::GGML_Q5_K, 2304, 5120, 1, 203U};
 constexpr ProblemCase kUp{"Q5_K shexp_up [2304,5120]", QType::GGML_Q5_K, 2304, 5120, 1, 204U};
+constexpr ProblemCase kDsparkGate{
+    "W8 dspark shexp_gate [2304,5120]", QType::W8G32_F16S, 2304, 5120, 1, 205U};
+constexpr ProblemCase kDsparkUp{
+    "W8 dspark shexp_up [2304,5120]", QType::W8G32_F16S, 2304, 5120, 1, 206U};
 
 // The decode band's two token tiles (1..8, 9..16) and its first staged width.
 constexpr std::array<std::int32_t, 6> kTokens{1, 2, 8, 9, 16, 17};
@@ -38,6 +42,7 @@ int main(int argc, char** argv) {
                                          : std::span<const std::int32_t>(kTokens);
         failures += ninfer::test::s8_a8::run_pair(kQa, kKv, tokens);
         failures += ninfer::test::s8_a8::run_pair(kGate, kUp, tokens);
+        failures += ninfer::test::s8_a8::run_pair(kDsparkGate, kDsparkUp, tokens);
     } catch (const std::exception& error) {
         std::cerr << "linear_pair I8G32: " << error.what() << '\n';
         return 1;

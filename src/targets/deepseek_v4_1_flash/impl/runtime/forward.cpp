@@ -113,7 +113,8 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.shared_hidden_i8 = ops::allocate_i8g32_activation(a, kIntermediate, t);
         b.shared_output    = a.alloc(DType::FP32, {kHidden, t});
         b.routed_output    = a.alloc(DType::FP32, {kHidden, t});
-        b.expert_workspace = a.alloc_bytes(ops::iq_clamped_experts_workspace_capacity_bytes(t));
+        b.expert_workspace = a.alloc_bytes(
+            ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Target, t));
     }
     {
         const auto phase  = a.scope();

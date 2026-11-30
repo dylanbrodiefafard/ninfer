@@ -1,9 +1,11 @@
 // iq_clamped_experts Op test on the RTX 5090 against an independent FP64 oracle at the
 // DeepSeek-V4.1-Flash expert geometry (d = 5120, i = 2304, 192 experts, top 6), for every layer
-// codec pair of the GGUF, at decode, verification and prefill extents (T = 1 .. 4096).
+// codec pair of the GGUF, and at the DSpark drafter's (64 experts, top 3, MXFP4 records), at
+// decode, verification and prefill extents (T = 1 .. 4096).
 //
-// Test experts are random GGUF super-blocks packed into the record layout by the test-side packer
-// and dequantized independently by the ggml formulas (ops/iq_expert_record_reference.h). The
+// Test experts are random GGUF super-blocks or MXFP4 segments packed into the record layout by the
+// test-side packer and dequantized independently by the ggml or OCP MX formulas
+// (ops/iq_expert_record_reference.h). The
 // oracle evaluates the routed clamped SwiGLU sum in FP64 from the represented activations (int8
 // code times FP32 group scale), the decoded weights and the FP32 route weights; it does not
 // quantize.
@@ -33,9 +35,10 @@
 //
 // With --real, the experts are instead eight records of one layer per codec pair of the real
 // artifact named by NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS (planes of routed_experts/gate_up and
-// routed_experts/down, storage layout iq-lane-tiles-v1), unpacked by inverting the test packer;
-// each must repack to its stored bytes exactly, which binds the Op's record layout to the
-// artifact's. The oracle then evaluates the unpacked GGUF blocks under the same criteria.
+// routed_experts/down, storage layout iq-lane-tiles-v1), and of each DSpark stage when the
+// artifact holds the drafter, unpacked by inverting the test packer; each must repack to its
+// stored bytes exactly, which binds the Op's record layout to the artifact's. The oracle then
+// evaluates the unpacked segments under the same criteria.
 // With --sanitizer, one call per kernel route and codec in each projection, with a short check.
 
 #include "artifact/reader.h"
@@ -72,16 +75,15 @@
 using namespace ninfer;
 using ops::IqExpertCodec;
 using ops::IqExpertCodecPair;
+using ops::IqExpertRouting;
 
 namespace {
 
 constexpr int kHidden   = ops::kIqExpertHidden;
 constexpr int kInter    = ops::kIqExpertIntermediate;
-constexpr int kExperts  = ops::kIqExpertsPerLayer;
-constexpr int kRoutes   = ops::kIqExpertRoutesPerToken;
 constexpr int kGroups   = kHidden / 32;
 constexpr int kSkip     = 77;
-constexpr int kDistinct = 8; // distinct records per bank, spread over the 192 expert ids
+constexpr int kDistinct = 8; // distinct records per bank, spread over the expert ids
 constexpr int kThreads  = 8; // oracle threads
 
 constexpr double kBf16Contribution = 0x1p-9; // BF16 round to nearest even, relative
@@ -99,6 +101,8 @@ const char* codec_name(IqExpertCodec codec) {
         return "IQ2_XXS";
     case IqExpertCodec::Iq2Xs:
         return "IQ2_XS";
+    case IqExpertCodec::Mxfp4:
+        return "MXFP4";
     }
     return "?";
 }
@@ -124,10 +128,13 @@ private:
 // --- Bank ---------------------------------------------------------------------------------------
 
 // kDistinct experts of one codec pair, their decoded weights, and their records in device memory
-// and in mapped host memory; expert id e maps to distinct record map[e] (a random assignment).
+// and in mapped host memory; expert id e (of the routing's `experts`) maps to distinct record
+// map[e] (a random assignment).
 struct Bank {
     IqExpertCodecPair pair;
-    std::array<int, kExperts> map{};
+    IqExpertRouting routing = IqExpertRouting::Target;
+    int experts             = 0;
+    std::vector<int> map;
     std::vector<std::vector<float>> gate, up, down; // [kDistinct] row-major decoded matrices
     std::unique_ptr<DeviceBuffer> records;
     std::unique_ptr<MappedHostBuffer> host_records;
@@ -146,9 +153,14 @@ ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
     };
 }
 
-Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& source) {
+Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
+               const ExpertSource& source) {
     Bank bank;
-    bank.pair = pair;
+    bank.pair              = pair;
+    bank.routing           = routing;
+    bank.experts           = ops::iq_routing_experts(routing);
+    const int expert_count = bank.experts;
+    bank.map.resize(static_cast<std::size_t>(expert_count));
     bank.gate.resize(kDistinct);
     bank.up.resize(kDistinct);
     bank.down.resize(kDistinct);
@@ -185,38 +197,39 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
                     packed[d].data(), record_bytes);
     }
     std::mt19937_64 rng(seed);
-    std::vector<int> ids(kExperts);
-    for (int e = 0; e < kExperts; ++e) { ids[e] = e % kDistinct; }
+    std::vector<int> ids(expert_count);
+    for (int e = 0; e < expert_count; ++e) { ids[e] = e % kDistinct; }
     std::shuffle(ids.begin(), ids.end(), rng);
-    std::vector<std::uint64_t> table(kExperts);
-    std::vector<std::uint64_t> host_table(kExperts);
+    std::vector<std::uint64_t> table(expert_count);
+    std::vector<std::uint64_t> host_table(expert_count);
     void* host_device = nullptr;
     cuda_check(cudaHostGetDevicePointer(&host_device, bank.host_records->data(), 0),
                "cudaHostGetDevicePointer");
-    for (int e = 0; e < kExperts; ++e) {
+    for (int e = 0; e < expert_count; ++e) {
         bank.map[e]              = ids[e];
         const std::size_t offset = stride * static_cast<std::size_t>(ids[e]);
         table[e]                 = reinterpret_cast<std::uint64_t>(bank.records->p) + offset;
         host_table[e]            = reinterpret_cast<std::uint64_t>(host_device) + offset;
     }
-    bank.table      = std::make_unique<DeviceBuffer>(kExperts * sizeof(std::uint64_t));
-    bank.host_table = std::make_unique<DeviceBuffer>(kExperts * sizeof(std::uint64_t));
-    bank.table->copy_from_host(table.data(), kExperts * sizeof(std::uint64_t));
-    bank.host_table->copy_from_host(host_table.data(), kExperts * sizeof(std::uint64_t));
+    bank.table      = std::make_unique<DeviceBuffer>(expert_count * sizeof(std::uint64_t));
+    bank.host_table = std::make_unique<DeviceBuffer>(expert_count * sizeof(std::uint64_t));
+    bank.table->copy_from_host(table.data(), expert_count * sizeof(std::uint64_t));
+    bank.host_table->copy_from_host(host_table.data(), expert_count * sizeof(std::uint64_t));
     return bank;
 }
 
 // --- Calls --------------------------------------------------------------------------------------
 
-// One call's host operands: N tokens of A8 activations, route entries, and an optional
-// local-expert set.
+// One call's host operands: N tokens of A8 activations, `routes` route entries per token, and an
+// optional local-expert set.
 struct Call {
     int tokens = 0;
+    int routes = ops::kIqExpertRoutesPerToken;
     std::vector<std::int8_t> codes;    // [N][5120]
     std::vector<float> scales;         // [N][160]
-    std::vector<std::int32_t> experts; // [N][6]
-    std::vector<float> weights;        // [N][6]
-    std::vector<std::uint32_t> local;  // empty, or the U32 [6] bitset
+    std::vector<std::int32_t> experts; // [N][routes]
+    std::vector<float> weights;        // [N][routes]
+    std::vector<std::uint32_t> local;  // empty, or the U32 [experts / 32] bitset
     bool host_records = false;         // read the records from mapped host memory
 
     [[nodiscard]] bool computed(int expert) const {
@@ -250,55 +263,59 @@ void fill_activations(Call& call, std::mt19937_64& rng) {
     }
 }
 
-// Router-like entries: six distinct experts per token drawn with Zipf-like popularity (weight
-// 1 / (rank + 4)) and positive weights.
-void fill_random_routes(Call& call, std::mt19937_64& rng) {
-    std::vector<double> popularity(kExperts);
-    std::vector<int> rank(kExperts);
+// Router-like entries: `routes` distinct experts of `expert_count` per token drawn with Zipf-like
+// popularity (weight 1 / (rank + 4)) and positive weights.
+void fill_random_routes(Call& call, int expert_count, std::mt19937_64& rng) {
+    const int route_count = call.routes;
+    std::vector<double> popularity(expert_count);
+    std::vector<int> rank(expert_count);
     std::iota(rank.begin(), rank.end(), 0);
     std::shuffle(rank.begin(), rank.end(), rng);
-    for (int e = 0; e < kExperts; ++e) { popularity[e] = 1.0 / (rank[e] + 4.0); }
+    for (int e = 0; e < expert_count; ++e) { popularity[e] = 1.0 / (rank[e] + 4.0); }
     std::uniform_real_distribution<float> weight(0.05F, 0.5F);
-    call.experts.assign(static_cast<std::size_t>(call.tokens) * kRoutes, 0);
-    call.weights.assign(static_cast<std::size_t>(call.tokens) * kRoutes, 0.0F);
+    call.experts.assign(static_cast<std::size_t>(call.tokens) * route_count, 0);
+    call.weights.assign(static_cast<std::size_t>(call.tokens) * route_count, 0.0F);
     for (int t = 0; t < call.tokens; ++t) {
         std::vector<double> p = popularity;
-        for (int j = 0; j < kRoutes; ++j) {
+        for (int j = 0; j < route_count; ++j) {
             std::discrete_distribution<int> pick(p.begin(), p.end());
             const int e         = pick(rng);
             p[e]                = 0.0;
-            const std::size_t i = static_cast<std::size_t>(t) * kRoutes + j;
+            const std::size_t i = static_cast<std::size_t>(t) * route_count + j;
             call.experts[i]     = e;
             call.weights[i]     = weight(rng);
         }
     }
 }
 
-// Every token routes slot j to expert `fixed[j]`: each of the six experts gets exactly N columns.
-void fill_uniform_routes(Call& call, std::mt19937_64& rng, const std::array<int, kRoutes>& fixed) {
+// Every token routes slot j to expert `fixed[j]`: each of the call's experts gets exactly N
+// columns.
+void fill_uniform_routes(Call& call, std::mt19937_64& rng, const std::vector<int>& fixed) {
+    const int route_count = call.routes;
     std::uniform_real_distribution<float> weight(0.05F, 0.5F);
-    call.experts.resize(static_cast<std::size_t>(call.tokens) * kRoutes);
-    call.weights.resize(static_cast<std::size_t>(call.tokens) * kRoutes);
+    call.experts.resize(static_cast<std::size_t>(call.tokens) * route_count);
+    call.weights.resize(static_cast<std::size_t>(call.tokens) * route_count);
     for (int t = 0; t < call.tokens; ++t) {
-        for (int j = 0; j < kRoutes; ++j) {
-            call.experts[static_cast<std::size_t>(t) * kRoutes + j] = fixed[j];
-            call.weights[static_cast<std::size_t>(t) * kRoutes + j] = weight(rng);
+        for (int j = 0; j < route_count; ++j) {
+            call.experts[static_cast<std::size_t>(t) * route_count + j] = fixed[j];
+            call.weights[static_cast<std::size_t>(t) * route_count + j] = weight(rng);
         }
     }
 }
 
 // The tokens of `call` in reverse order.
 Call reversed(const Call& call) {
-    Call r = call;
+    const int route_count = call.routes;
+    Call r                = call;
     for (int t = 0; t < call.tokens; ++t) {
         const auto src = static_cast<std::size_t>(call.tokens - 1 - t);
         const auto dst = static_cast<std::size_t>(t);
         std::copy_n(call.codes.begin() + src * kHidden, kHidden, r.codes.begin() + dst * kHidden);
         std::copy_n(call.scales.begin() + src * kGroups, kGroups, r.scales.begin() + dst * kGroups);
-        std::copy_n(call.experts.begin() + src * kRoutes, kRoutes,
-                    r.experts.begin() + dst * kRoutes);
-        std::copy_n(call.weights.begin() + src * kRoutes, kRoutes,
-                    r.weights.begin() + dst * kRoutes);
+        std::copy_n(call.experts.begin() + src * route_count, route_count,
+                    r.experts.begin() + dst * route_count);
+        std::copy_n(call.weights.begin() + src * route_count, route_count,
+                    r.weights.begin() + dst * route_count);
     }
     return r;
 }
@@ -306,10 +323,12 @@ Call reversed(const Call& call) {
 // Runs `call` through the public Op; returns y [N][5120]. Every element starts as a NaN sentinel,
 // so an unwritten element fails the numeric check.
 std::vector<float> run(const Bank& bank, const Call& call) {
-    const int n = call.tokens;
+    const int n            = call.tokens;
+    const int route_count  = call.routes;
+    const int expert_count = bank.experts;
     // Activation, route planes, y and the bitset, each slot 256-byte aligned.
-    DeviceArena operands(static_cast<std::size_t>(n) * (kHidden * 5 + kGroups * 8 + kRoutes * 8) +
-                         (1U << 20));
+    DeviceArena operands(
+        static_cast<std::size_t>(n) * (kHidden * 5 + kGroups * 8 + route_count * 8) + (1U << 20));
     ops::I8G32Activation x = ops::allocate_i8g32_activation(operands, kHidden, n);
     // Host form [N][5120] and [N][160] to the group-major activation ([32, N, 160], [2, N, 160]).
     std::vector<std::int8_t> codes(static_cast<std::size_t>(n) * kHidden);
@@ -336,10 +355,10 @@ std::vector<float> run(const Bank& bank, const Call& call) {
     cuda_check(
         cudaMemcpy(x.group_params.data, params.data(), params.size() * 4, cudaMemcpyHostToDevice),
         "params");
-    Tensor ids     = operands.alloc(DType::I32, {kRoutes, n});
-    Tensor weights = operands.alloc(DType::FP32, {kRoutes, n});
+    Tensor ids     = operands.alloc(DType::I32, {route_count, n});
+    Tensor weights = operands.alloc(DType::FP32, {route_count, n});
     Tensor y       = operands.alloc(DType::FP32, {kHidden, n});
-    Tensor local   = operands.alloc(DType::I32, {ops::kIqExpertMaskWords});
+    Tensor local   = operands.alloc(DType::I32, {ops::iq_expert_mask_words(bank.routing)});
     cuda_check(
         cudaMemcpy(ids.data, call.experts.data(), call.experts.size() * 4, cudaMemcpyHostToDevice),
         "ids");
@@ -355,9 +374,9 @@ std::vector<float> run(const Bank& bank, const Call& call) {
                    "local");
     }
     const ops::IqExpertTable table{
-        Tensor(call.host_records ? bank.host_table->p : bank.table->p, DType::I64, {kExperts}),
-        bank.pair};
-    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(n));
+        Tensor(call.host_records ? bank.host_table->p : bank.table->p, DType::I64, {expert_count}),
+        bank.pair, bank.routing};
+    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(bank.routing, n));
     ops::iq_clamped_experts(x, ids, weights, table, call.local.empty() ? nullptr : &local, y,
                             workspace, nullptr);
     test::cuda_synchronize();
@@ -399,12 +418,14 @@ void quantize_a8(const std::vector<double>& h, std::vector<double>& hq) {
 }
 
 Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& checked) {
-    const std::size_t c = checked.size();
+    const std::size_t c   = checked.size();
+    const int route_count = call.routes;
     // Work units: (checked token index, slot) pairs of computed entries, grouped by record.
     std::vector<std::vector<std::pair<int, int>>> by_record(kDistinct);
     for (std::size_t i = 0; i < c; ++i) {
-        for (int j = 0; j < kRoutes; ++j) {
-            const std::int32_t e = call.experts[static_cast<std::size_t>(checked[i]) * kRoutes + j];
+        for (int j = 0; j < route_count; ++j) {
+            const std::int32_t e =
+                call.experts[static_cast<std::size_t>(checked[i]) * route_count + j];
             if (call.computed(e)) { by_record[bank.map[e]].push_back({static_cast<int>(i), j}); }
         }
     }
@@ -444,7 +465,7 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
                     for (std::size_t u = 0; u < units.size(); ++u) {
                         const auto [i, j]    = units[u];
                         const auto t         = static_cast<std::size_t>(checked[i]);
-                        const double weight  = call.weights[t * kRoutes + j];
+                        const double weight  = call.weights[t * route_count + j];
                         const std::size_t at = static_cast<std::size_t>(i) * kHidden + row;
                         const double cq      = weight * dot(dr, hqs[u].data(), kInter);
                         partial[w].r[at] += weight * dot(dr, hs[u].data(), kInter);
@@ -484,8 +505,10 @@ void fail(Verdict& v, const std::string& what) {
 }
 
 bool token_computed(const Call& call, int t) {
-    for (int j = 0; j < kRoutes; ++j) {
-        if (call.computed(call.experts[static_cast<std::size_t>(t) * kRoutes + j])) { return true; }
+    for (int j = 0; j < call.routes; ++j) {
+        if (call.computed(call.experts[static_cast<std::size_t>(t) * call.routes + j])) {
+            return true;
+        }
     }
     return false;
 }
@@ -614,40 +637,43 @@ void routed_case(Totals& totals, const Bank& bank, const Call& call, const std::
     report(totals, name, v);
 }
 
-// Six experts forming the uniform-route set, distinct, spread over the ids.
-std::array<int, kRoutes> uniform_experts(std::mt19937_64& rng) {
-    std::vector<int> pool(kExperts);
+// `routes` experts forming the uniform-route set, distinct, spread over the ids.
+std::vector<int> uniform_experts(std::mt19937_64& rng, int experts, int routes) {
+    std::vector<int> pool(static_cast<std::size_t>(experts));
     std::iota(pool.begin(), pool.end(), 0);
     std::shuffle(pool.begin(), pool.end(), rng);
-    std::array<int, kRoutes> fixed{};
-    std::copy_n(pool.begin(), kRoutes, fixed.begin());
-    return fixed;
+    pool.resize(static_cast<std::size_t>(routes));
+    return pool;
 }
 
-// The full sweep of one codec pair. `extents` are the router-like call widths.
-void run_pair(IqExpertCodecPair pair, std::uint64_t seed, const std::vector<int>& extents,
-              const std::vector<int>& per_expert, Totals& totals) {
+// The full sweep of one codec pair at `routing`. `extents` are the router-like call widths.
+void run_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
+              const std::vector<int>& extents, const std::vector<int>& per_expert, Totals& totals) {
     const std::string pair_name =
         std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
     std::printf("%s (record %lld bytes)\n", pair_name.c_str(),
                 static_cast<long long>(ops::iq_expert_record_bytes(pair)));
-    const Bank bank = make_bank(pair, seed, random_experts(pair, seed));
+    const Bank bank  = make_bank(pair, routing, seed, random_experts(pair, seed));
+    const int routes = ops::iq_routing_routes(routing);
     std::mt19937_64 rng(seed ^ 0xC0FFEEULL);
 
     for (const int n : extents) {
         Call call;
         call.tokens = n;
+        call.routes = routes;
         fill_activations(call, rng);
-        fill_random_routes(call, rng);
+        fill_random_routes(call, bank.experts, rng);
         routed_case(totals, bank, call, "routed T=" + std::to_string(n), n >= 1024 ? 12 : 24,
                     n <= 300);
     }
 
-    // Every one of six experts at exactly T columns: the job splits of each route.
-    const std::array<int, kRoutes> fixed = uniform_experts(rng);
+    // Every one of the routing's experts per token at exactly T columns: the job splits of each
+    // route.
+    const std::vector<int> fixed = uniform_experts(rng, bank.experts, routes);
     for (const int t : per_expert) {
         Call call;
         call.tokens = t;
+        call.routes = routes;
         fill_activations(call, rng);
         fill_uniform_routes(call, rng, fixed);
         routed_case(totals, bank, call, "per-expert T=" + std::to_string(t), 8, false);
@@ -656,28 +682,33 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, const std::vector<int>
 
 // The cases every pair does not need: local-expert bitsets, mapped host records, and a prefill
 // sub-chunk with a hot expert.
-void run_special(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals) {
+void run_special(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
+                 Totals& totals) {
     const std::string pair_name =
         std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
     std::printf("%s special cases\n", pair_name.c_str());
-    const Bank bank = make_bank(pair, seed, random_experts(pair, seed));
+    const Bank bank        = make_bank(pair, routing, seed, random_experts(pair, seed));
+    const int expert_count = bank.experts;
+    const int route_count  = ops::iq_routing_routes(routing);
     std::mt19937_64 rng(seed ^ 0xBEEFULL);
-    std::vector<std::uint32_t> local(ops::kIqExpertMaskWords, 0);
-    for (int e = 0; e < kExperts; ++e) {
+    std::vector<std::uint32_t> local(static_cast<std::size_t>(ops::iq_expert_mask_words(routing)),
+                                     0);
+    for (int e = 0; e < expert_count; ++e) {
         if (std::uniform_int_distribution<int>(0, 9)(rng) < 4) { local[e / 32] |= 1U << (e % 32); }
     }
     for (const int n : {1, 6, 48, 300}) {
         Call call;
         call.tokens = n;
+        call.routes = route_count;
         fill_activations(call, rng);
-        fill_random_routes(call, rng);
+        fill_random_routes(call, expert_count, rng);
         call.local = local;
         // Token 0 has no local entry.
-        for (int j = 0; j < kRoutes; ++j) {
+        for (int j = 0; j < route_count; ++j) {
             if (call.computed(call.experts[j])) {
-                for (int e = 0; e < kExperts; ++e) {
+                for (int e = 0; e < expert_count; ++e) {
                     bool used = false;
-                    for (int k = 0; k < kRoutes; ++k) { used |= call.experts[k] == e; }
+                    for (int k = 0; k < route_count; ++k) { used |= call.experts[k] == e; }
                     if (!call.computed(e) && !used) {
                         call.experts[j] = e;
                         break;
@@ -690,8 +721,9 @@ void run_special(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals) {
     for (const int n : {1, 8, 200}) {
         Call call;
         call.tokens = n;
+        call.routes = route_count;
         fill_activations(call, rng);
-        fill_random_routes(call, rng);
+        fill_random_routes(call, expert_count, rng);
         call.host_records = true;
         routed_case(totals, bank, call, "mapped host records T=" + std::to_string(n), 12, false);
     }
@@ -699,15 +731,16 @@ void run_special(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals) {
         // 4096 columns, half of them also routing to one hot expert (a 2048-column expert).
         Call call;
         call.tokens = ops::kIqExpertsMaxTokens;
+        call.routes = route_count;
         fill_activations(call, rng);
-        fill_random_routes(call, rng);
+        fill_random_routes(call, expert_count, rng);
         const int hot = 17;
         for (int t = 0; t < call.tokens; t += 2) {
             bool present = false;
-            for (int j = 0; j < kRoutes; ++j) {
-                present |= call.experts[static_cast<std::size_t>(t) * kRoutes + j] == hot;
+            for (int j = 0; j < route_count; ++j) {
+                present |= call.experts[static_cast<std::size_t>(t) * route_count + j] == hot;
             }
-            if (!present) { call.experts[static_cast<std::size_t>(t) * kRoutes + 2] = hot; }
+            if (!present) { call.experts[static_cast<std::size_t>(t) * route_count + 2] = hot; }
         }
         routed_case(totals, bank, call, "prefill T=4096 (hot expert)", 16, false);
     }
@@ -723,18 +756,23 @@ IqExpertCodec artifact_codec(artifact::NumericFormat format) {
         return IqExpertCodec::Iq2Xxs;
     case artifact::NumericFormat::GGML_IQ2_XS:
         return IqExpertCodec::Iq2Xs;
+    case artifact::NumericFormat::MXFP4_E2M1:
+        return IqExpertCodec::Mxfp4;
     default:
-        throw std::runtime_error("routed expert tensor: not an IQ format");
+        throw std::runtime_error("routed expert tensor: not an expert record format");
     }
 }
 
 struct LayerPlanes {
     IqExpertCodecPair pair;
+    IqExpertRouting routing;
     artifact::PayloadSpan gate_up;
     artifact::PayloadSpan down;
 };
 
-LayerPlanes layer_planes(const artifact::Reader& reader, int layer) {
+// The routed-expert planes under `prefix` (a target layer's or a DSpark stage's).
+LayerPlanes layer_planes(const artifact::Reader& reader, const std::string& prefix,
+                         IqExpertRouting routing) {
     const auto tensor = [&](const std::string& name) -> const artifact::TensorDescriptor& {
         const artifact::ObjectDescriptor* object = reader.find(name);
         const auto* t =
@@ -744,22 +782,24 @@ LayerPlanes layer_planes(const artifact::Reader& reader, int layer) {
         }
         return *t;
     };
-    const std::string prefix = "text/layers/" + std::to_string(layer) + "/routed_experts/";
     const artifact::TensorDescriptor& gate_up = tensor(prefix + "gate_up");
     const artifact::TensorDescriptor& down    = tensor(prefix + "down");
     const IqExpertCodecPair pair{artifact_codec(gate_up.format), artifact_codec(down.format)};
-    if (gate_up.bytes !=
-            static_cast<std::uint64_t>(kExperts) * ops::iq_gate_up_plane_bytes(pair.gate_up) ||
-        down.bytes != static_cast<std::uint64_t>(kExperts) * ops::iq_down_plane_bytes(pair.down)) {
+    const auto experts = static_cast<std::uint64_t>(ops::iq_routing_experts(routing));
+    if (gate_up.bytes != experts * ops::iq_gate_up_plane_bytes(pair.gate_up) ||
+        down.bytes != experts * ops::iq_down_plane_bytes(pair.down)) {
         throw std::runtime_error(prefix + ": plane bytes differ from the record contract");
     }
-    return {pair, reader.payload(gate_up), reader.payload(down)};
+    return {pair, routing, reader.payload(gate_up), reader.payload(down)};
 }
 
-// Expert d of the bank is artifact expert 24 d + 7 (spread over the 192).
+// Expert d of the bank is artifact expert (E / 8) d + 7 (spread over the E).
 ExpertSource artifact_experts(const LayerPlanes& planes) {
     return [&planes](int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record) {
-        const std::size_t e = 24 * static_cast<std::size_t>(d) + 7;
+        const std::size_t e =
+            static_cast<std::size_t>(ops::iq_routing_experts(planes.routing) / kDistinct) *
+                static_cast<std::size_t>(d) +
+            7;
         const auto gate_up_bytes =
             static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(planes.pair.gate_up));
         const auto down_bytes =
@@ -776,19 +816,19 @@ ExpertSource artifact_experts(const LayerPlanes& planes) {
     };
 }
 
-void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& totals) {
-    const LayerPlanes planes = layer_planes(reader, layer);
-    const std::string name   = "layer " + std::to_string(layer) + " " +
-                               codec_name(planes.pair.gate_up) + "/" + codec_name(planes.pair.down);
+void run_artifact_planes(const LayerPlanes& planes, const std::string& label, std::uint64_t seed,
+                         Totals& totals) {
+    const std::string name =
+        label + " " + codec_name(planes.pair.gate_up) + "/" + codec_name(planes.pair.down);
     std::printf("%s\n", name.c_str());
-    const auto seed = static_cast<std::uint64_t>(layer) + 1;
-    const Bank bank = make_bank(planes.pair, seed, artifact_experts(planes));
+    const Bank bank = make_bank(planes.pair, planes.routing, seed, artifact_experts(planes));
     std::mt19937_64 rng(seed ^ 0xA77ULL);
     for (const int n : {1, 3, 8, 48, 49, ops::kIqExpertsMaxTokens}) {
         Call call;
         call.tokens = n;
+        call.routes = ops::iq_routing_routes(planes.routing);
         fill_activations(call, rng);
-        fill_random_routes(call, rng);
+        fill_random_routes(call, bank.experts, rng);
         routed_case(totals, bank, call, name + " routed T=" + std::to_string(n), 16, false);
     }
 }
@@ -804,6 +844,9 @@ constexpr std::array<IqExpertCodecPair, 8> kPairs = {{
     {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xxs},
     {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs},
 }};
+
+// The DSpark records.
+constexpr IqExpertCodecPair kDsparkPair{IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4};
 
 } // namespace
 
@@ -821,24 +864,42 @@ int main(int argc, char** argv) {
             const artifact::Reader reader{std::filesystem::path(weights)};
             // One layer of each codec pair, in the order of kPairs.
             for (const int layer : {0, 7, 11, 10, 17, 23, 38, 39}) {
-                run_artifact_layer(reader, layer, totals);
+                run_artifact_planes(
+                    layer_planes(reader,
+                                 "text/layers/" + std::to_string(layer) + "/routed_experts/",
+                                 IqExpertRouting::Target),
+                    "layer " + std::to_string(layer), static_cast<std::uint64_t>(layer) + 1,
+                    totals);
+            }
+            // The DSpark stages, when the artifact holds the drafter.
+            if (reader.find("dspark/stages/0/routed_experts/gate_up") != nullptr) {
+                for (int stage = 0; stage < 3; ++stage) {
+                    run_artifact_planes(
+                        layer_planes(reader,
+                                     "dspark/stages/" + std::to_string(stage) + "/routed_experts/",
+                                     IqExpertRouting::Dspark),
+                        "dspark stage " + std::to_string(stage),
+                        static_cast<std::uint64_t>(stage) + 101, totals);
+                }
             }
         } else if (test::sanitizer_scope(argc, argv)) {
             // Every codec in both projections, each kernel route once.
-            const std::array<IqExpertCodecPair, 3> pairs = {{
-                {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs},
-                {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs},
-                {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M},
+            const std::array<std::pair<IqExpertCodecPair, IqExpertRouting>, 4> pairs = {{
+                {{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs}, IqExpertRouting::Target},
+                {{IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs}, IqExpertRouting::Target},
+                {{IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, IqExpertRouting::Target},
+                {kDsparkPair, IqExpertRouting::Dspark},
             }};
-            std::uint64_t seed                           = 7;
-            for (const IqExpertCodecPair& pair : pairs) {
-                const Bank bank = make_bank(pair, seed, random_experts(pair, seed));
+            std::uint64_t seed                                                       = 7;
+            for (const auto& [pair, routing] : pairs) {
+                const Bank bank = make_bank(pair, routing, seed, random_experts(pair, seed));
                 std::mt19937_64 rng(seed++);
                 for (const int n : {1, 8, 49}) {
                     Call call;
                     call.tokens = n;
+                    call.routes = ops::iq_routing_routes(routing);
                     fill_activations(call, rng);
-                    fill_random_routes(call, rng);
+                    fill_random_routes(call, bank.experts, rng);
                     const std::vector<float> y = run(bank, call);
                     Verdict v;
                     check_numeric(bank, call, y, sample_tokens(n, 2), v);
@@ -857,9 +918,16 @@ int main(int argc, char** argv) {
             std::uint64_t seed              = 20261129;
             for (const IqExpertCodecPair& pair : kPairs) {
                 const bool pure = pair.gate_up == pair.down;
-                run_pair(pair, seed++, pure ? full : brief, pure ? splits : few_cuts, totals);
+                run_pair(pair, IqExpertRouting::Target, seed++, pure ? full : brief,
+                         pure ? splits : few_cuts, totals);
             }
-            run_special({IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, seed++, totals);
+            // DSpark: drafts of one to twelve lanes are 5 to 60 columns.
+            const std::vector<int> dspark = {1,  2,  3,  4,  5,  6,  8,  10, 15,  20,  25,
+                                             30, 40, 45, 48, 49, 50, 55, 60, 128, 4096};
+            run_pair(kDsparkPair, IqExpertRouting::Dspark, seed++, dspark, splits, totals);
+            run_special({IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, IqExpertRouting::Target,
+                        seed++, totals);
+            run_special(kDsparkPair, IqExpertRouting::Dspark, seed++, totals);
         }
         std::printf("%d cases, %d failed\n", totals.cases, totals.failures);
         return totals.failures == 0 ? 0 : 1;

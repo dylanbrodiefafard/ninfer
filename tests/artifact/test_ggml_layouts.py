@@ -1,8 +1,8 @@
 """`iq-lane-tiles-v1` and `ggml-block-rows-v1` against their storage-layouts.md definitions.
 
 The field check reads every stream field of a chunk where `storage-layouts.md` Section 8 places
-it and compares it with the GGUF block field of `tensor-formats.md` Section 3.6, one scalar at a
-time; it shares no code with the vectorized bit-permutation encoder.
+it and compares it with the block field of `tensor-formats.md` Sections 3.6 and 3.7, one scalar
+at a time; it shares no code with the vectorized bit-permutation encoder.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from tools.artifact.ggml_layouts import (
 )
 from tools.artifact.layouts import encoded_size
 
-BLOCK = {"GGML_IQ2_XXS": 66, "GGML_IQ2_XS": 74, "GGML_IQ1_M": 56}
+BLOCK = {"GGML_IQ2_XXS": 66, "GGML_IQ2_XS": 74, "GGML_IQ1_M": 56, "MXFP4_E2M1": 136}
 
 
 def _u(raw: bytes, byte: int, count: int) -> int:
@@ -30,7 +30,10 @@ def _bits(raw: bytes, bit: int, width: int) -> int:
 
 
 def _gguf_fields(fmt: str, block: bytes, ib: int, t: int) -> dict[str, int]:
-    """The GGUF fields of group t of sub-block ib (tensor-formats.md Section 3.6)."""
+    """The fields of group t of sub-block ib (tensor-formats.md Sections 3.6 and 3.7)."""
+    if fmt == "MXFP4_E2M1":
+        # Weights 32 ib + 8 t + k, k < 8: code bytes 8 + 16 ib + 4 t .. +3, the even weight low.
+        return {"codes": _u(block, 8 + 16 * ib + 4 * t, 4), "scale": block[ib]}
     if fmt == "GGML_IQ2_XXS":
         aux = _u(block, 2 + 8 * ib + 4, 4)
         return {
@@ -58,8 +61,13 @@ def _gguf_fields(fmt: str, block: bytes, ib: int, t: int) -> dict[str, int]:
 
 
 def _chunk_fields(fmt: str, chunk: bytes, lane: int, ib: int, r: int) -> dict[str, int]:
-    """The same fields read from the lane streams (storage-layouts.md Sections 8.2-8.4)."""
+    """The same fields read from the lane streams (storage-layouts.md Sections 8.2-8.4, 8.6)."""
     g, e = lane // 4, 2 * ib + r
+    if fmt == "MXFP4_E2M1":
+        return {
+            "codes": _u(chunk, 512 * (e // 4) + 16 * lane + 4 * (e % 4), 4),
+            "scale": chunk[2048 + 16 * g + 8 * r + ib],
+        }
     if fmt == "GGML_IQ2_XXS":
         word = _u(chunk, 512 + 16 * lane + 8 * (ib // 4), 8)
         # ls of sub-block ib, row (g, r) is in lane (g, ib // 2), word ib % 2, bits 56 + 4 r.
@@ -91,6 +99,8 @@ def _chunk_fields(fmt: str, chunk: bytes, lane: int, ib: int, r: int) -> dict[st
 def test_every_stream_field_is_its_gguf_field(fmt):
     rng = np.random.default_rng(29)
     blocks = rng.integers(0, 256, size=(32, 2, BLOCK[fmt]), dtype=np.uint8)
+    if fmt == "MXFP4_E2M1":
+        blocks[..., :8] %= 253  # scale words above 252 are not admitted
     plane = encode_iq_lane_tiles_plane(blocks, fmt)
     geometry = iq_lane_tiles_geometry(fmt, (1, 32, 512))
     assert plane.size == geometry.plane_bytes == blocks.size
@@ -110,6 +120,8 @@ def test_every_stream_field_is_its_gguf_field(fmt):
 def test_geometry_and_registry():
     assert encoded_size("iq-lane-tiles-v1", "GGML_IQ2_XS", (192, 4608, 5120)) == 192 * 6819840
     assert encoded_size("iq-lane-tiles-v1", "GGML_IQ1_M", (192, 5120, 2304)) == 192 * 2580480
+    assert encoded_size("iq-lane-tiles-v1", "MXFP4_E2M1", (64, 4608, 5120)) == 64 * 12533760
+    assert encoded_size("iq-lane-tiles-v1", "MXFP4_E2M1", (64, 5120, 2304)) == 64 * 6266880
     assert encoded_size("ggml-block-rows-v1", "GGML_Q5_K", (8, 1024, 4096)) == 23068672
     assert ggml_block_rows_geometry("GGML_Q5_K", (129280, 5120)).row_bytes == 3520
     with pytest.raises(ValueError):
@@ -120,3 +132,14 @@ def test_geometry_and_registry():
         iq_lane_tiles_geometry("GGML_IQ2_XXS", (1, 24, 256))
     with pytest.raises(ValueError):
         ggml_block_rows_geometry("GGML_Q5_K", (4, 320))
+
+
+def test_mxfp4_rejects_scales_above_252():
+    from tools.artifact.ggml_layouts import mxfp4_e2m1_segments
+
+    codes = np.zeros((16, 128), dtype=np.uint8)
+    scales = np.full((16, 8), 127, dtype=np.uint8)
+    assert mxfp4_e2m1_segments(codes, scales).shape == (16, 1, 136)
+    scales[3, 5] = 253
+    with pytest.raises(ValueError):
+        mxfp4_e2m1_segments(codes, scales)

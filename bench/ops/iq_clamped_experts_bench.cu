@@ -80,6 +80,8 @@ const char* codec_name(IqExpertCodec codec) {
         return "IQ2_XXS";
     case IqExpertCodec::Iq2Xs:
         return "IQ2_XS";
+    case IqExpertCodec::Mxfp4:
+        return "MXFP4";
     }
     return "?";
 }
@@ -201,7 +203,8 @@ void run_decode(IqExpertCodecPair pair, const Options& opt, cudaStream_t stream)
     DeviceBuffer y(static_cast<std::size_t>(max_t) * kHidden * 4);
     d_ids.copy_from_host(ids.data(), d_ids.bytes);
     d_weights.copy_from_host(weights.data(), d_weights.bytes);
-    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(max_t));
+    WorkspaceArena workspace(
+        ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Target, max_t));
     const double bytes = static_cast<double>(ops::iq_expert_record_bytes(pair)) * kRoutes;
     double t1_us       = 0.0;
     for (const int t : opt.per_expert) {
@@ -268,7 +271,8 @@ void run_prefill(IqExpertCodecPair pair, int tokens, cudaStream_t stream) {
     DeviceBuffer y(static_cast<std::size_t>(tokens) * kHidden * 4);
     d_ids.copy_from_host(ids.data(), d_ids.bytes);
     d_weights.copy_from_host(weights.data(), d_weights.bytes);
-    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(tokens));
+    WorkspaceArena workspace(
+        ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Target, tokens));
     const ops::IqExpertTable experts{Tensor(table.p, DType::I64, {kExperts}), pair};
     const Tensor ids_t(d_ids.p, DType::I32, {kRoutes, tokens});
     const Tensor weights_t(d_weights.p, DType::FP32, {kRoutes, tokens});

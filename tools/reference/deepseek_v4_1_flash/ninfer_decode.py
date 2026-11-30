@@ -1,10 +1,11 @@
 """Exact value decoders for the stored tensors of a `deepseek-v4.1-flash/gsq-rco-coder` artifact.
 
 Written from `docs/maintainer/storage-layouts.md` (Sections 3, 7 and 8) and the format formulas
-of `docs/maintainer/tensor-formats.md` (Sections 3.6 and 6.2), not from the converter or the
+of `docs/maintainer/tensor-formats.md` (Sections 3.6, 3.7 and 6.2), not from the converter or the
 layout codec: each decoder reads the stored fields where the layout places them and evaluates the
 normative weight formula. They return float32 values, exact for every format here (IQ values in
-FP64 before the exact cast, Q5_K through `codecs.decode_q5_k` on the unchanged GGUF blocks).
+FP64 before the exact cast, Q5_K through `codecs.decode_q5_k` on the unchanged GGUF blocks,
+MXFP4_E2M1 as an E2M1 value times a power of two).
 """
 
 import numpy as np
@@ -13,7 +14,15 @@ from .codecs import _IQ1S, _IQ2XS, _IQ2XXS, _KSIGNS, decode_q5_k
 
 TILE_ROWS = 16
 LANES = 32
-CHUNK_BYTES = {"GGML_IQ2_XXS": 1056, "GGML_IQ2_XS": 1184, "GGML_IQ1_M": 896}
+CHUNK_BYTES = {
+    "GGML_IQ2_XXS": 1056,
+    "GGML_IQ2_XS": 1184,
+    "GGML_IQ1_M": 896,
+    "MXFP4_E2M1": 2176,
+}
+_E2M1 = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+)
 Q5K_BLOCK = 176
 
 
@@ -117,10 +126,33 @@ def decode_iq1_m_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
     return _assemble(scale[..., None] * q8, tiles, k_blocks)
 
 
+def decode_mxfp4_e2m1_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
+    """`iq-lane-tiles-v1` MXFP4_E2M1 (storage-layouts.md Section 8.6): u32 at
+    512 (e / 4) + 16 L + 4 (e % 4) holds the eight E2M1 codes of entry e = 2 ib + r of lane
+    L = 4 g + t (code j in bits 4 j .. 4 j + 3), and byte 2048 + 16 g + 8 r + ib the UE8M0
+    scale of sub-block ib of row g + 8 r; w = e2m1 * 2^(scale - 127)."""
+    tiles, k_blocks = rows // TILE_ROWS, k // 256
+    c = np.ascontiguousarray(plane).reshape(tiles, k_blocks, CHUNK_BYTES["MXFP4_E2M1"])
+    # words[..., j, L, i] is entry 4 j + i of lane L; as [..., e, g, t].
+    words = c[..., 0:2048].copy().view("<u4").reshape(tiles, k_blocks, 4, 8, 4, 4)
+    words = words.transpose(0, 1, 2, 5, 3, 4).reshape(tiles, k_blocks, 16, 8, 4)
+    j = np.arange(8, dtype=np.uint32)
+    codes = (words[..., None] >> (4 * j)) & 0xF  # [..., e, g, t, j]
+    values = _E2M1[codes]
+    # e = 2 ib + r -> [..., r, g, ib, t, j]
+    values = values.reshape(tiles, k_blocks, 8, 2, 8, 4, 8).transpose(0, 1, 3, 4, 2, 5, 6)
+    scales = c[..., 2048:2176].reshape(tiles, k_blocks, 8, 2, 8)  # [..., g, r, ib]
+    if (scales > 252).any():
+        raise ValueError("MXFP4_E2M1 payload holds a scale word above 252")
+    power = np.ldexp(1.0, scales.astype(np.int64) - 127).transpose(0, 1, 3, 2, 4)  # [r, g, ib]
+    return _assemble(values * power[..., None, None], tiles, k_blocks)
+
+
 PLANE_DECODERS = {
     "GGML_IQ2_XXS": decode_iq2_xxs_plane,
     "GGML_IQ2_XS": decode_iq2_xs_plane,
     "GGML_IQ1_M": decode_iq1_m_plane,
+    "MXFP4_E2M1": decode_mxfp4_e2m1_plane,
 }
 
 

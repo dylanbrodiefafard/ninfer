@@ -141,7 +141,8 @@ syntax follows XGrammar EBNF. This extension cannot be combined with a constrain
 `response_format`. llama.cpp GBNF and SGLang's `ebnf` request field are separate interfaces.
 
 Constraints apply to content after the reasoning close; thinking remains free text. Include
-instructions for the desired response in the prompt: the schema is not injected into messages.
+instructions for the desired response in the prompt: the Qwen-family frontends do not inject the
+schema into messages (DeepSeek-V4.1-Flash does, below).
 Streaming uses the usual content deltas. Caller stop strings/tokens, cancellation, and token or
 context limits can leave incomplete constrained output; inspect the finish reason and validate
 truncated output before consuming it. Tool declarations and output constraints cannot be combined.
@@ -154,7 +155,7 @@ Regex `pattern` assertions, anchor references, assertion siblings of `$ref`/`any
 and unsupported assertions such as `uniqueItems`, `oneOf`, `allOf`, or conditionals fail
 admission with HTTP 400 `invalid_output_constraint`; they are never silently relaxed.
 For both JSON modes, the root value starts immediately and a whitespace-only response cannot
-complete. After a reasoning close, up to two line feeds may appear as framing and are preserved
+complete. After a Qwen reasoning close, up to two line feeds may appear as framing and are preserved
 in the content. Each gap between JSON syntax elements permits up to 65 spaces, tabs, or line
 feeds, enough for a line feed plus 16 levels of four-space indentation. A single token can span
 whitespace and syntax (such as a space plus an opening quote); the limit counts characters, not
@@ -181,6 +182,24 @@ grammar. This does not change JSON whitespace limits.
 DFlash builds masks for reachable speculative prefixes without changing the committed matcher.
 The packed masks are built alongside target computation and consumed by target sampling.
 Unconstrained requests retain the mask-free route.
+
+`deepseek-v4.1-flash/gsq-rco-coder` differs in three ways, following its native
+`encoding.py` chat format. A `json_schema` constraint's schema, and `{"type": "object"}` for
+`json_object`, are rendered into the first system message as its `## Response Format:` section
+in the client's member order (an EBNF grammar is not rendered). The constrained answer starts
+directly after the reasoning close, with no framing line feeds, as `encoding.py` renders it and the
+model answers unconstrained. Reasoning ends only at the
+dedicated `</think>` token, in the grammar as in the output parser: text that spells `</think>`
+with ordinary tokens stays reasoning. Declared tools always constrain the answer to free text
+followed by at most one DSML block (`\n\n<｜DSML｜ calls>`, one or more `invoke` elements,
+`</｜DSML｜ calls>`) and then the end of the turn; each invoke names a declared tool, its
+parameters appear in any order with every required one present and no undeclared key, a string
+parameter without length or pattern bounds is raw text after `string="true"`, and every other
+value, a bounded string included, is JSON after `string="false"`. A completed call publishes only
+when its arguments validate against the declared schema. Free text outside the block cannot
+contain `<｜DSML｜`, `</｜DSML｜` or `</think>`, and reasoning cannot use the DSML token, so no
+call is rehearsed in reasoning or published as prose. Masks of decode and the last prefill step
+are filled on the host while the forward runs; rounds without constrained rows skip the exchange.
 
 The request `model` is informational: NInfer runs one resident model, so it serves that model
 regardless of the identifier and echoes the requested value back (llama.cpp-compatible). The
@@ -936,7 +955,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
-| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. Other targets reject it | `off` |
+| `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash (one address) expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Repeatable once with a distinct address; two addresses resolve roles and then fail startup ([CLI](cli.md#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): the hot-helper rule ([CLI](cli.md#experimental-flash-next-expert-helper)) | `auto` with two addresses |
 | `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |

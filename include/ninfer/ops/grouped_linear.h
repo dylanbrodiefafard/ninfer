@@ -23,10 +23,11 @@ namespace ninfer::ops {
  * matrices along N (DeepSeek-V4.1-Flash `attn_output_a`: 8 groups of [1024,4096] over the
  * 8 x 4096 attention output).
  *
- * @par Registered problem
+ * @par Registered problems
  * GGML_Q5_K in `ggml-block-rows-v1` (QuantLayout::Contiguous), the stored [8,1024,4096] tensor
- * bound as [N,K] = [8192,4096] with groups = 8, at every
- * positive T up to 4,718,520. Other problems throw std::invalid_argument.
+ * bound as [N,K] = [8192,4096] with groups = 8 (the target), and W8G32_F16S RowSplit [8192,4096]
+ * with groups = 8 (the DSpark drafter), at every positive T up to 4,718,520. Other problems throw
+ * std::invalid_argument.
  *
  * @par Tensors, numerics and determinism
  * `x` is an I8G32 activation [groups K, T]; `out` is contiguous, non-null, 16-byte-aligned FP32 or

@@ -107,8 +107,6 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     : model_(model), options_(validated(options)), device_(device),
       token_counts_(static_cast<std::size_t>(kVocab) * static_cast<std::size_t>(options_.lanes) *
                     sizeof(std::int32_t)),
-      masks_(static_cast<std::size_t>(kAllowedTokenWords) *
-             static_cast<std::size_t>(options_.lanes) * sizeof(std::uint32_t)),
       inputs_(
           (static_cast<std::size_t>(kInputRows) * static_cast<std::size_t>(options_.prefill_chunk) +
            kMaxLanes) *
@@ -197,7 +195,11 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     logits_  = PinnedHostBuffer(static_cast<std::size_t>(kVocab) *
                                 static_cast<std::size_t>(head_columns) * sizeof(std::uint16_t));
 
+    mask_exchange_ = std::make_unique<MaskExchange>(static_cast<std::size_t>(options_.lanes),
+                                                    static_cast<std::size_t>(kAllowedTokenWords),
+                                                    device_.host_stream);
     decode_graphs_.resize(static_cast<std::size_t>(options_.lanes));
+    grammar_graphs_.resize(static_cast<std::size_t>(options_.lanes));
     if (options_.execution == DecodeExecution::Graph) {
         // Capture reads no input contents: every shape is fixed by the batch, so lane 0 at
         // position 0 stands in for the batch's inputs, and the commit and sampling read only
@@ -212,6 +214,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             });
             graph.executable.instantiate(graph.definition);
             graph.executable.upload(device_.stream);
+            // The grammar graph forks the mask exchange; capture needs only its fixed addresses.
+            Graph& grammar = grammar_graphs_[static_cast<std::size_t>(b - 1)];
+            grammar.definition.capture(device_.stream,
+                                       [this, b] { enqueue_grammar_decode(b, device_.stream); });
+            grammar.executable.instantiate(grammar.definition);
+            grammar.executable.upload(device_.stream);
         }
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     }
@@ -246,12 +254,11 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
         static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
         static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    *it = LaneControl{.open       = true,
-                      .position   = 0,
-                      .reserved   = reserve_tokens,
-                      .sampling   = sampling,
-                      .history    = {},
-                      .mask_armed = false};
+    *it = LaneControl{.open     = true,
+                      .position = 0,
+                      .reserved = reserve_tokens,
+                      .sampling = sampling,
+                      .history  = {}};
     return lane;
 }
 
@@ -266,20 +273,6 @@ void Program::close_lane(Lane lane) {
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
     validate_sampling(sampling);
     open_control(lane).sampling = sampling;
-}
-
-void Program::set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words) {
-    LaneControl& l = open_control(lane);
-    if (words.size() != static_cast<std::size_t>(kAllowedTokenWords)) {
-        throw std::invalid_argument("DeepSeek program: an eligibility bitset has 4040 words");
-    }
-    // Ordered before the sampling call on the compute stream; a pageable source is staged before
-    // the call returns, so the caller may reuse the words.
-    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint32_t*>(masks_.p) +
-                                   static_cast<std::ptrdiff_t>(lane) * kAllowedTokenWords,
-                               words.data(), words.size_bytes(), cudaMemcpyHostToDevice,
-                               device_.stream));
-    l.mask_armed = true;
 }
 
 std::int64_t Program::position(Lane lane) const {
@@ -321,10 +314,6 @@ ops::SamplingConfig Program::sampling_config(Lane lane) const {
         config.suppressed_tokens[i] = s.suppressed_tokens[i];
     }
     config.typical_exclude = s.typical_exclude;
-    if (lanes_[static_cast<std::size_t>(lane)].mask_armed) {
-        config.allowed_token_words = static_cast<const std::uint32_t*>(masks_.p) +
-                                     static_cast<std::ptrdiff_t>(lane) * kAllowedTokenWords;
-    }
     return config;
 }
 
@@ -345,13 +334,16 @@ void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, st
                                  cudaMemcpyHostToDevice, s));
 }
 
-bool Program::upload_sampling(std::span<const Lane> rows) {
+bool Program::upload_sampling(std::span<const Lane> rows, std::span<const std::uint8_t> masked) {
     ForwardBuffers& b = forward_->buffers();
     auto* configs     = static_cast<ops::SamplingConfig*>(configs_.data());
     auto* enabled     = reinterpret_cast<std::int32_t*>(configs + rows.size());
     bool any          = false;
     for (std::size_t i = 0; i < rows.size(); ++i) {
-        configs[i]        = sampling_config(rows[i]);
+        configs[i] = sampling_config(rows[i]);
+        if (!masked.empty() && masked[i] != 0) {
+            configs[i].allowed_token_words = mask_exchange_->device_row(i);
+        }
         const bool report = lanes_[static_cast<std::size_t>(rows[i])].sampling.top_logprobs;
         enabled[i]        = report ? 1 : 0;
         any               = any || report;
@@ -374,7 +366,6 @@ void Program::read_sampled(std::span<const Lane> rows, bool logprobs, std::span<
     CUDA_CHECK(cudaMemcpyAsync(sampled_.data(), b.sampled.data, copy_bytes, cudaMemcpyDeviceToHost,
                                device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    for (const Lane lane : rows) { lanes_[static_cast<std::size_t>(lane)].mask_armed = false; }
     const auto* base   = static_cast<const std::byte*>(sampled_.data());
     const auto* tokens = reinterpret_cast<const std::int32_t*>(base);
     const auto* lp     = reinterpret_cast<const float*>(base + layout.logprob);
@@ -401,6 +392,45 @@ void Program::prepare(Graph& graph, const std::function<void()>& enqueue) {
     graph.executable.instantiate(graph.definition);
     graph.executable.upload(device_.stream);
 }
+
+bool Program::bind_masks(const RoundMasks* masks, std::size_t rows) {
+    if (masks == nullptr) { return false; }
+    if (masks->masked.size() != rows) {
+        throw std::invalid_argument("DeepSeek program: one mask flag per sampled row");
+    }
+    if (std::none_of(masks->masked.begin(), masks->masked.end(),
+                     [](std::uint8_t flag) { return flag != 0; })) {
+        return false;
+    }
+    mask_exchange_->bind(masks->masked, masks->fill);
+    return true;
+}
+
+namespace {
+
+// Drains the mask exchange when a sampling call unwinds after forking it, so no host node runs
+// against a fill whose referents the caller releases.
+class MaskDrain {
+public:
+    MaskDrain(MaskExchange& exchange, cudaStream_t compute, bool armed) noexcept
+        : exchange_(exchange), compute_(compute), armed_(armed),
+          exceptions_(std::uncaught_exceptions()) {}
+
+    MaskDrain(const MaskDrain&)            = delete;
+    MaskDrain& operator=(const MaskDrain&) = delete;
+
+    ~MaskDrain() {
+        if (armed_ && std::uncaught_exceptions() > exceptions_) { exchange_.drain(compute_); }
+    }
+
+private:
+    MaskExchange& exchange_;
+    cudaStream_t compute_;
+    bool armed_;
+    int exceptions_;
+};
+
+} // namespace
 
 void Program::run(Graph& graph, const std::function<void()>& enqueue) {
     if (options_.execution == DecodeExecution::Eager) {
@@ -490,12 +520,13 @@ void Program::run_prefill_round(const std::function<void()>& forward) {
 }
 
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                              bool last_logits, SampledToken* sample) {
+                              bool last_logits, SampledToken* sample, const RoundMasks* masks) {
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
     const auto t          = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s        = device_.stream;
     const std::int64_t p0 = l.position;
     const auto start      = static_cast<std::int32_t>(p0);
+    const bool masked     = sample != nullptr && bind_masks(masks, 1);
 
     auto* words = static_cast<std::int32_t*>(inputs_.data());
     for (std::int32_t i = 0; i < t; ++i) {
@@ -512,6 +543,10 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     CUDA_CHECK(cudaMemcpyAsync(b.commit_columns.data, commit, sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
 
+    // The mask of the sampled token is built while the sub-chunk's forward runs; the helper's
+    // round joins only the compute stream, so the host branch keeps running past it.
+    const MaskDrain drain(*mask_exchange_, s, masked);
+    cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
     run_prefill_round([&] {
         forward_->layers(t, lane, start, WindowWrite::Stage, s);
         forward_->commit(t, b.commit_columns, 1, s);
@@ -529,9 +564,11 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     }
     if (sample != nullptr) {
         forward_->head(t - 1, 1, s);
-        last_head_columns_ = 1;
-        const Lane rows[]  = {lane};
-        const bool report  = upload_sampling(rows);
+        last_head_columns_              = 1;
+        const Lane rows[]               = {lane};
+        const std::uint8_t row_masked[] = {static_cast<std::uint8_t>(masked ? 1 : 0)};
+        const bool report               = upload_sampling(rows, row_masked);
+        if (masks_ready != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, masks_ready, 0)); }
         forward_->sample(t - 1, 1, ops::kSamplePurposePrefill, s);
         if (report) { forward_->logprobs(1, s); }
         read_sampled(rows, report, std::span(sample, 1));
@@ -540,7 +577,8 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     advance(l, tokens);
 }
 
-PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining) {
+PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining,
+                                  const RoundMasks* masks) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
     if (remaining.empty()) {
@@ -559,13 +597,13 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         const std::size_t count = std::min(chunk, n - first);
         const bool last         = first + count == n;
         prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
-                        last && step.complete ? &step.next : nullptr);
+                        last && step.complete ? &step.next : nullptr, masks);
     }
     return step;
 }
 
 void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
-                     std::span<SampledToken> next) {
+                     std::span<SampledToken> next, const RoundMasks* masks) {
     require_no_pending_verify();
     const auto b = static_cast<std::int32_t>(lanes.size());
     if (b < 1 || b > options_.lanes || tokens.size() != lanes.size() ||
@@ -590,9 +628,19 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
             EngramFeeder::Segment{l.history, tokens.subspan(static_cast<std::size_t>(i), 1)};
     }
     upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), b);
-    const bool report = upload_sampling(lanes);
-    cudaStream_t s    = device_.stream;
+    const bool masked = bind_masks(masks, lanes.size());
+    const bool report =
+        upload_sampling(lanes, masked ? masks->masked : std::span<const std::uint8_t>{});
+    cudaStream_t s = device_.stream;
+    const MaskDrain drain(*mask_exchange_, s, masked);
+    // The grammar graph's mask exchange runs inside the helper's round: its sampling waits for
+    // the masks, and finish_round waits for that sampling.
     run_round(b, 1, [&] {
+        if (masked) {
+            run(grammar_graphs_[static_cast<std::size_t>(b - 1)],
+                [this, b, s] { enqueue_grammar_decode(b, s); });
+            return;
+        }
         run(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b, s] {
             forward_->layers(b, 0, 0, WindowWrite::Append, s);
             forward_->commit(b, forward_->buffers().iota_columns, b, s);
@@ -607,6 +655,16 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         advance(lanes_[static_cast<std::size_t>(lanes[static_cast<std::size_t>(i)])],
                 tokens.subspan(static_cast<std::size_t>(i), 1));
     }
+}
+
+void Program::enqueue_grammar_decode(std::int32_t b, cudaStream_t s) {
+    // The exchange forks at the start of the forward and joins only the sampling.
+    cudaEvent_t ready = mask_exchange_->enqueue(s, static_cast<std::size_t>(b));
+    forward_->layers(b, 0, 0, WindowWrite::Append, s);
+    forward_->commit(b, forward_->buffers().iota_columns, b, s);
+    forward_->head(0, b, s);
+    CUDA_CHECK(cudaStreamWaitEvent(s, ready, 0));
+    forward_->sample(0, b, ops::kSamplePurposeDecode, s);
 }
 
 void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
@@ -764,13 +822,14 @@ std::optional<ExpertHelperMemorySummary> Program::helper_memory() const noexcept
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
         const runtime::expert_offload::ExpertHelperMemory m = helpers_->hot().memory();
-        return ExpertHelperMemorySummary{.free_at_start_bytes    = m.free_at_start_bytes,
-                                         .reserve_bytes          = m.reserve_bytes,
-                                         .record_bytes           = m.record_bytes,
-                                         .nonrecord_device_bytes = m.nonrecord_device_bytes,
-                                         .cuda_device_bytes      = m.cuda_device_bytes,
-                                         .mailbox_host_bytes     = m.mailbox_host_bytes,
-                                         .record_counts          = {}};
+        return ExpertHelperMemorySummary{.free_at_start_bytes      = m.free_at_start_bytes,
+                                         .reserve_bytes            = m.reserve_bytes,
+                                         .record_bytes             = m.record_bytes,
+                                         .nonrecord_device_bytes   = m.nonrecord_device_bytes,
+                                         .cuda_device_bytes        = m.cuda_device_bytes,
+                                         .mailbox_host_bytes       = m.mailbox_host_bytes,
+                                         .record_counts            = {},
+                                         .cuda_panels_in_workspace = false};
     }
 #endif
     return std::nullopt;

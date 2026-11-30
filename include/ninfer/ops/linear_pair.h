@@ -30,7 +30,8 @@ void linear_pair(const Tensor& x, const Weight& first_weight, const Weight& seco
  *   second_out[:,t] = linear(x[:,t], second_weight).
  *
  * Registered pairs (first, second): W8G32_F16S [1280,5120] with [512,5120] (attn_q_a with
- * attn_kv) and GGML_Q5_K [2304,5120] with [2304,5120] (the shared expert's gate and up); other
+ * attn_kv) and GGML_Q5_K or W8G32_F16S [2304,5120] with [2304,5120] (the target's and the DSpark
+ * drafter's shared-expert gate and up); other
  * pairs throw. `x` is an I8G32 activation [K,T] (a column
  * slice is admitted); the outputs are contiguous, 16-byte-aligned, of one dtype (FP32 or BF16),
  * [N_first,T] and [N_second,T], and do not overlap each other, `x` or the weights. Every T that

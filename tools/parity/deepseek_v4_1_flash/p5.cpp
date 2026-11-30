@@ -17,6 +17,7 @@
 // JSON summary and exits 2 when a gate fails.
 
 #include "artifact/reader.h"
+#include "core/expert_helper_pci.h"
 #include "core/device.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
@@ -98,7 +99,7 @@ Options parse(int argc, char** argv) {
         } else if (a == "--speed-rounds") {
             o.speed_rounds = std::stoi(take());
         } else if (a == "--expert-helper-pci") {
-            o.helper_pci = take();
+            o.helper_pci = ninfer::normalize_helper_pci(take());
         } else if (a.starts_with("--")) {
             throw std::invalid_argument("unknown option " + std::string(a));
         } else {

@@ -68,18 +68,21 @@ void index_select_launch(const Tensor& index_query, const Tensor& head_weights,
                          const IndexSelectPlan& plan, const IndexSelectWorkspace& workspace,
                          cudaStream_t stream);
 
-// Key splits per (column, head group) of sparse_mqa_attention for `columns` columns of
-// `selected` selection entries (0 without a selection): the largest count that keeps the call in
-// one wave at one CTA per SM, at most one split per 64-slot chunk, with no more clusters than the
+// Key splits per (column, head group) of sparse_mqa_attention for `columns` columns of `slots` key
+// slots (the window's plus the selection entries): the largest count that keeps the call in one
+// wave at one CTA per SM, at most one split per 64-slot chunk, with no more clusters than the
 // device holds at once (clusters of one CTA per SM pack into GPCs).
-[[nodiscard]] int attention_splits(std::int32_t columns, std::int32_t selected);
+[[nodiscard]] int attention_splits(std::int32_t columns, std::int32_t slots);
 
 // Bytes of the merge partials of a split call (zero when the call does not split).
-[[nodiscard]] std::size_t attention_workspace_bytes(std::int32_t columns, std::int32_t selected);
+[[nodiscard]] std::size_t attention_workspace_bytes(std::int32_t columns, std::int32_t slots);
 
-// Exactly one of out_bf16 and out_i8g32 is non-null; partials holds
-// attention_workspace_bytes(T, selected) bytes (null when that is zero).
-void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions, const Tensor& lanes,
+// Exactly one of out_bf16 and out_i8g32 is non-null. With window_ends (the block window) the
+// window has kSparseMqaBlockWindow slots ending at window_ends[t], and staging and selection are
+// null; otherwise kSparseMqaWindow slots ending at each column's position. partials holds
+// attention_workspace_bytes(T, slots) bytes (null when that is zero).
+void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions,
+                                 const Tensor* window_ends, const Tensor& lanes,
                                  const SwaRing& ring, const SwaStaging* staging,
                                  const SparseMqaSelection* selection, const Tensor& sinks,
                                  TailRope rope, Tensor* out_bf16, I8G32Activation* out_i8g32,

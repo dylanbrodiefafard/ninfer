@@ -18,7 +18,7 @@ The storage registry contains exactly these identities:
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | positive rank 2 `[N,K]` | 256 bytes |
 | `moe-expert-tiles-v1` | tensor layout | `F3G32_E4M3FN`, `E2M1G16_E4M3FN` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
 | `ggml-block-rows-v1` | tensor layout | `GGML_Q5_K` | rank 2 `[N,K]` or 3 `[G,N,K]`, `K % 256 == 0` | 256 bytes |
-| `iq-lane-tiles-v1` | tensor layout | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS` | rank 3 `[E,N,K]`, `N % 16 == 0`, `K % 256 == 0` | 256 bytes |
+| `iq-lane-tiles-v1` | tensor layout | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `MXFP4_E2M1` | rank 3 `[E,N,K]`, `N % 16 == 0`, `K % 256 == 0` | 256 bytes |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped
@@ -381,12 +381,13 @@ attention output does. Layout decoding returns each block's fields exactly.
 ### 8.1 Geometry
 
 The logical shape `[E,N,K]` is `E` matrices of `N` rows by `K` in one GGUF IQ format with block
-size `B` (56, 66 or 74 bytes per 256 weights). Matrix `e` is plane `e`; a plane is `N/16` tiles
-by `K/256` chunks, and chunk `(m, q)` holds the 16 GGUF blocks of rows `16 m + rho`
+size `B` (56, 66 or 74 bytes per 256 weights), or in `MXFP4_E2M1` with its 136-byte row segment
+(`tensor-formats.md` Section 3.7) as the block. Matrix `e` is plane `e`; a plane is `N/16` tiles
+by `K/256` chunks, and chunk `(m, q)` holds the 16 blocks of rows `16 m + rho`
 (`rho` in `[0,16)`) for super-block `q`:
 
 ```text
-chunk_bytes   = 16 * B                      (896, 1056 or 1184)
+chunk_bytes   = 16 * B                      (896, 1056, 1184 or 2176)
 plane_bytes   = (N / 16) * (K / 256) * chunk_bytes
 chunk (m, q)  at e * plane_bytes + (m * K / 256 + q) * chunk_bytes
 payload_bytes = E * plane_bytes
@@ -398,8 +399,9 @@ aligned, and every stream below starts 16-byte aligned within its chunk.
 Lane `L = 4 g + t` (`L` in `[0,32)`, one 32-lane warp or wave) owns local rows `g` (`r = 0`) and
 `g + 8` (`r = 1`) and, in every sub-block `ib` (K offsets `32 ib .. 32 ib + 31` of the chunk), the
 eight-weight group `t` (K offsets `32 ib + 8 t .. 32 ib + 8 t + 7`). Entry `e = 2 ib + r` names the
-lane's (row, sub-block) pair. All fields below are copies of the GGUF fields of
-`tensor-formats.md` Section 3.6 for row `g + 8 r`; multi-byte stream words are little-endian.
+lane's (row, sub-block) pair. All fields below are copies of the block fields of
+`tensor-formats.md` Sections 3.6 and 3.7 for row `g + 8 r`; multi-byte stream words are
+little-endian.
 
 This ownership is chosen for exact int8 matrix instructions, whose K step sums in int32 and must
 not mix weight scales. A sm_120a m16n8k32 step covers one sub-block of 16 rows, and its A
@@ -443,17 +445,33 @@ word; the 3-bit scales keep their 48 bits. A chunk therefore has the blocks' byt
 ### 8.5 Routed-expert device record
 
 The DeepSeek-V4.1-Flash target stores a layer's routed experts as two `iq-lane-tiles-v1` tensors,
-`routed_experts/gate_up` `[192, 4608, 5120]` and `routed_experts/down` `[192, 5120, 2304]`, each in
-the layer's codec for that matrix (`deepseek-v4.1-flash-artifact.md`). Row `16 m + rho` of the
+`routed_experts/gate_up` `[E, 4608, 5120]` and `routed_experts/down` `[E, 5120, 2304]`, each in
+the layer's codec for that matrix (`deepseek-v4.1-flash-artifact.md`): E = 192 in an IQ codec
+for a target layer, E = 64 in `MXFP4_E2M1` for a DSpark drafter stage. Row `16 m + rho` of the
 gate|up matrix is gate row `8 m + rho` for `rho < 8` and up row `8 m + rho - 8` otherwise, so tile
 `m` yields eight complete intermediate rows.
 
 The device record of expert `e` is plane `e` of `gate_up` followed by plane `e` of `down`: a byte
 copy of two payload spans, `gate_up_plane_bytes + down_plane_bytes` long (7,741,440 to 10,229,760
-bytes, the expert's GGUF byte count). It is one contract for the sm_120a and gfx1201 expert
+bytes, the expert's GGUF byte count; 18,800,640 bytes for an MXFP4 drafter expert). It is one
+contract for the sm_120a and gfx1201 expert
 kernels: residency moves records byte for byte between the devices, and no device repacks them.
 The record's down plane starts at a 256-byte multiple (every DeepSeek plane is a multiple of 256
 bytes), and each plane's chunks are located by Section 8.1 with its own codec.
+
+### 8.6 `MXFP4_E2M1` chunk (2176 bytes)
+
+```text
+[0, 2048)     u32 at 512 (e / 4) + 16 L + 4 (e % 4)   segment bytes 8 + 16 ib + 4 t .. +3 of row
+                                                      g + 8 r: the eight codes of group t,
+                                                      sub-block ib (code k, weight 32 ib + 8 t + k,
+                                                      in bits 4 k .. 4 k + 3)
+[2048, 2176)  byte 2048 + 16 g + 8 r + ib              scale word s[ib] of row g + 8 r
+```
+
+A lane's four code words of entries `4 j .. 4 j + 3` form one 16-byte load at `512 j + 16 L`, and
+quad `g`'s sixteen scale bytes one 16-byte load at `2048 + 16 g`. The chunk holds exactly its 16
+segments' bytes.
 
 ## 9. `raw-bytes-v1`
 

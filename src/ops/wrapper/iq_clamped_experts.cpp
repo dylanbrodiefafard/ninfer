@@ -56,10 +56,12 @@ struct WorkspaceBytes {
     return tokens > detail::kIqFp32ContributionMaxTokens;
 }
 
-constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens) {
-    const auto assignments = static_cast<std::size_t>(tokens) * detail::kIqSlots;
+constexpr WorkspaceBytes workspace_bytes(IqExpertRouting routing, std::int32_t tokens) {
+    const auto assignments =
+        static_cast<std::size_t>(tokens) * static_cast<std::size_t>(detail::iq_slots(routing));
     const auto groups = static_cast<std::size_t>(kIqExpertIntermediate / detail::kI8G32GroupRows);
-    return {static_cast<std::size_t>(detail::iq_experts_max_jobs(tokens)) * sizeof(detail::MoeJob),
+    return {static_cast<std::size_t>(detail::iq_experts_max_jobs(routing, tokens)) *
+                sizeof(detail::MoeJob),
             sizeof(detail::MoeJobSchedule),
             assignments * sizeof(std::int32_t),
             assignments * kIqExpertIntermediate,
@@ -69,15 +71,16 @@ constexpr WorkspaceBytes workspace_bytes(std::int32_t tokens) {
 }
 
 // High-water bytes from a 256-byte aligned cursor: internal alignment gaps, no trailing padding.
-constexpr std::size_t workspace_total(std::int32_t tokens) {
-    const WorkspaceBytes bytes = workspace_bytes(tokens);
+constexpr std::size_t workspace_total(IqExpertRouting routing, std::int32_t tokens) {
+    const WorkspaceBytes bytes = workspace_bytes(routing, tokens);
     return align_up(bytes.jobs) + align_up(bytes.schedule) + align_up(bytes.sorted) +
            align_up(bytes.h_codes) + align_up(bytes.h_params) + bytes.contributions;
 }
 
 } // namespace
 
-std::size_t iq_clamped_experts_workspace_capacity_bytes(std::int32_t max_tokens) {
+std::size_t iq_clamped_experts_workspace_capacity_bytes(IqExpertRouting routing,
+                                                        std::int32_t max_tokens) {
     if (max_tokens < 1 || max_tokens > kIqExpertsMaxTokens) {
         throw std::invalid_argument(
             "iq_clamped_experts_workspace_capacity_bytes: max_tokens must be in [1,4096]");
@@ -86,7 +89,7 @@ std::size_t iq_clamped_experts_workspace_capacity_bytes(std::int32_t max_tokens)
     // take the maximum.
     std::size_t capacity = 0;
     for (std::int32_t tokens = 1; tokens <= max_tokens; ++tokens) {
-        capacity = std::max(capacity, workspace_total(tokens));
+        capacity = std::max(capacity, workspace_total(routing, tokens));
     }
     return capacity;
 }
@@ -97,16 +100,21 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
                         cudaStream_t stream) {
     const std::int32_t tokens = detail::validate_i8g32_activation(x, kIqExpertHidden, kOp);
     require(tokens <= kIqExpertsMaxTokens, "T must be in [1,4096]");
-    require_tensor(expert_ids, DType::I32, kIqExpertRoutesPerToken, tokens,
-                   "expert_ids must be aligned contiguous I32 [6,T]");
-    require_tensor(route_weights, DType::FP32, kIqExpertRoutesPerToken, tokens,
-                   "route_weights must be aligned contiguous FP32 [6,T]");
-    require_tensor(experts.records, DType::I64, kIqExpertsPerLayer, 1,
-                   "records must be aligned contiguous I64 [192]");
+    const IqExpertRouting routing = experts.routing;
+    require(routing == IqExpertRouting::Target || routing == IqExpertRouting::Dspark,
+            "routing must be Target or Dspark");
+    const std::int32_t routes = iq_routing_routes(routing);
+    require_tensor(expert_ids, DType::I32, routes, tokens,
+                   "expert_ids must be aligned contiguous I32 [K,T]");
+    require_tensor(route_weights, DType::FP32, routes, tokens,
+                   "route_weights must be aligned contiguous FP32 [K,T]");
+    require_tensor(experts.records, DType::I64, iq_routing_experts(routing), 1,
+                   "records must be aligned contiguous I64 [E]");
     for (const IqExpertCodec codec : {experts.codecs.gate_up, experts.codecs.down}) {
-        require(codec == IqExpertCodec::Iq1M || codec == IqExpertCodec::Iq2Xxs ||
-                    codec == IqExpertCodec::Iq2Xs,
-                "codecs must be IQ1_M, IQ2_XXS or IQ2_XS");
+        const bool iq = codec == IqExpertCodec::Iq1M || codec == IqExpertCodec::Iq2Xxs ||
+                        codec == IqExpertCodec::Iq2Xs;
+        require(routing == IqExpertRouting::Target ? iq : codec == IqExpertCodec::Mxfp4,
+                "codecs must be IQ1_M, IQ2_XXS or IQ2_XS for Target routing and MXFP4 for Dspark");
     }
     require_tensor(y, DType::FP32, kIqExpertHidden, tokens,
                    "y must be aligned contiguous FP32 [5120,T]");
@@ -115,13 +123,13 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
         require(!overlaps(y, *input), "y must be disjoint from every input");
     }
     if (local_experts != nullptr) {
-        require_tensor(*local_experts, DType::I32, kIqExpertMaskWords, 1,
-                       "local_experts must be aligned contiguous I32 [6]");
+        require_tensor(*local_experts, DType::I32, iq_expert_mask_words(routing), 1,
+                       "local_experts must be aligned contiguous I32 [E / 32]");
         require(!overlaps(y, *local_experts), "y must be disjoint from local_experts");
     }
 
     auto scope                 = workspace.scope();
-    const WorkspaceBytes bytes = workspace_bytes(tokens);
+    const WorkspaceBytes bytes = workspace_bytes(routing, tokens);
     const auto carve           = [&](std::size_t size) {
         return workspace.alloc_bytes(size, kWorkspaceAlign).data;
     };
@@ -146,6 +154,7 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
     operands.expert_ids    = static_cast<const std::int32_t*>(expert_ids.data);
     operands.route_weights = static_cast<const float*>(route_weights.data);
     operands.records       = static_cast<const std::uint64_t*>(experts.records.data);
+    operands.routing       = routing;
     operands.codecs        = experts.codecs;
     operands.local_experts =
         local_experts != nullptr ? static_cast<const std::uint32_t*>(local_experts->data) : nullptr;

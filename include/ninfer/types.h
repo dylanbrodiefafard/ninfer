@@ -944,8 +944,11 @@ struct ExpertHelperMemorySummary {
     std::size_t nonrecord_device_bytes = 0;
     std::size_t cuda_device_bytes      = 0;
     std::size_t mailbox_host_bytes     = 0;
-    // NVFP4, F3G32, respectively.
+    // NVFP4, F3G32, respectively (Flash-Next; zero for DeepSeek's IQ records).
     std::array<std::int32_t, 2> record_counts{};
+    // Whether the helper's CUDA panels are part of the reported workspace (Flash-Next) or
+    // allocated beside it (DeepSeek).
+    bool cuda_panels_in_workspace = false;
 };
 
 struct MemorySummary {

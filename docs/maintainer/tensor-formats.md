@@ -53,6 +53,13 @@ tensors of the DeepSeek-V4.1-Flash GSQ-RCO Coder (Section 3.6, admission record 
 | `GGML_IQ2_XS` | `IQ2_XS` (17) | 74 B per 256 weights | 9-bit index into `iq2xs_grid` per 8 weights, 7-bit even-parity signs | FP16 super-block scale, 4-bit scale per 16 |
 | `GGML_Q5_K` | `Q5_K` (13) | 176 B per 256 weights | unsigned 5-bit code per weight | FP16 `d` and `dmin`, 6-bit scale and min per 32 |
 
+`MXFP4_E2M1` admits the OCP microscaling FP4 element format exactly, for the routed experts of the
+DeepSeek-V4.1-Flash DSpark drafter (Section 3.7, admission record Section 11.4):
+
+| Canonical name | Code | K group | Block scale |
+|---|---|---:|---|
+| `MXFP4_E2M1` | E2M1, 4 bits/weight | 32 | one UE8M0 power of two per group |
+
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
 `W8G64_F16S` do not become valid merely because their components look familiar. The use of a
@@ -466,6 +473,33 @@ these formats. GGUF `Q8_0` is not a NInfer format: it maps losslessly onto `W8G3
 5.2), with a negative scale negating its codes, a signed-zero scale becoming `+0` with zero codes,
 and code `−128` or a non-finite scale failing conversion.
 
+### 3.7 Microscaling FP4: `MXFP4_E2M1`
+
+`MXFP4_E2M1` represents a matrix `[N,K]` (`K % 256 == 0`) as row segments of 256 weights: segment
+`q` of row `n` holds weights `256 q .. 256 q + 255` in eight 32-weight sub-blocks `ib`, as 136
+bytes:
+
+```text
+bytes [0, 8)      s[ib], the UE8M0 scale word of sub-block ib
+bytes [8, 136)    code pairs: byte 8 + j holds the code of weight 2 j in bits 0..3 and of weight
+                  2 j + 1 in bits 4..7 (j in [0, 128))
+w = e2m1(code) * 2^(s[ib] - 127)      for weight 32 ib + k
+```
+
+`e2m1(c)` is the OCP E2M1 element: sign bit 3, exponent bits 2..1 with bias 1, mantissa bit 0, no
+infinities or NaN, so magnitudes `{0, 0.5, 1, 1.5, 2, 3, 4, 6}` and code 8 is −0. `s` in
+`[0, 252]` is valid (the scale `2^(s − 127)` spans `2^-127 .. 2^125`); the OCP words 253 and 254,
+whose larger codes overflow binary32, and the NaN word 255 are not admitted and fail conversion.
+Every value is a signed number of at most two significant bits times a power of two in
+`2^-128 .. 2^127`, exact in binary32 (including the binary32 subnormals at `s <= 1`) and in
+binary64; the largest magnitude is `6 * 2^125 = 1.5 * 2^127`. The segment is the OCP MX
+block in the order of the source checkpoint (a `float4_e2m1fn_x2` byte pair per two weights with
+the even weight in the low nibble, and one `float8_e8m0fnu` scale per 32 weights); the producer
+copies codes and scale words unchanged, rejecting a scale word above 252. The decode oracle is the
+formula above (`tools/reference/deepseek_v4_1_flash/verify_dspark.py` from the checkpoint and
+`ninfer_decode.py` from the stored layout); integer-activation (A8) execution is a private
+implementation profile.
+
 ## 4. Grouped signed-integer tensor model
 
 ### 4.1 Shape and group axis
@@ -853,8 +887,9 @@ The registry contains no implicit or reserved support for:
   scheme; the four `GGML_` formats are exact codecs with their own names;
 - GPTQ or AWQ serialization dialects as scheme aliases;
 - any other persistent FP8, FP4, microscaling, or shared-exponent format; `NVFP4` registers only
-  the exact E2M1/E4M3FN/divisor contract in Section 3.3 and the row-scaled FP8 identity
-  registers only the E4M3FN/BF16-multiplier contract in Section 3.4;
+  the exact E2M1/E4M3FN/divisor contract in Section 3.3, the row-scaled FP8 identity
+  registers only the E4M3FN/BF16-multiplier contract in Section 3.4, and `MXFP4_E2M1` only the
+  E2M1/UE8M0-per-32 contract in Section 3.7 (no MXFP6, MXFP8 or MXINT8);
 - activation, KV-cache, or recurrent-state quantization.
 
 These are exclusions, not judgments that the methods are poor. They have materially different
@@ -938,6 +973,30 @@ NInfer product owns.
   target's M0 stage.
 - **Cost.** One converter, one layout codec, the kernels and these definitions; the formats retire
   with their only target.
+
+### 11.4 Admission record: `MXFP4_E2M1` (2026-11-29)
+
+`MXFP4_E2M1` is admitted for the DSpark drafter of `deepseek-v4.1-flash/gsq-rco-coder`
+(`deepseek-v4.1-flash-artifact.md` Section 10, plans/deepseek-v4.1-flash.md decision D4):
+
+- **Tensors.** The routed experts kept by the drafter (64 of 128 per stage, three stages; `w1`,
+  `w3` and `w2` of each) of `deepseek-ai/DeepSeek-V4.1-Flash-1017`'s `mtp.*` namespace, which the
+  checkpoint stores as MXFP4.
+- **Need.** The checkpoint's experts exist only as these codes. `E2M1G16_E4M3FN` represents them
+  exactly too (a power-of-two scale is an E4M3FN multiple of two E2M1 groups), but it needs
+  4.5 bits per weight, a per-matrix FP32 multiplier spanning the scales' 14-binade range and a
+  different kernel; `MXFP4_E2M1` stores the source's 4.25 bits per weight unchanged and fits the
+  existing int8 expert kernels with one power-of-two factor per 32 weights.
+- **Quality basis.** Lossless ingest of the publisher's checkpoint; the target's M0 stage measured
+  the drafter's acceptance with these exact experts (0.803 per-hop on generated coding text
+  under p-less 1.5 with the 64-expert pruning, against 0.806 with all 128).
+- **Representation and oracle.** Section 3.7.
+- **Layout.** `iq-lane-tiles-v1` (`storage-layouts.md` Section 8.6), a lossless rearrangement into
+  the routed-expert record of Section 8.5 of that document.
+- **Kernels.** The sm_120a `iq_clamped_experts` routes: E2M1 codes decode exactly to int8 twice
+  their value, int8 MMA with I8G32 activations, and each 32-weight sum scaled by `2^(s − 128)`.
+- **Cost.** One layout codec, one kernel decode and these definitions; the format retires with
+  the drafter.
 
 ## 12. Required conformance evidence
 
