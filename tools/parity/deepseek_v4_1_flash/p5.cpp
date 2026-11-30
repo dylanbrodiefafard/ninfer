@@ -21,6 +21,7 @@
 #include "core/device.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+#include "targets/startup_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -74,7 +75,7 @@ struct Options {
     std::int32_t prompt       = 1100;
     std::int32_t steps        = 32;
     std::int32_t speed_rounds = 64;
-    std::string helper_pci;
+    std::vector<std::string> helper_pcis;
     std::vector<fs::path> panels;
 };
 
@@ -99,7 +100,7 @@ Options parse(int argc, char** argv) {
         } else if (a == "--speed-rounds") {
             o.speed_rounds = std::stoi(take());
         } else if (a == "--expert-helper-pci") {
-            o.helper_pci = ninfer::normalize_helper_pci(take());
+            ninfer::append_helper_pci(o.helper_pcis, take());
         } else if (a.starts_with("--")) {
             throw std::invalid_argument("unknown option " + std::string(a));
         } else {
@@ -349,6 +350,8 @@ double speed(ds::Program& program, const std::vector<Stream>& streams, std::int3
 }
 
 int run(const Options& o) {
+    static_cast<void>(
+        ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
     const std::vector<Stream> streams = read_streams(o);
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
@@ -360,7 +363,9 @@ int run(const Options& o) {
                                            .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
                                            .max_context        = kMaxContext,
                                            .max_verify_width   = 8,
-                                           .expert_helper_pci  = o.helper_pci},
+                                           .expert_helper_pci  = o.helper_pcis.empty()
+                                                                     ? std::string{}
+                                                                     : o.helper_pcis.front()},
                         device);
     nlohmann::json summary;
     const ds::Program::Memory memory = program.memory();

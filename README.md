@@ -404,7 +404,9 @@ an immutable subset of the routed experts in decode, verification and prefill; o
 remains the primary. Routing, shared experts, the draft network and all request state stay on
 CUDA. This is not a general ROCm port or
 a multi-GPU Engine. The flag defaults off; ordinary OFF builds discover no HIP toolchain and
-reject the option explicitly. See the [dual-card build recipe](docs/maintainer/code-quality.md#opt-in-dual-card-development-container).
+reject the option explicitly. A second address is accepted for startup validation only;
+[two-helper execution is refused](docs/cli.md#experimental-flash-next-expert-helper).
+See the [dual-card build recipe](docs/maintainer/code-quality.md#opt-in-dual-card-development-container).
 
 Dual-card runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent
 in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime also honors
