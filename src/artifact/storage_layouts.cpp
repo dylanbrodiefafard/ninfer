@@ -50,8 +50,9 @@ QuantGeometry quant_geometry(NumericFormat format) {
 
 constexpr std::uint64_t kSuperBlockK = 256;
 
-// Bytes of one 256-weight GGUF super-block (ggml-common.h block_iq1_m, block_iq2_xxs,
-// block_iq2_xs, block_q5_K) of a format that `layout` admits.
+// Bytes of one 256-weight row segment of a format that `layout` admits: a GGUF super-block
+// (ggml-common.h block_iq1_m, block_iq2_xxs, block_iq2_xs, block_q5_K), or the MXFP4_E2M1
+// segment of eight UE8M0 scales and 128 code bytes (storage-layouts.md Section 8.6).
 std::uint64_t ggml_block_bytes(NumericFormat format, StorageLayout layout) {
     if (layout == StorageLayout::IqLaneTilesV1) {
         switch (format) {
@@ -61,9 +62,11 @@ std::uint64_t ggml_block_bytes(NumericFormat format, StorageLayout layout) {
             return 66;
         case NumericFormat::GGML_IQ2_XS:
             return 74;
+        case NumericFormat::MXFP4_E2M1:
+            return 136;
         default:
-            throw ArtifactError(
-                "iq-lane-tiles-v1 requires GGML_IQ1_M, GGML_IQ2_XXS, or GGML_IQ2_XS");
+            throw ArtifactError("iq-lane-tiles-v1 requires GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, "
+                                "or MXFP4_E2M1");
         }
     }
     if (format != NumericFormat::GGML_Q5_K) {
@@ -118,6 +121,8 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "GGML_IQ2_XS";
     case NumericFormat::GGML_Q5_K:
         return "GGML_Q5_K";
+    case NumericFormat::MXFP4_E2M1:
+        return "MXFP4_E2M1";
     }
     return {};
 }
