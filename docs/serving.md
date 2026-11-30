@@ -22,11 +22,12 @@ Vision is disabled by default: its weights, Vision scratch phase, and frozen req
 buffer are not allocated, and media
 requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` when the
 server must accept image or video input. Speculative residency is likewise frozen by
-`--spec none|dflash` and `--draft-tokens`. Omitting `--spec` inspects the artifact directory:
+`--spec none|dflash|dspark` and `--draft-tokens`. Omitting `--spec` inspects the artifact directory:
 a supported Qwen3.8-27B NVFP4 file containing DFlash2 selects seven draft tokens, adaptive drafting
 and the optimized proposal head. A Flash-Next companion selects adaptive drafting with a K3
 ceiling, or K5 with `--expert-helper-pci` (the widest default arm of the running placement's table),
-and the full shared head. A base file stays non-speculative. `--spec none` disables
+and the full shared head. A DeepSeek-V4.1-Flash file with its `dspark/` companion selects
+adaptive DSpark with a K5 ceiling. A base file stays non-speculative. `--spec none` disables
 speculation explicitly. MTP execution is disabled.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen3.8-27B DFlash2 is available
 when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes

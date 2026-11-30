@@ -117,15 +117,19 @@ enum class SpeculativeBackend : std::uint8_t {
     // Private artifact/state tag. Product entry points reject MTP execution.
     Mtp,
     DFlash,
+    // The DeepSeek-V4.1-Flash DSpark drafter (its dspark/ companion).
+    DSpark,
 };
 
 inline void validate_speculative_backend(SpeculativeBackend backend) {
     switch (backend) {
     case SpeculativeBackend::None:
     case SpeculativeBackend::DFlash:
+    case SpeculativeBackend::DSpark:
         return;
     case SpeculativeBackend::Mtp:
-        throw std::invalid_argument("MTP execution is disabled; use DFlash or ordinary decoding");
+        throw std::invalid_argument(
+            "MTP execution is disabled; use DFlash, DSpark or ordinary decoding");
     }
     throw std::invalid_argument("invalid speculative backend");
 }

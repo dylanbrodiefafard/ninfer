@@ -937,6 +937,8 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
             }
         }
         break;
+    case SpeculativeBackend::DSpark:
+        throw std::invalid_argument("DSpark is not supported by this target");
     }
     if (options.speculative.adaptive_draft &&
         options.speculative.backend == SpeculativeBackend::None) {
