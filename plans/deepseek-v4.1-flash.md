@@ -1683,6 +1683,95 @@ prompts of 1.6k-3.9k tokens, the Engine real test, `tools/bench/run_constrained_
   partially published walks are excluded by the host settlement gate; there is no isolated test
   for the gate.
 
+**S11b follow-up: helper round timing.** The same HTTP C8/C12 waves were repeated with wall-clock
+instrumentation from Engine dispatch to publication. A draft-only trace also counted distinct
+MXFP4 records across the three stages. The instrumentation was diagnostic, not a product change.
+
+| Panel | C | Repeat tok/s: adaptive / resident K0 | Adaptive batches K0–K5 (K0↔K1 transitions) | Full batch: K0 median ms (resident); K1/K2 median ms and committed tokens per row (adaptive) |
+|---|---:|---:|---|---|
+| Code | 8 | 196.8 / 137.5 | 1/54/27/59/2/0 (0) | 35.6; 49.0/64.2 ms, 1.72/2.16 tokens |
+| Code | 12 | 229.1 / 133.7 | 1/10/130/6/0/0 (1) | 44.0; 52.2/82.8 ms, 1.50/2.23 tokens |
+| Prose | 8 | 91.3 / 84.5 | 132/82/7/3/9/0 (10) | 94.9; 129.3/118.8 ms, 1.64/2.02 tokens |
+| Prose | 12 | 103.5 / 75.3 | 108/30/79/0/1/1 (7) | 128.3; 184.1/199.1 ms, 1.60/2.00 tokens |
+
+- **No demonstrated C12 policy fault.** The first prose wave's −18% did not reproduce. The
+  repeat spent 108 of 219 batches at K0, versus 98 of 214 originally. Forced K0 had one 9.93 s
+  stall at C12 prose and one 3.83 s stall at C8 code. Excluding those individual rounds for
+  diagnostic purposes changes the respective resident rates to 95.1 and 176.2 tok/s, not to a
+  new qualification result. The stall cause and the cause of the original loss are unresolved.
+- At B12 prose, the dispatched K1/K2 rounds cost 1.37×/1.48× the median K0 of the adaptive wave
+  (134.6 ms), below the table's 1.57×/1.89×, while producing 1.60×/2.00× the committed tokens.
+  The B12 code K2 median is 1.88× resident K0, close to its 1.89× price. These are selected,
+  unmatched rounds, not paired counterfactuals or grounds to lower the table. The B12 code K1
+  and B8 prose K2 measurements had only one and six full-batch samples, respectively.
+  Throughput alone cannot distinguish route changes between generated trajectories from a
+  mispriced arm.
+- The first C12 prose wave had only six adjacent K0↔K1 transitions. The periodic K1 probe
+  cannot account for the 7.9 s wall gap at steady round prices: after the initial choice, 98
+  K0 rounds fund at most three such probes, even if none accepts. A single perfect K2 row
+  among eleven zero-acceptance rows yields only 1.17 tokens per row against a 1.89× batch price;
+  the selector does not divide rectangular cost by the number of contributing rows. No masks
+  were active in either instrumented adaptive panel. The timing includes graph launch and
+  settlement; the highest C12 adaptive prose round was 255 ms, with no multi-second adaptive
+  stall in this repeat. The data do not isolate cold verification graph cost in the first wave.
+- A forced-K0 A/B that suppressed both feature capture and ring projection, keeping the drafter
+  and target placement resident, gave 35.9 ms median at C8 code versus 35.6 ms with the ring.
+  There is no material steady-round penalty from the ring on that cell. The next, C8 prose,
+  wave failed with helper mailbox code 2, so this does not qualify the ring cost on prose. Base
+  `--spec none` also uses smaller verification workspace and helper buffers; it is not an
+  identical-placement timing control. No policy or runtime change followed these measurements.
+
+**S11b follow-up: residency alternatives.** The measured helper configuration drops from 23.16
+GiB of primary target records on the base artifact to 19.03 GiB with DSpark. DSpark's 192 routed
+records are 18,800,640 bytes each, or 3.36 GiB total; moving all of them would recover about 81%
+of the displacement, not the dense companion, workspace or ring. The draft trace used about
+22/46–57/57–67/68–75 distinct stage-records at B1/B4/B8/B12 and roughly 1.3/2.0–2.4/2.1–2.3/2.9–3.0
+ms of current draft time. B1/B4 are sparse observations from the compact tail of the larger waves,
+not measured standalone C1/C4 pricing.
+
+- **R9700 bank:** Even the optimistic bandwidth-only estimate (500 vs 1,000 GB/s, plus the
+  INT8/scales and BF16 payload at 8 GB/s) adds 0.4/1.0–1.2/1.3–1.5/1.6–1.8 ms per draft before
+  the three dependent stage handoffs and MXFP4 decode. The current helper does not execute MXFP4
+  experts. The baseline helper is already effectively full: with DSpark, 30.31 GiB holds target
+  records and only 0.53 GiB is physically free, including the 0.5 GiB bank margin. Moving the
+  whole drafter there therefore displaces roughly as many target bytes as it frees on the
+  primary. This is not a contained offload or a demonstrated target throughput win.
+- **Pinned host:** With one read per distinct record, a 31.5 GB/s PCIe upper bound gives at
+  least 13/27–33/33–39/39–44 ms of incremental draft time at B1/B4/B8/B12, before overhead or
+  rereads. Deferring loading does not recover steady residency if the records are all kept
+  afterward. A bounded cache is different: a 32-record-per-stage cache frees 1.68 GiB, but the
+  ID trace only counted distinct records, so its miss rate is unknown. At C8/C12 helper code a
+  cache with that recovery must average fewer than about 14/18 host misses per drafted round
+  merely to beat the existing adaptive result at the assumed bandwidth, not to beat the base.
+- **Prune to 32 of the current 64 records per stage:** Frees 1.68 GiB without transfers. The
+  CPU oracle qualified 64 versus 128 on held-out coding continuations, not 32 versus 64 or any
+  prose panel. Rerouting can change acceptance and draft costs. The zero-acceptance-loss estimate
+  below still does not reach the base on most helper cells.
+- **Startup choice:** Base `--spec none` avoids the displacement and drafting costs entirely.
+  In the first sweep it won at C4/C8/C12 on both panels and placements, and on C1 prose; only
+  C1 code favored resident adaptive (84.0 vs 83.8 with helper, 27.6 vs 26.2 primary alone).
+  The helper C1 margin is within single-wave noise. A startup choice can use a known workload,
+  but provisions neither a per-request switch nor a gain on an unknown content mix.
+
+Illustrative served aggregate tok/s from the first sweep, C1/C4/C8/C12 in each cell. The model keeps
+observed arm counts and accepted lengths fixed. For a recovery of fraction *f* of the 4.14 GiB, it
+credits *f* of the measured resident-K0 wall-time penalty relative to base (zero credit where base
+was slower) on the non-draft part of adaptive time, then adds the transfer cost per drafted batch.
+This is a sensitivity estimate, not linearity evidence. The helper-bank column grants no net target
+placement credit and does not charge for a worse split; the half-residency column assumes zero
+cache misses or unchanged acceptance after pruning.
+
+| Placement and panel | R9700 drafter bank | All drafter records on host | Half residency, no draft penalty | Base `--spec none` |
+|---|---|---|---|---|
+| RTX 5090 + R9700, code | 82.7/149.7/188.9/230.6 | 64.1/111.3/152.9/193.3 | 89.9/170.3/212.8/260.6 | 83.8/174.0/239.2/280.5 |
+| RTX 5090 + R9700, prose | 34.1/58.5/84.6/79.5 | 31.8/50.8/85.2/81.6 | 35.8/58.9/86.3/85.1 | 35.8/62.4/93.8/114.3 |
+| RTX 5090 alone, code | — | 25.6/37.2/45.9/51.7 | 29.1/39.2/48.3/53.0 | 26.2/39.6/46.6/54.2 |
+| RTX 5090 alone, prose | — | 17.1/25.3/29.6/33.9 | 17.6/24.8/29.5/34.2 | 17.3/26.7/30.1/34.4 |
+
+No offload option is both clearly faster and contained. Repeat the targeted helper A/B with
+matched target residency, handle helper stalls separately from settled round cost, and collect
+paired prices before changing the selector. K11 remains open against base `--spec none`.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -1700,7 +1789,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
-| K11 | DSpark on off-domain content | S11b replaces the hop-ratio step-down with placement-specific round prices and a live accepted-length estimate. It beats resident K0 on code but still trails it on helper prose at C4–C12; on most cells the base artifact is faster than either | DSpark never slower than K0 by more than noise on any content | qualify the live served round price on prose and address the target expert residency cost of loading DSpark (S11b, §8.2) |
+| K11 | DSpark on off-domain content | S11b beats resident K0 on code; the helper C12 prose loss did not reproduce in the timed repeat, which exposed multi-second helper stalls in the control. Base `--spec none` still wins most first-sweep cells; the drafter displaces about 4.1 GiB of primary target records | DSpark never slower than K0 by more than noise on any content | match target residency in the K0 controls, price arms with paired served rounds, and qualify any recovery of target residency against base `--spec none` (§8.2) |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | batched multi-request prefill in the DeepSeek Program, if the Engine's prefill admission allows it |
 
