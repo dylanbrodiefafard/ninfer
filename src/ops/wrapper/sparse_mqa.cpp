@@ -276,7 +276,7 @@ namespace {
 float* attention_partials(const Tensor& positions, const SparseMqaSelection* selection,
                           WorkspaceArena& workspace) {
     const std::size_t bytes = detail::attention_workspace_bytes(
-        positions.ne[0], selection != nullptr ? selection->topk.ne[0] : 0);
+        positions.ne[0], kSparseMqaWindow + (selection != nullptr ? selection->topk.ne[0] : 0));
     return bytes != 0 ? static_cast<float*>(workspace.alloc_bytes(bytes, 256).data) : nullptr;
 }
 
@@ -286,9 +286,36 @@ std::size_t sparse_mqa_attention_workspace_bytes(std::int32_t columns, std::int3
     constexpr const char* kOp = "sparse_mqa_attention_workspace_bytes";
     if (columns <= 0 || columns > kMaxColumns) { fail(kOp, "column count out of range"); }
     if (selected < 0 || selected > kIndexTopK) { fail(kOp, "selected must lie in [0, 512]"); }
-    const std::size_t bytes = detail::attention_workspace_bytes(columns, selected);
+    const std::size_t bytes =
+        detail::attention_workspace_bytes(columns, kSparseMqaWindow + selected);
     // The slack covers an unaligned arena top.
     return bytes != 0 ? bytes + 256 : 0;
+}
+
+std::size_t sparse_mqa_block_attention_workspace_bytes(std::int32_t columns) {
+    constexpr const char* kOp = "sparse_mqa_block_attention_workspace_bytes";
+    if (columns <= 0 || columns > kMaxColumns) { fail(kOp, "column count out of range"); }
+    const std::size_t bytes = detail::attention_workspace_bytes(columns, kSparseMqaBlockWindow);
+    return bytes != 0 ? bytes + 256 : 0;
+}
+
+void sparse_mqa_block_attention(const Tensor& q, const Tensor& positions, const Tensor& window_ends,
+                                const Tensor& lanes, const SwaRing& ring, const Tensor& sinks,
+                                TailRope rope, I8G32Activation& out, WorkspaceArena& workspace,
+                                cudaStream_t stream) {
+    constexpr const char* kOp = "sparse_mqa_block_attention";
+    const std::int32_t t      = require_columns(positions, kOp);
+    validate_attention(q, lanes, ring, nullptr, nullptr, sinks, t, kOp);
+    require_dense(window_ends, DType::I32, t, 1, 1, kOp, "window_ends");
+    if (detail::validate_i8g32_activation(out, kSparseMqaHeads * kSparseMqaHeadDim, kOp) != t) {
+        fail(kOp, "out must have T columns");
+    }
+    auto scope              = workspace.scope();
+    const std::size_t bytes = detail::attention_workspace_bytes(t, kSparseMqaBlockWindow);
+    float* partials =
+        bytes != 0 ? static_cast<float*>(workspace.alloc_bytes(bytes, 256).data) : nullptr;
+    detail::sparse_mqa_attention_launch(q, positions, &window_ends, lanes, ring, nullptr, nullptr,
+                                        sinks, rope, nullptr, &out, partials, stream);
 }
 
 void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor& lanes,
@@ -301,7 +328,7 @@ void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor
     require_dense(out, DType::BF16, kSparseMqaHeadDim, kSparseMqaHeads, t, kOp, "out");
     auto scope = workspace.scope();
     detail::sparse_mqa_attention_launch(
-        q, positions, lanes, ring, staging, selection, sinks, rope, &out, nullptr,
+        q, positions, nullptr, lanes, ring, staging, selection, sinks, rope, &out, nullptr,
         attention_partials(positions, selection, workspace), stream);
 }
 
@@ -317,7 +344,7 @@ void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor
     }
     auto scope = workspace.scope();
     detail::sparse_mqa_attention_launch(
-        q, positions, lanes, ring, staging, selection, sinks, rope, nullptr, &out,
+        q, positions, nullptr, lanes, ring, staging, selection, sinks, rope, nullptr, &out,
         attention_partials(positions, selection, workspace), stream);
 }
 

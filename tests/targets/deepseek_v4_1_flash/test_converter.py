@@ -96,3 +96,20 @@ def test_real_gguf_satisfies_the_closed_inventory():
     extra["blk.0.unexpected.weight"] = model.tensors["output_norm.weight"]
     with pytest.raises(ValueError, match="unknown"):
         inventory.check_tensors(extra)
+
+
+def test_mxfp4_plane_decoder_is_the_segment_value():
+    """The `.ninfer` MXFP4_E2M1 decoder on an encoded plane equals the segment formula of
+    tensor-formats.md Section 3.7 (e2m1 * 2^(s - 127), even weight in the low nibble)."""
+    from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
+
+    rng = np.random.default_rng(13)
+    segments = rng.integers(0, 256, size=(32, 2, 136), dtype=np.uint8)
+    segments[..., :8] = rng.integers(0, 253, size=(32, 2, 8), dtype=np.uint8)
+    e2m1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+    codes = np.stack((segments[..., 8:] & 15, segments[..., 8:] >> 4), axis=-1).reshape(32, 2, 256)
+    scale = np.repeat(np.ldexp(1.0, segments[..., :8].astype(np.int64) - 127), 32, axis=-1)
+    expected = (e2m1[codes] * scale).reshape(32, 512)
+    plane = encode_iq_lane_tiles_plane(segments, "MXFP4_E2M1")
+    stored = ninfer_decode.PLANE_DECODERS["MXFP4_E2M1"](plane, 32, 512)
+    assert np.array_equal(stored.astype(np.float64).view(np.uint64), expected.view(np.uint64))

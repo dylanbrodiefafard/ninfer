@@ -47,4 +47,40 @@ __global__ void __launch_bounds__(kStreamMeanThreads)
     *reinterpret_cast<uint4*>(out + token * out_stride_elems + chunk * kStreamMeanVector) = result;
 }
 
+inline constexpr int kStreamMeanWideThreads = 5120 / 8;
+
+// FP32 D = 5120. Grid: one CTA per token t; block: 640 threads, thread j owning channels
+// [8j, 8j+8) as two float4. Each sums its channels of the four streams in FP32 in stream order,
+// scales by the exact 1/4 and stores two float4 at out + t * out_stride_elems. No shared memory or
+// synchronization.
+__global__ void __launch_bounds__(kStreamMeanWideThreads)
+    stream_mean_wide_kernel(const float4* __restrict__ residual, float* __restrict__ out,
+                            std::int64_t out_stride_elems) {
+    constexpr int kHidden    = 5120;
+    constexpr int kStreams   = 4;
+    constexpr int kVectors   = kHidden / 4; // float4 per stream
+    const std::int64_t token = blockIdx.x;
+    const int chunk          = static_cast<int>(threadIdx.x);
+    const float4* source     = residual + token * (kStreams * kVectors) + 2 * chunk;
+    // The sum starts from stream 0 (not +0), so four -0 inputs give -0 as IEEE does.
+    float4 sum[2] = {source[0], source[1]};
+#pragma unroll
+    for (int stream = 1; stream < kStreams; ++stream) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float4 v = source[stream * kVectors + h];
+            sum[h].x += v.x;
+            sum[h].y += v.y;
+            sum[h].z += v.z;
+            sum[h].w += v.w;
+        }
+    }
+    auto* target = reinterpret_cast<float4*>(out + token * out_stride_elems + 8 * chunk);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        target[h] =
+            make_float4(0.25F * sum[h].x, 0.25F * sum[h].y, 0.25F * sum[h].z, 0.25F * sum[h].w);
+    }
+}
+
 } // namespace ninfer::ops

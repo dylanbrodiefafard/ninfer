@@ -9,8 +9,10 @@
 
 namespace ninfer::ops::detail {
 
-// Route entries per token; assignment a = 6 t + j is entry j of token t.
-inline constexpr std::int32_t kIqSlots = kIqExpertRoutesPerToken;
+// Route entries per token of a routing; assignment a = K t + j is entry j of token t.
+[[nodiscard]] constexpr std::int32_t iq_slots(IqExpertRouting routing) {
+    return iq_routing_routes(routing);
+}
 
 // Tokens one job (one expert's group of assignments) holds at most, by the call's T: the decode
 // route takes jobs of up to four tokens (T <= 4, where a per-16-scale codec splits one MMA's eight
@@ -28,15 +30,17 @@ inline constexpr std::int32_t kIqWideTokenTile        = 64;
     return kIqWideTokenTile;
 }
 
-[[nodiscard]] constexpr std::int32_t iq_experts_max_jobs(std::int32_t tokens) {
-    return moe_max_jobs(tokens, kIqExpertRoutesPerToken, kIqExpertsPerLayer, false,
+[[nodiscard]] constexpr std::int32_t iq_experts_max_jobs(IqExpertRouting routing,
+                                                         std::int32_t tokens) {
+    return moe_max_jobs(tokens, iq_routing_routes(routing), iq_routing_experts(routing), false,
                         iq_experts_token_tile(tokens));
 }
 
 // Per-route contributions are FP32 up to this T and BF16 above it.
 inline constexpr std::int32_t kIqFp32ContributionMaxTokens = 48;
 
-// Workspace of one call over T tokens (A = 6 T assignments, J = iq_experts_max_jobs(T)):
+// Workspace of one call over T tokens (A = K T assignments with K the routing's routes,
+// J = iq_experts_max_jobs(routing, T)):
 //   jobs           [J]: every expert's jobs in ascending expert order
 //   schedule       the job count (MoeJobSchedule::job_count[1])
 //   sorted         I32 [A]: assignment ids grouped by ascending expert, ascending within one
@@ -66,6 +70,7 @@ struct IqExpertsOperands {
     const std::int32_t* expert_ids     = nullptr;
     const float* route_weights         = nullptr;
     const std::uint64_t* records       = nullptr;
+    IqExpertRouting routing            = IqExpertRouting::Target;
     IqExpertCodecPair codecs           = {};
     const std::uint32_t* local_experts = nullptr; // null: every entry is computed
     float* y                           = nullptr;

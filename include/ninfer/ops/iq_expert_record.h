@@ -1,24 +1,25 @@
 #pragma once
 
 // DeepSeek-V4.1-Flash routed-expert record: the joint byte layout of one expert's gate, up and down
-// matrices in their GGUF IQ codecs, read by the RTX 5090 and R9700 expert Ops alike, so residency
-// moves records byte for byte between the devices. Pure host constants with no device-runtime
-// dependency; the per-device lane decode lives with each kernel.
+// matrices, read by the RTX 5090 and R9700 expert Ops alike, so residency moves records byte for
+// byte between the devices. The target's records hold the GGUF IQ codecs; the DSpark drafter's hold
+// MXFP4_E2M1 (5090 only). Pure host constants with no device-runtime dependency; the per-device
+// lane decode lives with each kernel.
 //
 // The authority is docs/maintainer/storage-layouts.md: Section 8 (`iq-lane-tiles-v1`) defines the
 // planes, chunks and lane streams, and Section 8.5 the record, which the artifact stores as plane e
-// of a layer's `routed_experts/gate_up` [192, 4608, 5120] and `routed_experts/down`
-// [192, 5120, 2304] tensors. In brief:
+// of a layer's (or DSpark stage's) `routed_experts/gate_up` [E, 4608, 5120] and
+// `routed_experts/down` [E, 5120, 2304] tensors. In brief:
 //
 //   record         the gate|up plane at byte 0, then the down plane, each in its own codec (the
 //                  layer's codec pair); a plane is tiles of 16 local rows, tile m holding KB
-//                  chunks, one per GGUF super-block (256 K), chunk (m, kb) at plane byte (m KB +
-//                  kb) * chunk_bytes.
+//                  chunks, one per 256-K row segment, chunk (m, kb) at plane byte (m KB + kb) *
+//                  chunk_bytes.
 //   gate|up plane  288 tiles, KB = 20 (K = 5120). Local row rho < 8 of tile m is gate row
 //                  8 m + rho and rho >= 8 is up row 8 m + rho - 8, so one tile yields eight
 //                  complete intermediate rows.
 //   down plane     320 tiles, KB = 9 (K = 2304). Local row rho of tile m is down row 16 m + rho.
-//   chunk          the 16 rows' GGUF super-blocks bit for bit (16 x 56, 66 or 74 bytes) in lane
+//   chunk          the 16 rows' segments bit for bit (16 x 56, 66, 74 or 136 bytes) in lane
 //                  streams: quad lane L = 4 g + t owns local rows g (r = 0) and g + 8 (r = 1) and,
 //                  in every 32-K sub-block ib, the eight-weight group t; entry e = 2 ib + r names
 //                  the lane's (row, sub-block) pair. Every stream starts 16-byte aligned, so a
@@ -27,11 +28,13 @@
 //
 // --- Values -------------------------------------------------------------------------------------
 //
-// Every decoded weight equals the GGUF dequantization (ggml-quants.c dequantize_row_*) exactly:
-// IQ2 weights are d (2 s + 1) / 8 times a grid magnitude in {8, 25, 43} with its sign; IQ1_M
-// weights are d (2 s + 1) / 8 times the integer 8 (g + delta) in {+-1, +-7, +-9} (g the iq1s grid
-// value in {-1, 0, 1}, delta = +-1/8). Each scale d (2 s + 1) / 8 is exact in FP32, and every
-// weight code is exact in int8.
+// Every decoded weight equals its format's value exactly: IQ2 weights are d (2 s + 1) / 8 times a
+// grid magnitude in {8, 25, 43} with its sign; IQ1_M weights are d (2 s + 1) / 8 times the integer
+// 8 (g + delta) in {+-1, +-7, +-9} (g the iq1s grid value in {-1, 0, 1}, delta = +-1/8) (the GGUF
+// dequantization, ggml-quants.c dequantize_row_*); MXFP4_E2M1 weights are 2^(s - 128) times the
+// integer 2 e2m1 in {0, +-1, +-2, +-3, +-4, +-6, +-8, +-12}, s the sub-block's UE8M0 word, which
+// a record holds only in the admitted range [0, 252] (the converter rejects others; the Op does
+// not check). Each scale is exact in FP32, and every weight code is exact in int8.
 
 #include <cstdint>
 
@@ -44,8 +47,25 @@ inline constexpr std::int32_t kIqExpertIntermediate   = 2304;
 inline constexpr std::int32_t kIqExpertsPerLayer      = 192;
 inline constexpr std::int32_t kIqExpertRoutesPerToken = 6;
 
-/** GGUF storage codec of one record plane. */
-enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs };
+// The DSpark drafter's routing (plans/deepseek-v4.1-flash.md Section 3.2): the 64 experts each
+// stage keeps of its 128, three routes per token, at the same H and I.
+inline constexpr std::int32_t kDsparkExpertsPerStage      = 64;
+inline constexpr std::int32_t kDsparkExpertRoutesPerToken = 3;
+
+/** The routing geometry of a set of records: the target's layers or the DSpark stages. */
+enum class IqExpertRouting : std::uint8_t { Target, Dspark };
+
+[[nodiscard]] constexpr std::int32_t iq_routing_experts(IqExpertRouting routing) {
+    return routing == IqExpertRouting::Target ? kIqExpertsPerLayer : kDsparkExpertsPerStage;
+}
+
+[[nodiscard]] constexpr std::int32_t iq_routing_routes(IqExpertRouting routing) {
+    return routing == IqExpertRouting::Target ? kIqExpertRoutesPerToken
+                                              : kDsparkExpertRoutesPerToken;
+}
+
+/** Storage codec of one record plane: a GGUF IQ codec (the target) or MXFP4_E2M1 (DSpark). */
+enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4 };
 
 /** The codecs of a layer's records: gate and up always share one; down has its own. */
 struct IqExpertCodecPair {
@@ -71,6 +91,8 @@ inline constexpr std::int64_t kIqRecordAlignment = 256;
         return 16 * 66;
     case IqExpertCodec::Iq2Xs:
         return 16 * 74;
+    case IqExpertCodec::Mxfp4:
+        return 16 * 136;
     }
     return 0;
 }
@@ -91,5 +113,7 @@ inline constexpr std::int64_t kIqRecordAlignment = 256;
 static_assert(iq_expert_record_bytes({IqExpertCodec::Iq1M, IqExpertCodec::Iq1M}) == 7741440);
 static_assert(iq_expert_record_bytes({IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs}) == 10229760);
 static_assert(iq_expert_record_bytes({IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M}) == 8663040);
+// The DSpark record class.
+static_assert(iq_expert_record_bytes({IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4}) == 18800640);
 
 } // namespace ninfer::ops

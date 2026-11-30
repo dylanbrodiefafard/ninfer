@@ -314,14 +314,21 @@ void index_select_launch(const Tensor& index_query, const Tensor& head_weights,
     }
 }
 
-void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions, const Tensor& lanes,
+void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions,
+                                 const Tensor* window_ends, const Tensor& lanes,
                                  const SwaRing& ring, const SwaStaging* staging,
                                  const SparseMqaSelection* selection, const Tensor& sinks,
                                  TailRope rope, Tensor* out_bf16, I8G32Activation* out_i8g32,
                                  float* partials, cudaStream_t stream) {
     SparseMqaArgs args{};
-    args.q                = static_cast<const __nv_bfloat16*>(q.data);
-    args.positions        = static_cast<const std::int32_t*>(positions.data);
+    args.q         = static_cast<const __nv_bfloat16*>(q.data);
+    args.positions = static_cast<const std::int32_t*>(positions.data);
+    if (window_ends != nullptr) {
+        args.window_ends = static_cast<const std::int32_t*>(window_ends->data);
+        args.window      = kSparseMqaBlockWindow;
+    } else {
+        args.window = kSparseMqaWindow;
+    }
     args.lanes            = static_cast<const std::int32_t*>(lanes.data);
     args.columns          = positions.ne[0];
     args.ring             = bytes_of(ring.rows);
@@ -355,7 +362,7 @@ void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions, const
     } else {
         args.out_bf16 = static_cast<__nv_bfloat16*>(out_bf16->data);
     }
-    args.splits   = attention_splits(args.columns, args.selected);
+    args.splits   = attention_splits(args.columns, args.window + args.selected);
     args.partials = partials;
     if (out_i8g32 != nullptr) {
         launch_attention<true>(args, stream);
@@ -364,7 +371,7 @@ void sparse_mqa_attention_launch(const Tensor& q, const Tensor& positions, const
     }
 }
 
-int attention_splits(std::int32_t columns, std::int32_t selected) {
+int attention_splits(std::int32_t columns, std::int32_t slots) {
     // resident[s]: clusters of s CTAs the device runs at once (both instantiations share their
     // launch shape and resources).
     static const std::array<int, kAttnMaxSplits + 1> resident = [] {
@@ -388,15 +395,15 @@ int attention_splits(std::int32_t columns, std::int32_t selected) {
         return counts;
     }();
     const std::int64_t groups = static_cast<std::int64_t>(columns) * kAttnHeadGroups;
-    const int chunks          = div_up(kSparseMqaWindow + selected, kAttnChunk);
+    const int chunks          = div_up(slots, kAttnChunk);
     int splits = static_cast<int>(std::clamp<std::int64_t>(kAttentionCtaTarget / groups, 1,
                                                            std::min(chunks, kAttnMaxSplits)));
     while (splits > 1 && groups > resident[static_cast<std::size_t>(splits)]) { --splits; }
     return splits;
 }
 
-std::size_t attention_workspace_bytes(std::int32_t columns, std::int32_t selected) {
-    const int splits = attention_splits(columns, selected);
+std::size_t attention_workspace_bytes(std::int32_t columns, std::int32_t slots) {
+    const int splits = attention_splits(columns, slots);
     if (splits == 1) { return 0; }
     return static_cast<std::size_t>(columns) * kAttnHeadGroups * static_cast<std::size_t>(splits) *
            kAttnPartialFloats * sizeof(float);

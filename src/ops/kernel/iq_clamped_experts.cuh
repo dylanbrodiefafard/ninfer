@@ -8,14 +8,22 @@
 //
 // Arithmetic (both routes). Per 32-K sub-block of 16 rows and 8 columns one m16n8k32 s8 MMA (two
 // for a per-16-scale codec at more than four columns, each restricted to one 16-K half) forms the
-// exact int32 sums of weight codes times activation codes. The sum times its integer level
-// 2 s + 1 (per-16 codecs: each half's sum times its own level, added in int32) is an integer of
-// magnitude below 32 * 43 * 127 * 31 < 2^24, so its FP32 conversion is exact. The decode route
-// multiplies it by the FP32 product of the row's d / 8 and the column's activation group scale and
-// accumulates in FP32 in ascending K; the wide route accumulates it times the activation group
-// scale over the super-block's eight sub-blocks, then adds that sum times d / 8. A row's sum over K
-// is reduced across the warps that split K in ascending warp order, so a column's result does not
-// depend on the other columns of its job.
+// exact int32 sums of weight codes times activation codes. For the GGUF codecs the sum times its
+// integer level 2 s + 1 (per-16 codecs: each half's sum times its own level, added in int32) is an
+// integer of magnitude below 32 * 43 * 127 * 31 < 2^24, so its FP32 conversion is exact; the
+// decode route multiplies it by the FP32 product of the row's d / 8 and the column's activation
+// group scale and accumulates in FP32 in ascending K; the wide route accumulates it times the
+// activation group scale over the super-block's eight sub-blocks, then adds that sum times d / 8.
+// For MXFP4 the sum (below 32 * 12 * 127 < 2^16, exact in FP32) is multiplied by the FP32 product
+// of its sub-block scale 2^(s - 128) and the activation group scale; the decode route accumulates
+// these in FP32 in ascending K, the wide route sums a super-block's eight sub-blocks first and adds
+// that sum (its d / 8 factor is 1). A row's sum over K is reduced across the warps that split K in
+// ascending warp order, so a column's result does not depend on the other columns of its job.
+//
+// Routing. The gate|up kernels are instantiated for one routing geometry G (MoeGroupingGeometry:
+// the target's 192 experts x 6 routes or DSpark's 64 x 3), whose slot count maps an assignment
+// a = G::kSlots t + j (route j of token t) to its token; the down kernels address assignments
+// only through the sorted list and are geometry-free.
 //
 // Intermediate. The gate|up epilogue forms h = SiLU(min(g, 10)) * clamp(u, -10, 10) of 32
 // intermediate rows of one column and quantizes them as one I8G32 group (i8g32_quantize_quad):
@@ -32,6 +40,9 @@
 //            super-blocks per warp); warp w takes tile w % 4 over super-blocks of half w / 4.
 //   down:    grid (80, jobs), 384 threads: 4 tiles (64 output rows) x K split 3 (three
 //            super-blocks per warp).
+// MXFP4 chunks hold 80 bytes per lane against 28 to 37 for the IQ codecs, so its prefetched pair
+// takes about 40 registers: it keeps two gate|up and one down CTA per SM (decode_blocks), the same
+// bytes in flight per SM.
 // Partials go through shared memory partial[ks][tile][16 rows][8 columns].
 //
 // Wide route (jobs of at most 64 columns). A CTA of 16 warps covers 16 tiles; warp w owns tile w
@@ -67,7 +78,7 @@
 namespace ninfer::ops::detail {
 
 struct IqKernelParams {
-    const std::uint64_t* records; // [192] record addresses
+    const std::uint64_t* records; // [E] record addresses (E = G::kExperts)
     std::int64_t down_offset;     // bytes of the gate|up plane (the down plane's record offset)
     const MoeJob* jobs;
     const MoeJobSchedule* schedule;
@@ -80,7 +91,7 @@ struct IqKernelParams {
     float* h_params;                   // I8G32 [2, A, 72]
     std::int64_t h_code_stride;        // bytes between groups: 32 A
     std::int64_t h_param_stride;       // floats between groups: 2 A
-    const float* route_weights;        // [6 T], index = assignment id
+    const float* route_weights;        // [K T] (K = G::kSlots), index = assignment id
     float* contributions;              // FP32 [A][5120], or null
     std::uint16_t* contributions_bf16; // BF16 [A][5120], or null
 };
@@ -91,7 +102,6 @@ using iq_mma::MmaMode;
 
 inline constexpr int kHidden       = kIqExpertHidden;
 inline constexpr int kInter        = kIqExpertIntermediate;
-inline constexpr int kSlots        = kIqExpertRoutesPerToken;
 inline constexpr int kHiddenGroups = kHidden / 32;
 inline constexpr unsigned kFull    = 0xFFFFFFFFU;
 
@@ -127,6 +137,18 @@ inline constexpr int kWideRingBytes =
 template <class Codec>
 __host__ __device__ constexpr int grid_bytes() {
     return Codec::kGridWords * static_cast<int>(sizeof(typename Codec::GridWord));
+}
+
+// Decode-route CTAs per SM the launch bounds promise: register budgets for the memory parallelism
+// the T = 1 rate needs (gate|up 256 and down 384 threads per CTA).
+template <class Codec>
+__host__ __device__ constexpr int decode_gate_up_blocks() {
+    return Codec::kSubBlockScales ? 2 : 3;
+}
+
+template <class Codec>
+__host__ __device__ constexpr int decode_down_blocks() {
+    return Codec::kSubBlockScales ? 1 : 2;
 }
 
 template <class Codec>
@@ -188,7 +210,11 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
             next = Codec::template load<true>(chunks + (q + 1) * Codec::kChunkBytes, lane);
         }
         const typename Codec::QuadScales quad = iq_mma::iq_quad_scales<Codec>(cur, lane);
-        const float d8[2]                     = {Codec::d8(cur, 0), Codec::d8(cur, 1)};
+        float d8[2]                           = {1.0F, 1.0F};
+        if constexpr (!Codec::kSubBlockScales) {
+            d8[0] = Codec::d8(cur, 0);
+            d8[1] = Codec::d8(cur, 1);
+        }
         const std::int64_t group0 = static_cast<std::int64_t>(kb_first + q) * iq_mma::kSubBlocks;
         uint2 acts[iq_mma::kSubBlocks];
         float scales[iq_mma::kSubBlocks][2];
@@ -234,16 +260,24 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
                 const int h = iq_mma::mma_d_half(Mode, t, 0);
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    const int l = Codec::level(cur, quad, r, ib, h);
+                    int l = 1;
+                    if constexpr (!Codec::kSubBlockScales) {
+                        l = Codec::level(cur, quad, r, ib, h);
+                    }
 #pragma unroll
                     for (int j = 0; j < 2; ++j) { v[r][j] = c[2 * r + j] * l; }
                 }
+            }
+            float row_scale[2] = {d8[0], d8[1]};
+            if constexpr (Codec::kSubBlockScales) {
+                row_scale[0] = Codec::sub_scale(cur, 0, ib);
+                row_scale[1] = Codec::sub_scale(cur, 1, ib);
             }
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    acc[r][j] = fmaf(static_cast<float>(v[r][j]), d8[r] * xs[j], acc[r][j]);
+                    acc[r][j] = fmaf(static_cast<float>(v[r][j]), row_scale[r] * xs[j], acc[r][j]);
                 }
             }
         }
@@ -302,12 +336,12 @@ __device__ __forceinline__ void store_contribution(const IqKernelParams& p, int 
     }
 }
 
-template <class Codec, int TMax>
-__global__ void __launch_bounds__(kDecodeGateUpThreads, 3)
+template <class G, class Codec, int TMax>
+__global__ void __launch_bounds__(kDecodeGateUpThreads, decode_gate_up_blocks<Codec>())
     iq_gate_up_decode_kernel(const __grid_constant__ IqKernelParams p) {
     constexpr MmaMode kMode = iq_mma::mma_mode<Codec, TMax>();
     const int job_index     = static_cast<int>(blockIdx.y);
-    __shared__ __align__(16) typename Codec::GridWord grid[Codec::kGridWords];
+    __shared__ __align__(16) typename Codec::GridWord grid[iq_mma::iq_grid_array_words<Codec>()];
     __shared__ float partial[kDecodeGateUpSplit][kDecodeTiles][kIqTileRows * 8];
     __shared__ int cols[8];
     // The grid table does not depend on the grouping; the job table does.
@@ -328,7 +362,7 @@ __global__ void __launch_bounds__(kDecodeGateUpThreads, 3)
         (static_cast<std::int64_t>(tile) * kIqGateUpKb + kb0) * Codec::kChunkBytes;
     const typename Codec::Raw first = Codec::template load<true>(chunks, lane);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
-        cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / kSlots;
+        cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / G::kSlots;
     }
     __syncthreads();
 
@@ -362,7 +396,7 @@ __global__ void __launch_bounds__(kDecodeGateUpThreads, 3)
 }
 
 template <class Codec, int TMax>
-__global__ void __launch_bounds__(kDecodeDownThreads, 2)
+__global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>())
     iq_down_decode_kernel(const __grid_constant__ IqKernelParams p) {
     constexpr MmaMode kMode = iq_mma::mma_mode<Codec, TMax>();
     const int job_index     = static_cast<int>(blockIdx.y);
@@ -370,7 +404,7 @@ __global__ void __launch_bounds__(kDecodeDownThreads, 2)
     // each of its CTAs had waited for the grouping); h is not until the wait below.
     pdl::trigger_dependents();
     if (job_index >= p.schedule->job_count[1]) { return; }
-    __shared__ __align__(16) typename Codec::GridWord grid[Codec::kGridWords];
+    __shared__ __align__(16) typename Codec::GridWord grid[iq_mma::iq_grid_array_words<Codec>()];
     __shared__ float partial[kDecodeDownSplit][kDecodeTiles][kIqTileRows * 8];
     __shared__ int cols[8];
     __shared__ int assignment[8];
@@ -521,9 +555,13 @@ wide_k_loop(const std::uint8_t* plane, int tile0, const std::int8_t* codes,
         float d8[kWideTilesWarp][2];
 #pragma unroll
         for (int i = 0; i < kWideTilesWarp; ++i) {
-            quad[i]  = iq_mma::iq_quad_scales<Codec>(cur[i], lane);
-            d8[i][0] = Codec::d8(cur[i], 0);
-            d8[i][1] = Codec::d8(cur[i], 1);
+            quad[i] = iq_mma::iq_quad_scales<Codec>(cur[i], lane);
+            if constexpr (Codec::kSubBlockScales) {
+                d8[i][0] = d8[i][1] = 1.0F;
+            } else {
+                d8[i][0] = Codec::d8(cur[i], 0);
+                d8[i][1] = Codec::d8(cur[i], 1);
+            }
         }
         cp_wait<1>();
         __syncthreads();
@@ -531,19 +569,29 @@ wide_k_loop(const std::uint8_t* plane, int tile0, const std::int8_t* codes,
         const std::uint8_t* stage_codes = stage;
         const auto* stage_params        = reinterpret_cast<const float*>(stage + kWideCodeStage);
         // The super-block's sum of level-scaled integers times activation scales, multiplied by the
-        // row's d / 8 once per super-block.
+        // row's d / 8 once per super-block (MXFP4: of integers times their sub-block scales and
+        // the activation scales, with d / 8 = 1).
         float sb[kWideTilesWarp][Blocks][2][2] = {};
 #pragma unroll
         for (int ib = 0; ib < iq_mma::kSubBlocks; ++ib) {
             std::uint32_t w[kWideTilesWarp][2][2];
             int level[kWideTilesWarp][2][2]; // [tile][r][half]
+            float sub_scale[kWideTilesWarp][2];
 #pragma unroll
             for (int i = 0; i < kWideTilesWarp; ++i) {
                 Codec::decode(cur[i], ib, grid, w[i]);
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    level[i][r][0] = Codec::level(cur[i], quad[i], r, ib, 0);
-                    level[i][r][1] = Codec::kPer16 ? Codec::level(cur[i], quad[i], r, ib, 1) : 0;
+                    if constexpr (Codec::kSubBlockScales) {
+                        level[i][r][0]  = 1;
+                        level[i][r][1]  = 0;
+                        sub_scale[i][r] = Codec::sub_scale(cur[i], r, ib);
+                    } else {
+                        level[i][r][0] = Codec::level(cur[i], quad[i], r, ib, 0);
+                        level[i][r][1] =
+                            Codec::kPer16 ? Codec::level(cur[i], quad[i], r, ib, 1) : 0;
+                        sub_scale[i][r] = 1.0F;
+                    }
                 }
             }
 #pragma unroll
@@ -583,8 +631,9 @@ wide_k_loop(const std::uint8_t* plane, int tile0, const std::int8_t* codes,
                     for (int r = 0; r < 2; ++r) {
 #pragma unroll
                         for (int j = 0; j < 2; ++j) {
-                            sb[i][nb][r][j] =
-                                fmaf(static_cast<float>(v[r][j]), scale[j], sb[i][nb][r][j]);
+                            const float s =
+                                Codec::kSubBlockScales ? scale[j] * sub_scale[i][r] : scale[j];
+                            sb[i][nb][r][j] = fmaf(static_cast<float>(v[r][j]), s, sb[i][nb][r][j]);
                         }
                     }
                 }
@@ -610,7 +659,7 @@ wide_k_loop(const std::uint8_t* plane, int tile0, const std::int8_t* codes,
     }
 }
 
-template <class Codec>
+template <class G, class Codec>
 __global__ void __launch_bounds__(kWideThreads, 1)
     iq_gate_up_wide_kernel(const __grid_constant__ IqKernelParams p) {
     const int job_index = static_cast<int>(blockIdx.y);
@@ -624,7 +673,7 @@ __global__ void __launch_bounds__(kWideThreads, 1)
     if (job_index >= p.schedule->job_count[1]) { return; }
     const MoeJob job = p.jobs[job_index];
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
-        cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / kSlots;
+        cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / G::kSlots;
     }
     __syncthreads();
 

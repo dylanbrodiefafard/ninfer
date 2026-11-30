@@ -47,6 +47,12 @@ struct Iq1MChunk {
     static constexpr int kDOffset     = 864;
 };
 
+struct Mxfp4Chunk {
+    static constexpr int kBytes       = 2176;
+    static constexpr int kScaleOffset = 2048;
+};
+
+static_assert(Mxfp4Chunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Mxfp4));
 static_assert(Iq2XxsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xxs));
 static_assert(Iq2XsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xs));
 static_assert(Iq1MChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq1M));

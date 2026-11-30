@@ -1,12 +1,15 @@
-"""Layouts of the admitted GGUF codecs: `iq-lane-tiles-v1` and `ggml-block-rows-v1`.
+"""Layouts of the admitted GGUF codecs and of `MXFP4_E2M1`: `iq-lane-tiles-v1` and
+`ggml-block-rows-v1`.
 
 `ggml-block-rows-v1` stores GGUF super-blocks unchanged in row-major order. `iq-lane-tiles-v1`
-rearranges the super-blocks of 16 consecutive rows into one chunk of per-lane streams (the record
-contract of `docs/maintainer/storage-layouts.md` Section 8 shared by the sm_120a and gfx1201
-expert kernels). A chunk holds exactly the bits of its 16 GGUF blocks: every stream field is a
-copy of one GGUF bit field, so the chunk is a fixed permutation of the blocks' bits. This module
-builds that permutation once per codec from the field placement rules and applies it with
-numpy; it never decodes a weight. The independent value decoder of the layout lives in
+rearranges the 256-weight row segments of 16 consecutive rows into one chunk of per-lane streams
+(the record contract of `docs/maintainer/storage-layouts.md` Section 8 shared by the sm_120a and
+gfx1201 expert kernels). A row segment is a GGUF super-block, or for `MXFP4_E2M1` the 136-byte
+segment of Section 8.6 (eight UE8M0 scales, then 128 bytes of E2M1 code pairs). A chunk holds
+exactly the bits of its 16 segments: every stream field is a copy of one segment bit field, so the
+chunk is a fixed permutation of the segments' bits. This module builds that permutation once per
+format from the field placement rules and applies it with numpy; it never decodes a weight. The
+independent value decoders of the layout live in
 `tools/reference/deepseek_v4_1_flash/ninfer_decode.py`.
 """
 
@@ -19,15 +22,26 @@ from math import prod
 
 import numpy as np
 
-from .numeric import GGML_BLOCK_FORMATS, GgmlBlockFormat, get_format
+from .numeric import (
+    GGML_BLOCK_FORMATS,
+    MICROSCALING_FORMATS,
+    GgmlBlockFormat,
+    MicroscalingFormat,
+    get_format,
+)
 
 SUPER_K = 256
 TILE_ROWS = 16
 LANES = 32
 SUB_BLOCKS = 8  # 32-weight sub-blocks per super-block
 
-IQ_TILE_FORMATS = frozenset(("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS"))
+IQ_TILE_FORMATS = frozenset(("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS", "MXFP4_E2M1"))
 BLOCK_ROW_FORMATS = frozenset(("GGML_Q5_K",))
+# Bytes of one MXFP4_E2M1 row segment (Section 8.6): eight UE8M0 scales, then 128 code bytes.
+MXFP4_SEGMENT_BYTES = 136
+# tensor-formats.md Section 3.7: the largest admitted UE8M0 word, so every value is finite in
+# binary32 (6 * 2^(252 - 127) = 1.5 * 2^127).
+MXFP4_MAX_SCALE_WORD = 252
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +79,17 @@ def _ggml_format(format: str | GgmlBlockFormat, allowed: frozenset[str], layout:
     return spec
 
 
+def _tile_format(format: str | GgmlBlockFormat | MicroscalingFormat) -> tuple[str, int]:
+    """The name and row segment bytes of a format `iq-lane-tiles-v1` admits."""
+    spec = get_format(format) if isinstance(format, str) else format
+    if isinstance(spec, MicroscalingFormat):
+        if spec.name not in IQ_TILE_FORMATS or MICROSCALING_FORMATS[spec.name] != spec:
+            raise ValueError(f"iq-lane-tiles-v1 requires one of {sorted(IQ_TILE_FORMATS)}")
+        return spec.name, MXFP4_SEGMENT_BYTES
+    spec = _ggml_format(spec, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
+    return spec.name, spec.block_bytes
+
+
 def _positive_shape(shape: Sequence[int], ranks: tuple[int, ...], layout: str) -> tuple[int, ...]:
     dims = tuple(int(d) for d in shape)
     if len(dims) not in ranks or any(d <= 0 for d in dims):
@@ -73,20 +98,20 @@ def _positive_shape(shape: Sequence[int], ranks: tuple[int, ...], layout: str) -
 
 
 def iq_lane_tiles_geometry(
-    format: str | GgmlBlockFormat, shape: Sequence[int]
+    format: str | GgmlBlockFormat | MicroscalingFormat, shape: Sequence[int]
 ) -> IqLaneTilesGeometry:
-    spec = _ggml_format(format, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
+    _, block_bytes = _tile_format(format)
     experts, rows, k = _positive_shape(shape, (3,), "iq-lane-tiles-v1")
     if rows % TILE_ROWS or k % SUPER_K:
         raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16 and K divisible by 256")
     tiles, k_blocks = rows // TILE_ROWS, k // SUPER_K
-    chunk_bytes = TILE_ROWS * spec.block_bytes
+    chunk_bytes = TILE_ROWS * block_bytes
     plane_bytes = tiles * k_blocks * chunk_bytes
     return IqLaneTilesGeometry(
         experts=experts,
         rows=rows,
         k=k,
-        block_bytes=spec.block_bytes,
+        block_bytes=block_bytes,
         tiles=tiles,
         k_blocks=k_blocks,
         chunk_bytes=chunk_bytes,
@@ -215,19 +240,41 @@ def _iq1_m_source(p: _Placement) -> None:
                 p.field(8 * (864 + 4 * g + 2 * r) + 4 * w, rho, 8 * (48 + 2 * w) + 12, 4)
 
 
+def _mxfp4_e2m1_source(p: _Placement) -> None:
+    # Segment: byte ib is the UE8M0 scale of sub-block ib; byte 8 + j holds the E2M1 codes of
+    # weights 2 j (low nibble) and 2 j + 1 (high nibble), so the eight codes of group t of
+    # sub-block ib are the four bytes 8 + 16 ib + 4 t .. + 3, code k in bits 4 k .. 4 k + 3.
+    for lane, g, t in _lanes():
+        for ib in range(SUB_BLOCKS):
+            for r in range(2):
+                e = 2 * ib + r
+                p.field(
+                    8 * (512 * (e >> 2) + 16 * lane + 4 * (e & 3)),
+                    g + 8 * r,
+                    8 * (8 + 16 * ib + 4 * t),
+                    32,
+                )
+    for g in range(8):
+        for r in range(2):
+            for ib in range(SUB_BLOCKS):
+                p.field(8 * (2048 + 16 * g + 8 * r + ib), g + 8 * r, 8 * ib, 8)
+
+
 _SOURCES = {
     "GGML_IQ2_XXS": _iq2_xxs_source,
     "GGML_IQ2_XS": _iq2_xs_source,
     "GGML_IQ1_M": _iq1_m_source,
+    "MXFP4_E2M1": _mxfp4_e2m1_source,
 }
 
 
 @cache
 def chunk_bit_source(format_name: str) -> np.ndarray:
-    """``source[p]``: the bit of the 16 concatenated GGUF blocks that output chunk bit p holds."""
-    spec = _ggml_format(format_name, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
-    placement = _Placement(TILE_ROWS * spec.block_bytes, spec.block_bytes)
-    _SOURCES[spec.name](placement)
+    """``source[p]``: the bit of the 16 concatenated row segments that output chunk bit p
+    holds."""
+    name, block_bytes = _tile_format(format_name)
+    placement = _Placement(TILE_ROWS * block_bytes, block_bytes)
+    _SOURCES[name](placement)
     source = placement.done()
     source.setflags(write=False)
     return source
@@ -248,38 +295,61 @@ def _permute_bits(rows: np.ndarray, index: np.ndarray) -> np.ndarray:
 
 
 def encode_iq_lane_tiles_plane(blocks: np.ndarray, format_name: str) -> np.ndarray:
-    """One expert's `iq-lane-tiles-v1` plane from its GGUF blocks.
+    """One expert's `iq-lane-tiles-v1` plane from its row segments.
 
-    ``blocks`` is uint8 ``[rows, K / 256, block_bytes]``: row n's super-blocks in K order, the
-    GGUF bytes unchanged. Returns the plane, uint8 ``[tiles * K / 256 * chunk_bytes]``, with
-    chunk (m, q) (rows 16 m .. 16 m + 15, super-block q) at byte (m * K / 256 + q) * chunk_bytes.
+    ``blocks`` is uint8 ``[rows, K / 256, block_bytes]``: row n's segments in K order (GGUF
+    super-blocks unchanged, or the `MXFP4_E2M1` segments of `mxfp4_e2m1_segments`). Returns the
+    plane, uint8 ``[tiles * K / 256 * chunk_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
+    segment q) at byte (m * K / 256 + q) * chunk_bytes.
     """
-    spec = _ggml_format(format_name, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
-    if blocks.dtype != np.uint8 or blocks.ndim != 3 or blocks.shape[2] != spec.block_bytes:
-        raise TypeError(f"blocks must be uint8 [rows, K/256, {spec.block_bytes}]")
+    name, block_bytes = _tile_format(format_name)
+    if blocks.dtype != np.uint8 or blocks.ndim != 3 or blocks.shape[2] != block_bytes:
+        raise TypeError(f"blocks must be uint8 [rows, K/256, {block_bytes}]")
     rows, k_blocks, _ = blocks.shape
     if rows % TILE_ROWS:
         raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16")
     chunks = (
-        blocks.reshape(rows // TILE_ROWS, TILE_ROWS, k_blocks, spec.block_bytes)
+        blocks.reshape(rows // TILE_ROWS, TILE_ROWS, k_blocks, block_bytes)
         .transpose(0, 2, 1, 3)
-        .reshape(-1, TILE_ROWS * spec.block_bytes)
+        .reshape(-1, TILE_ROWS * block_bytes)
     )
-    return _permute_bits(chunks, chunk_bit_source(spec.name)).reshape(-1)
+    return _permute_bits(chunks, chunk_bit_source(name)).reshape(-1)
 
 
 def decode_iq_lane_tiles_plane(
     plane: np.ndarray, format_name: str, rows: int, k: int
 ) -> np.ndarray:
-    """The GGUF blocks ``[rows, K / 256, block_bytes]`` of one `iq-lane-tiles-v1` plane."""
-    spec = _ggml_format(format_name, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
-    geometry = iq_lane_tiles_geometry(spec, (1, rows, k))
+    """The row segments ``[rows, K / 256, block_bytes]`` of one `iq-lane-tiles-v1` plane."""
+    name, block_bytes = _tile_format(format_name)
+    geometry = iq_lane_tiles_geometry(name, (1, rows, k))
     plane = np.ascontiguousarray(plane, dtype=np.uint8).reshape(-1)
     if plane.size != geometry.plane_bytes:
         raise ValueError(f"plane has {plane.size} bytes, expected {geometry.plane_bytes}")
-    chunks = _permute_bits(plane.reshape(-1, geometry.chunk_bytes), _chunk_bit_inverse(spec.name))
+    chunks = _permute_bits(plane.reshape(-1, geometry.chunk_bytes), _chunk_bit_inverse(name))
     return (
-        chunks.reshape(geometry.tiles, geometry.k_blocks, TILE_ROWS, spec.block_bytes)
+        chunks.reshape(geometry.tiles, geometry.k_blocks, TILE_ROWS, block_bytes)
         .transpose(0, 2, 1, 3)
-        .reshape(rows, geometry.k_blocks, spec.block_bytes)
+        .reshape(rows, geometry.k_blocks, block_bytes)
     )
+
+
+def mxfp4_e2m1_segments(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """The `MXFP4_E2M1` row segments ``[rows, K / 256, 136]`` of one matrix.
+
+    ``codes`` is uint8 ``[rows, K / 2]`` (weight 2 j in the low nibble of byte j, weight 2 j + 1
+    in its high nibble) and ``scales`` uint8 ``[rows, K / 32]`` (the UE8M0 word of each 32-weight
+    group). Every scale must be an admitted word, at most ``MXFP4_MAX_SCALE_WORD``.
+    """
+    if codes.dtype != np.uint8 or scales.dtype != np.uint8 or codes.ndim != 2 or scales.ndim != 2:
+        raise TypeError("codes and scales must be uint8 matrices")
+    rows, half_k = codes.shape
+    k = 2 * half_k
+    if k % SUPER_K or scales.shape != (rows, k // 32):
+        raise ValueError("MXFP4_E2M1 needs K divisible by 256 and one scale per 32 weights")
+    if (scales > MXFP4_MAX_SCALE_WORD).any():
+        raise ValueError(f"MXFP4_E2M1 scale words must not exceed {MXFP4_MAX_SCALE_WORD}")
+    k_blocks = k // SUPER_K
+    segments = np.empty((rows, k_blocks, MXFP4_SEGMENT_BYTES), dtype=np.uint8)
+    segments[:, :, :SUB_BLOCKS] = scales.reshape(rows, k_blocks, SUB_BLOCKS)
+    segments[:, :, SUB_BLOCKS:] = codes.reshape(rows, k_blocks, SUPER_K // 2)
+    return segments

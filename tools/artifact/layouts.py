@@ -30,6 +30,7 @@ from .numeric import (
     ExpertCodeFormat,
     Fp8RowFormat,
     GgmlBlockFormat,
+    MicroscalingFormat,
     NumericFormat,
     Nvfp4Format,
     QuantFormat,
@@ -379,8 +380,8 @@ def encoded_size(
             raise ValueError("moe-expert-tiles-v1 requires an expert code format")
         return expert_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is IQ_LANE_TILES_V1:
-        if not isinstance(numeric_spec, GgmlBlockFormat):
-            raise ValueError("iq-lane-tiles-v1 requires a GGML IQ format")
+        if not isinstance(numeric_spec, GgmlBlockFormat | MicroscalingFormat):
+            raise ValueError("iq-lane-tiles-v1 requires a GGML IQ format or MXFP4_E2M1")
         return iq_lane_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is GGML_BLOCK_ROWS_V1:
         if not isinstance(numeric_spec, GgmlBlockFormat):

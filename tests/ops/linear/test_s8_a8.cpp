@@ -1,4 +1,5 @@
-// linear over an I8G32 activation: the DeepSeek-V4.1-Flash GGML_Q5_K and W8G32_F16S problems at
+// linear over an I8G32 activation: the DeepSeek-V4.1-Flash GGML_Q5_K and W8G32_F16S problems (the
+// target's and the DSpark drafter's) at
 // the P2 token widths (plans/deepseek-v4.1-flash.md §6.2) and the decode-band/tiled route
 // boundaries, against the FP64 oracle of tests/ops/linear/s8_a8_test_common.cpp.
 
@@ -26,6 +27,11 @@ constexpr std::array kProblems{
     ProblemCase{"Q5_K output [129280,5120]", QType::GGML_Q5_K, 129280, 5120, 1, 106U},
     ProblemCase{"W8 attn_q_a [1280,5120]", QType::W8G32_F16S, 1280, 5120, 1, 107U},
     ProblemCase{"W8 attn_kv [512,5120]", QType::W8G32_F16S, 512, 5120, 1, 108U},
+    ProblemCase{"W8 dspark attn_q_b [32768,1280]", QType::W8G32_F16S, 32768, 1280, 1, 109U},
+    ProblemCase{"W8 dspark attn_output_b [5120,8192]", QType::W8G32_F16S, 5120, 8192, 1, 110U},
+    ProblemCase{"W8 dspark shexp_gate_up [2304,5120]", QType::W8G32_F16S, 2304, 5120, 1, 111U},
+    ProblemCase{"W8 dspark shexp_down [5120,2304]", QType::W8G32_F16S, 5120, 2304, 1, 112U},
+    ProblemCase{"W8 dspark main_proj [5120,15360]", QType::W8G32_F16S, 5120, 15360, 1, 113U},
 };
 
 // The P2 widths plus the route boundaries: the decode band ends at T = 16 (its token tile changes

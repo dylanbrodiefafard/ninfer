@@ -5,11 +5,12 @@
 //
 // Mapping. Grid x = S * 4 * T: CTA (s, g, t) = blockIdx.x as s + S (g + 4 t) handles heads
 // [16 g, 16 g + 16) of column t over key split s; with S > 1 the S CTAs of one (g, t) form a
-// thread block cluster (S <= 10, chosen by the launcher from T, n and the device's cluster
+// thread block cluster (S <= 10, chosen by the launcher from T, W + n and the device's cluster
 // capacity; attention_splits). Block: 8 warps. A column has
-// 128 + n key slots: slot j < 128 is window position p - 127 + j, slot 128 + e is selection entry
-// e; the slots form C = ceil((128 + n) / 64) chunks of 64 and split s owns chunks
-// [C s / S, C (s + 1) / S) (S <= C, so every split owns at least one).
+// W + n key slots: slot j < W is window position e - (W - 1) + j, where e is the column's window
+// end (its position, or window_ends[t] for the block window) and W = 128 (133 for the block
+// window), slot W + i is selection entry i; the slots form C = ceil((W + n) / 64) chunks of 64
+// and split s owns chunks [C s / S, C (s + 1) / S) (S <= C, so every split owns at least one).
 //
 // Per 64-slot chunk: the CTA decodes the 64 rows exactly into BF16 (k_tile) from raw bytes it
 // fetched into registers during the previous chunk (warp w decodes keys w, w + 8, ..., lane l its
@@ -89,6 +90,8 @@ static_assert(kAttnWarpKeys == 8);
 struct SparseMqaArgs {
     const __nv_bfloat16* q;
     const std::int32_t* positions;
+    const std::int32_t* window_ends; // null: each column's window ends at its position
+    std::int32_t window;             // window slots W
     const std::int32_t* lanes;
     std::int32_t columns;
     // Sliding-window rows.
@@ -174,11 +177,11 @@ __device__ __forceinline__ void decode_key_group(const KeyGroupRaw& raw, __nv_bf
     }
 }
 
-// The sliding-window row of window slot j < 128 of a column at `position` of `lane`, or null
-// when the slot precedes the sequence or lies past the staging rows.
-__device__ __forceinline__ const std::uint8_t* window_row(const SparseMqaArgs& a, int position,
+// The sliding-window row of window slot j < W of a column whose window ends at `window_end`, of
+// `lane`, or null when the slot precedes the sequence or lies past the staging rows.
+__device__ __forceinline__ const std::uint8_t* window_row(const SparseMqaArgs& a, int window_end,
                                                           int lane, int slot) {
-    const int key = position - (kSparseMqaWindow - 1) + slot;
+    const int key = window_end - (a.window - 1) + slot;
     if (key < 0) { return nullptr; }
     if (a.staging != nullptr && key >= a.staging_start) {
         const int index = key - a.staging_start;
@@ -224,19 +227,21 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
     // may still be read by it.
     pdl::wait_for_dependencies();
 
-    const int thread   = static_cast<int>(threadIdx.x);
-    const int lane_id  = thread % 32;
-    const int warp     = thread / 32;
-    const int splits   = a.splits;
-    const int split    = static_cast<int>(blockIdx.x) % splits;
-    const int group    = (static_cast<int>(blockIdx.x) / splits) % kAttnHeadGroups;
-    const int column   = static_cast<int>(blockIdx.x) / (splits * kAttnHeadGroups);
-    const int position = a.positions[column];
-    const int lane     = a.lanes[column];
-    const bool live    = position >= 0 && lane >= 0 && lane < a.ring_lanes;
-    const int head0    = kAttnHeadsPerCta * group;
+    const int thread     = static_cast<int>(threadIdx.x);
+    const int lane_id    = thread % 32;
+    const int warp       = thread / 32;
+    const int splits     = a.splits;
+    const int split      = static_cast<int>(blockIdx.x) % splits;
+    const int group      = (static_cast<int>(blockIdx.x) / splits) % kAttnHeadGroups;
+    const int column     = static_cast<int>(blockIdx.x) / (splits * kAttnHeadGroups);
+    const int position   = a.positions[column];
+    const int window_end = a.window_ends != nullptr ? a.window_ends[column] : position;
+    const int lane       = a.lanes[column];
+    const bool live      = position >= 0 && lane >= 0 && lane < a.ring_lanes;
+    const int head0      = kAttnHeadsPerCta * group;
+    const int window     = a.window;
 
-    const int slots       = kSparseMqaWindow + a.selected;
+    const int slots       = window + a.selected;
     const int chunks      = (slots + kAttnChunk - 1) / kAttnChunk;
     const int chunk_begin = live ? chunks * split / splits : 0;
     const int chunk_end   = live ? chunks * (split + 1) / splits : 0;
@@ -256,10 +261,9 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
 #pragma unroll
         for (int i = 0; i < kGroupsPerThread; ++i) {
             const int slot = kAttnChunk * chunk + (thread + kAttnThreads * i) / 32;
-            entry[i]       = slot >= kSparseMqaWindow && slot < slots
-                                 ? a.topk[static_cast<std::int64_t>(column) * a.selected + slot -
-                                          kSparseMqaWindow]
-                                 : -1;
+            entry[i] = slot >= window && slot < slots
+                           ? a.topk[static_cast<std::int64_t>(column) * a.selected + slot - window]
+                           : -1;
         }
 #pragma unroll
         for (int i = 0; i < kGroupsPerThread; ++i) {
@@ -272,15 +276,15 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_mqa_attention_kernel(Spar
         for (int i = 0; i < kGroupsPerThread; ++i) {
             const int unit          = thread + kAttnThreads * i;
             const int slot          = kAttnChunk * chunk + unit / 32;
-            const bool window       = slot < kSparseMqaWindow;
+            const bool in_window    = slot < window;
             const std::uint8_t* row = nullptr;
-            if (window) {
-                row = window_row(a, position, lane, slot);
+            if (in_window) {
+                row = window_row(a, window_end, lane, slot);
             } else if (page[i] >= 0) {
                 row = a.main + static_cast<std::int64_t>(page[i]) * a.main_page_stride +
                       static_cast<std::int64_t>(entry[i] % rows_per_page) * kMainKvRowBytes;
             }
-            raw[i] = fetch_key_group(row, window, unit % 32);
+            raw[i] = fetch_key_group(row, in_window, unit % 32);
         }
     };
     if (chunk_begin < chunk_end) { fetch_chunk(chunk_begin); }

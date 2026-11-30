@@ -23,9 +23,12 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::int32_t kSparseMqaHeads       = 64;
-inline constexpr std::int32_t kSparseMqaHeadDim     = 512;
-inline constexpr std::int32_t kSparseMqaWindow      = 128;
+inline constexpr std::int32_t kSparseMqaHeads   = 64;
+inline constexpr std::int32_t kSparseMqaHeadDim = 512;
+inline constexpr std::int32_t kSparseMqaWindow  = 128;
+// The block window of sparse_mqa_block_attention: 128 committed rows and the 5 rows of a DSpark
+// draft block.
+inline constexpr std::int32_t kSparseMqaBlockWindow = kSparseMqaWindow + 5;
 inline constexpr std::int32_t kSwaRingSlots         = 256;
 inline constexpr std::int32_t kIndexHeads           = 32;
 inline constexpr std::int32_t kIndexTopK            = 512;
@@ -289,5 +292,29 @@ void sparse_mqa_attention(const Tensor& q, const Tensor& positions, const Tensor
                           const SwaRing& ring, const SwaStaging* staging,
                           const SparseMqaSelection* selection, const Tensor& sinks, TailRope rope,
                           I8G32Activation& out, WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Op: sparse_mqa_block_attention
+ *
+ * The DSpark drafter's attention (plans/deepseek-v4.1-flash.md Section 3): sparse_mqa_attention
+ * without staging or selection, whose window for column t is the 133 ring positions
+ * [max(0, e - 132), e] of lane r with e = window_ends[t], instead of [max(0, p - 127), p]. The
+ * query and output rotations stay at the column's own position p = positions[t]. A draft block
+ * of lane r after its committed position a is five columns at p = a + 1 .. a + 5, all with
+ * e = a + 5, so each block row sees the 128 committed rows [a - 127, a] and all five block rows
+ * (bidirectional within the block); the caller writes the block rows into ring slots
+ * (a + 1 .. a + 5) mod 256 first, where the 133 positions do not alias. A column with p < 0 is
+ * padding and outputs exact zeros; for a live column, positions[t] <= window_ends[t] and the
+ * ring holds every position of its window.
+ *
+ * window_ends is I32 [T]; the output is the I8G32 activation [32768, T]. Numerics, execution and
+ * errors are those of sparse_mqa_attention with 133 window slots (up to 3 key splits);
+ * workspace: sparse_mqa_block_attention_workspace_bytes(T) bytes.
+ */
+[[nodiscard]] std::size_t sparse_mqa_block_attention_workspace_bytes(std::int32_t columns);
+void sparse_mqa_block_attention(const Tensor& q, const Tensor& positions, const Tensor& window_ends,
+                                const Tensor& lanes, const SwaRing& ring, const Tensor& sinks,
+                                TailRope rope, I8G32Activation& out, WorkspaceArena& workspace,
+                                cudaStream_t stream);
 
 } // namespace ninfer::ops

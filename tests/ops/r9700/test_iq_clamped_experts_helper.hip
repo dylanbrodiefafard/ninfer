@@ -124,6 +124,7 @@ const char* codec_name(IqExpertCodec codec) {
     case IqExpertCodec::Iq1M: return "IQ1_M";
     case IqExpertCodec::Iq2Xxs: return "IQ2_XXS";
     case IqExpertCodec::Iq2Xs: return "IQ2_XS";
+    case IqExpertCodec::Mxfp4: return "MXFP4";
     }
     return "?";
 }
