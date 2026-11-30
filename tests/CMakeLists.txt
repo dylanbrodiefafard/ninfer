@@ -316,11 +316,12 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_output_session_test
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
-# The DeepSeek-V4.1-Flash expert placement plans (with and without the helper) on the compiled
-# route counts. Host only.
+# DeepSeek-V4.1-Flash placement on the compiled counts, optionally checked against the real
+# artifact's record descriptors (NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS). Host only.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test
   SOURCES targets/deepseek_v4_1_flash/test_expert_placement.cpp
-  LIBRARIES ninfer_deepseek_v4_1_flash)
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
+set_tests_properties(ninfer_deepseek_v4_1_flash_expert_placement_test PROPERTIES LABELS cpu)
 # The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
