@@ -42,7 +42,8 @@ void validate_expert_helper_build(std::span<const std::string> pcis,
                                   std::optional<ExpertHelperRoles> roles);
 
 // Host-only registry admission, shared with product preflight, Engine construction before the
-// model load, and the Flash-Next parity tool: validate_expert_helper_build plus the identity, and
+// model load, and the Flash-Next parity tool: validate_expert_helper_build plus the identity
+// (qwen3.8-flash-next, or deepseek-v4.1-flash with one address and no role rule), and
 // with two addresses the role rule over this host's sysfs (resolve_expert_helper_roles, `auto`
 // when unset), so a topology error or an `ordered` contradiction fails before either GPU runtime
 // is initialized. Returns the role assignment with two addresses and nullopt otherwise. Throws

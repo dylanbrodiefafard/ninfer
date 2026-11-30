@@ -46,6 +46,8 @@ ProgramOptions program_options(const EngineOptions& options) {
         .head_columns       = 1,
         .max_verify_width   = 1,
         .execution          = DecodeExecution::Graph,
+        .expert_helper_pci =
+            options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],
     };
 }
 
@@ -502,6 +504,7 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
         ArenaMemorySummary{memory.workspace_bytes, memory.workspace_bytes, memory.workspace_bytes};
     out.kv_payload_bytes   = memory.state_pool_bytes;
     out.expert_cache_bytes = memory.expert_device_bytes;
+    out.expert_helper      = memory.expert_helper;
     return out;
 }
 

@@ -1490,6 +1490,36 @@ the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700
 - Short-prompt prefill is slow: 43 tokens take 0.78 s (55 tok/s) and 300 tokens 1.7 s, so twelve
   short arrivals queue 5 s of TTFT. S11 owns it.
 
+**S7c result** (2026-11-29, RTX 5090 + one R9700 at 0000:13:00.0; `ninfer_deepseek_v4_1_flash_p5`
+and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
+
+- Shared runtime: the expert mailbox takes a per-family geometry and the expert-offload runtime
+  serves the Flash-Next MoE records and DeepSeek's IQ records (40 layers, 5,760-byte A8 columns
+  up, 10,240-byte BF16 partials down, eight per-layer byte classes, gate|up and down uploaded as
+  two parts). Flash-Next lanes-bench output (C1 and C8; greedy and p-less with and without the
+  helper, adaptive K5 with it) is token-identical to the S6b build, and its helper Engine test
+  passes.
+- Placement (`plan_helper_expert_placement`, the §7.1 rates and decode weights): the tail takes
+  the coldest records by weighted distinct-hit probability until the rest fits both GPUs; the
+  5090 takes the hottest prefix plus the coldest suffix that fills its budget, the helper the
+  middle. At 12 lanes x 4K: 24.9 GB in 5090 slots, 32.5 GB in the R9700 bank (3,778 of 7,680
+  records), 8.7 GB in the host tail. The bank leaves 512 MiB of its budget unused: one 33.24 GB
+  allocation beside the prefill reserve failed although free.
+- Rounds: decode and verification through the decode mailbox (partition, publish, shared and
+  local experts, acquire, join); prefill through the DMA ring, one request per layer of each
+  sub-chunk (up to 4,096 tokens). Split pipelining stays off: it needs rounds of at least three
+  columns per lane, which only speculation (S9) produces. Residency is static.
+- P5 on the helper route (twelve panels): graph and eager decode and verify bit-identical; B = 2
+  bit-identical to solo; B = 4 and 12 against solo KL 5.3e-4 and 7.3e-4 (top-1 1.00 and 0.99);
+  verify W = 2, 4 and 8 KL 6–8e-4; no sampling mismatch.
+- P3 model gate on the helper route: prefill 4,096 mean KL 0.0229 (p99 0.407, top-1 0.964) and
+  decode 0.0229 (0.411, 0.963) against the envelope 0.0343 (0.546, 0.952); both pass.
+- Program decode, p-less 1.5 (P5 speed cells): 109, 274, 401 and 471 tok/s at B = 1, 4, 8 and 12,
+  against 39, 65, 79 and 85 on the 5090 alone (same tool and build).
+- Prefill of short prompts (parity driver, no logits): 43 tokens in 0.05–0.07 s and 300 tokens in
+  0.18 s, against 0.23–0.29 s and 0.85 s on the 5090 alone (S7b's 0.78 s for 43 tokens was
+  measured through the Engine).
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before

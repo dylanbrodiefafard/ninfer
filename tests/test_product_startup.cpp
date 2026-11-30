@@ -136,7 +136,7 @@ int main() {
             } catch (const std::invalid_argument& error) {
                 wrong_target =
                     std::string(error.what())
-                        .find("--expert-helper-roles apply only to qwen3.8-flash-next") !=
+                        .find("--expert-helper-roles apply only to qwen3.8-flash-next and") !=
                     std::string::npos;
             }
             if (!wrong_target) { throw std::runtime_error("27B accepted an expert helper"); }

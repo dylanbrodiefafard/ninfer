@@ -17,6 +17,7 @@
 #include "core/device.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/token_logprobs.h"
+#include "ninfer/types.h"
 
 #include <array>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -56,6 +58,10 @@ struct ProgramOptions {
     DecodeExecution execution     = DecodeExecution::Graph;
     // Device memory left free after the expert slots are allocated.
     std::uint64_t device_reserve_bytes = std::uint64_t{1} << 30;
+    // The normalized PCI address of the one gfx1201 expert helper (empty: none). It requires a
+    // build with NINFER_ENABLE_HIP_EXPERT_HELPER and a max_verify_width of at most 8 (the helper's
+    // widest round width); the helper's round capacity is lanes x max_verify_width columns.
+    std::string expert_helper_pci;
 };
 
 // A lane: one request's slot, in [0, lanes).
@@ -114,9 +120,11 @@ struct PrefillStep {
  * the expert placement, all on `device` (its stream runs every forward). Construction validates
  * the options (std::invalid_argument), opens the Engram tier (std::runtime_error on a mismatch),
  * allocates the state and workspace, places the experts (the device slots take the device memory
- * still free less device_reserve_bytes, every other record goes to the pinned host tail) and, in
- * Graph execution, captures the decode graphs. The model must outlive the Program. Calls come
- * from one thread; every call returns with its device work complete.
+ * still free less device_reserve_bytes, every other record goes to the pinned host tail; with an
+ * expert helper, plan_helper_expert_placement splits the records over the 5090 slots, the
+ * helper's bank budget and the tail) and, in Graph execution, captures the decode graphs. The model
+ * must outlive the Program. Calls come from one thread; every call returns with its device work
+ * complete.
  */
 class Program {
 public:
@@ -151,7 +159,10 @@ public:
         std::size_t lane_bytes            = 0; // per-lane token counts
         std::uint64_t expert_device_bytes = 0;
         std::uint64_t expert_host_bytes   = 0;
+        std::uint64_t expert_helper_bytes = 0;
         std::int64_t engram_resident_rows = 0;
+        // The helper's memory (ExpertHelper::memory), with a helper.
+        std::optional<ExpertHelperMemorySummary> expert_helper;
     };
 
     Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device);
@@ -285,8 +296,18 @@ private:
     // Copies the sampling outputs of `count` rows to host memory and synchronizes; the rows' armed
     // masks are consumed.
     void read_sampled(std::span<const Lane> rows, bool logprobs, std::span<SampledToken> out);
-    // Runs `enqueue` as the graph `graph` (captured on first use) or eagerly.
+    // Runs `enqueue` as the graph `graph` (captured on first use) or eagerly; prepare does only
+    // the first-use capture (nothing in Eager execution).
+    void prepare(Graph& graph, const std::function<void()>& enqueue);
     void run(Graph& graph, const std::function<void()>& enqueue);
+    // Runs `forward`, the enqueue of one decode or verification forward of rows x width columns,
+    // inside the helper's round (begin_round, then finish_round, which joins the stream); without
+    // a helper it only enqueues. run_prefill_round does the same for the 40-request prefill round
+    // of one sub-chunk's forward. On any failure the helper's round is cancelled and drained
+    // before the exception propagates, so no result of the round is used.
+    void run_round(std::int32_t rows, std::int32_t width, const std::function<void()>& forward);
+    void run_prefill_round(const std::function<void()>& forward);
+    [[nodiscard]] std::optional<ExpertHelperMemorySummary> helper_memory() const noexcept;
     // One prefill forward of `tokens` (at most prefill_chunk) of one lane, its routes and
     // all-position logits to the sinks; samples the next token when `sample` is set.
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
@@ -300,6 +321,11 @@ private:
     DeviceContext& device_;
     std::unique_ptr<EngramFeeder> feeder_;
     std::unique_ptr<State> state_;
+    // The expert helper, constructed before the 5090's expert budget is measured (its panels take
+    // 5090 memory); it outlives the placement, the Forward and the graphs, which use its mailbox.
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
+#endif
     std::unique_ptr<ExpertPlacement> experts_;
     std::unique_ptr<Forward> forward_;
     // Per-lane penalty counts, I32 [129280, lanes], and eligibility bitsets, U32

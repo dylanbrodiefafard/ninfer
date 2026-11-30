@@ -53,6 +53,7 @@ constexpr std::string_view kUsage =
   --temperature T         p-less temperature for --generate (default 1.5)
   --seed S                sampling seed (default 1)
   --max-context N         lane context bound (default 65536)
+  --expert-helper-pci A   split the routed experts with this R9700 expert helper
 
 Writes, per panel STEM and run tag TAG (prefill<chunk>, decode or gen):
   STEM.TAG.logits.npy  float32 [P, 129280]: the logits of the kept positions
@@ -75,6 +76,7 @@ struct Options {
     double temperature             = 1.5;
     std::uint64_t seed             = 1;
     std::int32_t max_context       = 65536;
+    std::string helper_pci;
     std::vector<fs::path> panels;
 };
 
@@ -135,6 +137,8 @@ Options parse(int argc, char** argv) {
         } else if (a == "--max-context") {
             o.max_context = static_cast<std::int32_t>(integer_argument(a, next));
             ++i;
+        } else if (a == "--expert-helper-pci") {
+            o.helper_pci = take();
         } else if (a == "--help" || a == "-h") {
             std::cout << kUsage;
             std::exit(0);
@@ -252,14 +256,15 @@ int run(const Options& o) {
         .max_context        = o.max_context,
         .prefill_chunk      = o.chunk,
         .head_columns       = all_logits ? std::min(o.chunk, 256) : 1,
+        .expert_helper_pci  = o.helper_pci,
     };
     ds::Program program(model, program_options, device);
     const double load_seconds        = seconds_since(load_start);
     const ds::Program::Memory memory = program.memory();
     std::cerr << "loaded in " << load_seconds << " s; workspace " << memory.workspace_bytes
-              << " B, experts device " << memory.expert_device_bytes << " B host "
-              << memory.expert_host_bytes << " B, Engram resident rows "
-              << memory.engram_resident_rows << '\n';
+              << " B, experts device " << memory.expert_device_bytes << " B helper "
+              << memory.expert_helper_bytes << " B host " << memory.expert_host_bytes
+              << " B, Engram resident rows " << memory.engram_resident_rows << '\n';
 
     nlohmann::json summary{
         {"load_seconds", load_seconds},
@@ -269,6 +274,7 @@ int run(const Options& o) {
           {"state_pool_bytes", memory.state_pool_bytes},
           {"expert_device_bytes", memory.expert_device_bytes},
           {"expert_host_bytes", memory.expert_host_bytes},
+          {"expert_helper_bytes", memory.expert_helper_bytes},
           {"engram_resident_rows", memory.engram_resident_rows}}},
         {"route", o.route == ds::Program::AppendRoute::Prefill ? "prefill" : "decode"},
         {"chunk", o.chunk},
