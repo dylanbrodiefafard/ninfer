@@ -311,11 +311,12 @@ int run_case(const Model& m, const Case& c) {
             }
             const bool draw_ok = out.drafts[at] == ids[pick] || boundary;
             // The confidence logit.
-            double conf           = 0.0;
-            double mag            = 0.0;
-            const std::size_t col = static_cast<std::size_t>(i + kBlock * b);
-            const float* x        = &residual[col * 4 * kH];
-            const float* mix      = &pre[col * 4];
+            double conf = 0.0;
+            double mag  = 0.0;
+            const std::size_t col =
+                static_cast<std::size_t>(i) + static_cast<std::size_t>(kBlock) * b;
+            const float* x   = &residual[col * 4 * kH];
+            const float* mix = &pre[col * 4];
             for (int k = 0; k < kH; ++k) {
                 double h = 0.0;
                 for (int j = 0; j < 4; ++j) { h += static_cast<double>(mix[j]) * x[j * kH + k]; }
@@ -380,8 +381,10 @@ int run_distribution(const Model& m, std::int32_t rounds) {
             q0.assign(out.q.begin(), out.q.begin() + kC);
         }
         for (std::int32_t b = 0; b < kRows; ++b) {
-            if (!std::equal(ids0.begin(), ids0.end(), out.ids.begin() + b * kC) ||
-                !std::equal(q0.begin(), q0.end(), out.q.begin() + b * kC)) {
+            if (!std::equal(ids0.begin(), ids0.end(),
+                            out.ids.begin() + static_cast<std::ptrdiff_t>(b) * kC) ||
+                !std::equal(q0.begin(), q0.end(),
+                            out.q.begin() + static_cast<std::ptrdiff_t>(b) * kC)) {
                 std::cerr << "FAIL dspark_draft_sample distribution: rows record different laws\n";
                 return 1;
             }

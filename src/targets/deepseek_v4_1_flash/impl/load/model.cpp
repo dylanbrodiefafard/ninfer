@@ -234,6 +234,100 @@ LayerPlan bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFi
     return l;
 }
 
+struct DsparkStagePlan {
+    TensorPlan attention_norm;
+    MhcPlan hc_attention;
+    MhcPlan hc_ffn;
+    WeightPlan q_a;
+    TensorPlan q_a_norm;
+    WeightPlan q_b;
+    WeightPlan kv;
+    TensorPlan kv_norm;
+    TensorPlan sinks;
+    WeightPlan output_a;
+    WeightPlan output_b;
+    TensorPlan ffn_norm;
+    TensorPlan router_gate;
+    TensorPlan router_bias;
+    WeightPlan shared_gate;
+    WeightPlan shared_up;
+    WeightPlan shared_down;
+};
+
+struct DsparkPlan {
+    WeightPlan main_proj;
+    TensorPlan main_norm;
+    std::array<DsparkStagePlan, kDsparkStages> stages;
+    TensorPlan norm;
+    TensorPlan markov_embed;
+    TensorPlan markov_head;
+    TensorPlan confidence;
+};
+
+// Section 10, in the artifact's object order; the routed records stay in the file.
+DsparkPlan bind_dspark(artifact::Binder& binder,
+                       std::array<ExpertLayerFiles, kDsparkStages>& experts) {
+    constexpr NumericFormat F32  = NumericFormat::FP32;
+    constexpr NumericFormat BF16 = NumericFormat::BF16;
+    constexpr NumericFormat W8   = NumericFormat::W8G32_F16S;
+    DsparkPlan d{};
+    d.main_proj = bind_weight(binder, "dspark/main_proj", W8, kHidden, kDsparkFeatureWidth);
+    d.main_norm = bind_vector(binder, "dspark/main_norm", F32, kHidden);
+    for (std::int32_t stage = 0; stage < kDsparkStages; ++stage) {
+        const std::string p = "dspark/stages/" + std::to_string(stage) + "/";
+        DsparkStagePlan& s  = d.stages.at(static_cast<std::size_t>(stage));
+        s.attention_norm    = bind_vector(binder, p + "attention_norm", F32, kHidden);
+        s.hc_attention      = bind_mhc(binder, p + "hc_attention");
+        s.hc_ffn            = bind_mhc(binder, p + "hc_ffn");
+        s.q_a               = bind_weight(binder, p + "attention/q_a", W8, kQueryRank, kHidden);
+        s.q_a_norm          = bind_vector(binder, p + "attention/q_a_norm", F32, kQueryRank);
+        s.q_b               = bind_weight(binder, p + "attention/q_b", W8, kQueryDim, kQueryRank);
+        s.kv                = bind_weight(binder, p + "attention/kv", W8, kKvDim, kHidden);
+        s.kv_norm           = bind_vector(binder, p + "attention/kv_norm", F32, kKvDim);
+        s.sinks             = bind_vector(binder, p + "attention/sinks", F32, ops::kSparseMqaHeads);
+        s.output_a =
+            bind_weight(binder, p + "attention/output_a", W8, kGroupedRows, kOutputLatentCols);
+        s.output_b    = bind_weight(binder, p + "attention/output_b", W8, kHidden, kOutputLatent);
+        s.ffn_norm    = bind_vector(binder, p + "ffn_norm", F32, kHidden);
+        s.router_gate = bind_rows(binder, p + "router/gate", BF16, kDsparkExperts, kHidden);
+        s.router_bias = bind_vector(binder, p + "router/bias", F32, kDsparkExperts);
+        s.shared_gate = bind_weight(binder, p + "shared_expert/gate", W8, kIntermediate, kHidden);
+        s.shared_up   = bind_weight(binder, p + "shared_expert/up", W8, kIntermediate, kHidden);
+        s.shared_down = bind_weight(binder, p + "shared_expert/down", W8, kHidden, kIntermediate);
+        constexpr ops::IqExpertCodecPair codecs{ops::IqExpertCodec::Mxfp4,
+                                                ops::IqExpertCodec::Mxfp4};
+        const ObjectHandle gate_up =
+            artifact::bind_tensor(binder, p + "routed_experts/gate_up", NumericFormat::MXFP4_E2M1,
+                                  {u64(kDsparkExperts), u64(2 * kIntermediate), u64(kHidden)},
+                                  artifact::TensorPlacement::ValidateOnly);
+        const ObjectHandle down =
+            artifact::bind_tensor(binder, p + "routed_experts/down", NumericFormat::MXFP4_E2M1,
+                                  {u64(kDsparkExperts), u64(kHidden), u64(kIntermediate)},
+                                  artifact::TensorPlacement::ValidateOnly);
+        // Provenance only: the checkpoint id of each local expert.
+        static_cast<void>(artifact::bind_tensor(binder, p + "routed_experts/kept_experts",
+                                                NumericFormat::I32, {u64(kDsparkExperts)},
+                                                artifact::TensorPlacement::ValidateOnly));
+        const auto range = [&](ObjectHandle handle, std::int64_t plane_bytes) {
+            const artifact::PayloadSpan payload = binder.payload(handle);
+            if (payload.data.size() != static_cast<std::size_t>(plane_bytes) * kDsparkExperts) {
+                throw artifact::ArtifactError(p + "routed_experts: plane bytes differ from MXFP4");
+            }
+            return artifact::FileRange{payload.absolute_offset, payload.data.size()};
+        };
+        experts.at(static_cast<std::size_t>(stage)) = ExpertLayerFiles{
+            .gate_up = range(gate_up, ops::iq_gate_up_plane_bytes(codecs.gate_up)),
+            .down    = range(down, ops::iq_down_plane_bytes(codecs.down)),
+            .codecs  = codecs,
+        };
+    }
+    d.norm         = bind_vector(binder, "dspark/norm", F32, kHidden);
+    d.markov_embed = bind_rows(binder, "dspark/markov_embed", BF16, kVocab, ops::kDsparkMarkovRank);
+    d.markov_head  = bind_rows(binder, "dspark/markov_head", BF16, kVocab, ops::kDsparkMarkovRank);
+    d.confidence   = bind_vector(binder, "dspark/confidence", F32, ops::kDsparkConfidenceWidth);
+    return d;
+}
+
 } // namespace
 
 struct BoundModel {
@@ -248,6 +342,7 @@ struct BoundModel {
     EngramHash::Table head_sizes{};
     EngramHash::Table head_offsets{};
     ExpertRecordFiles experts;
+    std::optional<DsparkPlan> dspark;
 };
 
 namespace {
@@ -301,6 +396,10 @@ BoundModel bind_model(const artifact::Reader& reader) {
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         bound.layers.at(static_cast<std::size_t>(layer)) =
             bind_layer(binder, layer, bound.experts.layers.at(static_cast<std::size_t>(layer)));
+    }
+    if (binder.contains("dspark/main_proj")) {
+        bound.experts.dspark.emplace();
+        bound.dspark = bind_dspark(binder, *bound.experts.dspark);
     }
     bound.plan = binder.finish();
     return bound;
@@ -370,6 +469,37 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         w.shared_up     = weight_of(d, l.shared_up);
         w.shared_down   = weight_of(d, l.shared_down);
         w.expert_codecs = expert_codecs(layer);
+    }
+    if (bound.dspark) {
+        const DsparkPlan& p = *bound.dspark;
+        DsparkWeights& w    = view_.dspark.emplace();
+        w.main_proj         = weight_of(d, p.main_proj);
+        w.main_norm         = tensor_of(d, p.main_norm);
+        for (std::size_t i = 0; i < w.stages.size(); ++i) {
+            const DsparkStagePlan& sp = p.stages.at(i);
+            DsparkStageWeights& s     = w.stages.at(i);
+            s.attention_norm          = tensor_of(d, sp.attention_norm);
+            s.hc_attention            = mhc_of(d, sp.hc_attention);
+            s.hc_ffn                  = mhc_of(d, sp.hc_ffn);
+            s.q_a                     = weight_of(d, sp.q_a);
+            s.q_a_norm                = tensor_of(d, sp.q_a_norm);
+            s.q_b                     = weight_of(d, sp.q_b);
+            s.kv                      = weight_of(d, sp.kv);
+            s.kv_norm                 = tensor_of(d, sp.kv_norm);
+            s.sinks                   = tensor_of(d, sp.sinks);
+            s.output_a                = weight_of(d, sp.output_a);
+            s.output_b                = weight_of(d, sp.output_b);
+            s.ffn_norm                = tensor_of(d, sp.ffn_norm);
+            s.router_gate             = tensor_of(d, sp.router_gate);
+            s.router_bias             = tensor_of(d, sp.router_bias);
+            s.shared_gate             = weight_of(d, sp.shared_gate);
+            s.shared_up               = weight_of(d, sp.shared_up);
+            s.shared_down             = weight_of(d, sp.shared_down);
+        }
+        w.norm         = tensor_of(d, p.norm);
+        w.markov_embed = tensor_of(d, p.markov_embed);
+        w.markov_head  = tensor_of(d, p.markov_head);
+        w.confidence   = tensor_of(d, p.confidence);
     }
 }
 

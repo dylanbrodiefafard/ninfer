@@ -15,6 +15,7 @@
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/sparse_mqa.h"
 #include "ninfer/ops/sqrt_softplus_route.h"
+#include "ninfer/ops/stream_mean.h"
 
 #include <algorithm>
 #include <array>
@@ -56,8 +57,12 @@ std::size_t attention_op_workspace_bytes(State& state, std::int32_t t) {
 // The workspace layout for T columns and H head columns: persistent buffers, then one region
 // shared by the phase buffers (each phase's scope restores the cursor).
 template <class Allocator>
-ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops) {
+ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops,
+                      FeatureCapture capture) {
     ForwardBuffers b;
+    if (capture == FeatureCapture::Dspark) {
+        b.features = a.alloc(DType::FP32, {kDsparkFeatureWidth, kFeatureColumns});
+    }
     b.inputs         = a.alloc(DType::I32, {t, 3});
     b.engram_block   = a.alloc(DType::U8, {kEngramColumnBytes, t, kEngramBlocks});
     b.commit_columns = a.alloc(DType::I32, {kMaxLanes});
@@ -133,9 +138,10 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     return b;
 }
 
-std::size_t layout_bytes(std::int32_t t, std::int32_t h, std::size_t attention_ops) {
+std::size_t layout_bytes(std::int32_t t, std::int32_t h, std::size_t attention_ops,
+                         FeatureCapture capture) {
     WorkspaceLayoutBuilder builder;
-    static_cast<void>(layout(builder, t, h, attention_ops));
+    static_cast<void>(layout(builder, t, h, attention_ops, capture));
     return builder.peak_bytes();
 }
 
@@ -150,15 +156,16 @@ ops::I8G32Activation columns(const ops::I8G32Activation& activation, std::int32_
 } // namespace
 
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
-                 std::int32_t max_tokens, std::int32_t head_columns)
+                 std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture)
     : model_(model), experts_(experts), state_(state), max_tokens_(max_tokens),
-      head_columns_(head_columns), arena_(workspace_bytes(state, max_tokens, head_columns)) {
+      head_columns_(head_columns), capture_(capture),
+      arena_(workspace_bytes(state, max_tokens, head_columns, capture)) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
         head_columns > max_tokens) {
         throw std::invalid_argument("DeepSeek forward: invalid token or head column bound");
     }
-    buffers_ =
-        layout(arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens));
+    buffers_          = layout(arena_, max_tokens, head_columns,
+                               attention_op_workspace_bytes(state, max_tokens), capture);
     ForwardBuffers& b = buffers_;
     // The input rows and the Engram layers' row blocks are views of their upload blocks.
     auto* words = static_cast<std::int32_t*>(b.inputs.data);
@@ -196,8 +203,9 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
 }
 
 std::size_t Forward::workspace_bytes(State& state, std::int32_t max_tokens,
-                                     std::int32_t head_columns) {
-    return layout_bytes(max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens));
+                                     std::int32_t head_columns, FeatureCapture capture) {
+    return layout_bytes(max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
+                        capture);
 }
 
 std::int64_t Forward::route_stride() const noexcept { return route_elements(max_tokens_); }
@@ -245,6 +253,16 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         const LayerWeights& w    = model_.layers.at(static_cast<std::size_t>(layer));
         const ops::TailRope rope = tail_rope(layer);
         const std::int32_t ratio = compress_ratio(layer);
+
+        // The drafter's features: the mean of the four copies entering layers 37..39, for the
+        // columns from feature_first(T).
+        if (capture_ == FeatureCapture::Dspark && layer >= kDsparkFirstFeature) {
+            const std::int32_t first = feature_first(t);
+            const Tensor input       = x.slice(2, first, t - first);
+            Tensor out = b.features.slice(0, (layer - kDsparkFirstFeature) * kHidden, kHidden)
+                             .slice(1, 0, t - first);
+            ops::stream_mean(input, out, stream);
+        }
 
         // Engram injection, fused with the attention read of the updated residual (the read
         // uses the previous layer's FFN pre mix).

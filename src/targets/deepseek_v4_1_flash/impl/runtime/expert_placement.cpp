@@ -18,6 +18,13 @@ std::uint64_t record_bytes(std::int32_t layer) {
     return static_cast<std::uint64_t>(ops::iq_expert_record_bytes(expert_codecs(layer)));
 }
 
+constexpr ops::IqExpertCodecPair kDsparkCodecs{ops::IqExpertCodec::Mxfp4,
+                                               ops::IqExpertCodec::Mxfp4};
+constexpr std::size_t kDsparkRecords = static_cast<std::size_t>(kDsparkStages) * kDsparkExperts;
+constexpr auto kDsparkRecordBytes =
+    static_cast<std::uint64_t>(ops::iq_expert_record_bytes(kDsparkCodecs));
+static_assert(kDsparkRecordBytes % ops::kIqRecordAlignment == 0);
+
 } // namespace
 
 ExpertPlacementPlan plan_expert_placement(std::span<const std::uint64_t> counts,
@@ -60,13 +67,16 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
     if (plan_.device_bytes != 0) {
         device_records_ = DeviceBuffer(static_cast<std::size_t>(plan_.device_bytes));
     }
+    const bool dspark         = files.dspark.has_value();
+    const std::size_t records = kRecords + (dspark ? kDsparkRecords : 0);
+    if (dspark) { dspark_records_ = DeviceBuffer(static_cast<std::size_t>(dspark_bytes(files))); }
     if (plan_.host_bytes != 0) {
         host_records_ = std::make_unique<PinnedHostBuffer>(
             static_cast<std::size_t>(plan_.host_bytes), ops::kIqRecordAlignment);
     }
     // Records pack in layer-major order on each side; every record size is a multiple of the
     // record alignment, so every record address stays aligned.
-    std::vector<std::byte*> address(kRecords);
+    std::vector<std::byte*> address(records);
     std::uint64_t device_offset = 0;
     std::uint64_t host_offset   = 0;
     for (std::size_t record = 0; record < kRecords; ++record) {
@@ -86,25 +96,41 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
     if (device_offset != plan_.device_bytes || host_offset != plan_.host_bytes) {
         throw std::invalid_argument("expert placement: plan byte totals differ from its records");
     }
+    for (std::size_t j = 0; j < records - kRecords; ++j) {
+        address[kRecords + j] = static_cast<std::byte*>(dspark_records_.p) + j * kDsparkRecordBytes;
+    }
 
     // One stream range per record tensor (gate|up and down of each layer), in plane units; plane
     // j of a tensor is expert j's gate|up or down plane.
-    std::vector<artifact::StreamRange> ranges;
-    ranges.reserve(2 * kLayers);
-    for (const ExpertLayerFiles& layer : files.layers) {
-        ranges.push_back({layer.gate_up, static_cast<std::size_t>(
-                                             ops::iq_gate_up_plane_bytes(layer.codecs.gate_up))});
-        ranges.push_back(
-            {layer.down, static_cast<std::size_t>(ops::iq_down_plane_bytes(layer.codecs.down))});
+    // Range 2 g + {0, 1} is group g's gate|up and down: target layer g < 40, then DSpark stage
+    // g - 40, whose records follow the target's in `address` (64 per stage).
+    std::vector<const ExpertLayerFiles*> groups;
+    groups.reserve(files.layers.size() + kDsparkStages);
+    for (const ExpertLayerFiles& layer : files.layers) { groups.push_back(&layer); }
+    if (dspark) {
+        for (const ExpertLayerFiles& stage : *files.dspark) { groups.push_back(&stage); }
     }
+    std::vector<artifact::StreamRange> ranges;
+    ranges.reserve(2 * groups.size());
+    for (const ExpertLayerFiles* group : groups) {
+        ranges.push_back({group->gate_up, static_cast<std::size_t>(
+                                              ops::iq_gate_up_plane_bytes(group->codecs.gate_up))});
+        ranges.push_back(
+            {group->down, static_cast<std::size_t>(ops::iq_down_plane_bytes(group->codecs.down))});
+    }
+    const auto first_record = [](std::size_t group) {
+        return group < static_cast<std::size_t>(kLayers)
+                   ? group * kExperts
+                   : kRecords + (group - kLayers) * static_cast<std::size_t>(kDsparkExperts);
+    };
     const artifact::Reader reader(files.artifact);
     artifact::PinnedReadBuffers staging;
     cudaStream_t stream = device.load_stream;
     const auto consume  = [&](artifact::StreamChunk chunk,
                               std::size_t slot) -> artifact::Reader::Completion {
-        const auto layer                = static_cast<std::int32_t>(chunk.range / 2);
+        const std::size_t group         = chunk.range / 2;
         const bool down                 = chunk.range % 2 == 1;
-        const ExpertLayerFiles& file    = files.layers.at(static_cast<std::size_t>(layer));
+        const ExpertLayerFiles& file    = *groups.at(group);
         const artifact::FileRange range = down ? file.down : file.gate_up;
         const std::size_t plane_bytes   = ranges.at(chunk.range).unit_bytes;
         const std::size_t down_offset =
@@ -115,10 +141,10 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
         bool copied_to_device = false;
         try {
             for (std::size_t j = 0; j * plane_bytes < data.size(); ++j) {
-                const std::size_t record = static_cast<std::size_t>(layer) * kExperts + first + j;
+                const std::size_t record = first_record(group) + first + j;
                 std::byte* destination   = address.at(record) + (down ? down_offset : 0);
                 const std::byte* source  = data.data() + j * plane_bytes;
-                if (plan_.device[record]) {
+                if (record >= kRecords || plan_.device[record]) {
                     CUDA_CHECK(cudaMemcpyAsync(destination, source, plane_bytes,
                                                cudaMemcpyHostToDevice, stream));
                     copied_to_device = true;
@@ -138,13 +164,26 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
     static_cast<void>(reader.stream(ranges, staging.slots(), consume));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    std::vector<std::int64_t> words(kRecords);
-    for (std::size_t record = 0; record < kRecords; ++record) {
+    std::vector<std::int64_t> words(records);
+    for (std::size_t record = 0; record < records; ++record) {
         words[record] =
             static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(address[record]));
     }
-    addresses_ = DeviceBuffer(kRecords * sizeof(std::int64_t));
-    addresses_.copy_from_host(words.data(), kRecords * sizeof(std::int64_t));
+    addresses_ = DeviceBuffer(records * sizeof(std::int64_t));
+    addresses_.copy_from_host(words.data(), records * sizeof(std::int64_t));
+    if (dspark) {
+        auto& tables = dspark_tables_.emplace();
+        for (std::int32_t stage = 0; stage < kDsparkStages; ++stage) {
+            tables.at(static_cast<std::size_t>(stage)) = ops::IqExpertTable{
+                .records = Tensor(static_cast<std::int64_t*>(addresses_.p) +
+                                      static_cast<std::ptrdiff_t>(kRecords) +
+                                      static_cast<std::ptrdiff_t>(stage) * kDsparkExperts,
+                                  DType::I64, {kDsparkExperts}),
+                .codecs  = kDsparkCodecs,
+                .routing = ops::IqExpertRouting::Dspark,
+            };
+        }
+    }
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         tables_.at(static_cast<std::size_t>(layer)) = ops::IqExpertTable{
             .records = Tensor(static_cast<std::int64_t*>(addresses_.p) +
@@ -153,6 +192,17 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
             .codecs  = expert_codecs(layer),
         };
     }
+}
+
+const ops::IqExpertTable& ExpertPlacement::dspark_table(std::int32_t stage) const {
+    if (!dspark_tables_) {
+        throw std::logic_error("expert placement: the artifact has no DSpark companion");
+    }
+    return dspark_tables_->at(static_cast<std::size_t>(stage));
+}
+
+std::uint64_t ExpertPlacement::dspark_bytes(const ExpertRecordFiles& files) noexcept {
+    return files.dspark ? kDsparkRecords * kDsparkRecordBytes : 0;
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

@@ -19,9 +19,10 @@ add_library(ninfer_deepseek_v4_1_flash_engram STATIC
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash_engram)
 
 # The target's own Program: binder and LoadedModel, request state, the Engram feeder, the static
-# expert placement and the Forward with its decode and verify graphs. The parity drivers link it.
+# expert placement, the Forward with its decode and verify graphs and the DSpark drafter. The parity drivers link it.
 add_library(ninfer_deepseek_v4_1_flash STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/model.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/dspark.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/engram_feeder.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_placement.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
@@ -49,6 +50,12 @@ if(BUILD_TESTING)
   target_include_directories(ninfer_deepseek_v4_1_flash_parity PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/parity)
   ninfer_internal_includes(ninfer_deepseek_v4_1_flash_parity)
+
+  # DSpark: greedy verify against decode, Program-level acceptance and the fixed-arm speed table.
+  add_executable(ninfer_deepseek_v4_1_flash_dspark
+    ${PROJECT_SOURCE_DIR}/tools/parity/deepseek_v4_1_flash/dspark.cpp)
+  target_link_libraries(ninfer_deepseek_v4_1_flash_dspark PRIVATE ninfer_deepseek_v4_1_flash)
+  ninfer_internal_includes(ninfer_deepseek_v4_1_flash_dspark)
 
   # P5 route invariants (batched, graph, verify) and Program decode speed.
   add_executable(ninfer_deepseek_v4_1_flash_p5

@@ -1,0 +1,431 @@
+// DSpark qualification driver of DeepSeek-V4.1-Flash (plans/deepseek-v4.1-flash.md Sections 3.3
+// and 6.2): loads the artifact with its dspark/ companion, the Engram tier and one Program with
+// DSpark, then over the given prompts (JSON token id arrays)
+//
+//   - greedy:  P5 for verify against decode: each of the first four prompts decoded greedily one
+//              token per forward and by DSpark K5 rounds; the streams must agree until a step whose
+//              decode logits' top-2 margin is within the route floor (kTieMargin);
+//   - accept:  P7 at the Program level: B = min(12, prompts) lanes under p-less 1.5 run fixed K5
+//              rounds; reports the accepted length and the per-hop acceptance P(hop i accepted |
+//              hop i reached), and writes one JSON line per drafted hop (round, row, hop, the
+//              confidence logit, accepted) to --confidence-log;
+//   - speed:   p-less 1.5 aggregate tok/s and round latency at B = 1..12 for K = 0 (plain decode)
+//              and the fixed arms K = 1..5, interleaved round by round on the same lanes;
+//              --no-dspark runs K = 0 on a Program without the drafter (the reference).
+//
+// Writes a JSON summary; exits 2 when the greedy gate fails.
+
+#include "artifact/reader.h"
+#include "core/device.h"
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace ds = ninfer::targets::deepseek_v4_1_flash;
+namespace fs = std::filesystem;
+
+constexpr std::string_view kUsage =
+    R"(usage: ninfer_deepseek_v4_1_flash_dspark --weights PATH --engram-tier PATH --out FILE.json
+         [--confidence-log FILE.jsonl] [--greedy-steps S] [--accept-rounds R]
+         [--speed-rounds R] [--draft-temperature T] [--skip-greedy] [--skip-speed]
+         [--skip-accept] [--no-dspark] PROMPT.json...)";
+
+// Top-2 logit margins below this are near-ties at which batched or verify columns may legitimately
+// pick the other token (the route floor: verify against decode KL ~5e-4, BF16 logits).
+constexpr float kTieMargin = 0.25F;
+
+struct Options {
+    fs::path weights, tier, out, confidence_log;
+    std::vector<fs::path> prompts;
+    std::int32_t greedy_steps  = 128;
+    std::int32_t accept_rounds = 96;
+    std::int32_t speed_rounds  = 24;
+    float draft_temperature    = 0.5F;
+    bool greedy = true, speed = true, accept = true, dspark = true;
+};
+
+Options parse(int argc, char** argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        const auto value         = [&]() -> std::string {
+            if (i + 1 >= argc) { throw std::invalid_argument(std::string(kUsage)); }
+            return argv[++i];
+        };
+        if (a == "--weights") {
+            o.weights = value();
+        } else if (a == "--engram-tier") {
+            o.tier = value();
+        } else if (a == "--out") {
+            o.out = value();
+        } else if (a == "--confidence-log") {
+            o.confidence_log = value();
+        } else if (a == "--greedy-steps") {
+            o.greedy_steps = std::stoi(value());
+        } else if (a == "--accept-rounds") {
+            o.accept_rounds = std::stoi(value());
+        } else if (a == "--speed-rounds") {
+            o.speed_rounds = std::stoi(value());
+        } else if (a == "--draft-temperature") {
+            o.draft_temperature = std::stof(value());
+        } else if (a == "--skip-greedy") {
+            o.greedy = false;
+        } else if (a == "--skip-speed") {
+            o.speed = false;
+        } else if (a == "--skip-accept") {
+            o.accept = false;
+        } else if (a == "--no-dspark") {
+            // The reference without the drafter: the speed table's K0 arm only.
+            o.dspark = false;
+            o.greedy = false;
+            o.accept = false;
+        } else if (a.starts_with("--")) {
+            throw std::invalid_argument(std::string(kUsage));
+        } else {
+            o.prompts.emplace_back(a);
+        }
+    }
+    if (o.weights.empty() || o.tier.empty() || o.out.empty() || o.prompts.empty()) {
+        throw std::invalid_argument(std::string(kUsage));
+    }
+    return o;
+}
+
+std::vector<std::vector<std::int32_t>> read_prompts(const Options& o) {
+    std::vector<std::vector<std::int32_t>> prompts;
+    for (const fs::path& path : o.prompts) {
+        std::ifstream file(path);
+        if (!file) { throw std::runtime_error("cannot read " + path.string()); }
+        prompts.push_back(nlohmann::json::parse(file).get<std::vector<std::int32_t>>());
+    }
+    return prompts;
+}
+
+ds::LaneSampling p_less() {
+    ds::LaneSampling s;
+    s.temperature = 1.5F;
+    s.p_less      = true;
+    return s;
+}
+
+struct Rows {
+    std::vector<ds::Lane> lanes;
+    std::vector<std::int32_t> anchors;
+};
+
+Rows open_rows(ds::Program& program, const std::vector<std::vector<std::int32_t>>& prompts,
+               std::int32_t count, std::int64_t extra, const ds::LaneSampling& sampling) {
+    Rows rows;
+    for (std::int32_t i = 0; i < count; ++i) {
+        const auto& prompt = prompts[static_cast<std::size_t>(i) % prompts.size()];
+        ds::LaneSampling s = sampling;
+        s.seed             = 1000U + static_cast<std::uint64_t>(i);
+        const std::optional<ds::Lane> lane =
+            program.open_lane(static_cast<std::int64_t>(prompt.size()) + extra, s);
+        if (!lane) { throw std::runtime_error("no lane free"); }
+        std::span<const std::int32_t> rest = prompt;
+        ds::PrefillStep step;
+        while (!rest.empty()) {
+            step = program.prefill_step(*lane, rest);
+            rest = rest.subspan(static_cast<std::size_t>(step.consumed));
+        }
+        rows.lanes.push_back(*lane);
+        rows.anchors.push_back(step.next.token);
+    }
+    return rows;
+}
+
+void close_rows(ds::Program& program, const Rows& rows) {
+    for (const ds::Lane lane : rows.lanes) { program.close_lane(lane); }
+}
+
+// One fixed-K speculative round of every row (extents clamped to each lane's room), published in
+// full; returns the produced tokens per row and advances the anchors.
+std::vector<std::vector<std::int32_t>> spec_round(ds::Program& program, Rows& rows, std::int32_t k,
+                                                  float draft_temperature) {
+    std::vector<std::int32_t> extents;
+    for (const ds::Lane lane : rows.lanes) {
+        const auto room = program.reserved(lane) - program.position(lane) - 1;
+        extents.push_back(static_cast<std::int32_t>(std::min<std::int64_t>(k, room)));
+    }
+    const std::vector<float> temperatures(rows.lanes.size(), draft_temperature);
+    const ds::SpeculativeRound r =
+        program.speculate(rows.lanes, rows.anchors, extents, temperatures);
+    std::vector<std::vector<std::int32_t>> produced(rows.lanes.size());
+    std::vector<std::int32_t> published(r.counts.begin(), r.counts.end());
+    for (std::size_t i = 0; i < rows.lanes.size(); ++i) {
+        const auto first = r.tokens.begin() + static_cast<std::ptrdiff_t>(i) * r.width;
+        produced[i].assign(first, first + r.counts[i]);
+        rows.anchors[i] = produced[i].back();
+    }
+    program.resolve_speculation(published);
+    return produced;
+}
+
+double seconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+nlohmann::json greedy_gate(ds::Program& program,
+                           const std::vector<std::vector<std::int32_t>>& prompts,
+                           std::int32_t steps, bool& ok) {
+    nlohmann::json out = nlohmann::json::array();
+    const auto count   = static_cast<std::int32_t>(std::min<std::size_t>(4, prompts.size()));
+    std::vector<float> logits(static_cast<std::size_t>(ds::kVocab));
+    for (std::int32_t p = 0; p < count; ++p) {
+        const std::vector<std::vector<std::int32_t>> one{prompts[static_cast<std::size_t>(p)]};
+        // Decode reference, with each step's top-2 margin.
+        Rows rows = open_rows(program, one, 1, steps + 8, ds::LaneSampling{});
+        std::vector<std::int32_t> reference{rows.anchors[0]};
+        std::vector<float> margin{1e9F};
+        std::vector<ds::SampledToken> next(1);
+        for (std::int32_t s = 1; s < steps; ++s) {
+            const std::int32_t input[] = {reference.back()};
+            program.decode(rows.lanes, input, next);
+            program.copy_logits(1, logits);
+            std::partial_sort(logits.begin(), logits.begin() + 2, logits.end(), std::greater<>());
+            reference.push_back(next[0].token);
+            margin.push_back(logits[0] - logits[1]);
+        }
+        close_rows(program, rows);
+        // DSpark K5.
+        rows = open_rows(program, one, 1, steps + 8, ds::LaneSampling{});
+        std::vector<std::int32_t> stream{rows.anchors[0]};
+        std::int64_t rounds = 0;
+        while (static_cast<std::int32_t>(stream.size()) < steps) {
+            const auto produced = spec_round(program, rows, 5, 0.0F);
+            stream.insert(stream.end(), produced[0].begin(), produced[0].end());
+            ++rounds;
+        }
+        close_rows(program, rows);
+        std::int32_t agree = 0;
+        while (agree < steps && stream[static_cast<std::size_t>(agree)] ==
+                                    reference[static_cast<std::size_t>(agree)]) {
+            ++agree;
+        }
+        const bool tie  = agree < steps && margin[static_cast<std::size_t>(agree)] < kTieMargin;
+        const bool pass = agree == steps || tie;
+        ok              = ok && pass;
+        out.push_back(
+            {{"prompt", p},
+             {"agree", agree},
+             {"steps", steps},
+             {"rounds", rounds},
+             {"tokens_per_round",
+              static_cast<double>(stream.size() - 1) / static_cast<double>(rounds)},
+             {"divergence_margin", agree < steps ? margin[static_cast<std::size_t>(agree)] : -1.0F},
+             {"pass", pass}});
+        std::cerr << "greedy prompt " << p << ": agree " << agree << "/" << steps
+                  << (pass ? " pass" : " FAIL") << '\n';
+    }
+    return out;
+}
+
+nlohmann::json accept_run(ds::Program& program,
+                          const std::vector<std::vector<std::int32_t>>& prompts,
+                          std::int32_t rounds, float draft_temperature, const fs::path& log_path) {
+    const auto b = static_cast<std::int32_t>(std::min<std::size_t>(12, prompts.size()));
+    Rows rows    = open_rows(program, prompts, b, std::int64_t{rounds} * 6 + 8, p_less());
+    std::ofstream log;
+    if (!log_path.empty()) { log.open(log_path); }
+    std::vector<std::int64_t> reached(5, 0), accepted(5, 0);
+    std::int64_t produced = 0, round_rows = 0;
+    for (std::int32_t r = 0; r < rounds; ++r) {
+        std::vector<std::int32_t> counts, accepts;
+        std::vector<float> confidence;
+        std::int32_t k = 0;
+        {
+            std::vector<std::int32_t> extents;
+            for (const ds::Lane lane : rows.lanes) {
+                const auto room = program.reserved(lane) - program.position(lane) - 1;
+                extents.push_back(static_cast<std::int32_t>(std::min<std::int64_t>(5, room)));
+            }
+            k = *std::max_element(extents.begin(), extents.end());
+            const std::vector<float> temperatures(rows.lanes.size(), draft_temperature);
+            // The round's host spans stay valid only until the next Program call.
+            const ds::SpeculativeRound round =
+                program.speculate(rows.lanes, rows.anchors, extents, temperatures);
+            counts.assign(round.counts.begin(), round.counts.end());
+            accepts.assign(round.accepted.begin(), round.accepted.end());
+            confidence.assign(round.confidence.begin(), round.confidence.end());
+            for (std::size_t i = 0; i < rows.lanes.size(); ++i) {
+                rows.anchors[i] = round.tokens[i * static_cast<std::size_t>(round.width) +
+                                               static_cast<std::size_t>(counts[i] - 1)];
+            }
+            program.resolve_speculation(counts);
+        }
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            produced += counts[i];
+            ++round_rows;
+            for (std::int32_t hop = 0; hop < k && hop <= accepts[i]; ++hop) {
+                ++reached[static_cast<std::size_t>(hop)];
+                const bool hit = accepts[i] > hop;
+                accepted[static_cast<std::size_t>(hop)] += hit ? 1 : 0;
+                if (log.is_open()) {
+                    log << nlohmann::json{{"round", r},
+                                          {"row", i},
+                                          {"hop", hop},
+                                          {"confidence",
+                                           confidence[i * static_cast<std::size_t>(k) +
+                                                      static_cast<std::size_t>(hop)]},
+                                          {"accepted", hit}}
+                               .dump()
+                        << '\n';
+                }
+            }
+        }
+    }
+    close_rows(program, rows);
+    nlohmann::json out;
+    std::vector<double> alpha;
+    double mean = 0.0;
+    for (std::size_t h = 0; h < 5; ++h) {
+        alpha.push_back(reached[h] == 0
+                            ? 0.0
+                            : static_cast<double>(accepted[h]) / static_cast<double>(reached[h]));
+        mean += alpha.back() / 5.0;
+    }
+    out["rows"]              = b;
+    out["rounds"]            = rounds;
+    out["tokens_per_round"]  = static_cast<double>(produced) / static_cast<double>(round_rows);
+    out["alpha_per_hop"]     = alpha;
+    out["alpha_mean"]        = mean;
+    out["draft_temperature"] = draft_temperature;
+    return out;
+}
+
+// One fixed-arm round of every row: a plain decode at K = 0, else a DSpark round published in
+// full. Returns the tokens produced and adds hop reach and acceptance counts.
+std::int64_t arm_round(ds::Program& program, Rows& rows, std::int32_t k, float draft_temperature,
+                       std::vector<std::int64_t>& reached, std::vector<std::int64_t>& hits) {
+    std::int64_t n = 0;
+    if (k == 0) {
+        std::vector<ds::SampledToken> next(rows.lanes.size());
+        program.decode(rows.lanes, rows.anchors, next);
+        for (std::size_t i = 0; i < next.size(); ++i) { rows.anchors[i] = next[i].token; }
+        return static_cast<std::int64_t>(next.size());
+    }
+    const std::vector<std::int32_t> extents(rows.lanes.size(), k);
+    const std::vector<float> temperatures(rows.lanes.size(), draft_temperature);
+    const ds::SpeculativeRound round =
+        program.speculate(rows.lanes, rows.anchors, extents, temperatures);
+    const std::vector<std::int32_t> counts(round.counts.begin(), round.counts.end());
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        rows.anchors[i] = round.tokens[i * static_cast<std::size_t>(round.width) +
+                                       static_cast<std::size_t>(counts[i] - 1)];
+        n += counts[i];
+        for (std::int32_t hop = 0; hop < k && hop <= counts[i] - 1; ++hop) {
+            ++reached[static_cast<std::size_t>(hop)];
+            hits[static_cast<std::size_t>(hop)] += counts[i] - 1 > hop ? 1 : 0;
+        }
+    }
+    program.resolve_speculation(counts);
+    return n;
+}
+
+// Per batch size, the arms K = 0 .. max_arm run interleaved round by round on the same lanes, so
+// every arm sees the same stretch of content; the first cycle warms the graphs.
+nlohmann::json speed_table(ds::Program& program,
+                           const std::vector<std::vector<std::int32_t>>& prompts,
+                           std::int32_t rounds, float draft_temperature, std::int32_t max_arm) {
+    nlohmann::json out;
+    for (std::int32_t b = 1; b <= 12; ++b) {
+        const auto arms = static_cast<std::size_t>(max_arm) + 1;
+        Rows rows = open_rows(program, prompts, b, std::int64_t{rounds + 1} * 21 + 8, p_less());
+        std::vector<std::int64_t> tokens(arms, 0);
+        std::vector<double> seconds(arms, 0.0);
+        std::vector<std::vector<std::int64_t>> reached(arms, std::vector<std::int64_t>(5, 0));
+        std::vector<std::vector<std::int64_t>> hits(arms, std::vector<std::int64_t>(5, 0));
+        for (std::int32_t r = 0; r <= rounds; ++r) {
+            for (std::size_t k = 0; k < arms; ++k) {
+                std::vector<std::int64_t> reach(5, 0), hit(5, 0);
+                const auto start     = std::chrono::steady_clock::now();
+                const std::int64_t n = arm_round(program, rows, static_cast<std::int32_t>(k),
+                                                 draft_temperature, reach, hit);
+                if (r == 0) { continue; }
+                seconds[k] += seconds_since(start);
+                tokens[k] += n;
+                for (std::size_t h = 0; h < 5; ++h) {
+                    reached[k][h] += reach[h];
+                    hits[k][h] += hit[h];
+                }
+            }
+        }
+        close_rows(program, rows);
+        for (std::size_t k = 0; k < arms; ++k) {
+            std::vector<double> alpha;
+            alpha.reserve(k);
+            for (std::size_t h = 0; h < k; ++h) {
+                alpha.push_back(reached[k][h] == 0 ? 0.0
+                                                   : static_cast<double>(hits[k][h]) /
+                                                         static_cast<double>(reached[k][h]));
+            }
+            const std::string key = "B" + std::to_string(b) + "_K" + std::to_string(k);
+            out[key] = {{"tok_s", static_cast<double>(tokens[k]) / seconds[k]},
+                        {"round_ms", 1e3 * seconds[k] / rounds},
+                        {"tokens_per_round", static_cast<double>(tokens[k]) / rounds / b},
+                        {"alpha_per_hop", alpha}};
+            std::cerr << key << ": " << out[key].dump() << '\n';
+        }
+    }
+    return out;
+}
+
+int run(const Options& o) {
+    const auto prompts = read_prompts(o);
+    ninfer::DeviceContext device(0);
+    const ninfer::artifact::Reader reader(o.weights);
+    const ds::LoadedModel model(reader, device);
+    constexpr std::int32_t kLanes      = 12;
+    constexpr std::int32_t kMaxContext = 8192;
+    ds::Program program(model,
+                        ds::ProgramOptions{.engram_tier        = o.tier,
+                                           .lanes              = kLanes,
+                                           .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
+                                           .max_context        = kMaxContext,
+                                           .dspark             = o.dspark},
+                        device);
+    nlohmann::json summary;
+    bool ok = true;
+    if (o.greedy) { summary["greedy"] = greedy_gate(program, prompts, o.greedy_steps, ok); }
+    if (o.accept) {
+        summary["accept"] =
+            accept_run(program, prompts, o.accept_rounds, o.draft_temperature, o.confidence_log);
+    }
+    if (o.speed) {
+        summary["speed"] =
+            speed_table(program, prompts, o.speed_rounds, o.draft_temperature, o.dspark ? 5 : 0);
+    }
+    summary["ok"] = ok;
+    std::ofstream(o.out) << summary.dump(1) << '\n';
+    std::cout << summary.dump(1) << '\n';
+    return ok ? 0 : 2;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(parse(argc, argv));
+    } catch (const std::exception& error) {
+        std::cerr << "ninfer_deepseek_v4_1_flash_dspark: " << error.what() << '\n';
+        return 1;
+    }
+}
