@@ -523,8 +523,12 @@ are NInfer's, chosen to fit the existing accept Op exactly.
   from the block residual and one bonus token when every draft is accepted, so the output is
   exactly the target's p-less distribution. The head accumulates in FP32 and writes BF16 logits,
   the input type of `sample`, `token_logprobs` and the accept Op.
-- **Width policy.** v1 uses the measured per-batch K table with request-local step-down over arms
-  K1–K5, from the shared `src/runtime/speculation` owner (§5.4), measured for each placement.
+- **Width policy.** Adaptive DSpark selects one width K0–K5 for the compact batch. It compares
+  one root token plus the estimated accepted length of each row against the measured costs for
+  that batch size and startup placement. Because Program verification uses a rectangular shape,
+  one row cannot select a wider arm on its own. Estimates follow the request and learn only from
+  fully published, unclamped walks; K0 periodically probes K1. The cost-aware policy is in
+  `src/runtime/speculation`; DSpark owns the two placement tables (§8.2 S11b).
 - **Confidence scheduler.** DSpark's scheduler ([MODEL] §8 item 43) is a planned experiment, not a
   late candidate: a verify column costs about 15% of a K0 round here against 8% for Flash-Next, so
   stopping early at low confidence is worth more than it was for DFlash2. S9 logs c_i with every
@@ -542,7 +546,7 @@ are NInfer's, chosen to fit the existing accept Op exactly.
 ### 3.4 Without DSpark until it works
 
 An artifact without the `dspark/` companion runs without speculation (`--spec none` behavior); with
-it, S9 runs adaptive DSpark K5 by default (§8.2 S9 result). An n-gram
+it, adaptive DSpark with a K5 ceiling is the default (§8.2). An n-gram
 or prompt-lookup drafter would be a second, superseded path with no product future: AGENTS.md
 forbids building it, and its acceptance under p-less sampling at temperature 1.5 is low. Expected
 C1 speed (§7): about 118 (interim) and 134–138 (final) tok/s without speculation, and about 175 and
@@ -1622,8 +1626,62 @@ prompts of 1.6k-3.9k tokens, the Engine real test, `tools/bench/run_constrained_
   acceptance that is merely too low for the arm's root cost.
 - Open: an Engine `--speculation-log` (the c_i sink is the driver's `--confidence-log`); logprob
   rows run plain decode; DSpark weights are materialized under `--spec none`, and
-  `Program::memory` omits them; the W8 A8 config retune; R9700 helper tables (S7c/S11); a
-  root-cost-aware step-down (S11).
+  `Program::memory` omits them; the W8 A8 config retune.
+
+**S11b result** (RTX 5090 with and without the R9700, DSpark D4, static placement):
+
+- The acceptance gap reproduces in `ninfer_deepseek_v4_1_flash_dspark` with the exact served chat
+  prompt IDs. On the helper, fixed K5 p-less 1.5 yields 2.76 tokens/round for the first code chat
+  prompt at draft temperature 0.4, against 3.02 served with calibrated temperature (0.5 at
+  completion). The first-hop rates are 0.719 and 0.717. The reply is all reasoning at the 300-token
+  cap. Turning thinking off on that prompt raises the Program result to 3.65 tokens/round and the
+  served result to 3.91. On the twelve thinking prompts at fixed draft temperature 0.5, Program
+  yields 2.89 tokens/round on code chat and 2.31 on prose; the S7c Program panels yield 4.74.
+  The percent in the server log includes all drafted positions in the denominator (the code chat
+  C1 result is 41% of drafts versus 72% at hop one), unlike the Program's conditional hop rates.
+  This is a content/measurement difference, not evidence of a served DSpark or p-less-path bug.
+- `dspark_policy.h` holds K1–K5 round costs relative to K0 for B1–B12. The primary-alone costs are
+  the S9 interleaved Program measurements. The helper costs take the maximum of the S7c Program
+  measurements and the same interleaved measurement on the S7c served code and prose prompts
+  (16 priced rounds per arm on each chat panel). In each run K0 has the drafter resident. Ratios
+  round up to hundredths. The width picker requires a predicted 6% win to start and 2% to keep
+  drafting. A fresh request's prior can buy a few exploratory rounds. Evidence ages on every
+  published round. After 32 rounds at the same width, the picker can probe one arm wider if its
+  predicted rate is within 5% of the current arm. At K0 it probes K1 after 32 plain rounds, which
+  costs 1.4–1.9% versus resident K0 in the worst case of zero accepted drafts at measured prices.
+- Served speed, CUDA 13.1, the S7c code and prose chat panels, thinking on, p-less 1.5 and
+  300 generated tokens per request. One simultaneous wave per cell, seeds 1000 plus row, 12
+  startup lanes and context 8,192. Aggregate tok/s includes prefill and queueing. Entries are
+  **adaptive / resident K0 / `--spec none` on the base artifact**. Resident K0 is a diagnostic
+  executable that bypasses drafting but keeps the exact adaptive Program and placement.
+
+  | Placement and panel | C1 | C4 | C8 | C12 |
+  |---|---:|---:|---:|---:|
+  | RTX 5090 + R9700, code | 84.0 / 69.7 / 83.8 | 152.8 / 128.4 / 174.0 | 192.2 / 180.5 / 239.2 | 234.5 / 209.3 / 280.5 |
+  | RTX 5090 + R9700, prose | 34.2 / 32.0 / 35.8 | 58.9 / 64.8 / 62.4 | 84.7 / 89.5 / 93.8 | 79.9 / 96.9 / 114.3 |
+  | RTX 5090 alone, code | 27.6 / 22.9 / 26.2 | 37.5 / 35.2 / 39.6 | 45.8 / 40.7 / 46.6 | 50.4 / 47.5 / 54.2 |
+  | RTX 5090 alone, prose | 17.0 / 15.9 / 17.3 | 23.9 / 24.4 / 26.7 | 29.0 / 28.7 / 30.1 | 32.9 / 31.2 / 34.4 |
+
+- Adaptive batch counts (K0 through K5; adjacent K0↔K1 transitions in parentheses) from a
+  host-only dispatch trace:
+
+  | Placement and panel | C1 | C4 | C8 | C12 |
+  |---|---|---|---|---|
+  | RTX 5090 + R9700, code | 1/23/0/95/2/4 (1) | 27/41/68/9/19/0 (0) | 3/40/57/36/13/0 (0) | 1/8/122/11/1/4 (1) |
+  | RTX 5090 + R9700, prose | 111/94/0/5/6/7 (7) | 87/72/44/1/5/0 (5) | 254/10/5/2/10/0 (11) | 98/42/72/0/0/2 (6) |
+  | RTX 5090 alone, code | 0/118/24/4/4/2 (0) | 117/68/10/8/8/0 (9) | 47/93/32/0/11/0 (6) | 61/42/72/8/0/0 (5) |
+  | RTX 5090 alone, prose | 161/58/19/0/0/3 (11) | 245/32/0/0/2/0 (14) | 229/40/0/0/1/3 (14) | 101/103/18/1/0/0 (9) |
+
+- **K11 speed gate remains open.** Adaptive is 6–21% faster on code than resident K0 on both
+  placements, but loading the drafter displaces about 4.1 GiB of primary target expert records.
+  On helper C8 code the base artifact's 239.2 tok/s drops to 180.5 at resident K0, and adaptation
+  recovers only to 192.2. Prose on the helper also regresses against resident K0 in the C4–C12
+  waves, most at C12 (−18%). Fixed Program cost ratios and live acceptance alone do not establish
+  parity for served prose. Distinguish placement cost from the arm's live round price when
+  qualifying a follow-up. Both real Engine tests passed (helper on and off); CPU tests cover
+  placement-specific pricing, ragged limits, step-down, recovery and climbing. Mask-clamped and
+  partially published walks are excluded by the host settlement gate; there is no isolated test
+  for the gate.
 
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
@@ -1642,7 +1700,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
-| K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
+| K11 | DSpark on off-domain content | S11b replaces the hop-ratio step-down with placement-specific round prices and a live accepted-length estimate. It beats resident K0 on code but still trails it on helper prose at C4–C12; on most cells the base artifact is faster than either | DSpark never slower than K0 by more than noise on any content | qualify the live served round price on prose and address the target expert residency cost of loading DSpark (S11b, §8.2) |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | batched multi-request prefill in the DeepSeek Program, if the Engine's prefill admission allows it |
 

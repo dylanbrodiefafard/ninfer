@@ -27,8 +27,12 @@ a supported Qwen3.8-27B NVFP4 file containing DFlash2 selects seven draft tokens
 and the optimized proposal head. A Flash-Next companion selects adaptive drafting with a K3
 ceiling, or K5 with `--expert-helper-pci` (the widest default arm of the running placement's table),
 and the full shared head. A DeepSeek-V4.1-Flash file with its `dspark/` companion selects
-adaptive DSpark with a K5 ceiling. A base file stays non-speculative. `--spec none` disables
-speculation explicitly. MTP execution is disabled.
+adaptive DSpark with a K5 ceiling. DSpark chooses a width for the compact batch by comparing
+its live accepted lengths with measured round costs for the batch size and startup helper
+placement. It can fall back to K0 and periodically probes K1 while at K0. K0 does not unload the
+drafter or restore the expert placement of a base file. For throughput-sensitive workloads,
+compare adaptive DSpark against the base file with `--spec none`. A base file stays
+non-speculative. `--spec none` disables speculation explicitly. MTP execution is disabled.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen3.8-27B DFlash2 is available
 when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes
 Vision-composed target hidden features. A fixed draft window verifies the chain `W=k+1` for `k`

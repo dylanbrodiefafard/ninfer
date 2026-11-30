@@ -158,10 +158,12 @@ model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity
 `max_concurrency × max_context`); `--kv-dtype` is rejected. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
 serves one to twelve requests under the same Engine scheduling without lane retention, reuse, RAM
-or SSD tiers, suspension, speculation or context checkpoints, and reserves output KV to
-completion. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
-constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse
-or Sage attention.
+or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. With its
+DSpark companion, CLI and server default to adaptive chain speculation at K0–5. The policy
+chooses one width for the compact batch from measured costs for its startup placement and the
+requests' live accepted lengths. JSON-schema, `json_object` and grammar output constraints and
+declared tool schemas constrain decoding with masks built during the forward. It rejects Vision,
+DFlash2, MTP and sparse or Sage attention.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active
 requests. The Engine forms one compact decode batch per round boundary with bounded FIFO
@@ -238,7 +240,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its own Program (Forward, State, its expert placement inputs, warm flex ranking, refill weight and KV-extent lending over `src/runtime/expert_offload`, its n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder; the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers), and `EngineProgram`, the adapter that maps the ConcurrentExecutor's Program surface onto that Program; it reuses the shared Qwen3.6 frontend | family Program types, the Engine scheduler, KV-tier or speculative machinery it does not run; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, the ConcurrentExecutor's frontend, prepared-prompt and output-session types taken from the target instance (a closed variant over the concrete frontends in the Engine), and target-neutral token grammars (`src/runtime/grammar`) | model mathematics, target state, or a virtual frontend interface |
 | `src/runtime/expert_offload` | the target-neutral expert-offload runtime over the MoE record codecs and the mapped mailbox: the helper set and its lifecycle (one or two helpers), round submission and join, bank, slot and side directories, primary residency with mirrors and flex refill, adaptive residency movement and its policy, round timing and route profiles, parameterized by a target's model view, compiled routing counts, warm flex assignments and per-round refill weight | model mathematics, record codecs, routing formulas, a scheduler of its own, or a target's record value, flex ranking and KV-extent lending |
-| `src/runtime/speculation` | the target-neutral speculative width policy (the shape and validity rule of a measured per-batch arm table, request-local acceptance step-down with probes), the p-less proposal calibrations (Engine-wide prefix acceptance per target temperature and draft length; request-local mean overlap), and the chain-commit host rules (round statistics, partial-commit trim, sampling-count rollback, mask-withheld calibration) | a target's measured tables, drafter mathematics or target state |
+| `src/runtime/speculation` | the target-neutral speculative width policies (per-batch measured arm tables, request-local acceptance step-down or batch-wide selection from live acceptance and root costs, with probes), the p-less proposal calibrations (Engine-wide prefix acceptance per target temperature and draft length; request-local mean overlap), and the chain-commit host rules (round statistics, partial-commit trim, sampling-count rollback, mask-withheld calibration) | a target's measured tables, drafter mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |
 | `src/serve` | protocol translation and transport | |

@@ -37,7 +37,9 @@ GPU residency is frozen when the Engine starts:
 - omitting `--spec` selects adaptive DFlash2 K7 with the optimized head for Qwen3.8-27B NVFP4,
   or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next, or adaptive
   DSpark with a K5 ceiling for DeepSeek-V4.1-Flash, when the companion is present;
-  a base artifact stays non-speculative;
+  a base artifact stays non-speculative. DSpark chooses one width per decode batch, comparing
+  live accepted lengths to the measured round costs for the batch size and startup helper
+  placement, and falls back to K0 when drafting is not predicted to pay;
 - `--spec none` disables speculation; Flash-Next still validates and materializes a stored companion;
 - `--spec dflash` requires the registered target's complete DFlash2 companion, and `--spec dspark`
   DeepSeek-V4.1-Flash's complete `dspark/` companion;

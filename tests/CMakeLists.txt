@@ -316,6 +316,9 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_output_session_test
 ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
   SOURCES targets/deepseek_v4_1_flash/test_grammar.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash_frontend ninfer_artifact)
+ninfer_add_test(ninfer_deepseek_v4_1_flash_dspark_policy_test
+  SOURCES targets/deepseek_v4_1_flash/test_dspark_policy.cpp)
+set_tests_properties(ninfer_deepseek_v4_1_flash_dspark_policy_test PROPERTIES LABELS cpu)
 # The DeepSeek-V4.1-Flash expert placement plans (with and without the helper) on the compiled
 # route counts. Host only.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test

@@ -6,9 +6,9 @@
 #include "targets/qwen3_6/impl/runtime/score_index.h"
 
 #include "core/device.h"
-#include "runtime/speculation/batch_policy.h"
 #include "runtime/speculation/chain_round.h"
 #include "runtime/speculation/p_less_calibration.h"
+#include "runtime/speculation/root_cost_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -147,14 +147,12 @@ public:
         // The sampled token and its log probabilities, until resolution; then the next input.
         SampledToken sampled;
         GenerationTimings timings;
-        // DSpark: the request-local width policy and proposal calibration, its statistics, and
-        // the pending round's drafted extent, licensed tokens and adaptive arm (0: the round is
-        // not an observation of the table).
-        runtime::speculation::SpeculativeRequestPolicy<kDsparkBlock> policy;
+        // DSpark acceptance and proposal calibration belong to the request. The pending round
+        // trains acceptance only if its full width was verified and the walk published in full.
+        runtime::speculation::ChainAcceptance<kDsparkBlock> acceptance;
         runtime::speculation::PLessRequestCalibration calibration;
         SpeculativeStats stats;
         std::int32_t round_extent     = 0;
-        std::int32_t round_arm        = 0;
         std::int32_t round_count      = 0;
         std::int32_t round_accepted   = 0;
         float round_draft_temperature = 0.0F;
@@ -170,26 +168,23 @@ public:
           ceiling(options.speculative.draft_tokens == 0
                       ? kDsparkBlock
                       : static_cast<std::int32_t>(options.speculative.draft_tokens)),
+          root_costs(options.expert_helper_pcis.empty() ? kDsparkPrimaryRootCosts
+                                                        : kDsparkHelperRootCosts),
           program(model, program_options(options), device_context) {}
 
-    // The row's DSpark extent this round: its arm (the adaptive table's default under the
-    // request's ceiling, or the fixed width), clamped to the tokens it may still produce
-    // (budget) and append (reservation); sets the record's round_arm.
-    [[nodiscard]] std::int32_t
-    dspark_extent(LaneRecord& entry, std::uint32_t budget,
-                  const runtime::speculation::SpeculativeBatchPolicy<kDsparkBlock>& reference) {
-        std::int32_t arm = ceiling;
-        if (adaptive) {
-            arm = reference.measured_arm_at_most(
-                std::min({entry.policy.ceiling, reference.k, ceiling}));
-        }
-        const Lane lane          = entry.lane.value();
-        const std::int64_t room  = program.reserved(lane) - program.position(lane) - 1;
-        const std::int64_t limit = std::min<std::int64_t>(std::int64_t{budget} - 1, room);
-        const auto extent        = static_cast<std::int32_t>(
-            std::max<std::int64_t>(0, std::min<std::int64_t>(arm, limit)));
-        entry.round_arm = adaptive && arm > 0 && extent == arm ? arm : 0;
-        return extent;
+    // The anchor and the correction/bonus consume one input slot and one output token before
+    // any accepted draft does.
+    [[nodiscard]] std::int32_t dspark_limit(const LaneRecord& entry, std::uint32_t budget) const {
+        const Lane lane         = entry.lane.value();
+        const std::int64_t room = program.reserved(lane) - program.position(lane) - 1;
+        return static_cast<std::int32_t>(
+            std::min({std::int64_t{ceiling}, std::int64_t{budget} - 1, room}));
+    }
+
+    [[nodiscard]] std::int32_t dspark_arm(std::span<const DsparkRootCostPolicy::Row> rows) const {
+        if (rows.empty()) { return 0; }
+        if (adaptive) { return dspark_policy.select(root_costs.at(rows.size() - 1), rows); }
+        return std::ranges::max(rows, {}, &DsparkRootCostPolicy::Row::limit).limit;
     }
 
     [[nodiscard]] LaneRecord& record(std::uint32_t lane) {
@@ -239,16 +234,25 @@ public:
     speculative_round(std::span<const std::uint32_t> lanes,
                       std::span<const runtime::RoundBudget> budgets) {
         const std::size_t batch = lanes.size();
-        spec_reference          = batch - 1;
-        const auto& reference   = kDsparkBatchPolicy.at(spec_reference);
-        runtime::BatchedGeneratedRound round;
-        // Settle each constrained row's root domain first; the failures close only once the
-        // round is known to draft, since a plain round re-derives them from its own masks.
-        bool drafts = false;
+        std::array<DsparkRootCostPolicy::Row, kMaximumConcurrency> candidates{};
         for (std::size_t row = 0; row < batch; ++row) {
-            LaneRecord& entry = records.at(lanes[row]);
-            spec_extents.at(row) =
-                dspark_extent(entry, budgets[row].generated_tokens_remaining, reference);
+            const LaneRecord& entry = records.at(lanes[row]);
+            candidates.at(row) = {&entry.acceptance,
+                                  dspark_limit(entry, budgets[row].generated_tokens_remaining)};
+        }
+        const auto rows           = std::span(candidates).first(batch);
+        const auto has_draft_room = [](const DsparkRootCostPolicy::Row& row) {
+            return row.limit > 0;
+        };
+        pending_adaptive = adaptive && std::ranges::any_of(rows, has_draft_room);
+        std::int32_t arm = dspark_arm(rows);
+        if (arm == 0) { return std::nullopt; }
+        runtime::BatchedGeneratedRound round;
+        // Root eligibility affects the active shape and its cost. Close failing rows only if
+        // the repriced round still drafts; otherwise plain decode reports the failures.
+        std::size_t eligible = 0;
+        for (std::size_t row = 0; row < batch; ++row) {
+            const LaneRecord& entry = records.at(lanes[row]);
             if (masked(entry)) {
                 try {
                     fill_root_mask(*entry.output, entry.sampling.suppressed_tokens, root_words);
@@ -257,9 +261,14 @@ public:
                     continue;
                 }
             }
-            drafts = drafts || spec_extents.at(row) > 0;
+            candidates.at(eligible++) = candidates.at(row);
         }
-        if (!drafts) { return std::nullopt; }
+        if (eligible != batch) {
+            const auto compact = rows.first(eligible);
+            pending_adaptive   = adaptive && std::ranges::any_of(compact, has_draft_room);
+            arm                = dspark_arm(compact);
+            if (arm == 0) { return std::nullopt; }
+        }
         std::size_t live = 0;
         for (std::size_t row = 0; row < batch; ++row) {
             LaneRecord& entry = records.at(lanes[row]);
@@ -270,7 +279,7 @@ public:
             spec_members.at(live)  = lanes[row];
             decode_lanes.at(live)  = entry.lane.value();
             decode_inputs.at(live) = entry.sampled.token;
-            spec_extents.at(live)  = spec_extents.at(row);
+            spec_extents.at(live)  = std::min(arm, candidates.at(live).limit);
             spec_masked.at(live)   = masked(entry) ? 1U : 0U;
             entry.round_draft_temperature =
                 entry.sampling.p_less ? entry.calibration.draft_temperature : 0.0F;
@@ -328,9 +337,7 @@ public:
             }
             LaneRecord& entry = records.at(lanes[row]);
             entry.timings.decode_seconds += seconds;
-            entry.round_extent = result.extents[i];
-            // A mask clamp shortened the arm: the round observes no table arm.
-            if (entry.round_extent != spec_extents.at(i)) { entry.round_arm = 0; }
+            entry.round_extent   = result.extents[i];
             entry.round_count    = result.counts[i];
             entry.round_accepted = result.accepted[i];
             std::copy_n(result.tokens.begin() + static_cast<std::ptrdiff_t>(i * width),
@@ -365,14 +372,11 @@ public:
         runtime::speculation::trim_chain_round_to_commit(entry.stats, extent, count, published);
         ++entry.stats.rounds_per_draft.at(extent);
         entry.stats.live_draft_tokens = extent;
-        if (published == count && entry.round_arm > 0) {
-            entry.policy.observe(kDsparkBatchPolicy.at(spec_reference), entry.round_arm,
-                                 entry.round_extent, entry.round_accepted);
-        }
-        // Every published round advances the policy, so a ceiling stepped down to K0 still
-        // reaches its probe.
-        if (adaptive) { entry.policy.advance(); }
+        if (adaptive) { entry.acceptance.age(); }
         if (published == count) {
+            if (adaptive && entry.round_extent == spec_width - 1) {
+                entry.acceptance.observe(entry.round_extent, entry.round_accepted);
+            }
             if (entry.sampling.p_less && extent > 0) {
                 entry.calibration.observe(entry.round_calibration, extent);
                 entry.stats.p_less_draft_temperature = entry.round_draft_temperature;
@@ -434,12 +438,13 @@ public:
     const bool dspark;
     const bool adaptive;
     const std::int32_t ceiling;
+    const DsparkCostTable& root_costs;
     Program program;
+    DsparkRootCostPolicy dspark_policy;
     // The pending round is a DSpark round of verify width spec_width.
     bool pending_speculative = false;
-    // The batch-table row (batch size - 1) of the pending DSpark round.
-    std::size_t spec_reference = 0;
-    std::int32_t spec_width    = 0;
+    bool pending_adaptive    = false;
+    std::int32_t spec_width  = 0;
     std::array<TokenId, std::size_t{kMaximumConcurrency} * (kDsparkBlock + 1)> spec_tokens{};
     std::array<std::int32_t, kMaximumConcurrency> spec_extents{};
     std::array<float, kMaximumConcurrency> spec_temperatures{};
@@ -592,7 +597,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.reserve_tokens = base.reserve_tokens_;
     entry.token_logprobs = base.token_logprobs_;
     entry.timings        = {};
-    entry.policy         = {};
+    entry.acceptance     = {};
     entry.calibration    = {};
     entry.stats          = {};
     if (impl_->dspark) {
@@ -648,6 +653,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         self.decode_inputs.at(row) = entry.sampled.token;
         logprobs                   = logprobs || entry.token_logprobs;
     }
+    self.pending_adaptive = false;
     if (self.dspark && !logprobs) {
         if (std::optional<runtime::BatchedGeneratedRound> round =
                 self.speculative_round(lanes, budgets)) {
@@ -770,8 +776,12 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
             throw std::logic_error("deepseek-v4.1-flash publication is not a valid round prefix");
         }
     }
-    self.pending_size = 0;
-    if (std::exchange(self.pending_speculative, false)) {
+    self.pending_size  = 0;
+    const bool drafted = std::exchange(self.pending_speculative, false);
+    if (std::exchange(self.pending_adaptive, false)) {
+        self.dspark_policy.settle(drafted ? self.spec_width - 1 : 0);
+    }
+    if (drafted) {
         std::array<std::int32_t, kMaximumConcurrency> published{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             published.at(row) = static_cast<std::int32_t>(accepted_tokens[row]);
@@ -790,7 +800,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
                 runtime::speculation::record_chain_round(entry.stats, 0, 0);
                 ++entry.stats.rounds_per_draft.at(0);
                 entry.stats.live_draft_tokens = 0;
-                if (self.adaptive) { entry.policy.advance(); }
+                if (self.adaptive) { entry.acceptance.age(); }
             }
         }
     }
