@@ -592,6 +592,11 @@ ExpertWireFailure ExpertMailbox::failure() const {
     return impl_->joined_failure();
 }
 
+ExpertWireError ExpertMailbox::settled_error() const noexcept {
+    if (impl_->active) { return ExpertWireError::None; }
+    return impl_->drained ? impl_->joined_failure().code : impl_->host_failure.code;
+}
+
 bool ExpertMailbox::poisoned() const noexcept {
     return !impl_->active && (!impl_->drained || expert_wire_fatal(impl_->joined_failure().code));
 }

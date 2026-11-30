@@ -897,6 +897,13 @@ add_test(NAME ninfer_expert_mailbox_word_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
 set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
 
+# The helper set's host-side ordering, against mock mailboxes with no device runtimes.
+add_executable(ninfer_expert_helper_round_coordination_test test_expert_helper_round_coordination.cpp)
+target_include_directories(ninfer_expert_helper_round_coordination_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME ninfer_expert_helper_round_coordination_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_helper_round_coordination_test>)
+set_tests_properties(ninfer_expert_helper_round_coordination_test PROPERTIES LABELS cpu)
+
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   # Adaptive residency's executor against a simulated device: host code only, no GPU.
   ninfer_add_test(ninfer_flash_next_expert_movement_test

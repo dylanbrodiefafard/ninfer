@@ -1255,6 +1255,10 @@ void ExpertHelper::check_failure() const {
 
 ExpertWireFailure ExpertHelper::wire_failure() const { return impl_->mailbox.failure(); }
 
+ExpertWireError ExpertHelper::settled_error() const noexcept {
+    return impl_->mailbox.settled_error();
+}
+
 std::chrono::microseconds ExpertHelper::import_wait(std::uint32_t layer) const {
     if (layer >= impl_->shape.geometry.layers) {
         throw std::invalid_argument("expert helper import stamp layer outside the ring");

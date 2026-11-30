@@ -364,6 +364,8 @@ public:
     // The mailbox's latched failure record (ExpertMailbox::failure): code None when clean. Only at
     // an idle boundary (std::logic_error during a round).
     [[nodiscard]] ExpertWireFailure wire_failure() const;
+    // None until the mailbox has a settled error; safe on every exit from finish_round.
+    [[nodiscard]] ExpertWireError settled_error() const noexcept;
     // Qualification only: how long the last joined decode round's import of `layer` (below the
     // geometry's layers) on the primary ring waited, from its entry to the end of its acquire, seal
     // included, from the helper's wall-clock stamps (ExpertMailbox::hip_round_times;
