@@ -22,7 +22,9 @@
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS and NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM.
 // With NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI (a HIP-enabled build), every Engine splits its routed
-// experts with that R9700 expert helper and the same checks run on the helper route.
+// experts with that R9700 expert helper. NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE=1 enables
+// movement with a short half-life. With both enabled, earlier traffic can change the GPU that
+// runs an expert, so repeat runs check lifecycle and output limits rather than identical tokens.
 
 #include "ninfer/engine.h"
 
@@ -36,6 +38,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -90,7 +93,17 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
         pci != nullptr && *pci != '\0') {
         options.expert_helper_pcis = {pci};
     }
+    if (const char* adaptive = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE");
+        adaptive != nullptr && std::string_view(adaptive) == "1") {
+        options.expert_residency.mode              = ninfer::ExpertResidency::Adaptive;
+        options.expert_residency.half_life_lookups = 65536;
+    }
     return options;
+}
+
+bool stable_arithmetic(const ninfer::EngineOptions& options) {
+    return options.expert_helper_pcis.empty() ||
+           options.expert_residency.mode == ninfer::ExpertResidency::Static;
 }
 
 Tokens generate(ninfer::Engine& engine, const Tokens& prompt, std::uint32_t outputs,
@@ -110,7 +123,7 @@ void require_equal(const Tokens& actual, const Tokens& expected, const std::stri
                              std::to_string(parted - actual.begin()));
 }
 
-void concurrency(ninfer::Engine& engine) {
+void concurrency(ninfer::Engine& engine, bool same_placement) {
     std::vector<Tokens> prompts;
     std::vector<Tokens> solo;
     for (std::uint32_t i = 0; i < kLanes; ++i) {
@@ -128,7 +141,7 @@ void concurrency(ninfer::Engine& engine) {
         const ninfer::GenerationResult result = handles[row].wait();
         const std::string label               = "C=4 request " + std::to_string(row);
         require(result.generated_token_ids.size() == kShortOutputs, label + ": output limit");
-        require(result.generated_token_ids.front() == solo[row].front(),
+        require(!same_placement || result.generated_token_ids.front() == solo[row].front(),
                 label + ": first token differs from its solo run");
         const auto parted = std::ranges::mismatch(result.generated_token_ids, solo[row]).in1;
         // Model stops are disabled, so a stream may pass EOS and continue.
@@ -152,7 +165,8 @@ void concurrency(ninfer::Engine& engine) {
 
 void capacity_waits(const char* artifact, const char* engram) {
     // One reservation of kWaitPrompt + kWaitOutputs - 1 positions fits the pool at a time.
-    ninfer::Engine engine(engine_options(artifact, engram, kContext));
+    const ninfer::EngineOptions options = engine_options(artifact, engram, kContext);
+    ninfer::Engine engine(options);
     std::vector<Tokens> prompts;
     std::vector<Tokens> solo;
     for (std::uint32_t i = 0; i < 3; ++i) {
@@ -168,15 +182,21 @@ void capacity_waits(const char* artifact, const char* engram) {
     std::uint32_t waited = 0;
     for (std::uint32_t i = 0; i < 3; ++i) {
         const ninfer::GenerationResult result = handles[i].wait();
-        require_equal(result.generated_token_ids, solo[i],
-                      "capacity-waiting request " + std::to_string(i));
+        require(result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                    result.generated_token_ids.size() == kWaitOutputs,
+                "capacity-waiting request did not reach its output limit");
+        if (stable_arithmetic(options)) {
+            require_equal(result.generated_token_ids, solo[i],
+                          "capacity-waiting request " + std::to_string(i));
+        }
         waited += result.timings.queued_seconds > 0.5 ? 1U : 0U;
     }
     require(waited >= 2, "requests beyond the KV capacity did not wait for admission");
-    std::cout << "capacity waits: " << waited << " requests waited, tokens equal to solo\n";
+    std::cout << "capacity waits: " << waited << " requests waited"
+              << (stable_arithmetic(options) ? ", tokens equal to solo" : "") << '\n';
 }
 
-void cancellation(ninfer::Engine& engine) {
+void cancellation(ninfer::Engine& engine, bool same_placement) {
     const Tokens reference_prompt = prompt_tokens(kShortPrompt, 400);
     const Tokens reference        = generate(engine, reference_prompt, kShortOutputs, "reference");
 
@@ -200,13 +220,14 @@ void cancellation(ninfer::Engine& engine) {
                 cancelled_prefill.generated_token_ids.empty(),
             "prefill cancellation produced output");
 
-    require_equal(generate(engine, reference_prompt, kShortOutputs, "after cancellations"),
-                  reference, "request after cancellations");
+    const Tokens replay = generate(engine, reference_prompt, kShortOutputs, "after cancellations");
+    if (same_placement) { require_equal(replay, reference, "request after cancellations"); }
     const ninfer::RuntimeStats stats = engine.runtime_stats();
     require(stats.running_requests == 0 && stats.waiting_requests == 0,
             "cancelled requests still hold lanes");
     std::cout << "cancellation: decode after " << cancelled_decode.generated_token_ids.size()
-              << " tokens; later request equal to its reference\n";
+              << (same_placement ? " tokens; later request equal to its reference\n"
+                                 : " tokens; later request reached its output limit\n");
 }
 
 void chat(ninfer::Engine& engine) {
@@ -364,9 +385,11 @@ int main() {
     }
     try {
         {
-            ninfer::Engine engine(engine_options(artifact, engram, kLanes * kContext));
-            concurrency(engine);
-            cancellation(engine);
+            const ninfer::EngineOptions options =
+                engine_options(artifact, engram, kLanes * kContext);
+            ninfer::Engine engine(options);
+            concurrency(engine, stable_arithmetic(options));
+            cancellation(engine, stable_arithmetic(options));
             chat(engine);
             score(engine);
             constrained(engine);
@@ -379,8 +402,8 @@ int main() {
             options.speculative.adaptive_draft = true;
             ninfer::Engine engine(options);
             dspark(engine);
-            concurrency(engine);
-            cancellation(engine);
+            concurrency(engine, stable_arithmetic(options));
+            cancellation(engine, stable_arithmetic(options));
             constrained(engine);
         }
     } catch (const std::exception& error) {

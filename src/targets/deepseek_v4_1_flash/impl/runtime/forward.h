@@ -169,12 +169,17 @@ struct SampledLayout {
  * each forward in the helper's round (ExpertHelperSet::begin_round or begin_prefill_round, then
  * seal and finish_round); a Stage forward with a helper makes host calls per layer and is not
  * graph-capturable.
+ *
+ * With `route_counts` (device I64 [192, 40], borrowed; adaptive residency's lifetime lookup
+ * table) every Append forward adds its executed routed-set lookups (ops::iq_expert_route_counts),
+ * including verification columns later masked out or rejected:
+ * decode and verification count, prefill does not.
  */
 class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
             std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-            runtime::expert_offload::ExpertHelper* helper = nullptr);
+            runtime::expert_offload::ExpertHelper* helper = nullptr, Tensor route_counts = {});
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -214,8 +219,9 @@ public:
      * positions start..start + tokens - 1. Afterwards the head input of every column, the route
      * ids, the compressor projections and (FeatureCapture::Dspark) the features of the last
      * last columns from feature_first(tokens) are in buffers(); no compressor pending pair changes
-     * until commit(). Shapes depend only on the arguments, and no call keeps host state for a
-     * later one, so every enqueue is graph-capturable and replays as captured.
+     * until commit(). An Append forward with route counts has added its lookups to them. Shapes
+     * depend only on the arguments, and no call keeps host state for a later one, so every enqueue
+     * is graph-capturable and replays as captured.
      */
     void layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
                 cudaStream_t stream);
@@ -261,6 +267,7 @@ private:
     const ExpertPlacement& experts_;
     State& state_;
     runtime::expert_offload::ExpertHelper* helper_;
+    Tensor route_counts_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     runtime::expert_offload::ExpertHelperCudaView helper_view_{};
 #endif

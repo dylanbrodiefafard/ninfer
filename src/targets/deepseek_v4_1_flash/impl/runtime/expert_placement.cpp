@@ -2,9 +2,13 @@
 
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "runtime/expert_offload/expert_helper_placement.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <numeric>
 #include <optional>
@@ -26,6 +30,8 @@ std::uint64_t record_bytes(std::int32_t layer) {
     return static_cast<std::uint64_t>(ops::iq_expert_record_bytes(expert_codecs(layer)));
 }
 
+namespace eo = runtime::expert_offload;
+
 constexpr ops::IqExpertCodecPair kDsparkCodecs{ops::IqExpertCodec::Mxfp4,
                                                ops::IqExpertCodec::Mxfp4};
 constexpr std::size_t kDsparkRecords = static_cast<std::size_t>(kDsparkStages) * kDsparkExperts;
@@ -33,7 +39,28 @@ constexpr auto kDsparkRecordBytes =
     static_cast<std::uint64_t>(ops::iq_expert_record_bytes(kDsparkCodecs));
 static_assert(kDsparkRecordBytes % ops::kIqRecordAlignment == 0);
 
+constexpr bool same_pair(ops::IqExpertCodecPair a, ops::IqExpertCodecPair b) {
+    return a.gate_up == b.gate_up && a.down == b.down;
+}
+
+// Bytes of one record of each class.
+std::array<std::size_t, kExpertClassPairs.size()> class_bytes() {
+    std::array<std::size_t, kExpertClassPairs.size()> bytes{};
+    for (std::size_t c = 0; c < bytes.size(); ++c) {
+        bytes[c] = static_cast<std::size_t>(ops::iq_expert_record_bytes(kExpertClassPairs[c]));
+    }
+    return bytes;
+}
+
 } // namespace
+
+eo::ExpertRecordClass expert_record_class(std::int32_t layer) {
+    const ops::IqExpertCodecPair pair = expert_codecs(layer);
+    for (std::size_t c = 0; c < kExpertClassPairs.size(); ++c) {
+        if (same_pair(kExpertClassPairs[c], pair)) { return static_cast<eo::ExpertRecordClass>(c); }
+    }
+    throw std::logic_error("expert placement: a layer's codec pair has no record class");
+}
 
 ExpertPlacementPlan plan_expert_placement(std::span<const std::uint64_t> counts,
                                           std::uint64_t device_budget_bytes) {
@@ -281,9 +308,10 @@ private:
 } // namespace
 
 ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPlacementPlan& plan,
-                                 DeviceContext& device,
+                                 DeviceContext& device, eo::ExpertResidencyMode residency,
                                  runtime::expert_offload::ExpertHelperSet* helpers,
-                                 std::span<const std::uint64_t> counts)
+                                 std::span<const std::uint64_t> counts,
+                                 std::size_t registration_reserve_bytes)
     : plan_(plan) {
     if (plan_.tiers.size() != kRecords) {
         throw std::invalid_argument("expert placement: the plan must cover [40 * 192] records");
@@ -291,6 +319,13 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
     if (plan_.helper_bytes != 0 && helpers == nullptr) {
         throw std::invalid_argument("expert placement: helper records need the expert helper");
     }
+    const bool adaptive = residency == eo::ExpertResidencyMode::Adaptive;
+#ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (adaptive) {
+        throw std::invalid_argument("expert placement: adaptive residency requires "
+                                    "NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+    }
+#endif
     if (plan_.device_bytes != 0) {
         device_records_ = DeviceBuffer(static_cast<std::size_t>(plan_.device_bytes));
     }
@@ -300,6 +335,10 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
     if (plan_.host_bytes != 0) {
         host_records_ = std::make_unique<PinnedHostBuffer>(
             static_cast<std::size_t>(plan_.host_bytes), ops::kIqRecordAlignment);
+    }
+    if (adaptive) {
+        slack_ = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(slack_bytes()),
+                                                    ops::kIqRecordAlignment);
     }
     // Records pack in layer-major order on each side; every record size is a multiple of the
     // record alignment, so every record address stays aligned. Helper records have no address
@@ -357,6 +396,9 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
                    ? group * kExperts
                    : kRecords + (group - kLayers) * static_cast<std::size_t>(kDsparkExperts);
     };
+    // Adaptive residency: each target record's two part checksums (gate|up, then down at its
+    // word offset), each written once by the chunk that carries the part.
+    std::vector<std::uint64_t> part_checksums(adaptive ? 2 * kRecords : 0);
     const artifact::Reader reader(files.artifact);
     artifact::PinnedReadBuffers staging;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -371,12 +413,14 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
             owned[record] = plan_.tiers[record] == ExpertTier::Helper;
         }
         const std::vector<std::vector<bool>> banks{std::move(owned)};
-        helpers->place(expert_offload_model(counts), banks, staging.block(),
+        const std::array registration{registration_reserve_bytes};
+        helpers->place(expert_offload_model(counts), banks, registration, staging.block(),
                        staging.slots().size());
         helper = &helpers->hot();
     }
 #else
     static_cast<void>(counts);
+    static_cast<void>(registration_reserve_bytes);
 #endif
     cudaStream_t stream = device.load_stream;
     const auto consume  = [&](artifact::StreamChunk chunk,
@@ -397,6 +441,12 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
             for (std::size_t j = 0; j * plane_bytes < data.size(); ++j) {
                 const std::size_t record = first_record(group) + first + j;
                 const std::byte* source  = data.data() + j * plane_bytes;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+                if (adaptive && record < kRecords) {
+                    part_checksums[2 * record + (down ? 1 : 0)] = eo::expert_record_checksum(
+                        std::span(source, plane_bytes), down ? down_offset / 8 : 0);
+                }
+#endif
                 // DSpark records are device records outside the plan.
                 switch (record >= kRecords ? ExpertTier::Device : plan_.tiers[record]) {
                 case ExpertTier::Device:
@@ -481,6 +531,157 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files, const ExpertPla
                               DType::I64, {kExperts}),
             .codecs  = expert_codecs(layer),
         };
+    }
+    if (!adaptive) { return; }
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // The durable residency: P slots at the device records' addresses, H slots at the bank's,
+    // RAM slots at the tail records' (the mapped address is the pinned host address, which the
+    // table already stores) and the slack's, all by class.
+    const auto bytes_of_class = class_bytes();
+    eo::ExpertDirectory::Pools pools;
+    for (auto& location : pools) { location.resize(kExpertClassPairs.size()); }
+    const std::vector<std::uint64_t> bank =
+        helper != nullptr ? helper->bank_addresses() : std::vector<std::uint64_t>();
+    std::vector<eo::ExpertRecordClass> classes(kRecords);
+    for (std::size_t record = 0; record < kRecords; ++record) {
+        const eo::ExpertRecordClass c =
+            expert_record_class(static_cast<std::int32_t>(record / kExperts));
+        classes[record]          = c;
+        const auto code          = static_cast<std::int32_t>(record);
+        const auto table_address = reinterpret_cast<std::uint64_t>(address[record]);
+        switch (plan_.tiers[record]) {
+        case ExpertTier::Device:
+            pools[static_cast<std::size_t>(eo::ExpertLocation::Primary)][eo::index_of(c)].push_back(
+                {.address = table_address, .record = code});
+            break;
+        case ExpertTier::Host:
+            pools[static_cast<std::size_t>(eo::ExpertLocation::Ram)][eo::index_of(c)].push_back(
+                {.address = table_address, .host = address[record], .record = code});
+            break;
+        case ExpertTier::Helper:
+            pools[static_cast<std::size_t>(eo::ExpertLocation::Helper)][eo::index_of(c)].push_back(
+                {.address = bank.at(record), .record = code});
+            break;
+        }
+        checksums_.push_back(part_checksums[2 * record] + part_checksums[2 * record + 1]);
+    }
+    auto* slack = static_cast<std::byte*>(slack_->data());
+    for (std::size_t c = 0; c < bytes_of_class.size(); ++c) {
+        for (std::int32_t slot = 0; slot < kExpertRamSlackSlots; ++slot) {
+            pools[static_cast<std::size_t>(eo::ExpertLocation::Ram)][c].push_back(
+                {.address = reinterpret_cast<std::uint64_t>(slack), .host = slack});
+            slack += bytes_of_class[c];
+        }
+    }
+    directory_.emplace(classes, bytes_of_class, std::move(pools));
+    table_shadow_.assign(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(kRecords));
+    local_shadow_   = std::move(local);
+    commit_staging_ = std::make_unique<PinnedHostBuffer>(
+        kRecords * sizeof(std::int64_t) + local_shadow_.size() * sizeof(std::uint32_t));
+#endif
+}
+
+ExpertPlacement::~ExpertPlacement() {
+    if (retain_host_) {
+        // A failed helper drain leaves DMA ownership unresolved until process exit.
+        const auto* tail  = host_records_.release();
+        const auto* slack = slack_.release();
+        std::fprintf(stderr, "expert placement retaining %zu pinned bytes until process exit\n",
+                     (tail ? tail->size() : 0) + (slack ? slack->size() : 0));
+    }
+}
+
+std::uint64_t ExpertPlacement::slack_bytes() noexcept {
+    std::uint64_t bytes = 0;
+    for (const std::size_t record : class_bytes()) {
+        bytes += static_cast<std::uint64_t>(kExpertRamSlackSlots) * record;
+    }
+    return bytes;
+}
+
+std::vector<std::uint64_t> ExpertPlacement::take_checksums() {
+    if (!directory_ || checksums_.empty()) {
+        throw std::logic_error("expert placement: checksums are handed over once, with adaptive "
+                               "residency");
+    }
+    return std::exchange(checksums_, {});
+}
+
+std::vector<std::span<std::byte>> ExpertPlacement::ram_chunks() const {
+    if (!directory_) { throw std::logic_error("expert placement: a static placement has no pool"); }
+    std::vector<std::span<std::byte>> chunks;
+    if (host_records_) {
+        chunks.emplace_back(static_cast<std::byte*>(host_records_->data()), host_records_->size());
+    }
+    chunks.emplace_back(static_cast<std::byte*>(slack_->data()), slack_->size());
+    return chunks;
+}
+
+void ExpertPlacement::commit_moves(std::span<const eo::ExpertCommit> moves, cudaStream_t stream) {
+    if (!directory_ || moves.empty() || moves.size() > kMaxCommits) {
+        throw std::invalid_argument("expert placement: a commit needs adaptive residency and 1 "
+                                    "to 64 moves");
+    }
+    // A helper record's table entry is 0 and its local bit clear; every other record's entry is
+    // its slot's address (device or mapped host) and its bit set.
+    const auto entry = [](eo::ExpertLocation location, std::uint64_t address) {
+        return location == eo::ExpertLocation::Helper ? std::int64_t{0}
+                                                      : static_cast<std::int64_t>(address);
+    };
+    for (const eo::ExpertCommit& move : moves) {
+        if (move.code < 0 || static_cast<std::size_t>(move.code) >= kRecords ||
+            table_shadow_[static_cast<std::size_t>(move.code)] !=
+                entry(move.from.location, move.from_address)) {
+            throw eo::ExpertMoveError("expert placement: record " + std::to_string(move.code) +
+                                      " does not hold the table entry its move left");
+        }
+    }
+    for (const eo::ExpertCommit& move : moves) {
+        const auto code         = static_cast<std::size_t>(move.code);
+        table_shadow_[code]     = entry(move.to.location, move.to_address);
+        const std::size_t layer = code / kExperts, expert = code % kExperts;
+        std::uint32_t& word     = local_shadow_[layer * kLocalStrideWords + expert / 32];
+        const std::uint32_t bit = 1U << (expert % 32);
+        word = move.to.location == eo::ExpertLocation::Helper ? word & ~bit : word | bit;
+    }
+    auto* staging             = static_cast<std::byte*>(commit_staging_->data());
+    const std::size_t table   = table_shadow_.size() * sizeof(std::int64_t);
+    const std::size_t bitsets = local_shadow_.size() * sizeof(std::uint32_t);
+    std::memcpy(staging, table_shadow_.data(), table);
+    std::memcpy(staging + table, local_shadow_.data(), bitsets);
+    // The staging is rewritten only by the next commit, after this synchronization.
+    CUDA_CHECK(cudaMemcpyAsync(addresses_.p, staging, table, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(local_experts_.p, staging + table, bitsets, cudaMemcpyHostToDevice,
+                               stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void ExpertPlacement::verify_tables(cudaStream_t stream) const {
+    if (!directory_) { throw std::logic_error("expert placement: a static placement"); }
+    std::vector<std::int64_t> table(kRecords);
+    std::vector<std::uint32_t> local(local_shadow_.size());
+    CUDA_CHECK(cudaMemcpyAsync(table.data(), addresses_.p, table.size() * sizeof(std::int64_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(local.data(), local_experts_.p, local.size() * sizeof(std::uint32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::uint32_t> want(local.size(), 0);
+    for (std::int32_t code = 0; code < directory_->records(); ++code) {
+        const eo::ExpertSlotId id = directory_->slot_of(code);
+        const bool helper         = id.location == eo::ExpertLocation::Helper;
+        const auto at             = static_cast<std::size_t>(code);
+        if (table[at] != (helper ? 0 : static_cast<std::int64_t>(directory_->slot(id).address))) {
+            throw eo::ExpertMoveError("expert placement: record " + std::to_string(code) +
+                                      " has a table entry other than the directory's");
+        }
+        if (!helper) {
+            want[(at / kExperts) * kLocalStrideWords + (at % kExperts) / 32] |=
+                1U << ((at % kExperts) % 32);
+        }
+    }
+    if (local != want) {
+        throw eo::ExpertMoveError("expert placement: a local bitset differs from the directory");
     }
 }
 

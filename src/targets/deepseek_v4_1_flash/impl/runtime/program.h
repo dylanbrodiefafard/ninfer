@@ -20,6 +20,8 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "ninfer/types.h"
+#include "runtime/expert_offload/expert_directory.h"
+#include "runtime/expert_offload/expert_movement_policy.h"
 
 #include <array>
 #include <cstddef>
@@ -35,7 +37,31 @@
 #include <utility>
 #include <vector>
 
+namespace ninfer::runtime::expert_offload {
+class ExpertMovement;
+}
+
 namespace ninfer::targets::deepseek_v4_1_flash {
+
+// Adaptive residency's policy parameters for this identity (plans/deepseek-v4.1-flash.md Section
+// 4.5). A decode column makes 240 routed-set lookups (40 layers of six), so the Flash-Next
+// half-life of 2^25 lookups would be about 140,000 C1 tokens; 2^20 (about 4,400 C1 tokens) lets
+// the placement follow a change of content within minutes of serving, and the guard keeps a quarter
+// of it. The costs per lookup are the measured served decode fit: a mapped host-tail read of a
+// record costs about 273 us (ms/token = 10.17 + 0.273 x tail records per token, S7c), a 5090 read
+// about 6 us (an 8.9 MB record at 1.5 TB/s) and a helper read about 16 us (0.55 TB/s). P <-> H
+// exchanges are off: the startup solver balances the two GPUs' expert time and no per-round
+// timing signal gates them, so the policy trades the 5090's and the helper's coldest records with
+// the host tail's hottest only.
+[[nodiscard]] constexpr runtime::expert_offload::ExpertMovementParams expert_movement_defaults() {
+    runtime::expert_offload::ExpertMovementParams params;
+    params.half_life_lookups        = 1048576.0;
+    params.guard_lookups            = 1048576.0 / 4;
+    params.cost_us                  = {6.0, 16.0, 273.0};
+    params.criticality_gate         = false;
+    params.primary_helper_exchanges = false;
+    return params;
+}
 
 // How decode and verify forwards run: replays of their captured CUDA Graphs, or the same enqueue
 // issued eagerly (the graph's bit-identity reference).
@@ -69,6 +95,12 @@ struct ProgramOptions {
     // widest round width); the helper's round capacity is lanes x the widest round's columns
     // (max_verify_width, or a DSpark round's 6 with dspark).
     std::string expert_helper_pci;
+    // Static keeps the startup placement; Adaptive (a build with NINFER_ENABLE_HIP_EXPERT_HELPER,
+    // with or without a helper) moves records between the 5090 slots, the helper's bank and the
+    // pinned host pool at settled boundaries under expert_movement's policy.
+    runtime::expert_offload::ExpertResidencyMode expert_residency =
+        runtime::expert_offload::ExpertResidencyMode::Static;
+    runtime::expert_offload::ExpertMovementParams expert_movement = expert_movement_defaults();
 };
 
 // A lane: one request's slot, in [0, lanes).
@@ -178,7 +210,15 @@ struct PrefillStep {
  * expert helper, plan_helper_expert_placement splits the records over the 5090 slots, the
  * helper's bank budget and the tail) and, in Graph execution, captures the decode graphs. The model
  * must outlive the Program. Calls come from one thread; every call returns with its device work
- * complete.
+ * complete, except adaptive residency's record copies, which run on their own stream across calls.
+ *
+ * With adaptive residency, decode and verification forwards count their routed-set lookups on the
+ * device, and the boundary after every decode round, committed verification and prefill step
+ * services the movement executor (runtime::expert_offload::ExpertMovement): it polls copies,
+ * commits completed moves into the tables, starts copies and plans exchanges from the epochs of
+ * counted rounds. Commits happen only there, so every forward reads one fixed residency. A
+ * movement failure (a checksum, pre-state or helper copy fault) propagates out of the call that
+ * serviced it and leaves the Program unusable.
  */
 class Program {
 public:
@@ -221,6 +261,8 @@ public:
 
     Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device);
 
+    // With adaptive residency, reports the movement statistics to stderr.
+    ~Program();
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
 
@@ -354,6 +396,30 @@ public:
 
     [[nodiscard]] const ExpertPlacement& experts() const noexcept { return *experts_; }
 
+    // Adaptive residency's executor (null with static residency or without
+    // NINFER_ENABLE_HIP_EXPERT_HELPER). Tooling may queue exchanges (ExpertMovement::request) and
+    // read its statistics.
+    [[nodiscard]] runtime::expert_offload::ExpertMovement* expert_movement() noexcept;
+
+    // Tooling: while held, boundaries do not service movement, so no move commits and the
+    // residency stays fixed (copies already queued still run); counted rounds still count.
+    void hold_expert_movement(bool hold) noexcept { movement_held_ = hold; }
+
+    // Tooling: services movement until no exchange, fence or snapshot is outstanding (std::logic_
+    // error while a verify or speculative round is pending or with static residency).
+    void settle_expert_movement();
+
+    // Poll at a settled idle boundary. True while queued copies or exchanges need more polls.
+    // Throws on a failed move; the Engine poisons execution rather than retrying it.
+    [[nodiscard]] bool poll_idle_expert_movement();
+
+    // Qualification, at a settled boundary with movement idle (settle_expert_movement): checks
+    // that the 5090's record table and local bitsets and the helper's bank table equal the
+    // directory, and that every record's bytes at its location (and, for a bank record, as a
+    // helper kernel reads them) match its startup checksum. Returns the records checked; throws
+    // ExpertMoveError on a mismatch.
+    std::int32_t verify_expert_residency();
+
 private:
     struct LaneControl {
         bool open             = false;
@@ -415,18 +481,26 @@ private:
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);
     void emit_logits(std::int64_t first, std::int32_t count, const LogitsSink& sink);
+    // The settled boundary after a call's forwards: with adaptive residency, notes a counted
+    // decode or verification round and services movement unless held, logging each completed
+    // epoch to stderr.
+    bool service_expert_movement(bool counted_round);
 
     const LoadedModel& model_;
     ProgramOptions options_;
     DeviceContext& device_;
     std::unique_ptr<EngramFeeder> feeder_;
     std::unique_ptr<State> state_;
-    // The expert helper, constructed before the 5090's expert budget is measured (its panels take
-    // 5090 memory); it outlives the placement, the Forward and the graphs, which use its mailbox.
+    // The placement owns the host pool, which the helper set registers with adaptive residency,
+    // so it is declared first and destroyed after the set. The expert helper is constructed
+    // before the placement (its panels take 5090 memory before the expert budget is measured)
+    // and outlives the Forward and the graphs, which use its mailbox.
+    std::unique_ptr<ExpertPlacement> experts_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
 #endif
-    std::unique_ptr<ExpertPlacement> experts_;
+    // Adaptive residency: the lifetime decode/verification lookups, I64 [192, 40].
+    DeviceBuffer route_counts_;
     std::unique_ptr<Forward> forward_;
     // Per-lane penalty counts, I32 [129280, lanes].
     DeviceBuffer token_counts_;
@@ -465,6 +539,14 @@ private:
     std::int32_t verify_width_ = 0;
     // Logits columns the last head call left (copy_logits).
     std::int32_t last_head_columns_ = 0;
+    // Adaptive residency's executor, destroyed first: its device drains the movement copies and
+    // the helper's x4 copies before the Forward, the helper set and the placement go. The epochs
+    // it has logged, and whether tooling holds it.
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    std::unique_ptr<runtime::expert_offload::ExpertMovement> movement_;
+    std::int64_t movement_epochs_logged_ = 0;
+#endif
+    bool movement_held_ = false;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

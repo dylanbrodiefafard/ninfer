@@ -1,5 +1,6 @@
 #include <ninfer/targets/deepseek_v4_1_flash/package.h>
 
+#include "targets/deepseek_v4_1_flash/impl/engine/expert_options.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/dspark_policy.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
@@ -23,6 +24,25 @@
 #include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
+
+runtime::expert_offload::ExpertMovementParams
+resolve_expert_movement(const ExpertResidencyOptions& residency) {
+    auto movement = expert_movement_defaults();
+    if (residency.half_life_lookups) {
+        movement.half_life_lookups = *residency.half_life_lookups;
+        movement.guard_lookups     = *residency.half_life_lookups / 4;
+    }
+    if (residency.hysteresis) { movement.hysteresis = *residency.hysteresis; }
+    if (residency.gen5_starts) { movement.gen5_starts = *residency.gen5_starts; }
+    if (residency.x4_starts) { movement.x4_starts = *residency.x4_starts; }
+    try {
+        movement.validate();
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument(std::string(Package::model_id) + ": " + error.what());
+    }
+    return movement;
+}
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -36,11 +56,11 @@ std::uint32_t pages_for_tokens(std::uint64_t tokens) {
                                       ops::kCompressedPageTokens);
 }
 
-// The Program options of the Engine options (validated by Package::validate_options).
 ProgramOptions program_options(const EngineOptions& options) {
     const std::int64_t capacity = options.kv_capacity.mode == KvCapacityMode::Automatic
                                       ? std::int64_t{options.max_concurrency} * options.max_context
                                       : std::int64_t{options.kv_capacity.explicit_tokens};
+    const bool adaptive = options.expert_residency.mode == ninfer::ExpertResidency::Adaptive;
     return ProgramOptions{
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
@@ -55,6 +75,9 @@ ProgramOptions program_options(const EngineOptions& options) {
         .dspark             = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pci =
             options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],
+        .expert_residency = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
+                                     : runtime::expert_offload::ExpertResidencyMode::Static,
+        .expert_movement  = resolve_expert_movement(options.expert_residency),
     };
 }
 
@@ -471,6 +494,11 @@ EngineProgram::EngineProgram(const LoadedModel& model, const EngineOptions& opti
     : impl_(std::make_unique<Impl>(model, options, device)) {}
 
 EngineProgram::~EngineProgram() = default;
+
+std::optional<std::chrono::milliseconds> EngineProgram::poll_idle_expert_movement() {
+    if (!impl_->program.poll_idle_expert_movement()) { return std::nullopt; }
+    return std::chrono::milliseconds(1);
+}
 
 RequestBasePlan
 EngineProgram::plan_request_base(const PreparedPrompt& prompt,

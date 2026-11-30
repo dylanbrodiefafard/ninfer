@@ -33,6 +33,7 @@
 #include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
 #include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -324,6 +325,10 @@ public:
     void shutdown_kv_tiers(const LoadProgress& /*progress*/ = {}) noexcept {}
 
     void set_cache_idle(bool /*idle*/) noexcept {}
+
+    // Polls pending expert movement when the executor has no requests. A failure poisons the
+    // executor. A returned delay asks for another poll unless ingress wakes the worker first.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> poll_idle_expert_movement();
 
     [[nodiscard]] qwen3_6::detail::KvRamSnapshot kv_ram_snapshot() const noexcept { return {}; }
 
