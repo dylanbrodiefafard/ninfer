@@ -663,6 +663,38 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
         }
     }
 
+    // A one-column packet bypasses sorting: leading holes and duplicate experts must retain
+    // their original slot weights. Reuse the same workspace for an inactive token, an empty
+    // packet and the active packet again (all with the mapped completion signal).
+    {
+        DeviceCall solo(1);
+        Call call;
+        call.tokens = 1;
+        fill_activations(call, rng);
+        fill_uniform_routes(call, rng, fixed);
+        call.experts[0] = INT32_MIN;
+        call.experts[3] = fixed[1];
+        call.weights[3] = 0.5F * call.weights[1];
+        const std::vector<std::uint16_t> y = run(bank, solo, call, 1, flag);
+        Verdict v;
+        check_numeric(bank, call, y, {0}, v);
+        if (run(bank, wide, call, 1, flag) != y) {
+            fail(v, "one-column packet differs on a wider workspace");
+        }
+        const std::vector<std::uint16_t> grouped = run(bank, wide, call, 2, flag);
+        if (!std::equal(y.begin(), y.end(), grouped.begin())) {
+            fail(v, "one-column packet differs from grouped route");
+        }
+        Call inactive = call;
+        std::fill(inactive.experts.begin(), inactive.experts.end(), ops::kIqHelperInactiveExpert);
+        check_rows(inactive, run(bank, solo, inactive, 1, flag), 1, v);
+        if (run(bank, solo, call, 1, flag, 0) != std::vector<std::uint16_t>(kHidden, kSentinel)) {
+            fail(v, "empty one-column packet wrote output");
+        }
+        if (run(bank, solo, call, 1, flag) != y) { fail(v, "reused one-column workspace differs"); }
+        report(totals, "one-column slots, zero and empty packets", v);
+    }
+
     // Inactive ids other than -1, token counts outside [0, max_tokens], and calls without items.
     {
         DeviceCall dev(8);

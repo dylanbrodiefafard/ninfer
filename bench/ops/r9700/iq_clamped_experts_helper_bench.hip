@@ -1,7 +1,7 @@
 // iq_clamped_experts_helper throughput on the R9700: per call, the time and the percent of
 // 640 GB/s that its distinct record bytes take at that time, in two forms (each the median of
 // kRepeats timings of kIterations calls):
-//   call     one graph launch per call (the Op's three launches captured as one HIP graph);
+//   call     one graph launch per call (the entire Op captured as one HIP graph);
 //   chained  kIterations calls captured in one graph, so host launch overhead is excluded and
 //            only the device's work and kernel boundaries remain; also its integer TOPS (two
 //            operations per weight per active route entry).

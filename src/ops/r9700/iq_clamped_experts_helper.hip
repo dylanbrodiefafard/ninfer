@@ -3,17 +3,18 @@
 //
 // --- Call structure -------------------------------------------------------------------------------
 //
-// Three launches per call, each over a grid fixed by max_tokens (a captured graph keeps it):
+// Launch grids are fixed by max_tokens (a captured graph keeps them). A one-column extent uses
+// the six route slots directly as items, including repeated experts, and skips the group launch.
 //
 //   group    one workgroup: counts the active route entries per expert and per token, lays the
 //            entries out grouped by expert (`order`, positions in [0, 6N)), and splits each
 //            expert's entries into *items* of at most k = item_cap(max_tokens) columns (1 to 8, or
 //            64; evenly: an expert of c entries gets ceil(c / k) items whose sizes differ by at
-//            most one), and for item caps up to 8 gathers x's scales by sorted position.
+//            most one), and for item caps 2 to 8 gathers x's scales by sorted position.
 //   gate_up  grid (36 row blocks, S slots, S = min(kItemSlots, max_items(max_tokens))):
 //            workgroup (r, s) computes row block r (64 intermediate rows, eight tiles) of items
 //            s, s + S, ...; its epilogue applies the clamped SwiGLU and the A8 quantizer and
-//            writes the down input by sorted position.
+//            writes the down input by item position (original route slot at a one-column extent).
 //   down     grid (80 row blocks, S slots): row block r (64 output rows, four tiles) of the
 //            same items; each column's FP32 contribution w_j E_e(x_t) is stored by entry
 //            e = 6 t + j. The workgroup that completes a token's last active contribution for its
@@ -827,9 +828,9 @@ __device__ __forceinline__ int sub_block_sum(const WmmaI32& d0, const WmmaI32& d
 // The FP32 activation scales of a Simt or W8 item's T columns, read with scalar loads: (n, g) is
 // group g of column n.
 //   ColumnScales  the columns' rows at a fixed stride from one base: the down input's scales by
-//                 sorted position, or x's scales gathered by sorted position (calls of item cap
-//                 <= 8). Columns past the item's read the following rows, which exist (both planes
-//                 hold kW8MaxTokens rows past the last position) and whose results are discarded.
+//                 item position, x's scales gathered by sorted position, or the sole x scale
+//                 row of a one-column call. For T > 1, columns past the item's read the following
+//                 rows (both workspace planes have kW8MaxTokens extra rows) and are discarded.
 //                 One base pointer keeps the scalar registers of the widest W8 path few.
 //   TokenScales   one row pointer per column: x's scales by token (item caps above 8).
 template <int Groups>
@@ -1049,9 +1050,10 @@ __device__ __forceinline__ void wb_ranges(const float (&acc)[Sh::kPassBlocks][8]
 
 // --- Shared item machinery ------------------------------------------------------------------------
 
-// One item: `tokens` columns at sorted positions [first, first + tokens) of the expert whose
-// record (the bank's entry) starts at device address `record`, copied there by the group launch
-// so a kernel reaches the item's chunks in one dependent load.
+// One expert's `tokens` columns at item positions [first, first + tokens). With grouping, these
+// are sorted positions and the group launch copies the bank address into `record`. At a
+// one-column extent, `first` is the original route slot and the workgroup reads `record`
+// directly from the bank.
 struct alignas(16) Item {
     std::uint64_t record;
     std::int32_t first;
@@ -1069,10 +1071,10 @@ __device__ __forceinline__ Item load_item(Constant<Item> item) {
 //   merge          U32 [M][80]: completed contributions per (token, down row block)
 //   items          Item [6 M]
 //   order          I32 [6 M]: entry index e = 6 t + j by sorted position
-//   gated          int8 [6 M][2304]: the A8 down input by sorted position
-//   gated_scales   FP32 [6 M + 8][72] (8 rows past the last position, see ColumnScales)
+//   gated          int8 [6 M][2304]: the A8 down input by item position
+//   gated_scales   FP32 [6 M + 8][72]: A8 scales by item position (8 extra rows, see ColumnScales)
 //   x_gathered     FP32 [6 min(M, kW8CallTokens) + 8][160]: x's scales by sorted position, for
-//                  calls of item cap <= 8
+//                  calls of item cap 2..8
 //   contributions  FP32 [6 M][5120]: route contributions by entry index
 struct WorkspaceLayout {
     std::size_t active, merge, items, order, gated, gated_scales, x_gathered, contributions, bytes;
@@ -1128,6 +1130,19 @@ __device__ __forceinline__ int call_tokens(const Params& p) {
 
 __device__ __forceinline__ bool entry_active(std::int32_t expert) {
     return expert >= 0 && expert < kExperts;
+}
+
+static_assert(std::min(kItemSlots, max_items(1)) == kRoutes);
+
+// At a one-column extent, blockIdx.y names a route slot directly. Neither projection uses
+// p.items or p.order. An empty result is uniform across the workgroup, even on an N = 0 call
+// (which must not read the route planes).
+__device__ __forceinline__ Item single_item(const Params& p, int slot, int tokens) {
+    if (tokens != 0) {
+        const int expert = constant(p.experts)[slot];
+        if (entry_active(expert)) { return Item{constant(p.records)[expert], slot, 1}; }
+    }
+    return Item{};
 }
 
 // --- group ----------------------------------------------------------------------------------------
@@ -1268,7 +1283,7 @@ struct GateUpLds {
 
 // The gate|up epilogue of one holder wave of tile `tile`: lane (c, kh) holds total[v], v < V,
 // the full sum of tile row c for column col0 + v (valid when below `tokens`, and `holder`), whose
-// sorted position is first + col0 + v. Lanes c < 8 hold gate rows and c >= 8 the matching up
+// item position is first + col0 + v. Lanes c < 8 hold gate rows and c >= 8 the matching up
 // rows. Writes h's A8 codes and the group scales. Every wave of the workgroup calls it (it
 // contains a barrier).
 template <int V, class C, int Cap>
@@ -1312,7 +1327,7 @@ __device__ __forceinline__ void gate_up_epilogue(GateUpLds<C, Cap>& lds, const P
     }
 }
 
-// Simt or W8 over one gate|up item of `tokens` columns (at most the width T) at sorted positions
+// Simt or W8 over one gate|up item of `tokens` columns (at most the width T) at item positions
 // [first, first + tokens). Columns tokens .. T - 1 compute on column 0's activation row (and the
 // scales of the following positions or of column 0's token) and are not stored; a column's
 // arithmetic is the same at every width. The wave's first record chunk is loaded before the
@@ -1337,12 +1352,21 @@ __device__ __forceinline__ void gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Ca
         plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
     const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
 
-    // The columns' tokens: order (written by the group launch) through scalar loads.
     int token[T];
+    if constexpr (Cap == 1) {
+        static_assert(T == 1);
+        token[0] = 0;
+    } else {
+        // The group launch's order gives the activation token for each sorted position.
 #pragma unroll
-    for (int n = 0; n < T; ++n) { token[n] = n < tokens ? constant(p.order)[first + n] / kRoutes : token[0]; }
+        for (int n = 0; n < T; ++n) {
+            token[n] = n < tokens ? constant(p.order)[first + n] / kRoutes : token[0];
+        }
+    }
     const auto xs = [&] {
-        if constexpr (Cap <= kW8MaxTokens) {
+        if constexpr (Cap == 1) {
+            return ColumnScales<kHiddenGroups>{constant(p.x_scales)};
+        } else if constexpr (Cap <= kW8MaxTokens) {
             return ColumnScales<kHiddenGroups>{constant(p.x_gathered) + static_cast<std::size_t>(first) * kHiddenGroups};
         } else {
             TokenScales<T> scales{};
@@ -1460,33 +1484,54 @@ __global__ void __launch_bounds__(GateUpShape::kThreads)
     __shared__ GateUpLds<C, Cap> lds;
 
     const int row_block = static_cast<int>(blockIdx.x);
-    // The tables, the item count and the slot's first item are loaded at once (none depends on
-    // another; slot s < S <= max_items is in bounds, read whether or not it holds an item); the
-    // tables are stored by the first item after its first record loads.
+    const int slot = static_cast<int>(blockIdx.y);
     TableStage<C, GateUpShape::kThreads, (Cap > 1)> tables;
-    tables.load();
-    Item next       = load_item(constant(p.items) + blockIdx.y);
-    const int items = static_cast<int>(*constant(p.control));
-    bool pending    = true;
-    for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
-        const Item item = next;
-        if (i + static_cast<int>(gridDim.y) < items) { next = load_item(constant(p.items) + i + static_cast<int>(gridDim.y)); }
-        const int first         = item.first;
-        const int tokens        = item.tokens;
-        const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.record)));
-        // Item sizes are at most Cap (the group launch splits by it).
-        if (tokens == 1) {
-            gate_up_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
-                                                              pending);
-        } else if constexpr (Cap > 1) {
-            if (tokens <= kW8MaxTokens) {
+    if constexpr (Cap == 1) {
+        const int n = call_tokens(p);
+        // This workgroup publishes the count for the down launch even when its own slot is
+        // inactive. Every other gate|up workgroup is independent of the count.
+        if (row_block == 0 && slot == 0 && threadIdx.x == 0) {
+            std::uint32_t active = 0;
+            if (n != 0) {
+#pragma unroll
+                for (int j = 0; j < kRoutes; ++j) { active += entry_active(p.experts[j]) ? 1U : 0U; }
+            }
+            p.active[0] = active;
+        }
+        const Item item = single_item(p, slot, n);
+        if (item.tokens != 0) {
+            tables.load();
+            const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.record)));
+            gate_up_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, slot, 1, plane, tables, true);
+        }
+    } else {
+        // These loads are independent; slot s < S <= max_items is in bounds even when it has
+        // no work. The first item stores the tables after issuing its first record loads.
+        tables.load();
+        Item next       = load_item(constant(p.items) + blockIdx.y);
+        const int items = static_cast<int>(*constant(p.control));
+        bool pending    = true;
+        for (int i = slot; i < items; i += static_cast<int>(gridDim.y)) {
+            const Item item = next;
+            if (i + static_cast<int>(gridDim.y) < items) {
+                next = load_item(constant(p.items) + i + static_cast<int>(gridDim.y));
+            }
+            const int first         = item.first;
+            const int tokens        = item.tokens;
+            const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(
+                static_cast<std::uintptr_t>(item.record)));
+            if (tokens == 1) {
+                gate_up_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane,
+                                                               tables, pending);
+            } else if (tokens <= kW8MaxTokens) {
                 gate_up_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
             } else if constexpr (Cap > kW8MaxTokens) {
-                gate_up_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
+                gate_up_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables,
+                                                 pending);
             }
+            pending = false;
+            lds_barrier(); // the item's LDS reads precede the next item's writes
         }
-        pending = false;
-        lds_barrier(); // the item's LDS reads precede the next item's writes
     }
 }
 
@@ -1589,8 +1634,8 @@ __device__ __forceinline__ void down_merge(DownLds<C, Cap>& lds, const Params& p
     }
 }
 
-// Simt or W8 over one down item of `tokens` columns (at most the width T, as for gate|up) at sorted
-// positions [first, first + tokens) (also their activation rows), with the record load first.
+// Simt or W8 over one down item of `tokens` columns (at most the width T, as for gate|up) at item
+// positions [first, first + tokens). The positions also index the down input rows.
 template <IqExpertCodec CodecId, int Cap, int T, Path P>
 __device__ __forceinline__ void down_item_ksplit(DownLds<Codec<CodecId>, Cap>& lds, const Params& p,
                                                  int row_block, int first, int tokens, GlobalBytes plane,
@@ -1613,7 +1658,7 @@ __device__ __forceinline__ void down_item_ksplit(DownLds<Codec<CodecId>, Cap>& l
     RowStage<Sh::kK, T, Sh::kThreads> stage;
     stage.load(p.gated, tokens, [first](int n) { return first + n; });
     const ColumnScales<kInterGroups> xs{constant(p.gated_scales) + static_cast<std::size_t>(first) * kInterGroups};
-    if (tid < tokens) { lds.entry[tid] = p.order[first + tid]; }
+    if (tid < tokens) { lds.entry[tid] = Cap == 1 ? first : p.order[first + tid]; }
     if (store_tables) { tables.store(lds.tables); }
     stage.store(&lds.u.x[0][0], tokens);
     lds_barrier();
@@ -1693,6 +1738,11 @@ __device__ __forceinline__ void down_w8(DownLds<Codec<CodecId>, Cap>& lds, const
                                                     store_tables);
 }
 
+__device__ __forceinline__ GlobalBytes down_plane(const Params& p, std::uint64_t record) {
+    return global_bytes(reinterpret_cast<const void*>(
+        static_cast<std::uintptr_t>(record + static_cast<std::uint64_t>(p.down_offset))));
+}
+
 template <IqExpertCodec CodecId, int Cap>
 inline constexpr int kDownWaves =
     std::min(down_waves(CodecId, Cap), lds_waves(sizeof(DownLds<Codec<CodecId>, Cap>), DownShape::kWaves));
@@ -1705,34 +1755,43 @@ __global__ void __launch_bounds__(DownShape::kThreads)
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int row_block = static_cast<int>(blockIdx.x);
-    // As in gate_up_kernel: tables, count and first item at once; the tables' stores follow the
-    // first item's record loads.
     TableStage<C, DownShape::kThreads, (Cap > 1)> tables;
-    tables.load();
-    Item next       = load_item(constant(p.items) + blockIdx.y);
-    const int items = static_cast<int>(*constant(p.control));
-    bool pending    = true;
-    for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
-        const Item item = next;
-        if (i + static_cast<int>(gridDim.y) < items) { next = load_item(constant(p.items) + i + static_cast<int>(gridDim.y)); }
-        const int first         = item.first;
-        const int tokens        = item.tokens;
-        const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(
-            static_cast<std::uintptr_t>(item.record + static_cast<std::uint64_t>(p.down_offset))));
-        // Item sizes are at most Cap (the group launch splits by it).
-        if (tokens == 1) {
-            down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
-                                                           pending);
-        } else if constexpr (Cap > 1) {
-            if (tokens <= kW8MaxTokens) {
+    if constexpr (Cap == 1) {
+        const Item item = single_item(p, static_cast<int>(blockIdx.y), call_tokens(p));
+        if (item.tokens != 0) {
+            tables.load();
+            down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, item.first, 1,
+                                                       down_plane(p, item.record), tables, true);
+            down_merge(lds, p, 1, row_block);
+        }
+    } else {
+        // As in gate_up_kernel: tables, count and first item at once; the tables' stores follow
+        // the first item's record loads.
+        tables.load();
+        Item next       = load_item(constant(p.items) + blockIdx.y);
+        const int items = static_cast<int>(*constant(p.control));
+        bool pending    = true;
+        for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
+            const Item item = next;
+            if (i + static_cast<int>(gridDim.y) < items) {
+                next = load_item(constant(p.items) + i + static_cast<int>(gridDim.y));
+            }
+            const int first         = item.first;
+            const int tokens        = item.tokens;
+            const GlobalBytes plane = down_plane(p, item.record);
+            if (tokens == 1) {
+                down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane,
+                                                           tables, pending);
+            } else if (tokens <= kW8MaxTokens) {
                 down_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
             } else if constexpr (Cap > kW8MaxTokens) {
-                down_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables, pending);
+                down_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables,
+                                              pending);
             }
+            pending = false;
+            down_merge(lds, p, tokens, row_block);
+            lds_barrier(); // the item's LDS reads precede the next item's writes
         }
-        pending = false;
-        down_merge(lds, p, tokens, row_block);
-        lds_barrier(); // the item's LDS reads precede the next item's writes
     }
 
     // Zero rows of tokens without an active entry: token t by slot t mod S.
@@ -1975,9 +2034,11 @@ void iq_clamped_experts_helper(const IqClampedExpertsHelperArgs& args,
     // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
     // runtime's last-error state.
     void* kernel_args[] = {&params};
-    check(hipLaunchKernel(reinterpret_cast<const void*>(&group_kernel), dim3(1),
-                          dim3(kGroupThreads), kernel_args, 0, stream),
-          "group launch");
+    if (max_tokens > 1) {
+        check(hipLaunchKernel(reinterpret_cast<const void*>(&group_kernel), dim3(1),
+                              dim3(kGroupThreads), kernel_args, 0, stream),
+              "group launch");
+    }
     check(hipLaunchKernel(gate_up_kernel_for(args.bank.codecs.gate_up, params.item_tokens),
                           dim3(kGateUpRowBlocks, slots), dim3(GateUpShape::kThreads), kernel_args,
                           0, stream),
