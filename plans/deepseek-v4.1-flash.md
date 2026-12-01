@@ -1848,9 +1848,9 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K1 | 5090 IQ experts, per-expert T = 1 | IQ1_M 67.3%, IQ2_XXS 60.9%, IQ2_XS 67.5% of 1,792 GB/s (S3, graph-chained) | ≥ 70–78%; IQ2_XXS ≥ 65% | instruction-bound weight decode: grid and sign tables in registers or shared memory, fold levels into the int8 A operand, fewer kernel boundaries between gate\|up, down and the merge |
 | K2 | 5090 IQ experts, T = 6–8 | 1.18–1.24× T = 1 for IQ1_M and IQ2_XS | ≤ 1.15× | a T ≤ 8 split-halves variant (four-token pairs) instead of two masked MMAs |
 | K3 | 5090 IQ experts, prefill T = 4,096 | 2.6–3.9× the int8 MMA floor; issue-bound, about 36 non-MMA instructions per IMMA | ≤ 2× | decode the weight tile once into shared memory and reuse it across column blocks; level folding; 2 CTAs per SM |
-| K4 | R9700 IQ experts, T = 1 | 81 / 70 / 75–76% of 640 GB/s (S4); random-record roof about 620 GB/s | IQ2_XXS ≥ 75% | fuse the group launch away (about 5 µs per call; needs coherent scale reads) |
-| K5 | R9700 IQ experts, T = 7–8 | 52–59.5% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | the unexplained gate\|up and down gap against the prototype at T = 8 (83 vs 76 µs, 44 vs 41 µs; LDS-bound at occupancy 8–9) |
-| K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | the per-32 FP32 scale epilogue costs twice the WMMA issue; down-kernel per-item overhead. Going further needs a coarser prefill activation scale (for example per 256), a cross-stage numerics decision made with P3/P4 evidence |
+| K4 | R9700 IQ experts, T = 1 | Skipping grouping: IQ2_XXS 127.92 → 121.88 µs (449.2 GB/s, 72.4% of the measured 620 GB/s cold-record roof, 70.2% of the 640 GB/s rating) | IQ2_XXS ≥ 75% of 640 GB/s | Candidate dropped: misses the bandwidth target and shows no material C1 decode gain |
+| K5 | R9700 IQ experts, T = 7–8 | Global A fragments improved uniform IQ2 T = 7–8 but regressed all routed N = 4/8/12 cells by 0.6–4.2% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | Candidate dropped; keep LDS-staged WMMA. An alternative is to distribute valid WMMA outputs across both wave halves to reduce the per-lane scale epilogue |
+| K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | Report only: tune the per-32 scale epilogue and down-kernel per-item issue; qualifying a coarser prefill-only scale (e.g. per 256) requires user approval and P3/P4 evidence |
 | K7 | Dense decode, small problems | q_a\|kv 66%, shexp gate\|up 67%, shexp_down 63%, router [192,5120] 36% | ≥ 70% | producer fusion or a split-row kernel; split-K small-T schedule for the BF16 projections |
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
@@ -1858,6 +1858,54 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
+
+**S11e results (2026-11-30, R9700 at 0000:13:00.0, gfx1201, ROCm core-10.0).** Paired
+`ninfer_iq_clamped_experts_helper_bench` measurements use chained HIP graphs and cold records.
+The uniform K4 T = 1 IQ2_XXS case uses six gate/up and down records (54,743,040 bytes), giving an
+88.30 µs floor at 620 GB/s. K4 alone reduced chained latency by 4.7% for IQ2_XXS, 8.7% for IQ1_M
+(88.54 → 80.85 µs) and 4.9% for IQ2_XS (126.54 → 120.37 µs). Grouped K4-only timings were within
+0.7% of baseline across the nine routed cells. An earlier combined K4/K5 experiment reached
+470.5 GB/s for IQ2_XXS at T = 1 (75.9% of measured roof); the K4-only repeat did not. Uniform K5
+T = 7/8 rates were 62.3%/60.6% for IQ2_XXS and 66.9%/64.4% for IQ2_XS, but IQ1_M regressed at
+T = 8. The K5 routed experiment used a Zipf-like six-way route and a 50% ownership mask (N is call
+width, not per-expert T):
+
+| Codec in both projections | N = 4 (µs) | N = 8 (µs) | N = 12 (µs) |
+|---|---:|---:|---:|
+| IQ1_M | 170.19 → 174.08 | 350.85 → 353.96 | 388.75 → 390.95 |
+| IQ2_XXS | 210.69 → 212.59 | 364.37 → 372.55 | 538.96 → 547.81 |
+| IQ2_XS | 220.77 → 230.01 | 365.08 → 377.80 | 523.46 → 537.23 |
+
+K4 alone passed all 344 synthetic and 144 real-artifact FP64 cases across the eight layer codec
+pairs. The exact comparison to baseline matched all 21,954,560 BF16 output bytes (uniform
+T = 1–8, routed N = 1–72, including the cap-64 dispatch). Helper-on P5 on twelve panels was
+unchanged: graph/eager decode (B = 1 and 4) and verify (W = 4) were bit-identical; B = 2 matched
+solo exactly; mean KL was at most 5.90e-4 for B = 4/12 versus solo and 8.36e-4 for W = 2/4/8 versus
+sequential decode. There were no sampler mismatches. On the 1,600-token `p00` parity panel, all
+routes and sampled logit rows matched baseline exactly for helper decode and for each fixed prefill
+chunk size (512 and 4,096). Comparing the two chunk sizes to each other was not bit-identical even
+on baseline: the different workspace sizes change startup expert placement. Primary versus helper
+decode gave mean KL 0.00315 (p99 0.0306, top-1 98.5%); helper prefill 4,096 versus helper decode gave
+0.00324 (0.0229, 99.0%). The full P3 model-oracle panel was not rerun; no changed kernel ships.
+
+Paired RTX 5090 + R9700 speed at p-less 1.5 (tok/s, baseline → K4). Program measures decode; HTTP
+uses 300 completion tokens per request, includes prefill, and uses `--spec none` and a common
+seed (20261130). All requests returned HTTP 200 and completed 300 tokens.
+
+| Measurement | 1 | 4 | 8 | 12 |
+|---|---:|---:|---:|---:|
+| Program (batch width) | 108.62 → 108.65 | 279.67 → 279.29 | 401.68 → 400.86 | 474.44 → 473.59 |
+| HTTP code (concurrency) | 83.6 → 83.8 | 177.9 → 180.1 | 231.1 → 242.8 | 273.6 → 283.4 |
+| HTTP prose (concurrency) | 38.6 → 40.7 | 88.3 → 93.7 | 125.7 → 133.5 | 135.4 → 145.2 |
+
+The C1 coding difference was under 0.3% in both HTTP pairs, and Program throughput was within
+0.3% at every width. The unseeded HTTP pair gave smaller or mixed changes (code −0.3% to +1.2%,
+prose +2.7% to +6.7%). The aggregate HTTP results do not establish a decode gain from a change
+confined to single-column calls. K4 missed its isolated bandwidth target and was reverted; K5
+was already dropped and K6 remains report-only. The shipped record layout and A8 activation
+codec are unchanged. The reviewed candidate built with `-Werror` and passed the two host tests;
+device ASan is unavailable on this gfx1201 setup. GPU jobs used 17 min 25 s of wall time,
+excluding lock waits.
 
 ## 9. Risks, open questions and user decisions
 
