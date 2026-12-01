@@ -1635,16 +1635,17 @@ prompts of 1.6k-3.9k tokens, the Engine real test, `tools/bench/run_constrained_
 **S11a result (K12)** (2026-11-30, RTX 5090 and one R9700 at `0000:13:00.0`, CUDA 13.1,
 HIP-enabled build; GSQ-RCO Coder base and DSpark companion, 4 GiB Engram RAM):
 
-- `--expert-residency adaptive` is opt-in, with or without the helper. It uses the shared
-  record-class mover (§4.5), including idle settlement. Static remains the default: the served
-  matrix is incomplete, and moving an expert across the helper's BF16 partial boundary can
-  change greedy output even when the record bytes and model envelope are preserved.
+- Merge candidate for **opt-in** `--expert-residency adaptive`, with or without the helper.
+  It uses the shared record-class mover (§4.5), including idle settlement. Keep static as the
+  default: moving an expert across the helper's BF16 partial boundary can change greedy output
+  even though the record bytes and the model envelope are preserved, and the served matrix does
+  not show a wall-throughput win in every code cell.
 - The routed-set counter matched the exact oracle at 1–4,096 columns and passed memcheck and
   racecheck. Flash-Next's directory, policy and mover CPU tests passed, as did its helper
-  scripted, policy and schedule modes and helper Engine smoke (including a 64-column K7
-  verify round). The DeepSeek helper adaptive Engine passed cancellation, admission, constrained
-  output and DSpark cases. The `-Werror` build, changed-line clang-tidy and OpenAI/Anthropic
-  schema tests passed.
+  scripted, policy and schedule modes, helper smoke (including a 64-column K7 verify round),
+  and the real Engine suite with `--with-helper --adaptive`. The DeepSeek helper adaptive
+  Engine passed cancellation, admission, constrained output and DSpark cases. The `-Werror`
+  build, changed-line clang-tidy and OpenAI/Anthropic schema tests passed.
 - P5 scripted P↔RAM moves gave bit-identical logits, with and without the helper. H↔RAM moves
   gave mean KL 0.00147 and top-1 0.969 one way, and bit-identical logits on return. All 7,680
   records and their tables passed the settled checks. Policy-driven P5 (half-life 65,536,
@@ -1652,37 +1653,48 @@ HIP-enabled build; GSQ-RCO Coder base and DSpark companion, 4 GiB Engram RAM):
   the route floor, zero sampling mismatches. It completed 477 P↔RAM exchanges without the
   helper and 22 with it before the final drain. The adaptive helper Engine also completed live
   H↔RAM exchanges. The helper's large RAM-pool registration succeeded on the tested layouts.
-- P3 helper adaptive decode passed the model gate on the three completed 1,024-token panels:
-  mean KL 0.02488, p99 0.4181, top-1 0.9639 against the FP8 envelope 0.04120 / 0.6041 / 0.9492
-  for the same positions. Five panels remain. Runs hit the existing helper mailbox layer
-  deadline (`code=2`), also seen on static served runs here. A KFD userptr restore warning
-  coincided with one P3 failure; the failures do not establish an adaptive-only regression.
+- P3 helper adaptive decode passed the full model gate across eight 1,024-token panels:
+  mean KL 0.02226, p99 0.4066, top-1 0.9644 against the matched FP8 envelope
+  0.03426 / 0.5463 / 0.9523. After initial helper mailbox layer deadlines (`code=2`), the
+  panels completed across several fresh Program instances. The timed forced decode ran at
+  100.7–108.0 tok/s per panel; this is not a paired static comparison or an isolated Op timing.
+  Static serving also hit mailbox deadlines. A KFD userptr restore warning coincided with one
+  P3 failure; the failures do not establish an adaptive-only regression.
 - Served OpenAI chat, p-less 1.5, same code/prose panels as S7c (`out/tmp-s7c/gap/client.py`),
-  seed 42 plus row, 512 output tokens per request except six successive 768-token C1 prose waves
+  seed 42 plus row, 512 output tokens per request except repeated 768-token C1 prose waves
   immediately after coding. Each cell is **static → adaptive aggregate tok/s** (wall time
   including prefill); parentheses give **token-weighted per-request decode tok/s**, excluding
-  prefill. These are single waves except C1 prose, which reports the median of the last three.
-  The static non-speculative C8/C12 prose cells were collected after a restart following a
-  mailbox fault.
+  prefill. These are single waves except C1 prose: median of the last three of six waves with
+  the helper, and last of three without it. The static non-speculative C8/C12 prose cells and
+  both DSpark C12 code and prose series used fresh servers after earlier mailbox faults; the
+  DSpark prose series followed C12 code.
 
   | Helper workload | C1 | C4 | C8 | C12 |
   |---|---:|---:|---:|---:|
   | No speculation, code | 81.5 → 89.7 (86.4 → 95.5) | 185.7 → 222.6 (52.5 → 64.6) | 262.3 → 327.7 (39.2 → 51.5) | 251.2 → 394.2 (24.8 → 43.5) |
   | No speculation, prose | 36.5 → 92.6 (36.6 → 93.4) | 82.1 → 161.0 (20.7 → 41.3) | 82.2 → 257.5 (10.4 → 33.5) | 106.2 → 313.6 (9.0 → 27.5) |
-  | Adaptive DSpark, code | 84.5 → 88.9 (91.1 → 97.2) | 165.9 → 97.3 (49.3 → 64.0) | 141.3 → 267.9 (20.4 → 43.7) | incomplete |
-  | Adaptive DSpark, prose | incomplete | incomplete | incomplete | incomplete |
+  | Adaptive DSpark, code | 84.5 → 88.9 (91.1 → 97.2) | 165.9 → 97.3 (49.3 → 64.0) | 141.3 → 267.9 (20.4 → 43.7) | 256.8 → 260.4 (27.9 → 28.6) |
+  | Adaptive DSpark, prose | 29.7 → 82.4 (29.9 → 85.2) | 52.3 → 104.0 (14.6 → 29.4) | 76.6 → 114.2 (11.0 → 17.5) | 94.0 → 170.6 (8.9 → 17.2) |
+
+  | Primary-only workload | C1 | C8 |
+  |---|---:|---:|
+  | No speculation, code | 30.0 → 30.2 (32.2 → 32.5) | 53.0 → 60.4 (7.5 → 8.7) |
+  | No speculation, prose | 17.6 → 33.4 (17.7 → 33.9) | 31.4 → 45.4 (4.0 → 5.9) |
+  | Adaptive DSpark, code | 23.8 → 25.0 (25.4 → 26.8) | 42.3 → 48.3 (6.1 → 7.1) |
+  | Adaptive DSpark, prose | 13.8 → 26.0 (13.9 → 26.9) | 23.1 → 29.4 (3.3 → 4.2) |
 
   After the code-to-prose switch, adaptive C1 decode ran at 49.6, 77.9, 89.5 and 93.4 tok/s over
   its first four waves. The fourth was near the code rate, ending 42 s and 3,072 output tokens
   after the switch; its rate is measured over the entire 768-token wave. Epoch-end mapped
   lookups dropped from a peak of 3,492 per 64 rounds in the first wave to mostly hundreds in
   later waves. This is settling on the repeated C1 prompt, not a general prose convergence
-  guarantee. At C4–C12, the single prose waves improve substantially over static but still lag
-  code in decode. The DSpark C4 adaptive wave had 12.5 s max TTFT versus 1.5 s static despite
-  higher decode speed, so its lower wall throughput is not a decode slowdown.
-- Pending GPU qualification: complete the five P3 panels and the helper DSpark C12 code and
-  C1/C4/C8/C12 prose pairs; serve the helper-off C1/C8 code and prose pairs. Sustained
-  helper-on service is not qualified by these single-wave gains.
+  guarantee. With DSpark, the sixth adaptive C1 prose wave reached 91.2 tok/s. At C4–C12, the
+  helper prose waves improved over static but still lagged code in decode. The DSpark C4
+  adaptive-residency code wave had 12.5 s max TTFT versus 1.5 s static despite higher decode
+  speed, so its lower wall throughput is not a decode slowdown. Without the helper, adaptive
+  residency narrowed the prose gap, but DSpark remained slower than plain decode in all four
+  matched cells for either residency mode (K11). The completed matrix qualifies the opt-in
+  feature for this workload; single-wave gains do not establish sustained helper service.
 
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
@@ -1702,7 +1714,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
 | K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
-| K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a implemented (§4.5); opt-in, static default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5; C4–C12 prose improves but remains slower than code. DSpark and helper-off serving qualification are incomplete (§8.2) |
+| K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | batched multi-request prefill in the DeepSeek Program, if the Engine's prefill admission allows it |
 
 ## 9. Risks, open questions and user decisions
