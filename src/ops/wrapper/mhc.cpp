@@ -31,9 +31,12 @@ void require_dense(const Tensor& t, DType dtype, std::int32_t n0, std::int32_t n
 
 bool overlap(const Tensor& a, const Tensor& b) {
     if (a.data == nullptr || b.data == nullptr) { return false; }
-    const auto* a0 = static_cast<const unsigned char*>(a.data);
-    const auto* b0 = static_cast<const unsigned char*>(b.data);
-    return a0 < b0 + b.bytes() && b0 < a0 + a.bytes();
+    const auto a_bytes = a.bytes();
+    const auto b_bytes = b.bytes();
+    if (a_bytes == 0 || b_bytes == 0) { return false; }
+    const auto a0 = reinterpret_cast<std::uintptr_t>(a.data);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(b.data);
+    return a0 <= b0 ? b0 - a0 < a_bytes : a0 - b0 < b_bytes;
 }
 
 // The read's output tensors (BF16 and the two I8G32 planes, absent ones empty).
@@ -91,8 +94,18 @@ void require_read(const MhcRead& read, std::int32_t t, const char* op) {
 
 } // namespace
 
+std::size_t mhc_coefficients_workspace_capacity_bytes(std::int32_t min_columns,
+                                                      std::int32_t max_columns) {
+    if (min_columns <= 0 || min_columns > max_columns || max_columns > kMaxColumns) {
+        fail("mhc_coefficients_workspace_capacity_bytes", "column interval out of range");
+    }
+    return sizeof(float) * static_cast<std::size_t>(
+                               detail::mhc_coefficients_scratch_elems(min_columns, max_columns));
+}
+
 void mhc_coefficients(const Tensor& x, const Tensor& fn, const Tensor& scale, const Tensor& base,
-                      Tensor& pre, Tensor& post, Tensor& comb, cudaStream_t stream) {
+                      Tensor& pre, Tensor& post, Tensor& comb, DeviceSpan workspace,
+                      cudaStream_t stream) {
     constexpr const char* kOp = "mhc_coefficients";
     const std::int32_t t      = require_residual(x, kOp);
     require_dense(fn, DType::FP32, kMhcCopies * kMhcWidth, kMhcMixes, 1, kOp, "fn");
@@ -109,7 +122,21 @@ void mhc_coefficients(const Tensor& x, const Tensor& fn, const Tensor& scale, co
     if (overlap(pre, post) || overlap(pre, comb) || overlap(post, comb)) {
         fail(kOp, "outputs must be disjoint");
     }
-    detail::mhc_coefficients_launch(x, fn, scale, base, pre, post, comb, stream);
+    float* partials = nullptr;
+    if (const auto elems = detail::mhc_coefficients_scratch_elems(t, t); elems != 0) {
+        if (workspace.data == nullptr ||
+            reinterpret_cast<std::uintptr_t>(workspace.data) % 256 != 0 ||
+            workspace.bytes < sizeof(float) * static_cast<std::size_t>(elems)) {
+            fail(kOp, "workspace must provide sufficient 256-byte-aligned device storage");
+        }
+        const Tensor scratch(workspace.data, DType::FP32, {elems});
+        const Tensor* tensors[] = {&x, &fn, &scale, &base, &pre, &post, &comb};
+        for (const Tensor* tensor : tensors) {
+            if (overlap(scratch, *tensor)) { fail(kOp, "workspace overlaps a tensor"); }
+        }
+        partials = static_cast<float*>(workspace.data);
+    }
+    detail::mhc_coefficients_launch(x, fn, scale, base, pre, post, comb, partials, stream);
 }
 
 void mhc_read(const Tensor& x, const MhcRead& read, cudaStream_t stream) {

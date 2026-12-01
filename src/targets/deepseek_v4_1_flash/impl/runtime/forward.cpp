@@ -95,6 +95,10 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     b.top_logprobs    = a.alloc(DType::FP32, {ops::kMaximumTopLogprobs, 1, h});
     {
         const auto phase = a.scope();
+        b.mhc_workspace  = a.alloc_bytes(ops::mhc_coefficients_workspace_capacity_bytes(1, t));
+    }
+    {
+        const auto phase = a.scope();
         b.q_a            = a.alloc(DType::FP32, {kQueryRank, t});
         b.kv             = a.alloc(DType::FP32, {kKvDim, t});
         b.query_rank_i8  = ops::allocate_i8g32_activation(a, kQueryRank, t);
@@ -281,7 +285,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             ops::engram_gate_inject(kv, w.engram.gate, x, &read, stream);
         }
         ops::mhc_coefficients(x, w.hc_attention.fn, w.hc_attention.scale, w.hc_attention.base,
-                              a_pre, a_post, a_comb, stream);
+                              a_pre, a_post, a_comb, b.mhc_workspace, stream);
 
         // Attention.
         Tensor q_a = columns(b.q_a, 1, t);
@@ -350,7 +354,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         const ops::MhcRead ffn_read{a_pre, w.ffn_norm, &ffn_input, &ffn_input_i8};
         ops::mhc_write(attention, x, a_post, a_comb, x, &ffn_read, stream);
         ops::mhc_coefficients(x, w.hc_ffn.fn, w.hc_ffn.scale, w.hc_ffn.base, f_pre, f_post, f_comb,
-                              stream);
+                              b.mhc_workspace, stream);
 
         // Router, shared expert and routed experts.
         Tensor logits  = columns(b.router_logits, 1, t);

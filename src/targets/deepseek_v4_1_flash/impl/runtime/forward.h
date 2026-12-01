@@ -81,6 +81,8 @@ struct ForwardBuffers {
     Tensor first_pre;
     Tensor attention_pre, attention_post, attention_comb;
     Tensor ffn_pre, ffn_post, ffn_comb;
+    // Both coefficient calls use this region between phases while no phase scratch is live.
+    DeviceSpan mhc_workspace;
     // The attention input (BF16 and I8G32 [5120, T]), the FFN input, and the head input.
     Tensor attention_input;
     ops::I8G32Activation attention_input_i8;

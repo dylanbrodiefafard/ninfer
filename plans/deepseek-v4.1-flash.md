@@ -1893,6 +1893,43 @@ larger than every fixed-path candidate. For code C8, the combined resident MoE b
 largest tail-independent cost. Measure that branch after changing tail residency, because its
 helper wait is partly hidden in the current placement. No implementation changes in S11j.
 
+**S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
+one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second
+launch reduces the partials and evaluates the same coefficient epilogue. Wider calls retain
+cluster reduction. The FP32 per-thread dot, warp, and slice accumulation order is preserved, and
+the caller supplies at most 9,600 bytes from the forward's existing phase arena.
+
+On the RTX 5090 (CUDA 13.1), the public Op's 64-weight CUDA Graph chain took **8.94 → 7.36 µs** at
+T = 1, **8.82/8.86 → 5.76/5.81** at T = 2/3, **8.83 → 6.06** at T = 4,
+**8.43 → 7.44** at T = 8 and **12.38 → 8.74** at T = 12. The T = 13/96/4,096 controls changed
+less than 0.2%. These are means of two run medians per variant in ABBA order. The independent
+FP64 mHC suite passed; memcheck and racecheck were clean. DSpark's B1 greedy checks and B2
+p-less acceptance smoke passed with the companion artifact.
+
+P5 with the base GSQ-RCO Coder artifact, 1,100-token base prompts, p-less 1.5, and 128 speed rounds
+per width. All invariants and placement byte counts matched, including graph/eager exactness.
+Aggregate decode tok/s, means of the isolated ABBA runs:
+
+| Placement | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Primary only | 39.19 → 39.60 | 60.92 → 61.96 | 75.29 → 74.96 | 81.36 → 80.95 |
+| One R9700 | 107.67 → 109.02 | 272.44 → 276.08 | 393.22 → 394.14 | 465.66 → 470.34 |
+
+Serving used the K14 static one-helper placement at p-less 1.5, no speculation, with a 128-token
+warmup and 300 timed tokens per request. Decode sums the server's rates over the full-width
+batch; client throughput also includes prefill. Both use means of the isolated ABBA runs.
+
+| Panel | Concurrency | Decode tok/s | Client tok/s |
+|---|---:|---:|---:|
+| Code | 1 | 93.85 → 94.95 | 85.75 → 86.65 |
+| Code | 8 | 326.0 → 327.2 | 245.70 → 246.05 |
+| Prose | 1 | 39.40 → 39.30 | 39.05 → 39.00 |
+| Prose | 8 | 130.0 → 130.8 | 126.70 → 127.55 |
+
+The cleared gain is about **1.2% for served code C1**. Primary-only P5 at B8/B12 and the other
+served cells show no clear change at the resolution of these repeats. Op, P5 and serving timing
+held both GPU locks and the build lock.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
