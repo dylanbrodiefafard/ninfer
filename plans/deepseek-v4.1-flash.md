@@ -2120,6 +2120,57 @@ experiments are recorded in §8.3; M2 ran correctness only.
 The regression jobs took about 44 minutes of GPU time, excluding lock waits. No helper
 mailbox deadlines occurred in M2; this does not close the intermittent S11a issue.
 
+#### M3 final served qualification (2026-12-01)
+
+RTX 5090 and one R9700 at `0000:13:00.0`, CUDA 13.1 in `ninfer-builder-dual-gpu`.
+`vm.compaction_proactiveness=0` on the host. Both GPU locks and the build lock were held
+throughout the comparison, including startup and shutdown. Flash-Next prose ran first, then
+DeepSeek code and prose on the same server, then Flash-Next code on a fresh server. This
+reverses model order by panel while preserving DeepSeek's code-to-prose transition.
+
+- **DeepSeek:** M2 binary `/build/deepseek-v41/apps/ninfer-serve` (unchanged by the S11b docs
+  merge), base GSQ-RCO Coder, `--spec none`, `--expert-residency adaptive`, external IQ4_NL
+  Engram with its default 4 GiB RAM tier, 12 lanes, 8,192 context, auto KV (98,304 tokens).
+- **Flash-Next:** `/build/serve-maxlen/apps/ninfer-serve` and the production arguments in
+  `out/sol/serve/start-flash-next-serve.sh`, including adaptive residency and DFlash2. Both
+  models used owned port 18743; Flash-Next's two telemetry files were disabled for this run.
+
+One non-streaming OpenAI chat wave per cell from `out/tmp-s7c/gap/client.py`, thinking on,
+p-less at temperature 1.5, seed 42 plus row. Each request had a 512-token cap, except C1 prose
+at 768. Cells are **aggregate tok/s / per-request decode tok/s / max TTFT (s)**. Aggregate
+counts actual completion tokens over client wall time, including queueing and prefill. Decode
+is total reported decode tokens divided by summed per-request decode time, as in S11a, not
+the compact-round rate in S11b. Every request returned HTTP 200; Flash-Next C8 prose was the
+only wave below its total output cap (3,946 of 4,096 tokens).
+
+| Panel | C | DeepSeek | Flash-Next production |
+|---|---:|---:|---:|
+| Code | 1 | 90.6 / 96.5 / 0.348 | 266.8 / 296.5 / 0.187 |
+| Code | 4 | 230.4 / 67.2 / 1.274 | 565.1 / 193.9 / 0.566 |
+| Code | 8 | 331.1 / 52.2 / 2.559 | 766.7 / 118.3 / 0.742 |
+| Code | 12 | 396.4 / 43.8 / 3.821 | 928.5 / 94.3 / 0.800 |
+| Prose | 1 | 53.6 / 53.9 / 0.084 | 196.9 / 200.3 / 0.053 |
+| Prose | 4 | 139.1 / 35.5 / 0.301 | 575.4 / 163.7 / 0.148 |
+| Prose | 8 | 244.6 / 31.6 / 0.577 | 743.6 / 109.4 / 0.205 |
+| Prose | 12 | 310.8 / 27.1 / 0.896 | 948.9 / 92.4 / 0.260 |
+
+**C1 prose discrepancy.** S11b used the same prompts, but reported 45.4 aggregate / 46.0
+decode tok/s from fresh, 300-token runs with seed 1000. S11a used seed 42 and reported the
+settled median of repeated 768-token waves after code (92.6 aggregate / 93.4 decode); its
+first such wave was only 49.3 / 49.6. M3's first wave with S11a's seed and cap still measured
+53.6 / 53.9. After the prose panel and two more 768-token warm-up waves on the same prompt,
+the same resident server delivered **96.9 / 97.9 / 0.083**, with no prompt tokens reused.
+Pinned-tail lookups peaked at 3,397 per 64 rounds on the first wave and fell to mostly low
+hundreds on the repeat. The cold-versus-settled expert placement explains the gap; increasing
+the output cap alone did not reproduce the settled rate, and the two records did not use
+different prose panels. The repeat is prompt-specific, not a general prose speed guarantee.
+
+The locked run took 4 min 16 s excluding waits, including idle checks, startup and shutdown.
+No mailbox deadlines occurred or required retries. The intermittent helper failure remains
+open; this single-wave matrix is not a reliability qualification. Flash-Next led every cell;
+DeepSeek delivered 34–43% of its aggregate code rate and 24–33% of its aggregate prose rate.
+DSpark remains off for this one-helper configuration.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
