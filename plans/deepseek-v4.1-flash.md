@@ -1870,6 +1870,34 @@ The regressions used about 44 minutes of locked GPU jobs, excluding waits. They 
 checks, not new speed measurements, and do not close the intermittent helper mailbox deadline
 issue observed during S11a.
 
+#### M2 integration qualification (2026-12-01)
+
+S11k merged without conflicts: the compact mHC coefficient retile (`2bffe868c`) and fused
+compact grouped Q5_K output quantization (`9d33f43e3`) run on the M1 integration, with S11a
+adaptive residency and S10a topology unchanged. The S11k speed measurements and rejected
+experiments are recorded in §8.3; M2 ran correctness only.
+
+- **Build and Ops.** All Release targets, including benchmarks, built with `-Werror` (CUDA
+  13.1, RTX 5090 `sm_120a`, HIP-enabled for one gfx1201 R9700). The 23 host checks,
+  clang-tidy against the M1 base `43af36ed4` (32 translation units, zero diagnostics), and
+  pre-commit passed. The fast CUDA/HIP CTest selection had 215 passes and one skip (27B
+  DFlash load-plan artifact unavailable). The mHC, grouped linear, S8/A8 linear and linear
+  pair, and I8G32 quantization tests passed memcheck and racecheck.
+- **DeepSeek P3.** Both static and adaptive helper decode passed all eight 1,024-token
+  panels. Mean KL, p99 KL and top-1 agreement against the exact oracle were
+  0.02261 / 0.43568 / 0.96472 in both modes, against the matched FP8 envelope of
+  0.03426 / 0.54627 / 0.95227. Adaptive residency completed 37 primary↔RAM exchanges.
+- **DeepSeek P5.** Adaptive runs on twelve coding panels, with and without the helper and
+  `--speed-rounds 0`, had bit-identical graph/eager logits at matched residency, batched
+  and verify logits within the route floor, and zero sampling mismatches. Both verified
+  all 7,680 settled records after completing 12 and 313 primary↔RAM exchanges, respectively.
+- **Engine.** The real suite with the DSpark companion passed primary-only static, helper
+  static and helper adaptive, including cancellation, admission, constrained output and
+  greedy and p-less DSpark. The adaptive helper run completed live helper↔RAM exchanges.
+
+The regression jobs took about 44 minutes of GPU time, excluding lock waits. No helper
+mailbox deadlines occurred in M2; this does not close the intermittent S11a issue.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
