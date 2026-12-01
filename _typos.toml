@@ -47,3 +47,8 @@ thi = "thi"
 clos = "clos"
 inser = "inser"
 functio = "functio"
+
+[default.extend-identifiers]
+# ROCr environment variable names.
+HSA_USERPTR_FOR_PAGED_MEM = "HSA_USERPTR_FOR_PAGED_MEM"
+HSA_USE_SVM = "HSA_USE_SVM"

@@ -1538,17 +1538,71 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   under batching), drew EOS at token 7 in a multi-token verification round; helper-off the same
   requests match their solo runs and draw no EOS. With the fix the DSpark Engine test passes
   helper on and off, and `test_output_session` covers the round.
-- Served stalls: on a host under memory pressure (12 GB swap in use, a CPU job holding about
-  28 GB resident at about 740% CPU) served decode with the helper stalled at random layers and
-  could fail a round with a 5090-side layer deadline (`expert mailbox failure code=2`). The
-  kernel log showed `amdgpu_amdkfd_restore_userptr_worker` and `svm_range_restore_work` at the
-  stall times, and the helper record upload took 199 s instead of 11 s: KFD evicts and restores
-  the userptr registration of the mailbox under reclaim while the 5090 keeps waiting. On a
-  quiet host no run stalls, the kernel log stays empty, and no round fails:
-  served smoke (chat, tool, JSON with `maxLength` 120, streaming, Anthropic), the tables below,
-  and a 20-minute C8 soak (helper + adaptive DSpark, 28 waves, 94,920 tokens, 80.9–85.6 tok/s,
-  0 invalid). No structural mailbox change is made; a deadline of 5 s cannot ride out a KFD
-  restore under reclaim, so the helper route requires host-memory headroom.
+- An early 20-minute C8 helper soak on a quiet host (adaptive DSpark, 28 waves, 94,920
+  tokens) completed without a failed round. Under host memory pressure, other helper runs
+  stalled at varying layers and could hit the 5090's 5 s response deadline. The early soak did
+  not observe KFD events and does not qualify a host setting or mailbox change.
+- **S11m mailbox diagnosis** (2026-12-01, RTX 5090 + R9700, Linux 7.0.0-43, AMD DKMS 7.1.3,
+  HIP 7.15.26333): an observed static, non-speculative run with 16 GiB Engram RAM and
+  `HSA_USERPTR_FOR_PAGED_MEM=0` failed at layer 24. The same process's R9700 SVM eviction
+  was followed by restore retries and no successful restore for 7.498 s; the first success
+  was 41 ms before the logged `expert mailbox failure code=2 ... side=1`. Direct compaction
+  and direct reclaim were active even with about 73 GiB `MemAvailable`. An earlier run also
+  saw substantial eviction time alongside background compaction in C8 windows without a
+  measured increase in direct compaction or reclaim. The kernel counters are host-wide;
+  neither they nor the SVM event identify the invalidating caller or virtual address.
+  Static placement did not HIP-register the expert tail, and the startup upload registration
+  was already released. The mailbox was the only remaining project-owned HIP registration.
+  A ROCr debug run also showed distinct SVM ranges for queue context-save storage; these
+  cannot be excluded. A USERPTR restore warning in an earlier run does not identify its
+  allocation or explain the observed SVM episode.
+- **Why a CUDA pin does not prevent the pause.** On a discrete GPU with SVM support, ROCr's
+  host lock registers a pointer it does not own through KFD `SVM SET_ATTR`, then grants the
+  GPU access. The installed ROCr has that path in `hsakmt_fmm_register_memory`; it does not
+  inherit the CUDA driver's pin as a KFD mapping. The KFD driver tracks the virtual range
+  with an MMU interval notifier. Linux migration can invalidate PTEs before it discovers
+  that a pinned physical page cannot migrate. For an overlapping mapped range,
+  `svm_range_cpu_invalidate_pagetables` calls `svm_range_evict`, which quiesces the process's
+  queues without XNACK, then validates and restores them asynchronously. A protection
+  change on just the registered CUDA mailbox test page reproduced that SVM eviction;
+  changing a separate unregistered page did not. This proves mailbox susceptibility,
+  not the address or stack of the live stall.
+- **Operator mitigation, not a product fix.** On the same static DeepSeek binary/configuration,
+  eight C1/C8 code/prose waves (36 requests, 9,504 tokens) accumulated 16,387 ms of service
+  eviction with `vm.compaction_proactiveness=20`, versus 27 ms at `0`, with no deadlines in
+  either replay. Background compaction scans fell to zero in the short `0` service window;
+  `0` disables proactive compaction, not all compaction or reclaim. Both observed integration
+  soaks (`deepseek-v4.1-flash`, RTX 5090 + R9700, `0` throughout, no speculation, p-less 1.5,
+  16 GiB Engram RAM, C8 waves alternating code and prose) passed without a failed round:
+
+  | Residency | Request time | Completions / tokens | R9700 evicted ms, startup + service | R9700 evicted ms after readiness | Longest isolated service eviction |
+  |---|---:|---:|---:|---:|---:|
+  | Static | 20m 28s | 416 / 212,992 | 11,173 | 7,711 | 2.530 s |
+  | Adaptive | 20m 00s | 712 / 364,544 | 11,144 | 1,889 | 1.353 s |
+
+  These are reliability runs, not a residency speed comparison. On this dedicated host,
+  persist `vm.compaction_proactiveness = 0` in `/etc/sysctl.d/90-ninfer.conf` and monitor
+  long KFD evictions and helper failures. The soaks show the mitigation can keep the tested
+  service below the deadline, not that KFD pauses or failures are eliminated. The deadline
+  and poison-on-failure behavior are unchanged.
+- **Transport options.** The ROCr debug log matched the CUDA probe address to the SVM
+  registration. Setting `HSA_USE_SVM=0` instead selected USERPTR: changing protection on that
+  same mapping still evicted the queues and took about 82 ms to restore. In a short observed
+  replay at `vm.compaction_proactiveness=0`, the flag still produced two USERPTR evictions
+  during startup but none in service. It changes the mapping path, not the exposure to
+  invalidation. KFD on this gfx1201 does not allow XNACK retry mode.
+  SVM preferred-location and access advice configure the GPU map, not Linux CPU migration;
+  always-mapped ranges still take the queue-eviction path. Reversing ownership to ordinary
+  HIP pinned memory changed the protection test from SVM to USERPTR eviction. HIP GTT
+  backing avoided that test's eviction but CUDA rejected registration, and the 5090 does
+  not expose the pinned-host DMA-BUF export needed to try the reverse direction. The host
+  has no reserved hugetlb pages; an unprivileged 2 MiB allocation failed with `ENOMEM`.
+  A privately mapped, CUDA-registered anonymous mailbox is a narrower compaction candidate
+  because Linux skips pinned anonymous folios in its compaction scan, but it would still
+  have a KFD notifier. Do not replace the backing until the invalidated virtual address
+  and migration caller identify the target. A host relay could avoid a shared registration
+  but would change the per-layer transport and would not itself remove ROCr's other queue
+  mappings. No product fix is qualified.
 - Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
   everywhere:
 
