@@ -1907,6 +1907,28 @@ codec are unchanged. The reviewed candidate built with `-Werror` and passed the 
 device ASan is unavailable on this gfx1201 setup. GPU jobs used 17 min 25 s of wall time,
 excluding lock waits.
 
+**S11h result (RTX 5090, CUDA 13.1, `sm_120a`): neither K3 nor K8 ships.**
+
+- **K3, shared weight replay over 96-column routed jobs.** The independent IQ oracle passed
+  197/197 cases. At T = 4,096, fixed-route Op ABBA medians for IQ1_M, IQ2_XXS and IQ2_XS were
+  9.10 → 11.28 ms, 6.77 → 9.31 ms and 9.70 → 11.60 ms, respectively. T = 2,048 also regressed
+  for all three codecs. The candidate took 3.28–5.42× its padded issue floor (including masked
+  half-K steps where required); fewer jobs and padded MMA tiles did not translate to lower Op
+  latency. Rejected at the Op gate.
+- **K8, 64-row × 64-token staged tile with four row warps and no K split.** At T = 4,096, dense Op
+  graph-chain-16 ABBA latency fell 7.0% for W8 q_a and 9.2%, 7.5%, and 8.4% for Q5_K grouped
+  output_a, output_b, and shared gate/up respectively (7.7–16.4% reductions across these four at
+  T = 2,048). The other three tested Q5_K shapes regressed by 7.5–11.0% at T = 4,096 and were
+  excluded. The winners were still 4.3–4.5× the calibrated issue floor. The shortlisted Linear,
+  LinearPair, and GroupedLinear FP64 suites and the registered pair's memcheck and racecheck
+  passed. P5 long-prefill logits against exact base, over 128 sampled positions in two 4,096-token
+  panels with matched placement, had mean KL 0.00364 and top-1 agreement 1.00. Primary-only Program
+  prefill ABBA (both GPU locks and the build lock, final head only, median after per-panel warmup)
+  gave 1,780.0 → 1,778.5 and 1,753.2 → 1,748.3 tok/s for the two panels. The gains reversed sign
+  between candidate runs; there was no reproducible Program win. Rejected at the Program speed
+  gate; the short-chunk/decode references, decode speed controls, and serving were not run on the
+  rejected candidate. The base dispatch is retained for both items.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
