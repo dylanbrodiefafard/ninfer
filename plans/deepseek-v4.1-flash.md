@@ -1784,6 +1784,28 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
 
+**S11h result (RTX 5090, CUDA 13.1, `sm_120a`): neither K3 nor K8 ships.**
+
+- **K3, shared weight replay over 96-column routed jobs.** The independent IQ oracle passed
+  197/197 cases. At T = 4,096, fixed-route Op ABBA medians for IQ1_M, IQ2_XXS and IQ2_XS were
+  9.10 → 11.28 ms, 6.77 → 9.31 ms and 9.70 → 11.60 ms, respectively. T = 2,048 also regressed
+  for all three codecs. The candidate took 3.28–5.42× its padded issue floor (including masked
+  half-K steps where required); fewer jobs and padded MMA tiles did not translate to lower Op
+  latency. Rejected at the Op gate.
+- **K8, 64-row × 64-token staged tile with four row warps and no K split.** At T = 4,096, dense Op
+  graph-chain-16 ABBA latency fell 7.0% for W8 q_a and 9.2%, 7.5%, and 8.4% for Q5_K grouped
+  output_a, output_b, and shared gate/up respectively (7.7–16.4% reductions across these four at
+  T = 2,048). The other three tested Q5_K shapes regressed by 7.5–11.0% at T = 4,096 and were
+  excluded. The winners were still 4.3–4.5× the calibrated issue floor. The shortlisted Linear,
+  LinearPair, and GroupedLinear FP64 suites and the registered pair's memcheck and racecheck
+  passed. P5 long-prefill logits against exact base, over 128 sampled positions in two 4,096-token
+  panels with matched placement, had mean KL 0.00364 and top-1 agreement 1.00. Primary-only Program
+  prefill ABBA (both GPU locks and the build lock, final head only, median after per-panel warmup)
+  gave 1,780.0 → 1,778.5 and 1,753.2 → 1,748.3 tok/s for the two panels. The gains reversed sign
+  between candidate runs; there was no reproducible Program win. Rejected at the Program speed
+  gate; the short-chunk/decode references, decode speed controls, and serving were not run on the
+  rejected candidate. The base dispatch is retained for both items.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
