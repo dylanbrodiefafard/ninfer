@@ -1930,6 +1930,34 @@ The cleared gain is about **1.2% for served code C1**. Primary-only P5 at B8/B12
 served cells show no clear change at the resolution of these repeats. Op, P5 and serving timing
 held both GPU locks and the build lock.
 
+**S11k, K14 rank 4 — independent sparse-MQA tiles (not landed).** For selected attention at
+T = 1–12, independent compute CTAs skipped fully empty tiles, then a separate launch merged
+FP32 softmax state. The FP64 oracle passed, including selection holes and the T = 12/13 dispatch
+edge; memcheck, racecheck and synccheck were clean. In isolated ABBA on the RTX 5090 (CUDA 13.1),
+warm CUDA Graph Op latency at 1,024 tokens (ratio 2, I8G32) was **11.80 → 13.91 µs** at B1,
+**18.05 → 15.86** at B4, **24.12 → 20.89** at B8 and **31.13 → 33.09** at B12. Window-only
+and T = 16 warm controls stayed within 0.3%. The B1 penalty held at all tested contexts (64
+through 32,768), and both warm and cold B12 latency regressed past short contexts. The B8 gain
+at 1,024 tokens removes only about 0.13 ms per round even if every layer benefits, against the
+24.76 ms K14 code graph span. The broad route was dropped at the Op gate; no Program or serving
+win is claimed.
+
+**S11k, K14 rank 5 — one-helper layer timing.** ROCm core-10.0 kernel traces on the R9700
+(`0000:13:00.0`) used unchanged p-less 1.5 code serving with no speculation, the GSQ-RCO Coder
+artifact, and the static one-helper placement. Two captures per width contain 289 complete
+full-width C1 rounds and 286 C8 rounds each. The sums of the helper's group, gate|up and down
+kernel durations are **1.86 / 7.74 ms per round** (C1 / C8); the gate|up alone is 1.14 / 4.73 ms.
+The helper's IQ span from group start through down completion, including the gaps between
+these launches but not request import, is 2.44 / 8.40 ms. Import includes waiting for the next
+CUDA publication; it is not exposed wait or a pure copy cost.
+
+At C8, the largest late-layer IQ spans are 330 µs (layer 38), 294 µs (39), 255 µs (35) and
+242 µs (37). Layers 32–39 account for 1.90 ms of the R9700 IQ span and had roughly 0.65 ms of
+exposed acquire in the separate K14 CUDA trace (one-third of its total). This does not align
+the two device clocks or subtract one trace from the other. Shortening the grouping kernel
+alone has at most 0.10 ms per round to save before overlap; the per-layer owner split and
+wide IQ gate|up work are more promising than trimming waits after the graph.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
