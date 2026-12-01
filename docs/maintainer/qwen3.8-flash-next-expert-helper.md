@@ -555,6 +555,16 @@ CUDA results must not be licensed/published or cached after any helper error, ev
 nodes execute to allow a bounded drain. Poison the Engine and fail outstanding requests with a
 typed contextual error; do not reuse potentially advanced canonical state or retry on CUDA.
 
+A KFD queue eviction can interrupt this wait without a helper protocol fault. In the
+2026-12-01 RTX 5090 + R9700 replay with production Flash-Next settings and
+`vm.compaction_proactiveness=20`, KFD recorded 523 ms of service eviction alongside
+background compaction, with no reclaim scans in the observed service window. The longest
+observed isolated eviction/restore pair was about 62 ms; all 36 requests completed. Unlike
+the DeepSeek failures, no interruption exceeded the shared 5 s deadline in this replay.
+Flash-Next is not immune to the same queue pauses. See the
+[DeepSeek helper diagnosis](../../plans/deepseek-v4.1-flash.md#82-stages-after-m0)
+for the limits of the comparison and the host mitigation.
+
 Normal teardown: stop submissions, complete/cancel the active round, join both graphs and fill
 stream, destroy graph executables, unregister HIP, then free CUDA-owned pinned memory and
 helper VRAM. Check asynchronous runtime errors as well as launch results. If a driver/runtime
