@@ -1838,6 +1838,38 @@ HIP-enabled build; GSQ-RCO Coder base and DSpark companion, 4 GiB Engram RAM):
   matched cells for either residency mode (K11). The completed matrix qualifies the opt-in
   feature for this workload; single-wave gains do not establish sustained helper service.
 
+#### M1 integration qualification (2026-12-01)
+
+Merged S11a's opt-in adaptive residency and shared mover, and cherry-picked the S11d CUDA IQ
+lookup-grid alignment fix and exact lane-codec test. Static remains the default. S10a still
+validates two-address topology and refuses two-helper execution before allocating device state.
+The rejected S11d/e/g/h kernel candidates are not in the resulting tree; §8.3 records their results.
+
+- **Build and unit tests.** The full Release `-Werror` build passed in `/build/deepseek-v41`
+  (CUDA 13.1, RTX 5090 `sm_120a`; HIP-enabled for one gfx1201 R9700). Changed clang-tidy against
+  `d62f5fa7d` reported zero diagnostics, and pre-commit passed. The fast CTest selection had
+  215 passes and one prerequisite skip (27B DFlash load-plan artifact unavailable). CUDA memcheck
+  and racecheck were clean on the IQ route-partition/count and exact lane-codec tests.
+- **DeepSeek P3.** Teacher-forced helper decode passed all eight 1,024-token panels in both
+  static and adaptive mode. Against the exact oracle, both measured mean KL 0.02261, p99 KL
+  0.43568 and top-1 agreement 0.96472. The matched FP8 reference envelope measured
+  0.03426 / 0.54627 / 0.95227. The adaptive run completed 37 primary↔RAM exchanges.
+- **DeepSeek P5.** On the twelve coding panels, adaptive runs with and without the helper had
+  bit-identical graph/eager logits from the same residency, batched and verify logits within
+  the route floor, zero sampling mismatches, and all 7,680 settled records verified. The
+  scripted helper case completed seven primary↔RAM exchanges with exact logits, then seven
+  helper↔RAM exchanges with mean KL 0.00074 and full top-1 agreement on 32 positions. The
+  reverse exchanges restored exact logits and passed every record check.
+- **Engine.** DeepSeek passed with the DSpark companion: primary-only static, helper static
+  and helper adaptive, including cancellation, admission, constrained output and speculation.
+  The adaptive Engine completed live helper↔RAM exchanges. Flash-Next passed the full
+  helper/adaptive Engine suite and its scripted movement, policy and schedule cases; these
+  exercised copies between all three locations, verification and in-flight KV reclaim.
+
+The regressions used about 44 minutes of locked GPU jobs, excluding waits. They are correctness
+checks, not new speed measurements, and do not close the intermittent helper mailbox deadline
+issue observed during S11a.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
