@@ -96,15 +96,17 @@ Dspark::Work Dspark::layout(Allocator& a, std::int32_t lanes, DsparkBuffers& buf
     w.head_logits         = a.alloc(DType::FP32, {kVocab, kDsparkBlock, lanes});
     // The split choice depends on the column count, so the bound is the largest over every
     // draft of 1..lanes rows.
-    std::size_t attention_bytes = 256;
-    std::size_t sample_bytes    = 256;
+    std::size_t layer_bytes  = 256;
+    std::size_t sample_bytes = 256;
     for (std::int32_t rows = 1; rows <= lanes; ++rows) {
-        attention_bytes = std::max(
-            attention_bytes, ops::sparse_mqa_block_attention_workspace_bytes(kDsparkBlock * rows));
+        const std::int32_t columns = kDsparkBlock * rows;
+        layer_bytes =
+            std::max({layer_bytes, ops::sparse_mqa_block_attention_workspace_bytes(columns),
+                      ops::mhc_coefficients_workspace_capacity_bytes(columns, columns)});
         sample_bytes = std::max(sample_bytes, ops::dspark_draft_sample_workspace_bytes(rows));
     }
-    w.attention_workspace = a.alloc_bytes(attention_bytes);
-    w.expert_workspace    = a.alloc_bytes(
+    w.layer_workspace  = a.alloc_bytes(layer_bytes);
+    w.expert_workspace = a.alloc_bytes(
         ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Dspark, t));
     w.sample_workspace = a.alloc_bytes(sample_bytes);
     w.features_i8 = ops::allocate_i8g32_activation(a, kDsparkFeatureWidth, kDsparkProjectColumns);
@@ -216,7 +218,7 @@ void Dspark::draft(std::int32_t rows, std::int32_t hops, const ops::SamplingConf
         const DsparkStageWeights& st = weights_.stages.at(static_cast<std::size_t>(s));
         ops::SwaRing& ring           = rings_.at(static_cast<std::size_t>(s));
         ops::mhc_coefficients(x, st.hc_attention.fn, st.hc_attention.scale, st.hc_attention.base,
-                              a_pre, a_post, a_comb, stream);
+                              a_pre, a_post, a_comb, w.layer_workspace, stream);
 
         // Attention over the stage's ring and the five block rows.
         Tensor q_a = columns(w.q_a, 1, t);
@@ -229,7 +231,7 @@ void Dspark::draft(std::int32_t rows, std::int32_t hops, const ops::SamplingConf
         ops::linear(query_rank_i8, st.q_b, query_flat, stream);
         ops::swa_kv_append(kv, st.kv_norm, positions, lanes, kRope, ring, stream);
         ops::I8G32Activation attention_output = columns(w.attention_output_i8, t);
-        DeviceArena attention_workspace(w.attention_workspace);
+        DeviceArena attention_workspace(w.layer_workspace);
         ops::sparse_mqa_block_attention(query, positions, window_ends, lanes, ring, st.sinks, kRope,
                                         attention_output, attention_workspace, stream);
         Tensor latent                  = columns(w.latent, 1, t);
@@ -241,7 +243,7 @@ void Dspark::draft(std::int32_t rows, std::int32_t hops, const ops::SamplingConf
         const ops::MhcRead ffn_read{a_pre, st.ffn_norm, &ffn_input, &ffn_input_i8};
         ops::mhc_write(attention, x, a_post, a_comb, x, &ffn_read, stream);
         ops::mhc_coefficients(x, st.hc_ffn.fn, st.hc_ffn.scale, st.hc_ffn.base, f_pre, f_post,
-                              f_comb, stream);
+                              f_comb, w.layer_workspace, stream);
 
         // Router over the 64 kept experts (top 3), shared expert and routed experts.
         Tensor logits  = columns(w.router_logits, 1, t);

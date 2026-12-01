@@ -33,6 +33,11 @@ int main(int argc, char** argv) {
     int failures = 0;
     try {
         const bool sanitizer = ninfer::test::sanitizer_scope(argc, argv);
+        constexpr std::array<std::int32_t, 7> kQuantizedWidths{1, 2, 3, 4, 8, 9, 17};
+        constexpr std::array<std::int32_t, 3> kQuantizedSanitizerWidths{1, 8, 9};
+        failures += ninfer::test::s8_a8::run_quantized_grouped(
+            kAttnOutputA, sanitizer ? std::span<const std::int32_t>(kQuantizedSanitizerWidths)
+                                    : std::span<const std::int32_t>(kQuantizedWidths));
         for (const ProblemCase& problem : {kAttnOutputA, kDsparkOutputA}) {
             if (sanitizer) {
                 failures += ninfer::test::s8_a8::run_problem(problem, kSanitizerTokens, {}, false);

@@ -1,6 +1,7 @@
 #include "ops/linear/s8_a8_test_common.h"
 
 #include "core/arena.h"
+#include "core/cuda_event.h"
 #include "ninfer/ops/grouped_linear.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/linear.h"
@@ -11,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -334,6 +336,115 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     }
     cuda_check(cudaStreamDestroy(stream), "stream destroy");
     return failures;
+}
+
+int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> tokens) {
+    constexpr int kOutputGroupRows = 32;
+    constexpr int kFirst           = 1;
+    const std::int32_t capacity    = *std::max_element(tokens.begin(), tokens.end()) + 3;
+    const std::int32_t input_rows  = p.groups * p.k;
+    HostWeight host                = make_weight(p);
+    // An entire output group is zero, including its Q5_K affine terms.
+    std::fill_n(host.payload.begin(), kOutputGroupRows * (host.payload.size() / p.n), 0);
+    DeviceBuffer storage(host.payload.size());
+    storage.copy_from_host(host.payload.data(), host.payload.size());
+    const Weight weight                = device_weight(p, host, storage.p);
+    const i8g32::HostActivation x_host = make_activation(input_rows, capacity, p.seed + 1);
+    DeviceActivation input{DeviceBuffer(x_host.codes.size()),
+                           DeviceBuffer(x_host.params.size() * sizeof(float))};
+    input.codes.copy_from_host(x_host.codes.data(), x_host.codes.size());
+    input.params.copy_from_host(x_host.params.data(), x_host.params.size() * sizeof(float));
+    const std::size_t codes_count     = static_cast<std::size_t>(p.n) * capacity;
+    const std::size_t params_count    = 2 * codes_count / kOutputGroupRows;
+    const std::size_t workspace_bytes = ops::grouped_linear_i8g32_workspace_bytes(capacity);
+    GuardedDeviceBuffer scratch(workspace_bytes);
+    const DeviceSpan workspace{scratch.data(), workspace_bytes};
+    const CudaStream stream;
+    int failures = 0;
+    for (const std::int32_t t : tokens) {
+        const auto x = input.columns(input_rows, capacity, kFirst, t);
+        GuardedDeviceBuffer latent(static_cast<std::size_t>(p.n) * t * sizeof(float));
+        Tensor raw(latent.data(), DType::FP32, {p.n, t});
+        ops::grouped_linear(x, weight, p.groups, raw, stream.get());
+        std::vector<std::int8_t> codes(codes_count), control_codes(codes_count);
+        std::vector<float> params(params_count), control_params(params_count);
+        const auto read_activation = [&](bool fused, auto& c, auto& s) {
+            GuardedDeviceBuffer code_buffer(codes_count);
+            GuardedDeviceBuffer param_buffer(params_count * sizeof(float));
+            code_buffer.fill(0x59);
+            param_buffer.fill(0x59);
+            const std::int32_t out_groups = p.n / kOutputGroupRows;
+            const ops::I8G32Activation all{
+                Tensor(code_buffer.data(), DType::I8, {kOutputGroupRows, capacity, out_groups}),
+                Tensor(param_buffer.data(), DType::FP32, {2, capacity, out_groups})};
+            auto out = ops::i8g32_activation_columns(all, kFirst, t);
+            if (fused) {
+                ops::grouped_linear(x, weight, p.groups, out, workspace, stream.get());
+            } else {
+                ops::i8g32_quantize(raw, out, stream.get());
+            }
+            cuda_check(cudaStreamSynchronize(stream.get()), "quantized grouped projection");
+            code_buffer.copy_to_host(c.data(), codes_count);
+            param_buffer.copy_to_host(s.data(), params_count * sizeof(float));
+            failures += code_buffer.verify_guards("grouped_linear I8G32 codes");
+            failures += param_buffer.verify_guards("grouped_linear I8G32 params");
+        };
+        read_activation(true, codes, params);
+        read_activation(false, control_codes, control_params);
+        // Supplement the mathematical oracle with profile parity and padding/offset checks.
+        failures += verify_exact("grouped_linear I8G32 codes", codes, control_codes);
+        if (std::memcmp(params.data(), control_params.data(), params_count * sizeof(float)) != 0) {
+            std::cerr << "FAIL grouped_linear I8G32 parameter bytes T=" << t << '\n';
+            ++failures;
+        }
+
+        const std::int32_t group_rows        = p.n / p.groups;
+        const std::int32_t groups_per_matrix = group_rows / kOutputGroupRows;
+        const double coefficient             = (2.0 * p.k / 32.0 + 16.0) * kFp32UnitRoundoff;
+        for (const std::int32_t group :
+             {0, groups_per_matrix - 1, groups_per_matrix, p.n / kOutputGroupRows - 1}) {
+            const std::int32_t slice = (group / groups_per_matrix) * p.k;
+            std::array<OracleRow, kOutputGroupRows> weights;
+            for (int i = 0; i < kOutputGroupRows; ++i) {
+                weights[i] = decode_row(p, host, group * kOutputGroupRows + i);
+            }
+            for (std::int32_t c = 0; c < t; ++c) {
+                const auto slot         = static_cast<std::size_t>(group) * capacity + kFirst + c;
+                const float scale       = params[2 * slot];
+                double amax             = 0.0;
+                double projection_error = 0.0;
+                int code_sum            = 0;
+                bool ok                 = std::isfinite(scale) && scale >= 0.0F;
+                for (int i = 0; i < kOutputGroupRows; ++i) {
+                    double ref       = 0.0;
+                    double magnitude = 0.0;
+                    for (std::int32_t k = 0; k < p.k; ++k) {
+                        const double a = x_host.value(slice + k, kFirst + c);
+                        ref += weights[i].weight[k] * a;
+                        magnitude += weights[i].magnitude[k] * std::fabs(a);
+                    }
+                    // NOLINTNEXTLINE(bugprone-signed-char-misuse): I8G32 codes are signed values.
+                    const int code     = static_cast<int>(codes[kOutputGroupRows * slot + i]);
+                    const double bound = coefficient * magnitude;
+                    amax               = std::max(amax, std::fabs(ref));
+                    projection_error   = std::max(projection_error, bound);
+                    // Half a code step plus FP32 division rounding, on top of the dot bound.
+                    ok &= code >= -127 && std::fabs(code * static_cast<double>(scale) - ref) <=
+                                              bound + 0.501 * scale;
+                    code_sum += code;
+                }
+                ok &= std::fabs(static_cast<double>(scale) * 127.0 - amax) <=
+                      projection_error + (amax + projection_error) * kFp32UnitRoundoff;
+                ok &= params[2 * slot + 1] == scale * static_cast<float>(code_sum);
+                if (!ok) {
+                    std::cerr << "FAIL grouped_linear I8G32 FP64 oracle T=" << t
+                              << " group=" << group << " column=" << c << '\n';
+                    ++failures;
+                }
+            }
+        }
+    }
+    return failures + scratch.verify_guards("grouped_linear I8G32 workspace");
 }
 
 int run_pair(const ProblemCase& first, const ProblemCase& second,

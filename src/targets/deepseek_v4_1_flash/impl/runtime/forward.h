@@ -81,6 +81,8 @@ struct ForwardBuffers {
     Tensor first_pre;
     Tensor attention_pre, attention_post, attention_comb;
     Tensor ffn_pre, ffn_post, ffn_comb;
+    // Both coefficient calls use this region between phases while no phase scratch is live.
+    DeviceSpan mhc_workspace;
     // The attention input (BF16 and I8G32 [5120, T]), the FFN input, and the head input.
     Tensor attention_input;
     ops::I8G32Activation attention_input_i8;
@@ -107,7 +109,7 @@ struct ForwardBuffers {
     Tensor index_query;                       // FP32 [128, 32, T]
     Tensor index_weights;                     // FP32 [32, T]
     ops::I8G32Activation attention_output_i8; // [32768, T]
-    Tensor output_latent;                     // FP32 [8192, T]
+    DeviceSpan output_latent_workspace;       // FP32 intermediate of wide grouped calls
     ops::I8G32Activation output_latent_i8;
     Tensor attention_output; // FP32 [5120, T]
     Tensor window_staging;   // U8 [528, T]

@@ -48,7 +48,10 @@
 // 64-bit offsets are used (weight rows, token strides).
 
 #include "ops/common/ggml_q5k.cuh"
+#include "ops/common/i8g32_quantize.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/warp.cuh"
+#include "ops/linear/s8/s8_a8_plan.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -157,31 +160,16 @@ __device__ __forceinline__ void s8_a8_store(void* out, std::int64_t index, float
     }
 }
 
-// The decode band reads every weight byte once, so its weight loads stream (evict-first).
-template <class Weights, int NTiles, int MaxKSplit, class Out>
-__global__ void __launch_bounds__(32 * MaxKSplit)
-    s8_a8_linear_kernel(const S8A8LinearArgs first, const S8A8LinearArgs second,
-                        const std::int32_t first_tiles) {
-    extern __shared__ float partial[]; // [k_split][16][8 NTiles] when k_split > 1
-    constexpr int kTileTokens = 8 * NTiles;
-
-    const int tile         = static_cast<int>(blockIdx.x);
-    const bool second_part = tile >= first_tiles;
-    const S8A8LinearArgs a = second_part ? second : first;
-    const int warp         = static_cast<int>(threadIdx.x) >> 5;
-    const int lane         = static_cast<int>(threadIdx.x) & 31;
-    const int g            = lane >> 2;
-    const int t            = lane & 3;
-    const int kw           = warp;
-    const int kb_total     = a.k / kS8A8SuperK;
-    const int kb0          = kw * kb_total / a.k_split;
-    const int kb1          = (kw + 1) * kb_total / a.k_split;
-    const int row0         = (second_part ? tile - first_tiles : tile) * 16;
-    // The first 32-K activation group of this row tile's slice (grouped weights read slice
-    // row0 / group_rows).
+// One warp computes a 16-row MMA tile across [kb0, kb1) super-blocks. Each weight byte
+// is used by one warp across all live tokens, so weight loads stream (evict-first).
+template <class Weights, int NTiles>
+__device__ __forceinline__ void s8_a8_decode_dot(const S8A8LinearArgs& a, int row0, int kb0,
+                                                 int kb1, float (&acc)[NTiles][2][2]) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    // Grouped weights read only this row tile's 32-K activation groups.
     const int group0 = (row0 / a.group_rows) * (a.k / kS8A8SubK);
-
-    float acc[NTiles][2][2] = {};
     typename Weights::Lane cur[2];
     if (kb0 < kb1) {
         cur[0] = Weights::template load<true>(a, row0 + g, kb0, t);
@@ -236,6 +224,30 @@ __global__ void __launch_bounds__(32 * MaxKSplit)
         cur[0] = next[0];
         cur[1] = next[1];
     }
+}
+
+// Each CTA owns 16 output rows, split along K across its warps. A lone warp stores its
+// accumulators directly; multiple warps exchange partials in shared memory, then sum them
+// in ascending split order after the CTA barrier.
+template <class Weights, int NTiles, int MaxKSplit, class Out>
+__global__ void __launch_bounds__(32 * MaxKSplit)
+    s8_a8_linear_kernel(const S8A8LinearArgs first, const S8A8LinearArgs second,
+                        const std::int32_t first_tiles) {
+    extern __shared__ float partial[]; // [k_split][16][8 NTiles] when k_split > 1
+    constexpr int kTileTokens = 8 * NTiles;
+
+    const int tile          = static_cast<int>(blockIdx.x);
+    const bool second_part  = tile >= first_tiles;
+    const S8A8LinearArgs a  = second_part ? second : first;
+    const int lane          = static_cast<int>(threadIdx.x) & 31;
+    const int g             = lane >> 2;
+    const int t             = lane & 3;
+    const int kw            = static_cast<int>(threadIdx.x) >> 5;
+    const int kb_total      = a.k / kS8A8SuperK;
+    const int row0          = (second_part ? tile - first_tiles : tile) * 16;
+    float acc[NTiles][2][2] = {};
+    s8_a8_decode_dot<Weights>(a, row0, kw * kb_total / a.k_split, (kw + 1) * kb_total / a.k_split,
+                              acc);
 
     if (a.k_split == 1) {
 #pragma unroll
@@ -276,6 +288,59 @@ __global__ void __launch_bounds__(32 * MaxKSplit)
             sum += partial[(s * 16 + row) * kTileTokens + token];
         }
         s8_a8_store<Out>(a.out, static_cast<std::int64_t>(token) * a.n + row0 + row, sum);
+    }
+}
+
+// One CTA for 32 consecutive output rows and up to eight columns of the registered grouped
+// Q5_K problem. Four warps compute the same two 16-row MMAs with the same two K slices as the raw
+// projection. Scratch is [split][token][row ^ (4 * token)]; the XOR separates the four pairs of
+// token lanes into different banks at each warp store and still permits a conflict-free full-row
+// load per token. After the only CTA barrier, a warp reduces one token at a time in ascending
+// K-split order, then quantizes the 32 FP32 results directly into its group's activation plane.
+// A CTA cannot straddle a weight group (the group has 1,024 rows); output slices are 32/8-byte
+// aligned, and their common padded token stride counts groups from the slice's column zero.
+inline constexpr int kS8A8GroupedQuantizedWarps = 2 * kQ5kGroupedKSplit;
+
+__global__ void __launch_bounds__(32 * kS8A8GroupedQuantizedWarps)
+    s8_a8_grouped_quantized_kernel(S8A8LinearArgs args, std::int8_t* codes, float2* params,
+                                   std::int64_t capacity) {
+    static_assert(kQ5kFusedColumns == 8 &&
+                  (kQ5kGroupedOutput.n / kQ5kGroupedOutput.groups) % 32 == 0);
+    constexpr int kSliceBlocks = kQ5kGroupedOutput.k / (kS8A8SuperK * kQ5kGroupedKSplit);
+    __shared__ float partial[kQ5kGroupedKSplit][kQ5kFusedColumns][32];
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int row_tile = warp / kQ5kGroupedKSplit;
+    const int split    = warp % kQ5kGroupedKSplit;
+    const int row0     = static_cast<int>(blockIdx.x) * 32 + row_tile * 16;
+    args.k             = kQ5kGroupedOutput.k;
+    args.group_rows    = kQ5kGroupedOutput.n / kQ5kGroupedOutput.groups;
+    float acc[1][2][2] = {};
+    s8_a8_decode_dot<S8A8Q5kWeights>(args, row0, split * kSliceBlocks, (split + 1) * kSliceBlocks,
+                                     acc);
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = row_tile * 16 + (lane >> 2) + 8 * r;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int token                          = 2 * (lane & 3) + j;
+            partial[split][token][row ^ (4 * token)] = acc[0][r][j];
+        }
+    }
+    __syncthreads();
+
+    for (int token = warp; token < args.tokens; token += kS8A8GroupedQuantizedWarps) {
+        float v = 0.0F;
+#pragma unroll
+        for (int s = 0; s < kQ5kGroupedKSplit; ++s) { v += partial[s][token][lane ^ (4 * token)]; }
+        const float scale       = __fdiv_rn(warp_max(fabsf(v)), 127.0F);
+        const int code          = i8g32_code(v, scale);
+        const int sum           = __reduce_add_sync(kFullWarpMask, code);
+        const std::int64_t slot = static_cast<std::int64_t>(blockIdx.x) * capacity + token;
+        codes[slot * 32 + lane] = static_cast<std::int8_t>(code);
+        if (lane == 0) {
+            params[slot] = make_float2(scale, __fmul_rn(scale, static_cast<float>(sum)));
+        }
     }
 }
 

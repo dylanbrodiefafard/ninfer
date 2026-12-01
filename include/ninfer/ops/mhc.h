@@ -6,10 +6,12 @@
 
 #include "ninfer/ops/i8g32_activation.h"
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops {
@@ -18,6 +20,10 @@ inline constexpr std::int32_t kMhcCopies             = 4;
 inline constexpr std::int32_t kMhcWidth              = 5120;
 inline constexpr std::int32_t kMhcMixes              = 24; // 4 pre + 4 post + 16 comb
 inline constexpr std::int32_t kMhcSinkhornIterations = 20;
+
+/** Minimum scratch bytes for every T in [min_columns, max_columns], within [1, 2^20]. */
+[[nodiscard]] std::size_t mhc_coefficients_workspace_capacity_bytes(std::int32_t min_columns,
+                                                                    std::int32_t max_columns);
 
 /*
  * The residual X of column t is FP32 [5120, 4, T]: X_j[d] = x[d, j, t], copy j < 4 contiguous.
@@ -41,13 +47,16 @@ inline constexpr std::int32_t kMhcSinkhornIterations = 20;
  * [3]; base F32 [24]; pre, post FP32 [4, T]; comb FP32 [16, T]. 1 <= T <= 2^20; every tensor is
  * contiguous and 16-byte aligned; outputs do not overlap the inputs or each other.
  *
- * Numeric: the dot products and the mean of squares accumulate in FP32 (a fixed split over eight
- * cooperating CTAs per column, merged in a fixed order); the sigmoids, softmax and Sinkhorn passes
- * are FP32. The oracle is the FP64 formula. Workspace: none. Execution: asynchronous on `stream`,
- * graph-capturable; invalid arguments throw std::invalid_argument before any work is queued.
+ * Numeric: the dot products and the mean of squares accumulate in FP32 (eight fixed K slices
+ * merged in ascending order); the sigmoids, softmax and Sinkhorn passes are FP32. The oracle is
+ * the FP64 formula. The caller's device scratch must be 256-byte aligned, disjoint from the
+ * tensors and have capacity from the sizing query. It may be empty when the query returns zero.
+ * Scratch and tensors must outlive the stream work. Execution is asynchronous and graph-capturable;
+ * invalid arguments throw std::invalid_argument before any work is queued.
  */
 void mhc_coefficients(const Tensor& x, const Tensor& fn, const Tensor& scale, const Tensor& base,
-                      Tensor& pre, Tensor& post, Tensor& comb, cudaStream_t stream);
+                      Tensor& pre, Tensor& post, Tensor& comb, DeviceSpan workspace,
+                      cudaStream_t stream);
 
 /**
  * The normalized read of a residual: y[:, t] = h / sqrt(mean(h^2) + 1e-20) * norm_weight with
