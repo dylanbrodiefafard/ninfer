@@ -115,7 +115,7 @@ void launch_weights(const S8A8LinearArgs& args, const S8A8Launch& launch,
 }
 
 S8A8LinearArgs make_args(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
-                         Tensor& out, const S8A8Launch& launch) {
+                         void* out, const S8A8Launch& launch) {
     return {
         static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales),
@@ -123,7 +123,7 @@ S8A8LinearArgs make_args(const S8A8Problem& problem, const Weight& weight, const
         static_cast<const float*>(x.group_params.data),
         x.codes.nb[2],
         x.group_params.nb[2] / static_cast<std::int64_t>(sizeof(float)),
-        out.data,
+        out,
         problem.k,
         problem.n,
         problem.n / problem.groups,
@@ -147,8 +147,19 @@ void launch_any(const S8A8Problem& problem, const S8A8LinearArgs& args, const S8
 void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
                          Tensor& out, cudaStream_t stream) {
     const S8A8Launch launch = select_s8_a8_launch(problem, x.codes.ne[1]);
-    launch_any(problem, make_args(problem, weight, x, out, launch), launch, nullptr, nullptr,
+    launch_any(problem, make_args(problem, weight, x, out.data, launch), launch, nullptr, nullptr,
                out.dtype, stream);
+}
+
+void s8_a8_grouped_quantized_launch(const Weight& weight, const I8G32Activation& x,
+                                    I8G32Activation& out, cudaStream_t stream) {
+    const S8A8Launch launch{S8A8Route::DecodeBand, 1, 2, kQ5kGroupedKSplit};
+    const S8A8LinearArgs args = make_args(kQ5kGroupedOutput, weight, x, nullptr, launch);
+    s8_a8_grouped_quantized_kernel<<<kQ5kGroupedOutput.n / 32, 32 * kS8A8GroupedQuantizedWarps, 0,
+                                     stream>>>(args, static_cast<std::int8_t*>(out.codes.data),
+                                               static_cast<float2*>(out.group_params.data),
+                                               out.codes.nb[2] / 32);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weight,
@@ -158,8 +169,8 @@ void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weig
     const S8A8Launch first_launch  = select_s8_a8_launch(first, x.codes.ne[1]);
     const S8A8Launch second_launch = select_s8_a8_launch(second, x.codes.ne[1]);
     const S8A8LinearArgs second_args =
-        make_args(second, second_weight, x, second_out, second_launch);
-    launch_any(first, make_args(first, first_weight, x, first_out, first_launch), first_launch,
+        make_args(second, second_weight, x, second_out.data, second_launch);
+    launch_any(first, make_args(first, first_weight, x, first_out.data, first_launch), first_launch,
                &second_args, &second_launch, first_out.dtype, stream);
 }
 

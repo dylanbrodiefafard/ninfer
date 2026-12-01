@@ -6,8 +6,8 @@
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/mhc.h"
 
-#include "ops/common/i8g32_quantize.cuh"
 #include "ops/common/cluster.cuh"
+#include "ops/common/i8g32_quantize.cuh"
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
@@ -22,11 +22,47 @@ inline constexpr int kMhcCoeffThreads = 256;
 inline constexpr int kMhcCoeffSlice   = kMhcFlat / kMhcCoeffCtas;          // 2560
 inline constexpr int kMhcCoeffSteps   = kMhcCoeffSlice / kMhcCoeffThreads; // 10
 inline constexpr int kMhcCoeffSums    = kMhcMixes + 1; // 24 dot products and the squares
+inline constexpr int kMhcCoeffWarps   = kMhcCoeffThreads / 32;
+inline constexpr int kMhcCoeffTile    = 4;
 static_assert(kMhcCoeffSlice % kMhcCoeffThreads == 0);
 
 __device__ __forceinline__ float mhc_sigmoid(float x) { return 1.0F / (1.0F + expf(-x)); }
 
-// mhc_coefficients. Grid ceil(T / Columns) * 8 CTAs of 256 threads; the 8 CTAs of a column tile
+// Each 16-lane group of a fully participating warp computes one column's coefficients. Lane
+// e = 4 j + k owns comb[j][k]; lanes 0..3 also produce pre_j and lanes 4..7 post_j. The two
+// halves never exchange values, so an out-of-range half runs the shuffles but stores nothing.
+__device__ __forceinline__ void mhc_finish_coefficients(const float* m, const float* scale,
+                                                        const float* base, float* pre, float* post,
+                                                        float* comb, std::int64_t t, int e,
+                                                        bool owner) {
+    const float rstd = rsqrtf(m[kMhcMixes] / static_cast<float>(kMhcFlat) + 1e-20F);
+    if (owner && e < 4) {
+        pre[t * kMhcCopies + e] = mhc_sigmoid(fmaf(m[e] * rstd, scale[0], base[e])) + 1e-6F;
+    } else if (owner && e < 8) {
+        post[t * kMhcCopies + e - 4] = 2.0F * mhc_sigmoid(fmaf(m[e] * rstd, scale[1], base[e]));
+    }
+    const auto row_sum = [](float v) {
+        v += __shfl_xor_sync(kFullWarpMask, v, 1);
+        return v + __shfl_xor_sync(kFullWarpMask, v, 2);
+    };
+    const auto column_sum = [](float v) {
+        v += __shfl_xor_sync(kFullWarpMask, v, 4);
+        return v + __shfl_xor_sync(kFullWarpMask, v, 8);
+    };
+    float v      = fmaf(m[8 + e] * rstd, scale[2], base[8 + e]);
+    float row_mx = fmaxf(v, __shfl_xor_sync(kFullWarpMask, v, 1));
+    row_mx       = fmaxf(row_mx, __shfl_xor_sync(kFullWarpMask, row_mx, 2));
+    v            = expf(v - row_mx);
+    v            = v / row_sum(v) + 1e-6F;
+    v /= column_sum(v) + 1e-6F;
+    for (int pass = 1; pass < kMhcSinkhornIterations; ++pass) {
+        v /= row_sum(v) + 1e-6F;
+        v /= column_sum(v) + 1e-6F;
+    }
+    if (owner) { comb[t * 16 + e] = v; }
+}
+
+// Wide mhc_coefficients. Grid ceil(T / 4) * 8 CTAs of 256 threads; the 8 CTAs of a column tile
 // form a cluster and CTA s owns flat elements [2560 s, 2560 s + 2560) of the tile's columns.
 // Thread i accumulates elements 2560 s + i + 256 j (j < 10) of every column against the 24
 // weight rows (coalesced across the warp), then a warp shuffle tree, a fixed-order sum over the
@@ -37,13 +73,13 @@ __device__ __forceinline__ float mhc_sigmoid(float x) { return 1.0F / (1.0F + ex
 // Shared memory: warp partials [8][Columns * 25] and CTA partials [Columns * 25]. Barriers: the
 // warp partials, the CTA partials (cluster barrier), and a final cluster barrier that keeps every
 // CTA's partials alive until rank 0 has read them.
-template <int Columns>
 __global__ void __launch_bounds__(kMhcCoeffThreads)
-    mhc_coefficients_kernel(const float* __restrict__ x, const float* __restrict__ fn,
-                            const float* __restrict__ scale, const float* __restrict__ base,
-                            float* __restrict__ pre, float* __restrict__ post,
-                            float* __restrict__ comb, std::int32_t columns) {
-    __shared__ float warp_part[kMhcCoeffThreads / 32][Columns * kMhcCoeffSums];
+    mhc_coefficients_cluster_kernel(const float* __restrict__ x, const float* __restrict__ fn,
+                                    const float* __restrict__ scale, const float* __restrict__ base,
+                                    float* __restrict__ pre, float* __restrict__ post,
+                                    float* __restrict__ comb, std::int32_t columns) {
+    constexpr int Columns = kMhcCoeffTile;
+    __shared__ float warp_part[kMhcCoeffWarps][Columns * kMhcCoeffSums];
     __shared__ float cta_part[Columns * kMhcCoeffSums];
     const int thread                  = static_cast<int>(threadIdx.x);
     const int lane                    = thread % 32;
@@ -72,11 +108,7 @@ __global__ void __launch_bounds__(kMhcCoeffThreads)
     for (int c = 0; c < Columns; ++c) {
 #pragma unroll
         for (int o = 0; o < kMhcCoeffSums; ++o) {
-            float s = acc[c][o];
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                s += __shfl_xor_sync(kFullWarpMask, s, offset);
-            }
+            const float s = warp_sum(acc[c][o]);
             if (lane == 0) { warp_part[warp][c * kMhcCoeffSums + o] = s; }
         }
     }
@@ -97,46 +129,100 @@ __global__ void __launch_bounds__(kMhcCoeffThreads)
             warp_part[0][thread] = s;
         }
         __syncthreads();
-        // 16 lanes per column: lane e = 4 j + k of group c owns comb[j][k]; lanes 0..3 also
-        // produce pre_j and lanes 4..7 post_j. Row sums reduce over xor 1 and 2 (k), column sums
-        // over xor 4 and 8 (j). Every lane of the participating warps runs the shuffles.
-        const int c      = thread / 16;
-        const int e      = thread % 16;
-        const bool owner = c < Columns && first + c < columns;
-        if (thread < 32 * ((Columns * 16 + 31) / 32)) {
-            const float* m_raw   = &warp_part[0][min(c, Columns - 1) * kMhcCoeffSums];
-            const float rstd     = rsqrtf(m_raw[kMhcMixes] / static_cast<float>(kMhcFlat) + 1e-20F);
-            const std::int64_t t = first + c;
-            if (owner && e < 4) {
-                pre[t * kMhcCopies + e] =
-                    mhc_sigmoid(fmaf(m_raw[e] * rstd, scale[0], base[e])) + 1e-6F;
-            } else if (owner && e < 8) {
-                const int j = e - 4;
-                post[t * kMhcCopies + j] =
-                    2.0F * mhc_sigmoid(fmaf(m_raw[4 + j] * rstd, scale[1], base[4 + j]));
-            }
-            const auto row_sum = [](float v) {
-                v += __shfl_xor_sync(kFullWarpMask, v, 1);
-                return v + __shfl_xor_sync(kFullWarpMask, v, 2);
-            };
-            const auto column_sum = [](float v) {
-                v += __shfl_xor_sync(kFullWarpMask, v, 4);
-                return v + __shfl_xor_sync(kFullWarpMask, v, 8);
-            };
-            float v      = fmaf(m_raw[8 + e] * rstd, scale[2], base[8 + e]);
-            float row_mx = fmaxf(v, __shfl_xor_sync(kFullWarpMask, v, 1));
-            row_mx       = fmaxf(row_mx, __shfl_xor_sync(kFullWarpMask, row_mx, 2));
-            v            = expf(v - row_mx);
-            v            = v / row_sum(v) + 1e-6F;
-            v /= column_sum(v) + 1e-6F;
-            for (int pass = 1; pass < kMhcSinkhornIterations; ++pass) {
-                v /= row_sum(v) + 1e-6F;
-                v /= column_sum(v) + 1e-6F;
-            }
-            if (owner) { comb[t * 16 + e] = v; }
+        static_assert(Columns % 2 == 0);
+        if (thread < Columns * 16) {
+            const int c = thread / 16;
+            const int t = first + c;
+            mhc_finish_coefficients(&warp_part[0][c * kMhcCoeffSums], scale, base, pre, post, comb,
+                                    t, thread % 16, t < columns);
         }
     }
     detail::cluster_sync();
+}
+
+// Compact mhc_coefficients (T <= 12). Grid [24 * 8, ceil(T / Columns)], 256 threads per CTA.
+// CTA x = 8 row + slice reads one 2560-element weight slice (one aligned, coalesced scalar load
+// per lane per step) for all columns in its tile. Row zero also reduces the residual squares.
+// The 10 FMA steps, XOR tree and serial sum over warps match the wide route, without confining
+// every row's work to the same eight SMs. Each warp writes one scalar per column (and a square
+// sum for row zero) to shared memory [Columns][8] per kind; the CTA barrier publishes these to
+// the threads that serially merge warps. The next launch consumes the disjoint [25, 8, T]
+// partials. All compact-route address products fit in int32.
+template <int Columns>
+__global__ void __launch_bounds__(kMhcCoeffThreads)
+    mhc_coefficient_partials_kernel(const float* __restrict__ x, const float* __restrict__ fn,
+                                    float* __restrict__ partials, int columns) {
+    __shared__ float warp_dots[Columns][kMhcCoeffWarps];
+    __shared__ float warp_squares[Columns][kMhcCoeffWarps];
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane   = thread % 32;
+    const int warp   = thread / 32;
+    const int row    = static_cast<int>(blockIdx.x) / kMhcCoeffCtas;
+    const int slice  = static_cast<int>(blockIdx.x) % kMhcCoeffCtas;
+    const int first  = static_cast<int>(blockIdx.y) * Columns;
+
+    float dots[Columns]    = {};
+    float squares[Columns] = {};
+#pragma unroll
+    for (int step = 0; step < kMhcCoeffSteps; ++step) {
+        const int k   = slice * kMhcCoeffSlice + thread + step * kMhcCoeffThreads;
+        const float w = fn[row * kMhcFlat + k];
+#pragma unroll
+        for (int c = 0; c < Columns; ++c) {
+            const int t = first + c;
+            if (t < columns) {
+                const float v = x[t * kMhcFlat + k];
+                dots[c]       = fmaf(w, v, dots[c]);
+                if (row == 0) { squares[c] = fmaf(v, v, squares[c]); }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < Columns; ++c) {
+        const float dot = warp_sum(dots[c]);
+        if (lane == 0) { warp_dots[c][warp] = dot; }
+        if (row == 0) {
+            const float sum = warp_sum(squares[c]);
+            if (lane == 0) { warp_squares[c][warp] = sum; }
+        }
+    }
+    __syncthreads();
+    if (thread < Columns && first + thread < columns) {
+        float dot = 0.0F;
+#pragma unroll
+        for (int w = 0; w < kMhcCoeffWarps; ++w) { dot += warp_dots[thread][w]; }
+        float* out = partials + ((first + thread) * kMhcCoeffCtas + slice) * kMhcCoeffSums;
+        out[row]   = dot;
+        if (row == 0) {
+            float sum = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kMhcCoeffWarps; ++w) { sum += warp_squares[thread][w]; }
+            out[kMhcMixes] = sum;
+        }
+    }
+}
+
+// One warp per compact column. Lanes 0..24 merge the eight slices in ascending order and
+// publish the [25] shared totals at a warp barrier, then the lower half emits the coefficients.
+// The preceding stream-ordered launch has completed every write to the partials.
+__global__ void mhc_coefficients_finish_kernel(const float* __restrict__ partials,
+                                               const float* __restrict__ scale,
+                                               const float* __restrict__ base,
+                                               float* __restrict__ pre, float* __restrict__ post,
+                                               float* __restrict__ comb) {
+    __shared__ float totals[kMhcCoeffSums];
+    const int lane = static_cast<int>(threadIdx.x);
+    const int t    = static_cast<int>(blockIdx.x);
+    if (lane < kMhcCoeffSums) {
+        float sum = 0.0F;
+#pragma unroll
+        for (int slice = 0; slice < kMhcCoeffCtas; ++slice) {
+            sum += partials[(t * kMhcCoeffCtas + slice) * kMhcCoeffSums + lane];
+        }
+        totals[lane] = sum;
+    }
+    __syncwarp();
+    mhc_finish_coefficients(totals, scale, base, pre, post, comb, t, lane % 16, lane < 16);
 }
 
 // ---- residual mixing (mhc_read, mhc_write, engram_gate_inject) ---------------------------------

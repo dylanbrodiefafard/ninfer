@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/i8g32_activation.h"
 
@@ -37,5 +38,19 @@ namespace ninfer::ops {
  */
 void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t groups, Tensor& out,
                     cudaStream_t stream);
+
+/** Bytes of 16-byte-aligned scratch for the I8G32 result overload at `columns`. Throws for an
+ * invalid width. Zero means the scratch is not used. Size at the widest call to reuse scratch
+ * across a forward phase. */
+[[nodiscard]] std::size_t grouped_linear_i8g32_workspace_bytes(std::int32_t columns);
+
+/** Projects and quantizes the FP32 result with the exact I8G32 codec (no BF16 rounding).
+ * Supports only the registered grouped Q5_K problem above. The output has N rows and T columns;
+ * either activation may be a strided column slice. The weight, input, outputs and active scratch
+ * must have disjoint storage spans. The caller owns all storage through stream completion.
+ * The compact route has no global FP32 intermediate; wider calls materialize it in `workspace`.
+ * Invalid shapes, spans or scratch throw std::invalid_argument. */
+void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t groups,
+                    I8G32Activation& out, DeviceSpan workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops

@@ -1,6 +1,6 @@
 // mhc_coefficients, mhc_read, mhc_write and engram_gate_inject: FP64 oracles of forward.py
-// hc_mixes / hc_pre + rmsnorm / hc_post / _engram at the 4 x 5120 residual, in both column-tile
-// routes of the coefficients, with BF16 and I8G32 reads.
+// hc_mixes / hc_pre + rmsnorm / hc_post / _engram at the 4 x 5120 residual, including compact
+// and wide coefficient calls and both BF16 and I8G32 reads.
 
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/mhc.h"
@@ -190,12 +190,16 @@ int run_coefficients(int t, std::uint32_t seed) {
                  d_base = to_device(base);
     GuardedDeviceBuffer pre(static_cast<std::size_t>(t) * 16),
         post(static_cast<std::size_t>(t) * 16), comb(static_cast<std::size_t>(t) * 64);
+    const auto scratch_bytes = ops::mhc_coefficients_workspace_capacity_bytes(t, t);
+    GuardedDeviceBuffer scratch(scratch_bytes);
+    const DeviceSpan workspace =
+        scratch_bytes == 0 ? DeviceSpan{} : DeviceSpan{scratch.data(), scratch_bytes};
     Tensor pre_t(pre.data(), DType::FP32, {4, t}), post_t(post.data(), DType::FP32, {4, t}),
         comb_t(comb.data(), DType::FP32, {16, t});
     ops::mhc_coefficients(Tensor(d_x.p, DType::FP32, {kWidth, kCopies, t}),
                           Tensor(d_fn.p, DType::FP32, {kFlat, 24}),
                           Tensor(d_scale.p, DType::FP32, {3}), Tensor(d_base.p, DType::FP32, {24}),
-                          pre_t, post_t, comb_t, nullptr);
+                          pre_t, post_t, comb_t, workspace, nullptr);
     cuda_synchronize();
     const std::vector<double> got_pre  = f32_from(pre.data(), static_cast<std::size_t>(t) * 4);
     const std::vector<double> got_post = f32_from(post.data(), static_cast<std::size_t>(t) * 4);
@@ -217,7 +221,8 @@ int run_coefficients(int t, std::uint32_t seed) {
     const std::string label = "mhc_coefficients T=" + std::to_string(t);
     return verify_pointwise(label + " pre/post", got_mix, want_mix, kMixCriterion) +
            verify_pointwise(label + " comb", got_comb, want_comb, kCombCriterion) +
-           pre.verify_guards(label) + post.verify_guards(label) + comb.verify_guards(label);
+           pre.verify_guards(label) + post.verify_guards(label) + comb.verify_guards(label) +
+           scratch.verify_guards(label);
 }
 
 int run_write_read(int t, bool in_place, std::uint32_t seed) {
@@ -361,13 +366,16 @@ int main(int argc, char** argv) {
     int failures = 0;
     try {
         const bool sanitizer = sanitizer_scope(argc, argv);
-        // Both column-tile routes of the coefficients (one column per cluster up to T = 8).
+        // Single column, partial four-column tile, and the first cluster-route width.
         failures += run_coefficients(1, 61U);
         failures += run_coefficients(9, 62U);
+        failures += run_coefficients(13, 70U);
         failures += run_write_read(3, true, 63U);
         failures += run_engram(2, 64U);
         if (!sanitizer) {
+            failures += run_coefficients(4, 71U);
             failures += run_coefficients(8, 65U);
+            failures += run_coefficients(12, 72U);
             failures += run_coefficients(70, 66U);
             failures += run_write_read(1, false, 67U);
             failures += run_write_read(70, true, 68U);

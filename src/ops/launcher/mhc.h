@@ -12,9 +12,11 @@
 
 namespace ninfer::ops::detail {
 
+// Largest compact-route scratch footprint (in FP32 elements) in the validated interval.
+std::int32_t mhc_coefficients_scratch_elems(std::int32_t min_columns, std::int32_t max_columns);
 void mhc_coefficients_launch(const Tensor& x, const Tensor& fn, const Tensor& scale,
                              const Tensor& base, Tensor& pre, Tensor& post, Tensor& comb,
-                             cudaStream_t stream);
+                             float* partials, cudaStream_t stream);
 void mhc_read_launch(const Tensor& x, const MhcRead& read, cudaStream_t stream);
 void mhc_write_launch(const Tensor& f, const Tensor& x_in, const Tensor& post, const Tensor& comb,
                       Tensor& x_out, const MhcRead* then, cudaStream_t stream);

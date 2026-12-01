@@ -26,7 +26,7 @@ struct Registered {
 // choice for an odd K / 256 or the large-N problems.
 constexpr Registered kRegistered[] = {
     {{QType::GGML_Q5_K, 32768, 1280, 1}, 5, 8, 1},  // attn_q_b
-    {{QType::GGML_Q5_K, 8192, 4096, 8}, 2, 4, 2},   // attn_output_a (grouped)
+    {kQ5kGroupedOutput, kQ5kGroupedKSplit, 4, 2},   // attn_output_a (grouped)
     {{QType::GGML_Q5_K, 5120, 8192, 1}, 3, 4, 2},   // attn_output_b
     {{QType::GGML_Q5_K, 2304, 5120, 1}, 8, 4, 2},   // shared expert gate, up
     {{QType::GGML_Q5_K, 5120, 2304, 1}, 3, 8, 1},   // shared expert down
@@ -133,13 +133,18 @@ S8A8Launch select_s8_a8_launch(const S8A8Problem& problem, std::int32_t tokens) 
             registered->staged_k_split};
 }
 
-void validate_s8_a8_call(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
-                         const Tensor& out, const char* op) {
+std::int32_t validate_s8_a8_inputs(const S8A8Problem& problem, const Weight& weight,
+                                   const I8G32Activation& x, const char* op) {
     if (find_registered(problem) == nullptr) {
         throw std::invalid_argument(std::string(op) + ": unregistered weight problem");
     }
     validate_weight(problem, weight, op);
-    const std::int32_t tokens = validate_i8g32_activation(x, problem.groups * problem.k, op);
+    return validate_i8g32_activation(x, problem.groups * problem.k, op);
+}
+
+void validate_s8_a8_call(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
+                         const Tensor& out, const char* op) {
+    const std::int32_t tokens = validate_s8_a8_inputs(problem, weight, x, op);
     if ((out.dtype != DType::FP32 && out.dtype != DType::BF16) || out.ne[0] != problem.n ||
         out.ne[1] != tokens || out.ne[2] != 1 || out.ne[3] != 1 || !out.is_contiguous() ||
         !aligned16(out.data)) {

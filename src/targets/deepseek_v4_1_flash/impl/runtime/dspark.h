@@ -107,7 +107,9 @@ private:
         Tensor attention, router_logits, route_ids, route_weights, shared_gate, shared_up;
         ops::I8G32Activation shared_hidden_i8;
         Tensor shared_output, routed_output, embedding, head_logits;
-        DeviceSpan attention_workspace, expert_workspace, sample_workspace;
+        // mHC coefficients and sparse attention reuse this region in stream order.
+        DeviceSpan layer_workspace;
+        DeviceSpan expert_workspace, sample_workspace;
         // Ring maintenance.
         ops::I8G32Activation features_i8;
         Tensor main_x;

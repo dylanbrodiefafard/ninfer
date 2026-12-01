@@ -12,10 +12,20 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// Column tiles of mhc_coefficients: one column per cluster up to this T, then four.
-constexpr int kCoefficientSingleColumns = 8;
-constexpr int kEngramThreads            = 256;
-constexpr int kEngramGridCap            = 4096;
+// The compact route covers decode batches up to 12 columns; larger calls amortize the cluster
+// reduction.
+constexpr int kCoefficientCompactColumns = 12;
+constexpr int kEngramThreads             = 256;
+constexpr int kEngramGridCap             = 4096;
+
+template <int Columns>
+void launch_coefficient_partials(const float* x, const float* fn, float* partials, int columns,
+                                 cudaStream_t stream) {
+    const dim3 grid(kMhcMixes * kMhcCoeffCtas, static_cast<unsigned>(div_up(columns, Columns)));
+    mhc_coefficient_partials_kernel<Columns>
+        <<<grid, kMhcCoeffThreads, 0, stream>>>(x, fn, partials, columns);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void fill_read(MhcMixArgs& args, const MhcRead* read) {
     if (read == nullptr) { return; }
@@ -37,9 +47,14 @@ void launch_mix(const MhcMixArgs& args, std::int32_t columns, cudaStream_t strea
 
 } // namespace
 
+std::int32_t mhc_coefficients_scratch_elems(std::int32_t min_columns, std::int32_t max_columns) {
+    if (min_columns > kCoefficientCompactColumns) { return 0; }
+    return std::min(max_columns, kCoefficientCompactColumns) * kMhcCoeffCtas * kMhcCoeffSums;
+}
+
 void mhc_coefficients_launch(const Tensor& x, const Tensor& fn, const Tensor& scale,
                              const Tensor& base, Tensor& pre, Tensor& post, Tensor& comb,
-                             cudaStream_t stream) {
+                             float* partials, cudaStream_t stream) {
     const std::int32_t columns = x.ne[2];
     const auto* xp             = static_cast<const float*>(x.data);
     const auto* fnp            = static_cast<const float*>(fn.data);
@@ -48,16 +63,21 @@ void mhc_coefficients_launch(const Tensor& x, const Tensor& fn, const Tensor& sc
     auto* prep                 = static_cast<float*>(pre.data);
     auto* postp                = static_cast<float*>(post.data);
     auto* combp                = static_cast<float*>(comb.data);
-    if (columns <= kCoefficientSingleColumns) {
-        launch_cluster(mhc_coefficients_kernel<1>,
-                       dim3(static_cast<unsigned>(columns) * kMhcCoeffCtas), dim3(kMhcCoeffThreads),
-                       0, kMhcCoeffCtas, stream, xp, fnp, sp, bp, prep, postp, combp, columns);
-    } else {
-        const unsigned tiles = static_cast<unsigned>(div_up(columns, 4));
-        launch_cluster(mhc_coefficients_kernel<4>, dim3(tiles * kMhcCoeffCtas),
-                       dim3(kMhcCoeffThreads), 0, kMhcCoeffCtas, stream, xp, fnp, sp, bp, prep,
-                       postp, combp, columns);
+    if (partials != nullptr) {
+        if (columns == 1) {
+            launch_coefficient_partials<1>(xp, fnp, partials, columns, stream);
+        } else {
+            launch_coefficient_partials<kMhcCoeffTile>(xp, fnp, partials, columns, stream);
+        }
+        mhc_coefficients_finish_kernel<<<static_cast<unsigned>(columns), 32, 0, stream>>>(
+            partials, sp, bp, prep, postp, combp);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
+    const unsigned tiles = static_cast<unsigned>(div_up(columns, kMhcCoeffTile));
+    launch_cluster(mhc_coefficients_cluster_kernel, dim3(tiles * kMhcCoeffCtas),
+                   dim3(kMhcCoeffThreads), 0, kMhcCoeffCtas, stream, xp, fnp, sp, bp, prep, postp,
+                   combp, columns);
 }
 
 void mhc_read_launch(const Tensor& x, const MhcRead& read, cudaStream_t stream) {
