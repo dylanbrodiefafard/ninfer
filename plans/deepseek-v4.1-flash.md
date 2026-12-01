@@ -1851,13 +1851,80 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K4 | R9700 IQ experts, T = 1 | Skipping grouping: IQ2_XXS 127.92 → 121.88 µs (449.2 GB/s, 72.4% of the measured 620 GB/s cold-record roof, 70.2% of the 640 GB/s rating) | IQ2_XXS ≥ 75% of 640 GB/s | Candidate dropped: misses the bandwidth target and shows no material C1 decode gain |
 | K5 | R9700 IQ experts, T = 7–8 | Global A fragments improved uniform IQ2 T = 7–8 but regressed all routed N = 4/8/12 cells by 0.6–4.2% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | Candidate dropped; keep LDS-staged WMMA. An alternative is to distribute valid WMMA outputs across both wave halves to reduce the per-lane scale epilogue |
 | K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | Report only: tune the per-32 scale epilogue and down-kernel per-item issue; qualifying a coarser prefill-only scale (e.g. per 256) requires user approval and P3/P4 evidence |
-| K7 | Dense decode, small problems | q_a\|kv 66%, shexp gate\|up 67%, shexp_down 63%, router [192,5120] 36% | ≥ 70% | producer fusion or a split-row kernel; split-K small-T schedule for the BF16 projections |
-| K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
+| K7 | Dense decode, small problems | T = 1: q_a\|kv 66%, shexp gate\|up 67%, shexp_down 64%, router [192,5120] 33% of 1,792 GB/s (S11g). Wide-T router dispatch was 12–17× faster in the Op A/B but did not clear isolated P5 ABBA; dropped | ≥ 70% at T = 1 (open) | row partitioning and fixed-K preload did not qualify. Producer fusion and BF16 K partitioning remain unmeasured |
+| K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM; S11h staged tile dropped at the Program gate |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
 | K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
+
+**S11d K1 experiment (RTX 5090, CUDA 13.1).** A private selector table and two byte permutes
+replaced IQ2's sign arithmetic; a separate IQ1_M permutation lost at the Op and was dropped.
+In the graph-chained six-expert public Op at per-expert T = 1, median time for IQ2_XXS fell from
+50.36 to 43.34 µs (60.7% to 70.4% of 1,792 GB/s), and IQ2_XS from 50.86 to 47.06 µs
+(67.3% to 72.8%). NCU cold gate|up DRAM throughput rose from 51.7% to 67.5% for IQ2_XXS and
+55.2% to 58.5% for IQ2_XS; down did not improve. At prefill T = 4,096 the same substitution
+reduced IQ2_XXS and IQ2_XS Op time by 4% and 5%, respectively. The exact device test compared
+every index/sign or index/delta combination in every lane-group position with the GGML formula;
+the affected Op passed the synthetic and real-artifact FP64 suites.
+
+P5 Program decode at p-less 1.5 on the twelve coding panels (1,100-token base prompt, 64 speed
+rounds; B1/B4/B8/B12) did not show a consistent gain: helper off 37.94/56.56/72.74/78.45 →
+37.86/59.46/71.27/73.86 tok/s (one record differed in startup placement); helper on
+108.78/278.52/399.23/469.85 → 109.58/279.36/398.28/469.69 tok/s with matched placement. All P5
+invariants passed. The IQ2 selector path was dropped on the Program result; the exact device
+codec test remains. K1 remains open.
+
+**S11d K2 native-K16 experiment (RTX 5090, CUDA 13.1).** Two S8 `m16n8k16` steps replaced
+masked K32 steps for every IQ1_M and IQ2_XS job in calls of 5–48 tokens. The 196 FP64 Op cases
+passed and their complete outputs matched the baseline byte for byte. Routed public-Op calls at
+total T = 8, 12, 24 and 48 regressed 7–9% for IQ1_M and 10–11% for IQ2_XS. Six-expert uniform
+T = 6–8 regressed too. The candidate was removed at the Op gate, without a Program run.
+
+**S11d K2 adjacent-halves experiment (RTX 5090, CUDA 13.1).** In decode calls of
+5–48 total tokens, an IQ1_M or IQ2_XS job of up to four columns maps each token's two K halves
+onto adjacent output columns of one K32 MMA. A lane combines both sums in int32 before the
+existing FP32 FMA. Jobs of five or more columns retain the masked route. This preserves the
+record layout and targets the small jobs that dominate batched decode and verification, not
+uniform per-expert T = 6–8.
+
+| Routed call T | IQ1_M, baseline → candidate (µs) | IQ2_XS, baseline → candidate (µs) |
+|---:|---:|---:|
+| 8 | 210.7 → 176.2 | 268.0 → 238.3 |
+| 12 | 277.0 → 232.1 | 351.3 → 313.1 |
+| 24 | 459.9 → 394.9 | 576.7 → 510.8 |
+| 48 | 742.2 → 649.0 | 919.1 → 817.4 |
+
+The table uses the midpoint of two CUDA-event medians in an interleaved A/B of the public Op,
+with fixed router-like random routes and 0.28–1.24 GB of weights touched per call (larger than
+L2). At T = 12 it reached 95.6% / 93.7% of the 1,674.5 GB/s sustained model-byte roof (baseline
+80.1% / 83.5%). Both codecs executed 48% fewer K32 MMA instructions in gate|up and down at
+that shape. NCU gate|up DRAM throughput rose from 70.4% to 80.1% for IQ1_M and from 74.4% to
+82.7% for IQ2_XS; NCU down-kernel duration did not improve. Uniform per-expert T = 6–8 and
+T = 1 Op timings did not materially change.
+
+All 196 synthetic FP64 Op cases passed and their full outputs were bit-identical to the
+baseline. All 48 real-artifact cases passed. Memcheck and racecheck were clean on the exact
+codec test and the affected Op kernels, including random T = 8 and uniform T = 6.
+
+P5 used the same coding panels, prompt length, speed rounds and sampling as K1 above.
+One baseline/candidate/candidate/baseline job per placement held both GPU locks and the build
+lock throughout, to isolate PCIe reads from the pinned host tail. This replaces the earlier
+unisolated P5 pair. Within each placement, all four runs passed with matching placement byte
+totals, identical invariant summaries and no sampling mismatches. Program decode throughput
+(two-run ranges in tok/s, baseline → candidate):
+
+| Placement | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| RTX 5090 | 37.65–38.55 → 37.89–38.00 | 60.25–61.08 → 61.91–62.73 | 74.04–75.04 → 71.42–73.49 | 78.32–81.36 → 76.67–79.29 |
+| RTX 5090 + R9700 | 108.05–108.24 → 108.21–108.45 | 276.60–277.82 → 275.02–276.44 | 394.83–395.37 → 389.35–391.50 | 464.11–468.48 → 460.06–461.14 |
+
+The candidate was dropped. The apparent helper-off B4 gain is in an unchanged cell: four-token
+plain decode does not select the candidate. Both candidate runs lost to both baselines at B8 in
+each placement and at B12 with the helper. Helper-off B12 ranges overlap but do not show a win.
+P5 checked verification correctness but did not time verification separately. K1 and K2 remain
+open. K3 did not start because it follows the decode gates.
 
 **S11e results (2026-11-30, R9700 at 0000:13:00.0, gfx1201, ROCm core-10.0).** Paired
 `ninfer_iq_clamped_experts_helper_bench` measurements use chained HIP graphs and cold records.
@@ -1906,6 +1973,58 @@ was already dropped and K6 remains report-only. The shipped record layout and A8
 codec are unchanged. The reviewed candidate built with `-Werror` and passed the two host tests;
 device ASan is unavailable on this gfx1201 setup. GPU jobs used 17 min 25 s of wall time,
 excluding lock waits.
+
+**S11g, K7 results (2026-11-30).** RTX 5090, CUDA 13.1.115, public Ops in cold 32-weight
+CUDA Graph chains. At T = 1, splitting W8 `q_a|kv` into eight live rows per CTA changed
+8.25 to 8.31 µs and also lost at T = 8 and 16. Fixed-K register preload changed Q5_K shared
+`gate|up` from 13.54 to 15.05 µs and `down` from 7.13 to 7.77 µs. BF16 router row partitioning
+saved 0.19 µs at T = 1 but was neutral at T = 8 and slower at T = 16 and 48. None is retained.
+The four Op suites passed their FP64 oracles; the T = 1 and 8 A/B matched all 105,408 FP32 outputs
+bitwise. Memcheck and racecheck found no errors in the changed routes.
+
+For `[192,5120]` at T = 49–96 only, extending its existing register-direct warp MMA dispatch
+instead of using the staged GEMM gave the following router medians:
+
+| T | Baseline (µs) | Dispatch candidate (µs) |
+|---:|---:|---:|
+| 49 | 76.448 | 4.607 |
+| 64 | 76.544 | 4.799 |
+| 72 | 76.576 | 5.439 |
+| 96 | 76.704 | 6.271 |
+
+At T = 96, NCU measured three versus 144 CTAs with 2.96 MB of DRAM reads in both profiles. T = 1,
+48, 97 and 4,096 were unchanged within noise. The candidate passed the BF16 FP64 suite (including
+T = 48/49/95/96/97 at both alignments), memcheck, and racecheck. Across 40 layers the Op result
+suggested about 2.8 ms per wide verify round.
+
+**Program gate.** The first A/B was contaminated by concurrent builds and GPU jobs. The
+controlling result is helper-off P5 on the RTX 5090, in baseline/candidate/candidate/baseline
+order with both GPU locks and the build lock held throughout. P5 used 12 coding panels with
+1,100-token prompts, 48 parity steps and 64 p-less 1.5 speed rounds. Each entry is the median
+of 19 teacher-forced verify-and-commit rounds on identical token blocks and positions, in
+milliseconds. Bold cells exercise the changed dispatch; the rest are controls.
+
+| Shape | Baseline 1 | Candidate 1 | Candidate 2 | Baseline 2 | Candidate vs. baseline mean |
+|---|---:|---:|---:|---:|---:|
+| B1/W6 | 70.95 | 73.67 | 71.55 | 75.28 | −0.69% |
+| B1/W8 | 84.03 | 91.31 | 85.39 | 90.42 | +1.28% |
+| B4/W6 | 220.10 | 219.55 | 218.65 | 222.96 | −1.10% |
+| B4/W8 | 263.26 | 266.07 | 268.72 | 267.91 | +0.68% |
+| B8/W6 | 347.48 | 368.11 | 352.31 | 354.31 | +2.65% |
+| **B8/W8** | 430.95 | 460.23 | 437.62 | 440.79 | +3.00% |
+| **B12/W6** | 493.22 | 494.66 | 475.36 | 487.84 | −1.13% |
+| **B12/W8** | 564.72 | 564.84 | 549.20 | 557.64 | −0.74% |
+
+The unchanged K0 controls averaged 37.98 → 38.38, 61.67 → 61.25, 72.90 → 75.48 and
+78.63 → 79.08 aggregate tok/s at B1/B4/B8/B12. B8/W8 was effectively flat relative to B8/W6
+(+0.33%). Both B12 widths improved on average, but the ranges overlapped and the gain did not
+repeat across the two pairs when normalized to the geometric mean of all five unchanged verify
+cells. The dispatch did not clear P5 and was dropped without a served A/B.
+
+All four P5 legs passed: zero greedy sampling mismatches, bitwise graph/eager parity at the
+checked cells, and wide W8 verification within the P5 tolerance relative to solo decode. At B8
+and B12, W8 top-1 agreement was 99.40% for baseline and 99.70% / 99.80% for the candidate; mean
+KL divergence stayed below 0.001. No production kernel change landed in S11g.
 
 **S11h result (RTX 5090, CUDA 13.1, `sm_120a`): neither K3 nor K8 ships.**
 
