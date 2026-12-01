@@ -1783,6 +1783,115 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
+| K14 | Attribute the K12 decode intercept (S11j, 2026-11-30) | Code without the estimated mapped-tail penalty spends 8.75 ms/round (C1) and 15.88 ms/round (C8) in the CUDA graph. At C1 the largest terms are dense projections, the resident MoE branch and mHC, not CPU dispatch or a stalled helper join. | Reduce the measured tail-independent path, not the whole 10.17 ms intercept as if it were unexplained overhead. | Prioritize dense decode and mHC at C1, and the per-layer expert balance at C8 after K12. See attribution below. |
+
+**K14 evidence.** `ninfer-serve` at integration head `d62f5fa7d`, RTX 5090 (CUDA 13.1) and
+one R9700 (`0000:13:00.0`, HIP), static placement, base artifact, `--spec none`, p-less 1.5,
+12 configured lanes at the server's 8K context default, 4 GiB Engram RAM tier. Nsight Systems
+2025.4.1 captured CUDA graph nodes and OS runtime calls after a 128-token warmup using the
+S7c code and prose panels (`out/tmp-s7c/gap/client.py`; code prompts 748 tokens, prose 35–40).
+Only complete decode rounds at the requested width enter the means. Rates are aggregate;
+ms/token divides the round time by the number of sampled tokens (eight at C8).
+
+| Panel | Full rounds | Warmup decode tok/s, not collected | Traced ms/round | Traced ms/token | Traced tok/s |
+|---|---:|---:|---:|---:|---:|
+| Helper, code C1 | 172 | 85.5 | 13.04 | 13.04 | 76.7 |
+| Helper, code C8 | 119 | 329 | 26.94 | 3.37 | 297 |
+| Helper, prose C1 | 133 | 44.6 | 28.70 | 28.70 | 34.8 |
+| Helper, prose C8 | 91 | 146 | 65.48 | 8.19 | 122 |
+| Primary only, code C1 | 115 | 28.9 | 34.41 | 34.41 | 29.1 |
+
+One CUDA Graph per round covers every forward and sampler kernel (1,098 nodes with the helper,
+938 without, counting kernels only). Charge overlapping programmatic dependent launches by their
+extension of the timeline, not by the sum of their durations: at code C1 the raw IQ node durations
+sum to 8.03 ms, but the grouping-to-merge intervals occupy 3.99 ms. The latter include mapped
+expert reads, not just IQ arithmetic. Partition/publish/join are separate from the acquire kernel.
+
+| 5090 timeline, mean ms/round | Code C1 | Code C8 | Prose C1 | Prose C8 | Code C1, no helper |
+|---|---:|---:|---:|---:|---:|
+| Dense attention, indexer and compressor projections | 2.75 | 2.78 | 2.75 | 2.78 | 2.74 |
+| Shared expert, including activation | 0.91 | 0.93 | 0.91 | 0.93 | 0.91 |
+| mHC coefficients and mix | 1.03 | 0.97 | 1.02 | 0.96 | 1.02 |
+| Sparse MQA / index selection / attention state, norms and quantizers | 0.48 / 0.11 / 0.30 | 0.94 / 0.11 / 0.36 | 0.47 / 0.05 / 0.30 | 0.80 / 0.05 / 0.37 | 0.48 / 0.11 / 0.30 |
+| Engram activation and projection (injection included in mHC) | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 |
+| Router projection and selection | 0.35 | 0.36 | 0.35 | 0.35 | 0.35 |
+| Head and sampler | 0.31 | 0.32 | 0.30 | 0.32 | 0.30 |
+| Local routed IQ, including mapped reads | 3.99 | 15.41 | 19.67 | 55.72 | 26.92 |
+| Mailbox partition/publish/join / acquire | 0.25 / 0.53 | 0.32 / 1.97 | 0.26 / 0.49 | 0.34 / 0.76 | — |
+| Embedding, residual add and internal graph gaps | 0.15 | 0.15 | 0.15 | 0.15 | 0.13 |
+| **Graph span (including acquire waits)** | **11.29** | **24.76** | **26.86** | **63.69** | **33.41** |
+| CPU preparation through first H2D API (includes Engram gather) | 0.20 | 0.62 | 0.27 | 0.41 | 0.17 |
+| Input H2D submission and helper start | 0.05 | 0.06 | 0.05 | 0.06 | 0.02 |
+| Traced graph submission to first kernel | 1.26 | 1.22 | 1.18 | 1.22 | 0.74 |
+| Graph end through sampled-token sync | 0.24 | 0.29 | 0.34 | 0.11 | 0.06 |
+
+- **Mapped reads versus resident work.** The IQ interval has two separated modes: code's short
+  layers are below 85 µs at C1 and 240 µs at C8, versus slow layers over 300 µs. The slow mode
+  dominates prose and the primary-only control, without a corresponding rise in dense kernels or
+  helper waits. The same IQ kernels dereference the mapped expert table; these reads are not
+  CUDA memcpy events. Replacing slow IQ layers (>140 µs at C1, >275 µs at C8) by that layer's
+  short-mode mean (from code where prose has no short samples), and restoring the corresponding
+  short-mode acquire, estimates **net** mapped penalties of **2.54 / 8.89 ms/round for code**
+  and **17.79 / 46.56 for prose** (C1 / C8); helper-off C1 code is **25.15 ms**. This is a
+  timing-mode estimate, not a PCIe byte or route count. The inferred tail-independent graph
+  spans are 8.75 / 15.88 ms for code and 9.07 / 17.13 ms for prose. At code C8, removing the
+  slow mode exposes about 1.55 ms more acquire time: a tail improvement does not save the whole
+  reduction in local IQ time.
+- **Helper.** On actual code rounds, publish-end to acquire-end accumulates 5.50 / 18.38 ms;
+  after the short-mode substitution it is 2.95 / 9.50 ms. This is the overlapping branch envelope,
+  not R9700 busy time. The exposed acquire within it (poll plus response copy) is 0.53 / 1.97 ms
+  as traced and an estimated 0.58 / 3.52 ms without tail stalls. Acquire has a ready-response mode
+  near 3–4 µs at C1 and 5–6 µs at C8. CUDA traces cannot split HIP compute, mailbox/wire time and
+  idle time behind the local branch; an R9700 optimization needs per-layer device timestamps.
+- **CPU boundaries.** Graph-internal launch gaps total about 0.10 ms per round. The 1.2 ms
+  submission in the node captures is almost entirely in `cudaGraphLaunch`; the S7c graph-level
+  C8 code trace, on an earlier build, measured 0.10 ms in that API. Treat the node-trace number as
+  profiler-sensitive, not a production saving. The helper joins before the host enqueues a 4 B
+  per lane sampled-token D2H, which takes under 1 µs on average. Most CUDA stream-sync API time
+  overlaps the graph; the median entire post-graph interval is 0.10 ms at both code widths (the
+  means include a few long stalls). H2D flight is 3–5 µs per round. With no SSD `pread`, the whole
+  CPU preparation interval averages 22 / 69 µs for code and 24 / 72 µs for prose; this bounds
+  hashing and RAM/row-cache hits together with CPU bookkeeping, not RAM hits separately.
+  Engram `pread` spans, including parallel workers and zero-read rounds, average 0.11 / 0.46 ms
+  for code and 0.17 / 0.27 ms for prose. `Program::upload_columns` gathers before graph launch,
+  not under layer 0 as assumed in §4.4.
+
+**Reconcile with §7.1.** The 10.17 ms K12 intercept is the round with zero *tail* records, not
+§7.1's fixed-overhead term. No DSpark ring/draft or verify split applies. In **ms/round**:
+
+| §7.1 term (C1 / C8) | Model | Measured code, tail-adjusted where applicable |
+|---|---|---|
+| Pre-MoE dense (attention/indexer/compressor, `hc_fn`, router projection, Engram) | 2.94 / 2.94 at 1.43 TB/s | 3.77 / 3.75. The `hc_fn` coefficient kernels alone are 0.75 / 0.69, including reductions and Sinkhorn, versus a 0.11 ms weight-read floor; this row is not pure bandwidth. |
+| Per-layer MoE maximum, including shared expert, local IQ and helper | Shared 0.68 plus local IQ at 1.2 TB/s versus helper IQ at 0.45 TB/s, 1.20 ms round of exchange startup plus about 0.10 / 0.79 wire, overlapped. With the model's 55/43/2% shares and uniform distinct-count formula, the no-tail branch maximum is about 3.3 / 16.1. | 3.21 / 9.82 including partition/publish/join. Local IQ alone is 1.39 / 4.98; shared including activation is 0.91 / 0.93. C8 does not realize the modeled uniform helper branch; these traces do not identify achieved per-card bandwidth. |
+| Mapped host reads | 45 GB/s; 8.6 MB per average record, about 0.19 ms before overlap | Slow code layers add 2.54 / 8.89 net per round (about 0.47 ms per affected layer at either width); layers can touch multiple records. K12's fitted 0.273 ms/record is separate evidence, not this trace's measured link rate. |
+| Head and sampling | 0.37 / 0.37 | 0.31 / 0.32. |
+| Launch, fixed compute and attention/KV | 0.40 launch + 1.00 fixed compute + 0.02 / 0.16 column compute + 0.013 / 0.10 KV/index reads at 32K | 1.47 / 1.99 of the graph remains after the dense, MoE and head rows: chiefly attention/index/state (0.89 / 1.40 at these short contexts), mHC mix (0.28 / 0.28) and router selection (0.22 / 0.22), not graph-node gaps. KV-only bandwidth was not isolated. |
+| Exposed Engram and host boundary | 0.19 Engram; no separate settle/readback term | Preparation including Engram 0.20 / 0.62; other host boundaries excluding the profiler-sensitive graph submission 0.29 / 0.34, with median post-graph 0.10 / 0.10. |
+
+Thus the tail-adjusted **C1 graph already spends about 7.3 ms on the pre-MoE dense/coefficients,
+resident MoE branch and head**, all outside the model's roughly 1.6 ms fixed-overhead line. The
+remaining graph and Engram preparation are about 1.7 ms, not an extra 8 ms of idle time. The
+larger-than-modeled C1 pre-MoE term and exposed Engram at C8 are genuine differences; the
+Flash-Next 4 ms/token reference is not a measurement of this model's non-weight overhead.
+
+**Ranked tail-independent contributors and next experiments.** Values and conditional savings
+are **ms per emitted token at C1 / C8** on code. Savings are budgets for experiments, not
+predictions to add together; the MoE branches can hide each other's improvements.
+
+| Rank at C1 | Contributor, C1 / C8 | Candidate and saving, C1 / C8 |
+|---|---|---|
+| 1 | Dense projections and shared GEMVs: 3.59 / 0.45 | Tune the short-column W8/Q5_K A8 paths (K7), starting with `q_b`, `output_a` and `output_b`. A 10–15% shorter sum is 0.36–0.54 / 0.045–0.068 before shared-branch overlap. |
+| 2 | Resident local IQ: 1.39 / 0.62 | Tune grouped small-column IQ (K1/K2), then balance the per-layer branch rather than aggregate residency bytes. A 10% shortening gives at most 0.14 / 0.062 locally; count only the portion not replaced by helper wait. |
+| 3 | mHC: 1.03 / 0.12 | Retile the 24 coefficient dots over more SMs and test the L2 exchange against DSMEM (K10); preserve the coefficient and mixing semantics. A 25–40% cut to the coefficient kernels alone is 0.19–0.30 / 0.022–0.034. |
+| 4 | Attention, index selection and state: 0.89 / 0.18 | Start with the short-context sparse MQA grid and the norm/quantization boundaries. A 20–30% cut is 0.18–0.27 / 0.035–0.053; index selection alone is only 0.11 ms/round here. |
+| 5 | Mailbox control and exposed acquire, without tail stalls: 0.83 / 0.48 | Isolate the late layers, then rebalance placement or shorten the helper IQ chain (K4/K5). Saving one quarter of the exposed acquire gives 0.15 / 0.11; do not optimize the host sync as if it paid this cost. |
+| 6 | Router 0.35 / 0.045; head/sampler 0.31 / 0.040 | Try a fused small-T router projection/top-six (0.07–0.11 / 0.009–0.013 for a 20–30% cut); the head is already below budget. |
+| 7 | CPU preparation including Engram: 0.20 / 0.077 | Use the existing layer-1 and layer-14 slack to overlap the two row gathers and transfers with early forward work. Hiding half to all of the observed SSD-read spans saves about 0.06–0.11 / 0.029–0.057; do not start with the RAM lookup path. |
+
+For prose, K12 remains the first lever: the tail penalties above are 17.79 / 5.82 ms/token, much
+larger than every fixed-path candidate. For code C8, the combined resident MoE branch is the
+largest tail-independent cost. Measure that branch after changing tail residency, because its
+helper wait is partly hidden in the current placement. No implementation changes in S11j.
 
 ## 9. Risks, open questions and user decisions
 
