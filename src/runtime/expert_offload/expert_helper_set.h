@@ -134,9 +134,13 @@ public:
                std::size_t upload_fences);
     // The same, once, for another family, whose target planned the banks itself from the helpers'
     // bank_budget: banks[i] names the records of the helper of role index i (one bank per helper,
-    // every record, disjoint; std::invalid_argument otherwise). Static residency, no flex slots.
+    // every record, disjoint; std::invalid_argument otherwise), and registration_bytes[i] the
+    // helper VRAM that helper reserves for the RAM pool's registration (ExpertHelper::
+    // registration_bytes; all 0 unless residency is adaptive, std::logic_error otherwise). No flex
+    // slots.
     void place(const ExpertOffloadModel& model, std::span<const std::vector<bool>> banks,
-               std::span<std::byte> upload_source, std::size_t upload_fences);
+               std::span<const std::size_t> registration_bytes, std::span<std::byte> upload_source,
+               std::size_t upload_fences);
     // MoE family only; require the MoE place.
     [[nodiscard]] const ExpertHelperPlacement& placement() const;
     [[nodiscard]] const ExpertSlotPlan& primary_plan() const;
@@ -148,15 +152,16 @@ public:
     // once finish_upload has run.
     void release_upload() noexcept;
 
-    // Adaptive residency, once, after finish_upload and before any round or residency copy, while
-    // nothing reads or writes the chunks: registers every RAM-pool chunk (the host store's and the
-    // slack's; any number, none included) once for every helper device, charges each device's
-    // measured cost to its helper's registration reserve (ExpertHelper::charge_host_registration;
-    // on a shared device once, to the hot instance) and runs every helper's alias nonce on each
-    // chunk. retain_backing keeps the chunks' memory until process exit; the set calls it when its
-    // teardown retains the registrations. The chunks and what retain_backing keeps outlive the
-    // set. std::logic_error outside adaptive residency, before place, when repeated or without
-    // retain_backing; HipError from registration, the reserve check or the nonce.
+    // Adaptive residency, once, after either place and finish_upload and before any round or
+    // residency copy, while nothing reads or writes the chunks: registers every RAM-pool chunk
+    // (the host store's and the slack's; any number, none included) once for every helper
+    // device, charges each device's measured cost to its helper's registration reserve
+    // (ExpertHelper::charge_host_registration; on a shared device once, to the hot instance) and
+    // runs every helper's alias nonce on each chunk. retain_backing keeps the chunks' memory until
+    // process exit; the set calls it when its teardown retains the registrations. The chunks and
+    // what retain_backing keeps outlive the set. std::logic_error outside adaptive residency,
+    // before place, when repeated or without retain_backing; HipError from registration, the
+    // reserve check or the nonce.
     void register_ram_pool(std::span<const std::span<std::byte>> chunks,
                            std::function<void()> retain_backing);
     // Teardown: ExpertHelper::drain_bulk_copies of every helper, each attempted; false when any
@@ -197,10 +202,12 @@ public:
     // (ExpertHostAbort::OtherHelper) before the CUDA stream is joined. When a finish fails, every
     // helper not yet finished has its round aborted the same way if the failure poisoned the
     // failed helper, or cancelled if it was benign, so it drains at once instead of at its
-    // deadlines. Every helper is joined; the first failure propagates and no output of the round
-    // is licensed. A helper whose HIP join waits on 5090 work that waits on the other helper is
-    // still bounded only by the 5090's layer deadline or that helper's watchdog. With two helpers
-    // a successful finish leaves the hot device current, as launch_cold_round does.
+    // deadlines. Every helper is joined. An observed runtime join failure takes precedence;
+    // otherwise a local failure outranks a propagated peer abort or cancellation. No output of
+    // a failed round is licensed. A helper whose HIP join
+    // waits on 5090 work that waits on the other helper is still bounded only by the 5090's layer
+    // deadline or that helper's watchdog. With two helpers a successful finish leaves the hot
+    // device current, as launch_cold_round does.
     void finish_round();
     // Exception and teardown path: cancels every helper's active round, then drains them in role
     // order (ExpertHelper::cancel_and_drain); a helper whose drain leaves it poisoned aborts the
@@ -254,17 +261,12 @@ private:
     [[nodiscard]] std::array<const HipDevice*, kMaxExpertHelpers> devices() const noexcept;
     // Every helper's alias nonce of `registration`.
     void qualify_aliases(const HipSharedHostRegistration& registration);
-    // Calls start(index) for every role index in order; when one throws, drains the started
-    // rounds (cancel_and_drain) and rethrows.
-    template <class Start>
-    void start_every(Start&& start);
+    void check_start_fault(std::size_t index);
+    void launch_checked(std::size_t index);
     // True, clearing it, when `fault` is pending for role index `index`.
     [[nodiscard]] bool take_fault(std::size_t index, RoundFault fault) noexcept;
     // The HipError an injected fault of role index `index` throws (Start and Launch).
     [[nodiscard]] static HipError injected_failure(std::size_t index, RoundFault fault);
-    // After the join or drain of role index `index`: aborts every later helper's round when that
-    // helper is poisoned, otherwise cancels it.
-    void stop_after(std::size_t index) noexcept;
 
     ExpertHelperInstances instances_;
     ExpertResidencyMode residency_;

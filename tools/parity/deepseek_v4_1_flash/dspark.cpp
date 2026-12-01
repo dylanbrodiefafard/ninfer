@@ -20,6 +20,7 @@
 #include "core/expert_helper_pci.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+#include "targets/startup_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -61,7 +62,7 @@ struct Options {
     float draft_temperature    = 0.5F;
     bool greedy = true, speed = true, accept = true, dspark = true;
     // The R9700 expert helper's address, empty for the 5090 alone.
-    std::string helper_pci;
+    std::vector<std::string> helper_pcis;
 };
 
 Options parse(int argc, char** argv) {
@@ -95,7 +96,7 @@ Options parse(int argc, char** argv) {
         } else if (a == "--skip-accept") {
             o.accept = false;
         } else if (a == "--expert-helper-pci") {
-            o.helper_pci = ninfer::normalize_helper_pci(value());
+            ninfer::append_helper_pci(o.helper_pcis, value());
         } else if (a == "--no-dspark") {
             // The reference without the drafter: the speed table's K0 arm only.
             o.dspark = false;
@@ -394,6 +395,8 @@ nlohmann::json speed_table(ds::Program& program,
 }
 
 int run(const Options& o) {
+    static_cast<void>(
+        ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
     const auto prompts = read_prompts(o);
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
@@ -406,7 +409,9 @@ int run(const Options& o) {
                                            .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
                                            .max_context        = kMaxContext,
                                            .dspark             = o.dspark,
-                                           .expert_helper_pci  = o.helper_pci},
+                                           .expert_helper_pci  = o.helper_pcis.empty()
+                                                                     ? std::string{}
+                                                                     : o.helper_pcis.front()},
                         device);
     nlohmann::json summary;
     bool ok = true;

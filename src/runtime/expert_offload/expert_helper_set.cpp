@@ -4,6 +4,8 @@
 #include "ninfer/ops/moe_expert_record.h"
 #include "runtime/expert_offload/expert_helper_device.h"
 #include "runtime/expert_offload/expert_model.h"
+#include "runtime/expert_offload/helper_round_coordination.h"
+#include "runtime/expert_offload/moe_residency_entries.h"
 #include "runtime/expert_offload/round_geometry.h"
 
 #include <algorithm>
@@ -19,6 +21,17 @@
 
 namespace ninfer::runtime::expert_offload {
 namespace {
+
+// Helper VRAM the MoE family's RAM pool registration takes for a host tail of `tail_bytes`: the
+// store packs records into chunks of at most kExpertHostChunkBytes, so it has at most one chunk
+// per started span of that size less the largest record, and the slack is one more chunk.
+std::size_t moe_pool_registration(const ExpertHelper& helper, std::size_t tail_bytes) {
+    constexpr std::size_t kSpan =
+        kExpertHostChunkBytes - static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes);
+    const std::size_t chunks = (tail_bytes + kSpan - 1) / kSpan + 1;
+    return helper.registration_bytes(tail_bytes + kMoeRamSlackBytes, chunks);
+}
+
 // The MoE helper placement covers every record of every layer, and its routing counts are the
 // same shape.
 std::vector<ops::MoeExpertCodec> codec_map(const ExpertOffloadModel& model) {
@@ -153,7 +166,7 @@ ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const ExpertOffloadModel& mode
                                    budget->reserve_bytes, primary_flex_slots);
             if (!adaptive) { return {.placement = std::move(candidate)}; }
             const std::size_t needed =
-                helper.registration_bytes(candidate.tail_bytes[0] + candidate.tail_bytes[1]);
+                moe_pool_registration(helper, candidate.tail_bytes[0] + candidate.tail_bytes[1]);
             if (needed <= registration) {
                 return {.placement = std::move(candidate), .registration_bytes = {registration, 0}};
             }
@@ -170,7 +183,7 @@ ExpertHelperSet::Plan ExpertHelperSet::plan_banks(const ExpertOffloadModel& mode
         // register_ram_pool charges a shared device's registration once, to the hot instance.
         const bool charged =
             adaptive && (index == kHot || instances_ != ExpertHelperInstances::SharedDeviceTest);
-        const std::size_t registration = charged ? helpers_[index]->registration_bytes(0) : 0;
+        const std::size_t registration = charged ? moe_pool_registration(*helpers_[index], 0) : 0;
         const std::optional<ExpertBankBudget> budget = helpers_[index]->bank_budget(registration);
         if (!budget) {
             throw HipError("expert helper " + pcis_[index] +
@@ -259,13 +272,19 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model, const ExpertSlotPla
 
 void ExpertHelperSet::place(const ExpertOffloadModel& model,
                             std::span<const std::vector<bool>> banks,
+                            std::span<const std::size_t> registration_bytes,
                             std::span<std::byte> upload_source, std::size_t upload_fences) {
     if (moe_family(model)) {
         throw std::logic_error("the MoE family's banks are planned by the set (place with a "
                                "fixed primary plan)");
     }
-    if (placed_ || banks.size() != count_) {
-        throw std::logic_error("expert helper banks are placed once, one bank per helper");
+    if (placed_ || banks.size() != count_ || registration_bytes.size() != count_) {
+        throw std::logic_error("expert helper banks are placed once, with one bank and one "
+                               "registration reserve per helper");
+    }
+    if (residency_ != ExpertResidencyMode::Adaptive &&
+        std::ranges::any_of(registration_bytes, [](std::size_t bytes) { return bytes != 0; })) {
+        throw std::logic_error("only adaptive residency registers a RAM pool");
     }
     std::array<std::vector<bool>, kMaxExpertHelpers> owned;
     std::size_t total = 0;
@@ -283,7 +302,9 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
                                         std::to_string(i));
         }
     }
-    place_banks(model, owned, 0, {}, upload_source, upload_fences);
+    std::array<std::size_t, kMaxExpertHelpers> reserves{};
+    std::ranges::copy(registration_bytes, reserves.begin());
+    place_banks(model, owned, 0, reserves, upload_source, upload_fences);
     std::fprintf(stderr, "expert-helper banks records=%zu of %zu\n", total,
                  expert_record_count(model));
 }
@@ -335,7 +356,7 @@ void ExpertHelperSet::release_upload() noexcept {
 
 void ExpertHelperSet::register_ram_pool(std::span<const std::span<std::byte>> chunks,
                                         std::function<void()> retain_backing) {
-    if (residency_ != ExpertResidencyMode::Adaptive || !placement_ || retain_backing_ ||
+    if (residency_ != ExpertResidencyMode::Adaptive || !placed_ || retain_backing_ ||
         !retain_backing) {
         throw std::logic_error("the RAM pool is registered once, after placement, with adaptive "
                                "residency and a retention callback");
@@ -387,33 +408,20 @@ void ExpertHelperSet::qualify_aliases(const HipSharedHostRegistration& registrat
 }
 
 void ExpertHelperSet::begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split) {
-    start_every([&](std::size_t index) {
+    const auto helpers = std::span(helpers_).first(count_);
+    helper_round::start_all(helpers, [&](std::size_t index) {
+        check_start_fault(index);
         static_cast<void>(helpers_[index]->start_round(rows, width, split));
     });
-    try {
-        if (take_fault(kHot, RoundFault::Launch)) {
-            throw injected_failure(kHot, RoundFault::Launch);
-        }
-        helpers_[kHot]->launch_round();
-    } catch (...) {
-        // Graph A has not been launched, so no 5090 work of the round waits on a helper.
-        cancel_and_drain();
-        throw;
-    }
+    helper_round::launch(helpers, kHot, helper_round::LaunchBoundary::BeforePrimary,
+                         [&] { launch_checked(kHot); });
 }
 
 void ExpertHelperSet::launch_cold_round() {
     if (count_ < kMaxExpertHelpers) { return; }
-    try {
-        if (take_fault(kCold, RoundFault::Launch)) {
-            throw injected_failure(kCold, RoundFault::Launch);
-        }
-        helpers_[kCold]->launch_round();
-    } catch (...) {
-        // Graph A already waits on the cold helper's responses: the abort ends those waits now.
-        helpers_[kCold]->abort_round(ExpertHostAbort::Runtime);
-        throw;
-    }
+    helper_round::launch(std::span(helpers_).first(count_), kCold,
+                         helper_round::LaunchBoundary::AfterPrimary,
+                         [&] { launch_checked(kCold); });
     // The Program's later HIP work on the hot helper expects its device current.
     hot().bind_device();
 }
@@ -423,44 +431,25 @@ void ExpertHelperSet::begin_prefill_round(std::span<const std::uint32_t> request
         throw std::invalid_argument("expert helper set: a prefill round needs one request count "
                                     "per helper");
     }
-    start_every([&](std::size_t index) {
+    helper_round::start_all(std::span(helpers_).first(count_), [&](std::size_t index) {
+        check_start_fault(index);
         static_cast<void>(helpers_[index]->begin_prefill_round(requests[index]));
     });
 }
 
 void ExpertHelperSet::finish_round() {
-    // Every helper's HIP streams first: a runtime fault there aborts every other helper's round
-    // before the shared CUDA stream is joined, so the 5090's waits on that helper end at once.
-    for (std::size_t index = 0; index < count_; ++index) {
+    helper_round::finish(std::span(helpers_).first(count_), [&](std::size_t index) noexcept {
         const bool joined  = helpers_[index]->join_helper_streams();
         const bool faulted = take_fault(index, RoundFault::Join);
-        // An injected fault ends the helper's round as the join's own abort of a runtime fault.
+        // Give the simulated join fault the same local abort as a runtime failure.
         if (faulted) { helpers_[index]->abort_round(ExpertHostAbort::Runtime); }
-        if (joined && !faulted) { continue; }
-        for (std::size_t other = 0; other < count_; ++other) {
-            if (other != index) { helpers_[other]->abort_round(ExpertHostAbort::OtherHelper); }
-        }
-    }
-    std::exception_ptr first;
-    for (std::size_t index = 0; index < count_; ++index) {
-        try {
-            helpers_[index]->finish_round();
-        } catch (...) {
-            if (!first) { first = std::current_exception(); }
-            stop_after(index);
-        }
-    }
-    if (first) { std::rethrow_exception(first); }
+        return joined && !faulted;
+    });
     if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
 }
 
 void ExpertHelperSet::cancel_and_drain() noexcept {
-    // Every round is cancelled before the first join, so the helpers drain together.
-    for (std::size_t index = 0; index < count_; ++index) { helpers_[index]->cancel_round(); }
-    for (std::size_t index = 0; index < count_; ++index) {
-        helpers_[index]->cancel_and_drain();
-        stop_after(index);
-    }
+    helper_round::cancel_and_drain(std::span(helpers_).first(count_));
 }
 
 void ExpertHelperSet::check_failure() const {
@@ -483,21 +472,15 @@ void ExpertHelperSet::inject_round_fault(ExpertHelperRole role, RoundFault fault
     faults_[role == ExpertHelperRole::Hot ? kHot : kCold] = fault;
 }
 
-template <class Start>
-void ExpertHelperSet::start_every(Start&& start) {
-    for (std::size_t index = 0; index < count_; ++index) {
-        try {
-            if (take_fault(index, RoundFault::Start)) {
-                throw injected_failure(index, RoundFault::Start);
-            }
-            start(index);
-        } catch (...) {
-            // The helpers started so far have no HIP work queued and the 5090 none for the round,
-            // so their cancelled rounds drain at once; the helper that threw has no round.
-            cancel_and_drain();
-            throw;
-        }
+void ExpertHelperSet::check_start_fault(std::size_t index) {
+    if (take_fault(index, RoundFault::Start)) { throw injected_failure(index, RoundFault::Start); }
+}
+
+void ExpertHelperSet::launch_checked(std::size_t index) {
+    if (take_fault(index, RoundFault::Launch)) {
+        throw injected_failure(index, RoundFault::Launch);
     }
+    helpers_[index]->launch_round();
 }
 
 bool ExpertHelperSet::take_fault(std::size_t index, RoundFault fault) noexcept {
@@ -512,17 +495,6 @@ HipError ExpertHelperSet::injected_failure(std::size_t index, RoundFault fault) 
                      : fault == RoundFault::Launch ? "launch"
                                                    : "join") +
                     " failure of the " + (index == kHot ? "hot" : "cold") + " helper");
-}
-
-void ExpertHelperSet::stop_after(std::size_t index) noexcept {
-    const bool poisoned = helpers_[index]->round_poisoned();
-    for (std::size_t later = index + 1; later < count_; ++later) {
-        if (poisoned) {
-            helpers_[later]->abort_round(ExpertHostAbort::OtherHelper);
-        } else {
-            helpers_[later]->cancel_round();
-        }
-    }
 }
 
 std::string ExpertHelperSet::describe() const { return description_; }

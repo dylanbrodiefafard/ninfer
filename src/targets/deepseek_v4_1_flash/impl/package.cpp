@@ -1,6 +1,7 @@
 #include <ninfer/targets/deepseek_v4_1_flash/package.h>
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
+#include "targets/deepseek_v4_1_flash/impl/engine/expert_options.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 
@@ -75,9 +76,21 @@ void Package::validate_options(const EngineOptions& options) {
            "--expert-prefill-activation (the activation profile is fixed at A8)");
     static_cast<void>(validate_expert_helper_option(
         options.expert_helper_pcis, options.expert_helper_roles, Package::model_id));
-    reject(options.expert_residency.mode != ExpertResidency::Static ||
-               options.expert_residency.tuned(),
-           "adaptive expert residency yet (--expert-residency)");
+    // The policy plans no 5090 <-> helper exchange, so the gate that paces them has no meaning.
+    reject(options.expert_residency.criticality_gate.has_value(), "--expert-residency-gate");
+    if (options.expert_residency.tuned() &&
+        options.expert_residency.mode != ExpertResidency::Adaptive) {
+        throw std::invalid_argument(
+            "deepseek-v4.1-flash/gsq-rco-coder: --expert-residency-* parameters need "
+            "--expert-residency adaptive");
+    }
+#ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
+    reject(options.expert_residency.mode == ExpertResidency::Adaptive,
+           "--expert-residency adaptive without NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
+    reject(options.expert_residency.x4_starts.has_value() && options.expert_helper_pcis.empty(),
+           "--expert-residency-x4-rate without --expert-helper-pci");
+    static_cast<void>(resolve_expert_movement(options.expert_residency));
     reject(!options.expert_route_profile_path.empty(), "--expert-route-profile yet");
     reject(!options.speculation_log_path.empty(), "--speculation-log");
     reject(!options.use_cuda_graph, "eager decode (--no-cuda-graph)");

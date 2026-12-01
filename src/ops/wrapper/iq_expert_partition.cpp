@@ -167,4 +167,34 @@ void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
         static_cast<float*>(y.data), tokens, stream);
 }
 
+void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream) {
+    constexpr const char* kOp = "iq_expert_route_counts";
+    const std::int32_t tokens = expert_ids.ne[1];
+    const std::int32_t layers = expert_ids.ne[2];
+    require(expert_ids.dtype == DType::I32 && expert_ids.data != nullptr &&
+                expert_ids.ne[0] == kIqExpertRoutesPerToken && expert_ids.ne[3] == 1 &&
+                tokens >= 1 && tokens <= kIqExpertsMaxTokens && layers >= 1 && layers <= 64,
+            kOp, "expert_ids must be I32 [6,T,L] with T in [1,4096] and L in [1,64]");
+    const std::int64_t column_bytes = std::int64_t{kIqExpertRoutesPerToken} * 4;
+    require(expert_ids.nb[0] == 4 && expert_ids.nb[1] == column_bytes &&
+                expert_ids.nb[2] >= column_bytes * tokens && expert_ids.nb[2] % 4 == 0 &&
+                reinterpret_cast<std::uintptr_t>(expert_ids.data) % 4 == 0,
+            kOp,
+            "each layer's ids must be contiguous [6,T] at a layer stride of at least 24 T "
+            "bytes, a multiple of 4");
+    require(is_tensor(counts, DType::I64, kIqExpertsPerLayer, layers), kOp,
+            "counts must be aligned contiguous I64 [192,L]");
+    const auto ids_begin = reinterpret_cast<std::uintptr_t>(expert_ids.data);
+    const auto ids_end =
+        ids_begin +
+        static_cast<std::uintptr_t>(expert_ids.nb[2]) * static_cast<std::uintptr_t>(layers - 1) +
+        static_cast<std::uintptr_t>(column_bytes * tokens);
+    const auto counts_begin = reinterpret_cast<std::uintptr_t>(counts.data);
+    require(counts_begin >= ids_end || ids_begin >= counts_begin + counts.bytes(), kOp,
+            "counts must be disjoint from expert_ids");
+    detail::iq_expert_route_counts_launch(static_cast<const std::int32_t*>(expert_ids.data),
+                                          expert_ids.nb[2] / 4, tokens, layers,
+                                          static_cast<std::int64_t*>(counts.data), stream);
+}
+
 } // namespace ninfer::ops

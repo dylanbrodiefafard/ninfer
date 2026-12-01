@@ -961,7 +961,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
-| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash (one address) expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Repeatable once with a distinct address; two addresses resolve roles and then fail startup ([CLI](cli.md#experimental-flash-next-expert-helper)) | unset |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Repeatable once with a distinct address; two addresses resolve roles but two-helper execution is refused ([CLI](cli.md#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): the hot-helper rule ([CLI](cli.md#experimental-flash-next-expert-helper)) | `auto` with two addresses |
 | `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
@@ -991,7 +991,7 @@ Its version-1 JSON contains `identity: {model_id, weights_id}`, `uptime_s`, `rou
 `hit_rate`, `miss_bytes`, and integer `decode_lookups[48][512]` in layer-major order.
 `hit_rate` is the **global routed-set residency rate**: `(lookups - misses) / lookups` (zero
 before any lookup). With the expert helper enabled, lookups include every distinct helper-owned
-expert routed in that layer/round, and those immutable helper-resident records count as hits.
+expert routed in that layer/round, and records resident on the helper count as hits.
 Misses count only non-resident local records demanded on the NVIDIA primary; `miss_bytes` is
 that logical demand times each codec's record size. It excludes helper activation/partial
 exchange bytes and speculative staging of unused records, so it is not measured PCIe traffic.
@@ -1182,34 +1182,39 @@ Run `./build/apps/ninfer-serve --help` for the exact option contract.
 
 ### Experimental expert-helper startup
 
-For Flash-Next only, add `--expert-helper-pci 0000:13:00.0` to the usual server command in an
+For Flash-Next or DeepSeek-V4.1-Flash, add `--expert-helper-pci 0000:13:00.0` to the usual server command in an
 [opt-in dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container).
 The address must be a complete hexadecimal domain:bus:device.function (device 00–1f, function
 0–7); it is normalized to lowercase. Empty/malformed addresses, a different model identity or
 an OFF build are rejected. There is no request JSON field or per-request toggle; OpenAI and
-Anthropic schemas are unchanged. Omitting the flag keeps the ordinary CUDA path. The server environment needs
+Anthropic schemas are unchanged. Omitting the flag keeps expert computation on the CUDA path.
+A second address resolves the hot and cold roles but does not enable two-helper execution.
+DeepSeek validates the PCIe link classes and refuses before creating a device context or uploading
+weights; see [CLI](cli.md#experimental-flash-next-expert-helper). The server environment needs
 `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` and `HIP_VISIBLE_DEVICES=0`: HIP also honors
 `CUDA_VISIBLE_DEVICES` as its device filter, which hides the R9700 when it selects the NVIDIA
 primary (see [CLI](cli.md#experimental-flash-next-expert-helper)). `--expert-residency adaptive`
-and its `--expert-residency-*` parameters (see [CLI](cli.md)) move records between the cards and
-host RAM while serving; the default `static` keeps the startup placement.
+and its [tuning options](cli.md#common-options) follow decayed decode/verification traffic;
+`static` (the default) keeps the compiled-profile startup placement. DeepSeek exchanges host
+records with either GPU's fixed slots, never directly between GPUs, and also supports adaptive
+residency on the 5090 alone in the HIP-enabled build. Flash-Next requires a helper for adaptive
+residency.
 
-One gfx1201 R9700 holds an immutable, compiled-profile-selected subset of routed experts for
-packed decode/verification. One RTX 5090 remains primary; prefill, shared experts, routing,
-n-gram state and drafting stay local. Upload checksum and startup nonce validation precede
-readiness. Missing/unsupported devices or failed initialization/exchange fail startup, never
-silently fall back. A failed helper round is drained and cannot publish output or cache state.
-This adds 192 MiB of transient startup read slots and up to about 34 MiB of pinned exchange storage,
-not another host copy of the expert arena. Startup logs and Engine memory summaries separate
-helper VRAM from primary fixed/KV-lendable cache and CUDA panels (included in workspace).
+The R9700 computes its routed subset in decode, verification and prefill. Shared experts,
+routing, n-gram or Engram state, and drafting stay on the RTX 5090. Upload checksum and startup
+nonce validation precede readiness. Missing or unsupported devices and failed initialization
+fail startup; failed helper rounds cannot publish output or cache state. There is no fallback.
+Startup logs and Engine memory summaries separate helper VRAM from primary memory. Flash-Next
+uses 192 MiB of transient record read slots, a prefill mailbox ring (about 81 MiB at 4,096
+columns), and pinned decode exchange storage sized to its round capacity, not another host copy
+of the expert arena. See [CLI](cli.md#experimental-flash-next-expert-helper) for the memory breakdown.
 
-The FP32 partial join changes reduction association, not represented weights; cross-mode output
-need not be bitwise identical. Which experts run on the primary in decode and verification also
-follows the mirrors that earlier traffic placed, so with the helper a repeated greedy request can
-differ from its earlier run. Helper-enabled inference, Engine lifecycle, protocol smoke and performance qualification
-remain pending. CUDA-only performance results do not qualify this
-experimental option. `--expert-route-profile` remains output-only; no runtime placement JSON
-input is supported.
+The helper returns its FP32 partial rounded to BF16. Earlier traffic can change which experts
+contribute to that partial (Flash-Next mirrors or adaptive residency with either model), so a
+repeated greedy request need not produce identical tokens. Helper-enabled inference, Engine
+lifecycle, protocol smoke and performance qualification remain pending for production; CUDA-only
+measurements do not qualify this experimental option. Flash-Next's `--expert-route-profile` is output-only;
+no runtime placement JSON input is supported.
 
 ## Metrics
 

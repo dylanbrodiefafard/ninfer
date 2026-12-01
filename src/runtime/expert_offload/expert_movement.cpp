@@ -12,14 +12,6 @@
 namespace ninfer::runtime::expert_offload {
 namespace {
 
-static_assert(kExpertCodecs == 2, "ExpertMovementEpoch holds the RAM lookups of two codecs");
-
-using ops::MoeExpertCodec;
-
-std::size_t record_bytes(MoeExpertCodec codec) {
-    return static_cast<std::size_t>(ops::moe_expert_record_bytes(codec));
-}
-
 std::size_t kind_index(ExpertExchangeKind kind) { return static_cast<std::size_t>(kind); }
 
 std::size_t edge_index(ExpertMoveEdge edge) { return static_cast<std::size_t>(edge); }
@@ -39,8 +31,8 @@ struct ExpertMovement::Exchange {
     enum class Phase : std::uint8_t { CopyDown, CopyUp, CopyDownToBank, Done };
 
     ExpertExchange plan;
-    MoeExpertCodec codec = MoeExpertCodec::F3G32;
-    std::size_t bytes    = 0;
+    ExpertRecordClass record_class = ExpertRecordClass{0};
+    std::size_t bytes              = 0;
     ExpertSlotId up_from, down_from, down_ram, staging;
     Phase phase = Phase::CopyDown;
     // The Gen5 copy and the x4 copy of the current phase, and PrimaryHelper's staging copy.
@@ -51,18 +43,37 @@ struct ExpertMovement::Exchange {
     bool down_committed = false;
 };
 
+namespace {
+
+std::size_t classes_of(const ExpertMovement::Resources& resources) {
+    if (resources.directory == nullptr) {
+        throw std::invalid_argument("ExpertMovement: incomplete resources");
+    }
+    return resources.directory->classes();
+}
+
+} // namespace
+
 ExpertMovement::ExpertMovement(const ExpertMovementParams& params,
                                std::span<const std::uint64_t> prior, Resources resources)
-    : policy_(params, prior), resources_(std::move(resources)),
+    : policy_(params, prior, classes_of(resources)), resources_(std::move(resources)),
       snapshot_locations_(prior.size(), ExpertLocation::Primary), previous_(prior.size(), 0) {
-    if (resources_.directory == nullptr || !resources_.device ||
-        resources_.checksums.size() != prior.size() ||
+    const bool checksums = resources_.checksums.size() == prior.size() ||
+                           (resources_.checksums.empty() && !params.verify_moves);
+    if (!resources_.device || !checksums ||
         static_cast<std::size_t>(resources_.directory->records()) != prior.size()) {
         throw std::invalid_argument("ExpertMovement: incomplete resources");
     }
 }
 
 ExpertMovement::~ExpertMovement() = default;
+
+std::uint64_t ExpertMovement::checksum(std::int32_t code) const {
+    if (resources_.checksums.empty()) {
+        throw std::logic_error("ExpertMovement: the Program keeps no record checksums");
+    }
+    return resources_.checksums.at(static_cast<std::size_t>(code));
+}
 
 ExpertMovementTelemetry ExpertMovement::take_telemetry() {
     const ExpertDirectory& directory = *resources_.directory;
@@ -115,7 +126,8 @@ ExpertMovement::StartCheck ExpertMovement::check_start(const ExpertExchange& pla
     const ExpertDirectory& directory = *resources_.directory;
     if (plan.up < 0 || plan.down < 0 || plan.up >= directory.records() ||
         plan.down >= directory.records() || plan.up == plan.down || directory.busy(plan.up) ||
-        directory.busy(plan.down) || directory.codec(plan.up) != directory.codec(plan.down)) {
+        directory.busy(plan.down) ||
+        directory.record_class(plan.up) != directory.record_class(plan.down)) {
         return StartCheck::Invalid;
     }
     ExpertLocation up = ExpertLocation::Ram, down = ExpertLocation::Primary;
@@ -135,7 +147,7 @@ ExpertMovement::StartCheck ExpertMovement::check_start(const ExpertExchange& pla
         return StartCheck::Invalid;
     }
     const auto free =
-        std::ranges::count_if(directory.pool(ExpertLocation::Ram, directory.codec(plan.up)),
+        std::ranges::count_if(directory.pool(ExpertLocation::Ram, directory.record_class(plan.up)),
                               [](const ExpertSlot& slot) { return slot.record < 0 && !slot.busy; });
     if (free >= slack) { return StartCheck::Ready; }
     // Slack returns only as exchanges finish and fences pass; with neither pending it never will.
@@ -147,16 +159,16 @@ void ExpertMovement::start(const ExpertExchange& plan) {
     auto exchange              = std::make_unique<Exchange>();
     Exchange& x                = *exchange;
     x.plan                     = plan;
-    x.codec                    = directory.codec(plan.up);
-    x.bytes                    = record_bytes(x.codec);
+    x.record_class             = directory.record_class(plan.up);
+    x.bytes                    = directory.class_bytes(x.record_class);
     x.up_from                  = directory.slot_of(plan.up);
     x.down_from                = directory.slot_of(plan.down);
     directory.set_busy(plan.up, true);
     directory.set_busy(plan.down, true);
     directory.reserve_occupied(x.down_from, plan.down);
-    x.down_ram = directory.reserve(ExpertLocation::Ram, x.codec);
+    x.down_ram = directory.reserve(ExpertLocation::Ram, x.record_class);
     if (plan.kind == ExpertExchangeKind::PrimaryHelper) {
-        x.staging = directory.reserve(ExpertLocation::Ram, x.codec);
+        x.staging = directory.reserve(ExpertLocation::Ram, x.record_class);
     }
     if (x.down_ram.index < 0 ||
         (plan.kind == ExpertExchangeKind::PrimaryHelper && x.staging.index < 0)) {
@@ -170,7 +182,7 @@ void ExpertMovement::verify_ram_copy(std::int32_t code, ExpertSlotId slot) const
     if (!policy_.params().verify_moves) { return; }
     const ExpertDirectory& directory = *resources_.directory;
     const ExpertSlot& target         = directory.slot(slot);
-    const std::span<const std::byte> bytes(target.host, record_bytes(directory.codec(code)));
+    const std::span<const std::byte> bytes(target.host, directory.record_bytes(code));
     if (expert_record_checksum(bytes) != resources_.checksums[static_cast<std::size_t>(code)]) {
         throw ExpertMoveError("expert movement: record " + std::to_string(code) +
                               " arrived in RAM with a wrong checksum");
@@ -191,26 +203,33 @@ void ExpertMovement::poll_epoch(cudaStream_t stream) {
         device.retire(ticket);
         const std::span<const std::int64_t> counts = device.snapshot_counts();
         const std::span<const std::int32_t> slots  = device.snapshot_slots();
-        if (counts.size() != previous_.size() || slots.size() != previous_.size()) {
+        if (counts.size() != previous_.size() ||
+            (!slots.empty() && slots.size() != previous_.size())) {
             throw std::logic_error("ExpertMovement: a snapshot does not hold one entry per record");
         }
+        // Without a flex cache no record is ever flex-held.
+        const auto flex_held = [&slots](std::size_t code) {
+            return !slots.empty() && slots[code] >= 0;
+        };
         std::vector<std::int64_t> epoch(counts.size());
         for (std::size_t code = 0; code < counts.size(); ++code) {
             epoch[code] = counts[code] - previous_[code];
         }
         previous_.assign(counts.begin(), counts.end());
-        ExpertRamLookups ram;
+        const std::size_t classes = resources_.directory->classes();
+        ExpertRamLookups ram{.flex   = std::vector<std::int64_t>(classes, 0),
+                             .mapped = std::vector<std::int64_t>(classes, 0)};
         for (std::size_t code = 0; code < epoch.size(); ++code) {
             if (snapshot_locations_[code] != ExpertLocation::Ram) { continue; }
-            const auto codec = static_cast<std::size_t>(
-                resources_.directory->codec(static_cast<std::int32_t>(code)));
-            (slots[code] >= 0 ? ram.flex : ram.mapped)[codec] += epoch[code];
+            const std::size_t c =
+                index_of(resources_.directory->record_class(static_cast<std::int32_t>(code)));
+            (flex_held(code) ? ram.flex : ram.mapped)[c] += epoch[code];
         }
         policy_.observe(epoch, ram);
         ExpertMovementEpoch record{.rounds = snapshot_rounds_};
         for (std::size_t code = 0; code < epoch.size(); ++code) {
             // P records are never flex-held in helper mode; a flex slot copies an H or RAM record.
-            const bool flex         = slots[code] >= 0;
+            const bool flex         = flex_held(code);
             ExpertServedFrom served = ExpertServedFrom::Primary;
             switch (snapshot_locations_[code]) {
             case ExpertLocation::Primary:
@@ -245,9 +264,10 @@ void ExpertMovement::poll_epoch(cudaStream_t stream) {
         if (plan.gate_closed) { ++stats_.gate_closed_epochs; }
         record.gate_open  = !plan.gate_closed;
         record.cost_stops = plan.cost_stops;
-        for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
-            record.ram_flex[codec]   = policy_.ram_flex_lookups(codec);
-            record.ram_mapped[codec] = policy_.ram_mapped_lookups(codec);
+        for (std::size_t c = 0; c < classes; ++c) {
+            record.ram_flex.push_back(policy_.ram_flex_lookups(static_cast<ExpertRecordClass>(c)));
+            record.ram_mapped.push_back(
+                policy_.ram_mapped_lookups(static_cast<ExpertRecordClass>(c)));
         }
         if (resources_.record_epochs) { recent_epochs_.push_back(record); }
         return;
@@ -305,7 +325,8 @@ bool ExpertMovement::service(cudaStream_t stream) {
         if (!device.done(fence.ticket)) { return false; }
         device.retire(fence.ticket);
         if (params.poison_freed) {
-            std::memset(directory.slot(fence.slot).host, 0xFF, record_bytes(fence.slot.codec));
+            std::memset(directory.slot(fence.slot).host, 0xFF,
+                        directory.class_bytes(fence.slot.record_class));
         }
         directory.release(fence.slot);
         return true;
@@ -468,25 +489,22 @@ bool ExpertMovement::service(cudaStream_t stream) {
          first += ExpertMovementDevice::kMaxCommitEntries) {
         const std::size_t last =
             std::min(commits.size(), first + ExpertMovementDevice::kMaxCommitEntries);
-        std::vector<ExpertCommitEntry> entries;
+        std::vector<ExpertCommit> moves;
         std::vector<Ticket> after;
         for (std::size_t i = first; i < last; ++i) {
             const Commit& commit = commits[i];
             if (commit.after) { after.push_back(*commit.after); }
-            entries.push_back(directory.commit(commit.code, commit.from, commit.to));
+            moves.push_back(directory.commit(commit.code, commit.from, commit.to));
         }
-        device.commit(entries, after, stream);
+        device.commit(moves, after, stream);
         for (std::size_t i = first; i < last; ++i) {
             Commit& commit = commits[i];
             if (commit.from.location == ExpertLocation::Helper) {
                 device.write_bank_entry(commit.code, 0, std::nullopt);
             }
             if (commit.to.location == ExpertLocation::Helper) {
-                device.write_bank_entry(
-                    commit.code,
-                    directory.slot(commit.to).address |
-                        static_cast<std::uint64_t>(directory.codec(commit.code)),
-                    commit.bank_after);
+                device.write_bank_entry(commit.code, directory.slot(commit.to).address,
+                                        commit.bank_after);
             }
             if (commit.after) { device.retire(*commit.after); }
             if (commit.bank_after) { device.retire(*commit.bank_after); }

@@ -61,14 +61,11 @@ void validate_expert_helper_build(std::span<const std::string> pcis,
 
 std::optional<ExpertHelperRoleAssignment>
 validate_expert_helper_option(std::span<const std::string> pcis,
-                              std::optional<ExpertHelperRoles> roles, std::string_view model_id) {
+                              std::optional<ExpertHelperRoles> roles, std::string_view model_id,
+                              const std::filesystem::path& sysfs_root) {
     if (pcis.empty() && !roles) { return std::nullopt; }
-    if (model_id == "deepseek-v4.1-flash") {
-        if (roles || pcis.size() > 1) {
-            throw std::invalid_argument("deepseek-v4.1-flash takes one --expert-helper-pci "
-                                        "address and no --expert-helper-roles");
-        }
-    } else if (model_id != "qwen3.8-flash-next") {
+    const bool deepseek = model_id == "deepseek-v4.1-flash";
+    if (!deepseek && model_id != "qwen3.8-flash-next") {
         throw std::invalid_argument("--expert-helper-pci and --expert-helper-roles apply only to "
                                     "qwen3.8-flash-next and deepseek-v4.1-flash, not '" +
                                     std::string(model_id) + "'");
@@ -76,8 +73,36 @@ validate_expert_helper_option(std::span<const std::string> pcis,
     validate_expert_helper_build(pcis, roles);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (pcis.size() == kMaxExpertHelpers) {
-        return resolve_expert_helper_roles("/sys", pcis, roles.value_or(ExpertHelperRoles::Auto));
+        auto assignment =
+            resolve_expert_helper_roles(sysfs_root, pcis, roles.value_or(ExpertHelperRoles::Auto));
+        if (deepseek) {
+            // Minimum classes, including a Gen5 x8 or wider hot root port. A throughput product
+            // alone (such as Gen4 x16 for the hot root port) does not establish that class.
+            constexpr std::int32_t hot_speed_dgts  = 320;
+            constexpr std::int32_t hot_width       = 8;
+            constexpr std::int32_t cold_speed_dgts = 160;
+            constexpr std::int32_t cold_width      = 4;
+            const auto& hot                        = assignment.paths[assignment.hot];
+            const auto& cold                       = assignment.paths[assignment.cold()];
+            const auto& hot_root                   = hot.devices.back();
+            if (assignment.shared_uplink || hot_root.max_speed_dgts < hot_speed_dgts ||
+                hot_root.trained_width < hot_width ||
+                cold.devices.back().trained_width < cold_width ||
+                hot.capacity() < hot_speed_dgts * hot_width ||
+                cold.capacity() < cold_speed_dgts * cold_width) {
+                throw std::invalid_argument(
+                    "deepseek-v4.1-flash two-helper placement needs independent paths "
+                    "with at least Gen5 x8 hot and Gen4 x4 cold capacity; " +
+                    describe(assignment, pcis));
+            }
+            throw std::invalid_argument(
+                "deepseek-v4.1-flash two-helper execution is not GPU-qualified; " +
+                describe(assignment, pcis));
+        }
+        return assignment;
     }
+#else
+    static_cast<void>(sysfs_root);
 #endif
     return std::nullopt;
 }

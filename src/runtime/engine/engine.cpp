@@ -1,6 +1,8 @@
 #include "ninfer/engine.h"
 
+#include "artifact/reader.h"
 #include "core/device.h"
+#include "core/expert_helper_pci.h"
 #include "core/startup_phase.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/types.h"
@@ -43,6 +45,15 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 
 EngineOptions checked_startup_options(EngineOptions options) {
     targets::validate_expert_helper_build(options.expert_helper_pcis, options.expert_helper_roles);
+    if (options.expert_helper_pcis.size() == kMaxExpertHelpers) {
+        // Two-address admission is host-only, even for callers bypassing CLI/server preflight.
+        const artifact::Reader metadata(options.artifact_path);
+        if (metadata.identity().model_id == targets::DeepSeekV4_1Flash::model_id) {
+            static_cast<void>(targets::validate_expert_helper_option(options.expert_helper_pcis,
+                                                                     options.expert_helper_roles,
+                                                                     metadata.identity().model_id));
+        }
+    }
     return options;
 }
 

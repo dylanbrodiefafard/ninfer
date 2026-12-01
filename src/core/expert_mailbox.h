@@ -95,6 +95,9 @@ public:
     // outcome. Repeated calls return the recorded outcome; true at an idle boundary.
     [[nodiscard]] bool join_helper_streams() noexcept;
     [[nodiscard]] ExpertWireFailure failure() const;
+    // For best-effort fault attribution while draining a helper set: never reads active wire
+    // records. None means that no settled failure is available.
+    [[nodiscard]] ExpertWireError settled_error() const noexcept;
     // At an idle boundary: true when a fatal failure is latched or a runtime join failed, so no
     // drain can make the mailbox reusable. A benign Cancelled record that recovery could not clear
     // also refuses begin but is not counted. False while a round is active.

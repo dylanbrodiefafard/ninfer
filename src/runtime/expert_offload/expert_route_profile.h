@@ -23,10 +23,10 @@ struct ExpertMovementEpoch {
     std::array<std::uint64_t, kExpertServedFromClasses> lookups{};
     std::array<std::int64_t, 3> exchanges{};
     bool gate_open = true;
-    // The policy's decayed RAM lookups per codec (NVFP4, F3) that a flex slot served and that a
-    // mapped read served after this epoch, so h = flex / (flex + mapped), and the zips the epoch's
-    // plan ended at a non-positive modelled gain.
-    std::array<double, 2> ram_flex{}, ram_mapped{};
+    // The policy's decayed RAM lookups per record class (the MoE family: NVFP4, F3) that a flex
+    // slot served and that a mapped read served after this epoch, so h = flex / (flex + mapped),
+    // and the zips the epoch's plan ended at a non-positive modelled gain.
+    std::vector<double> ram_flex, ram_mapped;
     std::int64_t cost_stops = 0;
 };
 

@@ -244,7 +244,7 @@ std::size_t tail_store_mapping_bytes(const LoadedModel& model,
                                      const ExpertHelperPlacement& placement,
                                      ExpertResidencyMode residency) {
     std::size_t bytes = residency == ExpertResidencyMode::Adaptive
-                            ? host_registration_device_bytes(kExpertRamSlackBytes)
+                            ? host_registration_device_bytes(kMoeRamSlackBytes)
                             : 0;
     for (const std::size_t chunk : ExpertHostStore::chunk_sizes(
              model.expert_records().codecs(), kExpertHostChunkBytes, tail_records(placement))) {
@@ -295,14 +295,15 @@ std::pair<ExpertSlotPlan, std::size_t> plan_helper_fixed_slots(const LoadedModel
 }
 
 // The slack slots of the adaptive RAM pool's chunk, F3 slots first, by codec tag.
-std::array<std::vector<ExpertSlot>, kExpertCodecs> ram_slack_slots(const HostPinnedArena& chunk) {
+std::array<std::vector<ExpertSlot>, kMoeExpertClasses>
+ram_slack_slots(const HostPinnedArena& chunk) {
     void* device = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer(&device, chunk.base(), 0));
-    std::array<std::vector<ExpertSlot>, kExpertCodecs> slots;
+    std::array<std::vector<ExpertSlot>, kMoeExpertClasses> slots;
     std::size_t offset = 0;
     for (const auto codec : {ops::MoeExpertCodec::F3G32, ops::MoeExpertCodec::Nvfp4G16}) {
         const auto bytes = static_cast<std::size_t>(ops::moe_expert_record_bytes(codec));
-        for (std::int32_t slot = 0; slot < kExpertRamSlackSlots; ++slot) {
+        for (std::int32_t slot = 0; slot < kMoeRamSlackSlots; ++slot) {
             slots[static_cast<std::size_t>(codec)].push_back(
                 {.address = reinterpret_cast<std::uint64_t>(device) + offset,
                  .host    = static_cast<std::byte*>(chunk.base()) + offset});
@@ -453,11 +454,11 @@ ExpertRecords load_helper_expert_records(const LoadedModel& model, const Program
             std::size_t total_bytes       = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_before_bytes, &total_bytes));
             records.tail.emplace(source.codecs(), kExpertHostChunkBytes, tail_records(placement));
-            if (adaptive) { records.slack.emplace(kExpertRamSlackBytes); }
+            if (adaptive) { records.slack.emplace(kMoeRamSlackBytes); }
             CUDA_CHECK(cudaMemGetInfo(&free_after_bytes, &total_bytes));
             check_host_registration(
                 "the expert tail store",
-                records.store().kept_bytes() + (adaptive ? kExpertRamSlackBytes : 0),
+                records.store().kept_bytes() + (adaptive ? kMoeRamSlackBytes : 0),
                 free_before_bytes, free_after_bytes, planned_tail_mapping_bytes);
             // Only tail records have a host copy: mapped reads and cache admission both rely on it.
             for (std::size_t index = 0; index < source.codecs().size(); ++index) {
@@ -1179,8 +1180,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         // unwind stops and joins the scan first.
         NgramScan scan;
         if (options.ngram_ram_capacity_bytes != 0) {
-            const std::uint64_t pending_bytes = tail_store_bytes(model, helpers_->placement()) +
-                                                (adaptive ? kExpertRamSlackBytes : 0);
+            const std::uint64_t pending_bytes =
+                tail_store_bytes(model, helpers_->placement()) + (adaptive ? kMoeRamSlackBytes : 0);
             scan.start(table_, options.ngram_ram_capacity_bytes, pending_bytes);
         }
         records_ = timed_startup_phase("expert-record-pass", [&] {
@@ -1214,7 +1215,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         const std::vector<std::uint64_t> bank_addresses = helper.bank_addresses();
         const auto slack_slots = records_.slack
                                      ? ram_slack_slots(*records_.slack)
-                                     : std::array<std::vector<ExpertSlot>, kExpertCodecs>{};
+                                     : std::array<std::vector<ExpertSlot>, kMoeExpertClasses>{};
         residency_.populate_tiers(
             records_.store(), fixed, kExpertHelperCalibCounts, device.stream,
             ExpertTiers{.primary_slots       = placement.primary_slot,
@@ -1231,7 +1232,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             residency_.set_refill_copy_delay(options.expert_movement.reader_delay_us);
             auto movement_device =
                 std::make_unique<ExpertMovementCudaHip>(ExpertMovementCudaHip::Resources{
-                    .residency    = &residency_,
+                    .tables       = &residency_,
                     .helpers      = helpers_.get(),
                     .route_counts = forward_.decode_route_counts(),
                     .fill_stream  = forward_.fill_stream(),
@@ -1296,7 +1297,7 @@ std::int32_t Program::verify_helper_mirrors() {
     for (std::size_t code = 0; code < addresses.size(); ++code) {
         const std::uint64_t address = addresses[code] & ~std::uint64_t{1};
         const auto record           = static_cast<std::int32_t>(code);
-        if (address == 0 || !directory.mirror_record(record)) { continue; }
+        if (address == 0 || !moe_mirror_record(directory, record)) { continue; }
         if (!helpers_->hot().begin_mirror_readback(
                 directory.slot(directory.slot_of(record)).address)) {
             throw std::logic_error("mirror comparison requires settled readback staging");
@@ -1337,7 +1338,7 @@ void Program::report_helper_routes() {
               : location == ExpertLocation::Helper ? 1
                                                    : 2] += lookups;
         if (location == ExpertLocation::Ram &&
-            directory.codec(record) == ops::MoeExpertCodec::F3G32) {
+            moe_codec(directory.record_class(record)) == ops::MoeExpertCodec::F3G32) {
             tail_f3_lookups += lookups;
         }
     }
@@ -1376,8 +1377,7 @@ std::int32_t Program::verify_bank_records(std::span<const std::int32_t> records)
         if (directory.location(record) != ExpertLocation::Helper || directory.busy(record)) {
             continue;
         }
-        const auto bytes =
-            static_cast<std::size_t>(ops::moe_expert_record_bytes(directory.codec(record)));
+        const auto bytes = directory.record_bytes(record);
         if (helpers_->hot().bank_record_checksum(record, bytes) != movement_->checksum(record)) {
             throw ExpertMoveError("expert residency: record " + std::to_string(record) +
                                   " reads stale or wrong bytes in a helper kernel");
@@ -1425,7 +1425,7 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     std::vector<std::uint32_t> want_local(local.size()), want_eligible(local.size()),
         want_mirror(local.size());
-    directory.write_bitsets(want_local, want_eligible, want_mirror);
+    moe_write_bitsets(directory, want_local, want_eligible, want_mirror);
     if (local != want_local || eligible != want_eligible || mirror != want_mirror) {
         throw ExpertMoveError("expert residency: a device bitset differs from the directory");
     }
@@ -1433,7 +1433,7 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
     for (std::size_t code = 0; code < entries; ++code) {
         const auto record = static_cast<std::int32_t>(code);
         // Pool slots [0, fixed) hold pinned P records; flex slots follow.
-        const auto tag             = static_cast<std::size_t>(directory.codec(record));
+        const auto tag             = index_of(directory.record_class(record));
         const Tensor& flex_address = residency_.cache().pools[tag].flex_address;
         const std::size_t flex_slots =
             flex_address.data == nullptr ? 0 : static_cast<std::size_t>(flex_address.ne[0]);
@@ -1444,13 +1444,13 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
         const bool in_bank      = directory.location(record) == ExpertLocation::Helper;
         const std::uint64_t bank_entry =
             in_bank ? directory.slot(directory.slot_of(record)).address |
-                          static_cast<std::uint64_t>(directory.codec(record))
+                          static_cast<std::uint64_t>(moe_codec(directory.record_class(record)))
                     : 0;
         // A flex-held record's expert entry names its flex slot, which it must own.
         const bool flex_owned =
             flex && owners[tag][static_cast<std::size_t>(slot_index[code])] == record;
-        if (host[code] != directory.host_entry(record) || (flex && !flex_owned) ||
-            (!flex && expert[code] != directory.durable_expert_entry(record)) ||
+        if (host[code] != moe_durable_host_entry(directory, record) || (flex && !flex_owned) ||
+            (!flex && expert[code] != moe_durable_expert_entry(directory, record)) ||
             bank[code] != bank_entry) {
             throw ExpertMoveError("expert residency: record " + std::to_string(code) +
                                   " has table entries other than the directory's");
@@ -1470,7 +1470,7 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
     for (const std::int32_t record : records) {
         const ExpertSlotId id  = directory.slot_of(record);
         const ExpertSlot& slot = directory.slot(id);
-        const auto bytes       = static_cast<std::size_t>(ops::moe_expert_record_bytes(id.codec));
+        const auto bytes       = directory.class_bytes(id.record_class);
         std::span<const std::byte> data;
         if (id.location == ExpertLocation::Ram) {
             data = {slot.host, bytes};

@@ -88,9 +88,9 @@ std::uint64_t flex_address(std::int32_t slot) {
     return kFlexBase + static_cast<std::uint64_t>(slot) * kSlotSpan;
 }
 
-// Records per location and codec ([location][codec]); RAM gets kExpertRamSlackSlots more slots
+// Records per location and codec ([location][codec]); RAM gets kMoeRamSlackSlots more slots
 // of each codec.
-using Counts = std::array<std::array<std::int32_t, kExpertCodecs>, kExpertLocations>;
+using Counts = std::array<std::array<std::int32_t, kMoeExpertClasses>, kExpertLocations>;
 
 // A placement of one layer: codecs, slot pools and the RAM pool's bytes. Every record's bytes are
 // a random template of its codec with word 0 replaced by its stamp.
@@ -104,10 +104,11 @@ public:
         }
         std::shuffle(order.begin(), order.end(), rng);
         codecs_.resize(kRecords);
-        std::array<std::array<std::vector<std::int32_t>, kExpertCodecs>, kExpertLocations> members;
+        std::array<std::array<std::vector<std::int32_t>, kMoeExpertClasses>, kExpertLocations>
+            members;
         std::size_t next = 0;
         for (std::size_t location = 0; location < kExpertLocations; ++location) {
-            for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+            for (std::size_t codec = 0; codec < kMoeExpertClasses; ++codec) {
                 for (std::int32_t i = 0; i < counts[location][codec]; ++i) {
                     const std::int32_t code                 = order.at(next++);
                     codecs_[static_cast<std::size_t>(code)] = static_cast<MoeExpertCodec>(codec);
@@ -117,9 +118,9 @@ public:
         }
         check(next == order.size(), "counts must place every record");
         std::size_t ram_bytes = 0;
-        for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+        for (std::size_t codec = 0; codec < kMoeExpertClasses; ++codec) {
             const std::size_t slots = members[at(ExpertLocation::Ram)][codec].size() +
-                                      static_cast<std::size_t>(kExpertRamSlackSlots);
+                                      static_cast<std::size_t>(kMoeRamSlackSlots);
             ram_bytes += slots * bytes_of(static_cast<MoeExpertCodec>(codec));
         }
         ram_.assign(ram_bytes + ops::kMoeRecordAlignment, std::byte{0});
@@ -128,19 +129,19 @@ public:
                                              ops::kMoeRecordAlignment);
         ram_begin_      = reinterpret_cast<std::uint64_t>(host);
         ram_end_        = ram_begin_ + ram_bytes;
-        for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+        for (std::size_t codec = 0; codec < kMoeExpertClasses; ++codec) {
             templates_[codec].resize(bytes_of(static_cast<MoeExpertCodec>(codec)) / 8);
             for (std::uint64_t& word : templates_[codec]) { word = rng(); }
         }
+        for (auto& location : pools_) { location.resize(kMoeExpertClasses); }
         for (std::size_t location = 0; location < kExpertLocations; ++location) {
-            for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+            for (std::size_t codec = 0; codec < kMoeExpertClasses; ++codec) {
                 const auto loc   = static_cast<ExpertLocation>(location);
                 const auto bytes = bytes_of(static_cast<MoeExpertCodec>(codec));
                 const std::vector<std::int32_t>& codes = members[location][codec];
                 const std::size_t slots =
-                    codes.size() + (loc == ExpertLocation::Ram
-                                        ? static_cast<std::size_t>(kExpertRamSlackSlots)
-                                        : 0);
+                    codes.size() +
+                    (loc == ExpertLocation::Ram ? static_cast<std::size_t>(kMoeRamSlackSlots) : 0);
                 for (std::size_t index = 0; index < slots; ++index) {
                     ExpertSlot slot;
                     slot.record = index < codes.size() ? codes[index] : -1;
@@ -176,7 +177,10 @@ public:
     [[nodiscard]] std::unique_ptr<ExpertDirectory> directory() const {
         for (const ExpertSlot& slot : pools_[at(ExpertLocation::Ram)][0]) { restore(slot); }
         for (const ExpertSlot& slot : pools_[at(ExpertLocation::Ram)][1]) { restore(slot); }
-        return std::make_unique<ExpertDirectory>(codecs_, pools_);
+        std::vector<ExpertRecordClass> classes;
+        classes.reserve(codecs_.size());
+        for (const MoeExpertCodec codec : codecs_) { classes.push_back(moe_record_class(codec)); }
+        return std::make_unique<ExpertDirectory>(classes, kMoeClassBytes, pools_);
     }
 
     [[nodiscard]] MoeExpertCodec codec(std::int32_t code) const {
@@ -222,7 +226,7 @@ private:
     ExpertDirectory::Pools pools_;
     std::vector<std::byte> ram_;
     std::uint64_t ram_begin_ = 0, ram_end_ = 0;
-    std::array<std::vector<std::uint64_t>, kExpertCodecs> templates_;
+    std::array<std::vector<std::uint64_t>, kMoeExpertClasses> templates_;
     std::vector<std::uint64_t> checksums_;
 };
 
@@ -242,16 +246,16 @@ public:
           mirror_(kWords), route_counts_(kRecords, 0) {
         for (std::int32_t code = 0; code < kRecords; ++code) {
             const auto r                = static_cast<std::size_t>(code);
-            expert_[r]                  = directory.durable_expert_entry(code);
-            host_[r]                    = directory.host_entry(code);
+            expert_[r]                  = moe_durable_expert_entry(directory, code);
+            host_[r]                    = moe_durable_host_entry(directory, code);
             const ExpertSlotId id       = directory.slot_of(code);
             const std::uint64_t address = directory.slot(id).address;
             if (id.location == ExpertLocation::Helper) {
-                bank_[r] = address | static_cast<std::uint64_t>(id.codec);
+                bank_[r] = address | static_cast<std::uint64_t>(moe_codec(id.record_class));
             }
             if (id.location != ExpertLocation::Ram) { content_[address] = code; }
         }
-        directory.write_bitsets(local_, eligible_, mirror_);
+        moe_write_bitsets(directory, local_, eligible_, mirror_);
     }
 
     // ExpertMovementDevice.
@@ -289,9 +293,11 @@ public:
         copy_tickets_.erase(ticket);
     }
 
-    void commit(std::span<const ExpertCommitEntry> entries, std::span<const Ticket> after,
+    void commit(std::span<const ExpertCommit> moves, std::span<const Ticket> after,
                 cudaStream_t /*stream*/) override {
-        check(!entries.empty() && entries.size() <= kMaxCommitEntries, "commit batch size");
+        check(!moves.empty() && moves.size() <= kMaxCommitEntries, "commit batch size");
+        std::vector<ExpertCommitEntry> entries;
+        for (const ExpertCommit& move : moves) { entries.push_back(moe_commit_entry(move)); }
         for (const Ticket ticket : after) {
             check(live_.contains(ticket) && outstanding_.at(ticket) == 0 &&
                       copy_tickets_.contains(ticket),
@@ -316,8 +322,11 @@ public:
         last_commit_ = encode(issue(Lane::Service, Op{.kind = Op::Kind::Mark}));
     }
 
-    void write_bank_entry(std::int32_t code, std::uint64_t entry,
+    void write_bank_entry(std::int32_t code, std::uint64_t bank_address,
                           std::optional<Ticket> after) override {
+        // The helper's MoE entry: address | codec, 0 for a record moved out.
+        const std::uint64_t entry =
+            bank_address == 0 ? 0 : bank_address | static_cast<std::uint64_t>(world_.codec(code));
         Op op{.kind = Op::Kind::BankEntry, .code = code, .entry = entry};
         if (after) {
             check(x4_live_.contains(*after) && outstanding_.at(*after) == 0,
@@ -471,21 +480,21 @@ public:
                       std::to_string(at(id.location)) + ", index " + std::to_string(id.index) +
                       ", holding " + std::to_string(content(durable.address)) + ")");
             const std::int32_t flex = slot_index_[r];
-            check(flex < 0 ? expert_[r] == directory.durable_expert_entry(code)
+            check(flex < 0 ? expert_[r] == moe_durable_expert_entry(directory, code)
                            : expert_[r] == (flex_address(flex) | 1U) &&
                                  owner_[static_cast<std::size_t>(flex)] == code,
                   "expert table of record " + std::to_string(code));
-            check(host_[r] == directory.host_entry(code),
+            check(host_[r] == moe_durable_host_entry(directory, code),
                   "host table of record " + std::to_string(code));
         }
         std::vector<std::uint32_t> local(kWords), eligible(kWords), mirror(kWords);
-        directory.write_bitsets(local, eligible, mirror);
+        moe_write_bitsets(directory, local, eligible, mirror);
         check(local == local_ && eligible == eligible_ && mirror == mirror_,
               "device bitsets differ from the directory");
         std::map<std::uint64_t, const ExpertSlot*> ram_slots;
-        for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+        for (std::size_t codec = 0; codec < kMoeExpertClasses; ++codec) {
             for (const ExpertSlot& slot :
-                 directory.pool(ExpertLocation::Ram, static_cast<MoeExpertCodec>(codec))) {
+                 directory.pool(ExpertLocation::Ram, static_cast<ExpertRecordClass>(codec))) {
                 ram_slots[slot.address] = &slot;
             }
         }
@@ -506,7 +515,8 @@ public:
             const ExpertSlotId id = directory.slot_of(code);
             const std::uint64_t want =
                 id.location == ExpertLocation::Helper
-                    ? directory.slot(id).address | static_cast<std::uint64_t>(id.codec)
+                    ? directory.slot(id).address |
+                          static_cast<std::uint64_t>(moe_codec(id.record_class))
                     : 0;
             check(bank_[static_cast<std::size_t>(code)] == want,
                   "bank entry of record " + std::to_string(code));
@@ -772,15 +782,16 @@ struct Rig {
             check(!directory->busy(code), "a busy record at quiescence");
         }
         for (std::size_t location = 0; location < kExpertLocations; ++location) {
-            for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+            for (std::size_t codec = 0; codec < kMoeExpertClasses; ++codec) {
                 std::int32_t held = 0, empty = 0;
-                for (const ExpertSlot& slot : directory->pool(static_cast<ExpertLocation>(location),
-                                                              static_cast<MoeExpertCodec>(codec))) {
+                for (const ExpertSlot& slot :
+                     directory->pool(static_cast<ExpertLocation>(location),
+                                     static_cast<ExpertRecordClass>(codec))) {
                     check(!slot.busy, "a busy slot at quiescence");
                     (slot.record >= 0 ? held : empty) += 1;
                 }
                 check(held == counts[location][codec], "a location's record count changed");
-                check(empty == (location == at(ExpertLocation::Ram) ? kExpertRamSlackSlots : 0),
+                check(empty == (location == at(ExpertLocation::Ram) ? kMoeRamSlackSlots : 0),
                       "RAM slack is not all free at quiescence");
             }
         }
@@ -790,7 +801,7 @@ struct Rig {
 // The first record of `codec` at `location`, skipping `skip` of them.
 std::int32_t find(const ExpertDirectory& directory, ExpertLocation location, MoeExpertCodec codec,
                   std::int32_t skip = 0) {
-    for (const ExpertSlot& slot : directory.pool(location, codec)) {
+    for (const ExpertSlot& slot : directory.pool(location, moe_record_class(codec))) {
         if (slot.record >= 0 && skip-- == 0) { return slot.record; }
     }
     throw std::logic_error("no such record");
@@ -860,7 +871,8 @@ void focused_kinds(const World& world, std::span<const std::uint64_t> prior) {
             std::vector<std::pair<std::int32_t, std::uint64_t>> bank;
             const auto entry = [&](std::int32_t code) {
                 const ExpertSlotId id = rig.directory->slot_of(code);
-                return rig.directory->slot(id).address | static_cast<std::uint64_t>(id.codec);
+                return rig.directory->slot(id).address |
+                       static_cast<std::uint64_t>(moe_codec(id.record_class));
             };
             if (kind.kind == ExpertExchangeKind::HelperRam) {
                 bank = {{down, 0}, {up, entry(up)}};
@@ -922,7 +934,7 @@ void focused_queues(const World& world, std::span<const std::uint64_t> prior) {
         params.gen5_starts    = 16;
         params.gen5_in_flight = 16;
         Rig rig(world, params, prior);
-        constexpr std::int32_t kExchanges = kExpertRamSlackSlots + 2;
+        constexpr std::int32_t kExchanges = kMoeRamSlackSlots + 2;
         for (std::int32_t i = 0; i < kExchanges; ++i) {
             rig.movement->request(
                 {.kind = ExpertExchangeKind::PrimaryRam,
@@ -932,7 +944,7 @@ void focused_queues(const World& world, std::span<const std::uint64_t> prior) {
         rig.device->freeze(SimDevice::Lane::Fill, true);
         for (int i = 0; i < 16; ++i) { check(rig.eager_boundary(), "work is outstanding"); }
         const ExpertMovementStats& stats = rig.movement->stats();
-        check(stats.started[0] == kExpertRamSlackSlots && stats.completed[0] == stats.started[0] &&
+        check(stats.started[0] == kMoeRamSlackSlots && stats.completed[0] == stats.started[0] &&
                   stats.dropped == 0,
               "exchanges beyond the slack must wait for the fences");
         rig.device->freeze(SimDevice::Lane::Fill, false);
@@ -1046,7 +1058,7 @@ void random_run(std::uint32_t seed, const World& world, const Counts& counts, in
     const auto pick = [&](ExpertLocation location) {
         const ExpertSlotId any = rig.directory->slot_of(
             std::uniform_int_distribution<std::int32_t>(0, kRecords - 1)(rng));
-        const std::span<const ExpertSlot> pool = rig.directory->pool(location, any.codec);
+        const std::span<const ExpertSlot> pool = rig.directory->pool(location, any.record_class);
         const ExpertSlot& slot =
             pool[std::uniform_int_distribution<std::size_t>(0, pool.size() - 1)(rng)];
         return slot.record;

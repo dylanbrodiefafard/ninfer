@@ -15,12 +15,29 @@
 // Gates: bit identity for graph against eager, the argmax for greedy samples, and the route-floor
 // envelope (kRouteFloorKl, kRouteFloorTop1) for batched and verify columns against solo. Writes a
 // JSON summary and exits 2 when a gate fails.
+//
+// With --expert-residency adaptive the Program moves records while the cells run (the policy's
+// half-life and hysteresis are options, so a test can make it move on these panels); every pair
+// that must be bit-identical (graph against eager) runs with movement held, so both see one
+// residency, while batched and verify columns meet their envelope across moves.
+//
+// --exchange-test instead checks scripted exchanges (adaptive residency with a policy that plans
+// nothing): teacher-forced decode of stream 0 gives the reference logits and routes; exchanges of
+// routed records, one per record class where the placement allows, then run between the 5090 and
+// the host pool (P <-> RAM) and, with the helper, between the helper's bank and the host pool and
+// back (H <-> RAM, then the reverse exchange). After each phase every record's bytes are checked at
+// their location (Program::verify_expert_residency) and the decode is repeated: P <-> RAM moves and
+// the H <-> RAM round trip must reproduce the reference logits bit for bit (each record computed on
+// its original side, from a new slot), the one-way H <-> RAM phase must stay in the route-floor
+// envelope (moved records change side).
 
 #include "artifact/reader.h"
 #include "core/expert_helper_pci.h"
 #include "core/device.h"
+#include "runtime/expert_offload/expert_movement.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
+#include "targets/startup_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -34,6 +51,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -50,14 +68,19 @@ namespace fs = std::filesystem;
 constexpr std::string_view kUsage =
     R"(usage: ninfer_deepseek_v4_1_flash_p5 --weights PATH --engram-tier PATH --out FILE.json
                                      [--prompt N] [--steps S] [--speed-rounds R]
-                                     [--expert-helper-pci ADDRESS] PANEL.json x 12
+                                     [--expert-helper-pci ADDRESS]
+                                     [--expert-residency static|adaptive] [--half-life LOOKUPS]
+                                     [--hysteresis RATIO] [--exchange-test] PANEL.json x 12
 
   PANEL.json   twelve token-id lists; stream l is panel l: its first N + 8 l tokens are the
                prompt and the next S tokens the teacher-forced decode inputs
   --prompt N   shortest prompt (default 1100)
   --steps S    decode steps per stream (default 32)
-  --speed-rounds R  p-less decode rounds per speed cell (default 64)
+  --speed-rounds R  p-less decode rounds per speed cell (default 64; 0 skips timing)
   --expert-helper-pci ADDRESS  run the routed experts split with this R9700 expert helper
+  --expert-residency adaptive  move records while serving (default static)
+  --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
+  --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
 )";
 
 constexpr std::int32_t kLanes = 12;
@@ -74,7 +97,11 @@ struct Options {
     std::int32_t prompt       = 1100;
     std::int32_t steps        = 32;
     std::int32_t speed_rounds = 64;
-    std::string helper_pci;
+    std::vector<std::string> helper_pcis;
+    bool adaptive      = false;
+    bool exchange_test = false;
+    std::optional<double> half_life;
+    std::optional<double> hysteresis;
     std::vector<fs::path> panels;
 };
 
@@ -99,15 +126,32 @@ Options parse(int argc, char** argv) {
         } else if (a == "--speed-rounds") {
             o.speed_rounds = std::stoi(take());
         } else if (a == "--expert-helper-pci") {
-            o.helper_pci = ninfer::normalize_helper_pci(take());
+            ninfer::append_helper_pci(o.helper_pcis, take());
+        } else if (a == "--expert-residency") {
+            const std::string mode = take();
+            if (mode != "static" && mode != "adaptive") {
+                throw std::invalid_argument("--expert-residency must be static or adaptive");
+            }
+            o.adaptive = mode == "adaptive";
+        } else if (a == "--half-life") {
+            o.half_life = std::stod(take());
+        } else if (a == "--hysteresis") {
+            o.hysteresis = std::stod(take());
+        } else if (a == "--exchange-test") {
+            o.exchange_test = true;
         } else if (a.starts_with("--")) {
             throw std::invalid_argument("unknown option " + std::string(a));
         } else {
             o.panels.emplace_back(a);
         }
     }
+    if (o.exchange_test) { o.adaptive = true; }
+    if ((!o.adaptive || o.exchange_test) && (o.half_life || o.hysteresis)) {
+        throw std::invalid_argument(
+            "--half-life and --hysteresis need policy-driven adaptive residency");
+    }
     if (o.weights.empty() || o.tier.empty() || o.out.empty() || o.panels.size() != kLanes ||
-        o.prompt < 1 || o.steps < 8 || o.speed_rounds < 1) {
+        o.prompt < 1 || o.steps < 8 || o.speed_rounds < 0) {
         throw std::invalid_argument("missing or invalid options\n" + std::string(kUsage));
     }
     return o;
@@ -348,25 +392,196 @@ double speed(ds::Program& program, const std::vector<Stream>& streams, std::int3
     return static_cast<double>(batch) * (rounds - 1) / seconds;
 }
 
+// Runs `cells` with movement held (no move commits), after the in-flight work has settled, so
+// every forward of the cells reads one residency; static residency runs them as they are.
+template <typename F>
+void held(ds::Program& program, F&& cells) {
+    if (program.expert_movement() == nullptr) {
+        cells();
+        return;
+    }
+    program.settle_expert_movement();
+    program.hold_expert_movement(true);
+    try {
+        cells();
+    } catch (...) {
+        program.hold_expert_movement(false);
+        throw;
+    }
+    program.hold_expert_movement(false);
+}
+
+namespace eo = ninfer::runtime::expert_offload;
+
+// Teacher-forced decode of `stream` (one decode forward per input, AppendRoute::Decode) with
+// movement held: the logits after every input and how often each record was routed.
+struct Forced {
+    std::vector<Logits> logits;
+    std::vector<std::int64_t> routed;
+};
+
+Forced forced_decode(ds::Program& program, const Stream& stream) {
+    Forced out;
+    out.routed.assign(static_cast<std::size_t>(ds::kLayers) * ds::kExperts, 0);
+    const ds::Program::LogitsSink logits = [&](std::int64_t, std::span<const float> row) {
+        out.logits.emplace_back(row.begin(), row.end());
+    };
+    const ds::Program::RouteSink routes = [&](std::int64_t, std::int32_t tokens,
+                                              std::span<const std::int32_t> ids) {
+        // ids [40][tokens][6]
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const auto layer = i / (static_cast<std::size_t>(tokens) * ds::kRoutes);
+            ++out.routed[layer * ds::kExperts + static_cast<std::size_t>(ids[i])];
+        }
+    };
+    held(program, [&] {
+        const ds::Lane lane = open_and_prefill(program, stream, 0);
+        program.append(lane, stream.inputs,
+                       ds::Program::Append{.route      = ds::Program::AppendRoute::Decode,
+                                           .all_logits = true,
+                                           .logits     = &logits,
+                                           .routes     = &routes});
+        program.close_lane(lane);
+    });
+    return out;
+}
+
+// Per record class, the most routed record at `from` and the most routed at `to` (both routed,
+// neither already taken), as the exchange (up from `from`, down from `to`).
+std::vector<eo::ExpertExchange> pick_exchanges(const eo::ExpertDirectory& directory,
+                                               const std::vector<std::int64_t>& routed,
+                                               eo::ExpertLocation from, eo::ExpertLocation to,
+                                               eo::ExpertExchangeKind kind) {
+    std::vector<eo::ExpertExchange> out;
+    for (std::size_t c = 0; c < directory.classes(); ++c) {
+        std::int32_t up = -1, down = -1;
+        for (std::int32_t code = 0; code < directory.records(); ++code) {
+            if (eo::index_of(directory.record_class(code)) != c ||
+                routed[static_cast<std::size_t>(code)] == 0) {
+                continue;
+            }
+            const auto better = [&](std::int32_t incumbent) {
+                return incumbent < 0 || routed[static_cast<std::size_t>(code)] >
+                                            routed[static_cast<std::size_t>(incumbent)];
+            };
+            if (directory.location(code) == from && better(up)) { up = code; }
+            if (directory.location(code) == to && better(down)) { down = code; }
+        }
+        if (up >= 0 && down >= 0) { out.push_back({.kind = kind, .up = up, .down = down}); }
+    }
+    return out;
+}
+
+// Requests the exchanges, settles them and checks that each swapped its records' locations and
+// that every record's bytes are intact.
+nlohmann::json run_exchanges(ds::Program& program, const std::vector<eo::ExpertExchange>& plan) {
+    eo::ExpertMovement& movement      = *program.expert_movement();
+    const eo::ExpertDirectory& before = *program.experts().directory();
+    std::vector<std::pair<eo::ExpertLocation, eo::ExpertLocation>> locations;
+    for (const eo::ExpertExchange& x : plan) {
+        locations.emplace_back(before.location(x.up), before.location(x.down));
+        movement.request(x);
+    }
+    const std::int64_t completed = movement.stats().completed[0] + movement.stats().completed[1];
+    program.settle_expert_movement();
+    const eo::ExpertDirectory& after = *program.experts().directory();
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+        if (after.location(plan[i].up) != locations[i].second ||
+            after.location(plan[i].down) != locations[i].first) {
+            throw std::runtime_error("exchange of records " + std::to_string(plan[i].up) + " and " +
+                                     std::to_string(plan[i].down) + " did not complete");
+        }
+    }
+    const std::int32_t verified = program.verify_expert_residency();
+    return {
+        {"exchanges", static_cast<std::int64_t>(plan.size())},
+        {"completed", movement.stats().completed[0] + movement.stats().completed[1] - completed},
+        {"verified_records", verified}};
+}
+
+Distance compare_forced(const Forced& ref, const Forced& run) {
+    Distance d;
+    for (std::size_t s = 0; s < ref.logits.size(); ++s) { d.add(ref.logits[s], run.logits[s]); }
+    return d;
+}
+
+int exchange_test(ds::Program& program, const std::vector<Stream>& streams,
+                  nlohmann::json& summary) {
+    bool ok                        = true;
+    const Forced reference         = forced_decode(program, streams[0]);
+    const eo::ExpertDirectory& dir = *program.experts().directory();
+    // Phase 1: 5090 <-> host pool, both computed on the 5090 before and after.
+    const auto primary =
+        pick_exchanges(dir, reference.routed, eo::ExpertLocation::Ram, eo::ExpertLocation::Primary,
+                       eo::ExpertExchangeKind::PrimaryRam);
+    summary["primary_ram"] = run_exchanges(program, primary);
+    const Distance d1      = compare_forced(reference, forced_decode(program, streams[0]));
+    summary["primary_ram"]["logits"] = d1.json();
+    ok                               = ok && !primary.empty() && d1.identical == d1.rows;
+    // Phase 2 (with a helper; otherwise no record is in H and no exchange is picked): helper bank
+    // <-> host pool, then back.
+    const auto helper =
+        pick_exchanges(dir, reference.routed, eo::ExpertLocation::Ram, eo::ExpertLocation::Helper,
+                       eo::ExpertExchangeKind::HelperRam);
+    if (!helper.empty()) {
+        summary["helper_ram"] = run_exchanges(program, helper);
+        const Distance d2     = compare_forced(reference, forced_decode(program, streams[0]));
+        summary["helper_ram"]["logits"] = d2.json();
+        ok                              = ok && d2.within_route_floor();
+        std::vector<eo::ExpertExchange> back;
+        back.reserve(helper.size());
+        for (const eo::ExpertExchange& x : helper) {
+            back.push_back({.kind = x.kind, .up = x.down, .down = x.up});
+        }
+        summary["helper_ram_back"] = run_exchanges(program, back);
+        const Distance d3          = compare_forced(reference, forced_decode(program, streams[0]));
+        summary["helper_ram_back"]["logits"] = d3.json();
+        ok                                   = ok && d3.identical == d3.rows;
+    }
+    return ok ? 0 : 2;
+}
+
 int run(const Options& o) {
+    static_cast<void>(
+        ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
     const std::vector<Stream> streams = read_streams(o);
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
     const ds::LoadedModel model(reader, device);
     constexpr std::int32_t kMaxContext = 4096;
-    ds::Program program(model,
-                        ds::ProgramOptions{.engram_tier        = o.tier,
-                                           .lanes              = kLanes,
-                                           .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
-                                           .max_context        = kMaxContext,
-                                           .max_verify_width   = 8,
-                                           .expert_helper_pci  = o.helper_pci},
-                        device);
+    ds::ProgramOptions options{.engram_tier        = o.tier,
+                               .lanes              = kLanes,
+                               .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
+                               .max_context        = kMaxContext,
+                               .max_verify_width   = 8,
+                               .expert_helper_pci =
+                                   o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()};
+    if (o.adaptive) {
+        options.expert_residency = eo::ExpertResidencyMode::Adaptive;
+        if (o.half_life) {
+            options.expert_movement.half_life_lookups = *o.half_life;
+            options.expert_movement.guard_lookups     = *o.half_life / 4;
+        }
+        if (o.hysteresis) { options.expert_movement.hysteresis = *o.hysteresis; }
+        if (o.exchange_test) {
+            // An epoch replaces both queues, even if its policy plans no exchanges.
+            options.expert_movement.epoch_rounds    = std::numeric_limits<std::int32_t>::max();
+            options.expert_movement.epoch_exchanges = 0;
+        }
+    }
+    ds::Program program(model, options, device);
     nlohmann::json summary;
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
                                         {"helper_bytes", memory.expert_helper_bytes},
                                         {"host_bytes", memory.expert_host_bytes}};
+    if (o.exchange_test) {
+        const int status = exchange_test(program, streams, summary);
+        summary["ok"]    = status == 0;
+        std::ofstream(o.out) << summary.dump(1) << '\n';
+        std::cout << summary.dump(1) << '\n';
+        return status;
+    }
     Check check;
     bool ok = true;
 
@@ -384,19 +599,22 @@ int run(const Options& o) {
         summary["batched"][std::to_string(b)] = floor.json();
         ok                                    = ok && floor.within_route_floor();
         if (b == 4) {
-            program.set_decode_execution(ds::DecodeExecution::Eager);
-            const Run eager            = decode_run(program, streams, ids, check);
-            const Distance d           = compare(batched, eager);
-            summary["eager"]["4"]      = d.json();
-            ok                         = ok && d.identical == d.rows;
-            const std::int32_t first[] = {0};
-            const Run eager_solo       = decode_run(program, streams, first, check);
-            Run graph_solo(1);
-            graph_solo[0]         = solo[0];
-            const Distance d1     = compare(graph_solo, eager_solo);
-            summary["eager"]["1"] = d1.json();
-            ok                    = ok && d1.identical == d1.rows;
-            program.set_decode_execution(ds::DecodeExecution::Graph);
+            // Graph and eager runs of one residency: the graph references are rerun held.
+            held(program, [&] {
+                const Run graph = decode_run(program, streams, ids, check);
+                program.set_decode_execution(ds::DecodeExecution::Eager);
+                const Run eager            = decode_run(program, streams, ids, check);
+                const Distance d           = compare(graph, eager);
+                summary["eager"]["4"]      = d.json();
+                ok                         = ok && d.identical == d.rows;
+                const std::int32_t first[] = {0};
+                const Run eager_solo       = decode_run(program, streams, first, check);
+                program.set_decode_execution(ds::DecodeExecution::Graph);
+                const Run graph_solo  = decode_run(program, streams, first, check);
+                const Distance d1     = compare(graph_solo, eager_solo);
+                summary["eager"]["1"] = d1.json();
+                ok                    = ok && d1.identical == d1.rows;
+            });
         }
     }
     const std::span<const std::int32_t> pair(all.data(), 2);
@@ -406,24 +624,39 @@ int run(const Options& o) {
         summary["verify"][std::to_string(w)] = floor.json();
         ok                                   = ok && floor.within_route_floor();
         if (w == 4) {
-            program.set_decode_execution(ds::DecodeExecution::Eager);
-            const Run eager = verify_run(program, streams, pair, w);
-            program.set_decode_execution(ds::DecodeExecution::Graph);
-            Distance d;
-            for (std::size_t i = 0; i < eager.size(); ++i) {
-                for (std::size_t s = 0; s < eager[i].size(); ++s) {
-                    if (!eager[i][s].empty()) { d.add(verified[i][s], eager[i][s]); }
+            held(program, [&] {
+                const Run graph = verify_run(program, streams, pair, w);
+                program.set_decode_execution(ds::DecodeExecution::Eager);
+                const Run eager = verify_run(program, streams, pair, w);
+                program.set_decode_execution(ds::DecodeExecution::Graph);
+                Distance d;
+                for (std::size_t i = 0; i < eager.size(); ++i) {
+                    for (std::size_t s = 0; s < eager[i].size(); ++s) {
+                        if (!eager[i][s].empty()) { d.add(graph[i][s], eager[i][s]); }
+                    }
                 }
-            }
-            summary["verify_eager"]["4"] = d.json();
-            ok                           = ok && d.identical == d.rows;
+                summary["verify_eager"]["4"] = d.json();
+                ok                           = ok && d.identical == d.rows;
+            });
         }
     }
     summary["sampling_mismatches"] = check.sampling_mismatches;
     ok                             = ok && check.sampling_mismatches == 0;
-    for (const std::int32_t b : {1, 4, 8, 12}) {
-        summary["speed_p_less_1_5_tok_s"][std::to_string(b)] =
-            speed(program, streams, b, o.speed_rounds);
+    if (o.speed_rounds > 0) {
+        for (const std::int32_t b : {1, 4, 8, 12}) {
+            summary["speed_p_less_1_5_tok_s"][std::to_string(b)] =
+                speed(program, streams, b, o.speed_rounds);
+        }
+    }
+    if (eo::ExpertMovement* movement = program.expert_movement()) {
+        const eo::ExpertMovementStats& stats = movement->stats();
+        summary["movement"]                  = {{"epochs", stats.epochs},
+                                                {"completed_primary_ram", stats.completed[0]},
+                                                {"completed_helper_ram", stats.completed[1]},
+                                                {"commits", stats.commits},
+                                                {"dropped", stats.dropped}};
+        program.settle_expert_movement();
+        summary["movement"]["verified_records"] = program.verify_expert_residency();
     }
     summary["ok"] = ok;
     std::ofstream(o.out) << summary.dump(1) << '\n';

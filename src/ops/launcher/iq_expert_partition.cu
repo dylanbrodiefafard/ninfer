@@ -169,6 +169,43 @@ void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t 
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+// iq_expert_route_counts: CTA l marks layer l's routed experts in a shared U32 [6] bitset
+// (atomicOr, so threads that name one expert do not race), synchronizes once, then thread e < 192
+// adds one to counts[l][e] when bit e is set. Entry indices stay below 6 * 4096.
+constexpr int kRouteCountThreads = 256;
+static_assert(kRouteCountThreads >= kIqExpertsPerLayer);
+
+__global__ void __launch_bounds__(kRouteCountThreads)
+    route_count_kernel(const std::int32_t* expert_ids, std::int64_t layer_stride, int entries,
+                       std::int64_t* counts) {
+    __shared__ unsigned routed[kIqExpertsPerLayer / 32];
+    const int layer = static_cast<int>(blockIdx.x);
+    if (threadIdx.x < kIqExpertsPerLayer / 32) { routed[threadIdx.x] = 0U; }
+    __syncthreads();
+    const std::int32_t* ids = expert_ids + layer * layer_stride;
+    for (int i = static_cast<int>(threadIdx.x); i < entries; i += kRouteCountThreads) {
+        const int expert = min(max(__ldg(ids + i), 0), kIqExpertsPerLayer - 1);
+        atomicOr(&routed[expert / 32], 1U << (expert % 32));
+    }
+    __syncthreads();
+    const int expert = static_cast<int>(threadIdx.x);
+    if (expert < kIqExpertsPerLayer && ((routed[expert / 32] >> (expert % 32)) & 1U) != 0U) {
+        counts[static_cast<std::int64_t>(layer) * kIqExpertsPerLayer + expert] += 1;
+    }
+}
+
+} // namespace
+
+void iq_expert_route_counts_launch(const std::int32_t* expert_ids, std::int64_t layer_stride,
+                                   std::int32_t tokens, std::int32_t layers, std::int64_t* counts,
+                                   cudaStream_t stream) {
+    route_count_kernel<<<static_cast<unsigned>(layers), kRouteCountThreads, 0, stream>>>(
+        expert_ids, layer_stride, kIqExpertRoutesPerToken * tokens, counts);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
                            const std::int32_t* compact_map, float* y, std::int32_t tokens,
                            cudaStream_t stream) {

@@ -84,6 +84,11 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) 
         }
         out << '}';
     };
+    const auto list = [&out](const std::vector<double>& values) {
+        out << '[';
+        for (std::size_t i = 0; i < values.size(); ++i) { out << (i == 0 ? "" : ",") << values[i]; }
+        out << ']';
+    };
     out << ",\"movement\":{\"mode\":\"adaptive\",\"gate_open\":"
         << (movement.gate_open ? "true" : "false") << ",\"epochs\":" << movement.epochs
         << ",\"commits\":" << movement.commits << ",\"dropped\":" << movement.dropped
@@ -106,9 +111,11 @@ void write_movement(std::ostream& out, const ExpertMovementTelemetry& movement) 
         out << ",\"exchanges\":";
         object(kKinds, epoch.exchanges);
         out << ",\"gate_open\":" << (epoch.gate_open ? "true" : "false")
-            << ",\"cost_stops\":" << epoch.cost_stops << ",\"ram_flex\":[" << epoch.ram_flex[0]
-            << ',' << epoch.ram_flex[1] << "],\"ram_mapped\":[" << epoch.ram_mapped[0] << ','
-            << epoch.ram_mapped[1] << "]}";
+            << ",\"cost_stops\":" << epoch.cost_stops << ",\"ram_flex\":";
+        list(epoch.ram_flex);
+        out << ",\"ram_mapped\":";
+        list(epoch.ram_mapped);
+        out << '}';
     }
     out << "],\"locations\":[";
     for (std::size_t layer = 0; layer < kLayers; ++layer) {

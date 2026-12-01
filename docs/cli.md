@@ -32,7 +32,7 @@ template's default. An artifact whose template does not expose effort rejects th
 
 ## Startup memory profile
 
-GPU residency is frozen when the Engine starts:
+The Engine selects the memory profile at startup:
 
 - omitting `--spec` selects adaptive DFlash2 K7 with the optimized head for Qwen3.8-27B NVFP4,
   or adaptive drafting with a K3 ceiling and the full shared head for Flash-Next, or adaptive
@@ -187,14 +187,14 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | qwen3.8-flash-next: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value the real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. deepseek-v4.1-flash: N MiB of unlocked host RAM holding the Engram table's highest-ranked rows (`off` holds none). qwen3.8-27b rejects it | `off`; deepseek-v4.1-flash 4096 |
-| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default. DeepSeek takes one address and static residency. For Flash-Next it is repeatable once with a distinct address; two addresses resolve roles and then fail startup ([expert helper](#experimental-flash-next-expert-helper)) | unset |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next or DeepSeek-V4.1-Flash expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default. Repeatable once with a distinct address; two addresses resolve roles but two-helper execution is refused ([expert helper](#experimental-flash-next-expert-helper)) | unset |
 | `--expert-helper-roles auto\|ordered` | With two `--expert-helper-pci` addresses only (rejected otherwise): `auto` makes the helper with the faster PCIe path hot (first address on a tie); `ordered` makes the first address hot and fails if its path is slower | `auto` with two addresses |
-| `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
-| `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
+| `--expert-residency static\|adaptive` | `static` keeps the startup placement. `adaptive` requires a HIP-enabled build and moves same-class records at settled boundaries by decayed decode/verification routed-set lookups. Flash-Next requires a helper and adds 8 empty host slots per codec ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)). DeepSeek exchanges host records with either GPU, not directly between GPUs; it also works without a helper and adds 4 empty host slots per codec pair (8 classes). With a helper the host pool is registered with HIP | `static` |
+| `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | Flash-Next `33554432`; DeepSeek `1048576` |
 | `--expert-residency-hysteresis RATIO` | adaptive only: an exchange needs the promoted record's rate at least `RATIO` times the demoted one's (plus 16 lookups); at least 1 | `1.25` |
 | `--expert-residency-gen5-rate N` | adaptive only: 5090 <-> RAM exchanges started per settled boundary (0 stops them) | `1` |
-| `--expert-residency-x4-rate N` | adaptive only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
-| `--expert-residency-gate on\|off` | adaptive only: start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5% | `on` |
+| `--expert-residency-x4-rate N` | adaptive with a helper only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
+| `--expert-residency-gate on\|off` | Flash-Next adaptive only: with `on`, start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5%. Rejected for DeepSeek, which never plans direct exchanges between GPUs | `on` |
 | `--expert-route-profile PATH` | Flash-Next only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
@@ -305,11 +305,12 @@ address; a duplicate or a third address is rejected. With two addresses, startup
 resolves the helpers' roles from sysfs before loading the model or allocating any device state:
 `--expert-helper-roles auto` (the default) makes the helper whose PCIe path to its root port has
 the faster slowest link (maximum speed × trained width) hot and, on a tie, the first address;
-`ordered` makes the first address hot and fails startup if its path is slower. Startup then
-places and uploads both helpers' banks and fails with the resolved roles, because two-helper
-execution is not implemented.
+`ordered` makes the first address hot and fails startup if its path is slower. Flash-Next then
+places and uploads both banks before refusing execution. DeepSeek requires independent paths
+of at least Gen5 x8 hot and Gen4 x4 cold capacity and refuses two-helper execution before
+creating a device context or uploading either bank.
 `--expert-helper-roles` is rejected with fewer than two addresses, `auto` included. Only
-`qwen3.8-flash-next` accepts the options;
+`qwen3.8-flash-next` and `deepseek-v4.1-flash` accept the options;
 OFF builds report that `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` is required. Use the
 [dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container); the default
 CUDA-only build and execution remain unchanged.
@@ -320,17 +321,20 @@ in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime a
 primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
 cause. The dual-card container script sets both.
 
-The helper owns immutable resident experts chosen from the compiled CALIB profile and computes
-them in decode, verification and prefill; prefill sends it the routed-expert activations in the
+The helper computes its resident experts in decode, verification and prefill. The startup subset
+comes from a compiled routing profile and stays fixed in static mode. Flash-Next prefill sends
+routed-expert activations in the
 `--expert-prefill-activation` form (E4M3 rows with FP32 scales by default). Idle KV extents lent to the primary's
 expert cache hold host-tail experts and mirrors (copies) of helper F3 experts in one pool ranked
 by value: a tail expert's live count is weighted 10 at one active request, falling to 1 at eight
 or more, and a mirror's count is unweighted. Background refill places mirrors from live decode
 counts and lets either class replace a less valuable one; a decode/verification route of a
 mirrored expert runs on the RTX 5090 instead. KV takes the lowest extents back first, whatever
-they hold, so both classes shrink as the KV pool fills. KV/cache pressure changes primary
-residency, never helper ownership.
-`--expert-route-profile PATH` writes statistics and is **not** a helper placement input flag.
+they hold, so both classes shrink as the KV pool fills. KV/cache pressure does not itself change
+helper ownership; adaptive residency can change it based on live lookups.
+DeepSeek does not maintain mirrors or flex slots; adaptive residency exchanges records between host
+RAM and either GPU's fixed slots. Flash-Next's `--expert-route-profile PATH` writes statistics and
+is **not** a helper placement input flag.
 There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
 cross-device nonce before readiness; missing/unsupported devices, allocation, registration or
 exchange errors fail startup without CUDA-only fallback. Startup sizes the helper's expert bank
@@ -345,11 +349,10 @@ Host overhead includes the record pass's 192 MiB of read slots (released after s
 capacities. Helper memory is reported separately; its CUDA panels are already included in
 workspace. Shared experts, routing, the proposal head and n-gram processing remain on the RTX
 5090. The helper rounds its FP32 sum to BF16 on export; the primary widens that value for the
-FP32 join and rounds the joined sum to BF16 before injection. The split changes reduction
-association. Which experts run locally in decode and verification depends on the mirrors, which
-earlier traffic places. Bitwise equivalence across modes is not promised, and with the helper a
-repeated greedy request can produce different output after earlier requests have changed the
-mirrors. Helper inference and speed qualification are pending; this flag is experimental, not a
+FP32 join, and Flash-Next rounds the joined sum to BF16 before injection. The split changes
+reduction association. Mirrors (Flash-Next) or adaptive residency can change which experts
+contribute to the helper partial. Bitwise equivalence across modes is not promised, and with the
+helper a repeated greedy request can produce different output after earlier traffic. Helper inference and speed qualification are pending; this flag is experimental, not a
 recommendation or a qualified performance result.
 
 ## Context and memory

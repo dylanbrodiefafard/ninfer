@@ -41,10 +41,10 @@ inline constexpr int kSubBlocks = 8; // 32-K sub-blocks per 256-K super-block
 // IQ2_XXS and IQ2_XS use the GGUF magnitude grids unchanged (byte j = weight j). IQ1_M stores
 // g + 1 in {0, 1, 2} of weight b in the low nibble of byte b and of weight b + 4 in its high
 // nibble, so one 32-bit word gives all eight weights. Each CTA copies its table into shared
-// memory (iq_stage_grid) before decoding.
+// memory (iq_stage_grid) before decoding. The source is 16-byte aligned for its uint4 loads.
 
 template <class Word, int N>
-struct IqGridTable {
+struct alignas(16) IqGridTable {
     Word words[N];
 };
 
@@ -132,6 +132,7 @@ struct IqLaneIq2Xxs {
     static constexpr int kGridWords       = 256;
     using GridWord                        = std::uint64_t;
     using QuadScales                      = std::uint64_t; // nibble (r, ib) at bit 8 ib + 4 r
+    static_assert(sizeof(kIq2XxsDeviceGrid.words) == kGridWords * sizeof(GridWord));
 
     struct Raw {
         uint4 idx;
@@ -200,6 +201,7 @@ struct IqLaneIq2Xs {
     static constexpr bool kSubBlockScales = false;
     static constexpr int kGridWords       = 512;
     using GridWord                        = std::uint64_t;
+    static_assert(sizeof(kIq2XsDeviceGrid.words) == kGridWords * sizeof(GridWord));
 
     struct QuadScales {
         std::uint32_t w[4]; // word of lane t of the quad
@@ -266,6 +268,7 @@ struct IqLaneIq1M {
     static constexpr bool kSubBlockScales = false;
     static constexpr int kGridWords       = 2048;
     using GridWord                        = std::uint32_t;
+    static_assert(sizeof(kIq1MDeviceGrid.words) == kGridWords * sizeof(GridWord));
 
     struct QuadScales {};
 

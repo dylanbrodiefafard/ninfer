@@ -118,7 +118,8 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 // One helper bank of the Program's immutable placement and one serialized round owner, for the
 // expert family of the model it is constructed with (expert_model.h): its mailbox geometry, its
 // helper Op (ops::moe_helper_experts for MoE, ops::iq_clamped_experts_helper for IQ) and its
-// record layout. Mirrors, adaptive residency and pipelined rounds serve the MoE family only.
+// record layout. Mirrors and pipelined rounds serve the MoE family only; adaptive residency serves
+// both families.
 // Construct the link before Forward captures its graphs; the addresses are final, but the graphs
 // cannot run yet. Construction allocates the HIP scratch, captures and uploads its per-shape graphs
 // and executes every helper kernel once without work, so the helper can measure non-record use,
@@ -140,8 +141,8 @@ enum class MirrorReadback : std::uint8_t { Poll, Wait };
 class ExpertHelper {
 public:
     // prefill_tokens is the widest prefill sub-chunk, in [49, kHelperPrefillMaxTokens] (MoE) or
-    // [1, kHelperPrefillMaxTokens] (IQ). An IQ model requires HelperPipeline::Disabled, a default
-    // side table and static residency (std::invalid_argument otherwise). Construction measures
+    // [1, kHelperPrefillMaxTokens] (IQ). An IQ model requires HelperPipeline::Disabled and a
+    // default side table (std::invalid_argument otherwise). Construction measures
     // the helper's non-record device memory; with adaptive residency it also measures what
     // registering host memory with HIP costs in helper VRAM (the RAM pool's registration,
     // ExpertHelperSet::register_ram_pool).
@@ -156,9 +157,10 @@ public:
     // fails on the R9700) above the non-record reserve. nullopt when the free VRAM does not cover
     // the reserve, the foreign use and the registration.
     [[nodiscard]] std::optional<ExpertBankBudget> bank_budget(std::size_t registration_bytes) const;
-    // Helper VRAM the registration of a RAM pool of `pool_bytes` takes (its records plus the
-    // slack), from the probe construction ran with adaptive residency; 0 with static residency.
-    [[nodiscard]] std::size_t registration_bytes(std::size_t pool_bytes) const;
+    // Helper VRAM the registration of a RAM pool of `pool_bytes` (its records plus the slack) in
+    // `chunks` registrations takes, from the probe construction ran with adaptive residency; 0
+    // with static residency.
+    [[nodiscard]] std::size_t registration_bytes(std::size_t pool_bytes, std::size_t chunks) const;
     // The helper device's free VRAM now; binds the device. ExpertHelperSet samples it around
     // another helper's startup steps.
     [[nodiscard]] std::size_t free_device_bytes() const;
@@ -297,10 +299,13 @@ public:
                                              void* host, std::size_t bytes);
     [[nodiscard]] bool bank_copy_done(BankCopyId id);
     // Queues on the execution stream, before the next round, the bank-table entry of `code`:
-    // entry is bank address | codec for a record moved into the bank, 0 for one moved out. With
+    // bank_address is the bank slot of a record moved into the bank (a 256-byte aligned record
+    // inside the bank; std::logic_error otherwise), 0 for one moved out. The entry is the family's
+    // (bank_table): address | codec for MoE, the address for IQ, 0 for a record moved out. With
     // `after` (a completed ToBank copy) the stream first waits on that copy's event, so the round
     // that reads the entry observes the copied bytes; the copy is then retired.
-    void write_bank_entry(std::int32_t code, std::uint64_t entry, std::optional<BankCopyId> after);
+    void write_bank_entry(std::int32_t code, std::uint64_t bank_address,
+                          std::optional<BankCopyId> after);
     // x4 copies not yet retired, a pending or draining mirror readback included.
     [[nodiscard]] std::int32_t bulk_copies_in_flight() const noexcept;
     // Teardown: waits for every queued x4 copy until its deadline. False when any failed or
@@ -364,6 +369,8 @@ public:
     // The mailbox's latched failure record (ExpertMailbox::failure): code None when clean. Only at
     // an idle boundary (std::logic_error during a round).
     [[nodiscard]] ExpertWireFailure wire_failure() const;
+    // None until the mailbox has a settled error; safe on every exit from finish_round.
+    [[nodiscard]] ExpertWireError settled_error() const noexcept;
     // Qualification only: how long the last joined decode round's import of `layer` (below the
     // geometry's layers) on the primary ring waited, from its entry to the end of its acquire, seal
     // included, from the helper's wall-clock stamps (ExpertMailbox::hip_round_times;

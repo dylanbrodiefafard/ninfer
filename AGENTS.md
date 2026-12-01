@@ -148,12 +148,17 @@ FP32 dense tensors, run with int8 activations quantized per 32. It requires its 
 Engram table (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the highest-
 ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a primary
 slot, the bank of its optional single `--expert-helper-pci` gfx1201 helper (HIP-enabled build) or a
-startup-pinned host tail; the static startup placement balances the two GPUs' modelled busy times,
-and residency is static. With the helper, decode and verification exchange each layer's helper
-routes through the decode mailbox and prefill sends every sub-chunk through the DMA ring; the
-primary retains everything else and all request state, and the helper returns its FP32 partial
-rounded to BF16, which the primary adds in FP32 to its unrounded sum of the local routed and
-shared experts. Request state has
+startup-pinned host tail; the startup placement balances the two GPUs' modelled busy times.
+Residency is static by default; `--expert-residency adaptive` (in the HIP-enabled build, with or
+without a helper) exchanges same-class records between pinned RAM and either GPU's fixed slots
+at settled boundaries, following volume-decayed counts of distinct routed records per
+decode/verification forward. It does not exchange records directly between GPUs
+or maintain mirrors. With the helper, earlier traffic can change whether a record contributes to
+the helper's BF16 partial, so greedy output need not repeat. Decode and verification exchange each
+layer's helper routes through the decode mailbox; prefill sends every sub-chunk through the DMA
+ring. The primary retains everything else and all request state, and the helper returns its FP32
+partial rounded to BF16, which the primary adds in FP32 to its unrounded sum of the local routed
+and shared experts. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (`auto` reserves
 `max_concurrency × max_context`); `--kv-dtype` is rejected. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
@@ -239,7 +244,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/<package>` | registered checkpoint identities, storage profiles, binder, `LoadedModel`, configuration, populated family model-view values and private leaf payloads, diagnostics, graph frontier values, and exactly three execution-leaf families (attention projection, GDN projection/control, post-mixer); aliases and instantiates the family runtime types | a copied Program, Text/Vision/speculative schedule, workspace composition, state transaction, or graph-capture algorithm; leaf Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its own Program (Forward, State, its expert placement inputs, warm flex ranking, refill weight and KV-extent lending over `src/runtime/expert_offload`, its n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder; the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers), and `EngineProgram`, the adapter that maps the ConcurrentExecutor's Program surface onto that Program; it reuses the shared Qwen3.6 frontend | family Program types, the Engine scheduler, KV-tier or speculative machinery it does not run; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, the ConcurrentExecutor's frontend, prepared-prompt and output-session types taken from the target instance (a closed variant over the concrete frontends in the Engine), and target-neutral token grammars (`src/runtime/grammar`) | model mathematics, target state, or a virtual frontend interface |
-| `src/runtime/expert_offload` | the target-neutral expert-offload runtime over the MoE record codecs and the mapped mailbox: the helper set and its lifecycle (one or two helpers), round submission and join, bank, slot and side directories, primary residency with mirrors and flex refill, adaptive residency movement and its policy, round timing and route profiles, parameterized by a target's model view, compiled routing counts, warm flex assignments and per-round refill weight | model mathematics, record codecs, routing formulas, a scheduler of its own, or a target's record value, flex ranking and KV-extent lending |
+| `src/runtime/expert_offload` | the target-neutral expert-offload runtime over the MoE and IQ record codecs and the mapped mailbox: the helper set and its lifecycle (one or two helpers), round submission and join, bank, slot and side directories, primary residency with mirrors and flex refill, adaptive residency movement and its policy, round timing and route profiles, parameterized by a target's model view, compiled routing counts, warm flex assignments and per-round refill weight | model mathematics, record codecs, routing formulas, a scheduler of its own, or a target's record value, flex ranking and KV-extent lending |
 | `src/runtime/speculation` | the target-neutral speculative width policies (per-batch measured arm tables, request-local acceptance step-down or batch-wide selection from live acceptance and root costs, with probes), the p-less proposal calibrations (Engine-wide prefix acceptance per target temperature and draft length; request-local mean overlap), and the chain-commit host rules (round statistics, partial-commit trim, sampling-count rollback, mask-withheld calibration) | a target's measured tables, drafter mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |

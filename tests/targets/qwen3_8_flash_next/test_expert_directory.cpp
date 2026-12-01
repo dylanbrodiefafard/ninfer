@@ -4,9 +4,9 @@
 // primitive step at a time in a random interleaving of up to four exchanges in flight. After every
 // step the test checks the directory's validate(), each record's slot against the model, the busy
 // marks, the derived bitsets and table entries against values computed from the model alone, and
-// every commit entry's pre- and post-state words. It also checks that a commit with a stale
-// pre-state, a second reservation of a busy slot and a release of an idle slot are refused, and
-// that construction rejects a record with no slot or with two.
+// every commit's MoE entry (moe_commit_entry) pre- and post-state words. It also checks that a
+// commit with a stale pre-state, a second reservation of a busy slot and a release of an idle slot
+// are refused, and that construction rejects a record with no slot or with two.
 
 #include "runtime/expert_offload_names.h"
 #include "runtime/expert_offload/expert_directory.h"
@@ -51,23 +51,24 @@ std::uint64_t address_of(ExpertLocation location, std::size_t codec, std::size_t
 }
 
 struct Setup {
-    std::vector<MoeExpertCodec> codecs;
+    std::vector<ExpertRecordClass> classes;
     std::vector<std::byte> host_bytes;
     ExpertDirectory::Pools pools;
 };
 
 Setup random_setup(std::mt19937& rng) {
     Setup setup;
-    setup.codecs.resize(kRecords);
+    setup.classes.resize(kRecords);
+    for (auto& location : setup.pools) { location.resize(kMoeExpertClasses); }
     std::uniform_int_distribution<int> roll(0, 9);
     std::array<std::array<std::vector<std::int32_t>, 2>, 3> members;
     for (std::int32_t code = 0; code < kRecords; ++code) {
         const auto codec = roll(rng) == 0 ? MoeExpertCodec::Nvfp4G16 : MoeExpertCodec::F3G32;
-        setup.codecs[static_cast<std::size_t>(code)] = codec;
-        const int where                              = roll(rng);
-        const ExpertLocation location                = where < 3   ? ExpertLocation::Primary
-                                                       : where < 8 ? ExpertLocation::Helper
-                                                                   : ExpertLocation::Ram;
+        setup.classes[static_cast<std::size_t>(code)] = moe_record_class(codec);
+        const int where                               = roll(rng);
+        const ExpertLocation location                 = where < 3   ? ExpertLocation::Primary
+                                                        : where < 8 ? ExpertLocation::Helper
+                                                                    : ExpertLocation::Ram;
         members[at(location)][static_cast<std::size_t>(codec)].push_back(code);
     }
     // One host byte per RAM slot stands in for its host address.
@@ -101,10 +102,10 @@ struct Model {
 
 std::uint64_t model_expert(const Model& model, std::int32_t code) {
     const ExpertSlotId id   = model.slot[static_cast<std::size_t>(code)];
-    const std::uint64_t tag = static_cast<std::uint64_t>(id.codec);
+    const std::uint64_t tag = index_of(id.record_class);
     return id.location == ExpertLocation::Helper
                ? tag
-               : address_of(id.location, static_cast<std::size_t>(id.codec),
+               : address_of(id.location, index_of(id.record_class),
                             static_cast<std::size_t>(id.index)) |
                      tag;
 }
@@ -113,13 +114,13 @@ void check_against_model(const ExpertDirectory& directory, const Model& model,
                          const std::string& label) {
     directory.validate();
     std::vector<std::uint32_t> local(kRecords / 32), eligible(kRecords / 32), mirror(kRecords / 32);
-    directory.write_bitsets(local, eligible, mirror);
+    moe_write_bitsets(directory, local, eligible, mirror);
     for (std::int32_t code = 0; code < kRecords; ++code) {
         const auto c          = static_cast<std::size_t>(code);
         const ExpertSlotId id = model.slot[c];
         check(directory.slot_of(code) == id, label + ": slot of record " + std::to_string(code));
         check(directory.busy(code) == model.busy_record[c], label + ": busy record");
-        const bool f3  = id.codec == MoeExpertCodec::F3G32;
+        const bool f3  = moe_codec(id.record_class) == MoeExpertCodec::F3G32;
         const auto bit = [&](const std::vector<std::uint32_t>& bits) {
             return ((bits[c / 32] >> (c % 32)) & 1U) != 0;
         };
@@ -127,19 +128,18 @@ void check_against_model(const ExpertDirectory& directory, const Model& model,
         check(bit(eligible) == (f3 && id.location == ExpertLocation::Ram), label + ": eligible");
         check(bit(mirror) == (f3 && id.location == ExpertLocation::Helper), label + ": mirror");
         const std::uint64_t expert = model_expert(model, code);
-        check(directory.durable_expert_entry(code) == expert, label + ": expert entry");
-        check(directory.host_entry(code) == (id.location == ExpertLocation::Ram
-                                                 ? expert
-                                                 : static_cast<std::uint64_t>(id.codec)),
+        check(moe_durable_expert_entry(directory, code) == expert, label + ": expert entry");
+        check(moe_durable_host_entry(directory, code) ==
+                  (id.location == ExpertLocation::Ram ? expert : index_of(id.record_class)),
               label + ": host entry");
     }
     for (std::size_t location = 0; location < 3; ++location) {
         for (std::size_t codec = 0; codec < 2; ++codec) {
             const auto pool = directory.pool(static_cast<ExpertLocation>(location),
-                                             static_cast<MoeExpertCodec>(codec));
+                                             static_cast<ExpertRecordClass>(codec));
             for (std::size_t index = 0; index < pool.size(); ++index) {
                 const ExpertSlotId id{static_cast<ExpertLocation>(location),
-                                      static_cast<MoeExpertCodec>(codec),
+                                      static_cast<ExpertRecordClass>(codec),
                                       static_cast<std::int32_t>(index)};
                 check(pool[index].busy ==
                           (std::ranges::find(model.busy_slots, id) != model.busy_slots.end()),
@@ -169,8 +169,8 @@ void commit_step(ExpertDirectory& directory, Model& model, std::int32_t record, 
     const ExpertSlotId from    = model.slot[c];
     const std::uint64_t before = model_expert(model, record);
     const std::uint64_t host_before =
-        from.location == ExpertLocation::Ram ? before : static_cast<std::uint64_t>(from.codec);
-    const ExpertCommitEntry entry = directory.commit(record, from, to);
+        from.location == ExpertLocation::Ram ? before : index_of(from.record_class);
+    const ExpertCommitEntry entry = moe_commit_entry(directory.commit(record, from, to));
     model.slot[c]                 = to;
     if (std::ranges::find(model.busy_slots, from) == model.busy_slots.end()) {
         mark_busy(model, from);
@@ -183,9 +183,9 @@ void commit_step(ExpertDirectory& directory, Model& model, std::int32_t record, 
     check(word(ops::MoeResidencyEntryWord::ExpectedExpert) == before, "expected expert");
     check(word(ops::MoeResidencyEntryWord::ExpectedHost) == host_before, "expected host");
     check(word(ops::MoeResidencyEntryWord::Expert) == after, "new expert");
-    const bool f3 = to.codec == MoeExpertCodec::F3G32;
+    const bool f3 = moe_codec(to.record_class) == MoeExpertCodec::F3G32;
     check(word(ops::MoeResidencyEntryWord::Host) ==
-              (to.location == ExpertLocation::Ram ? after : static_cast<std::uint64_t>(to.codec)),
+              (to.location == ExpertLocation::Ram ? after : index_of(to.record_class)),
           "new host");
     const std::uint64_t bits =
         (to.location != ExpertLocation::Helper ? ops::kMoeResidencyLocal : 0) |
@@ -198,10 +198,10 @@ void commit_step(ExpertDirectory& directory, Model& model, std::int32_t record, 
 // P <-> H stages `up` in a slack RAM slot without committing it there.
 Exchange make_exchange(std::int32_t up, std::int32_t down, const Model& model) {
     Exchange exchange;
-    exchange.records             = {up, down};
-    const ExpertSlotId up_slot   = model.slot[static_cast<std::size_t>(up)];
-    const ExpertSlotId down_slot = model.slot[static_cast<std::size_t>(down)];
-    const MoeExpertCodec codec   = up_slot.codec;
+    exchange.records              = {up, down};
+    const ExpertSlotId up_slot    = model.slot[static_cast<std::size_t>(up)];
+    const ExpertSlotId down_slot  = model.slot[static_cast<std::size_t>(down)];
+    const ExpertRecordClass codec = up_slot.record_class;
     const bool staged =
         up_slot.location == ExpertLocation::Helper && down_slot.location == ExpertLocation::Primary;
     // The start takes every slot the exchange needs at once: down's slot (slots[0], up's
@@ -272,7 +272,7 @@ Exchange make_exchange(std::int32_t up, std::int32_t down, const Model& model) {
 int run(std::uint32_t seed) {
     std::mt19937 rng(seed);
     Setup setup = random_setup(rng);
-    ExpertDirectory directory(setup.codecs, setup.pools);
+    ExpertDirectory directory(setup.classes, kMoeClassBytes, setup.pools);
     Model model{.slot        = std::vector<ExpertSlotId>(kRecords),
                 .busy_record = std::vector<bool>(kRecords, false),
                 .busy_slots  = {}};
@@ -294,10 +294,10 @@ int run(std::uint32_t seed) {
                 (u.location == ExpertLocation::Ram && d.location != ExpertLocation::Ram) ||
                 (u.location == ExpertLocation::Helper && d.location == ExpertLocation::Primary);
             const auto free_ram = std::ranges::count_if(
-                directory.pool(ExpertLocation::Ram, u.codec),
+                directory.pool(ExpertLocation::Ram, u.record_class),
                 [](const ExpertSlot& slot) { return slot.record < 0 && !slot.busy; });
             const int needs = u.location == ExpertLocation::Helper ? 2 : 1;
-            if (up != down && u.codec == d.codec && kind_ok &&
+            if (up != down && u.record_class == d.record_class && kind_ok &&
                 !model.busy_record[static_cast<std::size_t>(up)] &&
                 !model.busy_record[static_cast<std::size_t>(down)] && free_ram >= needs) {
                 // The start runs at once: it takes the slack the check above counted.
@@ -321,14 +321,14 @@ int run(std::uint32_t seed) {
 void check_refusals() {
     std::mt19937 rng(1);
     Setup setup = random_setup(rng);
-    ExpertDirectory directory(setup.codecs, setup.pools);
+    ExpertDirectory directory(setup.classes, kMoeClassBytes, setup.pools);
     std::int32_t ram_record = -1;
     for (std::int32_t code = 0; code < kRecords && ram_record < 0; ++code) {
         if (directory.location(code) == ExpertLocation::Ram) { ram_record = code; }
     }
-    const ExpertSlotId ram     = directory.slot_of(ram_record);
-    const MoeExpertCodec codec = ram.codec;
-    const ExpertSlotId slack   = directory.reserve(ExpertLocation::Ram, codec);
+    const ExpertSlotId ram        = directory.slot_of(ram_record);
+    const ExpertRecordClass codec = ram.record_class;
+    const ExpertSlotId slack      = directory.reserve(ExpertLocation::Ram, codec);
     check(slack.index >= 0, "slack reservation");
     expect_throw([&] { directory.reserve_occupied(slack, ram_record); }, "occupied reserve of a "
                                                                          "slot the record is not "
@@ -344,11 +344,13 @@ void check_refusals() {
     expect_throw([&] { directory.release(slack); }, "release of an idle slot");
     Setup missing                                            = random_setup(rng);
     missing.pools[at(ExpertLocation::Ram)][1].front().record = -1;
-    expect_throw([&] { ExpertDirectory(missing.codecs, missing.pools); }, "record without slot");
+    expect_throw([&] { ExpertDirectory(missing.classes, kMoeClassBytes, missing.pools); },
+                 "record without slot");
     Setup twice = random_setup(rng);
     twice.pools[at(ExpertLocation::Ram)][1].back().record =
         twice.pools[at(ExpertLocation::Ram)][1].front().record;
-    expect_throw([&] { ExpertDirectory(twice.codecs, twice.pools); }, "record in two slots");
+    expect_throw([&] { ExpertDirectory(twice.classes, kMoeClassBytes, twice.pools); },
+                 "record in two slots");
 }
 
 } // namespace

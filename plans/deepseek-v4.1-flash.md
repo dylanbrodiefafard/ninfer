@@ -123,13 +123,15 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the table's
 > highest-ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a
 > primary fixed slot, a helper bank slot or, when the banks cannot hold every record, a
-> startup-pinned host tail; the startup placement balances the sides' busy times, and
-> `--expert-residency` behaves as for Flash-Next. Mirrors are primary copies of helper-owned
-> records, and a mirrored route runs on the side a startup-fixed per-shape-class and per-helper
-> table selects. The primary retains embedding, hyper-connection mixing, attention, Engram
+> startup-pinned host tail; the startup placement balances the sides' busy times.
+> Static is the default. In a HIP-enabled build, adaptive residency swaps host records with
+> either GPU, without direct GPU-to-GPU exchanges or mirrors (§4.5). The planned S10 two-helper
+> placement is static and has no tail. The primary retains embedding, hyper-connection mixing,
+> attention, Engram
 > injection, routing, shared experts, the head, drafting and all request state; a helper returns
 > its FP32 partial rounded to BF16, which the primary adds to its unrounded local partial in FP32.
-> Request state has model-defined formats: FP8 sliding-window rings and compressor, Engram and
+> With two helpers, the primary adds the present hot then cold partial in that fixed order,
+> omitting an absent partial rather than adding zero. Request state has model-defined formats: FP8 sliding-window rings and compressor, Engram and
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
 > sized by `--kv-capacity` (`auto` reserves `max_concurrency × max_context`, with a default context
 > of 131,072); `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
@@ -213,8 +215,9 @@ Change these rows:
 
 | Accepted | Notes |
 |---|---|
-| `--expert-helper-pci ADDR` (repeat once for a second helper) | at most two; distinct full PCI addresses; required unless D9 accepts the helper-less mode |
-| `--expert-residency static\|adaptive` and its tuning options | as for Flash-Next, over the shared offload runtime |
+| `--expert-helper-pci ADDR` (repeat once for a second helper) | at most two distinct full PCI addresses; the helper-less mode is supported and two addresses enter S10 link validation but are refused until qualified |
+| `--expert-helper-roles auto\|ordered` | only with two addresses; shared sysfs role rule, then S10 link validation |
+| `--expert-residency static\|adaptive` and its tuning options | static by default; adaptive in a HIP-enabled build, with or without a helper, over the shared offload runtime (§4.5). `--expert-residency-gate` is not supported |
 | `--ngram-table PATH` | required; the identity's Engram tier file, validated by its header |
 | `--ngram-ram-capacity BYTES` | default 4 GiB (D5); 0 disables |
 | `--kv-capacity`, `--max-context` (default 131,072, at most 1,048,576), `--max-concurrency 1..12`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context: 1,572,864 tokens (1.40 GB) at C12 |
@@ -785,36 +788,37 @@ independent of context (about 60 MB for selection at any context, §5.1).
   103 GB left after other services: within the 45 GB helper-off floor only when the host is quiet.
   Bring-up runs check `free -g` against that floor per step.
 - **Without DSpark,** the interim 5090 holds 24.7 GB of experts and the host tail falls to 8.5 GB.
-- **Initial placement.** A solver over measured rates chooses the shares: it minimizes the
-  largest per-side busy time per round (expert bytes ÷ the side's rate, plus exchange latency and
-  wire time), weighted over the decode time-share mix of §7.2, with the prefill link term of the
-  x4 card included. In the model this gives about 44% / 30% / 25% of lookups (5090 / x8 / x4) with
-  DSpark resident, against the first version's 45% / 35% / 20% (x8 warm, x4 cold). Placement
-  ranks records by distinct hits per round (a record read once per round however many columns
-  route to it), not by lookups. The initial counts come from M0's llama.cpp route dump on real
-  coding prompts and later from `--expert-route-profile` traffic. DeepSeek's bias-balanced routing
-  may make concentration lower than Qwen's: risk R1.
+- **Initial placement.** The one-helper solver includes the host tail in the 5090's busy time.
+  S10 uses a separate ranked split for the 5090, hot and cold banks, balancing all three sides'
+  modelled times with no tail (§8.2). Both solvers rank by expected distinct hits per round
+  (a record is read once however many columns route to it). The initial counts come from M0's
+  llama.cpp route dumps on coding prompts; serving traffic may have a different skew (R1).
 - **Rounds.**
-  - Per layer, the primary packs the columns that route to each helper. A column costs 5,760 B of
-    int8 activations with FP32 scales per 32. The primary posts them through the existing mapped
-    mailbox, and each helper returns BF16 partials of 10,240 B per column.
-  - Decode and verify use the prequeued per-round HIP graphs. Prefill uses the two-entry DMA ring
-    per 4,096 sub-chunk.
-  - Lane-split pipelining follows Flash-Next's measured policy (`helper_round_split.h`): a split
-    only at rows ≥ 5, width W ≥ 3 and T ≤ 48. Each half runs the pre-MoE layer chain separately,
-    so a split round reads the pre-MoE dense weights twice (2.9 ms more 5090 busy time); the
-    speed model charges it.
-  - Failures poison the Engine with no fallback, as in Flash-Next.
-- **Adaptive residency.** `--expert-residency adaptive` reuses Flash-Next's mechanism, moved into
-  `src/runtime/expert_offload`: same-class exchanges at settled boundaries, driven by
-  volume-decayed counts of distinct hits per round. It follows the first qualified release, which
-  uses the static solver placement.
-- **Mirrors.** Mirrors are primary copies of helper-owned records, held in the 5090's flex slots,
-  as in Flash-Next. A mirrored route runs on the side that a startup-fixed table per shape class
-  and per helper selects, so greedy output depends only on prior traffic, never on timing.
-  Helper-to-helper mirrors are not built: the time-balanced placement does the balancing they were
-  meant to do, and they would need a copy path through pinned host staging for a small gain. They
-  arrive with S10.
+  - The primary sends a helper's own routes, with 5,760 B of A8 activations and FP32 scales
+    plus 48 B of route ids and weights per column. A helper returns 10,240 B of BF16 partials
+    per column. Decode and verify use prequeued HIP graphs; prefill uses a two-entry DMA ring
+    per helper and full-width requests for participating layers of a sub-chunk of up to 4,096
+    tokens.
+  - S10 starts with unsplit rounds. The Flash-Next split rule studied in the speed model reads
+    the pre-MoE weights twice; DeepSeek qualifies any split separately rather than inheriting
+    that rule or paying the extra read by default.
+  - Failures poison the Engine with no fallback; S10 orders both mailboxes as in §8.2.
+- **Adaptive residency (S11a).** `--expert-residency adaptive` starts from the same solver and
+  compiled prior as static. The shared `src/runtime/expert_offload` policy makes settled,
+  same-class exchanges between pinned RAM and either GPU. It never exchanges directly between
+  GPUs; the startup solver time-balances them, and there is no per-round criticality timing.
+  Every executed decode/verification forward counts distinct routed records per layer, including
+  rejected or masked verification columns that ran. Prefill does not train the policy. Rates
+  decay over a half-life of 1,048,576 routed-set lookups (move guard: one quarter); the cost model
+  uses 6/16/273 µs per primary/helper/mapped lookup. Four pinned slack slots per class let a
+  demotion publish before the promoted record reuses its slot. A helper registers the host pool;
+  startup reserves that mapping's VRAM before assigning bank slots. No mirrors or flex slots are
+  required. Idle polling settles queued exchanges if traffic stops.
+- **Mirrors.** Neither primary nor helper-to-helper mirrors are in S10. The primary's budget is
+  assigned to unique records, DeepSeek has no KV lending or flex slots, and a mirrored route
+  would move work and change BF16 partials. Revisit primary mirrors only if serving measurements
+  show a remaining critical-path imbalance that beats reallocating those bytes to unique records;
+  then choose the serving side with a startup-fixed per-helper shape table, never completion time.
 
 ### 4.6 Retention, tiers and checkpoints in v1
 
@@ -828,8 +832,8 @@ independent of context (about 60 MB for selection at any context, §5.1).
 | Saved rewrite/occupy checkpoints | no | full re-prefill is the behavior; exact truncation reuse (below) is the post-v1 alternative |
 | RAM tier, SSD tier, idle-timeout eviction, live suspension, funded output windows | no | the `auto` pool at C12 (1.40 GB) holds every active reservation plus about 420K retained tokens; revisit only if retained-lane slots or retained KV, measured in serving, become the limit |
 | KV extents lent to the expert cache (flex slots) | no | the interim layout is temporary and the final one has no tail |
-| Adaptive residency | after the first qualified release | shared mechanism; static solver placement first |
-| Mirrors (primary only) | S10 | value appears with two helpers |
+| Adaptive residency | opt-in (S11a) | shared movement runtime; static remains the startup default |
+| Mirrors | no in S10 | unique-record capacity and a timing-independent static route; revisit primary mirrors only with measured benefit (§4.5) |
 | Speculation log, route-profile telemetry | yes | unchanged contracts |
 
 **Exact truncation reuse (post-v1).** The global KV is append-only and indexed by position, so the
@@ -1141,7 +1145,7 @@ attribution, not a gate.
 | P2 Op | each Op of §5.1 against its FP64 oracle at the real shapes, T ∈ {1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 48, 72, 4096}, every codec pair; compute-sanitizer memcheck and racecheck on kernels with shared-memory staging; HIP numerical tests on the R9700 | each Op's named criterion; sanitizer clean |
 | P3 model, short | teacher-forced 8 × 1,024 tokens of coding text (agent transcript slices and source code) against the exact FP64 reference, with the reference FP8-activation profile, the primary comparator, against the same | the model gate |
 | P4 model, long | one 40K-token coding sequence (exercises ratio-2 groups, the 16,384-position candidate pool restriction at layers 24–36 and the 512 top-k) against the FP32 reference, both profiles | the model gate |
-| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 12 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; helper against primary-only placement and primary mirrors against helper routes; retained-lane reuse and fork against fresh prefill | Flash-Next's rules: bit-identity where the route is the same, route-floor envelope otherwise |
+| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 12 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; one- and two-helper against primary-only placement; retained-lane reuse and fork against fresh prefill | Flash-Next's rules: bit-identity where the route is the same, route-floor envelope otherwise |
 | P6 llama.cpp (secondary) | the same P3/P4 token streams through llama.cpp b11870 or later (CUDA build, the same six shards), logits saved with `llama-perplexity --kl-divergence-base`. The record documents llama.cpp's real per-op numerics: the build and flags (`--n-cpu-moe`, `--no-op-offload` or not), which expert matmuls run on the CPU (Q8_K activations, int8 per 256) and which on the GPU (Q8_1 MMVQ, int8 MMQ, or IQ1_M's dequantize plus FP16 cuBLAS beyond the MMVQ batch), and its KV state types (whether it applies the FP8 SWA, FP4 compressed-KV and MXFP4 index codecs or stores BF16/F16) | recorded, not a gate: llama.cpp's KL against the oracle and NInfer-against-llama.cpp KL and top-1, beside the gate result; a NInfer KL above llama.cpp's triggers per-layer attribution before merge |
 | P7 DSpark | drafter Ops against `dspark.py`; the existing lossless distribution test of the accept Op with 16-candidate recorded laws; acceptance per hop on P3 under p-less 1.5 | exact distribution test; acceptance recorded |
 | P8 smoke prompts | a few coding prompts through the HTTP server at effort 50: a code-generation task, a multi-turn DSML tool-call exchange (OpenAI and Anthropic), a reasoning-budget cap and a `none` effort turn | well-formed tool calls and reasoning framing, correct code on the generation task |
@@ -1426,13 +1430,14 @@ for a user decision before S7c (helper work) or S9 (DSpark integration), whichev
 | **S8** frontend | tokenizer, encoding, DSML and reasoning output, effort mapping; the grammar vocabulary interface and the shared token-grammar owner, with DeepSeek mask construction tested against an independent oracle and its CPU fill time measured (§4.7); `AGENTS.md` and documents (§1.3) | tokenizer and encoding oracles; mask oracle exact; P8 smoke prompts once integrated | none, then with S7b | frontend code **now** (CPU, against the S0 fixtures); integration in S7b |
 | **S7d** constrained output | JSON-schema, `json_object` and grammar constraints, the DSML tool grammar and call decoding, `response_format` rendering, mask exchange overlapped with the target forward, drafting under grammars; every §4.7 item with its test | the §4.7 acceptance tests; Engine tests; schema tests; an nsys check that no grammar round waits on masks | 5090 (helper rounds after S7c) | after S7b; the DSpark cells after S9 |
 | **S9** DSpark | the §3.2 candidate M0 chose; its format admission if any; append converter; drafter Ops, `dspark_draft_sample`, the DSpark instance of `sparse_mqa_attention`; drafter Program, chain verify, ring maintenance in every committing forward, the K table per placement; c_i logging | P2; P7; P5 for verify against decode | 5090 (bring-up placement), then + R9700 | kernels after S5; integration after S7b and S6b |
-| **S10** two helpers | second `--expert-helper-pci`, three-side time-balanced placement, primary mirrors with the per-helper side table, link classes, the 5090 at Gen5 x8 | P5 helper invariants; Engine suite with two helpers | 5090 + both R9700s | **waits for the second card and the bifurcation cable** |
+| **S10a** two helpers, CPU | second `--expert-helper-pci`, link-class validation with an execution refusal, three-side IQ placement, shared host round coordination; no mirrors | real record metadata, exact placement (including one-helper identity), synthetic topology and mock mailboxes | none | CPU implementation complete |
+| **S10b** two helpers, qualification | install the second card and bifurcation cable; wire the two IQ banks and mailbox pairs into the Program; qualify the 5090 and hot helper at Gen5 x8 and the cold helper at Gen4 x4 | P5 helper invariants; both-mailbox failures and drain; Engine suite; served C1–C12 band vs layer-aware and one helper | 5090 + both R9700s | waits for hardware and S10a |
 | **S11** speed qualification and levers | per-batch K tables per placement under p-less 1.5 at C1–C12; L2 prefetch; the confidence-scheduler evaluation from S9 logs; the Engram 4 GiB against 16 GiB measurement; adaptive residency | no regression of P3–P5; speed at the claimed scope | per the qualification time budget (1–2 h per run) | after S9 (interim), again after S10 |
 | **Post-v1** | decoder bounded replay as an opt-in `--prefill-mode`, qualified against the full forward on coding prompts (D1); exact truncation reuse (§4.6) after the reference confirms it | its own qualification | | after S11 |
 
 **Immediately startable:** M0 (the llama.cpp build and dumps, the base-file download, the
 prototypes) and, on the CPU, S0 and the S8 frontend code. **Waits:** S1–S5 for M0's exit, S6a for
-the end of the current merge train, S7c for S4 and S6b, S10 for the second R9700 and the cable.
+the end of the current merge train, S7c for S4 and S6b, S10b for the second R9700 and the cable.
 
 **S7a result** (2026-11-29, RTX 5090 alone, eager C1; the parity driver
 `ninfer_deepseek_v4_1_flash_parity` and `tools/parity/deepseek_v4_1_flash/compare.py`):
@@ -1772,6 +1777,214 @@ No offload option is both clearly faster and contained. Repeat the targeted help
 matched target residency, handle helper stalls separately from settled round cost, and collect
 paired prices before changing the selector. K11 remains open against base `--spec none`.
 
+#### S10 two helpers
+
+**Admission and startup.** The two full addresses must be distinct. Use the same sysfs resolver
+as Flash-Next: `auto` sorts by the bottleneck capacity (max link speed × trained width),
+`ordered` rejects a slower first address. Require independent helper paths with minimum link
+classes, not exact equality: a Gen5 or faster hot root port of at least x8 and path capacity of
+at least Gen5 x8; a cold root port of at least x4 and path capacity of at least Gen4 x4. The target
+host has the cold helper behind the chipset. Idle `current_link_speed` does not classify the link.
+DeepSeek refuses two-helper execution before creating a CUDA/HIP context or uploading weights,
+including through CLI, server, Engine or the P5, parity and DSpark drivers. For qualification also
+verify the 5090's independent Gen5 x8 root path, link training under load and both selected
+mapped-memory gfx1201 devices. Stop on fallback or link errors; never infer ROCm indices from
+role order.
+
+Reuse `ExpertHelperSet`: sequential hot/cold construction and graph reserves, read the usable
+bank capacities after accounting for each device's own reservations and the other device's
+foreign VRAM deltas, and charge the shared upload registration before committing to bank
+capacity. The NVIDIA budget comes after dense weights, workspace, KV and optional DSpark. The
+set's custom-bank `place` entry takes one IQ membership mask per helper in role order, and with
+S11a also a per-helper host-pool registration span (zeros for this static pair). S10b must make
+`ExpertPlacement` upload and populate ownership/address tables for both banks, not assume
+`helpers->hot()` or a one-element registration array. S11a's adaptive directory still models
+one helper; the pair needs only static ownership. Reuse the set's single registered pinned read
+pool and upload each IQ record directly to its sole owner. Flash-Next's `plan_expert_helper_pair`
+keeps its hot bank identical to its one-helper bank; DeepSeek reuses that runtime, not its
+F3/NVFP4 admission policy.
+
+**Placement objective.** With `q_i = min(1, 6 count_i / layer_count)` within a layer (uniform
+when unobserved), a `C`-column round reads record `i` with modelled probability
+`h_i(C) = 1 - (1 - q_i)^C`. Rank by the weighted sum of these probabilities at C1/C4/C8/C12
+(weights 0.62/0.22/0.12/0.04), then by increasing layer-major id. S10b consumes
+`plan_iq_helper_pair`, which seeds with a ranked primary hot prefix, hot bank, cold bank and a
+maximal primary cold suffix. For each prefix
+scan every feasible hot/cold boundary, keeping both banks nonempty and using encoded record bytes
+from the layer's codec pair. Ties keep the longest primary prefix, then the greatest hot bank end.
+The scan updates only the moved record's layer. With that primary tier fixed, try the layer-aware
+alternative: start with the whole complement on hot and move cold suffixes of each layer in
+increasing marginal seconds per byte, considering multi-record steps to amortize the first
+exchange (ties: first layer, then shortest extension). Move enough to fit the hot budget, then
+apply strictly improving steps while they fit. Accept the suffix assignment only if it fits,
+lowers the combined score, and reduces modelled decode time by at least **6%** relative to the
+band. This margin keeps small analytical gains from overriding the band, given the model's
+nominal overprediction. This is not arbitrary bin packing: refuse an inventory with no feasible ranked
+seed instead of spilling to host. Zero- and one-helper placement are unchanged.
+
+Each layer waits before starting the next, so score the **sum of per-layer maxima** over the
+three sides' expected busy times, not the maximum of three round totals. For each layer and
+shape, sum `h_i(C)` times record bytes per side and divide by its read rate (provisional
+1.2 TB/s primary, 0.45 TB/s per R9700). The primary also pays 0.68 ms shared-expert work per
+round, spread across layers. Let `m = product(1 - q_i)` over the records on a layer's helper;
+charge the 30 µs exchange only with probability `1 - m^C`, and wire time for `C (1 - m)`
+expected compact columns at 16,048 B each. This is the conditional wire width times the reach
+probability, not a second reach discount on bytes. Both envelopes cross the primary's link.
+The compiled counts contain only per-expert marginals, not co-routing or per-layer bank reach;
+there is no empirical reach table to substitute at startup. The independence approximation does
+not capture top-6 co-routing, SKIP bookkeeping or trained transfer timing. The CPU replay
+measures reach from the recorded route sets instead. S10b consumes
+`PairExpertPlacementModel::for_links` for provisional bottleneck rates (26 GB/s at Gen5 x8,
+6.5 GB/s at Gen4 x4). Verify the trained rates under load and replace these estimates with
+concurrent measurements as appropriate, including Engram reads on the chipset.
+
+The prefill term sums the per-layer maxima of full-width DMA plus one read of each side's
+records, normalized per column of a 4,096-column sub-chunk. First find the fastest decode-only
+band. Weight prefill by at most two columns per decode round, reduced so that the fastest band's
+weighted prefill term is at most **1%** of its decode time. Because all prefill costs are
+nonnegative, no winning map can trade more than that for faster prefill. Within participating
+layers, full-width cold DMA is effectively fixed. These scores rank placements; neither estimates
+end-to-end model throughput.
+
+**Round coordination.** Every layer's routes go to exactly one owner, with a primary local mask
+and separate hot/cold owner masks. A helper gets only its own routes (sentinel/zero for others),
+its own compact map, request/response panels and layer slots, and its own SKIP word when no
+column routes to it. Start both mailbox sequences/watchdogs, launch the hot HIP graph, enqueue
+the primary graph, then launch the cold graph before waiting. Use the qualified one-helper
+import on hot; on cold qualify a compact mapped import at all widths, reusing the approach of
+Flash-Next commit `90488e6a5` if needed to avoid full-width traffic at 48+ columns and multiple
+chipset pollers. The WIP `be0d8cb92` and its device-code changes are not part of S10a. No direct
+cross-helper dependency, peer transfer or shared publication word is needed. Acquire both
+partials before the FFN write. Add the present BF16 partials, promoted to FP32, to the primary's
+unrounded routed-plus-shared sum in fixed hot-then-cold order; an absent partial performs no
+addition. Each BF16 export has its own rounding error, so use the P5 route-floor criterion when
+comparing placements, not bit identity against a different assignment.
+
+For prefill, start both rings for the sub-chunk with one declared request per owned layer on
+each helper. Omit the request entirely for a helper with no records in a layer. Enqueue the
+participating requests before computing local experts and collecting either packet. Each helper's
+two entries and request indices advance independently; an entry is reused only after its own
+response is consumed. Start with the current full-width A8 DMA path and serialized DeepSeek
+sub-chunks. Use per-column route masks to omit an absent addition. Column-compacted cold prefill
+(send only columns with a cold route) is the first S10b lever if the chipset limits prefill;
+it is not part of the baseline. No mirrors (§4.5–§4.6) or S11 adaptive movement.
+
+**Failure and settlement.** Before the primary enqueue, a partial start or hot launch failure
+cancels every started round before draining. A cold launch failing after enqueue immediately
+aborts its mailbox so outstanding primary acquires do not time out; the caller drains the set.
+Each helper's watchdog covers only its own sequence: finishing one does not disarm the other.
+The host joins both HIP paths before joining the shared CUDA stream; an observed join fault
+aborts the peer before its next blocking join. A fatal drain likewise aborts a pending peer
+(prefill ticket waits may ignore ordinary cancellation). An unobserved fault remains bounded
+by the respective layer deadline/watchdog; no prompt GPU detection is implied by the host
+ordering. Prefer the first observed runtime join error over a wire deadline on its peer.
+Otherwise track host-induced aborts and cancels explicitly and prefer the first non-induced
+cause or independent fatal wire record, even if a benign cancel was cleared during drain.
+Settle both sides and publish no request output or state for a failed round. A fatal mailbox is
+not reusable; undrainable backing must remain alive. No reroute or retry on a different placement.
+Correctable PCIe errors that merely slow the link are a performance/operations issue; the Engine
+does not change a static placement or fail a round solely because of a correctable-error storm.
+
+**S10a CPU evidence.** The base GSQ-RCO artifact's directory supplies 80 plane descriptors for
+7,680 IQ records and 66,036,695,040 routed bytes; no tensor payload is read. At the plan's
+16.8/32.8/32.8 GB budgets the selected band uses 16,794,869,760 / 16,445,583,360 /
+32,796,241,920 primary/hot/cold bytes and serves 71.22% / 19.51% / 9.28% of the compiled lookups.
+The [conformance oracle](../tools/reference/deepseek_v4_1_flash/expert_pair_placement.py)
+reproduces the C++ tier digests at nominal and tight budgets and a reduced cold-link rate.
+It checks that the implementation matches the heuristic, not that the heuristic is optimal.
+The pre-S10a one-helper solver matches byte for byte at six budget pairs. Startup tests cover
+synthetic topology, a direct Engine refusal with absent addresses, and mailbox mocks including
+a recovered peer cancel and a cold join failure after a hot watchdog deadline.
+
+The [M0 replay](../tools/reference/deepseek_v4_1_flash/replay_expert_pair.py) uses disjoint
+contiguous C1/C4/C8/C12 groups within each sequence, actual distinct records and compact widths,
+and the same decode weights. These dumps supply the compiled counts, so this is not held-out
+performance evidence. Reported values are modelled decode milliseconds, not GPU timings:
+
+| Budget | M0 teacher (66,127 tokens), band → greedy | M0 generation suffixes (2,673 tokens), band → greedy | CPU policy |
+|---|---:|---:|---|
+| 16.8/32.8/32.8 GB | 4.0053 → 3.9603 ms (−1.1%) | 4.3773 → 4.4218 ms (+1.0%) | band |
+| 9.5/31/26 GB | 5.6220 → 5.1228 ms (−8.9%) | 5.7410 → 5.7149 ms (−0.5%) | greedy |
+
+The nominal greedy's analytical decode gain is 5.0%, below the margin; actual C1 cold reach
+in the replay **increases** from 15.69 to 17.42 layers (teacher) and from 23.18 to 24.10
+(generation). Tight budgets clear the margin (17.9% analytical), but generation gains much less
+than the model predicts. The 1 GB/s sensitivity case is outside admitted classes and keeps the
+band under the decode-first rule. This is not a served speed claim; no GPU access occurred.
+
+Before lifting the startup refusal, S10b must qualify P5 arithmetic/replay, the cold-only
+watchdog/cross-abort, partial launch and prefill ring reuse. Compare band versus layer-aware
+placement using served C1–C12 decode at p-less 1.5, with coding and prose panels reported
+separately and a one-helper baseline. Adopt refinement only if it improves the served weighted
+mix without a material C1 regression; compare prefill at the same budgets. Do not treat the
+analytical margin or the M0 replay as the performance gate.
+
+#### S11a adaptive expert residency
+
+**S11a result (K12)** (2026-11-30, RTX 5090 and one R9700 at `0000:13:00.0`, CUDA 13.1,
+HIP-enabled build; GSQ-RCO Coder base and DSpark companion, 4 GiB Engram RAM):
+
+- Merge candidate for **opt-in** `--expert-residency adaptive`, with or without the helper.
+  It uses the shared record-class mover (§4.5), including idle settlement. Keep static as the
+  default: moving an expert across the helper's BF16 partial boundary can change greedy output
+  even though the record bytes and the model envelope are preserved, and the served matrix does
+  not show a wall-throughput win in every code cell.
+- The routed-set counter matched the exact oracle at 1–4,096 columns and passed memcheck and
+  racecheck. Flash-Next's directory, policy and mover CPU tests passed, as did its helper
+  scripted, policy and schedule modes, helper smoke (including a 64-column K7 verify round),
+  and the real Engine suite with `--with-helper --adaptive`. The DeepSeek helper adaptive
+  Engine passed cancellation, admission, constrained output and DSpark cases. The `-Werror`
+  build, changed-line clang-tidy and OpenAI/Anthropic schema tests passed.
+- P5 scripted P↔RAM moves gave bit-identical logits, with and without the helper. H↔RAM moves
+  gave mean KL 0.00147 and top-1 0.969 one way, and bit-identical logits on return. All 7,680
+  records and their tables passed the settled checks. Policy-driven P5 (half-life 65,536,
+  hysteresis 1.0) passed both placements: graph/eager bit-identical, batched and verify within
+  the route floor, zero sampling mismatches. It completed 477 P↔RAM exchanges without the
+  helper and 22 with it before the final drain. The adaptive helper Engine also completed live
+  H↔RAM exchanges. The helper's large RAM-pool registration succeeded on the tested layouts.
+- P3 helper adaptive decode passed the full model gate across eight 1,024-token panels:
+  mean KL 0.02226, p99 0.4066, top-1 0.9644 against the matched FP8 envelope
+  0.03426 / 0.5463 / 0.9523. After initial helper mailbox layer deadlines (`code=2`), the
+  panels completed across several fresh Program instances. The timed forced decode ran at
+  100.7–108.0 tok/s per panel; this is not a paired static comparison or an isolated Op timing.
+  Static serving also hit mailbox deadlines. A KFD userptr restore warning coincided with one
+  P3 failure; the failures do not establish an adaptive-only regression.
+- Served OpenAI chat, p-less 1.5, same code/prose panels as S7c (`out/tmp-s7c/gap/client.py`),
+  seed 42 plus row, 512 output tokens per request except repeated 768-token C1 prose waves
+  immediately after coding. Each cell is **static → adaptive aggregate tok/s** (wall time
+  including prefill); parentheses give **token-weighted per-request decode tok/s**, excluding
+  prefill. These are single waves except C1 prose: median of the last three of six waves with
+  the helper, and last of three without it. The static non-speculative C8/C12 prose cells and
+  both DSpark C12 code and prose series used fresh servers after earlier mailbox faults; the
+  DSpark prose series followed C12 code.
+
+  | Helper workload | C1 | C4 | C8 | C12 |
+  |---|---:|---:|---:|---:|
+  | No speculation, code | 81.5 → 89.7 (86.4 → 95.5) | 185.7 → 222.6 (52.5 → 64.6) | 262.3 → 327.7 (39.2 → 51.5) | 251.2 → 394.2 (24.8 → 43.5) |
+  | No speculation, prose | 36.5 → 92.6 (36.6 → 93.4) | 82.1 → 161.0 (20.7 → 41.3) | 82.2 → 257.5 (10.4 → 33.5) | 106.2 → 313.6 (9.0 → 27.5) |
+  | Adaptive DSpark, code | 84.5 → 88.9 (91.1 → 97.2) | 165.9 → 97.3 (49.3 → 64.0) | 141.3 → 267.9 (20.4 → 43.7) | 256.8 → 260.4 (27.9 → 28.6) |
+  | Adaptive DSpark, prose | 29.7 → 82.4 (29.9 → 85.2) | 52.3 → 104.0 (14.6 → 29.4) | 76.6 → 114.2 (11.0 → 17.5) | 94.0 → 170.6 (8.9 → 17.2) |
+
+  | Primary-only workload | C1 | C8 |
+  |---|---:|---:|
+  | No speculation, code | 30.0 → 30.2 (32.2 → 32.5) | 53.0 → 60.4 (7.5 → 8.7) |
+  | No speculation, prose | 17.6 → 33.4 (17.7 → 33.9) | 31.4 → 45.4 (4.0 → 5.9) |
+  | Adaptive DSpark, code | 23.8 → 25.0 (25.4 → 26.8) | 42.3 → 48.3 (6.1 → 7.1) |
+  | Adaptive DSpark, prose | 13.8 → 26.0 (13.9 → 26.9) | 23.1 → 29.4 (3.3 → 4.2) |
+
+  After the code-to-prose switch, adaptive C1 decode ran at 49.6, 77.9, 89.5 and 93.4 tok/s over
+  its first four waves. The fourth was near the code rate, ending 42 s and 3,072 output tokens
+  after the switch; its rate is measured over the entire 768-token wave. Epoch-end mapped
+  lookups dropped from a peak of 3,492 per 64 rounds in the first wave to mostly hundreds in
+  later waves. This is settling on the repeated C1 prompt, not a general prose convergence
+  guarantee. With DSpark, the sixth adaptive C1 prose wave reached 91.2 tok/s. At C4–C12, the
+  helper prose waves improved over static but still lagged code in decode. The DSpark C4
+  adaptive-residency code wave had 12.5 s max TTFT versus 1.5 s static despite higher decode
+  speed, so its lower wall throughput is not a decode slowdown. Without the helper, adaptive
+  residency narrowed the prose gap, but DSpark remained slower than plain decode in all four
+  matched cells for either residency mode (K11). The completed matrix qualifies the opt-in
+  feature for this workload; single-wave gains do not establish sustained helper service.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -1782,16 +1995,205 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K1 | 5090 IQ experts, per-expert T = 1 | IQ1_M 67.3%, IQ2_XXS 60.9%, IQ2_XS 67.5% of 1,792 GB/s (S3, graph-chained) | ≥ 70–78%; IQ2_XXS ≥ 65% | instruction-bound weight decode: grid and sign tables in registers or shared memory, fold levels into the int8 A operand, fewer kernel boundaries between gate\|up, down and the merge |
 | K2 | 5090 IQ experts, T = 6–8 | 1.18–1.24× T = 1 for IQ1_M and IQ2_XS | ≤ 1.15× | a T ≤ 8 split-halves variant (four-token pairs) instead of two masked MMAs |
 | K3 | 5090 IQ experts, prefill T = 4,096 | 2.6–3.9× the int8 MMA floor; issue-bound, about 36 non-MMA instructions per IMMA | ≤ 2× | decode the weight tile once into shared memory and reuse it across column blocks; level folding; 2 CTAs per SM |
-| K4 | R9700 IQ experts, T = 1 | 81 / 70 / 75–76% of 640 GB/s (S4); random-record roof about 620 GB/s | IQ2_XXS ≥ 75% | fuse the group launch away (about 5 µs per call; needs coherent scale reads) |
-| K5 | R9700 IQ experts, T = 7–8 | 52–59.5% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | the unexplained gate\|up and down gap against the prototype at T = 8 (83 vs 76 µs, 44 vs 41 µs; LDS-bound at occupancy 8–9) |
-| K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | the per-32 FP32 scale epilogue costs twice the WMMA issue; down-kernel per-item overhead. Going further needs a coarser prefill activation scale (for example per 256), a cross-stage numerics decision made with P3/P4 evidence |
-| K7 | Dense decode, small problems | q_a\|kv 66%, shexp gate\|up 67%, shexp_down 63%, router [192,5120] 36% | ≥ 70% | producer fusion or a split-row kernel; split-K small-T schedule for the BF16 projections |
-| K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM |
+| K4 | R9700 IQ experts, T = 1 | Skipping grouping: IQ2_XXS 127.92 → 121.88 µs (449.2 GB/s, 72.4% of the measured 620 GB/s cold-record roof, 70.2% of the 640 GB/s rating) | IQ2_XXS ≥ 75% of 640 GB/s | Candidate dropped: misses the bandwidth target and shows no material C1 decode gain |
+| K5 | R9700 IQ experts, T = 7–8 | Global A fragments improved uniform IQ2 T = 7–8 but regressed all routed N = 4/8/12 cells by 0.6–4.2% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | Candidate dropped; keep LDS-staged WMMA. An alternative is to distribute valid WMMA outputs across both wave halves to reduce the per-lane scale epilogue |
+| K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | Report only: tune the per-32 scale epilogue and down-kernel per-item issue; qualifying a coarser prefill-only scale (e.g. per 256) requires user approval and P3/P4 evidence |
+| K7 | Dense decode, small problems | T = 1: q_a\|kv 66%, shexp gate\|up 67%, shexp_down 64%, router [192,5120] 33% of 1,792 GB/s (S11g). Wide-T router dispatch was 12–17× faster in the Op A/B but did not clear isolated P5 ABBA; dropped | ≥ 70% at T = 1 (open) | row partitioning and fixed-K preload did not qualify. Producer fusion and BF16 K partitioning remain unmeasured |
+| K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM; S11h staged tile dropped at the Program gate |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
 | K11 | DSpark on off-domain content | S11b beats resident K0 on code; the helper C12 prose loss did not reproduce in the timed repeat, which exposed multi-second helper stalls in the control. Base `--spec none` still wins most first-sweep cells; the drafter displaces about 4.1 GiB of primary target records | DSpark never slower than K0 by more than noise on any content | match target residency in the K0 controls, price arms with paired served rounds, and qualify any recovery of target residency against base `--spec none` (§8.2) |
-| K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
-| K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | batched multi-request prefill in the DeepSeek Program, if the Engine's prefill admission allows it |
+| K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
+| K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
+
+**S11d K1 experiment (RTX 5090, CUDA 13.1).** A private selector table and two byte permutes
+replaced IQ2's sign arithmetic; a separate IQ1_M permutation lost at the Op and was dropped.
+In the graph-chained six-expert public Op at per-expert T = 1, median time for IQ2_XXS fell from
+50.36 to 43.34 µs (60.7% to 70.4% of 1,792 GB/s), and IQ2_XS from 50.86 to 47.06 µs
+(67.3% to 72.8%). NCU cold gate|up DRAM throughput rose from 51.7% to 67.5% for IQ2_XXS and
+55.2% to 58.5% for IQ2_XS; down did not improve. At prefill T = 4,096 the same substitution
+reduced IQ2_XXS and IQ2_XS Op time by 4% and 5%, respectively. The exact device test compared
+every index/sign or index/delta combination in every lane-group position with the GGML formula;
+the affected Op passed the synthetic and real-artifact FP64 suites.
+
+P5 Program decode at p-less 1.5 on the twelve coding panels (1,100-token base prompt, 64 speed
+rounds; B1/B4/B8/B12) did not show a consistent gain: helper off 37.94/56.56/72.74/78.45 →
+37.86/59.46/71.27/73.86 tok/s (one record differed in startup placement); helper on
+108.78/278.52/399.23/469.85 → 109.58/279.36/398.28/469.69 tok/s with matched placement. All P5
+invariants passed. The IQ2 selector path was dropped on the Program result; the exact device
+codec test remains. K1 remains open.
+
+**S11d K2 native-K16 experiment (RTX 5090, CUDA 13.1).** Two S8 `m16n8k16` steps replaced
+masked K32 steps for every IQ1_M and IQ2_XS job in calls of 5–48 tokens. The 196 FP64 Op cases
+passed and their complete outputs matched the baseline byte for byte. Routed public-Op calls at
+total T = 8, 12, 24 and 48 regressed 7–9% for IQ1_M and 10–11% for IQ2_XS. Six-expert uniform
+T = 6–8 regressed too. The candidate was removed at the Op gate, without a Program run.
+
+**S11d K2 adjacent-halves experiment (RTX 5090, CUDA 13.1).** In decode calls of
+5–48 total tokens, an IQ1_M or IQ2_XS job of up to four columns maps each token's two K halves
+onto adjacent output columns of one K32 MMA. A lane combines both sums in int32 before the
+existing FP32 FMA. Jobs of five or more columns retain the masked route. This preserves the
+record layout and targets the small jobs that dominate batched decode and verification, not
+uniform per-expert T = 6–8.
+
+| Routed call T | IQ1_M, baseline → candidate (µs) | IQ2_XS, baseline → candidate (µs) |
+|---:|---:|---:|
+| 8 | 210.7 → 176.2 | 268.0 → 238.3 |
+| 12 | 277.0 → 232.1 | 351.3 → 313.1 |
+| 24 | 459.9 → 394.9 | 576.7 → 510.8 |
+| 48 | 742.2 → 649.0 | 919.1 → 817.4 |
+
+The table uses the midpoint of two CUDA-event medians in an interleaved A/B of the public Op,
+with fixed router-like random routes and 0.28–1.24 GB of weights touched per call (larger than
+L2). At T = 12 it reached 95.6% / 93.7% of the 1,674.5 GB/s sustained model-byte roof (baseline
+80.1% / 83.5%). Both codecs executed 48% fewer K32 MMA instructions in gate|up and down at
+that shape. NCU gate|up DRAM throughput rose from 70.4% to 80.1% for IQ1_M and from 74.4% to
+82.7% for IQ2_XS; NCU down-kernel duration did not improve. Uniform per-expert T = 6–8 and
+T = 1 Op timings did not materially change.
+
+All 196 synthetic FP64 Op cases passed and their full outputs were bit-identical to the
+baseline. All 48 real-artifact cases passed. Memcheck and racecheck were clean on the exact
+codec test and the affected Op kernels, including random T = 8 and uniform T = 6.
+
+P5 used the same coding panels, prompt length, speed rounds and sampling as K1 above.
+One baseline/candidate/candidate/baseline job per placement held both GPU locks and the build
+lock throughout, to isolate PCIe reads from the pinned host tail. This replaces the earlier
+unisolated P5 pair. Within each placement, all four runs passed with matching placement byte
+totals, identical invariant summaries and no sampling mismatches. Program decode throughput
+(two-run ranges in tok/s, baseline → candidate):
+
+| Placement | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| RTX 5090 | 37.65–38.55 → 37.89–38.00 | 60.25–61.08 → 61.91–62.73 | 74.04–75.04 → 71.42–73.49 | 78.32–81.36 → 76.67–79.29 |
+| RTX 5090 + R9700 | 108.05–108.24 → 108.21–108.45 | 276.60–277.82 → 275.02–276.44 | 394.83–395.37 → 389.35–391.50 | 464.11–468.48 → 460.06–461.14 |
+
+The candidate was dropped. The apparent helper-off B4 gain is in an unchanged cell: four-token
+plain decode does not select the candidate. Both candidate runs lost to both baselines at B8 in
+each placement and at B12 with the helper. Helper-off B12 ranges overlap but do not show a win.
+P5 checked verification correctness but did not time verification separately. K1 and K2 remain
+open. K3 did not start because it follows the decode gates.
+
+**S11e results (2026-11-30, R9700 at 0000:13:00.0, gfx1201, ROCm core-10.0).** Paired
+`ninfer_iq_clamped_experts_helper_bench` measurements use chained HIP graphs and cold records.
+The uniform K4 T = 1 IQ2_XXS case uses six gate/up and down records (54,743,040 bytes), giving an
+88.30 µs floor at 620 GB/s. K4 alone reduced chained latency by 4.7% for IQ2_XXS, 8.7% for IQ1_M
+(88.54 → 80.85 µs) and 4.9% for IQ2_XS (126.54 → 120.37 µs). Grouped K4-only timings were within
+0.7% of baseline across the nine routed cells. An earlier combined K4/K5 experiment reached
+470.5 GB/s for IQ2_XXS at T = 1 (75.9% of measured roof); the K4-only repeat did not. Uniform K5
+T = 7/8 rates were 62.3%/60.6% for IQ2_XXS and 66.9%/64.4% for IQ2_XS, but IQ1_M regressed at
+T = 8. The K5 routed experiment used a Zipf-like six-way route and a 50% ownership mask (N is call
+width, not per-expert T):
+
+| Codec in both projections | N = 4 (µs) | N = 8 (µs) | N = 12 (µs) |
+|---|---:|---:|---:|
+| IQ1_M | 170.19 → 174.08 | 350.85 → 353.96 | 388.75 → 390.95 |
+| IQ2_XXS | 210.69 → 212.59 | 364.37 → 372.55 | 538.96 → 547.81 |
+| IQ2_XS | 220.77 → 230.01 | 365.08 → 377.80 | 523.46 → 537.23 |
+
+K4 alone passed all 344 synthetic and 144 real-artifact FP64 cases across the eight layer codec
+pairs. The exact comparison to baseline matched all 21,954,560 BF16 output bytes (uniform
+T = 1–8, routed N = 1–72, including the cap-64 dispatch). Helper-on P5 on twelve panels was
+unchanged: graph/eager decode (B = 1 and 4) and verify (W = 4) were bit-identical; B = 2 matched
+solo exactly; mean KL was at most 5.90e-4 for B = 4/12 versus solo and 8.36e-4 for W = 2/4/8 versus
+sequential decode. There were no sampler mismatches. On the 1,600-token `p00` parity panel, all
+routes and sampled logit rows matched baseline exactly for helper decode and for each fixed prefill
+chunk size (512 and 4,096). Comparing the two chunk sizes to each other was not bit-identical even
+on baseline: the different workspace sizes change startup expert placement. Primary versus helper
+decode gave mean KL 0.00315 (p99 0.0306, top-1 98.5%); helper prefill 4,096 versus helper decode gave
+0.00324 (0.0229, 99.0%). The full P3 model-oracle panel was not rerun; no changed kernel ships.
+
+Paired RTX 5090 + R9700 speed at p-less 1.5 (tok/s, baseline → K4). Program measures decode; HTTP
+uses 300 completion tokens per request, includes prefill, and uses `--spec none` and a common
+seed (20261130). All requests returned HTTP 200 and completed 300 tokens.
+
+| Measurement | 1 | 4 | 8 | 12 |
+|---|---:|---:|---:|---:|
+| Program (batch width) | 108.62 → 108.65 | 279.67 → 279.29 | 401.68 → 400.86 | 474.44 → 473.59 |
+| HTTP code (concurrency) | 83.6 → 83.8 | 177.9 → 180.1 | 231.1 → 242.8 | 273.6 → 283.4 |
+| HTTP prose (concurrency) | 38.6 → 40.7 | 88.3 → 93.7 | 125.7 → 133.5 | 135.4 → 145.2 |
+
+The C1 coding difference was under 0.3% in both HTTP pairs, and Program throughput was within
+0.3% at every width. The unseeded HTTP pair gave smaller or mixed changes (code −0.3% to +1.2%,
+prose +2.7% to +6.7%). The aggregate HTTP results do not establish a decode gain from a change
+confined to single-column calls. K4 missed its isolated bandwidth target and was reverted; K5
+was already dropped and K6 remains report-only. The shipped record layout and A8 activation
+codec are unchanged. The reviewed candidate built with `-Werror` and passed the two host tests;
+device ASan is unavailable on this gfx1201 setup. GPU jobs used 17 min 25 s of wall time,
+excluding lock waits.
+
+**S11g, K7 results (2026-11-30).** RTX 5090, CUDA 13.1.115, public Ops in cold 32-weight
+CUDA Graph chains. At T = 1, splitting W8 `q_a|kv` into eight live rows per CTA changed
+8.25 to 8.31 µs and also lost at T = 8 and 16. Fixed-K register preload changed Q5_K shared
+`gate|up` from 13.54 to 15.05 µs and `down` from 7.13 to 7.77 µs. BF16 router row partitioning
+saved 0.19 µs at T = 1 but was neutral at T = 8 and slower at T = 16 and 48. None is retained.
+The four Op suites passed their FP64 oracles; the T = 1 and 8 A/B matched all 105,408 FP32 outputs
+bitwise. Memcheck and racecheck found no errors in the changed routes.
+
+For `[192,5120]` at T = 49–96 only, extending its existing register-direct warp MMA dispatch
+instead of using the staged GEMM gave the following router medians:
+
+| T | Baseline (µs) | Dispatch candidate (µs) |
+|---:|---:|---:|
+| 49 | 76.448 | 4.607 |
+| 64 | 76.544 | 4.799 |
+| 72 | 76.576 | 5.439 |
+| 96 | 76.704 | 6.271 |
+
+At T = 96, NCU measured three versus 144 CTAs with 2.96 MB of DRAM reads in both profiles. T = 1,
+48, 97 and 4,096 were unchanged within noise. The candidate passed the BF16 FP64 suite (including
+T = 48/49/95/96/97 at both alignments), memcheck, and racecheck. Across 40 layers the Op result
+suggested about 2.8 ms per wide verify round.
+
+**Program gate.** The first A/B was contaminated by concurrent builds and GPU jobs. The
+controlling result is helper-off P5 on the RTX 5090, in baseline/candidate/candidate/baseline
+order with both GPU locks and the build lock held throughout. P5 used 12 coding panels with
+1,100-token prompts, 48 parity steps and 64 p-less 1.5 speed rounds. Each entry is the median
+of 19 teacher-forced verify-and-commit rounds on identical token blocks and positions, in
+milliseconds. Bold cells exercise the changed dispatch; the rest are controls.
+
+| Shape | Baseline 1 | Candidate 1 | Candidate 2 | Baseline 2 | Candidate vs. baseline mean |
+|---|---:|---:|---:|---:|---:|
+| B1/W6 | 70.95 | 73.67 | 71.55 | 75.28 | −0.69% |
+| B1/W8 | 84.03 | 91.31 | 85.39 | 90.42 | +1.28% |
+| B4/W6 | 220.10 | 219.55 | 218.65 | 222.96 | −1.10% |
+| B4/W8 | 263.26 | 266.07 | 268.72 | 267.91 | +0.68% |
+| B8/W6 | 347.48 | 368.11 | 352.31 | 354.31 | +2.65% |
+| **B8/W8** | 430.95 | 460.23 | 437.62 | 440.79 | +3.00% |
+| **B12/W6** | 493.22 | 494.66 | 475.36 | 487.84 | −1.13% |
+| **B12/W8** | 564.72 | 564.84 | 549.20 | 557.64 | −0.74% |
+
+The unchanged K0 controls averaged 37.98 → 38.38, 61.67 → 61.25, 72.90 → 75.48 and
+78.63 → 79.08 aggregate tok/s at B1/B4/B8/B12. B8/W8 was effectively flat relative to B8/W6
+(+0.33%). Both B12 widths improved on average, but the ranges overlapped and the gain did not
+repeat across the two pairs when normalized to the geometric mean of all five unchanged verify
+cells. The dispatch did not clear P5 and was dropped without a served A/B.
+
+All four P5 legs passed: zero greedy sampling mismatches, bitwise graph/eager parity at the
+checked cells, and wide W8 verification within the P5 tolerance relative to solo decode. At B8
+and B12, W8 top-1 agreement was 99.40% for baseline and 99.70% / 99.80% for the candidate; mean
+KL divergence stayed below 0.001. No production kernel change landed in S11g.
+
+**S11h result (RTX 5090, CUDA 13.1, `sm_120a`): neither K3 nor K8 ships.**
+
+- **K3, shared weight replay over 96-column routed jobs.** The independent IQ oracle passed
+  197/197 cases. At T = 4,096, fixed-route Op ABBA medians for IQ1_M, IQ2_XXS and IQ2_XS were
+  9.10 → 11.28 ms, 6.77 → 9.31 ms and 9.70 → 11.60 ms, respectively. T = 2,048 also regressed
+  for all three codecs. The candidate took 3.28–5.42× its padded issue floor (including masked
+  half-K steps where required); fewer jobs and padded MMA tiles did not translate to lower Op
+  latency. Rejected at the Op gate.
+- **K8, 64-row × 64-token staged tile with four row warps and no K split.** At T = 4,096, dense Op
+  graph-chain-16 ABBA latency fell 7.0% for W8 q_a and 9.2%, 7.5%, and 8.4% for Q5_K grouped
+  output_a, output_b, and shared gate/up respectively (7.7–16.4% reductions across these four at
+  T = 2,048). The other three tested Q5_K shapes regressed by 7.5–11.0% at T = 4,096 and were
+  excluded. The winners were still 4.3–4.5× the calibrated issue floor. The shortlisted Linear,
+  LinearPair, and GroupedLinear FP64 suites and the registered pair's memcheck and racecheck
+  passed. P5 long-prefill logits against exact base, over 128 sampled positions in two 4,096-token
+  panels with matched placement, had mean KL 0.00364 and top-1 agreement 1.00. Primary-only Program
+  prefill ABBA (both GPU locks and the build lock, final head only, median after per-panel warmup)
+  gave 1,780.0 → 1,778.5 and 1,753.2 → 1,748.3 tok/s for the two panels. The gains reversed sign
+  between candidate runs; there was no reproducible Program win. Rejected at the Program speed
+  gate; the short-chunk/decode references, decode speed controls, and serving were not run on the
+  rejected candidate. The base dispatch is retained for both items.
 
 ## 9. Risks, open questions and user decisions
 
@@ -1868,7 +2270,7 @@ Open:
 | M5 Two-helper placement unbalanced | Design change: a solver minimizes the largest per-side busy time, with the prefill link term; about 30% / 25% in the model, +0.06 weighted | §4.5, §7.1, §7.2 |
 | M6 Record layout fixed by S3 alone | Design change: one record contract for both devices, chosen by M0.6's prototypes on both, recorded in `storage-layouts.md` before S1 writes records | §2.2, §8.1, §8.2 |
 | M7 Shared speculative machinery has no owner | Design change: a fourth extraction, `src/runtime/speculation` (K table, step-down, p-less calibration, chain-commit helpers), with Flash-Next and Qwen3.6 moved onto it | §1.2, §5.4, S6b |
-| M8 Load-balanced mirrors contradict the contract; no helper-to-helper copy path | Design change: mirrors are primary-only, with a startup-fixed side table per shape class and per helper, so output depends only on prior traffic; helper-to-helper mirrors are not built, because time-balanced placement does that balancing | §4.5, §1.1 |
+| M8 Load-balanced mirrors contradict the contract; no helper-to-helper copy path | S10 does not mirror records. A later primary-only experiment would require a startup-fixed per-shape and per-helper side table | §4.5, §8.2 |
 | M9 A8 and exactness wording | Fixed: "lossless (value-exact) ingest", "full forward", A8 and MXFP8 as implementation profiles, [REF] quantizes to FP8 | §0, §1.1, §2.3, §4.3 |
 | L1 Q5_K not exact in FP32; MX formats exact in BF16 | Fixed: the normative Q5_K value is the correctly rounded FP32 `(d·sc)·q − (dmin·m)`; the BF16 statement is limited to the GGML formats | §2.1 |
 | L2 Q8_0 converter fails where it could canonicalize | Design change: negate code and scale together when exact, canonicalize ±0 scales, reject −128 cases and every non-finite scale in every codec | §2.1 |
@@ -1922,7 +2324,7 @@ Open:
 | §2.3 per-expert T = 1–3 | Adopted (change 6) | §5.2 |
 | §3 cheaper measurements | Adopted in M0; the x4 latency probe is left out (its whole range is 0.87–0.93 in [RA]'s model), and "serve the GGUF from llama.cpp" is not needed for model worth after D8 | §8.1 |
 | §4.4 per-layer 90/99/99.9% counts and a kept count below 192 | Measured in M0.2 and recorded; a router mask is not built in v1 | §8.1 |
-| §4.4 prefer x8 for prefill | The solver includes the x4 prefill link term; mirrors are primary-only, so there is no x8 mirror choice | §4.5 |
+| §4.4 prefer x8 for prefill | The S10 solver includes the x4 prefill link term and no mirrors | §4.5, §8.2 |
 | §4.7 mirrors and adaptive residency not gating the first release | Adopted: static solver placement first | §4.5, §4.6 |
 | §4.7 graph capture after eager C1 | Adopted: S7a is eager C1, S7b adds graphs | §8.2 |
 | §4.7 D7 second look | Decided by the user (D7): constrained output is in v1 as stage S7d | §4.7, §9.3 |

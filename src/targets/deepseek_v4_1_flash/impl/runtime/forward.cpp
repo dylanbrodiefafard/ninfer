@@ -158,13 +158,18 @@ ops::I8G32Activation columns(const ops::I8G32Activation& activation, std::int32_
 
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
                  std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-                 runtime::expert_offload::ExpertHelper* helper)
-    : model_(model), experts_(experts), state_(state), helper_(helper), max_tokens_(max_tokens),
-      head_columns_(head_columns), capture_(capture),
+                 runtime::expert_offload::ExpertHelper* helper, Tensor route_counts)
+    : model_(model), experts_(experts), state_(state), helper_(helper), route_counts_(route_counts),
+      max_tokens_(max_tokens), head_columns_(head_columns), capture_(capture),
       arena_(workspace_bytes(state, max_tokens, head_columns, capture)) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
         head_columns > max_tokens) {
         throw std::invalid_argument("DeepSeek forward: invalid token or head column bound");
+    }
+    if (route_counts_.data != nullptr &&
+        (route_counts_.dtype != DType::I64 || route_counts_.ne[0] != kExperts ||
+         route_counts_.ne[1] != kLayers)) {
+        throw std::invalid_argument("DeepSeek forward: route counts must be I64 [192, 40]");
     }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_ != nullptr) { helper_view_ = helper_->cuda_view(); }
@@ -402,6 +407,11 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                                     &attention_input, &attention_input_i8};
             ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream);
         }
+    }
+    if (window == WindowWrite::Append && route_counts_.data != nullptr) {
+        Tensor ids(b.route_ids.data, DType::I32, {kRoutes, t, kLayers});
+        ids.nb[2] = route_stride() * static_cast<std::int64_t>(sizeof(std::int32_t));
+        ops::iq_expert_route_counts(ids, route_counts_, stream);
     }
 }
 

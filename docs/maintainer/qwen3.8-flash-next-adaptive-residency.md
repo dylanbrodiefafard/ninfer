@@ -688,11 +688,11 @@ copies) or H records (mirrors) only. `D_max = 0`.
 - each location's per-codec slot list, free list and fence state;
 - a **busy** mark per record and per slot (B1).
 
-It also owns the device bitsets that follow from the directory: local (P ∪ RAM), admission
-(F3 ∧ RAM) and the mirror domain (F3 ∧ H), together with their host shadows. These move out of
-`ExpertHelper` and out of `ExpertResidency`'s private copies. `ExpertHelper` keeps the bank, the
-HIP tables and the x4 stream. `ExpertHelperPlacement` describes only the startup placement, and
-every host consumer of its masks after startup reads the directory instead.
+`ExpertResidency` owns the primary device bitsets that follow from the directory: local (P ∪ RAM),
+admission (F3 ∧ RAM) and the mirror domain (F3 ∧ H). `moe_residency_entries` encodes these masks
+and table updates from the shared record-class directory and its commits. `ExpertHelper` keeps
+the bank, the HIP tables and the x4 stream. `ExpertHelperPlacement` describes only the startup
+placement; host consumers use the directory for live ownership.
 
 ### 17.3 Moves, exchanges and fences
 
@@ -1099,7 +1099,7 @@ The CPU policy, its oracle and the replay tool are built alongside steps 1–2.
 
 1. **Directory, `static` only.**
    - `ExpertDirectory` with slots over today's layouts.
-   - The directory owns the bitsets.
+   - The residency table owner derives the bitsets from the directory's ownership.
    - The commit Op and its test.
 
    Gates: tests 3 and 4.
