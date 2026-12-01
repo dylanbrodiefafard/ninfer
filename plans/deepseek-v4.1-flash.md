@@ -1970,6 +1970,46 @@ ABBA passed all invariants with identical byte totals. Aggregate p-less 1.5 deco
 **468.33 → 456.89** at B12. The isolated regressions at B1 and B12 outweighed the B4 gain. The
 candidate was dropped at P5; helper-off and static/adaptive served timing were not run.
 
+**S11k, K14 rank 1 — grouped Q5_K projection to I8G32.** At T = 1–8, a CTA owns the 32
+`output_a` rows consumed by one I8G32 group. Its four warps use the original signed MMA and
+K splits, sum the two FP32 partials in the same order, then write the exact I8G32 codec directly
+instead of writing and rereading the FP32 result. Wider calls keep the two-pass path and use
+caller-owned scratch. The alternative FP32/BF16 outputs and DSpark W8 dispatch are unchanged.
+
+On the RTX 5090 (CUDA 13.1), the isolated 32-weight CUDA Graph chain measured the projection
+**including** quantization. The mean of two ABBA run medians was **17.66 → 16.21 µs** at T = 1,
+**17.83 → 16.25** at T = 4 and **17.93 → 16.47** at T = 8. T = 9/12/17 controls stayed
+within 0.6%. The independent FP64 oracle and the separate path's byte parity passed for
+strided inputs and outputs, including the width boundary. Memcheck, racecheck and synccheck
+were clean. A one-helper Program smoke loaded with an eight-token prefill chunk and processed
+two such chunks, exercising Forward construction without latent scratch.
+
+P5 used the same 1,100-token base prompts, 128 p-less 1.5 timed rounds per width and isolated
+ABBA as the mHC comparison. All correctness fields and expert tier byte totals matched within
+each placement. Aggregate decode tok/s:
+
+| Placement | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Primary only | 39.17 → 39.03 | 59.98 → 60.15 | 73.01 → 74.40 | 77.36 → 79.47 |
+| One R9700 | 108.93 → 109.68 | 274.76 → 275.85 | 392.03 → 392.95 | 467.42 → 467.15 |
+
+Helper-on B1 improved in both repeats; the primary-only rates fluctuated even at the unchanged
+B12 width, so the B12 change is not evidence of a kernel win. Serving used the same static
+one-helper setup and workload as the mHC comparison, with the mHC retile in both variants.
+The server rates sum decode over the timed batch; client throughput includes prefill.
+
+| Panel | Concurrency | Decode tok/s | Client tok/s |
+|---|---:|---:|---:|
+| Code | 1 | 94.40 → 95.05 | 86.10 → 86.65 |
+| Code | 8 | 325.2 → 325.6 | 244.80 → 245.20 |
+| Prose | 1 | 38.35 → 38.85 | 38.05 → 38.55 |
+| Prose | 8 | 121.6 → 121.4 | 118.60 → 118.33 |
+
+The cleared incremental gain is **0.69% served code C1 decode**, with both candidate runs
+faster than both baseline runs. No change was resolved in the other cells. Prose C8 initially
+measured 123.6 → 122.4 decode tok/s, then 119.6 → 120.4 in a second isolated ABBA; the table
+pools the two panels. All decision timings held both GPU locks and the build lock.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks

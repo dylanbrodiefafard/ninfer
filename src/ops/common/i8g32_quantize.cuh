@@ -16,6 +16,12 @@ struct I8G32QuadGroup {
     float scaled_sum;       // the group's scaled_sum, identical in the four lanes
 };
 
+// One code of a finite FP32 value at the group's rounded scale.
+__device__ __forceinline__ int i8g32_code(float v, float scale) {
+    if (scale == 0.0F) { return 0; }
+    return min(127, max(-127, __float2int_rn(__fdiv_rn(v, scale))));
+}
+
 // Quantizes the eight FP32 values `v` that this lane holds of a group spread over the four lanes
 // of an aligned quad (lanes 4 j .. 4 j + 3). Every lane of the warp must call it convergently
 // (the reduction uses full-warp shuffles); lanes without data pass zeros and ignore the result.
@@ -38,11 +44,7 @@ __device__ __forceinline__ I8G32QuadGroup i8g32_quantize_quad(const float (&v)[8
         for (int i = 0; i < 4; ++i) {
             // |v| <= amax and scale = RN(amax / 127), so |v / scale| stays below 127.5 except for
             // subnormal scales, where the clamp keeps the code in range.
-            int code = 0;
-            if (out.scale != 0.0F) {
-                code = __float2int_rn(__fdiv_rn(v[4 * half + i], out.scale));
-                code = min(127, max(-127, code));
-            }
+            const int code = i8g32_code(v[4 * half + i], out.scale);
             code_sum += code;
             packed |= (static_cast<std::uint32_t>(code) & 0xffU) << (8 * i);
         }

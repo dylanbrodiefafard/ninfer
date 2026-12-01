@@ -70,14 +70,17 @@ constexpr Problem kSuite[] = {
     {"output", QType::GGML_Q5_K, 129280, 5120, 1},
 };
 
+enum class OutputQuantization : std::uint8_t { None, Separate, Epilogue };
+
 struct Options {
     bool suite      = false;
     bool embedding  = false;
     bool host_table = true;
     Problem problem{"explicit", QType::GGML_Q5_K, 0, 0, 1};
     std::vector<std::int32_t> tokens{1, 6, 16, 72, 4096};
-    DType out       = DType::BF16;
-    int graph_chain = 0;
+    DType out                       = DType::BF16;
+    OutputQuantization quantization = OutputQuantization::None;
+    int graph_chain                 = 0;
 };
 
 // Pseudo-random weight bytes. GGML_Q5_K d/dmin words are kept finite (bit 14 cleared) so the
@@ -168,19 +171,39 @@ void run_projection(const Problem& p, const Options& opt, DeviceBuffer& flush,
         ops::I8G32Activation quantized = all;
         ops::i8g32_quantize(Tensor(x.p, DType::BF16, {rows, max_t}), quantized, stream);
     }
-    DeviceBuffer out(static_cast<std::size_t>(p.n) * max_t * dtype_size(opt.out));
+    const bool quantized  = opt.quantization != OutputQuantization::None;
+    const DType out_dtype = quantized ? DType::FP32 : opt.out;
+    const auto out_elems  = static_cast<std::size_t>(p.n) * max_t;
+    const auto out_bytes  = out_elems * dtype_size(out_dtype);
+    DeviceBuffer out(out_bytes);
+    DeviceBuffer out_codes;
+    DeviceBuffer out_params;
+    ops::I8G32Activation out_storage;
+    if (quantized) {
+        out_codes   = DeviceBuffer(out_elems);
+        out_params  = DeviceBuffer((out_elems / 32) * 2 * sizeof(float));
+        out_storage = {Tensor(out_codes.p, DType::I8, {32, max_t, p.n / 32}),
+                       Tensor(out_params.p, DType::FP32, {2, max_t, p.n / 32})};
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     for (const std::int32_t t : opt.tokens) {
         const ops::I8G32Activation xt = ops::i8g32_activation_columns(all, 0, t);
-        Tensor result(out.p, opt.out, {p.n, t});
+        Tensor result(out.p, out_dtype, {p.n, t});
+        auto packed =
+            quantized ? ops::i8g32_activation_columns(out_storage, 0, t) : ops::I8G32Activation{};
         const auto call = [&](int copy, cudaStream_t s) {
             const Weight w = weight_view(p, weights[static_cast<std::size_t>(copy)].p);
+            if (opt.quantization == OutputQuantization::Epilogue) {
+                ops::grouped_linear(xt, w, p.groups, packed, {out.p, out_bytes}, s);
+                return;
+            }
             if (p.groups == 1) {
                 ops::linear(xt, w, result, s);
             } else {
                 ops::grouped_linear(xt, w, p.groups, result, s);
             }
+            if (quantized) { ops::i8g32_quantize(result, packed, s); }
         };
         ColdTiming timing;
         if (opt.graph_chain > 0) {
@@ -199,7 +222,8 @@ void run_projection(const Problem& p, const Options& opt, DeviceBuffer& flush,
         const double bytes =
             static_cast<double>(weight_bytes(p)) +
             static_cast<double>(rows) * t * (1.0 + 8.0 / 32.0) +
-            static_cast<double>(p.n) * t * static_cast<double>(dtype_size(opt.out));
+            static_cast<double>(p.n) * t *
+                (quantized ? 1.0 + 8.0 / 32.0 : static_cast<double>(dtype_size(out_dtype)));
         const double gbs = bytes / (timing.median_us * 1e3);
         std::printf("%-14s %-5s N=%6d K=%5d G=%d T=%5d %s  %9.2f us (min %8.2f p95 %8.2f)  "
                     "%7.1f GB/s  %5.1f%% of %.0f  %5.1f%% of %.1f\n",
@@ -319,6 +343,15 @@ Options parse_args(int argc, char** argv) {
             const std::string_view out = next();
             if (out != "bf16" && out != "fp32") { throw std::invalid_argument("--out: bf16|fp32"); }
             opt.out = out == "fp32" ? DType::FP32 : DType::BF16;
+        } else if (arg == "--i8g32-output") {
+            const std::string_view mode = next();
+            if (mode == "separate") {
+                opt.quantization = OutputQuantization::Separate;
+            } else if (mode == "epilogue") {
+                opt.quantization = OutputQuantization::Epilogue;
+            } else {
+                throw std::invalid_argument("--i8g32-output: separate|epilogue");
+            }
         } else if (arg == "--graph-chain") {
             opt.graph_chain = parse_number<int>(next(), "--graph-chain");
             if (opt.graph_chain <= 0) { throw std::invalid_argument("--graph-chain must be > 0"); }
@@ -328,6 +361,11 @@ Options parse_args(int argc, char** argv) {
     }
     if (!opt.suite && !opt.embedding && (opt.problem.n <= 0 || opt.problem.k <= 0)) {
         throw std::invalid_argument("select --suite, --embedding, or --qtype/--n/--k");
+    }
+    if (opt.quantization != OutputQuantization::None &&
+        (opt.embedding || opt.suite || opt.problem.qtype != QType::GGML_Q5_K ||
+         opt.problem.n != 8192 || opt.problem.k != 4096 || opt.problem.groups != 8)) {
+        throw std::invalid_argument("--i8g32-output requires the grouped Q5_K projection");
     }
     return opt;
 }

@@ -106,8 +106,9 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.query          = a.alloc(DType::BF16, {ops::kSparseMqaHeadDim, ops::kSparseMqaHeads, t});
         b.index_query    = a.alloc(DType::FP32, {kIndexDim, ops::kIndexHeads, t});
         b.index_weights  = a.alloc(DType::FP32, {ops::kIndexHeads, t});
-        b.attention_output_i8 = ops::allocate_i8g32_activation(a, kQueryDim, t);
-        b.output_latent       = a.alloc(DType::FP32, {kOutputLatent, t});
+        b.attention_output_i8          = ops::allocate_i8g32_activation(a, kQueryDim, t);
+        const std::size_t latent_bytes = ops::grouped_linear_i8g32_workspace_bytes(t);
+        if (latent_bytes != 0) { b.output_latent_workspace = a.alloc_bytes(latent_bytes); }
         b.output_latent_i8    = ops::allocate_i8g32_activation(a, kOutputLatent, t);
         b.attention_output    = a.alloc(DType::FP32, {kHidden, t});
         b.window_staging      = a.alloc(DType::U8, {kWindowRow, t});
@@ -345,10 +346,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                                   ratio != 0 ? &selection : nullptr, w.sinks, rope,
                                   attention_output, attention_workspace, stream);
         if (window == WindowWrite::Stage) { ops::swa_ring_commit(staging, t, lane, ring, stream); }
-        Tensor latent                  = columns(b.output_latent, 1, t);
         ops::I8G32Activation latent_i8 = columns(b.output_latent_i8, t);
-        ops::grouped_linear(attention_output, w.output_a, kOutputGroups, latent, stream);
-        ops::i8g32_quantize(latent, latent_i8, stream);
+        ops::grouped_linear(attention_output, w.output_a, kOutputGroups, latent_i8,
+                            b.output_latent_workspace, stream);
         Tensor attention = columns(b.attention_output, 1, t);
         ops::linear(latent_i8, w.output_b, attention, stream);
         const ops::MhcRead ffn_read{a_pre, w.ffn_norm, &ffn_input, &ffn_input_i8};
