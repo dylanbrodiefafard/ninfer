@@ -1777,6 +1777,71 @@ No offload option is both clearly faster and contained. Repeat the targeted help
 matched target residency, handle helper stalls separately from settled round cost, and collect
 paired prices before changing the selector. K11 remains open against base `--spec none`.
 
+**S11b follow-up with S11a adaptive residency (2026-12-01).** RTX 5090 + R9700, CUDA 13.1,
+`vm.compaction_proactiveness=0`, both GPU locks and the build lock held. Fresh servers used the
+base artifact with `--spec none` or the D4 companion, both with `--expert-residency adaptive`.
+ABBA pairs compared base with adaptive DSpark, then forced resident K0 with forced K0 without
+feature capture or ring projection. The K0 controls used the same startup target placement
+budget and had the same target weights and adaptive residency policy. Decode rate below is
+committed tokens per second of compact Engine rounds (dispatch through publication); aggregate
+rate includes prefill and queueing. Cells are **aggregate / decode tok/s / max TTFT in seconds**,
+averaged across completed repeats except the two discordant C12 prose baselines, shown separately.
+C4 code used 512 tokens and seed 42 plus row to check S11a's long TTFT; other waves used 300 tokens
+and seed 1000 plus row, all thinking on at p-less 1.5.
+
+| Helper adaptive residency | Base | Adaptive DSpark | Resident K0 | Resident K0 without ring |
+|---|---:|---:|---:|---:|
+| C4 code | 211.9 / 245.8 / 1.33 | 186.0 / 214.6 / 1.46 | 164.4 / 186.3 / 1.46 | 164.8 / 187.0 / 1.48 |
+| C8 code | 248.8 / 348.0 / 2.70 | 182.5 / 244.8 / 3.35 | 185.8 / 246.9 / 3.20 | 186.1 / 249.2 / 3.26 |
+| C12 code | 295.8 / 442.5 / 4.03 | 229.5 / 322.6 / 4.54 | 233.1 / 328.5 / 4.49 | 233.5 / 329.1 / 4.49 |
+| C8 prose | 131.7 / 135.9 / 0.60 | 86.6 / 89.3 / 0.80 | 96.4 / 99.4 / 0.84 | 95.9 / 99.0 / 0.82 |
+| C12 prose | 151.6 / 156.8 / 0.83; 56.0 / 58.2 / 2.59 | 107.8 / 111.4 / 1.17 | 110.9 / 114.7 / 1.15 (one repeat) | 113.8 / 117.7 / 1.13 |
+
+- C4 code's 12.5 s TTFT from S11a did not reproduce. The smaller reproducible wall loss versus
+  base is chiefly decode, not TTFT; DSpark improves on resident K0 there. At C8 and C12 code the
+  selector is near resident K0, but both are materially slower than base. The no-ring control
+  changes decode by at most 3% across these means, not the 26–29% losses of resident K0 at C8/C12
+  code and C8 prose. The base reserves 23.17 GiB of primary target records and the resident
+  companion 19.03 GiB. Turning off drafting does not recover the displaced target slots.
+- Adaptive counts K0–K5 (K0↔K1 transitions): C4 code `1/56/105/21/50/0` (0); C8 code
+  `1/32/19/75/13/2` (1); C12 code `2/10/112/18/0/0` (1); C8 prose `101/50/50/11/1/0` (11) and
+  `96/85/13/10/8/0` (5); C12 prose `168/30/41/1/0/2` (10). The two prose C12 repeats agree on
+  adaptive throughput and are about 3% behind the completed resident K0 control, not 18%.
+  The second base C12 prose wave was slow in both TTFT and decode without a single long round
+  (max 248 ms). The source of that variance is unresolved. One resident repeat was stopped by
+  the job timeout. There were no helper mailbox deadline failures in these completed comparisons.
+- In paired Program K0–K2 replays at B8/B12, each arm sees the same K0-generated anchors and
+  positions and the same directory held after 96 plain warmup rounds. With equal starting
+  histories, B8 adaptive-residency code K1/K2 cost 1.40×/1.83× resident K0, prose 1.67×/2.01×;
+  at B12 the costs are 1.52×/1.88× code and 1.58×/1.93× prose. Drafting is 2.0–2.8 ms; verification
+  accounts for most of the price spread (26–40 ms code versus 56–87 ms prose for these arms).
+  The measured 0.19–0.24 ms settlement times are upper-bound partial-commit timings for these
+  replays: each spec arm publishes only one column. They are not live acceptance or commit costs.
+  No masks were active in the timed HTTP batches.
+
+After integrating S11k (mHC retile and grouped Q5_K output quantization), paired replays covered
+all six widths at the four headline batch sizes with helper adaptive residency. Costs against
+resident K0 were still content-dependent, and the best licensed rate is only a replay estimate
+with target placement held, not an Engine speed claim.
+
+| Helper adaptive residency, S11k base | K1–K5 costs in resident K0 units | Best replay licensed rate vs K0 |
+|---|---|---:|
+| B1 code | 1.35 / 1.54 / 1.64 / 1.81 / 1.95 | 1.58× (K3) |
+| B4 code | 1.41 / 1.66 / 1.84 / 2.15 / 2.39 | 1.37× (K3) |
+| B8 code | 1.41 / 1.84 / 2.06 / 2.27 / 2.62 | 1.23× (K1) |
+| B12 code | 1.63 / 1.98 / 2.45 / 2.90 / 3.12 | 1.11× (K2) |
+| B1 prose | 1.59 / 1.88 / 2.15 / 2.56 / 2.70 | 1.16× (K3) |
+| B4 prose | 1.58 / 1.99 / 2.51 / 2.84 / 3.03 | 1.18× (K2) |
+| B8 prose | 1.64 / 1.99 / 2.49 / 2.75 / 2.94 | 1.20× (K2) |
+| B12 prose | 1.63 / 1.97 / 2.34 / 2.72 / 3.12 | 1.21× (K3) |
+
+The run time spent in locked GPU jobs was about 49 minutes, including incomplete runs. The
+post-S11k primary-only paired code run completed B1/B4/B8 but timed out at B12. Subsequent jobs
+were blocked by the 5090 idle gate. There is no full per-placement table or post-S11k served
+qualification from this window. The paired rates support placement-specific pricing against
+resident K0, but switching to that K0 is not a fix for the base-artifact gap. No new selector or
+timing instrumentation is proposed for merge from this follow-up.
+
 #### S10 two helpers
 
 **Admission and startup.** The two full addresses must be distinct. Use the same sysfs resolver
@@ -2034,7 +2099,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM; S11h staged tile dropped at the Program gate |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
-| K11 | DSpark on off-domain content | S11b beats resident K0 on code; the helper C12 prose loss did not reproduce in the timed repeat, which exposed multi-second helper stalls in the control. Base `--spec none` still wins most first-sweep cells; the drafter displaces about 4.1 GiB of primary target records | DSpark never slower than K0 by more than noise on any content | match target residency in the K0 controls, price arms with paired served rounds, and qualify any recovery of target residency against base `--spec none` (§8.2) |
+| K11 | DSpark on off-domain content | With helper adaptive residency, resident K0 loses 26–29% in decode to base `--spec none` at C8/C12 code and C8 prose; removing ring work does not recover it. The original −18% C12 prose loss against resident K0 and the 12.5 s C4 code TTFT did not reproduce | DSpark never slower than base `--spec none` by more than noise on any tested content | Recorded replay prices differ by placement and content, but pricing alone cannot recover occupied target slots; require a served parity result on the final base before merging (§8.2) |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
 | K14 | Attribute the K12 decode intercept (S11j, 2026-11-30) | Code without the estimated mapped-tail penalty spends 8.75 ms/round (C1) and 15.88 ms/round (C8) in the CUDA graph. At C1 the largest terms are dense projections, the resident MoE branch and mHC, not CPU dispatch or a stalled helper join. | Reduce the measured tail-independent path, not the whole 10.17 ms intercept as if it were unexplained overhead. | Prioritize dense decode and mHC at C1, and the per-layer expert balance at C8 after K12. See attribution below. |
