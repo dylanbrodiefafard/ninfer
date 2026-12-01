@@ -1958,6 +1958,18 @@ the two device clocks or subtract one trace from the other. Shortening the group
 alone has at most 0.10 ms per round to save before overlap; the per-layer owner split and
 wide IQ gate|up work are more promising than trimming waits after the graph.
 
+**S11k, K14 rank 5 — per-layer placement refinement (not landed).** The candidate kept the host
+set and both GPUs' slot counts per layer and changed only which resident experts each owned.
+It minimized the modelled sum of the per-layer branch maxima, accounting for the probability
+of a mapped-tail stall. The separate additive round-wide report from `model_helper_placement`
+is a diagnostic of per-side work, not evidence of a shorter critical path. On two
+teacher-forced 1,600-token panels, candidate versus seed mean KL/top-1 was **0.00229/98%** in
+decode and **0.00246/99%** in prefill (100 sampled positions for each). Isolated helper-on P5
+ABBA passed all invariants with identical byte totals. Aggregate p-less 1.5 decode tok/s was
+**109.02 → 106.92** at B1, **275.12 → 276.81** at B4, **391.67 → 391.39** at B8 and
+**468.33 → 456.89** at B12. The isolated regressions at B1 and B12 outweighed the B4 gain. The
+candidate was dropped at P5; helper-off and static/adaptive served timing were not run.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
