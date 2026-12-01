@@ -298,8 +298,8 @@ Run `./build/apps/ninfer --help` for the exact option contract.
 
 `--expert-helper-pci 0000:13:00.0` selects a full PCI address (four hex domain digits, two bus,
 two device, one function; device 00–1f and function 0–7), normalized to lowercase. Empty,
-malformed or abbreviated addresses are rejected. DeepSeek takes one address. For Flash-Next the
-option may be repeated once with a distinct address; a duplicate or a third address is rejected. With two addresses, startup validation
+malformed or abbreviated addresses are rejected. The option may be repeated once with a distinct
+address; a duplicate or a third address is rejected. With two addresses, startup validation
 resolves the helpers' roles from sysfs before loading the model or allocating any device state:
 `--expert-helper-roles auto` (the default) makes the helper whose PCIe path to its root port has
 the faster slowest link (maximum speed × trained width) hot and, on a tie, the first address;
