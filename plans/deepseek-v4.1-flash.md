@@ -123,9 +123,11 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > (`--ngram-table`), of which `--ngram-ram-capacity` (default 4 GiB) keeps the table's
 > highest-ranked rows in unlocked host RAM. Each routed record has exactly one durable copy, in a
 > primary fixed slot, a helper bank slot or, when the banks cannot hold every record, a
-> startup-pinned host tail; the startup placement balances the sides' busy times, and
-> `--expert-residency` behaves as for Flash-Next where supported. The S10 two-helper placement
-> is static, has no tail, and does not mirror records. The primary retains embedding, hyper-connection mixing, attention, Engram
+> startup-pinned host tail; the startup placement balances the sides' busy times.
+> Static is the default. In a HIP-enabled build, adaptive residency swaps host records with
+> either GPU, without direct GPU-to-GPU exchanges or mirrors (§4.5). The planned S10 two-helper
+> placement is static and has no tail. The primary retains embedding, hyper-connection mixing,
+> attention, Engram
 > injection, routing, shared experts, the head, drafting and all request state; a helper returns
 > its FP32 partial rounded to BF16, which the primary adds to its unrounded local partial in FP32.
 > With two helpers, the primary adds the present hot then cold partial in that fixed order,
@@ -215,7 +217,7 @@ Change these rows:
 |---|---|
 | `--expert-helper-pci ADDR` (repeat once for a second helper) | at most two distinct full PCI addresses; the helper-less mode is supported and two addresses enter S10 link validation but are refused until qualified |
 | `--expert-helper-roles auto\|ordered` | only with two addresses; shared sysfs role rule, then S10 link validation |
-| `--expert-residency static\|adaptive` and its tuning options | as for Flash-Next, over the shared offload runtime |
+| `--expert-residency static\|adaptive` and its tuning options | static by default; adaptive in a HIP-enabled build, with or without a helper, over the shared offload runtime (§4.5). `--expert-residency-gate` is not supported |
 | `--ngram-table PATH` | required; the identity's Engram tier file, validated by its header |
 | `--ngram-ram-capacity BYTES` | default 4 GiB (D5); 0 disables |
 | `--kv-capacity`, `--max-context` (default 131,072, at most 1,048,576), `--max-concurrency 1..12`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context: 1,572,864 tokens (1.40 GB) at C12 |
@@ -797,10 +799,17 @@ independent of context (about 60 MB for selection at any context, §5.1).
     the pre-MoE weights twice; DeepSeek qualifies any split separately rather than inheriting
     that rule or paying the extra read by default.
   - Failures poison the Engine with no fallback; S10 orders both mailboxes as in §8.2.
-- **Adaptive residency.** `--expert-residency adaptive` reuses Flash-Next's mechanism, moved into
-  `src/runtime/expert_offload`: same-class exchanges at settled boundaries, driven by
-  volume-decayed counts of distinct hits per round. It follows the first qualified release, which
-  uses the static solver placement.
+- **Adaptive residency (S11a).** `--expert-residency adaptive` starts from the same solver and
+  compiled prior as static. The shared `src/runtime/expert_offload` policy makes settled,
+  same-class exchanges between pinned RAM and either GPU. It never exchanges directly between
+  GPUs; the startup solver time-balances them, and there is no per-round criticality timing.
+  Every executed decode/verification forward counts distinct routed records per layer, including
+  rejected or masked verification columns that ran. Prefill does not train the policy. Rates
+  decay over a half-life of 1,048,576 routed-set lookups (move guard: one quarter); the cost model
+  uses 6/16/273 µs per primary/helper/mapped lookup. Four pinned slack slots per class let a
+  demotion publish before the promoted record reuses its slot. A helper registers the host pool;
+  startup reserves that mapping's VRAM before assigning bank slots. No mirrors or flex slots are
+  required. Idle polling settles queued exchanges if traffic stops.
 - **Mirrors.** Neither primary nor helper-to-helper mirrors are in S10. The primary's budget is
   assigned to unique records, DeepSeek has no KV lending or flex slots, and a mirrored route
   would move work and change BF16 partials. Revisit primary mirrors only if serving measurements
@@ -819,7 +828,7 @@ independent of context (about 60 MB for selection at any context, §5.1).
 | Saved rewrite/occupy checkpoints | no | full re-prefill is the behavior; exact truncation reuse (below) is the post-v1 alternative |
 | RAM tier, SSD tier, idle-timeout eviction, live suspension, funded output windows | no | the `auto` pool at C12 (1.40 GB) holds every active reservation plus about 420K retained tokens; revisit only if retained-lane slots or retained KV, measured in serving, become the limit |
 | KV extents lent to the expert cache (flex slots) | no | the interim layout is temporary and the final one has no tail |
-| Adaptive residency | after the first qualified release | shared mechanism; static solver placement first |
+| Adaptive residency | opt-in (S11a) | shared movement runtime; static remains the startup default |
 | Mirrors | no in S10 | unique-record capacity and a timing-independent static route; revisit primary mirrors only with measured benefit (§4.5) |
 | Speculation log, route-profile telemetry | yes | unchanged contracts |
 
@@ -1763,6 +1772,72 @@ separately and a one-helper baseline. Adopt refinement only if it improves the s
 mix without a material C1 regression; compare prefill at the same budgets. Do not treat the
 analytical margin or the M0 replay as the performance gate.
 
+#### S11a adaptive expert residency
+
+**S11a result (K12)** (2026-11-30, RTX 5090 and one R9700 at `0000:13:00.0`, CUDA 13.1,
+HIP-enabled build; GSQ-RCO Coder base and DSpark companion, 4 GiB Engram RAM):
+
+- Merge candidate for **opt-in** `--expert-residency adaptive`, with or without the helper.
+  It uses the shared record-class mover (§4.5), including idle settlement. Keep static as the
+  default: moving an expert across the helper's BF16 partial boundary can change greedy output
+  even though the record bytes and the model envelope are preserved, and the served matrix does
+  not show a wall-throughput win in every code cell.
+- The routed-set counter matched the exact oracle at 1–4,096 columns and passed memcheck and
+  racecheck. Flash-Next's directory, policy and mover CPU tests passed, as did its helper
+  scripted, policy and schedule modes, helper smoke (including a 64-column K7 verify round),
+  and the real Engine suite with `--with-helper --adaptive`. The DeepSeek helper adaptive
+  Engine passed cancellation, admission, constrained output and DSpark cases. The `-Werror`
+  build, changed-line clang-tidy and OpenAI/Anthropic schema tests passed.
+- P5 scripted P↔RAM moves gave bit-identical logits, with and without the helper. H↔RAM moves
+  gave mean KL 0.00147 and top-1 0.969 one way, and bit-identical logits on return. All 7,680
+  records and their tables passed the settled checks. Policy-driven P5 (half-life 65,536,
+  hysteresis 1.0) passed both placements: graph/eager bit-identical, batched and verify within
+  the route floor, zero sampling mismatches. It completed 477 P↔RAM exchanges without the
+  helper and 22 with it before the final drain. The adaptive helper Engine also completed live
+  H↔RAM exchanges. The helper's large RAM-pool registration succeeded on the tested layouts.
+- P3 helper adaptive decode passed the full model gate across eight 1,024-token panels:
+  mean KL 0.02226, p99 0.4066, top-1 0.9644 against the matched FP8 envelope
+  0.03426 / 0.5463 / 0.9523. After initial helper mailbox layer deadlines (`code=2`), the
+  panels completed across several fresh Program instances. The timed forced decode ran at
+  100.7–108.0 tok/s per panel; this is not a paired static comparison or an isolated Op timing.
+  Static serving also hit mailbox deadlines. A KFD userptr restore warning coincided with one
+  P3 failure; the failures do not establish an adaptive-only regression.
+- Served OpenAI chat, p-less 1.5, same code/prose panels as S7c (`out/tmp-s7c/gap/client.py`),
+  seed 42 plus row, 512 output tokens per request except repeated 768-token C1 prose waves
+  immediately after coding. Each cell is **static → adaptive aggregate tok/s** (wall time
+  including prefill); parentheses give **token-weighted per-request decode tok/s**, excluding
+  prefill. These are single waves except C1 prose: median of the last three of six waves with
+  the helper, and last of three without it. The static non-speculative C8/C12 prose cells and
+  both DSpark C12 code and prose series used fresh servers after earlier mailbox faults; the
+  DSpark prose series followed C12 code.
+
+  | Helper workload | C1 | C4 | C8 | C12 |
+  |---|---:|---:|---:|---:|
+  | No speculation, code | 81.5 → 89.7 (86.4 → 95.5) | 185.7 → 222.6 (52.5 → 64.6) | 262.3 → 327.7 (39.2 → 51.5) | 251.2 → 394.2 (24.8 → 43.5) |
+  | No speculation, prose | 36.5 → 92.6 (36.6 → 93.4) | 82.1 → 161.0 (20.7 → 41.3) | 82.2 → 257.5 (10.4 → 33.5) | 106.2 → 313.6 (9.0 → 27.5) |
+  | Adaptive DSpark, code | 84.5 → 88.9 (91.1 → 97.2) | 165.9 → 97.3 (49.3 → 64.0) | 141.3 → 267.9 (20.4 → 43.7) | 256.8 → 260.4 (27.9 → 28.6) |
+  | Adaptive DSpark, prose | 29.7 → 82.4 (29.9 → 85.2) | 52.3 → 104.0 (14.6 → 29.4) | 76.6 → 114.2 (11.0 → 17.5) | 94.0 → 170.6 (8.9 → 17.2) |
+
+  | Primary-only workload | C1 | C8 |
+  |---|---:|---:|
+  | No speculation, code | 30.0 → 30.2 (32.2 → 32.5) | 53.0 → 60.4 (7.5 → 8.7) |
+  | No speculation, prose | 17.6 → 33.4 (17.7 → 33.9) | 31.4 → 45.4 (4.0 → 5.9) |
+  | Adaptive DSpark, code | 23.8 → 25.0 (25.4 → 26.8) | 42.3 → 48.3 (6.1 → 7.1) |
+  | Adaptive DSpark, prose | 13.8 → 26.0 (13.9 → 26.9) | 23.1 → 29.4 (3.3 → 4.2) |
+
+  After the code-to-prose switch, adaptive C1 decode ran at 49.6, 77.9, 89.5 and 93.4 tok/s over
+  its first four waves. The fourth was near the code rate, ending 42 s and 3,072 output tokens
+  after the switch; its rate is measured over the entire 768-token wave. Epoch-end mapped
+  lookups dropped from a peak of 3,492 per 64 rounds in the first wave to mostly hundreds in
+  later waves. This is settling on the repeated C1 prompt, not a general prose convergence
+  guarantee. With DSpark, the sixth adaptive C1 prose wave reached 91.2 tok/s. At C4–C12, the
+  helper prose waves improved over static but still lagged code in decode. The DSpark C4
+  adaptive-residency code wave had 12.5 s max TTFT versus 1.5 s static despite higher decode
+  speed, so its lower wall throughput is not a decode slowdown. Without the helper, adaptive
+  residency narrowed the prose gap, but DSpark remained slower than plain decode in all four
+  matched cells for either residency mode (K11). The completed matrix qualifies the opt-in
+  feature for this workload; single-wave gains do not establish sustained helper service.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -1781,7 +1856,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
 | K11 | DSpark on off-domain content | news-app serve accepts 25–46% of drafts; the shared step-down fires only below 0.55 × the table's hop acceptance, so it keeps arms that do not repay their root cost (C12 unconstrained 22.3 vs 29.2 tok/s without speculation, 5090-only) | DSpark never slower than K0 by more than noise on any content | a root-cost-aware step-down (expected accepted tokens per round against the arm's measured root cost, per placement); a less coding-specific VRAM placement for general serving if routing on that content shows it |
-| K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | `--expert-residency adaptive` over the shared offload runtime (§4.7), ahead of the other S11 items; served speed benches report coding and prose panels separately (`out/tmp-s7c/gap/client.py`) |
+| K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
 
 ## 9. Risks, open questions and user decisions

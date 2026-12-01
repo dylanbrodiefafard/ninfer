@@ -18,9 +18,9 @@ add_library(ninfer_deepseek_v4_1_flash_engram STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/engram/hash.cpp)
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash_engram)
 
-# The target's own Program: binder and LoadedModel, request state, the Engram feeder, the static
-# expert placement (with the optional expert helper), the Forward with its decode and verify
-# graphs and the DSpark drafter. The parity drivers link it.
+# The target's own Program: binder and LoadedModel, request state, the Engram feeder, the expert
+# placement and its residency (with the optional expert helper), the Forward with its decode and
+# verify graphs and the DSpark drafter. The parity drivers link it.
 add_library(ninfer_deepseek_v4_1_flash STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/model.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/dspark.cpp
@@ -32,11 +32,12 @@ add_library(ninfer_deepseek_v4_1_flash STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/state.cpp)
 ninfer_internal_includes(ninfer_deepseek_v4_1_flash)
 target_link_libraries(ninfer_deepseek_v4_1_flash
-  PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram)
-# The optional R9700 expert helper (one --expert-helper-pci): the shared expert-offload runtime.
+  PUBLIC ninfer_artifact ninfer_core ninfer_ops ninfer_deepseek_v4_1_flash_engram
+         ninfer_expert_offload)
+# The optional R9700 expert helper (one --expert-helper-pci) and the movement executor of adaptive
+# residency, from the shared expert-offload runtime.
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_compile_definitions(ninfer_deepseek_v4_1_flash PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
-  target_link_libraries(ninfer_deepseek_v4_1_flash PUBLIC ninfer_expert_offload)
 endif()
 
 # The package and its Engine adapter compile into ninfer_engine like every registered target.

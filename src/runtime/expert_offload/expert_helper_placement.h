@@ -125,6 +125,10 @@ plan_expert_helper_pair(std::span<const ops::MoeExpertCodec> codecs,
                         ExpertBankBudget hot, ExpertBankBudget cold, std::size_t flex_f3_slots);
 
 // Position-sensitive modular U64 checksum of an exact immutable record span, matching the raw
-// HIP checksum kernel. Host loads use memcpy, not potentially unaligned typed dereferences.
-[[nodiscard]] std::uint64_t expert_record_checksum(std::span<const std::byte> bytes);
+// HIP checksum kernel. Host loads use memcpy, not potentially unaligned typed dereferences. The
+// span's U64 word w is mixed at position first_word + w, and the checksum is a wrapping sum over
+// words, so the checksums of a record's consecutive parts, each at its first word, add up to the
+// record's (first_word 0).
+[[nodiscard]] std::uint64_t expert_record_checksum(std::span<const std::byte> bytes,
+                                                   std::size_t first_word = 0);
 } // namespace ninfer::runtime::expert_offload

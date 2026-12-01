@@ -4551,6 +4551,24 @@ private:
             for (std::uint32_t lane = 0; idle && lane < max_concurrency_; ++lane) {
                 idle = slots_[lane] == nullptr;
             }
+            // With no bound or queued request, finish copies that cannot wait for another
+            // round. The maintenance deadline asks for a later poll but yields to ingress.
+            if constexpr (requires { instance_.program->poll_idle_expert_movement(); }) {
+                if (idle) {
+                    try {
+                        std::scoped_lock execution_lock(execution_mutex_);
+                        if (const auto poll = instance_.program->poll_idle_expert_movement()) {
+                            const auto deadline = Clock::now() + *poll;
+                            if (!maintenance_deadline || deadline < *maintenance_deadline) {
+                                maintenance_deadline = deadline;
+                            }
+                        }
+                    } catch (...) {
+                        fail_executor(std::current_exception());
+                        return;
+                    }
+                }
+            }
             // Cache-tier calls take the tiers' own locks and may wait on disk
             // maintenance; submit() must never queue behind them on queue_mutex_.
             // Idle spill is opportunistic: if the readiness query or spill request fails, the

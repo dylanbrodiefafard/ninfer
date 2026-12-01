@@ -261,7 +261,7 @@ struct ExpertHelper::Impl {
         State state = State::Idle;
     };
 
-    // An adaptive-residency bank copy queued on the staging's copy stream.
+    // An adaptive-residency bank copy queued on the helper's copy stream.
     struct BulkCopy {
         ExpertHelper::BankCopyId id{};
         BankCopy direction{};
@@ -274,11 +274,16 @@ struct ExpertHelper::Impl {
     };
 
     std::vector<BankSlot> bank_slots;
+    // The low bits of every record's bank-table entry: its MoE codec tag, 0 for IQ (whose layer
+    // codec pair is the Op's argument).
+    std::vector<std::uint8_t> entry_tags;
     std::unique_ptr<ExpertHelperUploader> uploader;
     // The verified upload's figures, from finish_upload until begin_service reports them.
     std::optional<ExpertHelperUploadStats> finished_upload;
     std::unique_ptr<MirrorStaging> mirror_staging;
-    // Queued bank copies in queue order; destroyed before mirror_staging and its stream.
+    // IQ has no mirrors; bank copies go directly between the bank and the registered RAM pool.
+    std::optional<HipStream> iq_copy_stream;
+    // Queued bank copies in queue order; destroyed before their stream.
     std::deque<std::unique_ptr<BulkCopy>> bulk_copies;
     std::uint64_t next_bulk_id = 1;
     bool records_uploaded      = false;
@@ -298,6 +303,11 @@ struct ExpertHelper::Impl {
             throw std::logic_error("expert helper bank address outside the bank");
         }
         return static_cast<std::size_t>(bank_address - base);
+    }
+
+    [[nodiscard]] const HipStream* bank_copy_stream() const noexcept {
+        if (mirror_staging) { return &mirror_staging->copy_stream; }
+        return iq_copy_stream ? &*iq_copy_stream : nullptr;
     }
 
     // Polls one bank copy as mirror_readback_finished polls a readback.
@@ -372,9 +382,9 @@ struct ExpertHelper::Impl {
     // Teardown: whether no readback can still write the staging or read the bank, waiting at
     // most until the pending one's deadline. Never throws.
     [[nodiscard]] bool mirror_staging_settled() noexcept {
-        if (!mirror_staging) { return true; }
         try {
-            return finish_mirror_readback(MirrorReadback::Wait) && bulk_copies_settled();
+            return (!mirror_staging || finish_mirror_readback(MirrorReadback::Wait)) &&
+                   bulk_copies_settled();
         } catch (...) { return false; }
     }
 
@@ -421,10 +431,9 @@ struct ExpertHelper::Impl {
             return cuda_storage.alloc_bytes(bytes).data;
         };
         const bool split = split_tokens != 0;
-        if (!shape.moe &&
-            (split || residency != ExpertResidencyMode::Static || sides.helper_classes() != 0)) {
-            throw std::invalid_argument("expert helper: pipelined rounds, adaptive residency and "
-                                        "mirror side tables serve the MoE family only");
+        if (!shape.moe && (split || sides.helper_classes() != 0)) {
+            throw std::invalid_argument("expert helper: pipelined rounds and mirror side tables "
+                                        "serve the MoE family only");
         }
         const std::size_t route_bytes = expert_route_plane_bytes(shape.geometry);
         cuda.rounds[0] =
@@ -527,17 +536,10 @@ struct ExpertHelper::Impl {
         registration_unit_bytes = before > after ? before - after : 0;
     }
 
-    // Helper VRAM the registration of a RAM pool of `pool_bytes` takes: per started probe unit,
-    // plus one unit per chunk for each registration's fixed cost. The store packs records into
-    // chunks of at most kExpertHostChunkBytes, so it has at most one chunk per started span of
-    // that size less the largest record; the slack is one more chunk.
-    [[nodiscard]] std::size_t registration_bytes(std::size_t pool_bytes) const {
-        const std::size_t chunks =
-            units(pool_bytes,
-                  kExpertHostChunkBytes - static_cast<std::size_t>(ops::kMoeNvfp4RecordBytes)) +
-            1;
-        return (units(pool_bytes + kExpertRamSlackBytes, kRegistrationProbeBytes) + chunks) *
-               registration_unit_bytes;
+    // Helper VRAM the registration of a RAM pool of `pool_bytes` in `chunks` registrations takes:
+    // per started probe unit, plus one unit per chunk for each registration's fixed cost.
+    [[nodiscard]] std::size_t registration_bytes(std::size_t pool_bytes, std::size_t chunks) const {
+        return (units(pool_bytes, kRegistrationProbeBytes) + chunks) * registration_unit_bytes;
     }
 
     [[nodiscard]] std::optional<ExpertBankBudget> bank_budget(std::size_t registration) const {
@@ -640,6 +642,7 @@ struct ExpertHelper::Impl {
         // is the Op's argument).
         std::vector<std::uint64_t> addresses(record_count, 0);
         bank_slots.resize(addresses.size());
+        entry_tags.assign(addresses.size(), 0);
         std::size_t offset   = 0;
         std::int64_t ordinal = 0;
         const auto base      = reinterpret_cast<std::uintptr_t>(bank.data());
@@ -647,14 +650,22 @@ struct ExpertHelper::Impl {
             throw HipError("expert helper record allocation is not 256-byte aligned");
         }
         for (std::size_t i = 0; i < addresses.size(); ++i) {
+            // Every record's parts: adaptive residency may move a record into the bank later.
+            bank_slots[i].parts = expert_record_parts(model, i);
             if (!owned[i]) { continue; }
-            bank_slots[i] = {ordinal++, offset, expert_record_parts(model, i)};
-            addresses[i]  = base + offset;
-            if (moe != nullptr) { addresses[i] |= static_cast<std::uint64_t>(moe->codecs[i]); }
+            bank_slots[i].ordinal = ordinal++;
+            bank_slots[i].offset  = offset;
+            addresses[i]          = base + offset;
             offset += expert_record_bytes(model, i);
         }
         if (offset != bank.size() || static_cast<std::size_t>(ordinal) != owned_records) {
             throw HipError("expert helper record inventory mismatch");
+        }
+        if (moe != nullptr) {
+            for (std::size_t i = 0; i < addresses.size(); ++i) {
+                entry_tags[i] = static_cast<std::uint8_t>(moe->codecs[i]);
+                if (owned[i]) { addresses[i] |= entry_tags[i]; }
+            }
         }
         uploader = std::make_unique<ExpertHelperUploader>(bank, stream, owned_records * parts,
                                                           upload_source, upload_fences);
@@ -691,8 +702,8 @@ struct ExpertHelper::Impl {
             throw;
         }
         // F3 records of this bank are the ones the 5090's flex slots may mirror from it.
-        if (residency == ExpertResidencyMode::Adaptive ||
-            (primary_flex_slots != 0 && counts[1] != 0)) {
+        if (shape.moe && (residency == ExpertResidencyMode::Adaptive ||
+                          (primary_flex_slots != 0 && counts[1] != 0))) {
             mirror_staging = std::make_unique<MirrorStaging>();
             // One D2H on the readback's own stream, so the measurement below includes that
             // queue's first-copy allocations. The bank is not uploaded yet and the staging is
@@ -700,6 +711,22 @@ struct ExpertHelper::Impl {
             hip_copy_to_host(mirror_staging->bytes.data(), bank.data(),
                              mirror_staging->bytes.size(), mirror_staging->copy_stream);
             mirror_staging->copy_stream.synchronize();
+        } else if (residency == ExpertResidencyMode::Adaptive && !shape.moe) {
+            iq_copy_stream.emplace();
+            // Warm both directions on registered memory before measuring the copy queue's
+            // VRAM. Startup upload will overwrite the bank's scratch bytes.
+            PinnedHostBuffer warmup(4096);
+            const HipHostRegistration registration(warmup.data(), warmup.size());
+            try {
+                hip_copy_to_host(warmup.data(), bank.data(), warmup.size(), *iq_copy_stream);
+                hip_copy_to_device(bank.data(), warmup.data(), warmup.size(), *iq_copy_stream);
+                iq_copy_stream->synchronize();
+            } catch (...) {
+                try {
+                    iq_copy_stream->synchronize();
+                } catch (...) { std::terminate(); }
+                throw;
+            }
         }
         const auto requested  = prepared_requested_bytes + bank.size() +
                                 ExpertHelperUploader::device_bytes(owned_records * parts);
@@ -757,8 +784,8 @@ std::optional<ExpertBankBudget> ExpertHelper::bank_budget(std::size_t registrati
     return impl_->bank_budget(registration_bytes);
 }
 
-std::size_t ExpertHelper::registration_bytes(std::size_t pool_bytes) const {
-    return impl_->registration_bytes(pool_bytes);
+std::size_t ExpertHelper::registration_bytes(std::size_t pool_bytes, std::size_t chunks) const {
+    return impl_->registration_bytes(pool_bytes, chunks);
 }
 
 std::size_t ExpertHelper::free_device_bytes() const { return impl_->device.info().free_bytes; }
@@ -1009,25 +1036,25 @@ ExpertHelper::BankCopyId ExpertHelper::begin_bank_copy(BankCopy direction,
                                                        std::uint64_t bank_address, void* host,
                                                        std::size_t bytes) {
     impl_->require_records();
-    if (!impl_->mirror_staging || host == nullptr) {
+    const HipStream* const stream = impl_->bank_copy_stream();
+    if (stream == nullptr || host == nullptr) {
         throw std::logic_error("expert helper bank copy without a copy stream or host memory");
     }
     if (impl_->mirror_failed) { throw HipError("expert helper poisoned by an x4 copy"); }
     std::byte* const bank =
         static_cast<std::byte*>(impl_->records->data()) + impl_->bank_offset(bank_address, bytes);
     impl_->device.bind();
-    auto copy               = std::make_unique<Impl::BulkCopy>();
-    copy->id                = BankCopyId{impl_->next_bulk_id++};
-    copy->direction         = direction;
-    copy->deadline          = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
-    const HipStream& stream = impl_->mirror_staging->copy_stream;
+    auto copy       = std::make_unique<Impl::BulkCopy>();
+    copy->id        = BankCopyId{impl_->next_bulk_id++};
+    copy->direction = direction;
+    copy->deadline  = std::chrono::steady_clock::now() + kMirrorReadbackDeadline;
     try {
         if (direction == BankCopy::ToHost) {
-            hip_copy_to_host(host, bank, bytes, stream);
+            hip_copy_to_host(host, bank, bytes, *stream);
         } else {
-            hip_copy_to_device(bank, host, bytes, stream);
+            hip_copy_to_device(bank, host, bytes, *stream);
         }
-        copy->done.record(stream);
+        copy->done.record(*stream);
     } catch (...) {
         impl_->mirror_failed = true;
         throw;
@@ -1045,9 +1072,18 @@ bool ExpertHelper::bank_copy_done(BankCopyId id) {
     return true;
 }
 
-void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t entry,
+void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t bank_address,
                                     std::optional<BankCopyId> after) {
     impl_->require_records();
+    if (code < 0 || static_cast<std::size_t>(code) >= impl_->entry_tags.size()) {
+        throw std::logic_error("expert helper bank entry of an unknown record");
+    }
+    const auto at = static_cast<std::size_t>(code);
+    if (bank_address != 0) {
+        const ExpertRecordParts& parts = impl_->bank_slots[at].parts;
+        static_cast<void>(impl_->bank_offset(bank_address, parts.offsets.at(parts.parts)));
+    }
+    const std::uint64_t entry = bank_address == 0 ? 0 : bank_address | impl_->entry_tags[at];
     impl_->device.bind();
     if (after) {
         Impl::BulkCopy& copy = impl_->bulk_copy(*after);
@@ -1071,12 +1107,13 @@ void ExpertHelper::inject_bulk_copy_fault(BulkCopyFault fault, std::chrono::micr
     impl_->require_records();
     switch (fault) {
     case BulkCopyFault::Hold: {
-        if (!impl_->mirror_staging || hold.count() <= 0) {
+        const HipStream* const stream = impl_->bank_copy_stream();
+        if (stream == nullptr || hold.count() <= 0) {
             throw std::logic_error("a copy-stream hold needs the copy stream and a duration");
         }
         const auto ticks = static_cast<std::uint64_t>(static_cast<double>(hold.count()) *
                                                       impl_->wall_clock_ticks_per_us);
-        hold_stream(impl_->mirror_staging->copy_stream, ticks);
+        hold_stream(*stream, ticks);
         break;
     }
     case BulkCopyFault::Expiry:

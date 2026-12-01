@@ -1982,7 +1982,9 @@ void helper_residency_fault(const Inputs& inputs, std::string_view pci,
         std::array<std::int32_t, 1> token{first.next_token};
         std::int32_t up = -1, down = -1;
         for (std::int32_t code = 0; code < directory.records() && (up < 0 || down < 0); ++code) {
-            if (directory.codec(code) != ninfer::ops::MoeExpertCodec::F3G32) { continue; }
+            if (moe_codec(directory.record_class(code)) != ninfer::ops::MoeExpertCodec::F3G32) {
+                continue;
+            }
             if (up < 0 && directory.location(code) == fn::ExpertLocation::Ram) { up = code; }
             if (down < 0 && directory.location(code) == fn::ExpertLocation::Helper) { down = code; }
         }
@@ -2242,7 +2244,8 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
             for (std::int32_t code = 0; code < directory.records(); ++code) {
                 const auto at = static_cast<std::size_t>(code);
                 if (!taken[at] && directory.location(code) == location &&
-                    directory.codec(code) == codec && (slot_index[at] >= 0) == want_held) {
+                    moe_codec(directory.record_class(code)) == codec &&
+                    (slot_index[at] >= 0) == want_held) {
                     taken[at] = true;
                     if (want_held && location != fn::ExpertLocation::Primary) {
                         ++held_picks[location == fn::ExpertLocation::Ram ? 0 : 1];
@@ -2285,7 +2288,8 @@ void helper_residency(const Inputs& inputs, std::string_view pci, bool scripted)
         // the first exchange of `again` is ahead of it in the same FIFO queue and holds it busy
         // or has already moved it out of RAM.
         const std::int32_t again = moved.front();
-        const std::int32_t other = pick(fn::ExpertLocation::Primary, directory.codec(again), false);
+        const std::int32_t other =
+            pick(fn::ExpertLocation::Primary, moe_codec(directory.record_class(again)), false);
         require(directory.location(again) == fn::ExpertLocation::Ram && other >= 0,
                 "the repeated exchange needs a RAM record and a free P record");
         movement.request({.kind = fn::ExpertExchangeKind::PrimaryRam, .up = again, .down = other});

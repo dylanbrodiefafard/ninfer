@@ -313,7 +313,7 @@ ExpertHelperPlacement plan_expert_helper_pair(std::span<const ops::MoeExpertCode
     return result;
 }
 
-std::uint64_t expert_record_checksum(std::span<const std::byte> bytes) {
+std::uint64_t expert_record_checksum(std::span<const std::byte> bytes, std::size_t first_word) {
     if (bytes.empty() || bytes.size() % 8 != 0) {
         throw std::invalid_argument("record checksum needs a nonempty U64 span");
     }
@@ -321,7 +321,7 @@ std::uint64_t expert_record_checksum(std::span<const std::byte> bytes) {
     for (std::size_t i = 0; i < bytes.size() / 8; ++i) {
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data() + i * 8, 8);
-        value ^= static_cast<std::uint64_t>(i);
+        value ^= static_cast<std::uint64_t>(first_word + i);
         value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
         value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
         sum += value ^ (value >> 31);

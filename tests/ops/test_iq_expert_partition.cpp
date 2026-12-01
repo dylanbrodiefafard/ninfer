@@ -1,6 +1,7 @@
-// iq_expert_partition, iq_expert_prefill_routes, iq_expert_prefill_activation and iq_expert_join:
-// exact oracles at the DeepSeek-V4.1-Flash helper-split geometry (192 experts, six routes, rounds
-// up to 96 columns, prefill up to 4096).
+// iq_expert_partition, iq_expert_prefill_routes, iq_expert_prefill_activation, iq_expert_join and
+// iq_expert_route_counts: exact oracles at the DeepSeek-V4.1-Flash helper-split geometry (192
+// experts, six routes, rounds up to 96 columns, prefill up to 4096; route counts over 40 layers
+// with the Forward's padded layer stride, repeated ids and out-of-range ids).
 // Every output byte is compared with the oracle's; compact columns past the participant count
 // must keep their sentinel bytes. Local sets cover all-local (no participant), none-local and
 // random masks, with out-of-range ids (clamped by contract) in some calls.
@@ -299,6 +300,55 @@ int check_join(int tokens, int columns, bool mapped, std::mt19937_64& rng) {
     return ok ? 0 : 1;
 }
 
+// Route counts of `layers` layers of `tokens` columns, the ids of layer l at element l * stride,
+// counts starting from random values; ids repeat within a layer (a narrow `spread` of experts)
+// and some are out of range (clamped by contract). Words between layers must stay untouched.
+int check_route_counts(int tokens, int layers, int spread, std::mt19937_64& rng) {
+    const std::int64_t stride = (std::int64_t{kRoutes} * tokens + 3) / 4 * 4 + 4;
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(stride * layers), -7);
+    std::uniform_int_distribution<int> pick(0, spread - 1);
+    std::uniform_int_distribution<int> wild(0, 99);
+    for (int l = 0; l < layers; ++l) {
+        for (int i = 0; i < kRoutes * tokens; ++i) {
+            const int roll                                = wild(rng);
+            ids[static_cast<std::size_t>(l * stride + i)] = roll == 0 ? -3
+                                                            : roll == 1
+                                                                ? kExperts + 5
+                                                                : (pick(rng) * 7 + l) % kExperts;
+        }
+    }
+    std::vector<std::int64_t> counts(static_cast<std::size_t>(kExperts) * layers);
+    std::uniform_int_distribution<std::int64_t> start(0, 1LL << 40);
+    for (auto& c : counts) { c = start(rng); }
+    std::vector<std::int64_t> want = counts;
+    for (int l = 0; l < layers; ++l) {
+        std::vector<bool> routed(kExperts, false);
+        for (int i = 0; i < kRoutes * tokens; ++i) {
+            routed[static_cast<std::size_t>(
+                std::clamp(ids[static_cast<std::size_t>(l * stride + i)], 0, kExperts - 1))] = true;
+        }
+        for (int e = 0; e < kExperts; ++e) {
+            if (routed[static_cast<std::size_t>(e)]) {
+                ++want[static_cast<std::size_t>(l) * kExperts + static_cast<std::size_t>(e)];
+            }
+        }
+    }
+    DeviceArena arena(static_cast<std::size_t>(ids.size() * 4 + counts.size() * 8) + (1U << 16));
+    Tensor dids    = arena.alloc(DType::I32, {static_cast<std::int32_t>(ids.size())});
+    Tensor dcounts = arena.alloc(DType::I64, {kExperts, layers});
+    upload(dids, ids);
+    upload(dcounts, counts);
+    Tensor view(dids.data, DType::I32, {kRoutes, tokens, layers});
+    view.nb[2] = stride * 4;
+    ops::iq_expert_route_counts(view, dcounts, nullptr);
+    test::cuda_synchronize();
+    const bool ok = download<std::int64_t>(dcounts, counts.size()) == want &&
+                    download<std::int32_t>(dids, ids.size()) == ids;
+    std::printf("  %s route counts T=%d L=%d spread=%d\n", ok ? "PASS" : "FAIL", tokens, layers,
+                spread);
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main() {
@@ -324,6 +374,11 @@ int main() {
         for (const int tokens : {1, 300, 4096}) {
             failures += check_join(tokens, tokens, false, rng);
         }
+        for (const int tokens : {1, 12, 72, 96, 4096}) {
+            failures += check_route_counts(tokens, 40, 3, rng);
+            failures += check_route_counts(tokens, 40, kExperts, rng);
+        }
+        failures += check_route_counts(1, 1, kExperts, rng);
         std::printf("%s iq_expert_partition\n", failures == 0 ? "OK" : "FAIL");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& e) {

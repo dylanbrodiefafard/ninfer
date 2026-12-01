@@ -52,12 +52,15 @@ void ExpertMovementParams::validate() const {
 }
 
 ExpertMovementPolicy::ExpertMovementPolicy(const ExpertMovementParams& params,
-                                           std::span<const std::uint64_t> prior)
+                                           std::span<const std::uint64_t> prior,
+                                           std::size_t classes)
     : params_(params), rate_(prior.size(), 0.0),
-      last_move_(prior.size(), -std::numeric_limits<double>::infinity()) {
+      last_move_(prior.size(), -std::numeric_limits<double>::infinity()), flex_ram_(classes, 0.0),
+      mapped_ram_(classes, 0.0) {
     params_.validate();
-    if (prior.empty() || prior.size() % ops::kMoeExperts != 0) {
-        throw std::invalid_argument("expert movement: the prior must hold L * 512 counts");
+    if (prior.empty() || classes == 0) {
+        throw std::invalid_argument("expert movement: the prior needs a count per record and at "
+                                    "least one class");
     }
     const double total =
         std::accumulate(prior.begin(), prior.end(), 0.0, [](double sum, std::uint64_t count) {
@@ -74,22 +77,25 @@ ExpertMovementPolicy::ExpertMovementPolicy(const ExpertMovementParams& params,
 void ExpertMovementPolicy::observe(std::span<const std::int64_t> counts,
                                    const ExpertRamLookups& ram) {
     if (counts.size() != rate_.size()) {
-        throw std::invalid_argument("expert movement: epoch counts must hold L * 512 entries");
+        throw std::invalid_argument("expert movement: epoch counts must hold one per record");
     }
     double total = 0.0;
     for (const std::int64_t count : counts) {
         if (count < 0) { throw std::invalid_argument("expert movement: negative epoch count"); }
         total += static_cast<double>(count);
     }
-    for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
-        if (ram.flex[codec] < 0 || ram.mapped[codec] < 0) {
+    if (ram.flex.size() != classes() || ram.mapped.size() != classes()) {
+        throw std::invalid_argument("expert movement: RAM lookups must hold one per class");
+    }
+    for (std::size_t c = 0; c < classes(); ++c) {
+        if (ram.flex[c] < 0 || ram.mapped[c] < 0) {
             throw std::invalid_argument("expert movement: negative RAM lookup count");
         }
     }
     const double decay = std::exp2(-total / params_.half_life_lookups);
-    for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
-        flex_ram_[codec]   = flex_ram_[codec] * decay + static_cast<double>(ram.flex[codec]);
-        mapped_ram_[codec] = mapped_ram_[codec] * decay + static_cast<double>(ram.mapped[codec]);
+    for (std::size_t c = 0; c < classes(); ++c) {
+        flex_ram_[c]   = flex_ram_[c] * decay + static_cast<double>(ram.flex[c]);
+        mapped_ram_[c] = mapped_ram_[c] * decay + static_cast<double>(ram.mapped[c]);
     }
     for (std::size_t code = 0; code < rate_.size(); ++code) {
         rate_[code] = rate_[code] * decay + static_cast<double>(counts[code]);
@@ -97,11 +103,13 @@ void ExpertMovementPolicy::observe(std::span<const std::int64_t> counts,
     volume_ += total;
 }
 
-double ExpertMovementPolicy::cost_us(ExpertLocation location, std::size_t codec) const {
-    const double table = params_.cost_us[index_of(location)];
-    const double total = flex_ram_.at(codec) + mapped_ram_[codec];
+double ExpertMovementPolicy::cost_us(ExpertLocation location,
+                                     ExpertRecordClass record_class) const {
+    const std::size_t c = index_of(record_class);
+    const double table  = params_.cost_us[index_of(location)];
+    const double total  = flex_ram_.at(c) + mapped_ram_[c];
     if (location != ExpertLocation::Ram || !(total > 0.0)) { return table; }
-    const double hit = flex_ram_[codec] / total;
+    const double hit = flex_ram_[c] / total;
     return hit * params_.cost_us[index_of(ExpertLocation::Primary)] + (1.0 - hit) * table;
 }
 
@@ -115,44 +123,50 @@ void ExpertMovementPolicy::note_moved(std::int32_t code) {
 
 ExpertMovementPlan ExpertMovementPolicy::plan(const ExpertDirectory& directory,
                                               bool gate_open) const {
-    if (static_cast<std::size_t>(directory.records()) != rate_.size()) {
-        throw std::invalid_argument("expert movement: the directory's records differ from the "
-                                    "policy's");
+    if (static_cast<std::size_t>(directory.records()) != rate_.size() ||
+        directory.classes() != classes()) {
+        throw std::invalid_argument("expert movement: the directory's records or classes differ "
+                                    "from the policy's");
     }
     ExpertMovementPlan result;
     result.gate_closed = !gate_open;
     std::vector<ExpertExchange> candidates;
-    // Members of each (location, codec) that may take part: not busy and not guarded.
-    std::array<std::array<std::vector<std::int32_t>, kExpertCodecs>, kExpertLocations> members;
+    // Members of each (location, class) that may take part: not busy and not guarded.
+    std::array<std::vector<std::vector<std::int32_t>>, kExpertLocations> members;
+    for (auto& location : members) { location.resize(classes()); }
     for (std::int32_t code = 0; code < directory.records(); ++code) {
         if (directory.busy(code)) { continue; }
         if (volume_ - last_move_[static_cast<std::size_t>(code)] < params_.guard_lookups) {
             ++result.guarded;
             continue;
         }
-        members[index_of(directory.location(code))][static_cast<std::size_t>(directory.codec(code))]
+        members[index_of(directory.location(code))][index_of(directory.record_class(code))]
             .push_back(code);
     }
     const auto rate_of = [this](std::int32_t code) {
         return rate_[static_cast<std::size_t>(code)];
     };
-    for (std::size_t codec = 0; codec < kExpertCodecs; ++codec) {
+    for (std::size_t c = 0; c < classes(); ++c) {
+        const auto record_class = static_cast<ExpertRecordClass>(c);
         for (const Pair& pair : kPairs) {
-            if (pair.kind == ExpertExchangeKind::PrimaryHelper && !gate_open) { continue; }
+            if (pair.kind == ExpertExchangeKind::PrimaryHelper &&
+                (!gate_open || !params_.primary_helper_exchanges)) {
+                continue;
+            }
             // `up` leaves lo at lo's current cost and takes hi's; `down` takes lo's cost on
             // arrival, which for RAM is the mapped read.
-            const double cost_hi    = cost_us(pair.hi, codec);
-            const double leave_gap  = cost_us(pair.lo, codec) - cost_hi;
+            const double cost_hi    = cost_us(pair.hi, record_class);
+            const double leave_gap  = cost_us(pair.lo, record_class) - cost_hi;
             const double enter_cost = pair.lo == ExpertLocation::Ram
                                           ? params_.cost_us[index_of(ExpertLocation::Ram)]
-                                          : cost_us(pair.lo, codec);
+                                          : cost_us(pair.lo, record_class);
             const double enter_gap  = enter_cost - cost_hi;
             if (!(leave_gap > 0.0)) {
                 ++result.cost_stops;
                 continue;
             }
-            std::vector<std::int32_t> hot  = members[index_of(pair.lo)][codec];
-            std::vector<std::int32_t> cold = members[index_of(pair.hi)][codec];
+            std::vector<std::int32_t> hot  = members[index_of(pair.lo)][c];
+            std::vector<std::int32_t> cold = members[index_of(pair.hi)][c];
             std::ranges::sort(hot, [&](std::int32_t a, std::int32_t b) {
                 return std::tuple(-rate_of(a), a) < std::tuple(-rate_of(b), b);
             });

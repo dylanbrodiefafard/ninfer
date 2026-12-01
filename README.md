@@ -400,7 +400,7 @@ the base artifact wins the measured high-concurrency HTTP cases.
 
 Flash-Next (and, in development, DeepSeek-V4.1-Flash) accepts `--expert-helper-pci 0000:13:00.0`
 in a build configured with `-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 that computes
-an immutable subset of the routed experts in decode, verification and prefill; one RTX 5090
+a subset of the routed experts in decode, verification and prefill; one RTX 5090
 remains the primary. Routing, shared experts, the draft network and all request state stay on
 CUDA. This is not a general ROCm port or
 a multi-GPU Engine. The flag defaults off; ordinary OFF builds discover no HIP toolchain and
@@ -414,7 +414,10 @@ in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime a
 primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
 cause. The dual-card container script sets both.
 
-Placement uses a compiled routing profile, not a runtime JSON sidecar. Startup copies original
+Startup placement uses a compiled routing profile, not a runtime JSON sidecar. It stays fixed by
+default. `--expert-residency adaptive` follows live decode/verification traffic. DeepSeek trades
+same-class records between host RAM and either GPU, and can also use the 5090 alone in a HIP-enabled
+build. See the [CLI options](docs/cli.md#common-options). Startup copies original
 expert records without repacking, checks their bytes and a mailbox nonce, and fails rather than
 falling back if the selected device or exchange is unusable. Extra host memory includes two
 16 MiB upload buffers (released after upload) and exchange storage sized to the prefill ring and

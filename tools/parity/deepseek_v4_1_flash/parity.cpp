@@ -56,6 +56,7 @@ constexpr std::string_view kUsage =
   --seed S                sampling seed (default 1)
   --max-context N         lane context bound (default 65536)
   --expert-helper-pci A   split the routed experts with this R9700 expert helper
+  --expert-residency static|adaptive  move experts on decode boundaries (default static)
 
 Writes, per panel STEM and run tag TAG (prefill<chunk>, decode or gen):
   STEM.TAG.logits.npy  float32 [P, 129280]: the logits of the kept positions
@@ -79,6 +80,8 @@ struct Options {
     std::uint64_t seed             = 1;
     std::int32_t max_context       = 65536;
     std::vector<std::string> helper_pcis;
+    ninfer::runtime::expert_offload::ExpertResidencyMode residency =
+        ninfer::runtime::expert_offload::ExpertResidencyMode::Static;
     std::vector<fs::path> panels;
 };
 
@@ -141,6 +144,15 @@ Options parse(int argc, char** argv) {
             ++i;
         } else if (a == "--expert-helper-pci") {
             ninfer::append_helper_pci(o.helper_pcis, take());
+        } else if (a == "--expert-residency") {
+            const std::string mode = take();
+            if (mode == "adaptive") {
+                o.residency = ninfer::runtime::expert_offload::ExpertResidencyMode::Adaptive;
+            } else if (mode == "static") {
+                o.residency = ninfer::runtime::expert_offload::ExpertResidencyMode::Static;
+            } else {
+                throw std::invalid_argument("--expert-residency must be static or adaptive");
+            }
         } else if (a == "--help" || a == "-h") {
             std::cout << kUsage;
             std::exit(0);
@@ -261,6 +273,7 @@ int run(const Options& o) {
         .prefill_chunk      = o.chunk,
         .head_columns       = all_logits ? std::min(o.chunk, 256) : 1,
         .expert_helper_pci  = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front(),
+        .expert_residency   = o.residency,
     };
     ds::Program program(model, program_options, device);
     const double load_seconds        = seconds_since(load_start);

@@ -131,4 +131,29 @@ void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tenso
 void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
                     cudaStream_t stream);
 
+/**
+ * Op: iq_expert_route_counts
+ *
+ * The routed-set lookups of one decode or verification forward, the signal of adaptive expert
+ * residency (plans/deepseek-v4.1-flash.md Section 4.5): a record read once per layer call however
+ * many columns route to it. For each layer l in [0, L) and expert e in [0, 192):
+ *
+ *   counts[e,l] += 1    when some j in [0,6) and t in [0,T) have expert_ids[j,t,l] == e
+ *
+ * and counts[e,l] is unchanged otherwise (an id outside [0,192) is clamped into it, so the Op
+ * reads and writes only its documented buffers). The update is integer and its oracle is exact.
+ *
+ * Shapes: expert_ids I32 [6,T,L]: each layer's route ids [6,T] contiguous (nb[0] = 4, nb[1] = 24)
+ * at a layer stride nb[2] of at least 24 T bytes and a multiple of 4; counts I64 [192,L],
+ * contiguous and 16-byte aligned, disjoint from expert_ids; 1 <= T <= kIqExpertsMaxTokens and
+ * 1 <= L <= 64.
+ *
+ * Execution: L CTAs of 256 threads on `stream` (CTA l owns layer l: its threads mark the routed
+ * experts in a shared bitset with atomic ORs, then the threads of the set bits add one to their
+ * counts, so no two threads write one count), asynchronous, no workspace, graph-capturable: the
+ * ids are read on the device. Invalid shapes, strides, dtypes, alignment or aliasing throw
+ * std::invalid_argument before any work is queued.
+ */
+void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream);
+
 } // namespace ninfer::ops

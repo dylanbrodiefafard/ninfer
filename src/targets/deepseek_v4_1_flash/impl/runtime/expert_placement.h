@@ -6,7 +6,10 @@
 // mapping. Without a helper (bring-up) the most looked-up records per byte fill the 5090 slots;
 // with one, a solver over the speed model's rates balances the two GPUs' per-round expert time.
 // The DSpark drafter's records, when the artifact carries them, all live in 5090 memory (Section
-// 3.2: drafting needs no host or helper reads).
+// 3.2: drafting needs no host or helper reads) and stay outside residency. With adaptive residency
+// (Section 4.5, --expert-residency adaptive) the placement is also the IQ family's durable
+// residency: an ExpertDirectory over the 5090 slots, the helper bank and the host tail plus a
+// pinned slack, whose committed moves rewrite the 5090's record table and local bitsets.
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
@@ -14,6 +17,8 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "ninfer/ops/iq_clamped_experts.h"
+#include "runtime/expert_offload/expert_directory.h"
+#include "runtime/expert_offload/expert_residency_tables.h"
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_offload/expert_helper_set.h"
@@ -33,6 +38,27 @@ class ExpertHelperSet;
 }
 
 namespace ninfer::targets::deepseek_v4_1_flash {
+
+// The routed records' classes (runtime::expert_offload::ExpertRecordClass): the eight layer codec
+// pairs, so a record trades slots only with a record of its own codec pair and byte size.
+inline constexpr std::array<ops::IqExpertCodecPair, 8> kExpertClassPairs{{
+    {ops::IqExpertCodec::Iq1M, ops::IqExpertCodec::Iq1M},
+    {ops::IqExpertCodec::Iq1M, ops::IqExpertCodec::Iq2Xxs},
+    {ops::IqExpertCodec::Iq2Xxs, ops::IqExpertCodec::Iq1M},
+    {ops::IqExpertCodec::Iq2Xxs, ops::IqExpertCodec::Iq2Xxs},
+    {ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq1M},
+    {ops::IqExpertCodec::Iq2Xxs, ops::IqExpertCodec::Iq2Xs},
+    {ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xxs},
+    {ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xs},
+}};
+
+// The record class of a layer's records: the index of its codec pair in kExpertClassPairs.
+[[nodiscard]] runtime::expert_offload::ExpertRecordClass expert_record_class(std::int32_t layer);
+
+// Empty host slots per class that adaptive residency adds to the host pool (one pinned chunk):
+// each exchange in flight holds at most one (DeepSeek plans no P <-> H exchange), and a freed slot
+// waits for its fence, so four cover the in-flight limits.
+inline constexpr std::int32_t kExpertRamSlackSlots = 4;
 
 // Where one record lives.
 enum class ExpertTier : std::uint8_t { Device, Helper, Host };
@@ -178,20 +204,28 @@ expert_offload_model(std::span<const std::uint64_t> counts);
  * read the same way into one further device allocation outside the plan's budget
  * (dspark_bytes()). It returns after every copy has completed. Helper records need a
  * `helpers` set (std::invalid_argument otherwise). Throws artifact::ArtifactError on a file
- * mismatch and propagates I/O, allocation, CUDA and HIP failures. The tables, bitsets and
- * records are immutable afterwards; the object must outlive every enqueued expert Op that reads
- * them, and `helpers` must outlive the object.
+ * mismatch and propagates I/O, allocation, CUDA and HIP failures.
+ *
+ * With static residency the tables, bitsets and records are immutable afterwards. With adaptive
+ * residency construction also allocates the pinned slack (kExpertRamSlackSlots records of each
+ * class), computes every record's checksum (expert_record_checksum) from the bytes it streams and
+ * builds the directory; the movement executor then copies records between slots and commits their
+ * moves through commit_moves, at settled boundaries only. The object must outlive every enqueued
+ * expert Op that reads it. `helpers` is borrowed only during construction. A helper set that later
+ * registers ram_chunks() must unregister them before destruction, or retain the pool through
+ * release_on_teardown if the helper cannot be drained.
  */
-class ExpertPlacement {
+class ExpertPlacement final : public runtime::expert_offload::ExpertResidencyTables {
 public:
     // `counts` are the placement counts the helper's model view carries (expert_offload_model).
+    // `registration_reserve_bytes` is the helper VRAM budget set aside for the adaptive RAM pool.
     ExpertPlacement(const ExpertRecordFiles& files, const ExpertPlacementPlan& plan,
-                    DeviceContext& device,
+                    DeviceContext& device, runtime::expert_offload::ExpertResidencyMode residency,
                     runtime::expert_offload::ExpertHelperSet* helpers = nullptr,
-                    std::span<const std::uint64_t> counts             = {});
-
-    ExpertPlacement(const ExpertPlacement&)            = delete;
-    ExpertPlacement& operator=(const ExpertPlacement&) = delete;
+                    std::span<const std::uint64_t> counts             = {},
+                    std::size_t registration_reserve_bytes            = 0);
+    // Keeps the host pool's memory when release_on_teardown was called.
+    ~ExpertPlacement() override;
 
     // The layer's record table: device and host records' addresses, 0 for helper records (the
     // local bitset keeps the expert Op from reading them).
@@ -211,11 +245,61 @@ public:
     // Device bytes the DSpark records take (0 without the companion).
     [[nodiscard]] static std::uint64_t dspark_bytes(const ExpertRecordFiles& files) noexcept;
 
+    // Host bytes of the adaptive slack chunk.
+    [[nodiscard]] static std::uint64_t slack_bytes() noexcept;
+
+    // Adaptive residency only (null otherwise): the durable residency. The movement executor
+    // changes it; every move it commits must reach commit_moves.
+    [[nodiscard]] runtime::expert_offload::ExpertDirectory* directory() noexcept {
+        return directory_ ? &*directory_ : nullptr;
+    }
+
+    [[nodiscard]] const runtime::expert_offload::ExpertDirectory* directory() const noexcept {
+        return directory_ ? &*directory_ : nullptr;
+    }
+
+    // Adaptive residency: every record's startup checksum, record code order (handed over once).
+    [[nodiscard]] std::vector<std::uint64_t> take_checksums();
+
+    // Adaptive residency: the host pool's pinned chunks (the tail, when it holds records, and the
+    // slack) for ExpertHelperSet::register_ram_pool.
+    [[nodiscard]] std::vector<std::span<std::byte>> ram_chunks() const;
+
+    // After a failed helper teardown: the destructor keeps the host pool's memory, which an R9700
+    // may still copy into or out of, until process exit.
+    void release_on_teardown() noexcept { retain_host_ = true; }
+
+    // ExpertResidencyTables: checks each move's pre-state against the table shadow, applies the
+    // moves to the shadows of the record table (address, 0 for a helper record) and the local
+    // bitsets, uploads both through pinned staging on `stream` and synchronizes it. The device
+    // tables are written only here, so the shadow is the device state; a mismatch is an executor
+    // bug and throws ExpertMoveError. std::invalid_argument for an empty or oversized batch or a
+    // static placement.
+    void commit_moves(std::span<const runtime::expert_offload::ExpertCommit> moves,
+                      cudaStream_t stream) override;
+
+    // No flex cache: a tensor with null data.
+    [[nodiscard]] Tensor flex_slot_index() const override { return {}; }
+
+    // Qualification: throws ExpertMoveError unless the device record table and local bitsets
+    // equal the directory's (copied after the stream's queued work).
+    void verify_tables(cudaStream_t stream) const;
+
 private:
     ExpertPlacementPlan plan_;
     DeviceBuffer device_records_;
     DeviceBuffer dspark_records_;
     std::unique_ptr<PinnedHostBuffer> host_records_;
+    // Adaptive residency: the slack chunk, the directory, the checksums, the shadows of the
+    // target's record table and local bitsets (the layout of addresses_ and local_experts_) and
+    // the staging their uploads copy from.
+    std::unique_ptr<PinnedHostBuffer> slack_;
+    std::optional<runtime::expert_offload::ExpertDirectory> directory_;
+    std::vector<std::uint64_t> checksums_;
+    std::vector<std::int64_t> table_shadow_;
+    std::vector<std::uint32_t> local_shadow_;
+    std::unique_ptr<PinnedHostBuffer> commit_staging_;
+    bool retain_host_ = false;
     // I64 [40 * 192 + 3 * 64]: record addresses, layer-major, then the DSpark stages'; U32
     // [40, 8]: local-expert bitsets, six words per layer at a 32-byte stride.
     DeviceBuffer addresses_;

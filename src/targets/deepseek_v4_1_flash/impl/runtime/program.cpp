@@ -7,18 +7,24 @@
 #include "runtime/speculation/chain_round.h"
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "core/hip_device.h"
+#    include "runtime/expert_offload/expert_helper_placement.h"
 #    include "runtime/expert_offload/expert_helper_set.h"
 #    include "runtime/expert_offload/expert_model.h"
+#    include "runtime/expert_offload/expert_movement.h"
+#    include "runtime/expert_offload/expert_movement_cuda_hip.h"
 #    include "runtime/expert_offload/expert_side_table.h"
 #    include "runtime/expert_offload/round_geometry.h"
 #endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 namespace {
@@ -89,6 +95,14 @@ ProgramOptions validated(const ProgramOptions& options) {
 #else
         throw std::invalid_argument(
             "DeepSeek program: an expert helper requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
+    }
+    if (options.expert_residency == runtime::expert_offload::ExpertResidencyMode::Adaptive) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        options.expert_movement.validate();
+#else
+        throw std::invalid_argument(
+            "DeepSeek program: adaptive residency requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
     }
     return options;
@@ -192,10 +206,16 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                                  Dspark::device_bytes(options_.lanes) + accept_bytes
                                            : 0;
 
+    namespace eo        = runtime::expert_offload;
+    const bool adaptive = options_.expert_residency == eo::ExpertResidencyMode::Adaptive;
+    if (adaptive) {
+        route_counts_ =
+            DeviceBuffer(static_cast<std::size_t>(kLayers) * kExperts * sizeof(std::int64_t));
+        CUDA_CHECK(cudaMemset(route_counts_.p, 0, route_counts_.bytes));
+    }
     runtime::expert_offload::ExpertHelper* helper = nullptr;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (!options_.expert_helper_pci.empty()) {
-        namespace eo = runtime::expert_offload;
         // The widest round: a verify of max_verify_width or a DSpark round of kSpecMaxWidth.
         const std::int32_t round_width =
             std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
@@ -213,7 +233,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                            static_cast<std::uint32_t>(options_.prefill_chunk),
                                        .pipeline  = eo::HelperPipeline::Disabled,
                                        .sides     = sides,
-                                       .residency = eo::ExpertResidencyMode::Static},
+                                       .residency = options_.expert_residency},
             device_.stream);
         helper = &helpers_->hot();
     }
@@ -232,36 +252,86 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     if (!options_.dspark) { records.dspark.reset(); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
-        const std::optional<runtime::expert_offload::ExpertBankBudget> bank =
-            helper->bank_budget(0);
-        if (!bank) {
-            throw std::runtime_error(
-                "DeepSeek program: the expert helper's free VRAM does not cover its reserve");
+        // With adaptive residency the RAM pool's registration takes helper VRAM, and a smaller
+        // bank leaves a larger tail to register, so the bank and its registration reserve are a
+        // fixed point; the reserve only grows, by a fraction of the bank it takes.
+        std::size_t registration = 0;
+        std::optional<ExpertPlacementPlan> plan;
+        for (int iteration = 0; iteration < 32 && !plan; ++iteration) {
+            const std::optional<runtime::expert_offload::ExpertBankBudget> bank =
+                helper->bank_budget(registration);
+            if (!bank) {
+                throw std::runtime_error(
+                    "DeepSeek program: the expert helper's free VRAM does not cover its reserve");
+            }
+            // The bank is one allocation beside the helper's reserve. On the R9700 a bank of the
+            // whole budget can fail although the budget is free (33.24 GB beside a 4,096-token
+            // prefill reserve failed, 33.03 GB succeeded), so the bank leaves
+            // kHelperBankMarginBytes unused.
+            const std::uint64_t free_bank = bank->free_bytes - bank->reserve_bytes;
+            const std::uint64_t helper_budget =
+                free_bank > kHelperBankMarginBytes
+                    ? (free_bank - kHelperBankMarginBytes) / 256 * 256
+                    : 0;
+            ExpertPlacementPlan candidate =
+                plan_helper_expert_placement(kExpertRouteCounts, budget, helper_budget);
+            // One registration per nonempty allocation (ExpertPlacement::ram_chunks).
+            const std::size_t needed =
+                adaptive ? helper->registration_bytes(
+                               static_cast<std::size_t>(candidate.host_bytes +
+                                                        ExpertPlacement::slack_bytes()),
+                               candidate.host_bytes != 0 ? 2 : 1)
+                         : 0;
+            if (needed <= registration) {
+                plan = std::move(candidate);
+            } else {
+                registration = needed;
+            }
         }
-        // The bank is one allocation beside the helper's reserve. On the R9700 a bank of the
-        // whole budget can fail although the budget is free (33.24 GB beside a 4,096-token prefill
-        // reserve failed, 33.03 GB succeeded), so the bank leaves kHelperBankMarginBytes unused.
-        const std::uint64_t free_bank     = bank->free_bytes - bank->reserve_bytes;
-        const std::uint64_t helper_budget = free_bank > kHelperBankMarginBytes
-                                                ? (free_bank - kHelperBankMarginBytes) / 256 * 256
-                                                : 0;
-        const ExpertPlacementPlan plan =
-            plan_helper_expert_placement(kExpertRouteCounts, budget, helper_budget);
+        if (!plan) {
+            throw std::runtime_error("DeepSeek program: the expert helper cannot reserve the RAM "
+                                     "pool's registration beside its bank");
+        }
         // A helper without records would fail every round; the option asks for a split.
-        if (plan.helper_bytes == 0) {
+        if (plan->helper_bytes == 0) {
             throw std::runtime_error("DeepSeek program: the expert placement gives the helper no "
                                      "records");
         }
-        experts_ = std::make_unique<ExpertPlacement>(records, plan, device, helpers_.get(),
-                                                     kExpertRouteCounts);
+        experts_ =
+            std::make_unique<ExpertPlacement>(records, *plan, device, options_.expert_residency,
+                                              helpers_.get(), kExpertRouteCounts, registration);
     }
 #endif
     if (!experts_) {
         experts_ = std::make_unique<ExpertPlacement>(
-            records, plan_expert_placement(kExpertRouteCounts, budget), device);
+            records, plan_expert_placement(kExpertRouteCounts, budget), device,
+            options_.expert_residency);
     }
+    const Tensor route_counts =
+        adaptive ? Tensor(route_counts_.p, DType::I64, {kExperts, kLayers}) : Tensor();
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
-                                         head_columns, capture, helper);
+                                         head_columns, capture, helper, route_counts);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (adaptive) {
+        if (helpers_) {
+            // The pool is idle: no round or residency copy has run.
+            helpers_->register_ram_pool(experts_->ram_chunks(),
+                                        [this] { experts_->release_on_teardown(); });
+        }
+        auto movement_device =
+            std::make_unique<eo::ExpertMovementCudaHip>(eo::ExpertMovementCudaHip::Resources{
+                .tables       = experts_.get(),
+                .helpers      = helpers_.get(),
+                .route_counts = route_counts,
+                .poison_freed = options_.expert_movement.poison_freed});
+        movement_ = std::make_unique<eo::ExpertMovement>(
+            options_.expert_movement, kExpertRouteCounts,
+            eo::ExpertMovement::Resources{.directory     = experts_->directory(),
+                                          .device        = std::move(movement_device),
+                                          .checksums     = experts_->take_checksums(),
+                                          .record_epochs = true});
+    }
+#endif
     if (options_.dspark) {
         dspark_           = std::make_unique<Dspark>(model.view(), *experts_, options_.lanes);
         spec_device_      = DeviceBuffer(spec::kDeviceEnd * sizeof(std::int32_t));
@@ -685,6 +755,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
                         last && step.complete ? &step.next : nullptr, masks);
     }
+    service_expert_movement(false);
     return step;
 }
 
@@ -742,6 +813,7 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         advance(lanes_[static_cast<std::size_t>(lanes[static_cast<std::size_t>(i)])],
                 tokens.subspan(static_cast<std::size_t>(i), 1));
     }
+    service_expert_movement(true);
 }
 
 void Program::enqueue_grammar_decode(std::int32_t b, cudaStream_t s) {
@@ -856,6 +928,7 @@ void Program::commit_verify(std::span<const std::int32_t> accepted) {
         advance(lanes_[static_cast<std::size_t>(verify_lanes_[static_cast<std::size_t>(i)])], row);
     }
     verify_width_ = 0;
+    service_expert_movement(true);
 }
 
 void Program::project_features(std::int32_t tokens, const Tensor& positions) {
@@ -1211,6 +1284,154 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
             emit_logits(position, 1, *append.logits);
         }
     }
+}
+
+Program::~Program() {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (movement_) {
+        const runtime::expert_offload::ExpertMovementStats& stats = movement_->stats();
+        std::fprintf(
+            stderr,
+            "expert-movement epochs=%lld completed P-RAM=%lld H-RAM=%lld commits=%lld "
+            "dropped=%lld hysteresis-stops=%lld cost-stops=%lld guarded=%lld\n",
+            static_cast<long long>(stats.epochs), static_cast<long long>(stats.completed[0]),
+            static_cast<long long>(stats.completed[1]), static_cast<long long>(stats.commits),
+            static_cast<long long>(stats.dropped), static_cast<long long>(stats.hysteresis_stops),
+            static_cast<long long>(stats.cost_stops), static_cast<long long>(stats.guarded));
+    }
+#endif
+}
+
+runtime::expert_offload::ExpertMovement* Program::expert_movement() noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    return movement_.get();
+#else
+    return nullptr;
+#endif
+}
+
+bool Program::service_expert_movement(bool counted_round) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (!movement_) { return false; }
+    // DeepSeek rounds carry no per-card timing; the criticality gate is off (no P <-> H).
+    if (counted_round) {
+        movement_->note_round(runtime::expert_offload::RoundSides{.valid = false});
+    }
+    if (movement_held_) { return false; }
+    const bool pending = movement_->service(device_.stream);
+    if (movement_->stats().epochs == movement_epochs_logged_) { return pending; }
+    // One line per completed epoch: its lookups by where each record sat at its end, and the
+    // exchanges completed during it.
+    const runtime::expert_offload::ExpertMovementTelemetry telemetry = movement_->take_telemetry();
+    for (const runtime::expert_offload::ExpertMovementEpoch& epoch : telemetry.recent_epochs) {
+        using runtime::expert_offload::ExpertServedFrom;
+        const auto lookups = [&epoch](ExpertServedFrom from) {
+            return static_cast<unsigned long long>(epoch.lookups[static_cast<std::size_t>(from)]);
+        };
+        std::fprintf(stderr,
+                     "expert-movement epoch=%lld rounds=%llu lookups P=%llu H=%llu RAM=%llu "
+                     "exchanges P-RAM=%lld H-RAM=%lld\n",
+                     static_cast<long long>(++movement_epochs_logged_),
+                     static_cast<unsigned long long>(epoch.rounds),
+                     lookups(ExpertServedFrom::Primary), lookups(ExpertServedFrom::Helper),
+                     lookups(ExpertServedFrom::Mapped), static_cast<long long>(epoch.exchanges[0]),
+                     static_cast<long long>(epoch.exchanges[1]));
+    }
+    movement_epochs_logged_ = telemetry.epochs;
+    return pending;
+#else
+    static_cast<void>(counted_round);
+    return false;
+#endif
+}
+
+bool Program::poll_idle_expert_movement() {
+    require_no_pending_verify();
+    return service_expert_movement(false);
+}
+
+void Program::settle_expert_movement() {
+    require_no_pending_verify();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (movement_) {
+        // Copies complete on their own streams; each poll commits what finished and starts what
+        // the queues still hold.
+        while (movement_->service(device_.stream)) { std::this_thread::yield(); }
+        return;
+    }
+#endif
+    throw std::logic_error("DeepSeek program: movement needs adaptive residency");
+}
+
+std::int32_t Program::verify_expert_residency() {
+    require_no_pending_verify();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    namespace eo = runtime::expert_offload;
+    if (movement_ && movement_->idle()) {
+        experts_->verify_tables(device_.stream);
+        const eo::ExpertDirectory& directory = *experts_->directory();
+        if (helpers_) {
+            const std::vector<std::uint64_t> bank = helpers_->hot().bank_table();
+            for (std::int32_t code = 0; code < directory.records(); ++code) {
+                const eo::ExpertSlotId id = directory.slot_of(code);
+                const std::uint64_t want =
+                    id.location == eo::ExpertLocation::Helper ? directory.slot(id).address : 0;
+                if (bank.at(static_cast<std::size_t>(code)) != want) {
+                    throw eo::ExpertMoveError("expert residency: record " + std::to_string(code) +
+                                              " has a bank entry other than the directory's");
+                }
+            }
+        }
+        std::size_t largest = 0;
+        for (std::size_t c = 0; c < directory.classes(); ++c) {
+            largest =
+                std::max(largest, directory.class_bytes(static_cast<eo::ExpertRecordClass>(c)));
+        }
+        PinnedHostBuffer buffer(largest);
+        std::optional<HipHostRegistration> registration;
+        if (helpers_) {
+            // The registration takes the current device, which a drained round leaves unspecified.
+            helpers_->hot().bind_device();
+            registration.emplace(buffer.data(), buffer.size());
+        }
+        for (std::int32_t code = 0; code < directory.records(); ++code) {
+            const eo::ExpertSlotId id  = directory.slot_of(code);
+            const eo::ExpertSlot& slot = directory.slot(id);
+            const std::size_t bytes    = directory.record_bytes(code);
+            std::span<const std::byte> data(static_cast<const std::byte*>(buffer.data()), bytes);
+            switch (id.location) {
+            case eo::ExpertLocation::Ram:
+                data = {slot.host, bytes};
+                break;
+            case eo::ExpertLocation::Primary:
+                // NOLINTNEXTLINE(performance-no-int-to-ptr): directory slots hold device addresses.
+                CUDA_CHECK(cudaMemcpy(buffer.data(), reinterpret_cast<const void*>(slot.address),
+                                      bytes, cudaMemcpyDeviceToHost));
+                break;
+            case eo::ExpertLocation::Helper: {
+                eo::ExpertHelper& hot = helpers_->hot();
+                const auto copy       = hot.begin_bank_copy(eo::ExpertHelper::BankCopy::ToHost,
+                                                            slot.address, buffer.data(), bytes);
+                while (!hot.bank_copy_done(copy)) { std::this_thread::yield(); }
+                // The helper's kernels read the bank through its caches, which the DMA readback
+                // bypasses: a reused slot's previous occupant must not be visible to a kernel.
+                if (hot.bank_record_checksum(code, bytes) != movement_->checksum(code)) {
+                    throw eo::ExpertMoveError("expert residency: record " + std::to_string(code) +
+                                              " reads stale or wrong bytes in a helper kernel");
+                }
+                break;
+            }
+            }
+            if (eo::expert_record_checksum(data) != movement_->checksum(code)) {
+                throw eo::ExpertMoveError("expert residency: record " + std::to_string(code) +
+                                          " has wrong bytes at its location");
+            }
+        }
+        return directory.records();
+    }
+#endif
+    throw std::logic_error("DeepSeek program: residency verification needs idle adaptive "
+                           "residency");
 }
 
 std::optional<ExpertHelperMemorySummary> Program::helper_memory() const noexcept {
