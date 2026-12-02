@@ -77,7 +77,7 @@ constexpr std::string_view kUsage =
   --prompt N   shortest prompt (default 1100)
   --steps S    decode steps per stream (default 32)
   --speed-rounds R  p-less decode rounds per speed cell (default 64; 0 skips timing)
-  --expert-helper-pci ADDRESS  run the routed experts split with this R9700 expert helper
+  --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
@@ -415,6 +415,7 @@ namespace eo = ninfer::runtime::expert_offload;
 
 // Teacher-forced decode of `stream` (one decode forward per input, AppendRoute::Decode) with
 // movement held: the logits after every input and how often each record was routed.
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 struct Forced {
     std::vector<Logits> logits;
     std::vector<std::int64_t> routed;
@@ -540,8 +541,12 @@ int exchange_test(ds::Program& program, const std::vector<Stream>& streams,
     }
     return ok ? 0 : 2;
 }
+#endif
 
 int run(const Options& o) {
+#ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (o.adaptive) { throw std::invalid_argument("P5 adaptive residency requires a HIP build"); }
+#endif
     static_cast<void>(
         ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
     const std::vector<Stream> streams = read_streams(o);
@@ -549,13 +554,13 @@ int run(const Options& o) {
     const ninfer::artifact::Reader reader(o.weights);
     const ds::LoadedModel model(reader, device);
     constexpr std::int32_t kMaxContext = 4096;
-    ds::ProgramOptions options{.engram_tier        = o.tier,
-                               .lanes              = kLanes,
-                               .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
-                               .max_context        = kMaxContext,
-                               .max_verify_width   = 8,
-                               .expert_helper_pci =
-                                   o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()};
+    ds::ProgramOptions options{.engram_tier         = o.tier,
+                               .lanes               = kLanes,
+                               .kv_capacity_tokens  = std::int64_t{kLanes} * kMaxContext,
+                               .max_context         = kMaxContext,
+                               .max_verify_width    = 8,
+                               .expert_helper_pcis  = o.helper_pcis,
+                               .expert_helper_roles = std::nullopt};
     if (o.adaptive) {
         options.expert_residency = eo::ExpertResidencyMode::Adaptive;
         if (o.half_life) {
@@ -575,6 +580,7 @@ int run(const Options& o) {
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
                                         {"helper_bytes", memory.expert_helper_bytes},
                                         {"host_bytes", memory.expert_host_bytes}};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.exchange_test) {
         const int status = exchange_test(program, streams, summary);
         summary["ok"]    = status == 0;
@@ -582,6 +588,7 @@ int run(const Options& o) {
         std::cout << summary.dump(1) << '\n';
         return status;
     }
+#endif
     Check check;
     bool ok = true;
 

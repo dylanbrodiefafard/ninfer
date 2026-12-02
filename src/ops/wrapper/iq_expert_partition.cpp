@@ -95,7 +95,7 @@ void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
 
 void iq_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weights,
                               const Tensor& local_experts, Tensor& helper_ids,
-                              Tensor& helper_weights, cudaStream_t stream) {
+                              Tensor& helper_weights, cudaStream_t stream, Tensor* column_map) {
     constexpr const char* kOp = "iq_expert_prefill_routes";
     const std::int32_t tokens = expert_ids.ne[1];
     require(tokens >= 1 && tokens <= kIqExpertsMaxTokens, kOp, "T must be in [1,4096]");
@@ -110,16 +110,24 @@ void iq_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weig
     require(is_tensor(helper_weights, DType::FP32, kIqExpertRoutesPerToken, tokens), kOp,
             "helper_weights must be aligned contiguous FP32 [6,T]");
     require(!overlaps(helper_ids, helper_weights), kOp, "the outputs must be disjoint");
-    for (const Tensor* input : {&expert_ids, &route_weights, &local_experts}) {
-        require(!overlaps(helper_ids, *input) && !overlaps(helper_weights, *input), kOp,
-                "the outputs must be disjoint from every input");
+    if (column_map != nullptr) {
+        require(is_tensor(*column_map, DType::I32, tokens, 1), kOp,
+                "column_map must be aligned contiguous I32 [T]");
+        require(!overlaps(*column_map, helper_ids) && !overlaps(*column_map, helper_weights), kOp,
+                "the outputs must be disjoint");
     }
-    detail::iq_expert_prefill_routes_launch(static_cast<const std::int32_t*>(expert_ids.data),
-                                            static_cast<const float*>(route_weights.data),
-                                            static_cast<const std::uint32_t*>(local_experts.data),
-                                            static_cast<std::int32_t*>(helper_ids.data),
-                                            static_cast<float*>(helper_weights.data), tokens,
-                                            stream);
+    for (const Tensor* input : {&expert_ids, &route_weights, &local_experts}) {
+        require(!overlaps(helper_ids, *input) && !overlaps(helper_weights, *input) &&
+                    (column_map == nullptr || !overlaps(*column_map, *input)),
+                kOp, "the outputs must be disjoint from every input");
+    }
+    detail::iq_expert_prefill_routes_launch(
+        static_cast<const std::int32_t*>(expert_ids.data),
+        static_cast<const float*>(route_weights.data),
+        static_cast<const std::uint32_t*>(local_experts.data),
+        static_cast<std::int32_t*>(helper_ids.data), static_cast<float*>(helper_weights.data),
+        column_map == nullptr ? nullptr : static_cast<std::int32_t*>(column_map->data), tokens,
+        stream);
 }
 
 void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tensor& scales,

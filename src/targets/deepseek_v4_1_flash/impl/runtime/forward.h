@@ -27,7 +27,7 @@
 #include <memory>
 
 namespace ninfer::runtime::expert_offload {
-class ExpertHelper;
+class ExpertHelperSet;
 }
 
 namespace ninfer::targets::deepseek_v4_1_flash {
@@ -95,6 +95,7 @@ struct ForwardBuffers {
     // Route ids of every layer: layer L's I32 [6, T] (each column's six ids contiguous) at
     // element L * Forward::route_stride().
     Tensor route_ids;
+    std::array<Tensor, kMaxExpertHelpers> prefill_maps;
     // FeatureCapture::Dspark: FP32 [15360, 132], column j the features of forward column
     // Forward::feature_first(T) + j (rows 5120 (L - 37) .. of layer L's input mean); they persist
     // until the next layers() call.
@@ -160,28 +161,21 @@ struct SampledLayout {
  * columns (1..kMaxForwardTokens) and a head and sampler of up to `head_columns` columns per call
  * (1..max_tokens).
  *
- * With `helper` (the expert helper that holds the placement's helper records; borrowed, it must
- * outlive the object) every layer splits its routed experts (plan Section 4.5): the 5090 computes
- * the routes of its local experts (ExpertPlacement::local_experts) while the helper computes the
- * rest, and the helper's BF16 partial is added to the 5090's FP32 sum (ops::iq_expert_join).
- * Append forwards (decode and verify) exchange through the helper's decode mailbox: the partition
- * packs the columns with a helper route, and the round's columns must fit the helper's round
- * capacity. Stage forwards (prefill) send every column through its prefill DMA ring, one request
- * per layer (request index = layer), at most the helper's prefill tokens. The caller brackets
- * each forward in the helper's round (ExpertHelperSet::begin_round or begin_prefill_round, then
- * seal and finish_round); a Stage forward with a helper makes host calls per layer and is not
- * graph-capturable.
+ * `helpers`, if supplied, must outlive the object and own the placement's remote records. Append
+ * rounds pack each bank's routes in its own decode mailbox, including a SKIP for a bank with no
+ * route. Stage rounds send full-width DMA to participating banks; each bank indexes its prefill
+ * requests independently. The local routed and shared sums stay in FP32; present BF16 partials
+ * are added hot then cold. The caller starts, launches and settles the ExpertHelperSet around
+ * the forward. A Stage forward with helpers submits host work and cannot be graph-captured.
  *
- * With `route_counts` (device I64 [192, 40], borrowed; adaptive residency's lifetime lookup
- * table) every Append forward adds its executed routed-set lookups (ops::iq_expert_route_counts),
- * including verification columns later masked out or rejected:
- * decode and verification count, prefill does not.
+ * With `route_counts` (borrowed device I64 [192, 40]), Append counts distinct executed records
+ * including those in later masked or rejected verification columns. Stage does not count.
  */
 class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
             std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-            runtime::expert_offload::ExpertHelper* helper = nullptr, Tensor route_counts = {});
+            runtime::expert_offload::ExpertHelperSet* helpers = nullptr, Tensor route_counts = {});
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -202,7 +196,8 @@ public:
     // The second form sizes the attention Ops' workspace for `state`'s capacity.
     [[nodiscard]] static std::size_t workspace_bytes(State& state, std::int32_t max_tokens,
                                                      std::int32_t head_columns,
-                                                     FeatureCapture capture);
+                                                     FeatureCapture capture,
+                                                     bool helper_pair = false);
 
     // The first forward column whose features a capturing layers() call of `tokens` keeps.
     [[nodiscard]] static constexpr std::int32_t feature_first(std::int32_t tokens) noexcept {
@@ -234,7 +229,7 @@ public:
     // Installs optional caller-owned device stamps before any decode/verify capture. The
     // allocation must outlive this Forward and its graphs; prefill uses a different mailbox.
     void set_round_stamps(ExpertCudaRoundTimes* stamps) noexcept {
-        helper_view_.rounds[0].mailbox.cuda_times = stamps;
+        helpers_[0].view.rounds[0].mailbox.cuda_times = stamps;
     }
 #endif
 
@@ -266,22 +261,25 @@ public:
 
 private:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    // The helper's half of layer `layer`'s routed experts, before the 5090's local share: an
-    // Append forward partitions and publishes the helper columns, a Stage forward sends every
-    // column. helper_join, after the local share, adds the helper's partial into `routed`.
-    void helper_send(std::int32_t layer, std::int32_t t, WindowWrite window, const Tensor& ids,
-                     const Tensor& weights, const ops::I8G32Activation& x, cudaStream_t stream);
-    void helper_join(std::int32_t layer, std::int32_t t, WindowWrite window, Tensor& routed,
+    void helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
+                     const Tensor& ids, const Tensor& weights, const ops::I8G32Activation& x,
                      cudaStream_t stream);
+    void helper_join(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
+                     Tensor& routed, cudaStream_t stream);
 #endif
 
     const ModelView& model_;
     const ExpertPlacement& experts_;
     State& state_;
-    runtime::expert_offload::ExpertHelper* helper_;
     Tensor route_counts_;
+    std::size_t helper_count_ = 0;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    runtime::expert_offload::ExpertHelperCudaView helper_view_{};
+    struct Helper {
+        runtime::expert_offload::ExpertHelper* device = nullptr;
+        runtime::expert_offload::ExpertHelperCudaView view{};
+    };
+
+    std::array<Helper, kMaxExpertHelpers> helpers_{};
 #endif
     std::int32_t max_tokens_;
     std::int32_t head_columns_;

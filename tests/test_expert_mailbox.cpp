@@ -1443,7 +1443,7 @@ void shared_host_alias(const HipDevice& device) {
 // its own BF16 rows through expert_mailbox_hip_store_partial. The CUDA acquire must land exactly
 // those rows and leave every row past the compact count untouched; the prefill request's planes
 // and response must arrive exactly.
-void iq_geometry() {
+void iq_geometry(ExpertImportRoute import_route = ExpertImportRoute::Split48) {
     constexpr const ExpertMailboxGeometry& g = kIqGeometry;
     constexpr std::uint32_t kIqLayers        = g.layers;
     constexpr std::size_t kScaleBytes        = g.scale_bytes;
@@ -1452,7 +1452,7 @@ void iq_geometry() {
     CudaStream cuda;
     HipStream hip, response;
     constexpr std::uint32_t kPrefill = 64;
-    ExpertMailbox box(g, kTokens, 0, kPrefill);
+    ExpertMailbox box(g, kTokens, 0, kPrefill, import_route);
     qualify_expert_mailbox(box, cuda.value, hip);
     const std::size_t rows = std::size_t{kIqLayers} * kTokens;
     // Plane p of row r (layer-major rows of kTokens) holds words pattern(p, r, i).
@@ -1608,9 +1608,139 @@ void iq_geometry() {
     std::printf("mailbox iq prefill tokens=%u planes=ok bytes=%zu\n", kN, box.bytes());
 }
 
+// Exercise the IQ Mapped import's zero-count handoff with more than one copy CTA on both sides
+// of the Split48 threshold. A failed import must leave every payload plane untouched.
+void iq_mapped_failures() {
+    enum class Trigger { Deadline, Cancel, HostAbort, FailedWord, StalledHelper };
+    using enum Trigger;
+    using enum ExpertWireSide;
+    using Error = ExpertWireError;
+
+    struct Case {
+        Trigger trigger;
+        const char* name;
+        ExpertWireError error;
+        ExpertWireSide side;
+    };
+
+    constexpr std::array cases = {Case{Deadline, "deadline", Error::Deadline, Hip},
+                                  Case{Cancel, "cancel", Error::Cancelled, Hip},
+                                  Case{HostAbort, "host-abort", Error::Runtime, Host},
+                                  Case{FailedWord, "Failed-word", Error::Cancelled, Hip},
+                                  Case{StalledHelper, "stalled-helper", Error::Deadline, Cuda}};
+    constexpr auto ring        = ExpertDecodeRing::Primary;
+    constexpr std::uint32_t n  = 9;
+    for (const auto t : {20U, kTokens}) {
+        CudaStream cuda;
+        HipStream hip;
+        const auto plane_bytes = std::size_t{t} * expert_route_plane_bytes(kIqGeometry);
+        std::array imported{HipBuffer(std::size_t{t} * kExpertActivationBytes),
+                            HipBuffer(std::size_t{t} * kIqGeometry.scale_bytes),
+                            HipBuffer(plane_bytes), HipBuffer(plane_bytes)};
+        HipBuffer count(sizeof(std::uint32_t)), publication(sizeof(std::uint64_t));
+        CudaBuffer received_count(sizeof(n)), out(std::size_t{t} * kIqGeometry.result_bytes);
+        cuda_check(cudaMemcpy(received_count.data, &n, sizeof(n), cudaMemcpyHostToDevice));
+        const auto out_bytes = std::size_t{t} * kIqGeometry.result_bytes;
+        for (const auto& test : cases) {
+            ExpertMailbox box(kIqGeometry, t, 0, 0, ExpertImportRoute::Mapped);
+            const auto& slot = box.host_view(ring).slots[0];
+            const std::array sources{slot.activations, expert_slot_scales(slot.activations, t),
+                                     slot.ids, slot.weights};
+            for (std::size_t i = 0; i < imported.size(); ++i) {
+                std::fill_n(static_cast<std::byte*>(sources[i]), imported[i].size(),
+                            std::byte{0x5a});
+                hip_zero(imported[i].data(), imported[i].size(), hip);
+            }
+            hip_copy_to_device(count.data(), &n, sizeof(n), hip);
+            hip.synchronize();
+            cuda_check(cudaMemsetAsync(out.data, 0xcd, out_bytes, cuda.value));
+            const auto start    = std::chrono::steady_clock::now();
+            const auto sequence = box.begin(t, 0, cuda.value, hip);
+            const auto failed   = expert_decode_word(sequence, 0, ExpertDecodeStatus::Failed, 0, 0);
+            const auto acquire  = [&] {
+                expert_mailbox_cuda_acquire(box.cuda_view(ring), 0,
+                                            static_cast<std::uint32_t*>(received_count.data),
+                                            out.data, cuda.value);
+            };
+            if (test.trigger == StalledHelper) {
+                // Hold the helper submission until CUDA's acquire has run out of time. A valid
+                // request is waiting when HIP starts; the CUDA deadline must prevent its import.
+                std::atomic_ref(slot.request->word)
+                    .store(expert_decode_word(sequence, 0, ExpertDecodeStatus::Work, t, n),
+                           std::memory_order_release);
+                acquire();
+                cuda_check(cudaStreamSynchronize(cuda.value));
+            }
+            const auto view = box.hip_view(ring);
+            expert_mailbox_hip_import(view, 0, imported[0].data(), imported[1].data(),
+                                      imported[2].data(), imported[3].data(),
+                                      static_cast<std::uint32_t*>(count.data()),
+                                      static_cast<std::uint64_t*>(publication.data()), t, hip);
+            expert_mailbox_hip_publish(
+                view, 0, static_cast<const std::uint64_t*>(publication.data()), t, hip);
+            if (test.trigger == Cancel || test.trigger == HostAbort || test.trigger == FailedWord) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                require(!hip.ready(), "Mapped import did not wait for the request");
+                if (test.trigger == Cancel) {
+                    box.cancel();
+                } else if (test.trigger == HostAbort) {
+                    box.abort(ExpertHostAbort::Runtime);
+                } else {
+                    // No peer error to short-circuit the Failed request word's classification.
+                    std::atomic_ref(slot.request->word).store(failed, std::memory_order_release);
+                }
+            }
+            if (test.trigger != StalledHelper) {
+                hip.synchronize(); // Do not introduce a competing CUDA deadline or cause.
+                acquire();
+            }
+            bool threw = false;
+            try {
+                box.finish();
+            } catch (const HipError&) { threw = true; }
+            const auto elapsed =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            const auto failure = box.failure();
+            require(threw && box.drained() && failure.code == test.error &&
+                        failure.side == test.side && failure.sequence == sequence,
+                    "Mapped import lost its failure cause or failed to drain");
+            const bool timed_out = test.error == Error::Deadline;
+            require(elapsed < (timed_out ? 8.0 : 2.0),
+                    "Mapped import did not drain within its bounded wait");
+            require(std::atomic_ref(slot.response->word).load(std::memory_order_acquire) == failed,
+                    "Mapped import did not publish the matching Failed response");
+            std::uint32_t got_count = n;
+            hip_copy_to_host(&got_count, count.data(), sizeof(got_count), hip);
+            hip.synchronize();
+            require(got_count == 0, "failed Mapped import left live helper work");
+            for (const auto& plane : imported) {
+                std::vector<std::byte> got(plane.size());
+                hip_copy_to_host(got.data(), plane.data(), got.size(), hip);
+                hip.synchronize();
+                require(std::ranges::all_of(got, [](std::byte b) { return b == std::byte{0}; }),
+                        "failed Mapped import wrote to a helper payload plane");
+            }
+            std::vector<std::byte> got(out_bytes);
+            cuda_check(cudaMemcpy(got.data(), out.data, got.size(), cudaMemcpyDeviceToHost));
+            require(std::ranges::all_of(got, [](std::byte b) { return b == std::byte{0xcd}; }),
+                    "failed Mapped acquire overwrote the result");
+            if (test.trigger == Cancel) { box.cancel_and_drain(); }
+            bool refused = false;
+            try {
+                static_cast<void>(box.begin(t, 0, cuda.value, hip));
+                box.cancel_and_drain();
+            } catch (const HipError&) { refused = true; }
+            require(refused == (test.trigger != Cancel), "Mapped mailbox reuse contract");
+            std::printf("mailbox IQ Mapped %s T=%u seconds=%.3f status=ok\n", test.name, t,
+                        elapsed);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     try {
-        HipDevice device("0000:13:00.0");
+        const char* pci = std::getenv("NINFER_EXPERT_MAILBOX_HELPER_PCI");
+        HipDevice device(pci != nullptr && *pci != '\0' ? pci : "0000:13:00.0");
         const auto info = device.info();
         std::printf("HIP %s %s %s runtime=%d\n", info.pci.c_str(), info.name.c_str(),
                     info.architecture.c_str(), info.runtime_version);
@@ -1650,6 +1780,10 @@ int main(int argc, char** argv) {
             host_abort();
         } else if (argc == 2 && std::string_view(argv[1]) == "iq-geometry") {
             iq_geometry();
+        } else if (argc == 2 && std::string_view(argv[1]) == "iq-mapped") {
+            iq_geometry(ExpertImportRoute::Mapped);
+        } else if (argc == 2 && std::string_view(argv[1]) == "iq-mapped-failures") {
+            iq_mapped_failures();
         } else if (argc == 2 && !skip_hip_deadline) {
             failure_case(argv[1]);
         } else if (argc == 3) {

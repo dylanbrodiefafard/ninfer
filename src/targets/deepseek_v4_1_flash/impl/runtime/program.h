@@ -22,6 +22,7 @@
 #include "ninfer/types.h"
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_movement_policy.h"
+#include "targets/expert_helper_roles.h"
 
 #include <array>
 #include <cstddef>
@@ -92,14 +93,11 @@ struct ProgramOptions {
     bool dspark = false;
     // Device memory left free after the expert slots are allocated.
     std::uint64_t device_reserve_bytes = std::uint64_t{1} << 30;
-    // The normalized PCI address of the one gfx1201 expert helper (empty: none). It requires a
-    // build with NINFER_ENABLE_HIP_EXPERT_HELPER and a max_verify_width of at most 8 (the helper's
-    // widest round width); the helper's round capacity is lanes x the widest round's columns
-    // (max_verify_width, or a DSpark round's 6 with dspark).
-    std::string expert_helper_pci;
-    // Static keeps the startup placement; Adaptive (a build with NINFER_ENABLE_HIP_EXPERT_HELPER,
-    // with or without a helper) moves records between the 5090 slots, the helper's bank and the
-    // pinned host pool at settled boundaries under expert_movement's policy.
+    // Normalized addresses in input order. A helper requires HIP and a verify width up to 8.
+    // The role policy applies only to a pair.
+    std::vector<std::string> expert_helper_pcis;
+    std::optional<ExpertHelperRoles> expert_helper_roles;
+    // Legacy adaptive residency is only available on the interim layouts.
     runtime::expert_offload::ExpertResidencyMode expert_residency =
         runtime::expert_offload::ExpertResidencyMode::Static;
     runtime::expert_offload::ExpertMovementParams expert_movement = expert_movement_defaults();
@@ -207,10 +205,9 @@ struct PrefillStep {
  * Owns the request state of `lanes` lanes, the forward workspace and graphs, the Engram feeder and
  * the expert placement, all on `device` (its stream runs every forward). Construction validates
  * the options (std::invalid_argument), opens the Engram tier (std::runtime_error on a mismatch),
- * allocates the state and workspace, places the experts (the device slots take the device memory
- * still free less device_reserve_bytes, every other record goes to the pinned host tail; with an
- * expert helper, plan_helper_expert_placement splits the records over the 5090 slots, the
- * helper's bank budget and the tail) and, in Graph execution, captures the decode graphs. The model
+ * allocates the state and workspace, places the experts, and, in Graph execution, captures the
+ * decode graphs. Zero- and one-helper placements spill to the pinned host tail; the static pair
+ * planner requires every expert to fit in one of the three VRAM banks. The model
  * must outlive the Program. Calls come from one thread; every call returns with its device work
  * complete, except adaptive residency's record copies, which run on their own stream across calls.
  *
@@ -257,7 +254,7 @@ public:
         std::uint64_t expert_host_bytes   = 0;
         std::uint64_t expert_helper_bytes = 0;
         std::int64_t engram_resident_rows = 0;
-        // The helper's memory (ExpertHelper::memory), with a helper.
+        // The helper memory, summed across the static banks when running a pair.
         std::optional<ExpertHelperMemorySummary> expert_helper;
     };
 
@@ -463,8 +460,8 @@ private:
     void run(Graph& graph, const std::function<void()>& enqueue);
     // Runs `forward`, the enqueue of one decode or verification forward of rows x width columns,
     // inside the helper's round (begin_round, then finish_round, which joins the stream); without
-    // a helper it only enqueues. run_prefill_round does the same for the 40-request prefill round
-    // of one sub-chunk's forward. On any failure the helper's round is cancelled and drained
+    // a helper it only enqueues. run_prefill_round does the same for the banks' independent
+    // requests of one sub-chunk. On failure the set's rounds are cancelled and drained
     // before the exception propagates, so no result of the round is used.
     void run_round(std::int32_t rows, std::int32_t width, const std::function<void()>& forward);
     void run_prefill_round(const std::function<void()>& forward);
@@ -490,6 +487,7 @@ private:
 
     const LoadedModel& model_;
     ProgramOptions options_;
+    const std::optional<ExpertHelperRoleAssignment> helper_roles_;
     DeviceContext& device_;
     std::unique_ptr<EngramFeeder> feeder_;
     std::unique_ptr<State> state_;

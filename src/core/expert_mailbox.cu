@@ -53,7 +53,7 @@ __device__ void copy_bytes(void* destination, const void* source, std::uint32_t 
 }
 
 // One CTA of kCopyThreads per slot, the request's single writer, for a packet of `tokens` columns
-// (the captured graph's). Mapped route (tokens < kExpertMailboxDmaTokens): the leader issues the
+// (the captured graph's). For a mapped packet the leader issues the
 // ingress loads at entry and uses them only at publication, so their mapped round trip overlaps
 // the copy of min(N, tokens) compact activation rows, their scale rows (geometries with a scale
 // plane) and both route planes; HIP reads the payload only after
@@ -70,7 +70,7 @@ __global__ void __launch_bounds__(kCopyThreads)
             const void* ids, const void* weights, const std::uint32_t* count, std::uint32_t tokens,
             std::uint64_t hold_ns) {
     __shared__ bool writable;
-    const bool guarded = tokens >= kExpertMailboxDmaTokens;
+    const bool guarded = expert_request_dma(view.import_route, tokens);
     expert_wire_cuda::Ingress round{};
     if (threadIdx.x == 0) {
         round    = expert_wire_cuda::ingress(view);

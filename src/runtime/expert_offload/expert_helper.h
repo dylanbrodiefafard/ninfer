@@ -157,6 +157,10 @@ public:
     // fails on the R9700) above the non-record reserve. nullopt when the free VRAM does not cover
     // the reserve, the foreign use and the registration.
     [[nodiscard]] std::optional<ExpertBankBudget> bank_budget(std::size_t registration_bytes) const;
+    // Static pair on distinct devices, before bank allocation: account for the registered
+    // upload pool and other observed VRAM use. Independent budgets must not be combined for
+    // SharedDeviceTest: both measurements would include the same free memory.
+    [[nodiscard]] std::optional<ExpertBankBudget> bank_budget_after_upload_registration() const;
     // Helper VRAM the registration of a RAM pool of `pool_bytes` (its records plus the slack) in
     // `chunks` registrations takes, from the probe construction ran with adaptive residency; 0
     // with static residency.

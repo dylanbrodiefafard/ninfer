@@ -1,10 +1,8 @@
 #pragma once
 
 // The static placement of the routed experts (plans/deepseek-v4.1-flash.md Sections 4.5, 7.3 and
-// 7.4): every record has exactly one copy, in an RTX 5090 slot, in the bank of the one R9700
-// expert helper, or in one pinned host tail that the 5090's expert Op reads through the device
-// mapping. Without a helper (bring-up) the most looked-up records per byte fill the 5090 slots;
-// with one, a solver over the speed model's rates balances the two GPUs' per-round expert time.
+// 7.4, and 8.2): every record has exactly one copy, in an RTX 5090 slot, in an R9700 bank,
+// or in a pinned host tail mapped onto the 5090. The static pair has no host tail.
 // The DSpark drafter's records, when the artifact carries them, all live in 5090 memory (Section
 // 3.2: drafting needs no host or helper reads) and stay outside residency. With adaptive residency
 // (Section 4.5, --expert-residency adaptive) the placement is also the IQ family's durable
@@ -16,6 +14,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/expert_helper_pci.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_residency_tables.h"
@@ -31,11 +30,13 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <variant>
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
 class ExpertHelperSet;
-}
+enum class ExpertHelperRole : std::uint8_t;
+} // namespace ninfer::runtime::expert_offload
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -61,15 +62,16 @@ inline constexpr std::array<ops::IqExpertCodecPair, 8> kExpertClassPairs{{
 inline constexpr std::int32_t kExpertRamSlackSlots = 4;
 
 // Where one record lives.
-enum class ExpertTier : std::uint8_t { Device, Helper, Host };
+enum class ExpertTier : std::uint8_t { Device, Helper, Host, ColdHelper };
 
 // The records of every tier: the plan alone, so it can be computed and checked on the host.
 struct ExpertPlacementPlan {
     // tiers[layer * 192 + expert]
     std::vector<ExpertTier> tiers;
-    std::uint64_t device_bytes = 0;
-    std::uint64_t helper_bytes = 0;
-    std::uint64_t host_bytes   = 0;
+    std::uint64_t device_bytes      = 0;
+    std::uint64_t helper_bytes      = 0;
+    std::uint64_t host_bytes        = 0;
+    std::uint64_t cold_helper_bytes = 0;
     std::array<std::int32_t, kLayers> device_records{};
     std::array<std::int32_t, kLayers> helper_records{};
 };
@@ -186,11 +188,48 @@ struct PairExpertPlacementModel {
                                                       const std::array<std::uint64_t, 3>& budgets,
                                                       const PairExpertPlacementModel& model = {});
 
+// The primary budget and the pair's link model are known before registration. A pair samples
+// its bank budgets only after the upload pool has been registered on both devices.
+struct ExpertHelperStartup {
+    std::uint64_t primary_budget_bytes;
+    PairExpertPlacementModel pair_model;
+};
+
+[[nodiscard]] ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair);
+
+// The exact host-side inputs to startup's address tables, route masks and upload dispatch.
+// The primary and each bank pack their own records in layer-major order. Remote records leave
+// zero entries in the primary address table. Helper masks exclude all other tiers, including
+// the peer bank; prefill request indices are dense per bank and absent on unowned layers.
+struct ExpertOwnership {
+    static constexpr std::size_t kMaskStrideWords = 8;
+    using Masks = std::array<std::uint32_t, kLayers * kMaskStrideWords>;
+    static constexpr std::int32_t kNoRequest = -1;
+
+    struct Bank {
+        std::vector<bool> members;
+        Masks excluded{};
+        std::array<std::int32_t, kLayers> requests{};
+        std::uint32_t request_count = 0;
+    };
+
+    std::vector<std::uint64_t> offsets;
+    Masks local{};
+    std::array<Bank, kMaxExpertHelpers> banks;
+};
+
+[[nodiscard]] ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan,
+                                               std::size_t helper_count);
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // The expert-offload runtime's view of the routed experts: the IQ family with every layer's codec
 // pair, and `counts` as the placement counts (borrowed).
 [[nodiscard]] runtime::expert_offload::ExpertOffloadModel
 expert_offload_model(std::span<const std::uint64_t> counts);
+
+// IQ bank budget after the contiguous-allocation margin; throws if the helper reserve does not fit.
+[[nodiscard]] std::uint64_t
+usable_bank_bytes(const std::optional<runtime::expert_offload::ExpertBankBudget>& bank);
 #endif
 
 /**
@@ -217,9 +256,10 @@ expert_offload_model(std::span<const std::uint64_t> counts);
  */
 class ExpertPlacement final : public runtime::expert_offload::ExpertResidencyTables {
 public:
-    // `counts` are the placement counts the helper's model view carries (expert_offload_model).
-    // `registration_reserve_bytes` is the helper VRAM budget set aside for the adaptive RAM pool.
-    ExpertPlacement(const ExpertRecordFiles& files, const ExpertPlacementPlan& plan,
+    // An ExpertHelperStartup requests planning from the supplied set's usable budgets.
+    // `counts` are the placement counts the helper model view carries (expert_offload_model).
+    ExpertPlacement(const ExpertRecordFiles& files,
+                    std::variant<ExpertPlacementPlan, ExpertHelperStartup> placement,
                     DeviceContext& device, runtime::expert_offload::ExpertResidencyMode residency,
                     runtime::expert_offload::ExpertHelperSet* helpers = nullptr,
                     std::span<const std::uint64_t> counts             = {},
@@ -236,6 +276,24 @@ public:
     // The layer's local experts, I32 [6] U32 bit patterns (ops::kIqExpertMaskWords): the records
     // in a 5090 slot or the host tail.
     [[nodiscard]] Tensor local_experts(std::int32_t layer) const;
+
+    // IQ partition selection excludes these experts from this helper. Pair-only, role order.
+    [[nodiscard]] Tensor helper_excluded(std::size_t bank, std::int32_t layer) const;
+
+    struct PrefillTicket {
+        runtime::expert_offload::ExpertHelperRole role;
+        std::uint32_t request;
+        std::uint32_t layer;
+    };
+
+    // A request number is local to its helper role and this sub-chunk. An unowned layer has
+    // no ticket. Throws for a role or layer outside this placement.
+    [[nodiscard]] std::optional<PrefillTicket>
+    prefill_ticket(runtime::expert_offload::ExpertHelperRole role, std::int32_t layer) const;
+
+    [[nodiscard]] std::span<const std::uint32_t> prefill_request_counts() const noexcept {
+        return std::span(prefill_counts_).first(helper_count_);
+    }
 
     [[nodiscard]] const ExpertPlacementPlan& plan() const noexcept { return plan_; }
 
@@ -301,9 +359,13 @@ private:
     std::unique_ptr<PinnedHostBuffer> commit_staging_;
     bool retain_host_ = false;
     // I64 [40 * 192 + 3 * 64]: record addresses, layer-major, then the DSpark stages'; U32
-    // [40, 8]: local-expert bitsets, six words per layer at a 32-byte stride.
+    // [40, 8]: bitsets, six words per layer at a 32-byte stride.
     DeviceBuffer addresses_;
     DeviceBuffer local_experts_;
+    std::array<DeviceBuffer, kMaxExpertHelpers> helper_excluded_;
+    std::array<std::array<std::int32_t, kLayers>, kMaxExpertHelpers> prefill_requests_{};
+    std::array<std::uint32_t, kMaxExpertHelpers> prefill_counts_{};
+    std::size_t helper_count_ = 0;
     std::array<ops::IqExpertTable, kLayers> tables_{};
     std::optional<std::array<ops::IqExpertTable, kDsparkStages>> dspark_tables_;
 };

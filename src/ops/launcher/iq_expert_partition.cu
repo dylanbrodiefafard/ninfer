@@ -52,6 +52,30 @@ struct I8G32RowPayload {
     }
 };
 
+// Grid ceil(T/256), block 256: one thread owns all six routes of its token, so it can mark the
+// token's contribution without atomics, shared memory or synchronization. T <= 4096.
+__global__ void __launch_bounds__(kMoePrefillRoutesThreads)
+    prefill_routes_with_map(const std::int32_t* __restrict__ ids, const float* __restrict__ weights,
+                            const std::uint32_t* __restrict__ excluded,
+                            std::int32_t* __restrict__ helper_ids,
+                            float* __restrict__ helper_weights,
+                            std::int32_t* __restrict__ column_map, int tokens) {
+    const int token =
+        static_cast<int>(blockIdx.x) * kMoePrefillRoutesThreads + static_cast<int>(threadIdx.x);
+    if (token >= tokens) { return; }
+    bool present = false;
+#pragma unroll
+    for (int slot = 0; slot < kIqExpertRoutesPerToken; ++slot) {
+        const int i       = token * kIqExpertRoutesPerToken + slot;
+        const int expert  = moe_clamped_expert<kIqExpertsPerLayer>(ids[i]);
+        const bool owned  = !moe_bit_set(excluded, expert);
+        helper_ids[i]     = owned ? expert : kIqPartitionInactiveExpert;
+        helper_weights[i] = owned ? weights[i] : 0.0F;
+        present |= owned;
+    }
+    column_map[token] = present ? token : -1;
+}
+
 // iq_expert_prefill_activation: one thread per 16-byte unit. Units [0, T * 320) are the code
 // halves (unit u: token u / 320, group (u / 2) % 160, half u % 2), then units of four scales
 // (token v / 40, groups 4 (v % 40) .. 4 (v % 40) + 3). Every index stays below 2^31: T <= 4096.
@@ -148,8 +172,17 @@ void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_
 
 void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,
-                                     float* helper_weights, std::int32_t tokens,
-                                     cudaStream_t stream) {
+                                     float* helper_weights, std::int32_t* column_map,
+                                     std::int32_t tokens, cudaStream_t stream) {
+    if (column_map != nullptr) {
+        prefill_routes_with_map<<<(tokens + kMoePrefillRoutesThreads - 1) /
+                                      kMoePrefillRoutesThreads,
+                                  kMoePrefillRoutesThreads, 0, stream>>>(
+            expert_ids, route_weights, local_experts, helper_ids, helper_weights, column_map,
+            tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const int entries = tokens * kIqExpertRoutesPerToken;
     moe_prefill_routes_kernel<kIqExpertsPerLayer>
         <<<(entries + kMoePrefillRoutesThreads - 1) / kMoePrefillRoutesThreads,

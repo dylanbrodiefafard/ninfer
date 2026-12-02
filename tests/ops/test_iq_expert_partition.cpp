@@ -189,7 +189,7 @@ int check_partition(int tokens, int capacity, int local_mode, bool wild, std::mt
     return failures;
 }
 
-int check_prefill_routes(int tokens, bool wild, std::mt19937_64& rng) {
+int check_prefill_routes(int tokens, bool wild, bool mapped, std::mt19937_64& rng) {
     const Inputs in = make_inputs(tokens, 2, wild, rng);
     DeviceArena arena(16ULL << 20);
     Tensor ids        = arena.alloc(DType::I32, {kRoutes, tokens});
@@ -200,20 +200,27 @@ int check_prefill_routes(int tokens, bool wild, std::mt19937_64& rng) {
     upload(ids, in.ids);
     upload(weights, in.weights);
     upload(local, in.local);
-    ops::iq_expert_prefill_routes(ids, weights, local, helper_ids, helper_wts, nullptr);
+    Tensor map = arena.alloc(DType::I32, {tokens});
+    ops::iq_expert_prefill_routes(ids, weights, local, helper_ids, helper_wts, nullptr,
+                                  mapped ? &map : nullptr);
     test::cuda_synchronize();
+    std::vector<std::int32_t> want_map(static_cast<std::size_t>(tokens), -1);
     std::vector<std::int32_t> want_ids(in.ids.size());
     std::vector<float> want_wts(in.ids.size());
     for (std::size_t i = 0; i < in.ids.size(); ++i) {
         const bool helper = !local_bit(in.local, in.ids[i]);
         want_ids[i] =
             helper ? std::clamp(in.ids[i], 0, kExperts - 1) : ops::kIqPartitionInactiveExpert;
-        want_wts[i] = helper ? in.weights[i] : 0.0F;
+        want_wts[i]      = helper ? in.weights[i] : 0.0F;
+        const auto token = i / kRoutes;
+        if (helper) { want_map[token] = static_cast<std::int32_t>(token); }
     }
     const std::vector<float> got_wts = download<float>(helper_wts, want_wts.size());
     const bool ok = download<std::int32_t>(helper_ids, want_ids.size()) == want_ids &&
-                    std::memcmp(got_wts.data(), want_wts.data(), want_wts.size() * 4) == 0;
-    std::printf("  %s prefill routes T=%d%s\n", ok ? "PASS" : "FAIL", tokens, wild ? " wild" : "");
+                    std::memcmp(got_wts.data(), want_wts.data(), want_wts.size() * 4) == 0 &&
+                    (!mapped || download<std::int32_t>(map, want_map.size()) == want_map);
+    std::printf("  %s prefill routes T=%d%s%s\n", ok ? "PASS" : "FAIL", tokens, wild ? " wild" : "",
+                mapped ? " with-map" : "");
     return ok ? 0 : 1;
 }
 
@@ -363,8 +370,9 @@ int main() {
             failures += check_partition(tokens, tokens + 3, 2, true, rng);
         }
         for (const int tokens : {1, 300, 4096}) {
-            failures += check_prefill_routes(tokens, false, rng);
-            failures += check_prefill_routes(tokens, true, rng);
+            failures += check_prefill_routes(tokens, false, false, rng);
+            failures += check_prefill_routes(tokens, true, false, rng);
+            failures += check_prefill_routes(tokens, false, true, rng);
         }
         for (const int tokens : {1, 37, 4096}) {
             failures += check_prefill_activation(tokens, rng);

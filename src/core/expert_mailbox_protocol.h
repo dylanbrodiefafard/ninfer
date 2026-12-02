@@ -12,10 +12,11 @@ inline constexpr std::uint32_t kExpertWireVersion = 5;
 inline constexpr std::uint32_t kExpertMailboxMaxLayers = 48;
 // Packed columns of the widest round: twelve requests of eight chain columns.
 inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
-// Rounds of at least this many packed columns move all T request rows by DMA, whatever the compact
-// count (the measured faster route at 48); narrower rounds copy their populated prefix through
-// the mapped aliases.
+// Split48 uses fixed-width DMA from 48 columns on. Mapped copies only the populated prefix at
+// all widths and uses one mapped poller, to avoid full-width transfers on a constrained link.
 inline constexpr std::uint32_t kExpertMailboxDmaTokens = 48;
+enum class ExpertImportRoute : std::uint8_t { Split48, Mapped };
+
 // Activation bytes of one request column or A16 prefill token, for every geometry: BF16 [2560]
 // (Flash-Next) or int8 codes [5120] (DeepSeek-V4.1-Flash), whose FP32 scales then follow in their
 // own plane.
@@ -94,6 +95,11 @@ inline constexpr std::uint64_t kExpertSequenceLimit  = std::uint64_t{1}
 #else
 #    define NINFER_WIRE_HOST_DEVICE
 #endif
+[[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr bool
+expert_request_dma(ExpertImportRoute route, std::uint32_t tokens) noexcept {
+    return route == ExpertImportRoute::Split48 && tokens >= kExpertMailboxDmaTokens;
+}
+
 [[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t
 expert_prefill_ticket(std::uint64_t round, std::uint32_t request) noexcept {
     return (round << 20) | (static_cast<std::uint64_t>(request) + 1);
@@ -151,10 +157,10 @@ struct alignas(128) ExpertWireHeader {
 // the mailbox test's word-atomicity fuzz qualifies it. Never written as part of a vector access.
 struct alignas(128) ExpertDecodeHeader {
     std::uint64_t word;
-    // Raw DMA exclusion of the request-DMA route (packets of at least kExpertMailboxDmaTokens
-    // columns), not a packet flag. Request: CUDA's writer-active sequence (0 idle). Response:
-    // HIP's failed-source seal sequence (0 unsealed). Separate single writers use system
-    // sequentially-consistent stores/loads, not unsupported mapped-host atomic RMW.
+    // Raw DMA exclusion, not a packet flag: only Split48 at or above kExpertMailboxDmaTokens uses
+    // it; Mapped has no request DMA at any width. Request: CUDA's writer-active sequence (0 idle).
+    // Response: HIP's failed-source seal sequence (0 unsealed). Separate single writers use
+    // system sequentially-consistent stores/loads, not unsupported mapped-host atomic RMW.
     std::uint64_t copy_guard;
 };
 
@@ -317,8 +323,8 @@ struct ExpertMailboxSlot {
     void* ids;
     void* weights;
     void* partial;
-    // CPU aliases are only for host-enqueued request DMA (rounds of at least
-    // kExpertMailboxDmaTokens), never kernel dereference.
+    // CPU aliases serve host-enqueued request DMA for Split48 at or above kExpertMailboxDmaTokens,
+    // never Mapped or kernel dereference.
     void* host_activations = nullptr;
     void* host_ids         = nullptr;
     void* host_weights     = nullptr;
@@ -375,9 +381,12 @@ struct ExpertMailboxView : ExpertWireLines {
     // mailbox's own views); hip_times (HIP and host views) is the mailbox's mapped region.
     ExpertCudaRoundTimes* cuda_times;
     ExpertHipRoundTimes* hip_times;
+    // HIP-only VRAM words, one per layer of this ring on the Mapped import route.
+    std::uint64_t* import_flags;
     ExpertMailboxGeometry geometry;
     std::uint32_t capacity;
     ExpertDecodeRing ring;
+    ExpertImportRoute import_route;
 };
 
 static_assert(sizeof(ExpertMailboxView) <= 4096);

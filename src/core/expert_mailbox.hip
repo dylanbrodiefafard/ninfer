@@ -115,10 +115,10 @@ __device__ void copy_rows(void* destination, const void* source, std::uint32_t b
                                  static_cast<const CopyUnit*>(source), bytes / 16);
 }
 
-// Compact tokens whose activation rows one import CTA copies below kExpertMailboxDmaTokens, and
-// the CTA's threads: 4 x 5120 bytes are 1280 units, all loaded in one batch of kImportBatch per
-// thread. Their scale rows (at most 4 x 640 bytes, 160 units) take one more batch of one unit per
-// thread.
+// One import CTA copies four compact activation rows on Mapped at every width and on Split48
+// below kExpertMailboxDmaTokens: 4 x 5120 bytes are 1280 units, all loaded in one batch of
+// kImportBatch per thread. Their scale rows (at most 4 x 640 bytes, 160 units) take one more batch
+// of one unit per thread.
 constexpr std::uint32_t kImportTokens  = 4;
 constexpr std::uint32_t kImportThreads = 256;
 constexpr std::uint32_t kImportBatch =
@@ -129,19 +129,20 @@ static_assert(kImportBatch * kImportThreads * 16 == kImportTokens * kExpertActiv
 constexpr std::uint32_t kStoreThreads = 256;
 constexpr std::uint32_t kStoreBatch   = 16;
 
-// Import CTAs of a T-token graph: one from kExpertMailboxDmaTokens on (request DMA of all T rows
-// follows the kernel), otherwise one per kImportTokens compact-token columns of capacity T plus
-// the route-plane CTA, which is the last.
-constexpr std::uint32_t import_blocks(std::uint32_t tokens) {
-    return tokens >= kExpertMailboxDmaTokens ? 1 : (tokens + kImportTokens - 1) / kImportTokens + 1;
+// Split48 at or above kExpertMailboxDmaTokens uses one CTA before request DMA of all T rows.
+// Mapped at every width, and narrower Split48, use one CTA per kImportTokens columns of capacity
+// T plus a final route-plane CTA.
+constexpr std::uint32_t import_blocks(ExpertImportRoute route, std::uint32_t tokens) {
+    return expert_request_dma(route, tokens) ? 1 : (tokens + kImportTokens - 1) / kImportTokens + 1;
 }
+// Mapped's copy CTAs wait on CTA 0. The entire 25-CTA grid fits in one wave on gfx1201.
+static_assert(import_blocks(ExpertImportRoute::Mapped, kExpertMailboxMaxTokens) == 25);
 
 static_assert(4 * kExpertMailboxMaxScaleBytes / 16 <= kImportThreads);
-// The mapped import's widest route plane, (kExpertMailboxDmaTokens - 1) x 4 x 10 bytes, is at most
-// one uint4 unit per thread of the route-plane CTA.
-static_assert((kExpertMailboxDmaTokens - 1) * 4 * kExpertMailboxMaxRoutes / 16 <= kImportThreads);
+// Even the widest compact route plane needs at most one uint4 per thread of the route CTA.
+static_assert(kExpertMailboxMaxTokens * 4 * kExpertMailboxMaxRoutes / 16 <= kImportThreads);
 
-// The route-plane CTA's copy of compact tokens [0, n), n < kExpertMailboxDmaTokens, with
+// The route-plane CTA's copy of compact tokens [0, n), n <= kExpertMailboxMaxTokens, with
 // `plane_bytes` = 4 routes bytes per token: thread i loads unit i of both planes before storing
 // either, so the two planes cost one mapped round trip. A plane of n rows that is not a multiple
 // of 16 bytes leaves a tail of one to three U32 words, which threads 0-2 copy. Bases are 16-byte
@@ -197,7 +198,8 @@ __device__ RequestWord classify_request(std::uint64_t word, std::uint32_t layer,
 // publishes a layer once per round, so no writer store can race the import or the request DMA;
 // the host licenses no cancelled round. The wall clock has the constant frequency queried by the
 // host (not the variable shader clock).
-__device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uint32_t layer,
+template <ExpertImportRoute Route>
+__device__ std::uint64_t acquire_request(const ExpertMailboxView& view, std::uint32_t layer,
                                          std::uint32_t* count, std::uint64_t* publication,
                                          std::uint32_t tokens, std::uint64_t deadline_ticks) {
     // Taken before the ingress reads, so their mapped round trip counts toward this import's wait
@@ -240,7 +242,7 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
         // Failed request-DMA imports still have their DMA nodes. Seal the source against future
         // writers, joining an already-claimed writer before those DMA nodes may execute. The
         // mapped route reads no payload after a failed wait, so it needs no seal.
-        if (tokens >= kExpertMailboxDmaTokens) {
+        if (expert_request_dma(Route, tokens)) {
             __hip_atomic_store(&view.slots[layer].response->copy_guard, sequence, __ATOMIC_SEQ_CST,
                                __HIP_MEMORY_SCOPE_SYSTEM);
             __threadfence_system();
@@ -264,13 +266,31 @@ __device__ std::uint32_t acquire_request(const ExpertMailboxView& view, std::uin
     __hip_atomic_store(&times.import_start, start, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     __hip_atomic_store(&times.import_acquired, static_cast<std::uint64_t>(wall_clock64()),
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const auto word = n ? expert_decode_word(sequence, layer,
+                                             compact == 0 ? ExpertDecodeStatus::Skip
+                                                          : ExpertDecodeStatus::Work,
+                                             tokens, compact)
+                        : expert_decode_word(sequence, layer, ExpertDecodeStatus::Failed, 0, 0);
     *count       = compact;
-    *publication = n ? expert_decode_word(sequence, layer,
-                                          compact == 0 ? ExpertDecodeStatus::Skip
-                                                       : ExpertDecodeStatus::Work,
-                                          tokens, compact)
-                     : expert_decode_word(sequence, layer, ExpertDecodeStatus::Failed, 0, 0);
-    return compact;
+    *publication = word;
+    return word;
+}
+
+// Mapped copy-CTA leaders poll only their ring's VRAM word. Payload visibility relies on the
+// system request acquire carrying through the agent release/acquire to mapped host reads.
+// CTA 0 is resident and hands off even after a bounded failed wait. Sequence and layer tags
+// distinguish earlier replays, so the graph never has to clear the word.
+__device__ std::uint32_t await_import_leader(const ExpertMailboxView& view, std::uint32_t layer) {
+    const std::uint64_t sequence = view.control->sequence;
+    const auto* flag = &view.import_flags[layer];
+    for (;;) {
+        const auto word = __hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        if (expert_decode_sequence(word) == sequence && expert_decode_layer(word) == layer) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            return expert_decode_compact(word);
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
 }
 
 // Leader of every other import CTA: the same acquire and classification, but no deadline, no
@@ -301,25 +321,37 @@ __device__ std::uint32_t observe_request(const ExpertMailboxView& view, std::uin
     }
 }
 
-// Grid import_blocks(tokens), block kImportThreads. The leader of CTA b acquires request `layer`
-// itself (CTA 0 as the failure writer and response stager, the others as observers), and a
-// shared count and barrier transfer that acquisition to the CTA's payload readers. Below
-// kExpertMailboxDmaTokens, CTA b of the first ceil(T / 4) copies the activation rows (and the
-// scale rows, when the geometry has them) of compact tokens [4 b, min(4 b + 4, N)), and the last
-// CTA copies the ID and weight planes, so neither plane waits behind a CTA's activation rows; from
-// there on the request DMA follows the kernel. No mapped payload access on SKIP/error.
+// Grid import_blocks(Route, tokens), block kImportThreads. CTA 0's leader acquires the request;
+// other leaders observe the request (Split48) or CTA 0's VRAM handoff (Mapped). The shared count
+// and barrier transfer the acquisition to each CTA's payload readers. Mapped copies three planes:
+// CTA b owns compact rows [4 b, min(4 b + 4, N)) of activations and optional scales, and the last
+// CTA copies the two route planes. A fixed-width DMA packet instead moves all rows after this
+// kernel. SKIP and errors never touch mapped payloads.
+template <ExpertImportRoute Route>
 __global__ void __launch_bounds__(kImportThreads)
     import_packet(ExpertMailboxView view, std::uint32_t layer, std::byte* x, std::byte* scales,
                   void* ids, void* weights, std::uint32_t* count, std::uint64_t* publication,
                   std::uint32_t tokens, std::uint64_t deadline_ticks) {
     __shared__ std::uint32_t n;
     if (threadIdx.x == 0) {
-        n = blockIdx.x == 0
-                ? acquire_request(view, layer, count, publication, tokens, deadline_ticks)
-                : observe_request(view, layer, tokens);
+        if (blockIdx.x == 0) {
+            const auto word =
+                acquire_request<Route>(view, layer, count, publication, tokens, deadline_ticks);
+            if constexpr (Route == ExpertImportRoute::Mapped) {
+                // Publish after every acquire result, including SKIP and failures. The copy
+                // CTAs rely on this handoff to terminate their waits.
+                __hip_atomic_store(&view.import_flags[layer], word, __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            }
+            n = expert_decode_compact(word);
+        } else if constexpr (Route == ExpertImportRoute::Mapped) {
+            n = await_import_leader(view, layer);
+        } else {
+            n = observe_request(view, layer, tokens);
+        }
     }
     __syncthreads();
-    if (tokens >= kExpertMailboxDmaTokens) { return; }
+    if (expert_request_dma(Route, tokens)) { return; }
     const std::uint32_t first = blockIdx.x * kImportTokens;
     if (first < n) {
         const auto offset = static_cast<std::size_t>(first) * kExpertActivationBytes;
@@ -500,12 +532,19 @@ void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void
     check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device), "wall clock rate");
     if (khz <= 0) { throw HipError("expert helper has no constant wall clock"); }
     const auto ticks = static_cast<std::uint64_t>(khz) * (kExpertLayerDeadlineNs / 1'000'000);
-    import_packet<<<import_blocks(tokens), kImportThreads, 0,
-                    static_cast<hipStream_t>(stream.get())>>>(
-        view, layer, static_cast<std::byte*>(x), static_cast<std::byte*>(scales), ids, weights,
-        count, publication, tokens, ticks);
+    const auto grid = import_blocks(view.import_route, tokens);
+    const auto queue = static_cast<hipStream_t>(stream.get());
+    if (view.import_route == ExpertImportRoute::Mapped) {
+        import_packet<ExpertImportRoute::Mapped><<<grid, kImportThreads, 0, queue>>>(
+            view, layer, static_cast<std::byte*>(x), static_cast<std::byte*>(scales), ids, weights,
+            count, publication, tokens, ticks);
+    } else {
+        import_packet<ExpertImportRoute::Split48><<<grid, kImportThreads, 0, queue>>>(
+            view, layer, static_cast<std::byte*>(x), static_cast<std::byte*>(scales), ids, weights,
+            count, publication, tokens, ticks);
+    }
     check(hipGetLastError(), "import launch");
-    if (tokens >= kExpertMailboxDmaTokens) {
+    if (expert_request_dma(view.import_route, tokens)) {
         const std::size_t columns     = tokens;
         const std::size_t route_bytes = expert_route_plane_bytes(view.geometry);
         hip_copy_to_device(x, view.slots[layer].host_activations, columns * kExpertActivationBytes,

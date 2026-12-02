@@ -419,7 +419,9 @@ struct ExpertHelper::Impl {
               model, ExpertHelper::round_capacity(lanes, round_width), split_tokens,
               checked_prefill_tokens(model, prefill_tokens))),
           mailbox(shape.geometry, ExpertHelper::round_capacity(lanes, round_width), split_tokens,
-                  prefill_tokens),
+                  prefill_tokens,
+                  !shape.moe && role == ExpertHelperRole::Cold ? ExpertImportRoute::Mapped
+                                                               : ExpertImportRoute::Split48),
           upload_device_bytes(ExpertHelperUploader::device_bytes(record_count * parts)),
           residency(residency_mode) {
         if (initial.wall_clock_khz <= 0) {
@@ -752,13 +754,16 @@ struct ExpertHelper::Impl {
             "expert-helper pci=%s name=%s arch=%s HIP=%d free=%zu reserve=%zu used=%zu records=%zu "
             "nonrecord=%zu (requested=%zu, prefill=%zu, of the %zu allowed) cuda=%zu mailbox=%zu "
             "prebank=%zu (requested=%zu) decode-max=%u split-max=%u "
-            "transport=decode:T1-%u:mapped,T%u-:DMA "
+            "transport=decode:%s "
             "response=BF16 prefill:%u-token DMA ring nonce=ok\n",
             initial.pci.c_str(), initial.name.c_str(), initial.architecture.c_str(),
             initial.runtime_version, initial.free_bytes, memory.reserve_bytes, used, bank.size(),
             nonrecords, requested - bank.size(), memory.prefill_device_bytes, allowed,
             memory.cuda_device_bytes, mailbox.bytes(), prepared_bytes, prepared_requested_bytes,
-            max_t, split_tokens, kExpertMailboxDmaTokens - 1, kExpertMailboxDmaTokens,
+            max_t, split_tokens,
+            mailbox.hip_view(ExpertDecodeRing::Primary).import_route == ExpertImportRoute::Mapped
+                ? "compact-mapped"
+                : "split48",
             prefill_tokens);
         std::fprintf(stderr,
                      "expert-helper memory bank-limit=%zu registration-unit=%zu "
@@ -782,6 +787,16 @@ ExpertHelperRole ExpertHelper::role() const noexcept { return impl_->role; }
 
 std::optional<ExpertBankBudget> ExpertHelper::bank_budget(std::size_t registration_bytes) const {
     return impl_->bank_budget(registration_bytes);
+}
+
+std::optional<ExpertBankBudget> ExpertHelper::bank_budget_after_upload_registration() const {
+    const std::size_t free            = free_device_bytes();
+    const std::size_t pending_reserve = impl_->memory.reserve_bytes - impl_->prepared_bytes;
+    const std::size_t measured_free   = free + impl_->prepared_bytes;
+    const auto budget                 = impl_->bank_budget(0);
+    if (!budget || free < pending_reserve) { return std::nullopt; }
+    return ExpertBankBudget{.free_bytes    = std::min(budget->free_bytes, measured_free),
+                            .reserve_bytes = budget->reserve_bytes};
 }
 
 std::size_t ExpertHelper::registration_bytes(std::size_t pool_bytes, std::size_t chunks) const {

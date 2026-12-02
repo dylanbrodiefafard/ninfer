@@ -95,9 +95,13 @@ validate_expert_helper_option(std::span<const std::string> pcis,
                     "with at least Gen5 x8 hot and Gen4 x4 cold capacity; " +
                     describe(assignment, pcis));
             }
-            throw std::invalid_argument(
-                "deepseek-v4.1-flash two-helper execution is not GPU-qualified; " +
-                describe(assignment, pcis));
+            // Keep admission closed until the three-device S10 qualification passes.
+            constexpr bool kDeepSeekPairHardwareQualified = false;
+            if (!kDeepSeekPairHardwareQualified) {
+                throw std::invalid_argument(
+                    "deepseek-v4.1-flash two-helper execution is not GPU-qualified; " +
+                    describe(assignment, pcis));
+            }
         }
         return assignment;
     }

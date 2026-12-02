@@ -954,6 +954,14 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> iq-geometry)
   set_tests_properties(ninfer_expert_mailbox_iq_geometry_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 120)
+  add_test(NAME ninfer_expert_mailbox_iq_mapped_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> iq-mapped)
+  set_tests_properties(ninfer_expert_mailbox_iq_mapped_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 120)
+  add_test(NAME ninfer_expert_mailbox_iq_mapped_failures_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> iq-mapped-failures)
+  set_tests_properties(ninfer_expert_mailbox_iq_mapped_failures_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 60)
   # The decode publication word's 8-byte racing-read atomicity across both links, under copies.
   add_test(NAME ninfer_expert_mailbox_word_atomicity_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)

@@ -21,8 +21,8 @@ void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_
 
 void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,
-                                     float* helper_weights, std::int32_t tokens,
-                                     cudaStream_t stream);
+                                     float* helper_weights, std::int32_t* column_map,
+                                     std::int32_t tokens, cudaStream_t stream);
 
 // The I8G32 activation's codes and group parameters with their group strides (bytes and floats)
 // into out_codes [T][5120] and out_scales [T][160].

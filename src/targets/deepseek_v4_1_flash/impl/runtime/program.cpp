@@ -1,6 +1,7 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts.h"
+#include "targets/startup_options.h"
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/speculative_round.h"
@@ -31,11 +32,6 @@
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 namespace {
-
-#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-// Helper VRAM the bank leaves free of the helper's bank budget (Program constructor).
-constexpr std::uint64_t kHelperBankMarginBytes = std::uint64_t{512} << 20;
-#endif
 
 // Input words per column: token id, position, lane.
 constexpr std::int32_t kInputRows = 3;
@@ -89,7 +85,7 @@ ProgramOptions validated(const ProgramOptions& options) {
             "width), head columns (1..prefill chunk), verify width (1..128), max context "
             "(1..1048576) and a KV capacity of at least one max context are required");
     }
-    if (!options.expert_helper_pci.empty()) {
+    if (!options.expert_helper_pcis.empty()) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (options.max_verify_width > runtime::expert_offload::kExpertRoundMaxWidth) {
             throw std::invalid_argument(
@@ -110,6 +106,26 @@ ProgramOptions validated(const ProgramOptions& options) {
     }
     return options;
 }
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+PciLinkPath primary_pair_path(const DeviceContext& device,
+                              const ExpertHelperRoleAssignment& helpers) {
+    std::array<char, 16> pci{};
+    CUDA_CHECK(cudaDeviceGetPCIBusId(pci.data(), static_cast<int>(pci.size()), device.device));
+    PciLinkPath primary = read_pci_link_path("/sys", normalize_helper_pci(pci.data()));
+    constexpr std::int32_t kGen5Speed = 320;
+    constexpr std::int32_t kLanes     = 8;
+    const auto& root                  = primary.devices.back();
+    if (root.max_speed_dgts < kGen5Speed || root.trained_width < kLanes ||
+        primary.capacity() < kGen5Speed * kLanes || paths_share_uplink(primary, helpers.paths[0]) ||
+        paths_share_uplink(primary, helpers.paths[1])) {
+        throw std::invalid_argument(
+            "DeepSeek two-helper placement needs an independent Gen5 x8 primary path: " +
+            std::string(pci.data()));
+    }
+    return primary;
+}
+#endif
 
 std::int32_t pages_for(std::int64_t positions) {
     const std::int64_t pages =
@@ -162,7 +178,10 @@ float widen(std::uint16_t bits) {
 } // namespace
 
 Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
-    : model_(model), options_(validated(options)), device_(device),
+    : model_(model), options_(validated(options)),
+      helper_roles_(validate_expert_helper_option(
+          options_.expert_helper_pcis, options_.expert_helper_roles, "deepseek-v4.1-flash")),
+      device_(device),
       token_counts_(static_cast<std::size_t>(kVocab) * static_cast<std::size_t>(options_.lanes) *
                     sizeof(std::int32_t)),
       inputs_(
@@ -216,20 +235,27 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             DeviceBuffer(static_cast<std::size_t>(kLayers) * kExperts * sizeof(std::int64_t));
         CUDA_CHECK(cudaMemset(route_counts_.p, 0, route_counts_.bytes));
     }
-    runtime::expert_offload::ExpertHelper* helper = nullptr;
+    eo::ExpertHelperSet* helpers = nullptr;
+    std::optional<PairExpertPlacementModel> pair_model;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (!options_.expert_helper_pci.empty()) {
+    if (!options_.expert_helper_pcis.empty()) {
         // The widest round: a verify of max_verify_width or a DSpark round of kSpecMaxWidth.
         const std::int32_t round_width =
             std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
         const auto model_view = expert_offload_model(kExpertRouteCounts);
-        const std::array<std::string, 1> pcis{options_.expert_helper_pci};
-        const std::optional<targets::ExpertHelperRoleAssignment> roles;
+        if (helper_roles_) {
+            if (adaptive) {
+                throw std::invalid_argument(
+                    "DeepSeek program: the expert pair supports static residency only");
+            }
+            pair_model = PairExpertPlacementModel::for_links(
+                primary_pair_path(device_, *helper_roles_), *helper_roles_);
+        }
         const eo::ExpertSideTable sides;
         helpers_ = std::make_unique<eo::ExpertHelperSet>(
             model_view,
-            eo::ExpertHelperSetOptions{.pcis        = pcis,
-                                       .roles       = roles,
+            eo::ExpertHelperSetOptions{.pcis        = options_.expert_helper_pcis,
+                                       .roles       = helper_roles_,
                                        .lanes       = options_.lanes,
                                        .round_width = round_width,
                                        .prefill_tokens =
@@ -238,7 +264,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                        .sides     = sides,
                                        .residency = options_.expert_residency},
             device_.stream);
-        helper = &helpers_->hot();
+        helpers = helpers_.get();
     }
 #endif
 
@@ -247,40 +273,33 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const std::uint64_t other =
-        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture) +
-        dspark_bytes + options_.device_reserve_bytes;
+        Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture,
+                                 pair_model.has_value()) +
+        dspark_bytes + options_.device_reserve_bytes +
+        (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) : 0);
     const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
     // Without DSpark the placement must not read the companion's records.
     ExpertRecordFiles records = model.expert_records();
     if (!options_.dspark) { records.dspark.reset(); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helpers_) {
+    if (pair_model) {
+        experts_ = std::make_unique<ExpertPlacement>(
+            records, ExpertHelperStartup{.primary_budget_bytes = budget, .pair_model = *pair_model},
+            device, eo::ExpertResidencyMode::Static, helpers, kExpertRouteCounts);
+    } else if (helpers != nullptr) {
+        const auto& helper = helpers->hot();
         // With adaptive residency the RAM pool's registration takes helper VRAM, and a smaller
         // bank leaves a larger tail to register, so the bank and its registration reserve are a
         // fixed point; the reserve only grows, by a fraction of the bank it takes.
         std::size_t registration = 0;
         std::optional<ExpertPlacementPlan> plan;
         for (int iteration = 0; iteration < 32 && !plan; ++iteration) {
-            const std::optional<runtime::expert_offload::ExpertBankBudget> bank =
-                helper->bank_budget(registration);
-            if (!bank) {
-                throw std::runtime_error(
-                    "DeepSeek program: the expert helper's free VRAM does not cover its reserve");
-            }
-            // The bank is one allocation beside the helper's reserve. On the R9700 a bank of the
-            // whole budget can fail although the budget is free (33.24 GB beside a 4,096-token
-            // prefill reserve failed, 33.03 GB succeeded), so the bank leaves
-            // kHelperBankMarginBytes unused.
-            const std::uint64_t free_bank = bank->free_bytes - bank->reserve_bytes;
-            const std::uint64_t helper_budget =
-                free_bank > kHelperBankMarginBytes
-                    ? (free_bank - kHelperBankMarginBytes) / 256 * 256
-                    : 0;
+            const std::uint64_t helper_budget = usable_bank_bytes(helper.bank_budget(registration));
             ExpertPlacementPlan candidate =
                 plan_helper_expert_placement(kExpertRouteCounts, budget, helper_budget);
             // One registration per nonempty allocation (ExpertPlacement::ram_chunks).
             const std::size_t needed =
-                adaptive ? helper->registration_bytes(
+                adaptive ? helper.registration_bytes(
                                static_cast<std::size_t>(candidate.host_bytes +
                                                         ExpertPlacement::slack_bytes()),
                                candidate.host_bytes != 0 ? 2 : 1)
@@ -313,9 +332,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     const Tensor route_counts =
         adaptive ? Tensor(route_counts_.p, DType::I64, {kExperts, kLayers}) : Tensor();
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
-                                         head_columns, capture, helper, route_counts);
+                                         head_columns, capture, helpers, route_counts);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (helper != nullptr) {
+    // The timing collector describes one helper; a pair needs separate stamps for both banks.
+    if (helpers != nullptr && helpers->size() == 1) {
         const std::int32_t max_columns =
             options_.lanes *
             std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
@@ -653,6 +673,7 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
             if (measure) {
                 round_timing_->enqueue_readback(*forward_, rows * width, device_.stream);
             }
+            helpers_->launch_cold_round();
             helpers_->finish_round();
             if (measure) {
                 round_timing_->settle(eo::RoundShape{.rows = rows, .width = width}, helpers_->hot(),
@@ -675,10 +696,12 @@ void Program::run_prefill_round(const std::function<void()>& forward) {
     if (helpers_) {
         helpers_->check_failure();
         try {
-            const std::array requests{static_cast<std::uint32_t>(kLayers)};
-            helpers_->begin_prefill_round(requests);
+            helpers_->begin_prefill_round(experts_->prefill_request_counts());
             forward();
-            helpers_->hot().seal_prefill_round();
+            for (std::size_t i = 0; i < helpers_->size(); ++i) {
+                helpers_->helper(static_cast<runtime::expert_offload::ExpertHelperRole>(i))
+                    .seal_prefill_round();
+            }
             helpers_->finish_round();
         } catch (...) {
             helpers_->cancel_and_drain();
@@ -1461,15 +1484,19 @@ std::int32_t Program::verify_expert_residency() {
 std::optional<ExpertHelperMemorySummary> Program::helper_memory() const noexcept {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
-        const runtime::expert_offload::ExpertHelperMemory m = helpers_->hot().memory();
-        return ExpertHelperMemorySummary{.free_at_start_bytes      = m.free_at_start_bytes,
-                                         .reserve_bytes            = m.reserve_bytes,
-                                         .record_bytes             = m.record_bytes,
-                                         .nonrecord_device_bytes   = m.nonrecord_device_bytes,
-                                         .cuda_device_bytes        = m.cuda_device_bytes,
-                                         .mailbox_host_bytes       = m.mailbox_host_bytes,
-                                         .record_counts            = {},
-                                         .cuda_panels_in_workspace = false};
+        ExpertHelperMemorySummary total;
+        for (std::size_t i = 0; i < helpers_->size(); ++i) {
+            const auto memory =
+                helpers_->helper(static_cast<runtime::expert_offload::ExpertHelperRole>(i))
+                    .memory();
+            total.free_at_start_bytes += memory.free_at_start_bytes;
+            total.reserve_bytes += memory.reserve_bytes;
+            total.record_bytes += memory.record_bytes;
+            total.nonrecord_device_bytes += memory.nonrecord_device_bytes;
+            total.cuda_device_bytes += memory.cuda_device_bytes;
+            total.mailbox_host_bytes += memory.mailbox_host_bytes;
+        }
+        return total;
     }
 #endif
     return std::nullopt;
@@ -1483,7 +1510,7 @@ Program::Memory Program::memory() const noexcept {
         .lane_bytes           = token_counts_.bytes,
         .expert_device_bytes  = experts_->plan().device_bytes,
         .expert_host_bytes    = experts_->plan().host_bytes,
-        .expert_helper_bytes  = experts_->plan().helper_bytes,
+        .expert_helper_bytes  = experts_->plan().helper_bytes + experts_->plan().cold_helper_bytes,
         .engram_resident_rows = feeder_->resident_rows(),
         .expert_helper        = helper_memory(),
     };

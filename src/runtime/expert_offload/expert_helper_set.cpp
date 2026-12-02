@@ -309,12 +309,10 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
                  expert_record_count(model));
 }
 
-void ExpertHelperSet::place_banks(
-    const ExpertOffloadModel& model, const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
-    std::size_t primary_flex_slots,
-    const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
-    std::span<std::byte> upload_source, std::size_t upload_fences) {
-    placed_ = true;
+void ExpertHelperSet::prepare_upload(std::span<std::byte> upload_source) {
+    if (placed_ || upload_registration_) {
+        throw std::logic_error("expert helper upload source is already prepared");
+    }
     // Registered as the hot helper's step: on a shared device the cold instance counts it as
     // foreign, on a distinct one as its own registration use.
     attributed(kHot, [&] {
@@ -324,6 +322,21 @@ void ExpertHelperSet::place_banks(
     });
     // The check's VRAM is freed again before each helper's placement measurement.
     qualify_aliases(*upload_registration_);
+}
+
+void ExpertHelperSet::place_banks(
+    const ExpertOffloadModel& model, const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
+    std::size_t primary_flex_slots,
+    const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
+    std::span<std::byte> upload_source, std::size_t upload_fences) {
+    if (!upload_registration_) {
+        prepare_upload(upload_source);
+    } else if (upload_registration_->host().data() != upload_source.data() ||
+               upload_registration_->host().size() != upload_source.size()) {
+        throw std::invalid_argument(
+            "expert helper placement must reuse its prepared upload source");
+    }
+    placed_ = true;
     for (std::size_t index = 0; index < count_; ++index) {
         attributed(index, [&] {
             helpers_[index]->place(model, banks[index], primary_flex_slots,

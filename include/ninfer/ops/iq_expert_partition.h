@@ -13,12 +13,13 @@ namespace ninfer::ops {
 // The RTX 5090 ends of the DeepSeek-V4.1-Flash expert-helper split (plan section 4.5): for a
 // decode or verification round iq_expert_partition packs the tokens with helper-owned routes into
 // the helper's operand planes (ninfer/ops/iq_clamped_experts_helper.h: IqHelperActivations and
-// IqHelperRoutes), and iq_clamped_experts with the same local-expert bitset computes the local
-// share; a prefill sub-chunk sends every token, with iq_expert_prefill_routes masking its route
-// entries and iq_expert_prefill_activation laying out its activation; iq_expert_join adds the
-// helper's returned partials to the local share. Both use a per-layer local-expert bitset
-// local_experts: I32 [6] holding U32 bit patterns, bit e % 32 of word e / 32 set when expert e is
-// local.
+// IqHelperRoutes), and iq_clamped_experts computes the local share using the primary ownership
+// mask. For each prefill request, iq_expert_prefill_routes masks the routes of every token and
+// iq_expert_prefill_activation lays out their activations. A pair skips layers a helper does not
+// own any records in. iq_expert_join adds the returned partials to the local share.
+// `local_experts` is a per-layer exclusion mask for the receiving helper: I32 [6] holding U32
+// bit patterns, with bit e % 32 of word e / 32 set when expert e is owned by the primary or the
+// other helper. With one helper this is also the primary ownership mask.
 
 // Columns of one decode or verification round: twelve requests of up to eight chain columns.
 inline constexpr std::int32_t kIqPartitionMaxTokens = 96;
@@ -76,18 +77,20 @@ void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
  *                                            expert_ids[j,t] is in H
  *   (helper_ids[j,t], helper_weights[j,t]) = (kIqPartitionInactiveExpert, +0)       otherwise
  *
- * Slot order and weight bits are unchanged; the copy is exact and its oracle is exact.
+ * Slot order and weight bits are unchanged. When `column_map` is supplied, map[t] is t if any
+ * route of t went to the helper and -1 otherwise. Both results are exact.
  *
  * Shapes: expert_ids I32 [6,T] with ids in [0,192) (an id outside is clamped); route_weights
  * FP32 [6,T]; local_experts I32 [6]; helper_ids I32 [6,T]; helper_weights FP32 [6,T]; 1 <= T <=
- * 4096. All are contiguous and 16-byte aligned; each output is disjoint from every input and from
- * the other output. Asynchronous on `stream`, one thread per entry, graph-capturable, no
- * workspace. Invalid shapes, dtypes, alignment or aliasing throw std::invalid_argument before any
- * work is queued.
+ * 4096; optional column_map I32 [T]. All are contiguous and 16-byte aligned; outputs are mutually
+ * disjoint and disjoint from inputs. Asynchronous on `stream`, graph-capturable, no workspace.
+ * Invalid shapes, dtypes, alignment or aliasing throw std::invalid_argument before any work is
+ * queued.
  */
 void iq_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weights,
                               const Tensor& local_experts, Tensor& helper_ids,
-                              Tensor& helper_weights, cudaStream_t stream);
+                              Tensor& helper_weights, cudaStream_t stream,
+                              Tensor* column_map = nullptr);
 
 /**
  * Op: iq_expert_prefill_activation
@@ -125,8 +128,9 @@ void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tenso
  * 1 <= T <= 4096. All contiguous and 16-byte aligned; y is disjoint from remote and the map.
  * A decode or verification round passes the partition's compact_map and the remote panel the
  * mailbox acquire landed (its rows past the compact count are not read, since no map entry names
- * them); a prefill sub-chunk passes no map. Asynchronous on `stream`, graph-capturable, no
- * workspace; invalid arguments throw std::invalid_argument before any work is queued.
+ * them). Pair prefill passes the column_map from iq_expert_prefill_routes; one-helper prefill
+ * passes no map. Asynchronous on `stream`, graph-capturable, no workspace; invalid arguments
+ * throw std::invalid_argument before any work is queued.
  */
 void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
                     cudaStream_t stream);

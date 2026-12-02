@@ -132,6 +132,9 @@ public:
     void place(const ExpertOffloadModel& model, const ExpertSlotPlan& fixed_primary,
                std::size_t primary_flex_slots, std::span<std::byte> upload_source,
                std::size_t upload_fences);
+    // Custom pair placement may register and qualify the upload source before sampling its
+    // budgets. place must reuse the exact range; release_upload ends it, even if planning fails.
+    void prepare_upload(std::span<std::byte> upload_source);
     // The same, once, for another family, whose target planned the banks itself from the helpers'
     // bank_budget: banks[i] names the records of the helper of role index i (one bank per helper,
     // every record, disjoint; std::invalid_argument otherwise), and registration_bytes[i] the
