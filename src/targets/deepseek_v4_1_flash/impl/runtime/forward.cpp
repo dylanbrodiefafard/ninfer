@@ -422,8 +422,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         } else {
             ops::rmsnorm_i8g32(q_a, w.q_a_norm, kRmsEpsilon, &query_rank_i8, index_rank, stream);
         }
-        // The fused append publishes the BF16 rank before the fork. Compression and index
-        // selection then run beside q_b; sparse attention waits for both branches.
+        // The fused append publishes the BF16 rank before the fork. Index selection runs
+        // beside q_b, preceded on the side stream by compression when this is also a KV
+        // source layer. Non-index KV sources compress on the caller's stream.
         cudaStream_t index_stream = captured && index_layer ? index_fork.begin() : stream;
         Tensor query              = columns(b.query, 2, t);
         Tensor query_flat         = query.view({kQueryDim, t});

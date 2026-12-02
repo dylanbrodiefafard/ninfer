@@ -606,10 +606,11 @@ are negligible):
      latest index layer's top-k.
    - Scores never materialize beyond a CTA's tile; the workspace is bounded in T and the selection
      sizes, not in the context (§5.1).
-   - In captured decode and verify, the index branch forks after query rank normalization. It
-     includes any source-layer compressor so selection sees the newly written keys. It runs
-     beside `q_b` and the SWA append, joining before sparse attention reads the selection and
-     reuses the workspace. Eager and prefill keep this branch serial.
+   - In captured decode and verify, index layers fork after the fused SWA append and query-rank
+     normalization. The index branch runs beside `q_b`; on a KV source layer it compresses the
+     new keys before selection. Non-index source layers compress on the primary stream. The
+     branch joins before sparse attention reads the selection and reuses the workspace. Eager
+     and prefill keep compression and selection on the primary stream.
 7. **Sparse core.** 64 heads × 512 against [SWA rows ‖ top-k compressed rows] with K = V, the scale
    512^−½ and the learned sink in the denominator. The output gets the inverse RoPE at p.
 8. **Output projection.** `W_oa` as 8 groups of [1024 × 4096] (Q5_K), then `W_ob` (Q5_K). Then
@@ -2602,6 +2603,51 @@ Even a fill at the read roof projects only **0.91% at C8 and 0.81% at C12**; at 
 to 0.86% and 0.78%. The `tools.kdev` software-pipeline recipe returns `DRAM / STOP REFUSE` on
 the Q5_K/A8 points at T = 1 and 8, and there is no cross-layer prefetch class. The projected gain
 does not warrant proposing an admission rule. No kernel, Program integration, P5 or served A/B.
+
+#### M5 integration qualification (2026-12-02)
+
+On `309bb0790`, merged S12d F2 (`ffc77a061`), S13a (`bc417edf8`), and the plan-only S13b
+(`3566d4330`), S13c (`856442d85`) and S12l (`92e3275ef`) tips, keeping all plan records.
+The tested head `9c01d2a4a` composes the F2 SWA/query and MoE-tail fusions with the S13a index
+and Engram forks. The index fork starts after the fused append and rejoins before sparse
+attention (§4.1); the Engram projections still wait independently for their feeder uploads.
+The shared gate/up and quantized clamped SwiGLU remain separate, as in F2.
+
+- **Build and unit tests.** Full HIP and non-HIP Release builds with `-Werror` passed in
+  `ninfer-builder-dual-gpu` (CUDA 13.1, RTX 5090 `sm_120a`, R9700 `gfx1201` at `0000:13:00.0`).
+  Changed clang-tidy against `309bb0790` passed on 29 translation units. Host CTests passed
+  23/23 with HIP and 20/20 without it. The M4 fast suite partitions had 215 passes and one
+  skip (the 27B DFlash load-plan artifact was unavailable).
+- **DeepSeek P3/P5.** The eight 1,024-token P3 panels passed with static and adaptive helper
+  residency. Both gave mean KL 0.02274, p99 KL 0.42154 and top-1 0.96460 against the exact
+  oracle, within the matched FP8 envelope of 0.03426 / 0.54627 / 0.95227. Adaptive P3 completed
+  40 primary↔RAM exchanges. On the twelve P5 coding panels, helper-off and helper-on adaptive
+  runs had bitwise graph/eager agreement at matched residency, batched and verify logits
+  within the route floor, and zero sampling mismatches. Both verified all 7,680 settled
+  records after 313 and 11 primary↔RAM exchanges, respectively. The helper timing ledger
+  reported 672 valid captured forwards and zero invalid records.
+- **Engine and Flash-Next parity.** DeepSeek passed primary-only static, helper static and
+  helper adaptive with the DSpark companion, including admission, cancellation, constrained
+  JSON and tools, and greedy and p-less DSpark. The adaptive test completed helper↔RAM
+  exchanges. Flash-Next's adaptive helper Engine suite passed and moved records between
+  GPUs. Its fixed-work C4/K3 smoke produced four lane count digests, a packet digest and
+  64 valid two-sided timing records.
+
+**Served sanity.** One coding C8 ABBA cell against `309bb0790`, p-less 1.5, `--spec none`, one
+adaptive R9700, seed 7711, 12 configured lanes, 8,192 context and automatic KV. Both GPU locks
+and the build lock covered the whole comparison. Each fresh server ran two 512-token warmup
+waves and three 300-token timed waves; every request returned HTTP 200 and met its token cap.
+Rates are aggregate tok/s; each leg reports the median of its timed waves, and the percentage
+compares the means of the two leg medians per build.
+
+| Metric | Base A1 / A2 | Composed B1 / B2 | Change |
+|---|---:|---:|---:|
+| Decode | 482.4 / 486.4 | 495.2 / 491.2 | +1.82% |
+| HTTP, including prefill and queueing | 324.1 / 325.9 | 329.3 / 327.9 | +1.11% |
+
+Both composed legs beat both baseline legs for this cell; it does not qualify other workloads
+or mailbox reliability. Locked GPU jobs took 36 min 22 s for correctness and 4 min 45 s for
+speed, excluding waits and idle checks. The last job ended at 07:37 CST.
 
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
