@@ -121,9 +121,9 @@ struct ForwardBuffers {
     DeviceSpan attention_workspace;
 
     // MoE phase.
-    Tensor router_logits; // FP32 [192, T]
-    Tensor route_weights; // FP32 [6, T]
-    DeviceSpan shared_swiglu_workspace;
+    Tensor router_logits;          // FP32 [192, T]
+    Tensor route_weights;          // FP32 [6, T]
+    Tensor shared_gate, shared_up; // FP32 [2304, T]
     ops::I8G32Activation shared_hidden_i8;
     Tensor shared_output; // FP32 [5120, T]
     Tensor routed_output; // FP32 [5120, T]

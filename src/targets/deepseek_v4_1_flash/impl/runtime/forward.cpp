@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "ninfer/ops/bf16_projection.h"
+#include "ninfer/ops/clamped_swiglu.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/grouped_linear.h"
@@ -113,11 +114,11 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.attention_workspace = a.alloc_bytes(attention_ops);
     }
     {
-        const auto phase               = a.scope();
-        b.router_logits                = a.alloc(DType::FP32, {kExperts, t});
-        b.route_weights                = a.alloc(DType::FP32, {kRoutes, t});
-        const std::size_t swiglu_bytes = ops::linear_clamped_swiglu_i8g32_workspace_bytes(t);
-        if (swiglu_bytes != 0) { b.shared_swiglu_workspace = a.alloc_bytes(swiglu_bytes); }
+        const auto phase   = a.scope();
+        b.router_logits    = a.alloc(DType::FP32, {kExperts, t});
+        b.route_weights    = a.alloc(DType::FP32, {kRoutes, t});
+        b.shared_gate      = a.alloc(DType::FP32, {kIntermediate, t});
+        b.shared_up        = a.alloc(DType::FP32, {kIntermediate, t});
         b.shared_hidden_i8 = ops::allocate_i8g32_activation(a, kIntermediate, t);
         b.shared_output    = a.alloc(DType::FP32, {kHidden, t});
         b.routed_output    = a.alloc(DType::FP32, {kHidden, t});
@@ -386,8 +387,10 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             local = experts_.local_experts(layer);
         }
 #endif
-        ops::linear_clamped_swiglu_i8g32(ffn_input_i8, w.shared_gate, w.shared_up, hidden,
-                                         b.shared_swiglu_workspace, stream);
+        Tensor gate = columns(b.shared_gate, 1, t);
+        Tensor up   = columns(b.shared_up, 1, t);
+        ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
+        ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
         ops::linear(hidden, w.shared_down, shared, stream);
         DeviceArena expert_workspace(b.expert_workspace);
         ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer),

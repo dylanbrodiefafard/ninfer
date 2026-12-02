@@ -30,8 +30,6 @@ constexpr ProblemCase kDsparkUp{
 // The decode band's two token tiles (1..8, 9..16) and its first staged width.
 constexpr std::array<std::int32_t, 6> kTokens{1, 2, 8, 9, 16, 17};
 constexpr std::array<std::int32_t, 2> kSanitizerTokens{1, 17};
-constexpr std::array<std::int32_t, 3> kSwiGluSanitizerTokens{1, 12, 17};
-constexpr std::array<std::int32_t, 8> kSwiGluTokens{1, 7, 8, 9, 12, 15, 16, 17};
 
 } // namespace
 
@@ -45,10 +43,6 @@ int main(int argc, char** argv) {
         failures += ninfer::test::s8_a8::run_pair(kQa, kKv, tokens);
         failures += ninfer::test::s8_a8::run_pair(kGate, kUp, tokens);
         failures += ninfer::test::s8_a8::run_pair(kDsparkGate, kDsparkUp, tokens);
-        failures += ninfer::test::s8_a8::run_clamped_swiglu(
-            kGate, kUp,
-            sanitizer ? std::span<const std::int32_t>(kSwiGluSanitizerTokens)
-                      : std::span<const std::int32_t>(kSwiGluTokens));
     } catch (const std::exception& error) {
         std::cerr << "linear_pair I8G32: " << error.what() << '\n';
         return 1;

@@ -2,13 +2,9 @@
 
 #include "ninfer/ops/i8g32_activation.h"
 
-#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
-
-#include <cstddef>
-#include <cstdint>
 
 namespace ninfer::ops {
 
@@ -49,23 +45,5 @@ void linear_pair(const Tensor& x, const Weight& first_weight, const Weight& seco
  */
 void linear_pair(const I8G32Activation& x, const Weight& first_weight, const Weight& second_weight,
                  Tensor& first_out, Tensor& second_out, cudaStream_t stream);
-
-/** Scratch capacity (bytes) for any positive T up to max_columns. */
-[[nodiscard]] std::size_t linear_clamped_swiglu_i8g32_workspace_bytes(std::int32_t max_columns);
-
-/**
- * Op: linear_clamped_swiglu_i8g32
- *
- * g = min(W_gate x, 10); u = clamp(W_up x, -10, 10); y = I8G32(g sigmoid(g) u).
- * Both weights are contiguous GGML_Q5_K [2304,5120], aligned to 16 bytes. x and y are
- * group-major I8G32 [5120,T] and [2304,T] respectively, including column slices. Weights and
- * x are decoded at their represented values; the two projections and SwiGLU have no
- * observable intermediate. `linear` defines the supported T range for these weights.
- * The write is disjoint from the inputs; scratch is 256-byte aligned and disjoint from
- * operands, with capacity from the sizing query (which can return zero). Asynchronous on
- * `stream`, graph-capturable. Invalid arguments throw before enqueue.
- */
-void linear_clamped_swiglu_i8g32(const I8G32Activation& x, const Weight& gate, const Weight& up,
-                                 I8G32Activation& y, DeviceSpan workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops

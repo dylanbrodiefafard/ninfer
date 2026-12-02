@@ -44,8 +44,6 @@ struct S8A8Problem {
 inline constexpr S8A8Problem kQ5kGroupedOutput{QType::GGML_Q5_K, 8192, 4096, 8};
 inline constexpr int kQ5kGroupedKSplit = 2;
 inline constexpr int kQ5kFusedColumns  = 8;
-inline constexpr S8A8Problem kQ5kSwiGluProjection{QType::GGML_Q5_K, 2304, 5120, 1};
-inline constexpr int kQ5kSwiGluFusedColumns = 16;
 
 // The launch configuration of one call: the route, `token_tiles` 8-token MMA tiles per CTA,
 // `row_warps` 16-row tiles per CTA (1 in the decode band) and `k_split` warps per row tile along K.
@@ -85,10 +83,6 @@ void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const
 // Enqueues the compact grouped Q5_K projection directly into a validated I8G32 output.
 void s8_a8_grouped_quantized_launch(const Weight& weight, const I8G32Activation& x,
                                     I8G32Activation& out, cudaStream_t stream);
-
-// Enqueues the compact Q5_K gate and up projections, their SwiGLU and I8G32 output.
-void s8_a8_clamped_swiglu_launch(const Weight& gate, const Weight& up, const I8G32Activation& x,
-                                 I8G32Activation& out, cudaStream_t stream);
 
 // Enqueues both projections of a validated pair.
 void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weight,

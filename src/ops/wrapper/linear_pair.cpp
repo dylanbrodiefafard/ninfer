@@ -1,7 +1,5 @@
 #include "ninfer/ops/linear_pair.h"
 
-#include "ninfer/ops/clamped_swiglu.h"
-#include "ops/common/i8g32_activation_check.h"
 #include "ops/linear/s8/s8_a8_plan.h"
 #include "ops/linear_pair/w8/w8_pair_plan.h"
 
@@ -102,72 +100,6 @@ void linear_pair(const I8G32Activation& x, const Weight& first_weight, const Wei
                                 x, "linear_pair");
     detail::s8_a8_linear_pair_launch(first, first_weight, first_out, second, second_weight,
                                      second_out, x, stream);
-}
-
-std::size_t linear_clamped_swiglu_i8g32_workspace_bytes(std::int32_t max_columns) {
-    constexpr auto problem = detail::kQ5kSwiGluProjection;
-    static_cast<void>(detail::select_s8_a8_launch(problem, max_columns));
-    return max_columns <= detail::kQ5kSwiGluFusedColumns
-               ? 0
-               : 2 * static_cast<std::size_t>(problem.n) * max_columns * sizeof(float);
-}
-
-void linear_clamped_swiglu_i8g32(const I8G32Activation& x, const Weight& gate, const Weight& up,
-                                 I8G32Activation& y, DeviceSpan workspace, cudaStream_t stream) {
-    constexpr const char* kOp  = "linear_clamped_swiglu_i8g32";
-    constexpr auto p           = detail::kQ5kSwiGluProjection;
-    const std::int32_t columns = detail::validate_s8_a8_inputs(p, gate, x, kOp);
-    static_cast<void>(detail::validate_s8_a8_inputs(p, up, x, kOp));
-    if (detail::validate_i8g32_activation(y, p.n, kOp) != columns) {
-        throw std::invalid_argument("linear_clamped_swiglu_i8g32: column count differs");
-    }
-    const auto bytes = linear_clamped_swiglu_i8g32_workspace_bytes(columns);
-    if (bytes != 0 && (!aligned_to(workspace.data, 256) || workspace.bytes < bytes)) {
-        throw std::invalid_argument(
-            "linear_clamped_swiglu_i8g32: insufficient or unaligned scratch");
-    }
-
-    struct Range {
-        std::uintptr_t start;
-        std::uint64_t bytes;
-    };
-
-    const auto range = [](const void* ptr, std::uint64_t size) {
-        return Range{reinterpret_cast<std::uintptr_t>(ptr), size};
-    };
-    const auto plane = [&](const Tensor& t) {
-        return range(t.data, static_cast<std::uint64_t>(t.nb[2]) * (t.ne[2] - 1) +
-                                 static_cast<std::uint64_t>(t.nb[1]) * t.ne[1]);
-    };
-    const std::array reads{plane(x.codes), plane(x.group_params),
-                           range(gate.qdata, gate.payload_bytes),
-                           range(up.qdata, up.payload_bytes)};
-    const std::array writes{plane(y.codes), plane(y.group_params), range(workspace.data, bytes)};
-    const auto overlaps = [](Range a, Range b) {
-        return a.bytes > 0 && b.bytes > 0 &&
-               (a.start <= b.start ? b.start - a.start < a.bytes : a.start - b.start < b.bytes);
-    };
-    for (std::size_t i = 0; i < writes.size(); ++i) {
-        for (const Range r : reads) {
-            if (overlaps(writes[i], r)) {
-                throw std::invalid_argument("linear_clamped_swiglu_i8g32: write overlaps an input");
-            }
-        }
-        for (std::size_t j = 0; j < i; ++j) {
-            if (overlaps(writes[i], writes[j])) {
-                throw std::invalid_argument("linear_clamped_swiglu_i8g32: writes overlap");
-            }
-        }
-    }
-    if (bytes == 0) {
-        detail::s8_a8_clamped_swiglu_launch(gate, up, x, y, stream);
-        return;
-    }
-    auto* scratch = static_cast<std::byte*>(workspace.data);
-    Tensor g(scratch, DType::FP32, {p.n, columns});
-    Tensor u(scratch + bytes / 2, DType::FP32, {p.n, columns});
-    detail::s8_a8_linear_pair_launch(p, gate, g, p, up, u, x, stream);
-    clamped_swiglu_i8g32(g, u, y, stream);
 }
 
 } // namespace ninfer::ops
