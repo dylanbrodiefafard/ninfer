@@ -1331,9 +1331,9 @@ Final layout, K0 rounds with DSpark resident, central f, ms per round:
 2. **Fixed-cost fusion (S5).** Each 25 µs per layer is worth about 0.05–0.06 weighted.
 3. **The drafter budget (§3.2, decided in M0).** Each 5 points of 5090 lookup share is about +0.06.
 4. **Time-balanced placement from measured route profiles (S7c, S10)**, then adaptive residency.
-5. **L2 prefetch of the next layer's attention weights while the 5090 waits for the helper at
-   C1–C3.** The 96 MB L2 holds one layer's 90 MB of attention projections. This could hide up to
-   about 1 ms of the 2.94 ms; measured in S11.
+5. **L2 prefetch of the next layer's attention weights.** Not admitted. S13c (§8.2) found
+   substantially faster isolated warm projections, but the bounded `q_a|kv` + `q_b` set does not
+   project a 1% round-time reduction even in the longer C8/C12 one-helper acquire windows.
 6. **Confidence scheduler** (S11, from S9 logs). A few percent at C1 when acceptance is uneven.
 7. **Dense re-quantization of Q5_K to NVFP4 (lossy, D6).** About −1.0 GB per round, so −0.7 ms at
    every C. It needs quality evidence that does not exist yet.
@@ -2289,6 +2289,106 @@ Both candidate decode legs exceeded both baseline legs in seven cells; prose C12
 one pair. No standalone prefill speed claim. Total locked GPU jobs: 86 min 39 s, including the
 final P5 parity recheck, excluding waits and pre-run idle checks.
 
+#### S13c mailbox control, request transport and L2 prefetch (2026-12-02)
+
+No product change. The CUDA control nodes are not launch-bound, the isolated R9700 request payload
+cost falls short of the transport residual, and even an optimistic L2 overlap estimate misses the
+C8/C12 gate. The measurements use the RTX 5090 (CUDA 13.1) and, for transport, the one installed
+gfx1201 R9700 (`0000:13:00.0`, ROCm 7.15 runtime API 71526333). New timings held both GPU locks
+and the build lock; locked jobs took 52 s including the profiler retry. Transport floors and
+acquire windows have not been measured with two helpers.
+
+**Mailbox control (item 3).** Complete C1/C8 CUDA Graphs in the K15/S12a code and prose Nsight
+captures (static and adaptive helper runs). Divide the sum of a node's duration by the sum of
+its spacing from its own start to the immediately following graph node's start. The S12a
+adaptive code medians and the fill range across eight cells are:
+
+| Node | C1 duration / spacing (µs) | C8 duration / spacing (µs) | Fill |
+|---|---:|---:|---:|
+| Top-six selection | 5.408 / 5.504 | 5.504 / 5.600 | 98.3–98.4% |
+| Partition | 2.208 / 2.304 | 3.104 / 3.200 | 95.8–97.3% |
+| Publish | 3.136 / 3.200 | 3.680 / 3.776 | 97.1–97.8% |
+| Join | 1.120 / 1.216 | 1.184 / 1.280 | 91.3–92.0% |
+
+All four exceed the 80% execution-bound threshold, with only 0.06–0.10 µs median gap per node.
+This rules out building the proposed fusion as a launch-spacing fix. It does not rule out an
+arithmetic or data-movement improvement, or establish the timing of the two-bank graph.
+
+**Request transport (item 4).** Archived S12a ROCprof `import_packet` minima were 8.72–8.76 µs
+at W1 and 11.52–12.12 µs at W8 over complete graphs (code and prose). There is no W4. In S12g the
+W9–12 grid-class minima were 13.04–14.36 µs; restricting to the last 439 verified C12 rounds per
+panel gives 88.16 µs (prose) and 126.80 µs (code). The archives do not record compact counts or
+whether the requests were published before import. They cannot determine the ready floor.
+
+A synthetic transport run used unchanged mailbox kernels and the DeepSeek A8 request layout
+(5,808 B per compact column). CUDA finished publishing all 40 slots before HIP submission, so
+publication was guaranteed. Skip/Full/Full/Skip used the same import grid; each leg measured
+16 rounds after two warmups and checked exact compact count and all four payload planes. The
+minimum and median are kernel durations pooled across the two legs of each kind:
+
+| Width | Ready Skip min / median (µs) | Ready full min / median (µs) | Full − Skip, min / median (µs) |
+|---|---:|---:|---:|
+| 1 | 7.16 / 8.68 | 12.52 / 13.40 | 5.36 / 4.72 |
+| 4 | 7.16 / 8.72 | 13.56 / 15.12 | 6.40 / 6.40 |
+| 8 | 7.28 / 9.00 | 15.20 / 17.42 | 7.92 / 8.42 |
+| 12 | 7.20 / 8.92 | 18.24 / 20.20 | 11.04 / 11.28 |
+
+The existing CTA0 entry-to-match clock measured a 6.36–6.48 µs floor, including ingress, first
+poll and the acquire fence. The additional 5–11 µs is exposed payload work on a ready packet
+(read plus staging), not 25–31 µs of bulk PCIe reads. The remainder is not a measurement of
+poll granularity: it includes other request and response work and propagation. Replacing only
+bulk request reads is not a supported explanation or remedy for the whole residual.
+
+**Attention cache (item 5).** The existing S11/S12h public-Op benches, same Op and shape per
+leg, compared a single replayed weight set with a 32-distinct-weight chain in ABBA order. Times
+are means of the per-leg medians (warm / cold in µs, then cold-to-warm ratio):
+
+| Projection | T = 1 | T = 8 |
+|---|---:|---:|
+| `q_b` | 13.62 / 20.09 (1.48×) | 14.02 / 20.40 (1.46×) |
+| `output_b` | 12.36 / 20.20 (1.64×) | 14.44 / 20.51 (1.42×) |
+| `output_a` (grouped, fused I8G32 epilogue) | 8.45 / 16.25 (1.92×) | 10.38 / 16.45 (1.58×) |
+| `q_a\|kv` | 6.26 / 8.26 (1.32×) | 6.36 / 8.37 (1.32×) |
+
+A second ABBA replayed the 36.8 MiB `q_a|kv` + `q_b` set with the incumbent Ops as the cache
+fill, then measured `q_a|kv` → RMSNorm/I8G32 → `q_b`. Each timing leg had 48 samples. The gap
+was either empty, the real join and mHC write/read and coefficient Ops, or the Engram transition
+with its cold 103.1 MiB projection. Both warm legs matched the cold output bitwise. Nsight
+node spans from the first projection to the last give the following retained **latency** benefit
+(µs saved, and fraction of the same-width immediate-warm savings):
+
+| Intervening work | T = 4 | T = 8 | T = 12 |
+|---|---:|---:|---:|
+| None | 4.42 | 4.73 | 8.76 |
+| Ordinary join/mHC | 3.86 (87%) | 4.45 (94%) | 4.77 (54%) |
+| Engram transition | 1.66 (38%) | 1.54 (32%) | 1.54 (18%) |
+
+These percentages are not cache-line hit rates. Single-metric NCU application replay reported
+about 38.6–38.7 MB of demand reads even for the immediate-warm control, so those counters do
+not establish physical residency. The unprofiled graph-event timing also showed about 4 µs
+savings on ordinary transitions; the node capture resolves the event timer's quantization.
+
+The bounded schedule would fork a low-priority stream after local IQ completes, fill just these
+two projection weights during the acquire window, and join before the next `q_a|kv`. Omit the
+last layer and both Engram transitions. The fill alone costs at least 23.0 µs at 1,674.5 GB/s;
+the full 86.3 MiB of attention weights would take 54 µs before overhead and cannot inherit the
+bounded set's survival result. Use S12b's untraced adaptive code replay with one helper, p-less
+1.5, no speculation: count the ordinary transitions whose per-layer mean acquire can cover a
+fill cost, then multiply by the retained latency above. This is an optimistic overlap estimate:
+short individual waits can spill, the transfer itself was not implemented, and stream contention
+and join cost are not charged. A 30 µs fill is a sensitivity point, not a measurement.
+
+| Served shape | Baseline replay (ms) | Mean acquire (µs/layer) | Transitions fitting 23 / 30 / 40 µs (of 37) | Estimated save at 23 / 30 / 40 µs (ms/round) |
+|---|---:|---:|---:|---:|
+| C4 | 12.616 | 48.9 | 30 / 26 / 18 | 0.116 / 0.100 / 0.069 |
+| C8 | 16.621 | 84.4 | 34 / 32 / 30 | 0.151 / 0.142 / 0.133 |
+| C12 | 20.662 | 117.6 | 35 / 34 / 33 | 0.167 / 0.162 / 0.157 |
+
+Even a fill at the read roof projects only **0.91% at C8 and 0.81% at C12**; at 30 µs these fall
+to 0.86% and 0.78%. The `tools.kdev` software-pipeline recipe returns `DRAM / STOP REFUSE` on
+the Q5_K/A8 points at T = 1 and 8, and there is no cross-layer prefetch class. The projected gain
+does not warrant proposing an admission rule. No kernel, Program integration, P5 or served A/B.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -2310,6 +2410,12 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
 | K14 | Attribute the K12 decode intercept (S11j, 2026-11-30) | Code without the estimated mapped-tail penalty spends 8.75 ms/round (C1) and 15.88 ms/round (C8) in the CUDA graph. At C1 the largest terms are dense projections, the resident MoE branch and mHC, not CPU dispatch or a stalled helper join. | Reduce the measured tail-independent path, not the whole 10.17 ms intercept as if it were unexplained overhead. | Prioritize dense decode and mHC at C1, and the per-layer expert balance at C8 after K12. See attribution below. |
+
+**S13c disposition (§8.2).** No launch-spacing fusion for mailbox control (91–98% fill). The
+ready R9700 import's incremental payload work is 5–11 µs, so sizing a transport change against
+the full residual requires measuring both directions, not treating it as a request read. For K7,
+next-layer L2 prefetch is not admitted: the measured ordinary-transition savings and available
+acquire windows project less than 1% at C8/C12, and Engram reduces retained benefit further.
 
 **K14 evidence.** `ninfer-serve` at integration head `d62f5fa7d`, RTX 5090 (CUDA 13.1) and
 one R9700 (`0000:13:00.0`, HIP), static placement, base artifact, `--spec none`, p-less 1.5,
