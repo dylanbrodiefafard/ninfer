@@ -233,7 +233,7 @@ inline constexpr int kMhcMixThreads = kMhcMixSlice / 8;        // 160: eight dim
 inline constexpr int kMhcMixWarps   = kMhcMixThreads / 32;
 static_assert(kMhcMixThreads % 32 == 0);
 
-enum class MhcMixMode : std::uint8_t { Read, Write, Engram };
+enum class MhcMixMode : std::uint8_t { Read, Write, WritePartials, Engram };
 
 struct MhcMixArgs {
     // Residual in and out ([5120, 4, T]); out may equal in.
@@ -243,6 +243,11 @@ struct MhcMixArgs {
     const float* f;
     const float* post;
     const float* comb;
+    // WritePartials: shared [5120,T], optional BF16 remote [5120,C] and I32 map [T].
+    const float* shared;
+    const __nv_bfloat16* remote;
+    const std::int32_t* remote_map;
+    std::int32_t remote_columns;
     // Engram: kv [25600, T] (four keys then the value), gate weight [4, 5120].
     const float* kv;
     const float* gate_weight;
@@ -313,7 +318,9 @@ __device__ __forceinline__ void store8(float* p, const float (&v)[8]) {
 // and thread i the eight dimensions 1280 r + 8 i .. + 7 of all four copies, so an aligned quad
 // of threads holds one 32-row I8G32 group of the read (i8g32_quantize_quad's layout). Engram
 // first reduces its twelve per-copy sums (cluster barrier 1), updates the residual and writes it;
-// Write forms and writes the new residual; the read reduces the mean of squares of its mix
+// Write forms and writes the new residual; WritePartials first sums each dimension's FP32 local
+// partials and the widened BF16 remote partial if the column has one. The read reduces the mean
+// of squares of its mix
 // (cluster barrier 2) and writes BF16 and/or I8G32. A final cluster barrier keeps every CTA's
 // partials alive until all remote reads are done. Shared memory: warp scratch [5][12], partials
 // and totals per phase.
@@ -364,9 +371,32 @@ __global__ void __launch_bounds__(kMhcMixThreads) mhc_mix_kernel(MhcMixArgs a) {
             for (int i = 0; i < 8; ++i) { x[j][i] = fmaf(gate, value[i], x[j][i]); }
             store8(a.x_out + base + kMhcWidth * j + d0, x[j]);
         }
-    } else if constexpr (Mode == MhcMixMode::Write) {
+    } else if constexpr (Mode == MhcMixMode::Write || Mode == MhcMixMode::WritePartials) {
         float f[8];
         load8(a.f + column * kMhcWidth + d0, f);
+        if constexpr (Mode == MhcMixMode::WritePartials) {
+            float shared[8];
+            load8(a.shared + column * kMhcWidth + d0, shared);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { f[i] = __fadd_rn(f[i], shared[i]); }
+            if (a.remote != nullptr) {
+                const std::int64_t c =
+                    a.remote_map == nullptr
+                        ? column
+                        : max(-1, min(a.remote_map[column], a.remote_columns - 1));
+                if (c >= 0) {
+                    const uint4 bits =
+                        *reinterpret_cast<const uint4*>(a.remote + c * kMhcWidth + d0);
+                    const std::uint32_t pairs[] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        f[2 * i] = __fadd_rn(f[2 * i], __uint_as_float(pairs[i] << 16U));
+                        f[2 * i + 1] =
+                            __fadd_rn(f[2 * i + 1], __uint_as_float(pairs[i] & 0xFFFF0000U));
+                    }
+                }
+            }
+        }
         float post[kMhcCopies];
         float comb[16];
 #pragma unroll

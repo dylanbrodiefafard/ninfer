@@ -31,6 +31,10 @@ namespace ninfer::runtime::expert_offload {
 class ExpertHelper;
 }
 
+namespace ninfer::ops {
+struct MhcWritePartials;
+}
+
 namespace ninfer::targets::deepseek_v4_1_flash {
 
 // How a forward writes the sliding-window rows (Section 4.2): ring appends (decode and verify; at
@@ -166,7 +170,7 @@ struct SampledLayout {
  * With `helper` (the expert helper that holds the placement's helper records; borrowed, it must
  * outlive the object) every layer splits its routed experts (plan Section 4.5): the 5090 computes
  * the routes of its local experts (ExpertPlacement::local_experts) while the helper computes the
- * rest, and the helper's BF16 partial is added to the 5090's FP32 sum (ops::iq_expert_join).
+ * rest. The mHC residual write sums the shared, routed and BF16 helper partials.
  * Append forwards (decode and verify) exchange through the helper's decode mailbox: the partition
  * packs the columns with a helper route, and the round's columns must fit the helper's round
  * capacity. Stage forwards (prefill) send every column through its prefill DMA ring, one request
@@ -184,7 +188,7 @@ class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
             std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-            runtime::expert_offload::ExpertHelper* helper = nullptr, Tensor route_counts = {});
+            runtime::expert_offload::ExpertHelper* helper, Tensor route_counts);
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -274,11 +278,12 @@ private:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // The helper's half of layer `layer`'s routed experts, before the 5090's local share: an
     // Append forward partitions and publishes the helper columns, a Stage forward sends every
-    // column. helper_join, after the local share, adds the helper's partial into `routed`.
+    // column. helper_receive orders the transfer of the helper partial and supplies its views
+    // for the residual write.
     void helper_send(std::int32_t layer, std::int32_t t, WindowWrite window, const Tensor& ids,
                      const Tensor& weights, const ops::I8G32Activation& x, cudaStream_t stream);
-    void helper_join(std::int32_t layer, std::int32_t t, WindowWrite window, Tensor& routed,
-                     cudaStream_t stream);
+    void helper_receive(std::int32_t layer, std::int32_t t, WindowWrite window,
+                        ops::MhcWritePartials& partials, cudaStream_t stream);
 #endif
 
     const ModelView& model_;

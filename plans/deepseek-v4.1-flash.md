@@ -586,8 +586,9 @@ are negligible):
    - qr = q_norm(W_qa·x) with Q8_0, then q = W_qb·qr with Q5_K, as [64, 512]. Interleaved RoPE
      rotates dims 448–511.
    - kv = kv_norm(W_kv·x) (Q8_0), with RoPE, then the FP8 E4M3/UE8M0-per-32 state codec. In decode
-     and verify (W ≤ 6 per lane) the row is written to the lane's ring slot `p mod 256`. Prefill
-     uses the staging transaction of §4.2.
+     and verify the ring append to slot `p mod 256` shares a launch with `qr` normalization and
+     I8G32 quantization. Only index layers need the additional BF16 `qr`. Prefill uses the
+     separate SWA staging transaction of §4.2.
 5. **Source layers (2, 8, 14, 20).**
    - The compressor runs at ratio 2 (FP32 per-channel softmax over the pair, with the pending
      half-group) or ratio 1, followed by `compressor.norm`.
@@ -614,9 +615,10 @@ are negligible):
     weights are s/Σs·1.5. Partition the routes by side.
 11. **MoE.**
     - The helper rounds go out first (§4.5).
-    - The 5090 runs the shared expert (Q5_K, clamped SwiGLU) and its local and host-tail experts.
-    - The join adds the helper partials (BF16) to the FP32 local partial.
-    - X'' = hc_post(moe, X', f_post, f_comb).
+    - The 5090 runs the shared expert and its local and host-tail experts. The shared Q5_K
+      gate/up pair writes FP32 projections for `clamped_swiglu_i8g32`.
+    - The mHC write adds the shared FP32 partial to the local routed FP32 partial, then adds
+      the widened BF16 helper partial if present, before X'' = hc_post(moe, X', f_post, f_comb).
 12. **DSpark features.** At L ∈ {37, 38, 39}, the mean of the 4 FP32 copies of the layer input is
     captured per committing column of every DSpark-enabled lane (a 5120-wide FP32-input instance of
     `stream_mean`, §5.3).
@@ -3302,7 +3304,7 @@ exactly between E and base. Held graph/eager and sampling checks passed in every
 All adaptive E and base runs passed P5 and verified all 7,680 routed records. The movement totals
 matched within each panel (122 code and 545 prose commits per run).
 
-**Why F regressed at code B8.** The Nsight Systems graph-node capture did not reproduce the
+**What changed in sampled code B8.** The Nsight Systems graph-node capture did not reproduce the
 regression. The shared gate/up plus SwiGLU was **0.635 → 0.683 ms/round**, while the SWA append
 plus query normalization was **0.270 → 0.171 ms/round** on that trace. S12b's per-round telemetry
 without the profiler reproduced the end-to-end regression in ABBA:
@@ -3314,8 +3316,8 @@ distinct mapped records per round; helper routes rose **493 → 509** and expose
 wait rose only **1.39 → 1.45 ms/round**. Host preparation changed **0.33 → 0.38 ms/round**.
 The extra time is concentrated in the local routed IQ workload on mapped-tail layers, not an
 observed slowdown of an individual fused kernel. Static placement fixes ownership, not which
-experts the autoregressive workload selects. F was dropped; no additional static F+E run was
-needed.
+experts the autoregressive workload selects. F was held out pending the identical-token control
+below.
 
 **Adaptive P5 confirmation, E only.** Each entry gives the range of the two ABBA repeats for
 aggregate decode tok/s, base → E, then the change of the means:
@@ -3348,6 +3350,88 @@ E is enabled. It was neutral in served code C1 and improved served decode by 0.5
 other cells. An additional helper-on JSON-schema request exercised the grammar graph and
 returned the required object. The split follow-up used about 57 minutes of GPU time excluding
 queue waits.
+
+**S12d identical-token control — launch fusions qualify.** Base was E; candidate was E+F.
+The RTX 5090 and one R9700 used the same static placement bytes as the split attribution above.
+Each panel used the same prefix of 1,100 + 8·lane tokens, and `--teacher-forced-speed` submitted
+identical continuation blocks at identical positions in both arms. The p-less 1.5 sampler
+still ran, but its outputs were not fed back. The speed cells used one warm-up and 191 timed
+rounds, with 32 parity steps. Each panel ran ABBA under both GPU locks and the build lock.
+All eight runs passed P5, including within-build exact graph/eager logits and sampling checks.
+
+Aggregate decode tok/s, mean of two runs per arm; each repeat pair favored E+F:
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 106.38 → 107.30 (+0.87%) | 275.35 → 277.78 (+0.88%) | 395.66 → 398.61 (+0.75%) | 470.70 → 474.79 (+0.87%) |
+| Prose | 50.01 → 50.07 (+0.11%) | 84.38 → 84.53 (+0.18%) | 112.06 → 112.15 (+0.08%) | 137.36 → 137.87 (+0.38%) |
+
+Code B8 repeats ranged from 395.20–396.12 tok/s for E and 398.51–398.70 for E+F. Prose B1
+and B8 repeat ranges overlap; those small changes are consistent with a small launch saving
+under a more expensive routed workload, not separately resolved throughput gains.
+
+A separate Nsight Systems graph-node capture used the first 48 code decode graphs per width
+and arm. Raw CUDA kernel durations below are means in **µs per layer**, not critical-path
+sums. `mhc_write` counts only the MoE residual write, not the attention write or Engram mix.
+
+| Arm / kernel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| E: Q5_K gate/up pair | 13.740 | 13.859 | 13.954 | 17.273 |
+| E: clamped SwiGLU + I8G32 | 1.855 | 1.888 | 1.938 | 1.946 |
+| E+F: fused gate/up + SwiGLU + I8G32 | 16.800 | 16.963 | 17.060 | 17.945 |
+| E: SWA ring append | 3.347 | 3.627 | 4.752 | 4.584 |
+| E: query RMSNorm + I8G32 | 1.994 | 1.991 | 2.006 | 2.019 |
+| E+F: fused SWA append + query RMSNorm/I8G32 | 4.247 | 4.268 | 4.283 | 4.265 |
+| E: shared residual add | 1.100 | 1.205 | 1.237 | 1.239 |
+| E: helper join | 1.064 | 1.205 | 1.204 | 1.188 |
+| E: `mhc_write` | 3.322 | 3.401 | 3.373 | 3.301 |
+| E+F: `mhc_write` with shared and helper partials | 3.522 | 3.585 | 3.568 | 3.526 |
+
+The fused shared projection was slower than its two kernels at B1/B4/B8; the other fusions
+more than offset it. The batch removed 160 kernels per round (four per layer): 1,138 → 978 at
+B1/B4/B8 and 1,178 → 1,018 at B12. The corresponding mean graph spans were 9.31 → 9.20,
+14.42 → 14.31, 20.03 → 19.86 and 25.43 → 25.26 ms. This qualified F on controlled speed, not
+one-helper adaptive serving with a mapped tail. This is not a two-helper speed measurement.
+The five affected Op suites passed on the E+F build; the reviewed kernels passed memcheck,
+racecheck and synccheck. This follow-up used about 17 minutes of GPU time excluding queue waits.
+
+**S12d F2 — retain the SWA/query and MoE-tail fusions.** F2 restores the FP32 `linear_pair`
+followed by `clamped_swiglu_i8g32` and removes the fused shared gate/up path. To compare F2
+against both prior arms under the same conditions, the same teacher-forced static P5 workload
+ran in nested ABBA order: E, E+F, E+F2, E+F2, E+F, E. It used the same prompts, positions,
+continuation IDs, static placement bytes, 191 timed rounds per cell, and three locks as above.
+
+Aggregate decode tok/s, means over two repeats per arm (**E / E+F / E+F2**):
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 106.09 / 107.34 / **107.46** | 274.64 / 277.69 / **277.75** | 393.73 / 397.96 / **399.19** | 468.42 / 473.63 / **474.20** |
+| Prose | 49.53 / 49.55 / **49.74** | 82.51 / 81.91 / **82.92** | 108.98 / 108.74 / **110.34** | 133.29 / 133.87 / **134.12** |
+
+F2 beat E in both repeats of each cell and tied or beat F. The F2 and F repeat ranges overlap
+at code B4 and at B12 on both panels, so those cells do not establish a speedup over F. Both
+arms' code B8 repeat ranges are separated (397.59–398.33 for F and 399.13–399.26 for F2).
+All twelve P5 runs passed, including the exact within-build graph/eager checks.
+
+Paired Nsight Systems runs captured 48 teacher-forced code graphs per width and arm. Raw CUDA
+kernel durations are means in **µs per layer**, not critical-path sums:
+
+| Arm / kernel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| F: fused gate/up + SwiGLU + I8G32 | 16.768 | 16.951 | 17.060 | 17.938 |
+| F2: Q5_K gate/up pair | 13.731 | 13.851 | 13.967 | 17.256 |
+| F2: clamped SwiGLU + I8G32 | 1.848 | 1.890 | 1.940 | 1.939 |
+| F: fused SWA append + query RMSNorm/I8G32 | 4.235 | 4.265 | 4.277 | 4.261 |
+| F2: fused SWA append + query RMSNorm/I8G32 | 4.235 | 4.267 | 4.280 | 4.261 |
+| F: `mhc_write` with shared and helper partials | 3.510 | 3.578 | 3.557 | 3.519 |
+| F2: `mhc_write` with shared and helper partials | 3.507 | 3.573 | 3.555 | 3.516 |
+
+At B12 the unfused shared path takes 1.26 µs/layer longer than F, but the full graph did not
+regress: F → F2 mean spans were 9.248 → 9.163, 14.363 → 14.279, 19.934 → 19.893 and
+25.352 → 25.330 ms at B1/B4/B8/B12. F2 adds 40 launches relative to F but still saves 120 per
+round relative to E. F2 replaces F. All six affected Op suites passed; memcheck, racecheck and
+synccheck were clean on the five sanitizer cases. The split used 25.3 minutes of GPU time
+excluding queue waits.
 
 ## 9. Risks, open questions and user decisions
 

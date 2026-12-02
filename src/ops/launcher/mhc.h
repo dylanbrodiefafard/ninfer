@@ -19,7 +19,8 @@ void mhc_coefficients_launch(const Tensor& x, const Tensor& fn, const Tensor& sc
                              float* partials, cudaStream_t stream);
 void mhc_read_launch(const Tensor& x, const MhcRead& read, cudaStream_t stream);
 void mhc_write_launch(const Tensor& f, const Tensor& x_in, const Tensor& post, const Tensor& comb,
-                      Tensor& x_out, const MhcRead* then, cudaStream_t stream);
+                      Tensor& x_out, const MhcRead* then, const MhcWritePartials* partials,
+                      cudaStream_t stream);
 void engram_gate_inject_launch(const Tensor& kv, const Tensor& gate_weight, Tensor& x,
                                const MhcRead* then, cudaStream_t stream);
 // Exactly one of rows (staged) and table (with row_ids) is non-null.

@@ -11,7 +11,6 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/mhc.h"
-#include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/sqrt_softplus_route.h"
 
@@ -262,7 +261,7 @@ void Dspark::draft(std::int32_t rows, std::int32_t hops, const ops::SamplingConf
         DeviceArena expert_workspace(w.expert_workspace);
         ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.dspark_table(s), nullptr,
                                 routed, expert_workspace, stream);
-        ops::residual_add(shared, routed, stream);
+        const ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
 
         // The FFN write, fused with the next stage's attention read or, after the last stage,
         // the head read with the drafter's norm.
@@ -270,10 +269,10 @@ void Dspark::draft(std::int32_t rows, std::int32_t hops, const ops::SamplingConf
             const ops::MhcRead read{
                 f_pre, weights_.stages.at(static_cast<std::size_t>(s) + 1).attention_norm, nullptr,
                 &attention_input_i8};
-            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream);
+            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream, &partials);
         } else {
             const ops::MhcRead read{f_pre, weights_.norm, nullptr, &head_input_i8};
-            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream);
+            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream, &partials);
         }
     }
 

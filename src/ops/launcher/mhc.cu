@@ -89,7 +89,8 @@ void mhc_read_launch(const Tensor& x, const MhcRead& read, cudaStream_t stream) 
 }
 
 void mhc_write_launch(const Tensor& f, const Tensor& x_in, const Tensor& post, const Tensor& comb,
-                      Tensor& x_out, const MhcRead* then, cudaStream_t stream) {
+                      Tensor& x_out, const MhcRead* then, const MhcWritePartials* partials,
+                      cudaStream_t stream) {
     MhcMixArgs args{};
     args.x_in  = static_cast<const float*>(x_in.data);
     args.x_out = static_cast<float*>(x_out.data);
@@ -97,7 +98,15 @@ void mhc_write_launch(const Tensor& f, const Tensor& x_in, const Tensor& post, c
     args.post  = static_cast<const float*>(post.data);
     args.comb  = static_cast<const float*>(comb.data);
     fill_read(args, then);
-    launch_mix<MhcMixMode::Write>(args, x_in.ne[2], stream);
+    if (partials == nullptr) {
+        launch_mix<MhcMixMode::Write>(args, x_in.ne[2], stream);
+        return;
+    }
+    args.shared         = static_cast<const float*>(partials->shared.data);
+    args.remote         = static_cast<const __nv_bfloat16*>(partials->remote.data);
+    args.remote_map     = static_cast<const std::int32_t*>(partials->remote_map.data);
+    args.remote_columns = partials->remote.ne[1];
+    launch_mix<MhcMixMode::WritePartials>(args, x_in.ne[2], stream);
 }
 
 void engram_gate_inject_launch(const Tensor& kv, const Tensor& gate_weight, Tensor& x,

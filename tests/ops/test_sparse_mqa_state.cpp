@@ -2,6 +2,8 @@
 // of the row norms, pooling and rotations (forward.py), compared through the codec boundary rule
 // of sparse_mqa_codec_check.h; placement, untouched state and the raw copies compare exactly.
 
+#include "core/cuda_event.h"
+#include "core/decode_graph.h"
 #include "ninfer/ops/sparse_mqa.h"
 
 #include "ops/op_tester.h"
@@ -12,6 +14,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <numeric>
@@ -46,15 +49,17 @@ int check_swa_column(const std::vector<float>& kv, const std::vector<float>& wei
     return ref::check_swa_row(y.data(), row, label);
 }
 
-int run_swa_append(bool yarn, std::uint32_t seed) {
+enum class AppendProfile { KvOnly, QueryCodes, QueryCodesAndBf16 };
+
+int run_swa_append(bool yarn, std::uint32_t seed, AppendProfile profile = AppendProfile::KvOnly) {
     constexpr int kLanes = 3;
     // Lane, position: decode columns, a verify block of one lane, padding and an invalid lane.
     const std::vector<int> lanes     = {0, 1, 2, 2, 2, 2, 1, 0, 5, -1};
     const std::vector<int> positions = {0, 255, 300000, 300001, 300002, 300003, 1 << 23, 77, 9, 4};
-    const int t                      = static_cast<int>(lanes.size());
-    std::vector<int> pos             = positions;
-    pos[7]                           = -1; // padding column
-    const std::vector<float> kv      = random_rows(static_cast<std::size_t>(t) * 512, seed, 3.0F);
+    const int t = profile == AppendProfile::QueryCodes ? 1 : static_cast<int>(lanes.size());
+    std::vector<int> pos        = positions;
+    pos[7]                      = -1; // padding column
+    const std::vector<float> kv = random_rows(static_cast<std::size_t>(t) * 512, seed, 3.0F);
     std::vector<float> weight(512);
     fill_uniform(weight, seed + 1, 0.5F, 1.5F);
 
@@ -68,16 +73,95 @@ int run_swa_append(bool yarn, std::uint32_t seed) {
     Tensor w_t(d_w.p, DType::FP32, {512});
     Tensor pos_t(d_pos.p, DType::I32, {t});
     Tensor lanes_t(d_lanes.p, DType::I32, {t});
-    ops::swa_kv_append(kv_t, w_t, pos_t, lanes_t,
-                       yarn ? ops::TailRope::Theta160000Yarn16 : ops::TailRope::Theta10000, view,
-                       nullptr);
-    cuda_synchronize();
+    const auto rope = yarn ? ops::TailRope::Theta160000Yarn16 : ops::TailRope::Theta10000;
+    int failures    = 0;
+    if (profile == AppendProfile::KvOnly) {
+        ops::swa_kv_append(kv_t, w_t, pos_t, lanes_t, rope, view, nullptr);
+        cuda_synchronize();
+    } else {
+        constexpr int dim = ops::kSwaNormalizedQueryDim;
+        constexpr ReductionCriterion kBf16Criterion{0x1p-8, 0.0, 0x1p-7};
+        constexpr double kNormProfile = 0x1p-14;
+        const bool bf16               = profile == AppendProfile::QueryCodesAndBf16;
+        auto query = random_rows(static_cast<std::size_t>(t) * dim, seed + 2, 0.3F);
+        if (bf16) { std::fill_n(query.begin() + dim, dim, 0.0F); }
+        std::vector<float> gain(dim);
+        fill_uniform(gain, seed + 3, 0.5F, 1.5F);
+        const DeviceBuffer d_q = to_device(query), d_gain = to_device(gain);
+        const Tensor q(d_q.p, DType::FP32, {dim, t}), g(d_gain.p, DType::FP32, {dim});
+        const int capacity      = t + 3;
+        const std::size_t elems = static_cast<std::size_t>(capacity) * dim;
+        GuardedDeviceBuffer codes(elems);
+        GuardedDeviceBuffer params(elems / 32 * 2 * sizeof(float));
+        GuardedDeviceBuffer bf(query.size() * sizeof(std::uint16_t));
+        Tensor query_bf16(bf.data(), DType::BF16, {dim, t});
+        const ops::I8G32Activation storage{
+            Tensor(codes.data(), DType::I8, {32, capacity, dim / 32}),
+            Tensor(params.data(), DType::FP32, {2, capacity, dim / 32})};
+        auto query_i8 = ops::i8g32_activation_columns(storage, 0, t);
+        const CudaStream stream;
+        const auto enqueue = [&] {
+            ops::swa_kv_append_normalized_query(kv_t, w_t, pos_t, lanes_t, rope, view, q, g,
+                                                query_i8, bf16 ? &query_bf16 : nullptr,
+                                                stream.get());
+        };
+        if (bf16) {
+            DecodeGraphDefinition definition;
+            definition.capture(stream.get(), enqueue);
+            DecodeGraphExecutable executable;
+            executable.instantiate(definition);
+            executable.launch(stream.get());
+            cuda_check(cudaStreamSynchronize(stream.get()), "normalized query graph");
+        } else {
+            enqueue();
+            cuda_check(cudaStreamSynchronize(stream.get()), "normalized query");
+        }
+        std::vector<double> want(query.begin(), query.end());
+        for (int c = 0; c < t; ++c) {
+            ref::rmsnorm(want.data() + static_cast<std::size_t>(c) * dim, dim, gain.data());
+        }
+        if (bf16) {
+            failures += verify_reduction("SWA BF16 query", from_device_bf16(bf.data(), want.size()),
+                                         want, kBf16Criterion);
+        }
+        const auto c8 = from_device<std::int8_t>(codes.data(), elems);
+        const auto p  = from_device<float>(params.data(), elems / 16);
+        for (int c = 0; c < t; ++c) {
+            for (int group = 0; group < dim / 32; ++group) {
+                const std::size_t slot = static_cast<std::size_t>(group) * capacity + c;
+                const std::size_t first =
+                    static_cast<std::size_t>(c) * dim + std::size_t{32} * group;
+                const float scale = p[2 * slot];
+                double amax       = 0.0;
+                double error      = 0.0;
+                int sum           = 0;
+                bool valid        = std::isfinite(scale) && scale >= 0.0F;
+                for (int d = 0; d < 32; ++d) {
+                    // NOLINTNEXTLINE(bugprone-signed-char-misuse): I8G32 codes are signed values.
+                    const int code = static_cast<int>(c8[slot * 32 + d]);
+                    sum += code;
+                    amax  = std::max(amax, std::fabs(want[first + d]));
+                    error = std::max(
+                        error, std::fabs(code * static_cast<double>(scale) - want[first + d]));
+                    valid &= code >= -127 && (scale != 0.0F || code == 0);
+                }
+                if (!valid || p[2 * slot + 1] != scale * static_cast<float>(sum) ||
+                    std::fabs(127.0 * scale - amax) > kNormProfile * amax ||
+                    error > 0.501 * scale + kNormProfile * amax) {
+                    std::cerr << "SWA I8G32 query mismatch at column " << c << " group " << group
+                              << '\n';
+                    ++failures;
+                }
+            }
+        }
+        failures += codes.verify_guards("SWA query codes") +
+                    params.verify_guards("SWA query params") + bf.verify_guards("SWA BF16 query");
+    }
     std::vector<std::uint8_t> got(ring_bytes);
     ring.copy_to_host(got.data(), got.size());
 
     const std::string label = std::string("swa_kv_append ") + (yarn ? "yarn" : "theta10000");
     std::vector<bool> written(ring_bytes, false);
-    int failures = 0;
     for (int c = 0; c < t; ++c) {
         if (pos[c] < 0 || lanes[c] < 0 || lanes[c] >= kLanes) { continue; }
         const std::size_t offset =
@@ -370,6 +454,8 @@ int main(int argc, char** argv) {
     try {
         const bool sanitizer = sanitizer_scope(argc, argv);
         failures += run_swa_append(true, 21U);
+        failures += run_swa_append(true, 23U, AppendProfile::QueryCodesAndBf16);
+        failures += run_swa_append(false, 24U, AppendProfile::QueryCodes);
         if (!sanitizer) { failures += run_swa_append(false, 22U); }
         failures += run_swa_stage_commit(31U);
         failures += run_compress(2, 41U);

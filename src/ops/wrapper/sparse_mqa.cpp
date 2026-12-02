@@ -4,8 +4,10 @@
 #include "ops/common/i8g32_activation_check.h"
 #include "ops/launcher/sparse_mqa.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -86,6 +88,39 @@ void require_weight(const Tensor& t, DType dtype, std::int32_t n0, std::int32_t 
     require_dense(t, dtype, n0, n1, 1, op, name);
 }
 
+std::int32_t require_swa_append(const Tensor& kv, const Tensor& weight, const Tensor& positions,
+                                const Tensor& lanes, const SwaRing& ring, const char* op) {
+    const std::int32_t t = require_columns(positions, op);
+    require_dense(lanes, DType::I32, t, 1, 1, op, "lanes");
+    require_dense(kv, DType::FP32, kSwaRowDim, t, 1, op, "kv");
+    require_weight(weight, DType::FP32, kSwaRowDim, 1, op, "norm_weight");
+    require_ring(ring, op);
+    return t;
+}
+
+struct RowSpan {
+    std::uintptr_t start = 0;
+    std::uint64_t bytes  = 0;
+};
+
+// Dense rows or validated row/group strides; empty view omitted.
+RowSpan row_span(const Tensor& t, const char* op) {
+    if (t.data == nullptr) { return {}; }
+    if (t.ne[2] == 1) { return {reinterpret_cast<std::uintptr_t>(t.data), t.bytes()}; }
+    const auto stride    = static_cast<std::uint64_t>(t.nb[2]);
+    const auto row_bytes = static_cast<std::uint64_t>(t.nb[1]) * t.ne[1];
+    const auto preceding = static_cast<std::uint64_t>(t.ne[2] - 1);
+    if (preceding > (std::numeric_limits<std::int64_t>::max() - row_bytes) / stride) {
+        fail(op, "row span exceeds device indexing range");
+    }
+    return {reinterpret_cast<std::uintptr_t>(t.data), preceding * stride + row_bytes};
+}
+
+bool overlaps(RowSpan a, RowSpan b) {
+    return a.bytes != 0 && b.bytes != 0 &&
+           (a.start <= b.start ? b.start - a.start < a.bytes : a.start - b.start < b.bytes);
+}
+
 } // namespace
 
 void kv_row_encode(const Tensor& x, KvRowCodec codec, Tensor& codes, Tensor& scales,
@@ -121,13 +156,39 @@ void kv_row_encode(const Tensor& x, KvRowCodec codec, Tensor& codes, Tensor& sca
 
 void swa_kv_append(const Tensor& kv, const Tensor& norm_weight, const Tensor& positions,
                    const Tensor& lanes, TailRope rope, SwaRing& ring, cudaStream_t stream) {
-    constexpr const char* kOp = "swa_kv_append";
-    const std::int32_t t      = require_columns(positions, kOp);
-    require_dense(lanes, DType::I32, t, 1, 1, kOp, "lanes");
-    require_dense(kv, DType::FP32, kSwaRowDim, t, 1, kOp, "kv");
-    require_weight(norm_weight, DType::FP32, kSwaRowDim, 1, kOp, "norm_weight");
-    require_ring(ring, kOp);
+    require_swa_append(kv, norm_weight, positions, lanes, ring, "swa_kv_append");
     detail::swa_kv_row_launch(kv, norm_weight, positions, &lanes, rope, &ring, nullptr, stream);
+}
+
+void swa_kv_append_normalized_query(const Tensor& kv, const Tensor& kv_weight,
+                                    const Tensor& positions, const Tensor& lanes, TailRope rope,
+                                    SwaRing& ring, const Tensor& q, const Tensor& query_weight,
+                                    I8G32Activation& query_i8, Tensor* query_bf16,
+                                    cudaStream_t stream) {
+    constexpr const char* kOp = "swa_kv_append_normalized_query";
+    constexpr auto dim        = kSwaNormalizedQueryDim;
+    const std::int32_t t      = require_swa_append(kv, kv_weight, positions, lanes, ring, kOp);
+    require_dense(q, DType::FP32, dim, t, 1, kOp, "q");
+    require_weight(query_weight, DType::FP32, dim, 1, kOp, "query_weight");
+    if (detail::validate_i8g32_activation(query_i8, dim, kOp) != t) {
+        fail(kOp, "query output column count differs from the input");
+    }
+    if (query_bf16 != nullptr) {
+        require_dense(*query_bf16, DType::BF16, dim, t, 1, kOp, "query_bf16");
+    }
+    const std::array writes{row_span(ring.rows, kOp), row_span(query_i8.codes, kOp),
+                            row_span(query_i8.group_params, kOp),
+                            query_bf16 == nullptr ? RowSpan{} : row_span(*query_bf16, kOp)};
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+        for (const Tensor* read : {&kv, &kv_weight, &positions, &lanes, &q, &query_weight}) {
+            if (overlaps(writes[i], row_span(*read, kOp))) { fail(kOp, "output overlaps input"); }
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (overlaps(writes[i], writes[j])) { fail(kOp, "outputs overlap"); }
+        }
+    }
+    detail::swa_kv_append_normalized_query_launch(kv, kv_weight, positions, lanes, rope, ring, q,
+                                                  query_weight, query_i8, query_bf16, stream);
 }
 
 void swa_kv_stage(const Tensor& kv, const Tensor& norm_weight, const Tensor& positions,

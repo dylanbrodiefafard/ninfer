@@ -89,45 +89,6 @@ __global__ void __launch_bounds__(kActivationThreads)
         value;
 }
 
-// iq_expert_join: grid (5120 / (8 x 128), T), block 128; thread i of block (b, t) owns hidden rows
-// [8 (128 b + i), +8) of token t: one 16-byte BF16 load and two FP32 float4 read-modify-writes.
-constexpr int kJoinThreads = 128;
-constexpr int kJoinBlocks  = kIqExpertHidden / (8 * kJoinThreads);
-static_assert(kJoinBlocks * 8 * kJoinThreads == kIqExpertHidden);
-
-__device__ inline float widen_low(std::uint32_t pair) { return __uint_as_float(pair << 16U); }
-
-__device__ inline float widen_high(std::uint32_t pair) {
-    return __uint_as_float(pair & 0xFFFF0000U);
-}
-
-__global__ void __launch_bounds__(kJoinThreads)
-    join_kernel(const std::uint16_t* __restrict__ remote, int columns,
-                const std::int32_t* __restrict__ compact_map, float* __restrict__ y) {
-    const int token = static_cast<int>(blockIdx.y);
-    const int c =
-        compact_map == nullptr ? token : max(-1, min(__ldg(compact_map + token), columns - 1));
-    if (c < 0) { return; }
-    const int row =
-        8 * (static_cast<int>(blockIdx.x) * kJoinThreads + static_cast<int>(threadIdx.x));
-    const uint4 bits = __ldg(reinterpret_cast<const uint4*>(
-        remote + static_cast<std::int64_t>(c) * kIqExpertHidden + row));
-    auto* out =
-        reinterpret_cast<float4*>(y + static_cast<std::int64_t>(token) * kIqExpertHidden + row);
-    float4 lo = out[0];
-    float4 hi = out[1];
-    lo.x += widen_low(bits.x);
-    lo.y += widen_high(bits.x);
-    lo.z += widen_low(bits.y);
-    lo.w += widen_high(bits.y);
-    hi.x += widen_low(bits.z);
-    hi.y += widen_high(bits.z);
-    hi.z += widen_low(bits.w);
-    hi.w += widen_high(bits.w);
-    out[0] = lo;
-    out[1] = hi;
-}
-
 } // namespace
 
 void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_stride,
@@ -203,14 +164,6 @@ void iq_expert_route_counts_launch(const std::int32_t* expert_ids, std::int64_t 
                                    cudaStream_t stream) {
     route_count_kernel<<<static_cast<unsigned>(layers), kRouteCountThreads, 0, stream>>>(
         expert_ids, layer_stride, kIqExpertRoutesPerToken * tokens, counts);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
-                           const std::int32_t* compact_map, float* y, std::int32_t tokens,
-                           cudaStream_t stream) {
-    join_kernel<<<dim3(kJoinBlocks, static_cast<unsigned>(tokens)), kJoinThreads, 0, stream>>>(
-        remote, columns, compact_map, y);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -19,6 +19,12 @@ void swa_kv_row_launch(const Tensor& kv, const Tensor& norm_weight, const Tensor
                        const Tensor* lanes, TailRope rope, const SwaRing* ring,
                        const SwaStaging* staging, cudaStream_t stream);
 
+void swa_kv_append_normalized_query_launch(const Tensor& kv, const Tensor& kv_weight,
+                                           const Tensor& positions, const Tensor& lanes,
+                                           TailRope rope, SwaRing& ring, const Tensor& q,
+                                           const Tensor& query_weight, I8G32Activation& query_i8,
+                                           const Tensor* query_bf16, cudaStream_t stream);
+
 void swa_ring_commit_launch(const SwaStaging& staging, std::int32_t count, std::int32_t lane,
                             SwaRing& ring, cudaStream_t stream);
 

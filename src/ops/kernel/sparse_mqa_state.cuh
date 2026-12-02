@@ -5,6 +5,7 @@
 // commit, the compressor and its pending commit.
 
 #include "ops/common/kv_row_codec.cuh"
+#include "ops/common/rms_i8g32.cuh"
 #include "ops/common/tail_rope.cuh"
 
 #include <cuda_bf16.h>
@@ -49,20 +50,16 @@ __device__ __forceinline__ void rotate_lane_tail(float (&values)[N], int first, 
     }
 }
 
-// swa_kv_append / swa_kv_stage. One warp per column (8 per CTA); lane l owns dimensions
-// [16 l, 16 l + 16): it loads them, the warp reduces the mean of squares, lanes 28..31 rotate the
-// tail, and the shared encoder writes the 528-byte row. Destination: ring slot position mod 256 of
-// the column's lane (Staged = false) or staging row position - staging_start (Staged = true).
+// One warp encodes a 16-byte-aligned 528-byte row. Lane l owns dimensions [16 l, 16 l + 16)
+// and participates in the square and scale reductions; lanes 28..31 rotate the tail.
 template <bool Staged>
-__global__ void swa_kv_row_kernel(const float* __restrict__ kv, const float* __restrict__ weight,
-                                  const std::int32_t* __restrict__ positions,
-                                  const std::int32_t* __restrict__ lanes, std::int32_t columns,
-                                  detail::TailRopeFreqs freqs, std::uint8_t* __restrict__ rows,
-                                  std::int64_t lane_stride, std::int32_t lane_count,
-                                  std::int32_t staging_start, std::int32_t staging_rows) {
-    const int lane   = static_cast<int>(threadIdx.x) % 32;
-    const int column = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / 32);
-    if (column >= columns) { return; }
+__device__ __forceinline__ void
+swa_kv_row(const float* __restrict__ kv, const float* __restrict__ weight,
+           const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ lanes,
+           detail::TailRopeFreqs freqs, std::uint8_t* __restrict__ rows, std::int64_t lane_stride,
+           std::int32_t lane_count, std::int32_t staging_start, std::int32_t staging_rows,
+           int column) {
+    const int lane     = static_cast<int>(threadIdx.x) % 32;
     const int position = positions[column];
     std::uint8_t* row  = nullptr;
     if constexpr (Staged) {
@@ -97,6 +94,72 @@ __global__ void swa_kv_row_kernel(const float* __restrict__ kv, const float* __r
     for (int i = 0; i < 16; ++i) { v[i] = v[i] * scale * weight[16 * lane + i]; }
     rotate_lane_tail(v, 16 * lane, kSwaRowDim - detail::kTailRopeDims, position, freqs, false);
     detail::encode_e4m3_ue8m0_row(v, lane, row);
+}
+
+// One warp per column (8 per CTA) writes its ring or staging row via warp-local exchange only.
+template <bool Staged>
+__global__ void swa_kv_row_kernel(const float* __restrict__ kv, const float* __restrict__ weight,
+                                  const std::int32_t* __restrict__ positions,
+                                  const std::int32_t* __restrict__ lanes, std::int32_t columns,
+                                  detail::TailRopeFreqs freqs, std::uint8_t* __restrict__ rows,
+                                  std::int64_t lane_stride, std::int32_t lane_count,
+                                  std::int32_t staging_start, std::int32_t staging_rows) {
+    const int column = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+    if (column < columns) {
+        swa_kv_row<Staged>(kv, weight, positions, lanes, freqs, rows, lane_stride, lane_count,
+                           staging_start, staging_rows, column);
+    }
+}
+
+inline constexpr int kSwaQueryWarps   = kSwaNormalizedQueryDim / 256;
+inline constexpr int kSwaQueryThreads = 32 * (kSwaQueryWarps + 1);
+
+struct SwaNormalizedQueryArgs {
+    const float* input;
+    const float* weight;
+    std::uint8_t* codes;
+    float2* params;
+    std::int64_t capacity;
+    __nv_bfloat16* bf16;
+};
+
+// One CTA per column. Warp 5 encodes and appends the KV row. The first five warps each reduce
+// 256 FP32 query dimensions and publish one sum in shared memory. One CTA barrier makes
+// those sums visible; each query warp merges them in ascending order, then normalizes its
+// eight dimensions per lane. Each aligned quad quantizes its 32-row group. Inputs, the ring
+// and BF16 output are 16-byte aligned; I8G32 planes follow the activation view contract.
+__global__ void __launch_bounds__(kSwaQueryThreads)
+    swa_kv_append_normalized_query_kernel(const float* kv, const float* weight,
+                                          const std::int32_t* positions, const std::int32_t* lanes,
+                                          detail::TailRopeFreqs freqs, std::uint8_t* rows,
+                                          std::int64_t lane_stride, std::int32_t lane_count,
+                                          SwaNormalizedQueryArgs q) {
+    __shared__ float warp_sums[kSwaQueryWarps];
+    const int column = static_cast<int>(blockIdx.x);
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp   = thread / 32;
+    const auto base  = static_cast<std::int64_t>(column) * kSwaNormalizedQueryDim;
+    const int first  = thread * 8;
+    float v[8];
+    if (warp == kSwaQueryWarps) {
+        swa_kv_row<false>(kv, weight, positions, lanes, freqs, rows, lane_stride, lane_count, 0, 0,
+                          column);
+    } else {
+        rms_i8g32_load8(q.input + base + first, v);
+        const float partial = rms_i8g32_warp_squares(v);
+        if ((thread & 31) == 0) { warp_sums[warp] = partial; }
+    }
+    __syncthreads();
+    if (warp == kSwaQueryWarps) { return; }
+    float squares = 0.0F;
+#pragma unroll
+    for (int w = 0; w < kSwaQueryWarps; ++w) { squares += warp_sums[w]; }
+    const float scale = rsqrtf(squares / static_cast<float>(kSwaNormalizedQueryDim) + 1e-20F);
+    float gain[8];
+    rms_i8g32_load8(q.weight + first, gain);
+    const std::int64_t slot = static_cast<std::int64_t>(first / 32) * q.capacity + column;
+    rms_i8g32_store(v, gain, scale, first, q.codes, q.params, slot,
+                    q.bf16 != nullptr ? q.bf16 + base : nullptr);
 }
 
 // swa_ring_commit: one thread per 16-byte word of the copied rows.
