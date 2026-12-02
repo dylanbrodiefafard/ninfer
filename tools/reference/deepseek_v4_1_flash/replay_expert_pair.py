@@ -11,6 +11,7 @@ sets within synthetic contiguous rounds, not measured concurrent batches or elap
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 from pathlib import Path
 
@@ -18,7 +19,9 @@ import numpy as np
 
 from .expert_pair_placement import (
     CASES,
+    COLUMN_BYTES,
     EXPERTS,
+    FAST_LINK,
     LAYERS,
     READ_RATES,
     ROUNDS,
@@ -87,10 +90,30 @@ def counts(sequences: list[np.ndarray]) -> np.ndarray:
 
 
 def groups(sequences: list[np.ndarray], width: int) -> np.ndarray:
-    # Disjoint rounds within one sequence, evenly subsampled across the full panel when capped.
-    grouped = np.concatenate(
-        [seq[: len(seq) // width * width].reshape(-1, width, LAYERS, ROUTES) for seq in sequences]
-    )
+    # Disjoint positions in sequence order. If there are fewer sequences than columns, visit
+    # each available lane once before repeating a lane within the same round (a width proxy).
+    if width == 1:
+        grouped = np.concatenate(sequences)[:, None]
+    else:
+        lanes = min(width, len(sequences))
+        available = [(-len(seq), i) for i, seq in enumerate(sequences)]
+        heapq.heapify(available)
+        rounds = []
+        while len(available) >= lanes:
+            batch = []
+            for start in range(0, width, lanes):
+                step = min(lanes, width - start)
+                if len(available) < step:
+                    break
+                picked = [heapq.heappop(available) for _ in range(step)]
+                for remaining, i in picked:
+                    batch.append(sequences[i][remaining])
+                    if remaining < -1:
+                        heapq.heappush(available, (remaining + 1, i))
+            if len(batch) == width:
+                rounds.append(batch)
+        grouped = np.asarray(rounds)
+
     if len(grouped) == 0:
         raise ValueError(f"no width-{width} rounds")
     if len(grouped) > CAP_ROUNDS:
@@ -119,16 +142,36 @@ def payload(sizes: np.ndarray, records: np.ndarray) -> int:
     return int(sizes[records // EXPERTS].sum())
 
 
-def side_times(distinct, columns, size, cold_link):
+def side_times(distinct, columns, size, cold_link, exchange=(30e-6, 30e-6)):
     return np.stack(
         decode_sides(
             [distinct[..., i] * (size / READ_RATES[i]) for i in (P, HOT, COLD)],
             [columns[..., i] for i in (HOT, COLD)],
             [distinct[..., i] > 0 for i in (HOT, COLD)],
             cold_link,
+            exchange,
         ),
         axis=-1,
     )
+
+
+def interleaved_mirrors(owner, order, sizes, budgets):
+    """Keep the S10 P tier and interleave the remote tier by rank and occupied bytes."""
+    durable = owner.copy()
+    used = [0, 0, 0]
+    for code in order[owner[order] != P]:
+        size = sizes[code // EXPERTS]
+        candidates = [side for side in (HOT, COLD) if used[side] + size <= budgets[side]]
+        if not candidates:
+            raise ValueError("interleaved placement does not fit both banks")
+        side = min(candidates, key=lambda side: used[side])
+        used[side] += size
+        durable[code] = side
+    alternate = durable.copy()
+    for src, dst in ((HOT, COLD), (COLD, HOT)):
+        mirrored = ranked_prefix(order[durable[order] == src], sizes, budgets[dst] - used[dst])
+        alternate[mirrored] = dst
+    return durable, alternate
 
 
 class LayerRoutes:
@@ -154,7 +197,7 @@ class LayerRoutes:
         distinct, col_routes = self.features(owner)
         return side_times(distinct, (col_routes != 0).sum(axis=1), self.size, self.cold_link)
 
-    def water_fill(self, owner, alternate):
+    def water_fill(self, owner, alternate, *, perturbed=False):
         """Starting at each durable owner, greedily flip the best improving active record.
 
         All columns using a record follow the same decision. Candidates are ordered by expert
@@ -163,9 +206,11 @@ class LayerRoutes:
         candidates = np.flatnonzero((alternate != owner) & np.isin(np.arange(EXPERTS), self.routes))
         distinct, col_routes = self.features(owner)
         columns = (col_routes != 0).sum(axis=1)
-        current = side_times(distinct, columns, self.size, self.cold_link)
+        decision_link = self.cold_link / 1.5 if perturbed else self.cold_link
+        exchange = (37.5e-6, 45e-6) if perturbed else (30e-6, 30e-6)
+        current = side_times(distinct, columns, self.size, decision_link, exchange)
         if candidates.size == 0:
-            return current
+            return self.static(owner)
         uses = (self.routes[..., None] == candidates).any(axis=2)
         eligible = uses.any(axis=1)
         src = owner[candidates]
@@ -181,12 +226,12 @@ class LayerRoutes:
                 - removed[..., None] * (src[:, None] == side)
                 + added[..., None] * (dst[:, None] == side)
             )
-            trial = side_times(ds, cs, self.size, self.cold_link)
+            trial = side_times(ds, cs, self.size, decision_link, exchange)
             score = np.where(eligible, trial.max(axis=2), np.inf)
             choice = np.argmin(score, axis=1)
             rows = self.rows[score[self.rows, choice] < current.max(axis=1) - 1e-12]
             if not rows.size:
-                return current
+                return side_times(distinct, columns, self.size, self.cold_link)
             selected = choice[rows]
             distinct[rows] = ds[rows, selected]
             columns[rows] = cs[rows, selected]
@@ -195,6 +240,46 @@ class LayerRoutes:
             col_routes[rows, :, src[selected]] -= takes
             col_routes[rows, :, dst[selected]] += takes
             eligible[rows, selected] = False
+
+    def prefix(self, owner, alternate):
+        """H2→H1 equal-stride prefix; rank once, then score every prefix's exact reach.
+
+        A column reaches H1 at its first moved record and stops reaching H2 only when its
+        last H2 record moves. Rank using the initial single-record wire delta, not a series
+        of recomputed deltas as in water-fill. Smallest k wins ties.
+        """
+        candidates = np.flatnonzero((owner != alternate) & np.isin(np.arange(EXPERTS), self.routes))
+        if not candidates.size:
+            return self.static(owner)
+        if np.any((owner[candidates] != COLD) | (alternate[candidates] != HOT)):
+            raise ValueError("the prefix arm only balances H2-owned H1 mirrors")
+        distinct, col_routes = self.features(owner)
+        uses = (self.routes[..., None] == candidates).any(axis=2)
+        added = col_routes[:, :, HOT] == 0
+        h2_routes = col_routes[:, :, COLD]
+        removed = h2_routes > 0
+        delta = (uses & added[..., None]).sum(axis=1) * (COLUMN_BYTES / FAST_LINK) - (
+            uses & (h2_routes == 1)[..., None]
+        ).sum(axis=1) * (COLUMN_BYTES / self.cold_link)
+        active = uses.any(axis=1)
+        order = np.argsort(np.where(active, delta, np.inf), axis=1, kind="stable")
+        rank = np.argsort(order, axis=1) + 1
+        first_move = np.min(np.where(uses, rank[:, None, :], len(candidates) + 1), axis=2)
+        last_move = np.max(np.where(uses, rank[:, None, :], 0), axis=2)
+        k = np.arange(len(candidates) + 1)
+        gained = ((first_move[:, :, None] <= k) & added[..., None]).sum(axis=1)
+        lost = (
+            (last_move[:, :, None] <= k) & (removed & (uses.sum(axis=2) == h2_routes))[..., None]
+        ).sum(axis=1)
+        columns = np.broadcast_to(
+            (col_routes != 0).sum(axis=1)[:, None, :], (*gained.shape, 3)
+        ).copy()
+        columns[:, :, HOT] += gained
+        columns[:, :, COLD] -= lost
+        distinct = distinct[:, None, :] + k[None, :, None] * np.array([0, 1, -1])
+        times = side_times(distinct, columns, self.size, self.cold_link)
+        score = np.where(k <= active.sum(axis=1)[:, None], times.max(axis=2), np.inf)
+        return times[self.rows, score.argmin(axis=1)]
 
     def lower_bound(self):
         """Clairvoyant relaxation: any record may run anywhere, no persistence or VRAM limits.
@@ -231,7 +316,8 @@ def rank_threshold(owner, ranked_mirrors, training_layers):
     return chosen
 
 
-def replay(panels, training_domains, sizes, case, owner, blended, mirrored, flex):
+def replay(panels, training_domains, sizes, case, owner, blended, mirrored, flex, symmetric):
+    symmetric_owner, symmetric_alt = (m.reshape(LAYERS, EXPERTS) for m in symmetric)
     owner = owner.reshape(LAYERS, EXPERTS)
     blended = blended.reshape(LAYERS, EXPERTS)
     cold_mirror = owner.copy()
@@ -269,6 +355,14 @@ def replay(panels, training_domains, sizes, case, owner, blended, mirrored, flex
                     "h1_full_always_h1": layer.static(cold_mirror[index]),
                     "h1_threshold": layer.static(threshold[index]),
                     "h1_water_fill": layer.water_fill(owner[index], cold_mirror[index]),
+                    "h1_water_fill_perturbed": layer.water_fill(
+                        owner[index], cold_mirror[index], perturbed=True
+                    ),
+                    "h1_prefix": layer.prefix(owner[index], cold_mirror[index]),
+                    "symmetric_no_mirrors": layer.static(symmetric_owner[index]),
+                    "symmetric_water_fill": layer.water_fill(
+                        symmetric_owner[index], symmetric_alt[index]
+                    ),
                     "blended_s10_band": layer.static(blended[index]),
                 }
                 for occupancy, alt in alts.items():
@@ -312,8 +406,8 @@ def main() -> None:
         for domain in ("code", "prose")
     }
     panels = {
-        "m0_code_teacher": teacher[1::2],
         "m0_code_suffix": read_dump(args.generation_dump, suffix=True),
+        "m0_code_teacher": teacher[1::2],
         "gap_code": gap["code"],
         "gap_prose": gap["prose"][2:],
     }
@@ -341,17 +435,32 @@ def main() -> None:
         for pct in (0, 50, 90)
     }
     # 100% reservation lends no extents: the H1-only water-fill arm is that control.
+    symmetric = interleaved_mirrors(owner, oracle.order, sizes, case.budgets)
+    sym_owner, sym_alt = symmetric
     result = {
         "budgets_bytes": case.budgets,
         "s10_owners_bytes": used,
         "blended_owners_bytes": describe(blended, sizes),
         "h1_mirror_records": len(mirrored),
         "h1_mirror_bytes": payload(sizes, mirrored),
+        "interleaved_owner_bytes": describe(sym_owner, sizes),
+        "interleaved_mirror_bytes": {
+            side: payload(sizes, np.flatnonzero((sym_alt != sym_owner) & (sym_alt == side)))
+            for side in (HOT, COLD)
+        },
         "p_flex_bytes": {pct: payload(sizes, records) for pct, records in flex.items()},
         "training_tokens": {"code": sum(map(len, code_train)), "prose": sum(map(len, prose_train))},
         "heldout_tokens": {name: sum(map(len, seqs)) for name, seqs in panels.items()},
         "panels": replay(
-            panels, (code_train, prose_train), sizes, case, owner, blended, mirrored, flex
+            panels,
+            (code_train, prose_train),
+            sizes,
+            case,
+            owner,
+            blended,
+            mirrored,
+            flex,
+            symmetric,
         ),
     }
     args.out.write_text(json.dumps(result, indent=2) + "\n")

@@ -126,7 +126,9 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > balancing the three cards' per-layer busy times. Static is the default. Once qualified, opt-in
 > placement may dispatch additional VRAM copies by layer and shape, lend wholly unreserved KV
 > extents to reclaimable mirrors, and reallocate durable copies to reduce per-layer completion
-> time. There is no host expert tier. The primary retains
+> time. There is no host expert tier. Greedy output need not repeat across batches, load or
+> request history: serving-side assignments can depend on co-batched routes, KV occupancy and
+> the residency established by earlier requests. The primary retains
 > embedding, hyper-connection mixing, attention, Engram injection, routing, shared experts, the
 > head, drafting and all request state. Each helper returns its FP32 partial rounded to BF16;
 > the primary adds the present hot then cold partial to its unrounded local partial in FP32,
@@ -1156,7 +1158,7 @@ attribution, not a gate.
 | P2 Op | each Op of §5.1 against its FP64 oracle at the real shapes, T ∈ {1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 48, 72, 4096}, every codec pair; compute-sanitizer memcheck and racecheck on kernels with shared-memory staging; HIP numerical tests on the R9700 | each Op's named criterion; sanitizer clean |
 | P3 model, short | teacher-forced 8 × 1,024 tokens of coding text (agent transcript slices and source code) against the exact FP64 reference, with the reference FP8-activation profile, the primary comparator, against the same | the model gate |
 | P4 model, long | one 40K-token coding sequence (exercises ratio-2 groups, the 16,384-position candidate pool restriction at layers 24–36 and the 512 top-k) against the FP32 reference, both profiles | the model gate |
-| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 12 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; one- and two-helper against primary-only placement; retained-lane reuse and fork against fresh prefill | Flash-Next's rules: bit-identity where the route is the same, route-floor envelope otherwise |
+| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 12 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; static, mirrored and relocated pair assignments once bring-up is retired; retained-lane reuse and fork against fresh prefill | Bit identity for the same executed route and assignment (graph vs eager); route-floor envelope for batched vs solo, including B = 2, and across pair assignments |
 | P6 llama.cpp (secondary) | the same P3/P4 token streams through llama.cpp b11870 or later (CUDA build, the same six shards), logits saved with `llama-perplexity --kl-divergence-base`. The record documents llama.cpp's real per-op numerics: the build and flags (`--n-cpu-moe`, `--no-op-offload` or not), which expert matmuls run on the CPU (Q8_K activations, int8 per 256) and which on the GPU (Q8_1 MMVQ, int8 MMQ, or IQ1_M's dequantize plus FP16 cuBLAS beyond the MMVQ batch), and its KV state types (whether it applies the FP8 SWA, FP4 compressed-KV and MXFP4 index codecs or stores BF16/F16) | recorded, not a gate: llama.cpp's KL against the oracle and NInfer-against-llama.cpp KL and top-1, beside the gate result; a NInfer KL above llama.cpp's triggers per-layer attribution before merge |
 | P7 DSpark | drafter Ops against `dspark.py`; the existing lossless distribution test of the accept Op with 16-candidate recorded laws; acceptance per hop on P3 under p-less 1.5 | exact distribution test; acceptance recorded |
 | P8 smoke prompts | a few coding prompts through the HTTP server at effort 50: a code-generation task, a multi-turn DSML tool-call exchange (OpenAI and Anthropic), a reasoning-budget cap and a `none` effort turn | well-formed tool calls and reasoning framing, correct code on the generation task |
@@ -1992,8 +1994,11 @@ nonnegative, no winning map can trade more than that for faster prefill. Within 
 layers, full-width cold DMA is effectively fixed. These scores rank placements; neither estimates
 end-to-end model throughput.
 
-**Round coordination.** Every layer's routes go to exactly one owner, with a primary local mask
-and separate hot/cold owner masks. A helper gets only its own routes (sentinel/zero for others),
+**Round coordination.** Static S10 uses durable-owner masks. With mirrors, one round partition
+vector assigns each routed record to exactly one side; it drives the P local mask, both helper
+packets, and all per-column absent-add decisions. Address and eligibility tables only say which
+sides can serve a record, not which side did. Durable-only prefill uses durable-owner masks. A
+helper gets only its assigned routes (sentinel/zero for others),
 its own compact map, request/response panels and layer slots, and its own SKIP word when no
 column routes to it. Start both mailbox sequences/watchdogs, launch the hot HIP graph, enqueue
 the primary graph, then launch the cold graph before waiting. Use the qualified one-helper
@@ -2091,14 +2096,22 @@ its columns use that side. No helper chooses independently or races the other he
   eligible active record at a time to the other copy if it most improves the predicted layer
   maximum, using expert ID to break ties. Charge adding the first or dropping the last helper
   packet and changes in compact columns. This is a deterministic greedy local search, not a
-  global optimizer. Qualify a bounded P partition implementation against the replay rule and
-  price its launch/compute overhead before adoption. Do not implement the rejected dispatch
+  global optimizer. Scoring its own choices is an optimistic gain estimate (a feasible upper
+  bound on optimal modelled time), not validation of its cost model or a device speed claim.
+  As a cheaper single-edge alternative, rank equal-stride candidates once by initial compact
+  column wire delta, then expert ID. Use first/last moved ranks per column to score exact reach
+  for each prefix; choose the smallest minimizing `k` including zero. This is a bounded
+  rank/scan candidate, not a qualified warp implementation. Skip dispatch scoring when no
+  eligible record is routed. Price both alternatives including partition overhead; do not
+  implement the rejected dispatch
   variants as product modes. A different batch can change helper BF16 rounding; P5 gates the
   route floor across assignments, not greedy bit identity across different batches or history.
 
 **P flex mirrors.** Provision a shared KV pool up to 3M tokens only if S12k qualifies that
-capacity and its memory budget; the existing page payload is 56,960 B per 64 tokens (2.67 GB at
-3M, excluding lane state/metadata). C16 is a separate S12k decision, not assumed here. Partition
+capacity and its memory budget (CPU feasibility on branch `deepseek-s12k`); the existing page
+payload is 56,960 B per 64 tokens (2.67 GB at 3M, excluding lane state/metadata). At full
+reservation P loses about 1.27 GB of durable slots versus the nominal 1.57M-token plan and lends
+nothing. C16 is a separate feasibility decision on that branch, not assumed here. Partition
 P's physical page arena into whole extents without changing its KV layouts. Keep the lowest
 available pages for KV; lend only extents with no mapped **or reserved** pages. Reuse the
 Flash-Next lending and mirror-refill lifetime rules, not its F3 codec, ranking or host-tail
@@ -2110,7 +2123,7 @@ settle their readers and device table updates before mapping it as KV. If a slot
 next round routes to a remaining copy without remapping or copying a durable record. Keep
 completion-length KV reservations; no retention or new request states are needed for lending.
 
-**Durable reallocation comes later.** Use a bounded sample of route sets and volume-decayed
+**Deferred durable reallocation (out of CPU stage 1 and flex qualification).** Use a bounded sample of route sets and volume-decayed
 distinct-hit counts by layer and executed shape to rank candidates in **both** directions. The
 DeepSeek target owns the cost model and decision. Start from the S10 prior and its C1-weighted
 mix; live frequencies replace the prior where supported. For each trial map score the weighted
@@ -2126,8 +2139,9 @@ vote nor a new ready-word poller is needed. Timing calibrates the model, not ind
 
 Make `P↔H1` the primary DMA edge. Use the shared Flash-Next mirror-refill primitive:
 **copy into an unpublished slot → publish the checked second copy → change durable owner and
-retire the redundant copy when useful**. Use same-class fixed slots on P and carve H1 slack into
-class slots at startup. A free destination needs no return leg. If both sides are full, use
+retire the redundant copy when useful**. Use compatible fixed slots on P and carve H1 slack into
+class slots at startup. Slot capacities by class are fixed; the number of durable owners per
+class and card may vary as free and mirror slots change roles. A free destination needs no return leg. If both sides are full, use
 an H1 fixed spare or drop a redundant H1 mirror of the same class first; move P to H1, then use
 the retired P slot for the reciprocal move. Skip if no legal intermediate assignment exists or
 no slot is available. Price both the final and intermediate assignments; do not require three
@@ -2138,13 +2152,17 @@ scheduler and no direct peer DMA. Use the existing idle service boundary only wh
 Engram reads are running and no queued work is ready. Finish an already issued bounded H2 slice
 before starting the next request's Engram gather; do not submit another slice after work arrives.
 
-Stage each move through one pinned record sized for the largest IQ class, registered once with
-per-device aliases. Maintain per-direction payload credit at each traversed link (source D2H,
+**Flex is the first runtime copy feature.** The first H2-on-H1 mirror stage seeds copies in the
+startup upload pass and needs dispatch only: no runtime DMA, refill or reclaim. P flex first
+needs single-record copy/publish/retire, refill, and extent reclaim; it does not move any durable
+owner. Stage each P/H1 refill through one pinned record sized for the largest IQ class,
+registered once with per-device aliases. Maintain per-direction payload credit at each traversed link (source D2H,
 destination H2D); fund live P/H1 refill from measured service headroom, not advertised line rate.
 Bound all issued movement DMA, including the H2 idle leg, to one qualified slice at a time (start
 with at most 1 MiB, using sliced bank-copy tickets). Debit submitted bytes, even for abandoned
 staging. P/H1 DMA may overlap decode while only unpublished memory is written; no movement DMA
-or publication with a prefill pending. `EngineProgram` owns prompt progression and supplies
+or refill publication with a prefill pending. Reclaim may unpublish and settle mirrors at any
+settled boundary, including before a pending prefill reserves KV. `EngineProgram` owns prompt progression and supplies
 that signal (including an incomplete interrupted prompt); a direct driver uses its explicit
 prefill phase. Fence published readers before reclaiming slots; keep membership, dispatch and
 ticket lists fixed for the entire 16,384-token prefill super-chunk, not just each DMA sub-chunk.
@@ -2200,7 +2218,8 @@ single-device Op tests, not runnable older product paths. Amend `AGENTS.md`, hel
 and startup/schema tests with the pair admission. S12e contributes host-staged P/H copy checks,
 stream ordering and qualifications; its single-helper rank and round-wide criticality gate do
 not carry over. Retain Flash-Next's supported RAM, mirror, flex and one-helper functionality;
-extending shared location and timing types must preserve its behavior.
+extending shared locations, timing and the publication API must be behavior-neutral. Add a
+Flash-Next helper-on parity/smoke check if the hardware publication path is shared.
 
 **Order and gates.** (1) Run the sequence-held-out CPU replay below before product code. Compare
 S10 band, H1-full/always-H1, per-shape/layer threshold, per-round water-fill, P flex at several
@@ -2209,8 +2228,10 @@ rounds per domain and shape for a policy/convergence study, at least four 64-rou
 static counterfactual replay itself cannot show convergence. H2 rates are provisional, the wide
 rounds synthetic. (2) Integrate and CPU-test S10b wiring before the card arrives, then stage
 only the mirror mechanisms the replay justifies. Exercise topology/refusal, exact owner/mask and
-bank upload against real directory bytes, independent ticket sequences and both-stream failure
-ordering. For shared changes run Flash-Next directory, mover, policy, side-table and timing CPU
+bank upload against real directory bytes, independent role-qualified tickets and both-stream
+failure ordering. CPU mocks must check that each routed `(column, record)` selects exactly one
+side and that local masks, both packets and absent-add decisions consume that selection; for
+static stage 1 the reference partition is the durable owner map. For shared changes run Flash-Next directory, mover, policy, side-table and timing CPU
 tests, as well as DeepSeek ownership/dispatch, staged-copy fault/settlement and extent reclaim
 mocks, HIP-on/off `-Werror` and changed-line clang-tidy. (3) On the installed topology qualify
 static S10b first: both alias nonces, trained links and measured packet/Engram paths, exact
@@ -2232,18 +2253,20 @@ base GSQ-RCO Coder `.ninfer` directory, M0 `dumps/teacher` and `dumps/gen`, and 
 the exact 7,680-record inventory and encoded per-layer byte strides, with the provisional S10
 read/link coefficients. The code prior uses even M0 teacher sequences (30,143 tokens); odd
 teacher sequences (35,984 tokens), M0 generated suffixes (2,673), and all four S7c code suffixes
-(1,200) are scored separately. M0 is a code-context corpus, not a source of independent prose.
-S7c prose sequences 0–1 (600 tokens) are used only to fit the equal-domain threshold and blended
-static prior; prose sequences 2–3 (600 tokens) are held out. C4/C8/C12 group disjoint contiguous
-columns within each sequence: these are synthetic widths, not true concurrent batches. Cap
-scoring at 1,024 disjoint rounds per cell; the numbers of rounds by width were:
+(1,200) are scored separately. Headline code uses generated suffixes, not teacher prompts. M0
+has no independent prose: S7c prose sequences 0–1 (600 tokens) fit the equal-domain threshold and
+blended prior; sequences 2–3 (600 tokens) are held out. C4/C8/C12 group disjoint positions across
+sequences, one column per lane until the requested width is reached. With fewer sequences than
+columns, take further sweeps across the available lanes: those cells are width proxies, not true
+concurrent C8/C12 measurements. Stop when there are too few lanes, and cap at 1,024 rounds:
+
 
 | Held-out panel | C1 | C4 | C8 | C12 |
 |---|---:|---:|---:|---:|
+| M0 code suffix | 1,024 | 668 | 285 | 53 |
 | M0 code teacher | 1,024 | 1,024 | 1,024 | 1,024 |
-| M0 code suffix | 1,024 | 664 | 329 | 217 |
-| S7c code | 1,024 | 300 | 148 | 100 |
-| S7c prose | 600 | 150 | 74 | 50 |
+| S7c code | 1,024 | 300 | 150 | 100 |
+| S7c prose | 600 | 150 | 75 | 50 |
 
 All arms charge the incremental 3M KV payload to the nominal P budget: usable budgets are
 15.530/32.800/32.800 GB and S10 places 15.528/17.716/32.793 GB on P/H1/H2. H1 slack holds
@@ -2254,36 +2277,42 @@ admitted extent size or an allocator measurement. The clairvoyant lower bound mi
 layer over all integer counts of distinct records on the three sides, relaxing residency and
 co-routing, but charging at least one compact column per six distinct helper experts.
 
-| Modelled MoE ms/round, C1/4/8/12 weighted 0.62/0.22/0.12/0.04 | M0 code teacher | M0 code suffix | S7c code | S7c prose |
+| Modelled MoE ms/round, C1/4/8/12 weighted 0.62/0.22/0.12/0.04 | M0 code suffix | M0 code teacher | S7c code | S7c prose |
 |---|---:|---:|---:|---:|
-| S10 band | 4.150 | 4.503 | 4.293 | 6.443 |
-| H1-full band / always H1 | 4.723 | 5.181 | 5.059 | 6.324 |
-| H2-on-H1 rank threshold | 4.565 | 4.922 | 4.882 | 5.932 |
-| H2-on-H1 water-fill | 4.088 | 4.253 | 4.222 | 5.306 |
-| Water-fill + P flex, 0% reserved | 3.803 | 4.017 | 3.870 | 5.188 |
-| Water-fill + P flex, 50% reserved | 3.931 | 4.125 | 4.047 | 5.240 |
-| Water-fill + P flex, 90% reserved | 4.057 | 4.233 | 4.185 | 5.295 |
-| Blended S10 band (negative control) | 4.649 | 4.834 | 5.063 | 5.479 |
-| Clairvoyant relaxation (not feasible placement) | 3.097 | 3.067 | 3.048 | 3.005 |
+| S10 band | 4.747 | 4.302 | 4.612 | 6.935 |
+| H1-full band / always H1 | 5.625 | 4.937 | 5.529 | 6.720 |
+| H2-on-H1 rank threshold | 5.354 | 4.796 | 5.361 | 6.311 |
+| H2-on-H1 water-fill | 4.505 | 4.257 | 4.552 | 5.653 |
+| Perturbed water-fill choices | 4.517 | 4.260 | 4.557 | 5.684 |
+| H2-on-H1 k-prefix | 4.506 | 4.257 | 4.552 | 5.654 |
+| Interleaved H1/H2, no mirrors | 4.622 | 4.101 | 4.413 | 6.117 |
+| Interleaved H1/H2, symmetric mirrors + water-fill | 4.196 | 3.790 | 3.990 | 5.578 |
+| Water-fill + P flex, 0% reserved | 4.256 | 3.956 | 4.153 | 5.534 |
+| Water-fill + P flex, 50% reserved | 4.369 | 4.085 | 4.351 | 5.587 |
+| Water-fill + P flex, 90% reserved | 4.484 | 4.222 | 4.507 | 5.642 |
+| Blended S10 band (negative control) | 5.179 | 4.876 | 5.513 | 5.902 |
+| Clairvoyant relaxation (not feasible placement) | 3.339 | 3.290 | 3.303 | 3.191 |
 
-**Decision from replay.** Always-H1 and a fixed balanced rank threshold trade code for prose;
-so does the blended prior. Carry the water-fill candidate into S10b follow-up, with S10 as the
-control. H1-only water-fill cuts modelled MoE time 1.5% on held-out teacher code and 17.6% on
-S7c prose; on prose C1 it is 4.024 → 3.475 ms, with H2 critical on 32.8 → 24.1 of 40 layers on
-average. On teacher code C1 it saves only 41 µs per round (about 1 µs per layer), so a standalone
-partition launch each layer could erase the gain. Require the production dispatch to fit within
-that margin; do not infer a speedup before timing it. P flex at 50% reservation adds a modelled
-3.9% gain on teacher code and 1.2% on prose relative to H1-only water-fill; at 90% its incremental
-value is small. Evaluate P lending after H1 dispatch, not as a prerequisite for S10b. The remaining
-clairvoyant gap does not show that durable moves pay, or even that the gap can be reached by
-any fixed VRAM map. Defer the reallocator until pair-calibrated replay compares it with the
-qualified mirror control.
+**Decision from replay.** H1-only water-fill cuts modelled MoE time 5.1% on code suffixes and
+18.5% on the **two-sequence** prose holdout. The k-prefix matches it within 0.001 ms weighted
+in every panel. Perturbing decision costs (H1/H2 reach +25%/+50%, H2 wire time +50%) and scoring
+those assignments with nominal costs changes their time by at most 0.031 ms; this is sensitivity
+to that perturbation, not independent timing. Carry the cheaper prefix into calibration; a
+standalone launch per layer could erase the ~1 µs/layer C1 teacher-code gain. Always-H1, rank
+threshold and the blended prior trade code for prose.
 
-Wide prose cells and several suffix cells fall below the 256-round minimum; the weighted
-numbers there are directional. No claim of convergence, throughput, prefill performance or C16
-scaling follows. The model omits the new partition cost, DMA/refills and actual H2 contention.
-The solver still reproduces the prior nominal/tight/slow conformance digests; an independent
-set-based score agreed with the vectorized water-fill on 128 synthetic rounds at C1/C4/C8/C12.
+Interleaving keeps P fixed, assigns ranked remote records to the less-full bank by bytes and
+uses both banks' slack for each other's hottest records. Its symmetric water-fill is a
+stronger alternative than one-way mirrors in this model (11.6% lower than S10 on code suffixes,
+19.6% on prose). Qualify interleaving as a static comparison first; bidirectional dispatch
+needs its own bounded, priced implementation if measurements justify it. P flex with the
+original band adds 3.0% at 50% reservation and 5.5% at 0% on code suffixes over H1-only
+water-fill, a larger incremental lever than refining H1-only dispatch; retain upload-only
+mirrors first, then flex. The clairvoyant gap does not establish a case for durable moves.
+
+Wide prose and several suffix cells fall below the 256-round minimum. No convergence,
+throughput, prefill or C16 claim follows: the model does not price partition work, DMA/refills
+or actual chipset contention. The symmetric interleaved assignment is a trial, not admission.
 
 #### S11a adaptive expert residency
 

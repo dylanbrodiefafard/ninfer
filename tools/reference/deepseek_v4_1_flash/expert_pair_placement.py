@@ -89,11 +89,13 @@ def probabilities(counts: np.ndarray) -> np.ndarray:
     return np.divide(ROUTES * counts, layer_total, out=uniform, where=layer_total != 0).clip(0, 1)
 
 
-def decode_sides(read_seconds, compact_columns, reached, cold_link):
+def decode_sides(read_seconds, compact_columns, reached, cold_link, exchange=(30e-6, 30e-6)):
     """Busy seconds of one layer, with the primary link carrying both envelopes."""
     primary = read_seconds[0] + 0.68e-3 / LAYERS + sum(compact_columns) * COLUMN_BYTES / FAST_LINK
-    hot = read_seconds[1] + 30e-6 * reached[0] + compact_columns[0] * COLUMN_BYTES / FAST_LINK
-    cold = read_seconds[2] + 30e-6 * reached[1] + compact_columns[1] * COLUMN_BYTES / cold_link
+    hot = read_seconds[1] + exchange[0] * reached[0] + compact_columns[0] * COLUMN_BYTES / FAST_LINK
+    cold = (
+        read_seconds[2] + exchange[1] * reached[1] + compact_columns[1] * COLUMN_BYTES / cold_link
+    )
     return primary, hot, cold
 
 
