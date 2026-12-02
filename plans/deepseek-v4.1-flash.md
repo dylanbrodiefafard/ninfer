@@ -574,8 +574,10 @@ are negligible):
    directly as its int8 activation operand, with each row block's FP16 d as the per-32 activation
    scale: kvalues ∈ [−127, 113] are int8, and the 32-blocks align with the K steps. The activation
    is therefore exact, with no decode pass and no requantization. Q5_K's min term uses the exact
-   integer block sums of the codes. Apply the per-copy gate g_j = σ(sign(dot)·√max(|dot|, 1e-6))
-   and set X_j += g_j·v.
+   integer block sums of the codes. Captured decode and verify start the two device projections
+   on one side stream as their feeder uploads complete, keeping each result until its injection
+   layer. Eager decode and prefill project at injection. In all schedules, apply the per-copy
+   gate g_j = σ(sign(dot)·√max(|dot|, 1e-6)) at the injection layer and set X_j += g_j·v.
 2. **H_attn(X).** The F32 GEMV 24 × 20,480 with the global RMS, then sigmoid pre/post and the
    20-pass Sinkhorn comb. In captured decode and verify it forks after any Engram injection and
    joins at the attention residual write, which consumes `post` and `comb` and reads the FFN
@@ -603,6 +605,10 @@ are negligible):
      latest index layer's top-k.
    - Scores never materialize beyond a CTA's tile; the workspace is bounded in T and the selection
      sizes, not in the context (§5.1).
+   - In captured decode and verify, the index branch forks after query rank normalization. It
+     includes any source-layer compressor so selection sees the newly written keys. It runs
+     beside `q_b` and the SWA append, joining before sparse attention reads the selection and
+     reuses the workspace. Eager and prefill keep this branch serial.
 7. **Sparse core.** 64 heads × 512 against [SWA rows ‖ top-k compressed rows] with K = V, the scale
    512^−½ and the learned sink in the denominator. The output gets the inverse RoPE at p.
 8. **Output projection.** `W_oa` as 8 groups of [1024 × 4096] (Q5_K), then `W_ob` (Q5_K). Then
@@ -2305,6 +2311,75 @@ final P5 parity recheck, excluding waits and pre-run idle checks.
 changed and neither advanced to P5 or served A/B. The
 [C12 helper trace and Op results](#s12g-r9700-iq-chain) separate IQ busy time from launch gaps.
 
+#### S13a captured index and Engram overlap (2026-12-02)
+
+Keep the index and Engram projection forks in §4.1. In the captured graph the Engram projection
+stream waits on each module's S12d upload; the residual gate and index consumers stay on the
+primary stream. The projections reuse one activation scratch region and keep two distinct FP32
+outputs, about 20.4 MB total at 96 verify columns. The index branch needs no extra device scratch.
+There are no model arithmetic, mailbox, or eager/prefill device schedule changes. The schedule
+is independent of helper count; the timed qualification uses one helper.
+
+**Screen.** RTX 5090 (CUDA 13.1), base GSQ-RCO Coder artifact, 32 layers per cold-L2 graph,
+80 replays per ABBA leg. Compared separately at T = 1/4/8/12, the shared, index and Engram graphs
+saved **269/338/364/427**, **39/45/51/55** and **14/11/11/15 µs** per chain respectively. The
+shared chain included router, route formation, partition and local IQ with resident records,
+not a live mailbox or host-tail fetch. All three advanced to P5 on `7245f94fd`. One adaptive
+R9700 (`0000:13:00.0`), external IQ4_NL tier with 4 GiB in RAM, 12 coding panels or 12
+public-domain prose excerpts, 1,100-token base prompts, 32 parity steps, and 96 p-less 1.5
+speed rounds per batch. Each ABBA used the same binary and identical layout. Changes in
+aggregate tok/s:
+
+| Schedule | Code B1/B4/B8/B12 | Prose B1/B4/B8/B12 |
+|---|---|---|
+| Shared expert | +0.07% / −0.42% / −0.10% / +0.03% | −1.81% / +0.33% / +0.62% / +1.04% |
+| Index | +0.41% / +0.25% / +0.28% / +0.17% | +0.34% / +0.19% / +0.22% / +0.16% |
+| Engram | +0.41% / +0.15% / +0.07% / +0.08% | +0.66% / +0.57% / +0.06% / −0.07% |
+
+The shared-expert fork did not pay at B1 with the real helper: code was flat and prose
+regressed. It was removed rather than inferring a win from the local chain or the B12 prose cell.
+
+**Composed P5.** Same workload and hardware on integration `b8988dff4` with the S12d feeder.
+The control kept the same allocation and placement but disabled the two device forks. The data
+measure their combined scheduling gain with S12d, not each fork's marginal gain after S12d or
+its scratch cost relative to the stock binary. Means of the two legs per schedule, aggregate
+tok/s:
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 117.44 → 118.19 (+0.64%) | 309.62 → 311.23 (+0.52%) | 447.52 → 448.71 (+0.27%) | 543.04 → 546.22 (+0.59%) |
+| Prose | 86.23 → 86.61 (+0.45%) | 190.08 → 190.79 (+0.37%) | 244.71 → 245.54 (+0.34%) | 316.25 → 315.53 (−0.23%) |
+
+All P5 legs passed. The composed graphs captured and instantiated, with bit-identical graph and
+eager logits at B1/B4 and B2/W4; all non-speed summary fields, including residency movement,
+matched within each ABBA. The real-artifact primary-only Engine test on the DSpark companion
+passed, including constrained JSON and tools through the grammar graph and speculative
+verification. HIP and non-HIP Release builds passed.
+
+**Served decode.** Unlike the fixed-layout P5 control, the baseline was the unmodified
+`b8988dff4` executable, so this comparison includes the allocation's effect on placement.
+One adaptive R9700, `--spec none`, p-less 1.5, seed 7711, 12 lanes, 8,192 context and automatic
+KV. Each fresh server ran S7c OpenAI chat panels with three 512-token warmup waves at C1/C4 or
+two at C8/C12, then three 300-token timed waves. Every wave returned HTTP 200 and met its cap.
+The table gives ABBA leg medians in aggregate tok/s; HTTP includes prefill and queueing.
+
+| Panel | C | Decode | HTTP |
+|---|---:|---:|---:|
+| Code | 1 | 120.0 / 120.6 / 120.6 / 120.0 (+0.50%) | 107.1 / 107.5 / 107.5 / 107.0 (+0.42%) |
+| Code | 4 | 321.2 / 325.6 / 325.6 / 321.2 (+1.37%) | 242.2 / 244.5 / 244.7 / 242.2 (+0.99%) |
+| Code | 8 | 481.6 / 488.8 / 494.4 / 487.2 (+1.49%) | 324.2 / 327.0 / 329.6 / 326.3 (+0.94%) |
+| Code | 12 | 592.8 / 596.4 / 592.8 / 589.2 (+0.61%) | 369.9 / 371.6 / 370.3 / 368.9 (+0.42%) |
+| Prose | 1 | 106.0 / 106.4 / 106.0 / 105.1 (+0.62%) | 104.1 / 104.4 / 104.0 / 103.0 (+0.63%) |
+| Prose | 4 | 240.0 / 240.4 / 241.2 / 242.0 (−0.08%) | 228.1 / 229.0 / 229.6 / 230.6 (−0.02%) |
+| Prose | 8 | 312.8 / 317.6 / 324.8 / 319.2 (+1.65%) | 293.8 / 297.3 / 304.0 / 299.2 (+1.40%) |
+| Prose | 12 | 391.2 / 396.0 / 385.2 / 392.4 (−0.31%) | 359.0 / 363.6 / 354.5 / 359.5 (−0.06%) |
+
+The code C1/C4/C8 decode gains cleared both baseline legs; C12 tied one baseline. The prose
+C1/C8 means improved, with overlap or a tie between individual legs; C4 and C12 do not show a
+clear change. These results describe fixed-warmup waves, not a general residency plateau. All
+speed steps held both GPU locks and the build lock. Total locked GPU jobs: about 100.5 minutes
+including Engine correctness, excluding waits and idle checks.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -2327,6 +2402,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
 | K14 | Attribute the K12 decode intercept (S11j, 2026-11-30) | Code without the estimated mapped-tail penalty spends 8.75 ms/round (C1) and 15.88 ms/round (C8) in the CUDA graph. At C1 the largest terms are dense projections, the resident MoE branch and mHC, not CPU dispatch or a stalled helper join. | Reduce the measured tail-independent path, not the whole 10.17 ms intercept as if it were unexplained overhead. | Prioritize dense decode and mHC at C1, and the per-layer expert balance at C8 after K12. See attribution below. |
 | K15 | Re-attribute settled adaptive decode after S11a and S11k (S12a, 2026-12-01) | Code/prose C1 spend 8.54/8.87 ms per token in the graph after the tail adjustment; C8 spends 1.99/2.71. R9700 IQ compute, not extra launch gaps, explains most of the prose C8 helper branch growth. | Reduce dense work at C1 and the per-layer resident MoE maximum at C8. | Use the CUDA and HIP layer evidence below; measure any placement change on both code and prose rather than backing out useful tail exchanges. |
+| K16 | Captured decode/verify scheduling | [S13a](#s13a-captured-index-and-engram-overlap-2026-12-02) composes index and Engram projection forks with S12d: served code C1 +0.50%, C4/C8 +1.37–1.49%; prose C1 +0.62% with one tied leg. | Hide independent work without changing arithmetic or disrupting the helper path. | Keep index and Engram; keep the shared expert serial after the local Op gain failed to translate at B1. Two-helper speed is unmeasured. |
 
 **K14 evidence.** `ninfer-serve` at integration head `d62f5fa7d`, RTX 5090 (CUDA 13.1) and
 one R9700 (`0000:13:00.0`, HIP), static placement, base artifact, `--spec none`, p-less 1.5,
