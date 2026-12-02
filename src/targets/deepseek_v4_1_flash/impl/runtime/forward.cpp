@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
+#include <cstdio>
 #include <stdexcept>
 #include <vector>
 
@@ -93,10 +95,7 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     b.sampled_logprob = a.alloc(DType::FP32, {1, h});
     b.top_ids         = a.alloc(DType::I32, {ops::kMaximumTopLogprobs, 1, h});
     b.top_logprobs    = a.alloc(DType::FP32, {ops::kMaximumTopLogprobs, 1, h});
-    {
-        const auto phase = a.scope();
-        b.mhc_workspace  = a.alloc_bytes(ops::mhc_coefficients_workspace_capacity_bytes(1, t));
-    }
+    b.mhc_workspace   = a.alloc_bytes(ops::mhc_coefficients_workspace_capacity_bytes(1, t));
     {
         const auto phase = a.scope();
         b.q_a            = a.alloc(DType::FP32, {kQueryRank, t});
@@ -158,6 +157,55 @@ Tensor columns(const Tensor& tensor, int dim, std::int32_t t) { return tensor.sl
 ops::I8G32Activation columns(const ops::I8G32Activation& activation, std::int32_t t) {
     return ops::i8g32_activation_columns(activation, 0, t);
 }
+
+// At most one coefficient call is outstanding. On unwind, attempt to rejoin before the caller
+// discards the capture. An invalidated capture can reject that join, so cleanup logs rather than
+// invoking the fatal CUDA_CHECK.
+class CoefficientFork {
+public:
+    CoefficientFork(cudaStream_t main, cudaStream_t side, cudaEvent_t input, cudaEvent_t ready)
+        : main_(main), side_(side), input_(input), ready_(ready) {}
+
+    ~CoefficientFork() noexcept {
+        if (!pending_) { return; }
+        const char* operation = "cudaEventRecord";
+        cudaError_t status    = cudaEventRecord(ready_, side_);
+        if (status == cudaSuccess) {
+            operation = "cudaStreamWaitEvent";
+            status    = cudaStreamWaitEvent(main_, ready_, 0);
+        }
+        if (status != cudaSuccess) {
+            std::fprintf(stderr, "DeepSeek coefficient fork cleanup failed during %s: %s: %s\n",
+                         operation, cudaGetErrorName(status), cudaGetErrorString(status));
+        }
+    }
+
+    CoefficientFork(const CoefficientFork&)            = delete;
+    CoefficientFork& operator=(const CoefficientFork&) = delete;
+
+    [[nodiscard]] cudaStream_t begin() {
+        assert(!pending_);
+        if (side_ == nullptr) { return main_; }
+        CUDA_CHECK(cudaEventRecord(input_, main_));
+        CUDA_CHECK(cudaStreamWaitEvent(side_, input_, 0));
+        pending_ = true;
+        return side_;
+    }
+
+    void join() {
+        if (!pending_) { return; }
+        CUDA_CHECK(cudaEventRecord(ready_, side_));
+        CUDA_CHECK(cudaStreamWaitEvent(main_, ready_, 0));
+        pending_ = false;
+    }
+
+private:
+    cudaStream_t main_;
+    cudaStream_t side_;
+    cudaEvent_t input_;
+    cudaEvent_t ready_;
+    bool pending_ = false;
+};
 
 } // namespace
 
@@ -248,6 +296,21 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
     Tensor pool   = columns(b.pool, 1, t);
     ops::SwaStaging staging{columns(b.window_staging, 1, t), start};
 
+    // Only a captured Append forward forks: the events become graph edges, while an eager
+    // fork could leave work on the side stream if a later enqueue threw.
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (window == WindowWrite::Append) {
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+    }
+    auto* const side =
+        capture_status == cudaStreamCaptureStatusActive ? coefficients_stream_.get() : nullptr;
+    CoefficientFork fork(stream, side, coefficients_input_.get(), coefficients_ready_.get());
+    const auto coefficients = [&](const MhcWeights& weights, Tensor& pre, Tensor& post,
+                                  Tensor& comb) {
+        ops::mhc_coefficients(x, weights.fn, weights.scale, weights.base, pre, post, comb,
+                              b.mhc_workspace, fork.begin());
+    };
+
     // Embedding, replicated into the four copies, and the first attention read.
     {
         Tensor embedding = columns(b.embedding, 1, t);
@@ -290,10 +353,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             const ops::MhcRead read{f_pre, w.attention_norm, &attention_input, &attention_input_i8};
             ops::engram_gate_inject(kv, w.engram.gate, x, &read, stream);
         }
-        ops::mhc_coefficients(x, w.hc_attention.fn, w.hc_attention.scale, w.hc_attention.base,
-                              a_pre, a_post, a_comb, b.mhc_workspace, stream);
+        coefficients(w.hc_attention, a_pre, a_post, a_comb);
 
-        // Attention.
+        // Attention uses the input prepared by the previous layer (or by Engram), not a_pre.
         Tensor q_a = columns(b.q_a, 1, t);
         Tensor kv  = columns(b.kv, 1, t);
         ops::linear_pair(attention_input_i8, w.q_a, w.kv, q_a, kv, stream);
@@ -356,12 +418,13 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                             b.output_latent_workspace, stream);
         Tensor attention = columns(b.attention_output, 1, t);
         ops::linear(latent_i8, w.output_b, attention, stream);
+        // The in-place write needs the attention mixes and must not race their read of x.
+        fork.join();
         const ops::MhcRead ffn_read{a_pre, w.ffn_norm, &ffn_input, &ffn_input_i8};
         ops::mhc_write(attention, x, a_post, a_comb, x, &ffn_read, stream);
-        ops::mhc_coefficients(x, w.hc_ffn.fn, w.hc_ffn.scale, w.hc_ffn.base, f_pre, f_post, f_comb,
-                              b.mhc_workspace, stream);
+        coefficients(w.hc_ffn, f_pre, f_post, f_comb);
 
-        // Router, shared expert and routed experts.
+        // Router, shared expert and routed experts use the input from ffn_read, not f_pre.
         Tensor logits  = columns(b.router_logits, 1, t);
         Tensor weights = columns(b.route_weights, 1, t);
         Tensor ids(static_cast<std::int32_t*>(b.route_ids.data) +
@@ -399,6 +462,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 
         // The FFN write, fused with the next read: the next layer's attention input, or the head
         // input after the last layer. An Engram layer reads after its injection instead.
+        fork.join();
         const std::int32_t next = layer + 1;
         if (next == kLayers) {
             const ops::MhcRead read{f_pre, model_.output_norm, nullptr, &head_input_i8};

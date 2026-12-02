@@ -577,8 +577,9 @@ are negligible):
    integer block sums of the codes. Apply the per-copy gate g_j = σ(sign(dot)·√max(|dot|, 1e-6))
    and set X_j += g_j·v.
 2. **H_attn(X).** The F32 GEMV 24 × 20,480 with the global RMS, then sigmoid pre/post and the
-   20-pass Sinkhorn comb. It runs on a forked stream: only `post` and `comb` (after attention) and
-   `a_pre` (for the FFN) consume it, so it leaves the critical path.
+   20-pass Sinkhorn comb. In captured decode and verify it forks after any Engram injection and
+   joins at the attention residual write, which consumes `post` and `comb` and reads the FFN
+   input using `a_pre`. Prefill and eager execution keep the serial order.
 3. **Attention input.** x = attn_norm(hc_pre(X, pre_prev)), where pre_prev is e0 at layer 0 and the
    previous layer's f_pre otherwise.
 4. **Projections.**
@@ -606,7 +607,9 @@ are negligible):
    512^−½ and the learned sink in the denominator. The output gets the inverse RoPE at p.
 8. **Output projection.** `W_oa` as 8 groups of [1024 × 4096] (Q5_K), then `W_ob` (Q5_K). Then
    X' = hc_post(out, X, a_post, a_comb).
-9. **H_ffn(X')** runs on the forked stream. y = ffn_norm(hc_pre(X', a_pre)).
+9. **H_ffn(X')** uses the same forked stream in captured decode and verify, joining at the FFN
+   residual write after the MoE. The router and experts use y = ffn_norm(hc_pre(X', a_pre)),
+   independent of H_ffn.
 10. **Router.** BF16 weights with FP32 accumulation; s = √softplus(W_g·y); idx = top6(s + bias); the
     weights are s/Σs·1.5. Partition the routes by side.
 11. **MoE.**
@@ -2225,6 +2228,67 @@ open; this single-wave matrix is not a reliability qualification. Flash-Next led
 DeepSeek delivered 34–43% of its aggregate code rate and 24–33% of its aggregate prose rate.
 DSpark remains off for this one-helper configuration.
 
+#### S12c mHC coefficient overlap (2026-12-01)
+
+Keep the captured decode/verify fork in §4.1. The two coefficient calls per layer each join
+before the residual write that consumes their output and overwrites their input. Both calls
+reuse one private scratch region (9.6 kB plus alignment at most); the attention and MoE scratch
+still alias only on the main stream. Eager and prefill keep the serial schedule. No kernel or
+precision boundary changed.
+
+All timing compared `e434acd66` and the fork candidate on RTX 5090 (CUDA 13.1), taking both GPU
+locks and the build lock across each ABBA. The Op check used 150 cold-L2 graph samples per leg
+at T = 1/4/8/12. Forking reduced total coefficient-plus-projection time in all 16 cases by
+2.0–8.2 µs. At T = 1, `q_a|kv`, `q_b`, shared gate/up and shared down saved 4.2, 6.1, 8.2 and
+5.9 µs. Nsight node timing put the GEMV durations at 10.94 → 10.91, 24.06 → 25.09,
+19.70 → 19.68 and 9.15 → 9.50 µs, respectively. Across all widths the largest GEMV slowdown
+was 2.51 µs (shared down at T = 8), less than the combined savings there. The cache flush also
+cools the residual, unlike a model layer; Program and served rates control the decision.
+
+**P5 Program decode.** One adaptive R9700 helper (`0000:13:00.0`), base Coder artifact, external
+IQ4_NL Engram with its 4 GiB RAM tier, 128 p-less 1.5 timed rounds per batch. Twelve S7b coding
+panels and twelve public-domain prose excerpts (Gutenberg), with 1,100-token base prompts and
+32 parity steps. Figures are aggregate tok/s, means of the two legs per build. Both individual
+candidate legs exceeded both baselines in every cell.
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 110.97 → 116.75 (+5.21%) | 291.97 → 299.02 (+2.42%) | 427.99 → 436.62 (+2.02%) | 526.41 → 534.02 (+1.44%) |
+| Prose | 87.00 → 90.44 (+3.95%) | 176.35 → 178.97 (+1.48%) | 237.64 → 240.45 (+1.18%) | 306.87 → 309.88 (+0.98%) |
+
+At B1 the Program saves **0.446 ms/token on code and 0.436 ms/token on prose**. Graph/eager logits
+were bit-identical at B1, B4 and B2/W4; all non-timing summary fields, including placement byte
+counts and adaptive movement counts, matched between builds within each panel family. The prose
+B2/W8 comparison against solo scored 53/56 top-1 (94.64%, below the 95% gate) on both baseline
+and candidate in both legs, with mean KL 0.00694. This is a baseline cross-route miss, not a
+fork-versus-eager mismatch. All other P5 gates passed. The independent mHC and LinearPair FP64
+suites passed. The primary-only real-artifact Engine test passed, including constrained JSON and
+tool output through the grammar graph, with and without DSpark.
+
+**Served decode.** Same helper and adaptive mode, `--spec none`, 12 lanes, 8,192 context, auto KV,
+S7c OpenAI chat panels, p-less 1.5, seed 7711. Each leg started a fresh server, ran matched warm
+waves, then three 300-token waves. Warmup was three 512-token waves for code; for prose it was
+eight 768-token waves at C1, twelve 512-token waves at C8 and eight 512-token waves at C4/C12.
+The results describe those repeated prompts after fixed warmup, not a general residency plateau.
+Every wave returned HTTP 200 and met its token cap. Each cell gives leg medians in ABBA order,
+with the relative change between the means of the two legs per build. Decode sums the request
+decode rates; HTTP includes prefill and queueing. Units are aggregate tok/s.
+
+| Panel | C | Decode | HTTP |
+|---|---:|---:|---:|
+| Code | 1 | 113.9 / 119.6 / 119.6 / 113.9 (+5.0%) | 102.2 / 106.7 / 106.7 / 102.1 (+4.5%) |
+| Code | 4 | 306.4 / 314.4 / 314.4 / 306.4 (+2.6%) | 233.7 / 238.2 / 238.4 / 233.8 (+1.9%) |
+| Code | 8 | 468.0 / 481.6 / 485.6 / 470.4 (+3.1%) | 317.7 / 323.6 / 325.6 / 318.7 (+2.0%) |
+| Code | 12 | 571.2 / 582.0 / 579.6 / 570.0 (+1.8%) | 360.5 / 365.8 / 364.9 / 360.9 (+1.3%) |
+| Prose | 1 | 108.8 / 113.5 / 113.5 / 108.2 (+4.6%) | 106.5 / 111.1 / 111.0 / 105.9 (+4.6%) |
+| Prose | 4 | 242.8 / 253.2 / 248.0 / 244.0 (+3.0%) | 230.3 / 239.9 / 234.9 / 231.5 (+2.8%) |
+| Prose | 8 | 356.8 / 362.4 / 362.4 / 349.6 (+2.6%) | 325.1 / 330.4 / 330.5 / 319.8 (+2.5%) |
+| Prose | 12 | 411.6 / 417.6 / 411.6 / 411.6 (+0.7%) | 368.5 / 374.6 / 370.0 / 369.0 (+1.0%) |
+
+Both candidate decode legs exceeded both baseline legs in seven cells; prose C12 was a tie in
+one pair. No standalone prefill speed claim. Total locked GPU jobs: 86 min 39 s, including the
+final P5 parity recheck, excluding waits and pre-run idle checks.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -2241,7 +2305,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K7 | Dense decode, small problems | T = 1: q_a\|kv 66%, shexp gate\|up 67%, shexp_down 64%, router [192,5120] 33% of 1,792 GB/s (S11g). Wide-T router dispatch was 12–17× faster in the Op A/B but did not clear isolated P5 ABBA; dropped | ≥ 70% at T = 1 (open) | row partitioning and fixed-K preload did not qualify. Producer fusion and BF16 K partitioning remain unmeasured |
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM; S11h staged tile dropped at the Program gate |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
-| K10 | `mhc` coefficient merge | merges through DSMEM | — | try the L2 exchange that cut attention from 31 to 12 µs (S5b) |
+| K10 | `mhc` coefficient merge and scheduling | S11k qualifies compact L2 exchange at T ≤ 12; wide calls use DSMEM. S12c hides both coefficient calls in the decode/verify graph, saving 0.44 ms/token at B1 in P5. | Move the coefficient calls off the decode critical path without changing arithmetic | The captured fork/join qualifies in §8.2; eager and prefill stay serial. No further coefficient kernel change is required for this schedule. |
 | K11 | DSpark on off-domain content | On S11k with one adaptive helper, C1 code gains 8.9% decode but C1 prose loses 21%. Earlier controls show resident K0 losing 26–29% in decode to base `--spec none` at C8/C12 code and C8 prose; removing ring work does not recover it | DSpark never slower than base `--spec none` by more than noise on any tested content | Keep DSpark off with one helper in the final qualification. Pricing cannot recover occupied target slots; require served parity before adopting D4 speculation as the one-helper default (§8.2) |
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
