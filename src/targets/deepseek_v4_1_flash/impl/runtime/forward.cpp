@@ -95,6 +95,9 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     b.top_ids         = a.alloc(DType::I32, {ops::kMaximumTopLogprobs, 1, h});
     b.top_logprobs    = a.alloc(DType::FP32, {ops::kMaximumTopLogprobs, 1, h});
     b.mhc_workspace   = a.alloc_bytes(ops::mhc_coefficients_workspace_capacity_bytes(1, t));
+    // The head column bound also covers every captured width, including verification.
+    b.decode_engram_input_i8 = ops::allocate_i8g32_activation(a, ops::kEngramInput, h);
+    for (Tensor& kv : b.decode_engram_kv) { kv = a.alloc(DType::FP32, {kEngramOutputs, h}); }
     {
         const auto phase = a.scope();
         b.q_a            = a.alloc(DType::FP32, {kQueryRank, t});
@@ -157,30 +160,33 @@ ops::I8G32Activation columns(const ops::I8G32Activation& activation, std::int32_
     return ops::i8g32_activation_columns(activation, 0, t);
 }
 
-// At most one coefficient call is outstanding. On unwind, attempt to rejoin before the caller
-// discards the capture. An invalidated capture can reject that join, so cleanup logs rather than
-// invoking the fatal CUDA_CHECK.
-class CoefficientFork {
+// On unwind, attempt to rejoin before the caller discards the capture. An invalidated capture
+// can reject that join; report it without replacing the original failure.
+class CaptureFork {
 public:
-    CoefficientFork(cudaStream_t main, cudaStream_t side, cudaEvent_t input, cudaEvent_t ready)
+    CaptureFork(cudaStream_t main, cudaStream_t side, cudaEvent_t input, cudaEvent_t ready)
         : main_(main), side_(side), input_(input), ready_(ready) {}
 
-    ~CoefficientFork() noexcept {
+    ~CaptureFork() noexcept {
         if (!pending_) { return; }
-        const char* operation = "cudaEventRecord";
-        cudaError_t status    = cudaEventRecord(ready_, side_);
+        const char* operation = "cudaStreamWaitEvent";
+        cudaError_t status    = cudaSuccess;
+        if (!signaled_) {
+            operation = "cudaEventRecord";
+            status    = cudaEventRecord(ready_, side_);
+        }
         if (status == cudaSuccess) {
             operation = "cudaStreamWaitEvent";
             status    = cudaStreamWaitEvent(main_, ready_, 0);
         }
         if (status != cudaSuccess) {
-            std::fprintf(stderr, "DeepSeek coefficient fork cleanup failed during %s: %s: %s\n",
+            std::fprintf(stderr, "DeepSeek capture fork cleanup failed during %s: %s: %s\n",
                          operation, cudaGetErrorName(status), cudaGetErrorString(status));
         }
     }
 
-    CoefficientFork(const CoefficientFork&)            = delete;
-    CoefficientFork& operator=(const CoefficientFork&) = delete;
+    CaptureFork(const CaptureFork&)            = delete;
+    CaptureFork& operator=(const CaptureFork&) = delete;
 
     [[nodiscard]] cudaStream_t begin() {
         assert(!pending_);
@@ -191,11 +197,19 @@ public:
         return side_;
     }
 
+    // The caller may place a completion marker before queuing later side-stream work.
+    void signal() {
+        assert(pending_ && !signaled_);
+        CUDA_CHECK(cudaEventRecord(ready_, side_));
+        signaled_ = true;
+    }
+
     void join() {
         if (!pending_) { return; }
-        CUDA_CHECK(cudaEventRecord(ready_, side_));
+        if (!signaled_) { signal(); }
         CUDA_CHECK(cudaStreamWaitEvent(main_, ready_, 0));
-        pending_ = false;
+        pending_  = false;
+        signaled_ = false;
     }
 
 private:
@@ -203,7 +217,8 @@ private:
     cudaStream_t side_;
     cudaEvent_t input_;
     cudaEvent_t ready_;
-    bool pending_ = false;
+    bool pending_  = false;
+    bool signaled_ = false;
 };
 
 } // namespace
@@ -302,14 +317,49 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
     if (window == WindowWrite::Append) {
         CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
     }
-    auto* const side =
-        capture_status == cudaStreamCaptureStatusActive ? coefficients_stream_.get() : nullptr;
-    CoefficientFork fork(stream, side, coefficients_input_.get(), coefficients_ready_.get());
+    const bool captured = capture_status == cudaStreamCaptureStatusActive;
+    CaptureFork coefficient_fork(stream, captured ? coefficients_stream_.get() : nullptr,
+                                 coefficients_events_.input.get(),
+                                 coefficients_events_.ready.get());
+    CaptureFork index_fork(stream, captured ? index_stream_.get() : nullptr,
+                           index_events_.input.get(), index_events_.ready.get());
     const auto coefficients = [&](const MhcWeights& weights, Tensor& pre, Tensor& post,
                                   Tensor& comb) {
         ops::mhc_coefficients(x, weights.fn, weights.scale, weights.base, pre, post, comb,
-                              b.mhc_workspace, fork.begin());
+                              b.mhc_workspace, coefficient_fork.begin());
     };
+    const auto project_engram = [&](std::size_t module, ops::I8G32Activation input, Tensor& kv,
+                                    cudaStream_t s) {
+        if (window == WindowWrite::Append) {
+            CUDA_CHECK(cudaStreamWaitEvent(s, rows_ready.at(module), 0));
+        }
+        ops::engram_activation(columns(b.engram_rows.at(module), 1, t), input, s);
+        const auto layer = static_cast<std::size_t>(kEngramLayerIds.at(module));
+        ops::linear(input, model_.layers.at(layer).engram.kv, kv, s);
+    };
+    auto* const engram_side = captured ? engram_stream_.get() : nullptr;
+    static_assert(kEngramLayerIds.size() == 2);
+    std::array<CaptureFork, kEngramLayerIds.size()> engram_forks{
+        CaptureFork(stream, engram_side, engram_events_[0].input.get(),
+                    engram_events_[0].ready.get()),
+        CaptureFork(stream, engram_side, engram_events_[1].input.get(),
+                    engram_events_[1].ready.get()),
+    };
+    const bool early_engram = captured;
+    if (early_engram) {
+        if (t > head_columns_) {
+            throw std::invalid_argument("DeepSeek forward: captured Engram exceeds head columns");
+        }
+        // Start each projection as soon as its row panel arrives. Separate completion markers
+        // let layer 1 use its projection without waiting for layer 14 on the same stream.
+        const auto input = columns(b.decode_engram_input_i8, t);
+        for (std::size_t module = 0; module < engram_forks.size(); ++module) {
+            CaptureFork& fork = engram_forks.at(module);
+            Tensor kv         = columns(b.decode_engram_kv.at(module), 1, t);
+            project_engram(module, input, kv, fork.begin());
+            fork.signal();
+        }
+    }
 
     // Embedding, replicated into the four copies, and the first attention read.
     {
@@ -346,13 +396,12 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         // uses the previous layer's FFN pre mix).
         if (const std::int32_t e = engram_index(layer); e >= 0) {
             const auto module = static_cast<std::size_t>(e);
-            if (window == WindowWrite::Append) {
-                CUDA_CHECK(cudaStreamWaitEvent(stream, rows_ready[module], 0));
+            Tensor kv = columns(early_engram ? b.decode_engram_kv.at(module) : b.engram_kv, 1, t);
+            if (early_engram) {
+                engram_forks.at(module).join();
+            } else {
+                project_engram(module, columns(b.engram_input_i8, t), kv, stream);
             }
-            ops::I8G32Activation input = columns(b.engram_input_i8, t);
-            Tensor kv                  = columns(b.engram_kv, 1, t);
-            ops::engram_activation(columns(b.engram_rows[module], 1, t), input, stream);
-            ops::linear(input, w.engram.kv, kv, stream);
             const ops::MhcRead read{f_pre, w.attention_norm, &attention_input, &attention_input_i8};
             ops::engram_gate_inject(kv, w.engram.gate, x, &read, stream);
         }
@@ -365,15 +414,19 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         ops::I8G32Activation query_rank_i8 = columns(b.query_rank_i8, t);
         Tensor query_rank                  = columns(b.query_rank, 1, t);
         ops::SwaRing& ring                 = state_.ring(layer);
-        Tensor* index_rank                 = is_index_layer(layer) ? &query_rank : nullptr;
+        const bool index_layer             = is_index_layer(layer);
+        Tensor* index_rank                 = index_layer ? &query_rank : nullptr;
         if (window == WindowWrite::Append) {
             ops::swa_kv_append_normalized_query(kv, w.kv_norm, positions, lanes, rope, ring, q_a,
                                                 w.q_a_norm, query_rank_i8, index_rank, stream);
         } else {
             ops::rmsnorm_i8g32(q_a, w.q_a_norm, kRmsEpsilon, &query_rank_i8, index_rank, stream);
         }
-        Tensor query      = columns(b.query, 2, t);
-        Tensor query_flat = query.view({kQueryDim, t});
+        // The fused append publishes the BF16 rank before the fork. Compression and index
+        // selection then run beside q_b; sparse attention waits for both branches.
+        cudaStream_t index_stream = captured && index_layer ? index_fork.begin() : stream;
+        Tensor query              = columns(b.query, 2, t);
+        Tensor query_flat         = query.view({kQueryDim, t});
         ops::linear(query_rank_i8, w.q_b, query_flat, stream);
         if (window == WindowWrite::Stage) {
             ops::swa_kv_stage(kv, w.kv_norm, positions, rope, staging, stream);
@@ -385,35 +438,36 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             ops::CompressedKvState& compressed = state_.compressed(source);
             if (is_kv_source(layer)) {
                 Tensor ckv = columns(b.compressor_kv.at(static_cast<std::size_t>(source)), 1, t);
-                ops::bf16_projection(attention_input, w.compressor.kv, ckv, stream);
+                ops::bf16_projection(attention_input, w.compressor.kv, ckv, index_stream);
                 if (ratio == 2) {
                     Tensor score =
                         columns(b.compressor_score.at(static_cast<std::size_t>(source)), 1, t);
-                    ops::bf16_projection(attention_input, w.compressor.gate, score, stream);
+                    ops::bf16_projection(attention_input, w.compressor.gate, score, index_stream);
                     ops::kv_compress(ckv, score, state_.pending(source), w.compressor.norm,
                                      w.compressor.index_key, w.compressor.index_key_norm, positions,
-                                     lanes, rope, compressed, stream);
+                                     lanes, rope, compressed, index_stream);
                 } else {
                     ops::kv_compress(ckv, Tensor(), Tensor(), w.compressor.norm,
                                      w.compressor.index_key, w.compressor.index_key_norm, positions,
-                                     lanes, rope, compressed, stream);
+                                     lanes, rope, compressed, index_stream);
                 }
             }
-            if (is_index_layer(layer)) {
+            if (index_layer) {
                 Tensor index_query   = columns(b.index_query, 2, t);
                 Tensor index_flat    = index_query.view({kIndexQueryDim, t});
                 Tensor index_weights = columns(b.index_weights, 1, t);
-                ops::bf16_projection(query_rank, w.indexer.query_b, index_flat, stream);
+                ops::bf16_projection(query_rank, w.indexer.query_b, index_flat, index_stream);
                 ops::bf16_projection(attention_input, w.indexer.head_weights, index_weights,
-                                     stream);
+                                     index_stream);
                 const ops::IndexSelectMode mode = index_mode(layer);
                 Tensor pool_out = mode == ops::IndexSelectMode::FullWithPool ? pool : Tensor();
                 ops::index_select(index_query, index_weights, positions, lanes, compressed, rope,
                                   mode, mode == ops::IndexSelectMode::PoolMasked ? pool : Tensor(),
-                                  topk, pool_out, attention_workspace, stream);
+                                  topk, pool_out, attention_workspace, index_stream);
             }
             selection = ops::SparseMqaSelection{&compressed, topk};
         }
+        index_fork.join();
         ops::I8G32Activation attention_output = columns(b.attention_output_i8, t);
         ops::sparse_mqa_attention(query, positions, lanes, ring,
                                   window == WindowWrite::Stage ? &staging : nullptr,
@@ -426,7 +480,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         Tensor attention = columns(b.attention_output, 1, t);
         ops::linear(latent_i8, w.output_b, attention, stream);
         // The in-place write needs the attention mixes and must not race their read of x.
-        fork.join();
+        coefficient_fork.join();
         const ops::MhcRead ffn_read{a_pre, w.ffn_norm, &ffn_input, &ffn_input_i8};
         ops::mhc_write(attention, x, a_post, a_comb, x, &ffn_read, stream);
         coefficients(w.hc_ffn, f_pre, f_post, f_comb);
@@ -466,7 +520,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 
         // The FFN write, fused with the next read: the next layer's attention input, or the head
         // input after the last layer. An Engram layer reads after its injection instead.
-        fork.join();
+        coefficient_fork.join();
         const std::int32_t next = layer + 1;
         if (next == kLayers) {
             const ops::MhcRead read{f_pre, model_.output_norm, nullptr, &head_input_i8};

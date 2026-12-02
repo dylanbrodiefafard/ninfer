@@ -56,9 +56,9 @@ inline constexpr std::int32_t kFeatureColumns = 132;
 
 /**
  * The device buffers of one forward of up to `max_tokens` columns. Cross-phase buffers persist;
- * the attention, MoE, Engram, embedding and head phases each take their buffers from one shared
- * region (phases run in order on one stream, so their buffers alias). Every address is fixed at
- * construction.
+ * the attention, MoE, serial Engram, embedding and head phases alias one shared region. The
+ * index branch joins within attention, before any phase can reuse that scratch. Coefficients
+ * and early Engram projections use separate storage. Every address is fixed at construction.
  */
 struct ForwardBuffers {
     // `inputs` I32 [T, 3] holds token ids, positions and lanes (three I32 [T] views spaced
@@ -86,8 +86,9 @@ struct ForwardBuffers {
     Tensor first_pre;
     Tensor attention_pre, attention_post, attention_comb;
     Tensor ffn_pre, ffn_post, ffn_comb;
-    // Coefficients have private scratch disjoint from the phase scratch. Each coefficient fork
-    // joins before the next one starts, so both calls can share this region.
+    // Both mHC coefficient calls share private scratch. Each joins at its residual write,
+    // before the other coefficient call can start. The concurrent attention and MoE phases
+    // use their own scratch.
     DeviceSpan mhc_workspace;
     // The attention input (BF16 and I8G32 [5120, T]), the FFN input, and the head input.
     Tensor attention_input;
@@ -105,6 +106,11 @@ struct ForwardBuffers {
     // Forward::feature_first(T) + j (rows 5120 (L - 37) .. of layer L's input mean); they persist
     // until the next layers() call.
     Tensor features;
+    // Captured rounds project both Engram modules before the layer loop. The two FP32
+    // [25600, head_columns] outputs live until their injection layers consume them; only the
+    // I8G32 activation scratch is reused, in order on the projection stream.
+    ops::I8G32Activation decode_engram_input_i8;
+    std::array<Tensor, kEngramLayerIds.size()> decode_engram_kv;
 
     // Attention phase.
     Tensor q_a; // FP32 [1280, T]
@@ -131,7 +137,7 @@ struct ForwardBuffers {
     Tensor routed_output; // FP32 [5120, T]
     DeviceSpan expert_workspace;
 
-    // Engram phase.
+    // Serial Engram phase.
     ops::I8G32Activation engram_input_i8; // [6144, T]
     Tensor engram_kv;                     // FP32 [25600, T]
 
@@ -161,11 +167,13 @@ struct SampledLayout {
 };
 
 /**
- * Enqueues the layers, the commit, the head and sampling on the caller's stream. Captured Append
- * forwards fork each mHC coefficient call to a private stream and join before the in-place
- * residual write. The model, placement and state are borrowed and must outlive the object.
- * Construction allocates the workspace for `max_tokens` columns (1..kMaxForwardTokens) and a
- * head and sampler of up to `head_columns` columns per call (1..max_tokens).
+ * Enqueues layers, commit, head and sampling on the caller's stream. Captured Append forwards
+ * fork device work onto private streams: each mHC coefficient call joins before its residual
+ * write, the index branch before sparse attention, and each Engram projection at injection.
+ * Eager forwards and prefill keep these device Ops on the caller's stream. The model, placement
+ * and state are borrowed and must outlive the object. Construction allocates the workspace for
+ * `max_tokens` columns (1..kMaxForwardTokens); `head_columns` (1..max_tokens) bounds the head,
+ * sampler and captured round's Engram projections.
  *
  * With `helper` (the expert helper that holds the placement's helper records; borrowed, it must
  * outlive the object) every layer splits its routed experts (plan Section 4.5): the 5090 computes
@@ -225,8 +233,8 @@ public:
      * Enqueues the 40 layers for columns 0..tokens-1. Column t is token token_ids[t] of lane
      * lanes[t] at position positions[t]; the input buffers (token ids, positions, lanes) must
      * already hold the columns, and every lane's pages must map its positions. Stage requires
-     * uploaded Engram rows. Append takes `rows_ready` from the feeder and joins each upload
-     * at its Engram layer.
+     * uploaded Engram rows. Append takes `rows_ready` from the feeder; each projection waits
+     * for its own upload, on the side stream during capture and on the caller's stream in eager.
      * Append: columns of one lane hold consecutive positions after the lane's frontier, at most
      * 128 per lane (the caller guarantees it). Stage: every column belongs to lane `lane` at
      * positions start..start + tokens - 1. Afterwards the head input of every column, the route
@@ -300,9 +308,18 @@ private:
     DeviceArena arena_;
     ForwardBuffers buffers_;
     SampledLayout sampled_layout_;
+
+    struct ForkEvents {
+        CudaEvent input{cudaEventDisableTiming};
+        CudaEvent ready{cudaEventDisableTiming};
+    };
+
     CudaStream coefficients_stream_;
-    CudaEvent coefficients_input_{cudaEventDisableTiming};
-    CudaEvent coefficients_ready_{cudaEventDisableTiming};
+    ForkEvents coefficients_events_;
+    CudaStream index_stream_;
+    ForkEvents index_events_;
+    CudaStream engram_stream_;
+    std::array<ForkEvents, kEngramLayerIds.size()> engram_events_;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash
