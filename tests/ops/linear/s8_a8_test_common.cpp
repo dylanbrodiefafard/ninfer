@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/cuda_event.h"
+#include "core/decode_graph.h"
 #include "ninfer/ops/grouped_linear.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/linear.h"
@@ -530,6 +531,145 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
         }
     }
     cuda_check(cudaStreamDestroy(stream), "stream destroy");
+    return failures;
+}
+
+int run_clamped_swiglu(const ProblemCase& gate, const ProblemCase& up,
+                       std::span<const std::int32_t> tokens) {
+    constexpr int kRowsPerGroup = 32;
+    constexpr int kFirst        = 1;
+    const int capacity          = *std::max_element(tokens.begin(), tokens.end()) + 2;
+    HostWeight host_gate        = make_weight(gate);
+    const HostWeight host_up    = make_weight(up);
+    // Provably zero codec output for one group, regardless of the up projection.
+    std::fill_n(host_gate.payload.begin(), kRowsPerGroup * (host_gate.payload.size() / gate.n), 0);
+    DeviceBuffer gate_storage(host_gate.payload.size()), up_storage(host_up.payload.size());
+    gate_storage.copy_from_host(host_gate.payload.data(), host_gate.payload.size());
+    up_storage.copy_from_host(host_up.payload.data(), host_up.payload.size());
+    const Weight w_gate = device_weight(gate, host_gate, gate_storage.p);
+    const Weight w_up   = device_weight(up, host_up, up_storage.p);
+    const auto host_x   = make_activation(gate.k, capacity, gate.seed + 1);
+    const DeviceActivation x{to_device(host_x.codes), to_device(host_x.params)};
+    const auto workspace_bytes = ops::linear_clamped_swiglu_i8g32_workspace_bytes(capacity);
+    const DeviceBuffer scratch(workspace_bytes);
+    const DeviceSpan workspace{scratch.p, workspace_bytes};
+    const std::size_t count        = static_cast<std::size_t>(capacity) * gate.n;
+    const std::size_t params_count = 2 * count / kRowsPerGroup;
+    GuardedDeviceBuffer code_out(count), param_out(params_count * sizeof(float));
+    const ops::I8G32Activation output{
+        Tensor(code_out.data(), DType::I8, {kRowsPerGroup, capacity, gate.n / kRowsPerGroup}),
+        Tensor(param_out.data(), DType::FP32, {2, capacity, gate.n / kRowsPerGroup})};
+    const CudaStream stream;
+    int failures = 0;
+    for (const int t : tokens) {
+        code_out.fill(0x59);
+        param_out.fill(0x59);
+        const auto xv      = x.columns(gate.k, capacity, kFirst, t);
+        auto y             = ops::i8g32_activation_columns(output, kFirst, t);
+        const auto enqueue = [&] {
+            ops::linear_clamped_swiglu_i8g32(xv, w_gate, w_up, y, workspace, stream.get());
+        };
+        if (t == 12) {
+            DecodeGraphDefinition definition;
+            definition.capture(stream.get(), enqueue);
+            DecodeGraphExecutable executable;
+            executable.instantiate(definition);
+            executable.launch(stream.get());
+            cuda_check(cudaStreamSynchronize(stream.get()), "projected SwiGLU graph");
+        } else {
+            enqueue();
+            cuda_check(cudaStreamSynchronize(stream.get()), "projected SwiGLU");
+        }
+        const auto codes     = from_device<std::int8_t>(code_out.data(), count);
+        const auto params    = from_device<float>(param_out.data(), params_count);
+        const auto untouched = [](std::span<const std::byte> bytes) {
+            return std::ranges::all_of(bytes,
+                                       [](std::byte byte) { return byte == std::byte{0x59}; });
+        };
+        const auto code_bytes  = std::as_bytes(std::span(codes));
+        const auto param_bytes = std::as_bytes(std::span(params));
+        for (int group = 0; group < gate.n / kRowsPerGroup; ++group) {
+            for (int c = 0; c < capacity; ++c) {
+                if (c >= kFirst && c < kFirst + t) { continue; }
+                const auto slot = static_cast<std::size_t>(group) * capacity + c;
+                if (!untouched(code_bytes.subspan(kRowsPerGroup * slot, kRowsPerGroup)) ||
+                    !untouched(param_bytes.subspan(2 * sizeof(float) * slot, 2 * sizeof(float)))) {
+                    std::cerr << "FAIL projected SwiGLU wrote outside slice T=" << t
+                              << " group=" << group << " column=" << c << '\n';
+                    ++failures;
+                }
+            }
+        }
+        constexpr double kSiluLipschitz = 1.1;
+        constexpr double kProfile       = 0x1p-17;
+        const double dot_coefficient    = (2.0 * gate.k / 32.0 + 16.0) * kFp32UnitRoundoff;
+        const auto dot                  = [&](const OracleRow& row, int column) {
+            double value     = 0.0;
+            double magnitude = 0.0;
+            for (int k = 0; k < gate.k; ++k) {
+                const double a = host_x.value(k, column);
+                value += row.weight[k] * a;
+                magnitude += row.magnitude[k] * std::fabs(a);
+            }
+            return std::pair{value, dot_coefficient * magnitude};
+        };
+        bool gate_clamped = false, up_clamped_low = false, up_clamped_high = false;
+        for (const int group : {0, 1, 17, gate.n / kRowsPerGroup - 1}) {
+            std::array<OracleRow, kRowsPerGroup> g_rows, u_rows;
+            for (int i = 0; i < kRowsPerGroup; ++i) {
+                g_rows[i] = decode_row(gate, host_gate, group * kRowsPerGroup + i);
+                u_rows[i] = decode_row(up, host_up, group * kRowsPerGroup + i);
+            }
+            for (int column = kFirst; column < kFirst + t; ++column) {
+                const auto slot   = static_cast<std::size_t>(group) * capacity + column;
+                const float scale = params[2 * slot];
+                bool ok           = std::isfinite(scale) && scale >= 0.0F;
+                int sum           = 0;
+                double maximum    = 0.0;
+                double bound      = 0.0;
+                for (int i = 0; i < kRowsPerGroup; ++i) {
+                    const auto [g, eg] = dot(g_rows[i], column);
+                    const auto [u, eu] = dot(u_rows[i], column);
+                    gate_clamped |= g - eg > 10.0;
+                    up_clamped_low |= u + eu < -10.0;
+                    up_clamped_high |= u - eu > 10.0;
+                    const double gc   = std::min(g, 10.0);
+                    const double uc   = std::clamp(u, -10.0, 10.0);
+                    const double silu = gc / (1.0 + std::exp(-gc));
+                    const double ref  = silu * uc;
+                    // Propagate the K reduction bound through the clamped intervals, then
+                    // include sigmoid arithmetic and half of one quantization step.
+                    const double dg    = kSiluLipschitz * std::max(std::min(g + eg, 10.0) - gc,
+                                                                   gc - std::min(g - eg, 10.0));
+                    const double du    = std::max(std::clamp(u + eu, -10.0, 10.0) - uc,
+                                                  uc - std::clamp(u - eu, -10.0, 10.0));
+                    const double error = dg * std::fabs(uc) + (std::fabs(silu) + dg) * du +
+                                         kProfile * std::fabs(ref);
+                    maximum            = std::max(maximum, std::fabs(ref));
+                    bound              = std::max(bound, error);
+                    // NOLINTNEXTLINE(bugprone-signed-char-misuse): I8G32 codes are signed values.
+                    const int code = static_cast<int>(codes[kRowsPerGroup * slot + i]);
+                    sum += code;
+                    ok &= code >= -127 && std::fabs(code * static_cast<double>(scale) - ref) <=
+                                              error + 0.501 * scale;
+                }
+                ok &= std::fabs(127.0 * scale - maximum) <= bound + maximum * kFp32UnitRoundoff;
+                ok &= params[2 * slot + 1] == scale * static_cast<float>(sum);
+                if (!ok) {
+                    std::cerr << "FAIL projected SwiGLU FP64 oracle T=" << t << " group=" << group
+                              << " column=" << column << '\n';
+                    ++failures;
+                }
+            }
+        }
+        if (!gate_clamped || !up_clamped_low || !up_clamped_high) {
+            std::cerr << "FAIL projected SwiGLU fixture did not exercise all clamps at T=" << t
+                      << '\n';
+            ++failures;
+        }
+        failures += code_out.verify_guards("projected SwiGLU codes");
+        failures += param_out.verify_guards("projected SwiGLU params");
+    }
     return failures;
 }
 

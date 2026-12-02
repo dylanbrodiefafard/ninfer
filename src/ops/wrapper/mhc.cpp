@@ -25,7 +25,10 @@ void require_dense(const Tensor& t, DType dtype, std::int32_t n0, std::int32_t n
         t.data == nullptr || !t.is_contiguous() ||
         (reinterpret_cast<std::uintptr_t>(t.data) % 16) != 0) {
         fail(op, std::string(name) + " must be contiguous, 16-byte aligned " +
-                     (dtype == DType::BF16 ? "BF16" : "FP32") + " of the documented shape");
+                     (dtype == DType::BF16  ? "BF16"
+                      : dtype == DType::I32 ? "I32"
+                                            : "FP32") +
+                     " of the documented shape");
     }
 }
 
@@ -148,7 +151,8 @@ void mhc_read(const Tensor& x, const MhcRead& read, cudaStream_t stream) {
 }
 
 void mhc_write(const Tensor& f, const Tensor& x_in, const Tensor& post, const Tensor& comb,
-               Tensor& x_out, const MhcRead* then, cudaStream_t stream) {
+               Tensor& x_out, const MhcRead* then, cudaStream_t stream,
+               const MhcWritePartials* partials) {
     constexpr const char* kOp = "mhc_write";
     const std::int32_t t      = require_residual(x_in, kOp);
     if (require_residual(x_out, kOp) != t) { fail(kOp, "x_out must match x_in"); }
@@ -163,9 +167,31 @@ void mhc_write(const Tensor& f, const Tensor& x_in, const Tensor& post, const Te
     }
     if (then != nullptr) {
         require_read(*then, t, kOp);
+        if (overlap(x_out, then->weights) || overlap(x_out, then->norm_weight)) {
+            fail(kOp, "x_out overlaps a read weight");
+        }
         require_read_disjoint(*then, {&x_in, &x_out, &f, &post, &comb}, kOp);
     }
-    detail::mhc_write_launch(f, x_in, post, comb, x_out, then, stream);
+    if (partials != nullptr) {
+        const auto& [shared, remote, map] = *partials;
+        require_dense(shared, DType::FP32, kMhcWidth, t, 1, kOp, "shared partial");
+        if (remote.data != nullptr) {
+            const std::int32_t c = remote.ne[1];
+            if (c < (map.data == nullptr ? t : 1)) {
+                fail(kOp, "remote partial has too few columns");
+            }
+            require_dense(remote, DType::BF16, kMhcWidth, c, 1, kOp, "remote partial");
+        }
+        if (map.data != nullptr) {
+            if (remote.data == nullptr) { fail(kOp, "a map needs a remote partial"); }
+            require_dense(map, DType::I32, t, 1, 1, kOp, "remote map");
+        }
+        for (const Tensor* input : {&shared, &remote, &map}) {
+            if (overlap(*input, x_out)) { fail(kOp, "x_out overlaps a partial input"); }
+        }
+        if (then != nullptr) { require_read_disjoint(*then, {&shared, &remote, &map}, kOp); }
+    }
+    detail::mhc_write_launch(f, x_in, post, comb, x_out, then, partials, stream);
 }
 
 void engram_gate_inject(const Tensor& kv, const Tensor& gate_weight, Tensor& x, const MhcRead* then,

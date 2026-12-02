@@ -2,6 +2,8 @@
 // hc_mixes / hc_pre + rmsnorm / hc_post / _engram at the 4 x 5120 residual, including compact
 // and wide coefficient calls and both BF16 and I8G32 reads.
 
+#include "core/cuda_event.h"
+#include "core/decode_graph.h"
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/mhc.h"
 
@@ -29,8 +31,8 @@ constexpr int kFlat   = kWidth * kCopies;
 // below the effect of moving one 1e-6 epsilon or dropping one Sinkhorn pass.
 constexpr PointwiseCriterion kMixCriterion{1e-6, 0x1p-18};
 constexpr PointwiseCriterion kCombCriterion{7e-7, 0.0};
-// FP32 elementwise mixes of four terms.
-constexpr PointwiseCriterion kWriteCriterion{1e-6, 0x1p-21};
+// Roundoff of a five-term FP32 mix, scaled by the sum of term magnitudes to cover cancellation.
+constexpr double kWriteRoundoff = (5.0 * 0x1p-24) / (1.0 - 5.0 * 0x1p-24);
 // FP32 mixes and a 5120-term mean of squares, then one BF16 rounding.
 constexpr ReductionCriterion kReadCriterion{0x1p-8, 0.0, 0x1p-7};
 // I8G32 reads: half a codec step plus the FP32 profile, per element of a group.
@@ -225,7 +227,9 @@ int run_coefficients(int t, std::uint32_t seed) {
            scratch.verify_guards(label);
 }
 
-int run_write_read(int t, bool in_place, std::uint32_t seed) {
+enum class Partials { No, Shared, DenseRemote, CompactRemote };
+
+int run_write_read(int t, bool in_place, std::uint32_t seed, Partials kind = Partials::No) {
     const std::vector<float> x = residual(t, seed);
     std::vector<float> f(static_cast<std::size_t>(t) * kWidth),
         post(static_cast<std::size_t>(t) * 4), comb(static_cast<std::size_t>(t) * 16),
@@ -235,21 +239,66 @@ int run_write_read(int t, bool in_place, std::uint32_t seed) {
     fill_uniform(comb, seed + 3, 0.0F, 0.5F);
     fill_uniform(a, seed + 4, 0.0F, 1.0F);
     fill_uniform(w, seed + 5, 0.5F, 1.5F);
-    std::vector<double> want_x(x.size());
+    const bool joined       = kind != Partials::No;
+    const bool mapped       = kind == Partials::CompactRemote;
+    const int remote_tokens = mapped ? t - 1 : kind == Partials::DenseRemote ? t : 0;
+    std::vector<float> shared(f.size());
+    std::vector<float> remote(static_cast<std::size_t>(remote_tokens) * kWidth);
+    std::vector<std::int32_t> map(static_cast<std::size_t>(t));
+    fill_uniform(shared, seed + 6, -1.5F, 1.5F);
+    fill_uniform(remote, seed + 7, -3.0F, 3.0F);
+    // Observe the raw joined value in copy 0. The required association drops the unit at
+    // 2^24 before cancellation; adding remote first would instead leave +1.
+    const int witness = mapped ? t - (t % 3 == 1 ? 2 : 1) : 0;
+    if (remote_tokens > 0) {
+        const int remote_row = mapped ? std::min(t - witness, remote_tokens - 1) : witness;
+        f[static_cast<std::size_t>(witness) * kWidth]         = 0x1p24F;
+        shared[static_cast<std::size_t>(witness) * kWidth]    = 1.0F;
+        remote[static_cast<std::size_t>(remote_row) * kWidth] = -0x1p24F;
+        post[static_cast<std::size_t>(witness) * 4]           = 1.0F;
+        for (std::size_t j = 0; j < 4; ++j) {
+            comb[static_cast<std::size_t>(witness) * 16 + 4 * j] = 0.0F;
+        }
+    }
+    round_to_bf16(remote);
+    std::vector<double> total(f.begin(), f.end());
+    if (joined) {
+        for (int c = 0; c < t; ++c) {
+            // Includes omitted, interior and high-clamped columns, in nonidentity order.
+            map[static_cast<std::size_t>(c)] = c % 3 == 0 ? -1 : t - c;
+            const int r                      = mapped ? std::clamp(t - c, 0, remote_tokens - 1) : c;
+            for (int d = 0; d < kWidth; ++d) {
+                const auto at     = static_cast<std::size_t>(c) * kWidth + d;
+                const float local = static_cast<float>(total[at] + shared[at]);
+                total[at]         = local;
+                if (remote_tokens > 0 && (!mapped || map[static_cast<std::size_t>(c)] >= 0)) {
+                    total[at] =
+                        static_cast<float>(static_cast<double>(local) +
+                                           remote[static_cast<std::size_t>(r) * kWidth + d]);
+                }
+            }
+        }
+    }
+    std::vector<double> want_x(x.size()), mix_bound(x.size());
     for (int c = 0; c < t; ++c) {
         for (int k = 0; k < 4; ++k) {
             for (int d = 0; d < kWidth; ++d) {
-                double v = static_cast<double>(post[static_cast<std::size_t>(c) * 4 + k]) *
-                           f[static_cast<std::size_t>(c) * kWidth + d];
+                double v         = static_cast<double>(post[static_cast<std::size_t>(c) * 4 + k]) *
+                                   total[static_cast<std::size_t>(c) * kWidth + d];
+                double magnitude = std::fabs(v);
                 for (int j = 0; j < 4; ++j) {
-                    v += static_cast<double>(
-                             comb[static_cast<std::size_t>(c) * 16 +
-                                  4 * static_cast<std::size_t>(j) + static_cast<std::size_t>(k)]) *
-                         x[static_cast<std::size_t>(c) * kFlat +
-                           static_cast<std::size_t>(j) * kWidth + d];
+                    const double term =
+                        static_cast<double>(comb[static_cast<std::size_t>(c) * 16 +
+                                                 4 * static_cast<std::size_t>(j) + k]) *
+                        x[static_cast<std::size_t>(c) * kFlat +
+                          static_cast<std::size_t>(j) * kWidth + d];
+                    v += term;
+                    magnitude += std::fabs(term);
                 }
-                want_x[static_cast<std::size_t>(c) * kFlat + static_cast<std::size_t>(k) * kWidth +
-                       d] = v;
+                const auto i =
+                    static_cast<std::size_t>(c) * kFlat + static_cast<std::size_t>(k) * kWidth + d;
+                want_x[i]    = v;
+                mix_bound[i] = kWriteRoundoff * magnitude;
             }
         }
     }
@@ -265,38 +314,81 @@ int run_write_read(int t, bool in_place, std::uint32_t seed) {
     Tensor x_out = in_place ? x_in : Tensor(out.data(), DType::FP32, {kWidth, kCopies, t});
     ops::MhcRead read{Tensor(d_a.p, DType::FP32, {4, t}), Tensor(d_w.p, DType::FP32, {kWidth}),
                       &y.bf16_t, &y.i8g32};
-    ops::mhc_write(Tensor(d_f.p, DType::FP32, {kWidth, t}), x_in,
-                   Tensor(d_post.p, DType::FP32, {4, t}), Tensor(d_comb.p, DType::FP32, {16, t}),
-                   x_out, &read, nullptr);
-    cuda_synchronize();
-    const std::string label =
-        "mhc_write T=" + std::to_string(t) + (in_place ? " in place" : " out of place");
-    int failures =
-        verify_pointwise(label, f32_from(x_out.data, want_x.size()), want_x, kWriteCriterion);
+    const DeviceBuffer d_shared = to_device(shared);
+    const DeviceBuffer d_remote = remote.empty() ? DeviceBuffer{} : to_device_bf16(remote);
+    const DeviceBuffer d_map    = mapped ? to_device(map) : DeviceBuffer{};
+    const ops::MhcWritePartials partials{
+        .shared = Tensor(d_shared.p, DType::FP32, {kWidth, t}),
+        .remote =
+            remote.empty() ? Tensor{} : Tensor(d_remote.p, DType::BF16, {kWidth, remote_tokens}),
+        .remote_map = mapped ? Tensor(d_map.p, DType::I32, {t}) : Tensor{},
+    };
+    const auto write = [&](Tensor& in, Tensor& dest, const ops::MhcRead* next, cudaStream_t s) {
+        ops::mhc_write(
+            Tensor(d_f.p, DType::FP32, {kWidth, t}), in, Tensor(d_post.p, DType::FP32, {4, t}),
+            Tensor(d_comb.p, DType::FP32, {16, t}), dest, next, s, joined ? &partials : nullptr);
+    };
+    if (mapped) {
+        CudaStream stream;
+        DecodeGraphDefinition definition;
+        definition.capture(stream.get(), [&] { write(x_in, x_out, &read, stream.get()); });
+        DecodeGraphExecutable executable;
+        executable.instantiate(definition);
+        executable.launch(stream.get());
+        cuda_check(cudaStreamSynchronize(stream.get()), "mhc joined graph");
+    } else {
+        write(x_in, x_out, &read, nullptr);
+        cuda_synchronize();
+    }
+    const std::string label = "mhc_write T=" + std::to_string(t) +
+                              (in_place ? " in place" : " out of place") +
+                              (mapped              ? " compact helper graph"
+                               : remote_tokens > 0 ? " dense helper"
+                               : joined            ? " shared"
+                                                   : "");
+    const auto check_mix    = [&](std::string_view name, std::span<const double> got) {
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            const double error = std::fabs(got[i] - want_x[i]);
+            if (!(error <= mix_bound[i])) {
+                std::cerr << name << ": mix error at " << i << ": " << error << " exceeds "
+                          << mix_bound[i] << '\n';
+                return 1;
+            }
+        }
+        return 0;
+    };
+    const auto got_x = f32_from(x_out.data, want_x.size());
+    int failures     = check_mix(label, got_x);
+    if (remote_tokens > 0) {
+        const double joined_probe = got_x[static_cast<std::size_t>(witness) * kFlat];
+        if (joined_probe != 0.0 || std::signbit(joined_probe)) {
+            std::cerr << label << ": ordered FP32 partial adds must cancel to +0\n";
+            ++failures;
+        }
+    }
     failures += y.check(want_y, t, label);
     if (!in_place) { failures += out.verify_guards(label); }
 
-    // The standalone read of the original residual.
-    std::vector<double> x64(x.begin(), x.end());
-    std::vector<std::vector<double>> want_read;
-    want_read.reserve(static_cast<std::size_t>(t));
-    for (int c = 0; c < t; ++c) { want_read.push_back(read_ref(x64, a, w, c)); }
-    DeviceBuffer d_x2 = to_device(x);
-    ReadBuffers y2(t);
-    ops::MhcRead read2{read.weights, read.norm_weight, &y2.bf16_t, &y2.i8g32};
-    ops::mhc_read(Tensor(d_x2.p, DType::FP32, {kWidth, kCopies, t}), read2, nullptr);
-    cuda_synchronize();
-    failures += y2.check(want_read, t, "mhc_read T=" + std::to_string(t));
+    // The standalone read of the original residual is independent of the write's partials.
+    if (!joined) {
+        std::vector<double> x64(x.begin(), x.end());
+        std::vector<std::vector<double>> want_read;
+        want_read.reserve(static_cast<std::size_t>(t));
+        for (int c = 0; c < t; ++c) { want_read.push_back(read_ref(x64, a, w, c)); }
+        DeviceBuffer d_x2 = to_device(x);
+        ReadBuffers y2(t);
+        ops::MhcRead read2{read.weights, read.norm_weight, &y2.bf16_t, &y2.i8g32};
+        ops::mhc_read(Tensor(d_x2.p, DType::FP32, {kWidth, kCopies, t}), read2, nullptr);
+        cuda_synchronize();
+        failures += y2.check(want_read, t, "mhc_read T=" + std::to_string(t));
+    }
 
     // The write alone (no read): the same residual.
     DeviceBuffer d_x3 = to_device(x);
     Tensor x3(d_x3.p, DType::FP32, {kWidth, kCopies, t});
-    ops::mhc_write(Tensor(d_f.p, DType::FP32, {kWidth, t}), x3,
-                   Tensor(d_post.p, DType::FP32, {4, t}), Tensor(d_comb.p, DType::FP32, {16, t}),
-                   x3, nullptr, nullptr);
+    write(x3, x3, nullptr, nullptr);
     cuda_synchronize();
-    failures += verify_pointwise(label + " without read", f32_from(d_x3.p, want_x.size()), want_x,
-                                 kWriteCriterion);
+    failures += check_mix(label + " without read", f32_from(d_x3.p, want_x.size()));
     return failures;
 }
 
@@ -371,6 +463,9 @@ int main(int argc, char** argv) {
         failures += run_coefficients(9, 62U);
         failures += run_coefficients(13, 70U);
         failures += run_write_read(3, true, 63U);
+        failures += run_write_read(5, true, 73U, Partials::CompactRemote);
+        failures += run_write_read(1, false, 74U, Partials::Shared);
+        failures += run_write_read(7, true, 75U, Partials::DenseRemote);
         failures += run_engram(2, 64U);
         if (!sanitizer) {
             failures += run_coefficients(4, 71U);
@@ -379,6 +474,8 @@ int main(int argc, char** argv) {
             failures += run_coefficients(70, 66U);
             failures += run_write_read(1, false, 67U);
             failures += run_write_read(70, true, 68U);
+            failures += run_write_read(72, true, 76U, Partials::CompactRemote);
+            failures += run_write_read(300, true, 77U, Partials::DenseRemote);
             failures += run_engram(17, 69U);
         }
     } catch (const std::exception& error) {

@@ -162,6 +162,19 @@ void s8_a8_grouped_quantized_launch(const Weight& weight, const I8G32Activation&
     CUDA_CHECK(cudaGetLastError());
 }
 
+void s8_a8_clamped_swiglu_launch(const Weight& gate, const Weight& up, const I8G32Activation& x,
+                                 I8G32Activation& out, cudaStream_t stream) {
+    const auto launch = select_s8_a8_launch(kQ5kSwiGluProjection, x.codes.ne[1]);
+    const auto g      = make_args(kQ5kSwiGluProjection, gate, x, nullptr, launch);
+    const auto u      = make_args(kQ5kSwiGluProjection, up, x, nullptr, launch);
+    const auto kernel =
+        launch.token_tiles == 1 ? s8_a8_clamped_swiglu_kernel<1> : s8_a8_clamped_swiglu_kernel<2>;
+    kernel<<<kQ5kSwiGluProjection.n / 32, 32 * kSwiGluWarps, 0, stream>>>(
+        g, u, static_cast<std::int8_t*>(out.codes.data),
+        static_cast<float2*>(out.group_params.data), out.codes.nb[2] / 32);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weight,
                               Tensor& first_out, const S8A8Problem& second,
                               const Weight& second_weight, Tensor& second_out,

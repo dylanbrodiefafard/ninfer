@@ -143,30 +143,6 @@ void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tenso
         static_cast<std::int8_t*>(codes.data), static_cast<float*>(scales.data), tokens, stream);
 }
 
-void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
-                    cudaStream_t stream) {
-    constexpr const char* kOp  = "iq_expert_join";
-    const std::int32_t tokens  = y.ne[1];
-    const std::int32_t columns = remote.ne[1];
-    require(tokens >= 1 && tokens <= kIqExpertsMaxTokens &&
-                is_tensor(y, DType::FP32, kIqExpertHidden, tokens),
-            kOp, "y must be aligned contiguous FP32 [5120,T] with T in [1,4096]");
-    require(columns >= 1 && is_tensor(remote, DType::BF16, kIqExpertHidden, columns), kOp,
-            "remote must be aligned contiguous BF16 [5120,C]");
-    require(!overlaps(y, remote), kOp, "y must be disjoint from remote");
-    if (compact_map == nullptr) {
-        require(columns >= tokens, kOp, "without a map remote needs a column per token");
-    } else {
-        require(is_tensor(*compact_map, DType::I32, tokens, 1), kOp,
-                "compact_map must be aligned contiguous I32 [T]");
-        require(!overlaps(y, *compact_map), kOp, "y must be disjoint from the map");
-    }
-    detail::iq_expert_join_launch(
-        static_cast<const std::uint16_t*>(remote.data), columns,
-        compact_map == nullptr ? nullptr : static_cast<const std::int32_t*>(compact_map->data),
-        static_cast<float*>(y.data), tokens, stream);
-}
-
 void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream) {
     constexpr const char* kOp = "iq_expert_route_counts";
     const std::int32_t tokens = expert_ids.ne[1];

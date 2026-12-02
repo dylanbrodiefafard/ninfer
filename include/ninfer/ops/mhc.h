@@ -82,18 +82,33 @@ struct MhcRead {
  */
 void mhc_read(const Tensor& x, const MhcRead& read, cudaStream_t stream);
 
+// Extra partials of the sublayer output. An empty remote tensor omits the remote sum; an
+// empty remote_map uses the token column directly. All views are borrowed for the enqueue.
+struct MhcWritePartials {
+    Tensor shared;
+    Tensor remote;
+    Tensor remote_map;
+};
+
 /**
  * Op: mhc_write
  *
  *   X'_k[d] = post[k, t] f[d, t] + sum_j comb[j][k] X_j[d]
  *
- * f FP32 [5120, T] (a sublayer output); x_in, x_out FP32 [5120, 4, T]; x_out may be x_in (in
- * place) but must not otherwise overlap it. With `then`, the same call applies `then` (MhcRead) to
- * the new residual X'. Numeric: FP32 fused multiply-adds in the order post f, then j = 0..3; the
- * read as in mhc_read. The oracle is the FP64 formula. Workspace: none. Asynchronous on `stream`,
+ * f FP32 [5120, T] is the sublayer output. With `partials`, its effective value is
+ * RN32(f[d,t] + shared[d,t]) plus remote[d,c], when present, by a second RN32 addition.
+ * shared is FP32 [5120,T] and remote is BF16 [5120,C]. When remote_map (I32 [T]) is
+ * present, c = clamp(remote_map[t], -1, C - 1) and c == -1 skips the remote read and add.
+ * Otherwise c = t and C >= T. A map requires a remote tensor.
+ *
+ * x_in, x_out FP32 [5120, 4, T]; x_out may be x_in but must not otherwise overlap it or
+ * any other input. With `then`, applies MhcRead to X'; its outputs are disjoint from all
+ * other tensors. Every tensor is contiguous and 16-byte aligned. The oracle is the FP64
+ * formula with the specified partial-sum additions. No workspace. Asynchronous on `stream`,
  * graph-capturable; invalid arguments throw before any work is queued.
  */
 void mhc_write(const Tensor& f, const Tensor& x_in, const Tensor& post, const Tensor& comb,
-               Tensor& x_out, const MhcRead* then, cudaStream_t stream);
+               Tensor& x_out, const MhcRead* then, cudaStream_t stream,
+               const MhcWritePartials* partials = nullptr);
 
 } // namespace ninfer::ops

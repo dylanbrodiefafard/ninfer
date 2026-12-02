@@ -120,6 +120,28 @@ void swa_kv_row_launch(const Tensor& kv, const Tensor& norm_weight, const Tensor
     CUDA_CHECK(cudaGetLastError());
 }
 
+void swa_kv_append_normalized_query_launch(const Tensor& kv, const Tensor& kv_weight,
+                                           const Tensor& positions, const Tensor& lanes,
+                                           TailRope rope, SwaRing& ring, const Tensor& q,
+                                           const Tensor& query_weight, I8G32Activation& query_i8,
+                                           const Tensor* query_bf16, cudaStream_t stream) {
+    const SwaNormalizedQueryArgs query{
+        .input    = static_cast<const float*>(q.data),
+        .weight   = static_cast<const float*>(query_weight.data),
+        .codes    = static_cast<std::uint8_t*>(query_i8.codes.data),
+        .params   = static_cast<float2*>(query_i8.group_params.data),
+        .capacity = query_i8.codes.nb[2] / 32,
+        .bf16     = query_bf16 != nullptr ? static_cast<__nv_bfloat16*>(query_bf16->data) : nullptr,
+    };
+    swa_kv_append_normalized_query_kernel<<<static_cast<unsigned>(kv.ne[1]), kSwaQueryThreads, 0,
+                                            stream>>>(
+        static_cast<const float*>(kv.data), static_cast<const float*>(kv_weight.data),
+        static_cast<const std::int32_t*>(positions.data),
+        static_cast<const std::int32_t*>(lanes.data), tail_rope_freqs(rope), bytes_of(ring.rows),
+        ring.rows.nb[2], ring.rows.ne[2], query);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void swa_ring_commit_launch(const SwaStaging& staging, std::int32_t count, std::int32_t lane,
                             SwaRing& ring, cudaStream_t stream) {
     const std::int32_t first = std::max(0, count - kSparseMqaWindow);

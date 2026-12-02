@@ -28,7 +28,7 @@ constexpr Registered kRegistered[] = {
     {{QType::GGML_Q5_K, 32768, 1280, 1}, 5, 8, 1},  // attn_q_b
     {kQ5kGroupedOutput, kQ5kGroupedKSplit, 4, 2},   // attn_output_a (grouped)
     {{QType::GGML_Q5_K, 5120, 8192, 1}, 3, 4, 2},   // attn_output_b
-    {{QType::GGML_Q5_K, 2304, 5120, 1}, 8, 4, 2},   // shared expert gate, up
+    {kQ5kSwiGluProjection, 8, 4, 2},                // shared expert gate, up
     {{QType::GGML_Q5_K, 5120, 2304, 1}, 3, 8, 1},   // shared expert down
     {{QType::GGML_Q5_K, 25600, 6144, 1}, 2, 8, 1},  // engram_kv
     {{QType::GGML_Q5_K, 129280, 5120, 1}, 1, 8, 1}, // output head

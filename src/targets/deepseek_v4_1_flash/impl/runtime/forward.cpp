@@ -3,7 +3,6 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "ninfer/ops/bf16_projection.h"
-#include "ninfer/ops/clamped_swiglu.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/grouped_linear.h"
@@ -12,7 +11,6 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/mhc.h"
-#include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/sparse_mqa.h"
 #include "ninfer/ops/sqrt_softplus_route.h"
@@ -115,11 +113,11 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.attention_workspace = a.alloc_bytes(attention_ops);
     }
     {
-        const auto phase   = a.scope();
-        b.router_logits    = a.alloc(DType::FP32, {kExperts, t});
-        b.route_weights    = a.alloc(DType::FP32, {kRoutes, t});
-        b.shared_gate      = a.alloc(DType::FP32, {kIntermediate, t});
-        b.shared_up        = a.alloc(DType::FP32, {kIntermediate, t});
+        const auto phase               = a.scope();
+        b.router_logits                = a.alloc(DType::FP32, {kExperts, t});
+        b.route_weights                = a.alloc(DType::FP32, {kRoutes, t});
+        const std::size_t swiglu_bytes = ops::linear_clamped_swiglu_i8g32_workspace_bytes(t);
+        if (swiglu_bytes != 0) { b.shared_swiglu_workspace = a.alloc_bytes(swiglu_bytes); }
         b.shared_hidden_i8 = ops::allocate_i8g32_activation(a, kIntermediate, t);
         b.shared_output    = a.alloc(DType::FP32, {kHidden, t});
         b.routed_output    = a.alloc(DType::FP32, {kHidden, t});
@@ -303,14 +301,18 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         ops::linear_pair(attention_input_i8, w.q_a, w.kv, q_a, kv, stream);
         ops::I8G32Activation query_rank_i8 = columns(b.query_rank_i8, t);
         Tensor query_rank                  = columns(b.query_rank, 1, t);
-        ops::rmsnorm_i8g32(q_a, w.q_a_norm, kRmsEpsilon, &query_rank_i8, &query_rank, stream);
+        ops::SwaRing& ring                 = state_.ring(layer);
+        Tensor* index_rank                 = is_index_layer(layer) ? &query_rank : nullptr;
+        if (window == WindowWrite::Append) {
+            ops::swa_kv_append_normalized_query(kv, w.kv_norm, positions, lanes, rope, ring, q_a,
+                                                w.q_a_norm, query_rank_i8, index_rank, stream);
+        } else {
+            ops::rmsnorm_i8g32(q_a, w.q_a_norm, kRmsEpsilon, &query_rank_i8, index_rank, stream);
+        }
         Tensor query      = columns(b.query, 2, t);
         Tensor query_flat = query.view({kQueryDim, t});
         ops::linear(query_rank_i8, w.q_b, query_flat, stream);
-        ops::SwaRing& ring = state_.ring(layer);
-        if (window == WindowWrite::Append) {
-            ops::swa_kv_append(kv, w.kv_norm, positions, lanes, rope, ring, stream);
-        } else {
+        if (window == WindowWrite::Stage) {
             ops::swa_kv_stage(kv, w.kv_norm, positions, rope, staging, stream);
         }
         DeviceArena attention_workspace(b.attention_workspace);
@@ -373,47 +375,42 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                    DType::I32, {kRoutes, t});
         ops::bf16_projection(ffn_input, w.router_gate, logits, stream);
         ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream);
-        Tensor gate                 = columns(b.shared_gate, 1, t);
-        Tensor up                   = columns(b.shared_up, 1, t);
         ops::I8G32Activation hidden = columns(b.shared_hidden_i8, t);
         Tensor shared               = columns(b.shared_output, 1, t);
         Tensor routed               = columns(b.routed_output, 1, t);
-        DeviceArena expert_workspace(b.expert_workspace);
-        if (helper_ == nullptr) {
-            ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
-            ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
-            ops::linear(hidden, w.shared_down, shared, stream);
-            ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer), nullptr,
-                                    routed, expert_workspace, stream);
-            ops::residual_add(shared, routed, stream);
-        } else {
+        Tensor local;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-            // The local share and the shared expert run while the helper computes its share.
+        if (helper_ != nullptr) {
+            // Send first so the helper works while the primary computes both its partials.
             helper_send(layer, t, window, ids, weights, ffn_input_i8, stream);
-            ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
-            ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
-            ops::linear(hidden, w.shared_down, shared, stream);
-            const Tensor local = experts_.local_experts(layer);
-            ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer), &local,
-                                    routed, expert_workspace, stream);
-            ops::residual_add(shared, routed, stream);
-            helper_join(layer, t, window, routed, stream);
-#endif
+            local = experts_.local_experts(layer);
         }
+#endif
+        ops::linear_clamped_swiglu_i8g32(ffn_input_i8, w.shared_gate, w.shared_up, hidden,
+                                         b.shared_swiglu_workspace, stream);
+        ops::linear(hidden, w.shared_down, shared, stream);
+        DeviceArena expert_workspace(b.expert_workspace);
+        ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer),
+                                local.data != nullptr ? &local : nullptr, routed, expert_workspace,
+                                stream);
+        ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (helper_ != nullptr) { helper_receive(layer, t, window, partials, stream); }
+#endif
 
         // The FFN write, fused with the next read: the next layer's attention input, or the head
         // input after the last layer. An Engram layer reads after its injection instead.
         const std::int32_t next = layer + 1;
         if (next == kLayers) {
             const ops::MhcRead read{f_pre, model_.output_norm, nullptr, &head_input_i8};
-            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream);
+            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream, &partials);
         } else if (engram_index(next) >= 0) {
-            ops::mhc_write(routed, x, f_post, f_comb, x, nullptr, stream);
+            ops::mhc_write(routed, x, f_post, f_comb, x, nullptr, stream, &partials);
         } else {
             const ops::MhcRead read{f_pre,
                                     model_.layers.at(static_cast<std::size_t>(next)).attention_norm,
                                     &attention_input, &attention_input_i8};
-            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream);
+            ops::mhc_write(routed, x, f_post, f_comb, x, &read, stream, &partials);
         }
     }
     if (window == WindowWrite::Append && route_counts_.data != nullptr) {
@@ -472,16 +469,15 @@ void Forward::helper_send(std::int32_t layer, std::int32_t t, WindowWrite window
                             v.prefill_codes, v.prefill_scales, v.prefill_ids, v.prefill_weights);
 }
 
-void Forward::helper_join(std::int32_t layer, std::int32_t t, WindowWrite window, Tensor& routed,
-                          cudaStream_t stream) {
+void Forward::helper_receive(std::int32_t layer, std::int32_t t, WindowWrite window,
+                             ops::MhcWritePartials& partials, cudaStream_t stream) {
     if (window == WindowWrite::Append) {
         const runtime::expert_offload::ExpertRoundPanels& p = helper_view_.rounds[0];
         const auto capacity = static_cast<std::int32_t>(p.mailbox.capacity);
         expert_mailbox_cuda_acquire(p.mailbox, static_cast<std::uint32_t>(layer), p.compact_count,
                                     p.remote_partial, stream);
-        const Tensor remote(p.remote_partial, DType::BF16, {kHidden, capacity});
-        const Tensor map(p.compact_map, DType::I32, {t});
-        ops::iq_expert_join(remote, &map, routed, stream);
+        partials.remote     = Tensor(p.remote_partial, DType::BF16, {kHidden, capacity});
+        partials.remote_map = Tensor(p.compact_map, DType::I32, {t});
         return;
     }
     const runtime::expert_offload::ExpertHelperCudaView& v = helper_view_;
@@ -490,8 +486,7 @@ void Forward::helper_join(std::int32_t layer, std::int32_t t, WindowWrite window
                                                 .tokens  = static_cast<std::uint32_t>(t),
                                                 .form    = v.rounds[0].mailbox.geometry.prefill_a8},
                              v.prefill_remote);
-    const Tensor remote(v.prefill_remote, DType::BF16, {kHidden, t});
-    ops::iq_expert_join(remote, nullptr, routed, stream);
+    partials.remote = Tensor(v.prefill_remote, DType::BF16, {kHidden, t});
 }
 #endif
 

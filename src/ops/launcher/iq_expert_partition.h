@@ -31,12 +31,6 @@ void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t 
                                          std::int8_t* out_codes, float* out_scales,
                                          std::int32_t tokens, cudaStream_t stream);
 
-// y FP32 [T][5120] (+=) the BF16 remote columns [C][5120] that compact_map (null: identity)
-// names.
-void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
-                           const std::int32_t* compact_map, float* y, std::int32_t tokens,
-                           cudaStream_t stream);
-
 // counts I64 [L][192] (+= 1 per expert named in layer l's ids [T][6], read at
 // expert_ids + l * layer_stride elements).
 void iq_expert_route_counts_launch(const std::int32_t* expert_ids, std::int64_t layer_stride,

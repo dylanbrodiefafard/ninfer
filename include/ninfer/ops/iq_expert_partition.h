@@ -15,10 +15,9 @@ namespace ninfer::ops {
 // the helper's operand planes (ninfer/ops/iq_clamped_experts_helper.h: IqHelperActivations and
 // IqHelperRoutes), and iq_clamped_experts with the same local-expert bitset computes the local
 // share; a prefill sub-chunk sends every token, with iq_expert_prefill_routes masking its route
-// entries and iq_expert_prefill_activation laying out its activation; iq_expert_join adds the
-// helper's returned partials to the local share. Both use a per-layer local-expert bitset
-// local_experts: I32 [6] holding U32 bit patterns, bit e % 32 of word e / 32 set when expert e is
-// local.
+// entries and iq_expert_prefill_activation laying out its activation. The BF16 helper partials
+// join the local output in mhc_write. Partitioning uses a per-layer local_experts bitset: I32 [6]
+// holding U32 bit patterns, bit e % 32 of word e / 32 set when expert e is local.
 
 // Columns of one decode or verification round: twelve requests of up to eight chain columns.
 inline constexpr std::int32_t kIqPartitionMaxTokens = 96;
@@ -108,28 +107,6 @@ void iq_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weig
  */
 void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tensor& scales,
                                   cudaStream_t stream);
-
-/**
- * Op: iq_expert_join
- *
- * Adds the helper's BF16 partials into the RTX 5090's FP32 expert output. For each token t and
- * hidden row d, with c = clamp(compact_map[t], -1, C - 1) (c = t without a map):
- *
- *   y[d,t] = y[d,t] + FP32(remote[d,c])     when c >= 0
- *   y[d,t] unchanged                        when c == -1 (no read of remote)
- *
- * The widening is exact and the sum is one IEEE FP32 addition (round to nearest even), so the
- * oracle is exact: the FP32 sum of the two represented values.
- *
- * Shapes: y FP32 [5120,T], remote BF16 [5120,C] and compact_map null (then C >= T) or I32 [T];
- * 1 <= T <= 4096. All contiguous and 16-byte aligned; y is disjoint from remote and the map.
- * A decode or verification round passes the partition's compact_map and the remote panel the
- * mailbox acquire landed (its rows past the compact count are not read, since no map entry names
- * them); a prefill sub-chunk passes no map. Asynchronous on `stream`, graph-capturable, no
- * workspace; invalid arguments throw std::invalid_argument before any work is queued.
- */
-void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
-                    cudaStream_t stream);
 
 /**
  * Op: iq_expert_route_counts

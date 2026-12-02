@@ -28,13 +28,14 @@ inline constexpr std::int32_t kSparseMqaHeadDim = 512;
 inline constexpr std::int32_t kSparseMqaWindow  = 128;
 // The block window of sparse_mqa_block_attention: 128 committed rows and the 5 rows of a DSpark
 // draft block.
-inline constexpr std::int32_t kSparseMqaBlockWindow = kSparseMqaWindow + 5;
-inline constexpr std::int32_t kSwaRingSlots         = 256;
-inline constexpr std::int32_t kIndexHeads           = 32;
-inline constexpr std::int32_t kIndexTopK            = 512;
-inline constexpr std::int32_t kCandidateBlockRows   = 8;
-inline constexpr std::int32_t kCandidateBlocks      = 2048;
-inline constexpr std::int32_t kCompressedPageTokens = 64;
+inline constexpr std::int32_t kSparseMqaBlockWindow  = kSparseMqaWindow + 5;
+inline constexpr std::int32_t kSwaRingSlots          = 256;
+inline constexpr std::int32_t kSwaNormalizedQueryDim = 1280;
+inline constexpr std::int32_t kIndexHeads            = 32;
+inline constexpr std::int32_t kIndexTopK             = 512;
+inline constexpr std::int32_t kCandidateBlockRows    = 8;
+inline constexpr std::int32_t kCandidateBlocks       = 2048;
+inline constexpr std::int32_t kCompressedPageTokens  = 64;
 
 /**
  * The rotary embedding of the trailing 64 dimensions. Pair j < 32 rotates (x_{2j}, x_{2j+1}) of
@@ -127,6 +128,23 @@ void swa_kv_append(const Tensor& kv, const Tensor& norm_weight, const Tensor& po
                    const Tensor& lanes, TailRope rope, SwaRing& ring, cudaStream_t stream);
 void swa_kv_stage(const Tensor& kv, const Tensor& norm_weight, const Tensor& positions,
                   TailRope rope, SwaStaging& staging, cudaStream_t stream);
+
+/**
+ * Op: swa_kv_append_normalized_query
+ *
+ * Applies swa_kv_append and independently computes q / sqrt(mean(q²) + 1e-20) * query_weight
+ * for every column. q is FP32 [1280,T] and query_weight is FP32 [1280], both contiguous and
+ * 16-byte aligned. The normalized query is written as I8G32 [1280,T] and optionally BF16
+ * contiguous [1280,T] aligned to 16 bytes. Query normalization is independent of padding in
+ * positions and lanes; only the ring skips a padding column. All writes are disjoint from
+ * each other and from all inputs. No workspace; asynchronous and graph-capturable. Invalid
+ * arguments throw before any work is queued.
+ */
+void swa_kv_append_normalized_query(const Tensor& kv, const Tensor& kv_weight,
+                                    const Tensor& positions, const Tensor& lanes, TailRope rope,
+                                    SwaRing& ring, const Tensor& q, const Tensor& query_weight,
+                                    I8G32Activation& query_i8, Tensor* query_bf16,
+                                    cudaStream_t stream);
 
 /**
  * Op: swa_ring_commit

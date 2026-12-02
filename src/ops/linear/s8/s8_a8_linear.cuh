@@ -14,7 +14,8 @@
 // accumulation.
 //
 // Two routes share this arithmetic: the decode band below (T <= 16, every token in one CTA) and
-// the activation-staged route of s8_a8_staged.cuh for wider T.
+// the activation-staged route of s8_a8_staged.cuh for wider T. The decode band also has a
+// paired Q5_K gate/up epilogue that clamps, applies SwiGLU and writes I8G32 groups.
 //
 // Decode-band mapping. A CTA has KSplit warps over one 16-row tile; warp kw owns
 // super-blocks [kw KB / KSplit, (kw + 1) KB / KSplit) of its K (KB = K / 256), for all T <=
@@ -51,6 +52,7 @@
 #include "ops/common/i8g32_quantize.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/kernel/iq_expert_common.h"
 #include "ops/linear/s8/s8_a8_plan.h"
 
 #include <cuda_bf16.h>
@@ -342,6 +344,68 @@ __global__ void __launch_bounds__(32 * kS8A8GroupedQuantizedWarps)
             params[slot] = make_float2(scale, __fmul_rn(scale, static_cast<float>(sum)));
         }
     }
+}
+
+// One CTA per group of 32 outputs: two 16-row tiles per matrix, with four K-slice warps
+// per tile. Warps retain the decode-band MMA mapping;
+// shared partial[matrix][split][token][row ^ (4 * token)] separates token pairs across banks.
+// After one CTA barrier, a warp finishes one token: lane d merges its K slices in order,
+// applies the clamped SwiGLU and shares the group's amax and integer code sum by warp
+// reductions. The FP32 gate and up never need a global store. Inputs follow the decode
+// projection's 16-byte alignment; the group indices are bounded by T <= 16 and N = 2304.
+inline constexpr int kSwiGluKSplit = 4;
+inline constexpr int kSwiGluWarps  = 4 * kSwiGluKSplit;
+
+template <int NTiles>
+__global__ void __launch_bounds__(32 * kSwiGluWarps)
+    s8_a8_clamped_swiglu_kernel(S8A8LinearArgs gate, S8A8LinearArgs up, std::int8_t* codes,
+                                float2* params, std::int64_t capacity) {
+    constexpr int kTokens      = NTiles * 8;
+    constexpr int kSliceBlocks = kQ5kSwiGluProjection.k / (kS8A8SuperK * kSwiGluKSplit);
+    static_assert(kSliceBlocks * kS8A8SuperK * kSwiGluKSplit == kQ5kSwiGluProjection.k);
+    __shared__ float partial[2][kSwiGluKSplit][kTokens][32];
+    const int warp          = static_cast<int>(threadIdx.x) >> 5;
+    const int lane          = static_cast<int>(threadIdx.x) & 31;
+    const int matrix        = warp / (2 * kSwiGluKSplit);
+    const int row_tile      = (warp / kSwiGluKSplit) % 2;
+    const int split         = warp % kSwiGluKSplit;
+    const int group         = static_cast<int>(blockIdx.x);
+    S8A8LinearArgs args     = matrix == 0 ? gate : up;
+    args.k                  = kQ5kSwiGluProjection.k;
+    args.group_rows         = kQ5kSwiGluProjection.n;
+    float acc[NTiles][2][2] = {};
+    s8_a8_decode_dot<S8A8Q5kWeights>(args, group * 32 + row_tile * 16, split * kSliceBlocks,
+                                     (split + 1) * kSliceBlocks, acc);
+#pragma unroll
+    for (int nt = 0; nt < NTiles; ++nt) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row_tile * 16 + (lane >> 2) + 8 * r;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int token = 8 * nt + 2 * (lane & 3) + j;
+                partial[matrix][split][token][row ^ (4 * (token & 7))] = acc[nt][r][j];
+            }
+        }
+    }
+    __syncthreads();
+    const int token = warp;
+    if (token >= args.tokens) { return; }
+    const int index = lane ^ (4 * (token & 7));
+    float g         = 0.0F;
+    float u         = 0.0F;
+#pragma unroll
+    for (int s = 0; s < kSwiGluKSplit; ++s) {
+        g += partial[0][s][token][index];
+        u += partial[1][s][token][index];
+    }
+    const float value       = iq::clamped_swiglu(g, u);
+    const float scale       = __fdiv_rn(warp_max(fabsf(value)), 127.0F);
+    const int code          = i8g32_code(value, scale);
+    const int sum           = __reduce_add_sync(kFullWarpMask, code);
+    const std::int64_t slot = static_cast<std::int64_t>(group) * capacity + token;
+    codes[slot * 32 + lane] = static_cast<std::int8_t>(code);
+    if (lane == 0) { params[slot] = make_float2(scale, __fmul_rn(scale, static_cast<float>(sum))); }
 }
 
 } // namespace ninfer::ops::detail

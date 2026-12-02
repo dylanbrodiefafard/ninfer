@@ -38,4 +38,8 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
 int run_pair(const ProblemCase& first, const ProblemCase& second,
              std::span<const std::int32_t> tokens);
 
+// Qualifies the fused linear, clamped SwiGLU and activation codec at both projection routes.
+int run_clamped_swiglu(const ProblemCase& gate, const ProblemCase& up,
+                       std::span<const std::int32_t> tokens);
+
 } // namespace ninfer::test::s8_a8
