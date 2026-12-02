@@ -2237,7 +2237,11 @@ mocks, HIP-on/off `-Werror` and changed-line clang-tidy. (3) On the installed to
 static S10b first: both alias nonces, trained links and measured packet/Engram paths, exact
 compact/full/SKIP at T1–96 including 48, real dual-mailbox cross-abort/drain and prefill reuse,
 memcheck/racecheck and P5 same-route graph/eager identity and different-route floors, plus the
-real Engine suite. This is what permits pair admission. (4) Fit coefficients on aligned pair
+real Engine suite. On H2, `iq-mapped` and `iq-mapped-failures` must exercise mapped payload
+visibility across the CTA leader's system acquire and agent release/acquire handoff, and verify
+that failure and SKIP handoffs also terminate every copy CTA. On the real pair, explicitly run
+P5 eager decode and verify: H2 launches after host enqueue of the whole eager forward, so
+verify bounded completion and same-placement graph identity. This is what permits pair admission. (4) Fit coefficients on aligned pair
 routes and timings, verify mirror/flex tables, graph reuse, reclaim, and P5 across dispatch
 and prefill routes. Compare S10 versus mirrors at equal budgets on served code and prose, p-less
 1.5 at C1/C4/C8/C12 and while KV occupancy changes. Include transition waves, refill/partition
@@ -2245,6 +2249,38 @@ cost, prefill/TTFT and Engram gather tails. Only then test durable reallocation 
 mirror control if replay with measured coefficients still shows a payable margin; require
 steady gains without a material C1, prefill or Engram regression. A synthetic or two-card replay
 cannot qualify the installed pair.
+
+**CPU mirror candidate.** P5 selects `--pair-placement band` (default), `interleaved`, or
+`symmetric-mirrors` with two helpers and static residency. All three arms use the same P budget;
+the latter two have identical durable placement. In rank order, assign each remote record to
+its less occupied fitting bank, then fill each bank's residual capacity with a prefix of the
+peer's hottest records. Both copies use the same artifact read and independent startup upload
+fences. Prefill remains durable-only. The pair refusal remains in force.
+
+Decode/verify form one per-layer partition vector (P inclusion, H1 and H2 exclusion) from the
+router IDs and immutable eligibility. Gather each distinct expert's column incidence once.
+Rank mirrored active records independently in each direction by single-move wire delta and
+expert ID, then walk each prefix with exact reach counts. Score the integer-ns maximum of the
+three sides with the same coefficient model as replay. Keep the durable assignment unless
+strictly improved; on equal improvements prefer H1→H2, then the shorter prefix. A layer never
+moves records in both directions in the same round. P and both packet compactions consume the
+same partition, so their compact maps also determine which partial additions are absent. This
+symmetric directed-prefix search is not the symmetric water-fill arm below. Because another
+request in the batch can change the selected partition and the BF16 helper partials, even greedy
+output can depend on co-batching. Require exact agreement for a fixed route and batch, but use
+the P5 route floors across different batchings or side assignments. Price the separate partition
+launch and calibrate on the installed pair before making a speed claim.
+
+**S12j single-primary qualification (2026-12-02).** On the RTX 5090 (`sm_120a`, CUDA 13.1),
+`ninfer_iq_pair_round_partition_test` matched its exact oracle in CPU and CUDA modes, including
+both directions, equal-cost ties, all/one-bank mirrors and widths through 96. Its memcheck,
+racecheck, synccheck and initcheck runs were clean; `ninfer_iq_expert_partition_test` and its
+memcheck/racecheck runs were clean as well. The CPU placement test used the real GSQ-RCO
+directory. The helper-set startup mock calls the production IQ placement entry point, rejects
+overlapping durable masks and copies without a peer owner, and checks that the physical
+allocation receives both validated copies and the shared upload fences. HIP-on/off `-Werror`
+builds, focused CPU tests and changed-line clang-tidy passed. No R9700 upload, PCIe mailbox,
+paired model, or throughput qualification was performed. The refusal remains closed.
 
 **S12j CPU replay (2026-12-02).** Run
 [`replay_expert_pair.py`](../tools/reference/deepseek_v4_1_flash/replay_expert_pair.py) with the

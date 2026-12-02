@@ -693,6 +693,12 @@ ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu
 ninfer_add_op_test(ninfer_iq_expert_partition_test
   SOURCES ops/test_iq_expert_partition.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_iq_pair_round_partition_test
+  SOURCES ops/test_iq_pair_round_partition.cpp
+  LIBRARIES ninfer_ops)
+add_test(NAME ninfer_iq_pair_round_partition_cpu_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_pair_round_partition_test> --cpu)
+set_tests_properties(ninfer_iq_pair_round_partition_cpu_test PROPERTIES LABELS cpu)
 ninfer_add_op_test(ninfer_i8g32_quantize_test
   SOURCES ops/test_i8g32_quantize.cpp
   LIBRARIES ninfer_ops)
@@ -907,6 +913,11 @@ add_test(NAME ninfer_expert_helper_round_coordination_test
 set_tests_properties(ninfer_expert_helper_round_coordination_test PROPERTIES LABELS cpu)
 
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  ninfer_add_test(ninfer_expert_helper_custom_banks_test
+    SOURCES test_expert_helper_custom_banks.cpp
+    LIBRARIES ninfer_expert_offload)
+  set_tests_properties(ninfer_expert_helper_custom_banks_test PROPERTIES LABELS cpu)
+
   # Adaptive residency's executor against a simulated device: host code only, no GPU.
   ninfer_add_test(ninfer_flash_next_expert_movement_test
     SOURCES targets/qwen3_8_flash_next/test_expert_movement.cpp

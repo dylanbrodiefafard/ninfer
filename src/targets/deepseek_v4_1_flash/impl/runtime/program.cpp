@@ -85,6 +85,10 @@ ProgramOptions validated(const ProgramOptions& options) {
             "width), head columns (1..prefill chunk), verify width (1..128), max context "
             "(1..1048576) and a KV capacity of at least one max context are required");
     }
+    if (options.pair_placement != ExpertPairPlacementMode::RankedBand &&
+        options.expert_helper_pcis.size() != kMaxExpertHelpers) {
+        throw std::invalid_argument("DeepSeek program: interleaved placement requires two helpers");
+    }
     if (!options.expert_helper_pcis.empty()) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (options.max_verify_width > runtime::expert_offload::kExpertRoundMaxWidth) {
@@ -276,7 +280,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture,
                                  pair_model.has_value()) +
         dspark_bytes + options_.device_reserve_bytes +
-        (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) : 0);
+        (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) +
+                          sizeof(ExpertOwnership::Eligibility)
+                    : 0);
     const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
     // Without DSpark the placement must not read the companion's records.
     ExpertRecordFiles records = model.expert_records();
@@ -284,7 +290,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (pair_model) {
         experts_ = std::make_unique<ExpertPlacement>(
-            records, ExpertHelperStartup{.primary_budget_bytes = budget, .pair_model = *pair_model},
+            records,
+            ExpertHelperStartup{.primary_budget_bytes = budget,
+                                .pair_model           = *pair_model,
+                                .mode                 = options_.pair_placement},
             device, eo::ExpertResidencyMode::Static, helpers, kExpertRouteCounts);
     } else if (helpers != nullptr) {
         const auto& helper = helpers->hot();
@@ -1510,7 +1519,8 @@ Program::Memory Program::memory() const noexcept {
         .lane_bytes           = token_counts_.bytes,
         .expert_device_bytes  = experts_->plan().device_bytes,
         .expert_host_bytes    = experts_->plan().host_bytes,
-        .expert_helper_bytes  = experts_->plan().helper_bytes + experts_->plan().cold_helper_bytes,
+        .expert_helper_bytes  = experts_->plan().helper_bytes + experts_->plan().cold_helper_bytes +
+                                experts_->plan().mirror_bytes[0] + experts_->plan().mirror_bytes[1],
         .engram_resident_rows = feeder_->resident_rows(),
         .expert_helper        = helper_memory(),
     };

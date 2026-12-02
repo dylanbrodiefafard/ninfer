@@ -185,15 +185,15 @@ public:
     // registered `host` range, on the helper's execution stream.
     void qualify_host_alias(std::span<std::byte> host, const void* alias);
     // Called once, after capture and before uploading any records, with this helper's bank:
-    // owned[i] for every record (layer-major, expert_record_count entries) the bank holds, from a
-    // placement validated against the model. Allocates the bank, uploads its record table (and the
-    // MoE matrix scales) and reserves registration_reserve_bytes for charge_host_registration. The
-    // x4 copy stream and its record of pinned staging exist when the bank's F3 records can be
-    // mirrored (MoE: primary_flex_slots != 0) or with adaptive residency; primary_flex_slots is 0
-    // for another family. upload_source is the host region every upload_record span lies in (the
-    // record pass's read slots, upload_fences of them); the caller has registered it with HIP
-    // before this call and keeps it registered until finish_upload or release_upload, so the
-    // helper's memory measurement includes the registration.
+    // owned[i] names each physical slot (durable or mirror, layer-major mask with
+    // expert_record_count entries). Allocates the bank, uploads and verifies its record table
+    // (and MoE matrix scales), and reserves registration_reserve_bytes for
+    // charge_host_registration. The x4 copy stream and its record of pinned staging exist when the
+    // bank's F3 records can be mirrored (MoE: primary_flex_slots != 0) or with adaptive residency;
+    // primary_flex_slots is 0 for another family. upload_source is the host region every
+    // upload_record span lies in (the record pass's read slots, upload_fences of them); the caller
+    // has registered it with HIP before this call and keeps it registered until finish_upload or
+    // release_upload, so the helper's memory measurement includes the registration.
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                std::span<std::byte> upload_source, std::size_t upload_fences);

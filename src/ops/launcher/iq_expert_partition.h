@@ -4,6 +4,10 @@
 
 #include <cstdint>
 
+namespace ninfer::ops {
+struct IqPairRoundCost;
+}
+
 namespace ninfer::ops::detail {
 
 // The launchers trust the wrapper's validation (ninfer/ops/iq_expert_partition.h): shapes,
@@ -18,6 +22,11 @@ void iq_expert_partition_launch(const std::int8_t* x_codes, std::int64_t x_code_
                                 std::int8_t* compact_codes, float* compact_scales,
                                 std::int32_t* compact_ids, float* compact_weights,
                                 std::int32_t tokens, cudaStream_t stream);
+
+void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
+                                    const std::uint32_t* eligibility, IqPairRoundCost cost,
+                                    std::uint32_t* partition, std::int32_t tokens,
+                                    cudaStream_t stream);
 
 void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,

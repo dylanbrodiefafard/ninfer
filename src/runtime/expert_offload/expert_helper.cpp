@@ -614,7 +614,8 @@ struct ExpertHelper::Impl {
             throw std::invalid_argument("expert helper bank must name every record, and only MoE "
                                         "banks have 5090 flex slots");
         }
-        // The bank's records, and for the MoE family their count by codec (NVFP4, F3).
+        // The physical bank includes both durable records and startup mirrors. Every member
+        // gets an address and upload ordinal; neither path distinguishes the copy's role.
         std::array<std::int32_t, 2> counts{};
         std::size_t owned_records = 0, bank_bytes = 0;
         const auto* moe = std::get_if<MoeExpertRecords>(&model.records);
@@ -953,7 +954,7 @@ std::uint64_t ExpertHelper::upload_record(std::int32_t index, std::size_t part,
     const auto at = static_cast<std::size_t>(index);
     if (index < 0 || at >= impl_->bank_slots.size() || impl_->bank_slots[at].ordinal < 0 ||
         !impl_->uploader) {
-        throw std::logic_error("expert helper upload of a record the helper does not own");
+        throw std::logic_error("expert helper upload of a record with no slot in this bank");
     }
     const Impl::BankSlot& slot   = impl_->bank_slots[at];
     const ExpertRecordParts& all = slot.parts;
@@ -983,7 +984,11 @@ void ExpertHelper::finish_upload() {
         throw std::logic_error("expert helper records uploaded twice");
     }
     impl_->device.bind();
-    impl_->finished_upload = impl_->uploader->finish();
+    const auto upload = impl_->uploader->finish();
+    if (upload.bytes != impl_->records.value().size()) {
+        throw HipError("expert helper checksummed upload does not cover its bank");
+    }
+    impl_->finished_upload = upload;
     impl_->uploader.reset();
 }
 

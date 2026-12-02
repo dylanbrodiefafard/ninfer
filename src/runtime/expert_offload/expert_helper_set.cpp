@@ -270,45 +270,6 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model, const ExpertSlotPla
     }
 }
 
-void ExpertHelperSet::place(const ExpertOffloadModel& model,
-                            std::span<const std::vector<bool>> banks,
-                            std::span<const std::size_t> registration_bytes,
-                            std::span<std::byte> upload_source, std::size_t upload_fences) {
-    if (moe_family(model)) {
-        throw std::logic_error("the MoE family's banks are planned by the set (place with a "
-                               "fixed primary plan)");
-    }
-    if (placed_ || banks.size() != count_ || registration_bytes.size() != count_) {
-        throw std::logic_error("expert helper banks are placed once, with one bank and one "
-                               "registration reserve per helper");
-    }
-    if (residency_ != ExpertResidencyMode::Adaptive &&
-        std::ranges::any_of(registration_bytes, [](std::size_t bytes) { return bytes != 0; })) {
-        throw std::logic_error("only adaptive residency registers a RAM pool");
-    }
-    std::array<std::vector<bool>, kMaxExpertHelpers> owned;
-    std::size_t total = 0;
-    for (std::size_t index = 0; index < count_; ++index) {
-        if (banks[index].size() != expert_record_count(model)) {
-            throw std::invalid_argument("expert helper bank must name every record");
-        }
-        owned[index] = banks[index];
-        total += static_cast<std::size_t>(std::ranges::count(banks[index], true));
-    }
-    // The banks are disjoint: each record has exactly one durable copy.
-    for (std::size_t i = 0; count_ == kMaxExpertHelpers && i < owned[kHot].size(); ++i) {
-        if (owned[kHot][i] && owned[kCold][i]) {
-            throw std::invalid_argument("expert helper banks overlap at record " +
-                                        std::to_string(i));
-        }
-    }
-    std::array<std::size_t, kMaxExpertHelpers> reserves{};
-    std::ranges::copy(registration_bytes, reserves.begin());
-    place_banks(model, owned, 0, reserves, upload_source, upload_fences);
-    std::fprintf(stderr, "expert-helper banks records=%zu of %zu\n", total,
-                 expert_record_count(model));
-}
-
 void ExpertHelperSet::prepare_upload(std::span<std::byte> upload_source) {
     if (placed_ || upload_registration_) {
         throw std::logic_error("expert helper upload source is already prepared");

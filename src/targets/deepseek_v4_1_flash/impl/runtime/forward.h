@@ -96,6 +96,7 @@ struct ForwardBuffers {
     // element L * Forward::route_stride().
     Tensor route_ids;
     std::array<Tensor, kMaxExpertHelpers> prefill_maps;
+    Tensor pair_partition;
     // FeatureCapture::Dspark: FP32 [15360, 132], column j the features of forward column
     // Forward::feature_first(T) + j (rows 5120 (L - 37) .. of layer L's input mean); they persist
     // until the next layers() call.
@@ -262,8 +263,8 @@ public:
 private:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     void helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
-                     const Tensor& ids, const Tensor& weights, const ops::I8G32Activation& x,
-                     cudaStream_t stream);
+                     const Tensor& excluded, const Tensor& ids, const Tensor& weights,
+                     const ops::I8G32Activation& x, cudaStream_t stream);
     void helper_join(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
                      Tensor& routed, cudaStream_t stream);
 #endif

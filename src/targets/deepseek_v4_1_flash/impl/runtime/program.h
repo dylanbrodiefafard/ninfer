@@ -97,6 +97,8 @@ struct ProgramOptions {
     // The role policy applies only to a pair.
     std::vector<std::string> expert_helper_pcis;
     std::optional<ExpertHelperRoles> expert_helper_roles;
+    // Qualification selects the durable interleave with or without upload-seeded peer copies.
+    ExpertPairPlacementMode pair_placement = ExpertPairPlacementMode::RankedBand;
     // Legacy adaptive residency is only available on the interim layouts.
     runtime::expert_offload::ExpertResidencyMode expert_residency =
         runtime::expert_offload::ExpertResidencyMode::Static;

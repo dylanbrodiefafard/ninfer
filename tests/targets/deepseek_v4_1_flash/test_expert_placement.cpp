@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -100,7 +101,7 @@ std::uint64_t tier_digest(std::span<const Tier> tiers) {
 void check_pair_ownership(const ds::PairExpertPlacement& pair, const Inventory& inventory) {
     const auto plan  = ds::make_expert_placement_plan(pair);
     const auto table = ds::expert_ownership(plan, 2);
-    std::array<std::uint64_t, 3> next_offset{};
+    std::array<std::uint64_t, 3> next_offset{}, durable_bytes{};
     std::array<std::int32_t, 2> next_request{};
     for (std::size_t layer = 0; layer < inventory.size(); ++layer) {
         std::array<bool, 2> present{};
@@ -112,12 +113,24 @@ void check_pair_ownership(const ds::PairExpertPlacement& pair, const Inventory& 
             require(table.offsets[r] == next_offset.at(owner),
                     "each address must pack in its own bank");
             next_offset[owner] += inventory[layer];
+            durable_bytes[owner] += inventory[layer];
             require(((table.local[word] & bit) != 0) == (owner == 0), "wrong primary mask");
+            constexpr auto stride = static_cast<std::size_t>(ds::ExpertOwnership::kMaskStrideWords);
+            const auto eligible =
+                layer * stride * ninfer::ops::kIqPairEligibilityPlanes + expert / 32;
             for (std::size_t bank = 0; bank < table.banks.size(); ++bank) {
-                const auto& b    = table.banks[bank];
-                const bool owned = owner == bank + 1;
-                require(b.members[r] == owned && ((b.excluded[word] & bit) == 0) == owned,
-                        "upload owner and route mask disagree");
+                const auto& b     = table.banks[bank];
+                const bool owned  = owner == bank + 1;
+                const bool mirror = !pair.mirrors[bank].empty() && pair.mirrors[bank][r];
+                require(!mirror || owner == 2 - bank, "mirror does not name the opposite owner");
+                if (mirror) { next_offset[bank + 1] += inventory[layer]; }
+                require(b.durable[r] == owned, "durable mask must exclude mirrors");
+                require(((b.excluded[word] & bit) == 0) == owned,
+                        "prefill mask must use durable owners only");
+                require(((table.eligibility[eligible + bank * stride] & bit) != 0) == owned &&
+                            ((table.eligibility[eligible + (bank + 2) * stride] & bit) != 0) ==
+                                mirror,
+                        "dispatch eligibility disagrees with durable owner or mirror");
                 present[bank] |= owned;
             }
         }
@@ -127,7 +140,10 @@ void check_pair_ownership(const ds::PairExpertPlacement& pair, const Inventory& 
             require(table.banks[bank].requests[layer] == expected, "wrong per-bank prefill index");
         }
     }
-    require(next_offset == pair.bytes, "wrong packed byte extent");
+    require(durable_bytes == pair.bytes && next_offset[0] == pair.bytes[0] &&
+                next_offset[1] == pair.bytes[1] + pair.mirror_bytes[0] &&
+                next_offset[2] == pair.bytes[2] + pair.mirror_bytes[1],
+            "wrong packed durable or mirror byte extent");
     for (std::size_t bank = 0; bank < table.banks.size(); ++bank) {
         require(table.banks[bank].request_count == static_cast<std::uint32_t>(next_request[bank]),
                 "wrong prefill round size");
@@ -218,6 +234,58 @@ void check_pairs(const Inventory& inventory) {
     }
 }
 
+void check_interleaved_pair(const Inventory& inventory) {
+    using Mode = ds::ExpertPairPlacementMode;
+    using Tier = ds::PairExpertTier;
+    constexpr std::array<std::uint64_t, 3> budgets{15'530'000'000, 32'800'000'000, 32'800'000'000};
+    const auto band = ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets);
+    const auto interleave =
+        ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, {}, Mode::Interleaved);
+    const auto mirrors =
+        ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, {}, Mode::SymmetricMirrors);
+    require(interleave.tiers == mirrors.tiers && interleave.bytes == mirrors.bytes &&
+                interleave.mirrors[0].empty() && interleave.mirrors[1].empty(),
+            "the interleaved control differs in durable placement");
+    const auto ranks = weighted_hits({});
+    std::vector<std::size_t> sorted(kRecords);
+    std::iota(sorted.begin(), sorted.end(), std::size_t{0});
+    std::ranges::stable_sort(sorted, [&](auto a, auto b) { return ranks[a] > ranks[b]; });
+    std::array<std::uint64_t, 3> used{};
+    for (const auto r : sorted) {
+        const auto bytes = inventory[r / ds::kExperts];
+        if (band.tiers[r] == Tier::Primary) {
+            require(mirrors.tiers[r] == Tier::Primary, "interleave must preserve the primary set");
+            used[0] += bytes;
+            continue;
+        }
+        const auto bank = static_cast<std::size_t>(mirrors.tiers[r]);
+        require(bank != 0 && bytes <= budgets[bank] - used[bank], "invalid remote bank assignment");
+        const auto other = 3 - bank;
+        require(used[bank] < used[other] || (used[bank] == used[other] && bank == 1) ||
+                    bytes > budgets[other] - used[other],
+                "remote record did not choose the less occupied fitting bank");
+        used[bank] += bytes;
+    }
+    for (std::size_t bank = 0; bank < mirrors.mirrors.size(); ++bank) {
+        const auto slack    = budgets[bank + 1] - used[bank + 1];
+        std::uint64_t bytes = 0;
+        bool prefix         = true;
+        for (const auto r : sorted) {
+            const auto size = inventory[r / ds::kExperts];
+            const bool peer = static_cast<std::size_t>(mirrors.tiers[r]) == 2 - bank;
+            if (peer && size > slack - bytes) { prefix = false; }
+            const bool expected = peer && prefix;
+            require(mirrors.mirrors[bank][r] == expected,
+                    "mirrors must be the peer's fitting rank prefix");
+            if (expected) { bytes += size; }
+        }
+        require(bytes != 0 && bytes == mirrors.mirror_bytes[bank],
+                "mirrors must seed on both banks");
+    }
+    check_pair_ownership(interleave, inventory);
+    check_pair_ownership(mirrors, inventory);
+}
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 void check_link_rates() {
     using ninfer::targets::ExpertHelperRoleAssignment;
@@ -249,7 +317,7 @@ void check_legacy_ownership(const ds::ExpertPlacementPlan& plan, std::size_t hel
         require(next_offset.at(tier) == table.offsets[r], "legacy packed offsets changed");
         next_offset[tier] += bytes_of(r);
         if (helper_count != 0) {
-            require(table.banks.front().members[r] == remote,
+            require(table.banks.front().durable[r] == remote,
                     "one-helper upload selection changed");
         }
     }
@@ -358,6 +426,7 @@ int main() {
                 "an all-tail plan");
         const auto inventory = record_inventory();
         check_pairs(inventory);
+        check_interleaved_pair(inventory);
         check_sparse_pair_ownership(inventory);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         check_link_rates();

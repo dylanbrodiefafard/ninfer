@@ -37,6 +37,30 @@ constexpr std::int32_t kGroups = kIqExpertHidden / detail::kI8G32GroupRows;
 
 } // namespace
 
+void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility,
+                             const IqPairRoundCost& cost, Tensor& partition, cudaStream_t stream) {
+    constexpr const char* kOp = "iq_pair_round_partition";
+    const auto tokens         = expert_ids.ne[1];
+    require(tokens >= 1 && tokens <= kIqPartitionMaxTokens &&
+                is_tensor(expert_ids, DType::I32, kIqExpertRoutesPerToken, tokens),
+            kOp, "expert_ids must be aligned contiguous I32 [6,T], 1 <= T <= 96");
+    require(is_tensor(eligibility, DType::I32, kIqPairMaskStrideWords, kIqPairEligibilityPlanes),
+            kOp, "eligibility must be aligned contiguous I32 [8,4]");
+    require(is_tensor(partition, DType::I32, kIqPairMaskStrideWords, kIqPairPartitionPlanes), kOp,
+            "partition must be aligned contiguous I32 [8,3]");
+    require(!overlaps(partition, expert_ids) && !overlaps(partition, eligibility), kOp,
+            "the output must be disjoint from both inputs");
+    for (const auto& side : {cost.primary, cost.hot, cost.cold}) {
+        require(side.column_ns > 0 && side.column_ns <= kIqPairMaxColumnNs && side.record_ns > 0 &&
+                    side.record_ns <= kIqPairMaxServiceNs && side.fixed_ns <= kIqPairMaxServiceNs,
+                kOp, "costs out of bounds");
+    }
+    detail::iq_pair_round_partition_launch(static_cast<const std::int32_t*>(expert_ids.data),
+                                           static_cast<const std::uint32_t*>(eligibility.data),
+                                           cost, static_cast<std::uint32_t*>(partition.data),
+                                           tokens, stream);
+}
+
 void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
                          const Tensor& route_weights, const Tensor& local_experts,
                          Tensor& routed_local, Tensor& compact_map, Tensor& compact_count,

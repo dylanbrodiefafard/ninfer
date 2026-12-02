@@ -599,7 +599,8 @@ LayerCuts greedy_cold_pair(const RankedExperts& inventory, const PairCost& cost,
 
 PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
                                         const std::array<std::uint64_t, 3>& budgets,
-                                        const PairExpertPlacementModel& model) {
+                                        const PairExpertPlacementModel& model,
+                                        ExpertPairPlacementMode mode) {
     if (counts.size() != kRecords) {
         throw std::invalid_argument("expert pair placement: counts must be [40 * 192]");
     }
@@ -615,18 +616,49 @@ PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
                  max_decode_tradeoff * fastest.time.decode / fastest.time.prefill);
     const auto band =
         prefill_weight > 0.0 ? best_ranked_pair(inventory, cost, budgets, prefill_weight) : fastest;
-    const auto first_cold = greedy_cold_pair(inventory, cost, band, budgets, prefill_weight);
-    PairExpertPlacement plan{.tiers = std::vector(kRecords, PairExpertTier::Primary), .bytes = {}};
+    const bool interleave = mode != ExpertPairPlacementMode::RankedBand;
+    const auto first_cold =
+        interleave ? LayerCuts{} : greedy_cold_pair(inventory, cost, band, budgets, prefill_weight);
+    PairExpertPlacement plan{.tiers = std::vector(kRecords, PairExpertTier::Primary)};
     for (std::size_t i = 0; i < kRecords; ++i) {
         const std::size_t record = inventory.order[i];
         const auto layer         = record / kExperts;
+        const auto bytes         = inventory.layers[layer].record_bytes;
         auto tier                = PairExpertTier::Primary;
         if (i >= band.first_remote && i < band.end_remote) {
-            tier = inventory.before[i][layer] < first_cold[layer] ? PairExpertTier::Hot
-                                                                  : PairExpertTier::Cold;
+            if (interleave) {
+                std::size_t bank = plan.bytes[1] <= plan.bytes[2] ? 1 : 2;
+                if (bytes > budgets[bank] - plan.bytes[bank]) { bank = 3 - bank; }
+                if (bytes > budgets[bank] - plan.bytes[bank]) {
+                    throw std::invalid_argument(
+                        "expert pair placement: interleaved banks do not fit");
+                }
+                tier = static_cast<PairExpertTier>(bank);
+            } else {
+                tier = inventory.before[i][layer] < first_cold[layer] ? PairExpertTier::Hot
+                                                                      : PairExpertTier::Cold;
+            }
         }
         plan.tiers[record] = tier;
-        plan.bytes[static_cast<std::size_t>(tier)] += inventory.layers[layer].record_bytes;
+        plan.bytes[static_cast<std::size_t>(tier)] += bytes;
+    }
+    if (plan.bytes[1] == 0 || plan.bytes[2] == 0) {
+        throw std::invalid_argument("expert pair placement: both banks require durable records");
+    }
+    if (mode == ExpertPairPlacementMode::SymmetricMirrors) {
+        for (std::size_t dst = 0; dst < kMaxExpertHelpers; ++dst) {
+            auto& mirror = plan.mirrors[dst];
+            mirror.resize(kRecords);
+            const auto peer  = static_cast<PairExpertTier>(2 - dst);
+            const auto slack = budgets[dst + 1] - plan.bytes[dst + 1];
+            for (const std::size_t record : inventory.order) {
+                if (plan.tiers[record] != peer) { continue; }
+                const auto bytes = inventory.layers[record / kExperts].record_bytes;
+                if (bytes > slack - plan.mirror_bytes[dst]) { break; }
+                mirror[record] = true;
+                plan.mirror_bytes[dst] += bytes;
+            }
+        }
     }
     return plan;
 }
@@ -637,6 +669,8 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
     }
     ExpertPlacementPlan plan;
     plan.tiers.reserve(pair.tiers.size());
+    plan.mirrors           = pair.mirrors;
+    plan.mirror_bytes      = pair.mirror_bytes;
     plan.device_bytes      = pair.bytes[static_cast<std::size_t>(PairExpertTier::Primary)];
     plan.helper_bytes      = pair.bytes[static_cast<std::size_t>(PairExpertTier::Hot)];
     plan.cold_helper_bytes = pair.bytes[static_cast<std::size_t>(PairExpertTier::Cold)];
@@ -669,8 +703,14 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
     ExpertOwnership ownership;
     ownership.offsets.resize(kRecords);
     std::array<std::uint64_t, 4> offsets{};
+    for (const auto& mask : plan.mirrors) {
+        if (!mask.empty() && (helper_count != kMaxExpertHelpers || mask.size() != kRecords)) {
+            throw std::invalid_argument("expert placement: mirrors require both banks");
+        }
+    }
+    std::array<std::uint64_t, kMaxExpertHelpers> mirror_bytes{}, bank_offsets{};
     for (auto& bank : std::span(ownership.banks).first(helper_count)) {
-        bank.members.resize(kRecords);
+        bank.durable.resize(kRecords);
         bank.requests.fill(ExpertOwnership::kNoRequest);
     }
     for (std::size_t record = 0; record < kRecords; ++record) {
@@ -689,20 +729,35 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
         ownership.offsets[record] = offset;
         offset += bytes;
         if (!bank_index) { ownership.local[word] |= bit; }
+        const auto eligibility =
+            layer * kMaskStrideWords * ops::kIqPairEligibilityPlanes + expert / 32;
         for (std::size_t i = 0; i < helper_count; ++i) {
-            auto& bank = ownership.banks[i];
+            auto& bank        = ownership.banks[i];
+            const bool mirror = !plan.mirrors[i].empty() && plan.mirrors[i][record];
+            if (mirror) {
+                if (bank_index != 1 - i) {
+                    throw std::invalid_argument(
+                        "expert placement: mirror must copy the peer's record");
+                }
+                mirror_bytes[i] += bytes;
+                ownership.eligibility[eligibility + (2 + i) * kMaskStrideWords] |= bit;
+            }
             if (bank_index == i) {
-                bank.members[record] = true;
+                bank.durable[record]      = true;
+                ownership.offsets[record] = bank_offsets[i];
+                ownership.eligibility[eligibility + i * kMaskStrideWords] |= bit;
                 if (bank.requests[layer] == ExpertOwnership::kNoRequest) {
                     bank.requests[layer] = static_cast<std::int32_t>(bank.request_count++);
                 }
             } else {
                 bank.excluded[word] |= bit;
             }
+            if (mirror || bank.durable[record]) { bank_offsets[i] += bytes; }
         }
     }
-    if (offsets !=
-        std::array{plan.device_bytes, plan.helper_bytes, plan.host_bytes, plan.cold_helper_bytes}) {
+    if (mirror_bytes != plan.mirror_bytes ||
+        offsets != std::array{plan.device_bytes, plan.helper_bytes, plan.host_bytes,
+                              plan.cold_helper_bytes}) {
         throw std::invalid_argument("expert placement: plan byte totals differ from its records");
     }
     if (helper_count == 1) {
@@ -788,7 +843,31 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         helpers.helper(eo::ExpertHelperRole::Cold).bank_budget_after_upload_registration();
     return make_expert_placement_plan(plan_iq_helper_pair(
         counts, {startup.primary_budget_bytes, usable_bank_bytes(hot), usable_bank_bytes(cold)},
-        startup.pair_model));
+        startup.pair_model, startup.mode));
+}
+
+ops::IqPairRoundCost pair_layer_cost(const PairExpertPlacementModel& model, std::int32_t layer) {
+    const auto ns = [](double seconds, std::uint32_t max, bool positive) {
+        const auto rounded = std::round(seconds * 1e9);
+        if (rounded < (positive ? 1.0 : 0.0) || rounded > max) {
+            throw std::invalid_argument("expert placement: pair round cost is out of bounds");
+        }
+        return static_cast<std::uint32_t>(rounded);
+    };
+    const auto bytes = static_cast<double>(record_bytes(layer));
+    const auto side  = [&](double read_rate, double link_rate, double fixed_seconds) {
+        return ops::IqPairRoundCost::Side{
+            .record_ns = ns(bytes / read_rate, ops::kIqPairMaxServiceNs, true),
+            .column_ns = ns(kColumnLinkBytes / link_rate, ops::kIqPairMaxColumnNs, true),
+            .fixed_ns  = ns(fixed_seconds, ops::kIqPairMaxServiceNs, false)};
+    };
+    return {.primary =
+                side(model.primary_read_bytes_per_second, model.primary_link_bytes_per_second,
+                     model.shared_expert_seconds / kLayers),
+            .hot  = side(model.hot.read_bytes_per_second, model.hot.link_bytes_per_second,
+                         model.hot.exchange_seconds),
+            .cold = side(model.cold.read_bytes_per_second, model.cold.link_bytes_per_second,
+                         model.cold.exchange_seconds)};
 }
 } // namespace
 #endif
@@ -814,6 +893,10 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     }
 #endif
     if (auto* plan = std::get_if<ExpertPlacementPlan>(&placement)) {
+        if (std::ranges::any_of(plan->mirrors, [](const auto& mask) { return !mask.empty(); }) ||
+            std::ranges::any_of(plan->mirror_bytes, [](auto bytes) { return bytes != 0; })) {
+            throw std::invalid_argument("expert placement: mirrors require pair startup planning");
+        }
         plan_ = std::move(*plan);
     } else {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -821,8 +904,14 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
             throw std::invalid_argument("expert placement: startup does not match the helper set");
         }
         staging.emplace();
-        plan_ = plan_pair_startup(std::get<ExpertHelperStartup>(placement), *helpers, counts,
-                                  staging->block());
+        const auto& startup = std::get<ExpertHelperStartup>(placement);
+        plan_               = plan_pair_startup(startup, *helpers, counts, staging->block());
+        if (plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0) {
+            for (std::size_t layer = 0; layer < pair_costs_.size(); ++layer) {
+                pair_costs_[layer] =
+                    pair_layer_cost(startup.pair_model, static_cast<std::int32_t>(layer));
+            }
+        }
 #else
         throw std::invalid_argument("expert placement: expert helpers require a HIP build");
 #endif
@@ -905,14 +994,15 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::array<eo::ExpertHelper*, kMaxExpertHelpers> bank_helpers{};
     if (helpers != nullptr) {
-        std::array<std::vector<bool>, kMaxExpertHelpers> banks;
+        std::array<std::vector<bool>, kMaxExpertHelpers> durable;
         for (std::size_t i = 0; i < helper_count_; ++i) {
-            banks[i]        = std::move(ownership.banks[i].members);
+            durable[i]      = std::move(ownership.banks[i].durable);
             bank_helpers[i] = &helpers->helper(static_cast<eo::ExpertHelperRole>(i));
         }
         std::array<std::size_t, kMaxExpertHelpers> registration{};
         registration[0] = registration_reserve_bytes;
-        helpers->place(expert_offload_model(counts), std::span(banks).first(helper_count_),
+        helpers->place(expert_offload_model(counts), std::span(durable).first(helper_count_),
+                       std::span(plan_.mirrors).first(helper_count_),
                        std::span(registration).first(helper_count_), staging->block(),
                        staging->slots().size());
     }
@@ -960,11 +1050,18 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                 case ExpertTier::Helper:
                 case ExpertTier::ColdHelper:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-                    const std::size_t i = helper_bank(plan_.tiers[record]).value();
-                    uploaded[i]         = true;
-                    static_cast<void>(bank_helpers[i]->upload_record(
-                        static_cast<std::int32_t>(record), down ? 1 : 0,
-                        std::span(source, plane_bytes)));
+                    const std::size_t owner = helper_bank(plan_.tiers[record]).value();
+                    const auto upload       = [&](std::size_t bank) {
+                        uploaded[bank] = true;
+                        static_cast<void>(bank_helpers[bank]->upload_record(
+                            static_cast<std::int32_t>(record), down ? 1 : 0,
+                            std::span(source, plane_bytes)));
+                    };
+                    upload(owner);
+                    const auto peer = 1 - owner;
+                    if (!plan_.mirrors[peer].empty() && plan_.mirrors[peer][record]) {
+                        upload(peer);
+                    }
 #endif
                     break;
                 }
@@ -1038,6 +1135,10 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         return buffer;
     };
     local_experts_ = upload_mask(ownership.local);
+    if (plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0) {
+        eligibility_ = DeviceBuffer(sizeof(ownership.eligibility));
+        eligibility_.copy_from_host(ownership.eligibility.data(), sizeof(ownership.eligibility));
+    }
     for (std::size_t i = 0; i < helper_count_; ++i) {
         const auto& bank     = ownership.banks[i];
         prefill_requests_[i] = bank.requests;
@@ -1237,6 +1338,16 @@ Tensor ExpertPlacement::local_experts(std::int32_t layer) const {
 Tensor ExpertPlacement::helper_excluded(std::size_t bank, std::int32_t layer) const {
     if (helper_count_ != 2) { throw std::logic_error("expert placement: no helper pair"); }
     return layer_mask(helper_excluded_.at(bank), layer);
+}
+
+Tensor ExpertPlacement::mirror_eligibility(std::int32_t layer) const {
+    if (eligibility_.p == nullptr) { return {}; }
+    if (layer < 0 || layer >= kLayers) {
+        throw std::out_of_range("expert placement: mirror eligibility layer");
+    }
+    constexpr auto row_words = ops::kIqPairMaskStrideWords * ops::kIqPairEligibilityPlanes;
+    return Tensor(static_cast<std::int32_t*>(eligibility_.p) + std::ptrdiff_t{layer} * row_words,
+                  DType::I32, {ops::kIqPairMaskStrideWords, ops::kIqPairEligibilityPlanes});
 }
 
 std::optional<ExpertPlacement::PrefillTicket>

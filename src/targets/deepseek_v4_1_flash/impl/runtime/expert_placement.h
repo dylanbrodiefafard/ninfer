@@ -1,8 +1,7 @@
 #pragma once
 
-// The static placement of the routed experts (plans/deepseek-v4.1-flash.md Sections 4.5, 7.3 and
-// 7.4, and 8.2): every record has exactly one copy, in an RTX 5090 slot, in an R9700 bank,
-// or in a pinned host tail mapped onto the 5090. The static pair has no host tail.
+// Every routed record has one durable owner: a primary slot, helper bank, or pinned host tail.
+// A pair has no host tail and can seed immutable mirrors of peer-owned records.
 // The DSpark drafter's records, when the artifact carries them, all live in 5090 memory (Section
 // 3.2: drafting needs no host or helper reads) and stay outside residency. With adaptive residency
 // (Section 4.5, --expert-residency adaptive) the placement is also the IQ family's durable
@@ -16,6 +15,7 @@
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
 #include "ninfer/ops/iq_clamped_experts.h"
+#include "ninfer/ops/iq_expert_partition.h"
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_residency_tables.h"
 
@@ -68,6 +68,9 @@ enum class ExpertTier : std::uint8_t { Device, Helper, Host, ColdHelper };
 struct ExpertPlacementPlan {
     // tiers[layer * 192 + expert]
     std::vector<ExpertTier> tiers;
+    // Optional upload-only peer mirrors, indexed by destination bank, then record code.
+    std::array<std::vector<bool>, kMaxExpertHelpers> mirrors;
+    std::array<std::uint64_t, kMaxExpertHelpers> mirror_bytes{};
     std::uint64_t device_bytes      = 0;
     std::uint64_t helper_bytes      = 0;
     std::uint64_t host_bytes        = 0;
@@ -143,12 +146,16 @@ struct HelperPlacementTimes {
 model_helper_placement(const ExpertPlacementPlan& plan, std::span<const std::uint64_t> counts,
                        const HelperPlacementModel& model = {});
 
-// The three durable owners in the bifurcated layout. No pinned tail or mirrors.
+// The three durable owners of the pair. Mirrors do not change this ownership.
 enum class PairExpertTier : std::uint8_t { Primary, Hot, Cold };
+
+enum class ExpertPairPlacementMode : std::uint8_t { RankedBand, Interleaved, SymmetricMirrors };
 
 struct PairExpertPlacement {
     std::vector<PairExpertTier> tiers;    // [40, 192], layer-major
-    std::array<std::uint64_t, 3> bytes{}; // by PairExpertTier
+    std::array<std::uint64_t, 3> bytes{}; // durable bytes by PairExpertTier
+    std::array<std::vector<bool>, kMaxExpertHelpers> mirrors;
+    std::array<std::uint64_t, kMaxExpertHelpers> mirror_bytes{};
 };
 
 struct PairExpertPlacementModel {
@@ -182,17 +189,23 @@ struct PairExpertPlacementModel {
  * then the greatest hot-bank end. With P fixed, try adding cold suffixes per layer in marginal
  * cost/byte order (ties: first layer, then shortest extension), and accept only a feasible
  * split with lower combined cost and at least 6% lower modelled decode time than the band.
- * Throws std::invalid_argument for an invalid model/count shape or no feasible ranked seed.
+ * Interleaved modes keep the ranked seed's primary set and assign remote records in rank
+ * order to the less occupied fitting bank (ties to Hot). SymmetricMirrors fills each bank's
+ * residual bytes with the longest fitting rank prefix of the peer bank's records.
+ * Throws std::invalid_argument for an invalid model/count shape or infeasible placement.
  */
-[[nodiscard]] PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
-                                                      const std::array<std::uint64_t, 3>& budgets,
-                                                      const PairExpertPlacementModel& model = {});
+[[nodiscard]] PairExpertPlacement
+plan_iq_helper_pair(std::span<const std::uint64_t> counts,
+                    const std::array<std::uint64_t, 3>& budgets,
+                    const PairExpertPlacementModel& model = {},
+                    ExpertPairPlacementMode mode          = ExpertPairPlacementMode::RankedBand);
 
 // The primary budget and the pair's link model are known before registration. A pair samples
 // its bank budgets only after the upload pool has been registered on both devices.
 struct ExpertHelperStartup {
     std::uint64_t primary_budget_bytes;
     PairExpertPlacementModel pair_model;
+    ExpertPairPlacementMode mode;
 };
 
 [[nodiscard]] ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair);
@@ -202,12 +215,14 @@ struct ExpertHelperStartup {
 // zero entries in the primary address table. Helper masks exclude all other tiers, including
 // the peer bank; prefill request indices are dense per bank and absent on unowned layers.
 struct ExpertOwnership {
-    static constexpr std::size_t kMaskStrideWords = 8;
-    using Masks = std::array<std::uint32_t, kLayers * kMaskStrideWords>;
+    static constexpr auto kMaskStrideWords = ops::kIqPairMaskStrideWords;
+    using Masks                            = std::array<std::uint32_t, kLayers * kMaskStrideWords>;
+    using Eligibility =
+        std::array<std::uint32_t, kLayers * kMaskStrideWords * ops::kIqPairEligibilityPlanes>;
     static constexpr std::int32_t kNoRequest = -1;
 
     struct Bank {
-        std::vector<bool> members;
+        std::vector<bool> durable;
         Masks excluded{};
         std::array<std::int32_t, kLayers> requests{};
         std::uint32_t request_count = 0;
@@ -215,6 +230,7 @@ struct ExpertOwnership {
 
     std::vector<std::uint64_t> offsets;
     Masks local{};
+    Eligibility eligibility{};
     std::array<Bank, kMaxExpertHelpers> banks;
 };
 
@@ -279,6 +295,13 @@ public:
 
     // IQ partition selection excludes these experts from this helper. Pair-only, role order.
     [[nodiscard]] Tensor helper_excluded(std::size_t bank, std::int32_t layer) const;
+
+    // Immutable helper ownership and mirror eligibility; absent when neither bank has mirrors.
+    [[nodiscard]] Tensor mirror_eligibility(std::int32_t layer) const;
+
+    [[nodiscard]] const ops::IqPairRoundCost& pair_round_cost(std::int32_t layer) const {
+        return pair_costs_.at(static_cast<std::size_t>(layer));
+    }
 
     struct PrefillTicket {
         runtime::expert_offload::ExpertHelperRole role;
@@ -345,6 +368,8 @@ public:
 
 private:
     ExpertPlacementPlan plan_;
+    DeviceBuffer eligibility_;
+    std::array<ops::IqPairRoundCost, kLayers> pair_costs_{};
     DeviceBuffer device_records_;
     DeviceBuffer dspark_records_;
     std::unique_ptr<PinnedHostBuffer> host_records_;

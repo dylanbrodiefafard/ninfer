@@ -24,6 +24,49 @@ namespace ninfer::ops {
 // Columns of one decode or verification round: twelve requests of up to eight chain columns.
 inline constexpr std::int32_t kIqPartitionMaxTokens = 96;
 
+// Six mask words padded to eight to keep each plane 16-byte aligned.
+inline constexpr std::int32_t kIqPairMaskStrideWords   = 8;
+inline constexpr std::int32_t kIqPairEligibilityPlanes = 4;
+inline constexpr std::int32_t kIqPairPartitionPlanes   = 3;
+inline constexpr std::uint32_t kIqPairMaxColumnNs      = 16'000;
+// Upper bound for both one record's read and one side's fixed service cost, in ns.
+inline constexpr std::uint32_t kIqPairMaxServiceNs = 1'000'000;
+
+struct IqPairRoundCost {
+    struct Side {
+        std::uint32_t record_ns;
+        std::uint32_t column_ns;
+        std::uint32_t fixed_ns;
+    };
+
+    Side primary, hot, cold;
+};
+
+/**
+ * Select a single side for every expert in a decode/verify layer with two helper banks.
+ * `expert_ids`: aligned I32 [6,T], 1 <= T <= 96; IDs are clamped to [0,191]. `eligibility`:
+ * aligned I32 [8,4], U32 bit planes for Hot owner, Cold owner, Hot copy, Cold copy. Owners
+ * are disjoint; experts in neither are primary. Each copy requires the peer's durable owner.
+ * Consider the durable assignment and each directed prefix of the distinct active mirrored
+ * experts of one source bank. Rank once per direction by (added destination columns *
+ * destination column_ns - removed source columns * source column_ns, expert ID), counting
+ * added/removed columns for each candidate alone against the durable assignment. Walk both
+ * prefixes without rescanning routes and score their exact distinct record and column counts.
+ * Cost is the maximum of P/H1/H2: P pays fixed + reads + both links' columns at P's rate;
+ * a helper pays reads, its columns and fixed cost iff reached. Retain the durable assignment
+ * unless strictly improved; ties between improvements retain the first prefix (Hot to Cold
+ * before Cold to Hot, shorter first). A round never moves in both directions.
+ *
+ * `partition`: aligned I32 [8,3], bit planes for primary inclusion, Hot exclusion and Cold
+ * exclusion, padding zero. That vector drives all local work, packets and column presence.
+ * Costs are integer ns: column costs in [1,kIqPairMaxColumnNs], record costs in
+ * [1,kIqPairMaxServiceNs], fixed costs in [0,kIqPairMaxServiceNs]. All views are contiguous and the
+ * output is disjoint from both inputs. Asynchronous and graph-capturable; invalid host arguments
+ * throw std::invalid_argument before enqueue. Eligibility invariants are the caller's contract.
+ */
+void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility,
+                             const IqPairRoundCost& cost, Tensor& partition, cudaStream_t stream);
+
 // Expert id of a compact route entry the helper does not own (iq_clamped_experts_helper's
 // inactive id).
 inline constexpr std::int32_t kIqPartitionInactiveExpert = -1;

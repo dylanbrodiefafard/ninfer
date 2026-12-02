@@ -118,6 +118,8 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         const auto phase = a.scope();
         if (helper_pair) {
             for (Tensor& map : b.prefill_maps) { map = a.alloc(DType::I32, {t}); }
+            b.pair_partition =
+                a.alloc(DType::I32, {ops::kIqPairMaskStrideWords, ops::kIqPairPartitionPlanes});
         }
         b.router_logits    = a.alloc(DType::FP32, {kExperts, t});
         b.route_weights    = a.alloc(DType::FP32, {kRoutes, t});
@@ -401,13 +403,29 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
             // Publish both packets before computing the local share. Prefill may omit an
             // unowned layer; decode must still publish SKIP to keep that mailbox's graph moving.
+            const auto eligibility =
+                window == WindowWrite::Append ? experts_.mirror_eligibility(layer) : Tensor{};
+            const bool choose_side = eligibility.data != nullptr;
+            if (choose_side) {
+                ops::iq_pair_round_partition(ids, eligibility, experts_.pair_round_cost(layer),
+                                             b.pair_partition, stream);
+            }
+            const auto partition_plane = [&](std::size_t plane) {
+                return Tensor(static_cast<std::int32_t*>(b.pair_partition.data) +
+                                  plane * ops::kIqPairMaskStrideWords,
+                              DType::I32, {ops::kIqExpertMaskWords});
+            };
+            const Tensor local = choose_side ? partition_plane(0) : experts_.local_experts(layer);
             for (std::size_t bank = 0; bank < helper_count_; ++bank) {
-                helper_send(bank, layer, t, window, ids, weights, ffn_input_i8, stream);
+                const Tensor excluded = choose_side ? partition_plane(1 + bank)
+                                        : helper_count_ == kMaxExpertHelpers
+                                            ? experts_.helper_excluded(bank, layer)
+                                            : local;
+                helper_send(bank, layer, t, window, excluded, ids, weights, ffn_input_i8, stream);
             }
             ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
             ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
             ops::linear(hidden, w.shared_down, shared, stream);
-            const Tensor local = experts_.local_experts(layer);
             ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer), &local,
                                     routed, expert_workspace, stream);
             ops::residual_add(shared, routed, stream);
@@ -447,13 +465,11 @@ constexpr std::int32_t kGroups = kHidden / 32;
 } // namespace
 
 void Forward::helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, WindowWrite window,
-                          const Tensor& ids, const Tensor& weights, const ops::I8G32Activation& x,
-                          cudaStream_t stream) {
+                          const Tensor& excluded, const Tensor& ids, const Tensor& weights,
+                          const ops::I8G32Activation& x, cudaStream_t stream) {
     const bool pair    = helper_count_ == 2;
     const auto& helper = helpers_.at(bank);
     const auto& v      = helper.view;
-    const Tensor excluded =
-        pair ? experts_.helper_excluded(bank, layer) : experts_.local_experts(layer);
     if (window == WindowWrite::Append) {
         const auto& p       = v.rounds[0];
         const auto capacity = static_cast<std::int32_t>(p.mailbox.capacity);
