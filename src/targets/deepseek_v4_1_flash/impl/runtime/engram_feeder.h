@@ -9,12 +9,15 @@
 #include "targets/deepseek_v4_1_flash/impl/engram/hash.h"
 
 #include "core/arena.h"
+#include "core/cuda_event.h"
 #include "core/paged_row_store.h"
+#include "core/tensor.h"
 #include "ninfer/ops/engram.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -34,8 +37,10 @@ namespace ninfer::targets::deepseek_v4_1_flash {
  * min(PagedRowStore::resident_slots(ram_capacity_bytes), hot rows) entries of the hot-row section
  * as the resident tier (one sequential read). The hash is borrowed and must outlive the object.
  *
- * gather() is called from one thread; it overwrites the staging, so the caller must not start a
- * gather while device work still reads the previous one.
+ * One owner binds the row IDs with prepare() at a settled round boundary. Prefill gathers
+ * synchronously; decode and verification enqueue two gathers on a CUDA host branch, serializing
+ * access to the row cache. Each module's H2D copy depends only on its own gather, and the compute
+ * stream waits separately at each consumer. A round must join or drain before rebinding.
  */
 class EngramFeeder {
 public:
@@ -53,40 +58,54 @@ public:
     };
 
     /**
-     * Gathers the rows of the columns of `segments`, in order (the segments' tokens are the
-     * forward's consecutive columns, T in total), in one store gather into the pinned staging:
-     * segment s's columns are positions |history| .. |history| + T_s - 1 of the sequence
-     * history ++ tokens (EngramHash::rows), and Engram layer e's rows of column t lie at byte
-     * (e T + t) * kEngramColumnBytes, the 24 rows in column order (per layer, the U8 [3456, T]
-     * layout engram_activation reads). 1 <= T <= max_tokens. Propagates the hash's
-     * std::invalid_argument and the store's I/O failures.
+     * Hashes each segment's columns as positions |history| .. |history| + T_s - 1 of the
+     * sequence history ++ tokens. The segments are consecutive columns, `tokens` in total,
+     * in [1,max_tokens]. No input spans are retained. Propagates hash argument errors.
      */
-    void gather(std::span<const Segment> segments);
+    void prepare(std::span<const Segment> segments, std::int32_t tokens);
 
-    // One segment.
-    void gather(std::span<const std::int32_t> history, std::span<const std::int32_t> tokens) {
-        const Segment segment{history, tokens};
-        gather(std::span(&segment, 1));
-    }
+    // Prefill: gathers both modules in one store call, propagating I/O failures, and returns
+    // their [2][T][3456] pinned bytes. Do not prepare again until the caller's H2D is finished.
+    [[nodiscard]] std::span<const std::uint8_t> gather_now();
 
-    // The staged rows of the last gather: [2][T][3456] bytes, pinned host memory.
-    [[nodiscard]] std::span<const std::uint8_t> staging() const noexcept {
-        return {static_cast<const std::uint8_t*>(staging_.data()), staged_bytes_};
-    }
+    using Ready = std::array<cudaEvent_t, kEngramLayerIds.size()>;
+    // Decode and verify: forks from `compute`, gathers both modules and uploads each to its
+    // U8 [3456, T] view. Join each returned event on compute before consuming that module.
+    // Capture depends only on the fixed addresses and shape, and replay uses prepare()'s IDs.
+    [[nodiscard]] Ready enqueue(const std::array<Tensor, kEngramLayerIds.size()>& device_rows,
+                                std::int32_t tokens, cudaStream_t compute);
 
-    [[nodiscard]] const PagedRowStore& store() const noexcept { return *store_; }
+    // After the compute stream joins both uploads, propagates any I/O failure before the round
+    // can publish its result. On an exceptional enqueue path, drain both streams instead.
+    void check_failure() const;
+    void drain(cudaStream_t compute) noexcept;
 
     // Rows the resident tier holds (0 without one).
     [[nodiscard]] std::int64_t resident_rows() const noexcept { return resident_rows_; }
 
 private:
+    struct Gather {
+        EngramFeeder* feeder;
+        std::size_t rows_per_module;
+    };
+
+    template <std::size_t Module>
+    static void CUDART_CB gather_module(void* payload) noexcept;
+
     const EngramHash& hash_;
     std::int32_t max_tokens_;
     std::unique_ptr<PagedRowStore> store_;
     std::int64_t resident_rows_ = 0;
     PinnedHostBuffer staging_;
-    std::size_t staged_bytes_ = 0;
+    std::size_t rows_per_module_ = 0;
     std::vector<std::int64_t> rows_;
+    // Fixed payload addresses for graph replay; one per enqueued column count.
+    std::vector<Gather> gathers_;
+    std::exception_ptr failure_;
+    CudaEvent forked_{cudaEventDisableTiming};
+    std::array<CudaEvent, kEngramLayerIds.size()> ready_{CudaEvent(cudaEventDisableTiming),
+                                                         CudaEvent(cudaEventDisableTiming)};
+    CudaStream transfer_;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash
