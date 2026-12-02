@@ -2289,6 +2289,63 @@ Both candidate decode legs exceeded both baseline legs in seven cells; prose C12
 one pair. No standalone prefill speed claim. Total locked GPU jobs: 86 min 39 s, including the
 final P5 parity recheck, excluding waits and pre-run idle checks.
 
+#### S13b R9700 IQ launch and down epilogue (2026-12-02)
+
+Keep the three-launch helper IQ path. The single-launch decode schedule and the standalone down
+merge optimization both failed the routed Op speed gate. Neither advanced to P5 or served A/B.
+
+**Dispatch and down attribution.** Using ROCm core-10.0 on the R9700 (`gfx1201`), `rocprofv3`
+measured 6.24–6.28 µs from node end to successor start in a graph of three dependent single-wave
+word increments. Exact readback passed. In the routed B8/B12 IQ chain the group→gate/up edge was
+6.2–6.3 µs and gate/up→down was 10.7–10.9 µs. The first gap exists without IQ arithmetic; the
+loaded second edge adds about 4.5 µs. These are profiled timings, not a hardware lower bound or
+an estimate of unprofiled decode savings.
+
+An ABBA variant retained the down projection and weighted FP32 contribution stores but omitted
+its merge and BF16 stores, including inactive-row stores. Down busy time fell by 5.4–14.3% at
+B1 and by 2.8–4.4% for IQ2_XXS and IQ2_XS at B8/B12. For IQ1_M at B8/B12 it changed by −0.3%
+to +2.1%; at B12 the full down kernel still took 18.6–19.8% more time per useful record byte than
+gate/up. The epilogue is not the source of that wide IQ1_M gap.
+
+**Routed chain gate.** Baseline `7245f94fd`. The public Op bench rotated eight fixed Zipf-like
+routings, six routes per token before ownership masking, and timed chains of 48 calls in one
+HIP graph without a profiler. Both GPU locks and the build lock covered each ABBA. Each cell is
+percent change in latency between the means of the two leg medians, at **30% / 57% helper
+ownership**. The 30% cells represent a smaller per-helper load, not a physical two-helper run.
+
+| Candidate | Codec in both projections | B1 | B4 | B8 | B12 |
+|---|---|---:|---:|---:|---:|
+| One launch | IQ1_M | +18.4 / +15.8 | +7.4 / +12.9 | +12.9 / +14.4 | +13.2 / +15.6 |
+| One launch | IQ2_XXS | +3.1 / +3.1 | +2.8 / +6.1 | +7.8 / +8.7 | +9.1 / +10.2 |
+| One launch | IQ2_XS | +6.1 / +2.8 | +2.9 / +9.3 | +6.9 / +9.1 | +7.9 / +11.6 |
+| Down epilogue | IQ1_M | −1.1 / −0.6 | +1.1 / +1.2 | −0.2 / 0.0 | −0.1 / 0.0 |
+| Down epilogue | IQ2_XXS | −1.1 / −0.3 | +2.3 / −0.2 | +1.0 / +0.2 | −0.2 / +0.1 |
+| Down epilogue | IQ2_XS | −1.8 / −0.6 | −0.8 / +0.3 | 0.0 / 0.0 | −0.4 / 0.0 |
+
+The **one-launch** candidate makes the first claimant group the routes, then uses one counter to
+claim all gate/up row blocks before any down row block. A down block waits only on already
+claimed producers of its item, so progress does not require co-residency. It retains A8 casts,
+K ranges, LDS-staged activations and BF16 merge. The 16-wave workgroup executes down with 12
+compute waves and carries the larger gate/up resource footprint into that phase. Even after
+removing both graph edges, both candidate legs lost to both baselines in all 24 cells; for
+57%-owned IQ1_M, B12 rose from 486.69 to 562.64 µs. This tests launch removal at normal routed
+widths, unlike K4's T=1 grouping bypass, K5's global WMMA A fragments or S12g's gate/up
+split-wave and narrower W8 arithmetic variants.
+
+The **down epilogue** candidate keeps all three launches. Grouping emits a route-slot mask for
+an ordered multi-route merge without re-reading expert IDs. At item caps up to eight, tokens
+with a single active route write BF16 directly, and all-singleton items bypass merge barriers.
+The small B1 wins do not extend to wide batches: all B8/B12 changes lie between −0.4% and +1.0%,
+and the 30%-owned IQ2_XXS B4 result regressed. Do not retain it as a wide-decode improvement.
+
+**Checks.** Each revision built with `-Werror` and passed the host mailbox-word and DeepSeek
+placement tests, plus the 336 synthetic and 144 real-artifact FP64 Op cases on gfx1201. The first
+persistent qualification used a 1.5 s device wait watchdog; its speed binary did not. The down
+epilogue test compared every BF16 bit against the wide route with mixed single/multiple routes,
+an all-singleton W8 item, and signed zero. ROCm device ASan was unavailable on this setup; a
+single-CU progress test was deferred. Locked GPU jobs totaled 5 min 35 s, excluding waits. No
+product code changed.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -2310,6 +2367,11 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
 | K14 | Attribute the K12 decode intercept (S11j, 2026-11-30) | Code without the estimated mapped-tail penalty spends 8.75 ms/round (C1) and 15.88 ms/round (C8) in the CUDA graph. At C1 the largest terms are dense projections, the resident MoE branch and mHC, not CPU dispatch or a stalled helper join. | Reduce the measured tail-independent path, not the whole 10.17 ms intercept as if it were unexplained overhead. | Prioritize dense decode and mHC at C1, and the per-layer expert balance at C8 after K12. See attribution below. |
+
+**R9700 IQ follow-up (K4–K6).** [S13b](#s13b-r9700-iq-launch-and-down-epilogue-2026-12-02)
+rejected merging the three launches into a shared-resource persistent dispatch and bypassing the
+single-route merge. The wide IQ1_M down gap survives removing the merge entirely; revisit down
+workgroup utilization or record streaming rather than treating the entire gap as BF16 store cost.
 
 **K14 evidence.** `ninfer-serve` at integration head `d62f5fa7d`, RTX 5090 (CUDA 13.1) and
 one R9700 (`0000:13:00.0`, HIP), static placement, base artifact, `--spec none`, p-less 1.5,
