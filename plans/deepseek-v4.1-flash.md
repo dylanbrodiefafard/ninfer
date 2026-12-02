@@ -1626,6 +1626,33 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   and migration caller identify the target. A host relay could avoid a shared registration
   but would change the per-layer transport and would not itself remove ROCr's other queue
   mappings. No product fix is qualified.
+- **S12l2 mailbox VRAM probe** (2026-12-02, RTX 5090 + R9700, Linux 7.0.0-43, NVIDIA open
+  driver 580.178.04, CUDA 13.1 build, HIP 7.15.26333): the existing CUDA-owned pinned-host
+  transport passed exact GPU-to-GPU pattern checks over 96 × 16,048 B in each direction and
+  12,000 concurrent release/acquire payload exchanges. Flag-only RTT on the CUDA clock was
+  3.904 µs median and 5.408 µs p99 over 11,000 post-warmup exchanges. This is round-trip latency,
+  not two measured one-way latencies. The subsequent observation step found the R9700 busy
+  before launch and stopped the chain; there are no new eviction or panel bandwidth results.
+- **Device DMA-BUF does not provide a VRAM mailbox on the tested stack.** The API-only retry
+  ran after the chipset R9700 settled, with both GPU locks held. The 5090 reported zero for
+  device and host DMA-BUF export support and for both GPUDirect RDMA attributes (116 and 110).
+  `cuMemGetHandleForAddressRange` returned `CUDA_ERROR_NOT_SUPPORTED` for all six combinations:
+  `cudaMalloc`, `cuMemAlloc` and mapped CUDA VMM, each with default and explicit PCIe export
+  flags. AMD exported 2 MiB of VRAM, but CUDA rejected it as a DMA-BUF (`NOT_SUPPORTED`) and
+  as an opaque FD (`UNKNOWN`). CUDA 13.1 documents generic DMA-BUF import only on Jetson Thor
+  onward. No forward importer was reached, no peer traffic or raw KFD import ran, and all
+  readable PCIe Advanced Error Reporting counters were unchanged.
+- **Topology is a separate gate.** DRM PRIME attachment may establish a BAR1 mapping without
+  traffic. HIP OpaqueFd internally calls ROCr's interop mapping API, and the installed KFD
+  metadata check rejects foreign exporters before those APIs reach the raw import/map ioctls.
+  The installed R9700 at `0000:13:00.0` is behind the Gen4 x4 chipset uplink and shares IOMMU
+  group 21 with storage and networking devices. The pending hot helper in the CPU-connected,
+  bifurcated Gen5 x8 slot cannot resolve the tested export failure by changing the importer;
+  if export becomes available, its attachment, latency and contention with both helpers need
+  separate tests. Raw KFD import and peer traffic are deferred until an operator is available
+  and a reboot is acceptable. Protecting a raw import's CPU-only `PROT_NONE` reservation would
+  not invalidate the imported BO: that alias has no CPU pages or SVM/userptr notifier. The probe
+  does not qualify a production transport or queue-eviction remedy.
 - Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
   everywhere:
 
