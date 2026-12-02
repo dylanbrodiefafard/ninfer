@@ -2525,6 +2525,49 @@ material off-path overhead and no speed gain to promote through a served A/B. Th
 served cells above measure attribution, not a speedup. Locked job time was 34 min 45 s, including
 startup and the readiness-wrapper retry, excluding queue and idle-check time.
 
+**S12k, C16 and 3M shared KV experiment (2026-12-02).** On an RTX 5090 (CUDA 13.1) and one
+R9700 (gfx1201, adaptive residency), short-context decode continued to scale from 12 to 16
+requests with the base GSQ-RCO Coder artifact and 4 GiB Engram. This was a decode-only,
+branch-local build; no DSpark measurements used it. The extra four streams used distinct
+sources, not repeats of streams 0–3: P5 used M0 teacher sequences 12–15 for code and four
+additional public-domain works for prose. Serving kept the first 12 S7c prompts and added
+four different C++ excerpts or four different prose prompts. Rates describe these fixed
+panels, not a general traffic distribution.
+
+| Panel | P5 B12 → B16 aggregate tok/s | P5 B12 → B16 ms/round | Served C12 → C16 client tok/s | Served mean TTFT C12 → C16 |
+|---|---:|---:|---:|---:|
+| Code | 541.3 → 602.8 (+11.4%) | 22.17 → 26.54 | 419.5 → 464.8 (+10.8%) | 2.00 → 2.62 s |
+| Prose | 320.9 → 380.2 (+18.5%) | 37.39 → 42.09 | 373.2 → 415.6 (+11.4%) | 0.57 → 0.73 s |
+
+P5 timed graph replay at p-less 1.5, with timing instrumentation off, 128 rounds per batch
+and matched startup geometry. Separate parity runs on both panels gave 512/512 bit-identical
+B16 graph/eager logit rows at held residency. B16 versus solo stayed inside the route floor:
+mean KL 0.00324/0.00640 and top-1 agreement 99.2%/97.9% for code/prose. There were no greedy
+sampling mismatches or invalid B16 timing stamps (96 rounds per panel); all 7,680 settled
+records passed on each panel. The HTTP cells used fresh servers with the same 16 startup lanes,
+8,192 max context, 131,072 shared KV tokens, p-less 1.5 and seed 7711. After 8 code or 24 prose
+warm waves, each arm ran two measured 512-token waves, all requests reaching their caps and
+all 1,022 measured decode rounds at the requested width. Mean inter-token latency increased
+21.4 → 24.8 ms (code) and 30.1 → 35.8 ms (prose). Both device locks and the build lock covered
+paired timing; total locked GPU job time was 33 min 55 s, excluding queue and idle checks.
+
+With `--kv-capacity 3000000`, C16 startup allocated 46,875 pages and reported 2.58 GiB of runtime
+state. All 16 short code requests completed the 512-token cap in each of three waves, with
+511 full-width decode rounds in the last wave and all pages returned. Compared with the
+131,072-token pool, primary expert slots fell from 23.13 to 20.75 GiB, the one helper's bank
+stayed at about 30.40 GiB, and primary startup free memory was 840.5 MiB. This is an allocation
+and serving smoke, not a throughput result at a populated 3M-token pool or a 1M-token request.
+The pool is 890 B/token; at the planning table's C12 auto baseline (1,572,864 tokens), the C16
+3M pool and four extra lanes add about 1.29 GB before graphs. At the 23.4/32.8/32.8 GB two-helper
+budget without DSpark, S10's nominal no-tail map fits all experts; its per-layer model gives
+17.54 → 20.88 ms/replay (684 → 766 aggregate tok/s) at short C12 → C16. This is a coding-prior
+projection, not measured three-card throughput.
+
+Keep C16 experimental. Qualify high physical page IDs, 1M-context state boundaries, completion
+reservations and constrained C16 decoding on the final two-R9700 topology, then repeat the
+served comparison before changing the product limits. If adopted, give DeepSeek a target-local
+C16/3M ceiling and the shared executor a C16 transport bound; keep Qwen geometry unchanged.
+
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second
 launch reduces the partials and evaluates the same coefficient epilogue. Wider calls retain
