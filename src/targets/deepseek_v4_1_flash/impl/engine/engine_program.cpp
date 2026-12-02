@@ -75,6 +75,9 @@ ProgramOptions program_options(const EngineOptions& options) {
         .dspark              = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pcis  = options.expert_helper_pcis,
         .expert_helper_roles = options.expert_helper_roles,
+        .pair_placement      = adaptive && options.expert_helper_pcis.size() == kMaxExpertHelpers
+                                   ? ExpertPairPlacementMode::SymmetricMirrors
+                                   : ExpertPairPlacementMode::RankedBand,
         .expert_flex_mirrors = options.expert_flex_mirrors,
         .expert_residency    = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
                                         : runtime::expert_offload::ExpertResidencyMode::Static,
@@ -496,7 +499,9 @@ EngineProgram::EngineProgram(const LoadedModel& model, const EngineOptions& opti
 
 EngineProgram::~EngineProgram() = default;
 
-bool EngineProgram::has_primary_flex() const noexcept { return impl_->program.has_primary_flex(); }
+bool EngineProgram::has_decode_expert_refill() const noexcept {
+    return impl_->program.has_decode_expert_refill();
+}
 
 void EngineProgram::poll_decode_expert_refill() { impl_->program.poll_decode_expert_refill(); }
 

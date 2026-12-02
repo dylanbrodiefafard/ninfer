@@ -38,7 +38,7 @@ PrimaryFlexCopy::PrimaryFlexCopy(ExpertPlacement& placement, eo::ExpertHelperSet
     : placement_(placement), helpers_(helpers), device_(device),
       staging_(helpers.iq_readback_staging()), counts_(kRecords * sizeof(std::int64_t)) {
     if (staging_.empty() || placement_.primary_mirrors() == nullptr ||
-        placement_.flex_checksums().size() != 2 * kRecords) {
+        placement_.part_checksums().size() != 2 * kRecords) {
         throw std::logic_error("IQ flex: missing startup staging or directory");
     }
     const auto& plan = placement_.plan();
@@ -79,7 +79,10 @@ void PrimaryFlexCopy::read(std::size_t record, std::size_t offset, std::size_t b
     if (!bank || offset + bytes > parts(record).back()) {
         throw std::logic_error("IQ flex: invalid helper read slice");
     }
-    const auto address = bank_shadow_.at(static_cast<std::size_t>(*bank)).at(record);
+    const auto index = static_cast<std::size_t>(*bank);
+    const auto pair  = placement_.pair_records();
+    const auto address =
+        pair.empty() ? bank_shadow_.at(index).at(record) : pair[record].addresses[index + 1];
     if (offset == 0) { staged_sums_ = {}; }
     const auto ticket = helpers_.helper(*bank).begin_bank_copy(
         eo::ExpertHelper::BankCopy::ToHost, address + offset, staging_.data() + offset, bytes);
@@ -130,7 +133,7 @@ void PrimaryFlexCopy::wait() {
 
 void PrimaryFlexCopy::verify_staging(std::size_t record) {
     require_idle();
-    if (!std::ranges::equal(staged_sums_, placement_.flex_checksums().subspan(2 * record, 2))) {
+    if (!std::ranges::equal(staged_sums_, placement_.part_checksums().subspan(2 * record, 2))) {
         throw eo::ExpertMoveError("IQ flex: helper copy checksum at record " +
                                   std::to_string(record));
     }
@@ -152,11 +155,18 @@ void PrimaryFlexCopy::observe(const DeviceBuffer& route_counts) {
 
 std::size_t PrimaryFlexCopy::verify() const {
     placement_.verify_tables(device_.stream);
+    const auto pair = placement_.pair_records();
     for (std::size_t bank = 0; bank < helpers_.size(); ++bank) {
-        if (helpers_.helper(static_cast<eo::ExpertHelperRole>(bank)).bank_table() !=
-            bank_shadow_[bank]) {
+        const auto actual = helpers_.helper(static_cast<eo::ExpertHelperRole>(bank)).bank_table();
+        bool equal        = actual == bank_shadow_[bank];
+        if (!pair.empty()) {
+            equal = std::ranges::equal(
+                actual, pair, {}, std::identity{},
+                [bank](const PairRecord& record) { return record.addresses[bank + 1]; });
+        }
+        if (!equal) {
             throw eo::ExpertMoveError(
-                "IQ flex: helper address table differs from its startup shadow");
+                "IQ flex: helper address table differs from its published shadow");
         }
     }
     std::vector<std::byte> bytes(staging_.size());
@@ -170,7 +180,7 @@ std::size_t PrimaryFlexCopy::verify() const {
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         for (std::size_t p = 0; p < 2; ++p) {
             const auto data = std::span(bytes).subspan(limits[p], limits[p + 1] - limits[p]);
-            if (eo::expert_record_checksum(data) != placement_.flex_checksums()[2 * r + p]) {
+            if (eo::expert_record_checksum(data) != placement_.part_checksums()[2 * r + p]) {
                 throw eo::ExpertMoveError("IQ flex: primary copy checksum at record " +
                                           std::to_string(r));
             }

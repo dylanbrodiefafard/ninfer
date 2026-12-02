@@ -198,6 +198,27 @@ void check_admission_and_reclaim() {
             "live route counts should replace only the colder same-class incumbent");
 }
 
+void check_rebound_owner() {
+    ds::FlexMirrors mirrors(ranges(), records, prior);
+    MockIo io(mirrors);
+    const ds::KvPageInventory pages(2 * kPages, true);
+    mirrors.reclaim_through(0, io);
+    mirrors.rebind_unmirrored(2, {kSmall, 2 * kSlice, true});
+    mirrors.lend_free(pages.extent_free_pages());
+    std::array<std::int64_t, records.size()> counts{};
+    counts[2] = 2'000'000;
+    mirrors.observe(counts);
+    drain(mirrors, io, ds::FlexRefillPhase::Decode);
+    require(io.table[2] == nullptr, "decode refill ignored the new cold durable owner");
+    drain(mirrors, io, ds::FlexRefillPhase::Idle);
+    require(io.table[2] == low.data(), "the rebound cold owner did not restore a flex copy");
+    mirrors.reclaim_through(0, io);
+    mirrors.rebind_unmirrored(2, {kSmall, 0, false});
+    mirrors.lend_free(pages.extent_free_pages());
+    drain(mirrors, io, ds::FlexRefillPhase::Idle);
+    require(io.table[2] == nullptr, "a durable primary record re-entered its own flex tier");
+}
+
 void check_failure_preserves_kv() {
     ds::FlexMirrors mirrors(ranges(), records, prior);
     MockIo io(mirrors);
@@ -238,6 +259,7 @@ void check_failure_preserves_kv() {
 int main() {
     try {
         check_admission_and_reclaim();
+        check_rebound_owner();
         check_failure_preserves_kv();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "DeepSeek primary flex: %s\n", error.what());

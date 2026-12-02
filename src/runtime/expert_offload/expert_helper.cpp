@@ -275,6 +275,7 @@ struct ExpertHelper::Impl {
     };
 
     std::vector<BankSlot> bank_slots;
+    std::uint64_t iq_spare_base = 0;
     // The low bits of every record's bank-table entry: its MoE codec tag, 0 for IQ (whose layer
     // codec pair is the Op's argument).
     std::vector<std::uint8_t> entry_tags;
@@ -611,13 +612,13 @@ struct ExpertHelper::Impl {
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve,
                std::span<std::byte> upload_source, std::size_t upload_fences,
-               std::span<std::byte> iq_readback_staging) {
+               std::span<std::byte> iq_readback_staging, std::size_t iq_spare_bytes) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
         constexpr std::size_t kWarmupBytes = 4096;
-        if (!iq_readback_staging.empty() &&
-            (shape.moe || residency != ExpertResidencyMode::Static ||
-             iq_readback_staging.size() < kWarmupBytes)) {
-            throw std::invalid_argument("expert helper: readback staging requires static IQ");
+        if ((!iq_readback_staging.empty() &&
+             (shape.moe || iq_readback_staging.size() < kWarmupBytes)) ||
+            (iq_spare_bytes != 0 && (iq_readback_staging.empty() || iq_spare_bytes % 256 != 0))) {
+            throw std::invalid_argument("expert helper: invalid IQ staging or spare layout");
         }
         if (owned.size() != record_count || (!shape.moe && primary_flex_slots != 0)) {
             throw std::invalid_argument("expert helper bank must name every record, and only MoE "
@@ -639,7 +640,7 @@ struct ExpertHelper::Impl {
         const auto prefill_tokens  = cuda.prefill_tokens;
         registration_reserve_bytes = registration_reserve;
         try {
-            records.emplace(bank_bytes);
+            records.emplace(bank_bytes + iq_spare_bytes);
         } catch (const HipError& error) {
             throw HipError(
                 "expert helper " + initial.pci + ": the bank of " + std::to_string(bank_bytes) +
@@ -670,9 +671,10 @@ struct ExpertHelper::Impl {
             addresses[i]          = base + offset;
             offset += expert_record_bytes(model, i);
         }
-        if (offset != bank.size() || static_cast<std::size_t>(ordinal) != owned_records) {
+        if (offset != bank_bytes || static_cast<std::size_t>(ordinal) != owned_records) {
             throw HipError("expert helper record inventory mismatch");
         }
+        if (iq_spare_bytes != 0) { iq_spare_base = base + offset; }
         if (moe != nullptr) {
             for (std::size_t i = 0; i < addresses.size(); ++i) {
                 entry_tags[i] = static_cast<std::uint8_t>(moe->codecs[i]);
@@ -747,7 +749,7 @@ struct ExpertHelper::Impl {
                 const HipHostRegistration registration(warmup.data(), warmup.size());
                 warm(warmup.data(), true);
             } else {
-                warm(iq_readback_staging.data(), false);
+                warm(iq_readback_staging.data(), iq_spare_bytes != 0);
             }
         }
         const auto requested  = prepared_requested_bytes + bank.size() +
@@ -842,10 +844,10 @@ void ExpertHelper::add_foreign_use(std::size_t bytes) noexcept { impl_->foreign_
 void ExpertHelper::place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                          std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                          std::span<std::byte> upload_source, std::size_t upload_fences,
-                         std::span<std::byte> iq_readback_staging) {
+                         std::span<std::byte> iq_readback_staging, std::size_t iq_spare_bytes) {
     check_model(model);
     impl_->place(model, owned, primary_flex_slots, registration_reserve_bytes, upload_source,
-                 upload_fences, iq_readback_staging);
+                 upload_fences, iq_readback_staging, iq_spare_bytes);
 }
 
 ExpertHelper::~ExpertHelper() {
@@ -1112,6 +1114,47 @@ bool ExpertHelper::bank_copy_done(BankCopyId id) {
     if (!impl_->bulk_copy_finished(copy)) { return false; }
     if (copy.direction == BankCopy::ToHost) { impl_->retire_bulk_copy(id); }
     return true;
+}
+
+void ExpertHelper::retire_bank_write(BankCopyId id) {
+    const auto& copy = impl_->bulk_copy(id);
+    if (copy.direction != BankCopy::ToBank || !copy.finished) {
+        throw std::logic_error("expert helper: retire requires a completed bank write");
+    }
+    impl_->retire_bulk_copy(id);
+}
+
+std::uint64_t ExpertHelper::iq_spare_address() const {
+    if (impl_->iq_spare_base == 0) { throw std::logic_error("expert helper: no IQ spares"); }
+    return impl_->iq_spare_base;
+}
+
+void ExpertHelper::verify_iq_bank_update(std::span<const std::uint64_t> before,
+                                         std::span<const std::uint64_t> after) {
+    if (impl_->iq_spare_base == 0 || before.size() != impl_->record_count ||
+        after.size() != before.size()) {
+        throw std::logic_error("expert helper: invalid IQ bank publication");
+    }
+    if (!std::ranges::equal(bank_table(), before)) {
+        throw HipError("expert helper: IQ bank does not match the published snapshot");
+    }
+    for (std::size_t r = 0; r < before.size(); ++r) {
+        if (after[r] != 0 && before[r] != after[r]) {
+            const auto& parts = impl_->bank_slots[r].parts;
+            static_cast<void>(impl_->bank_offset(after[r], parts.offsets.at(parts.parts)));
+        }
+    }
+    impl_->iq_copy_stream->synchronize();
+}
+
+void ExpertHelper::publish_iq_bank(std::span<const std::uint64_t> before,
+                                   std::span<const std::uint64_t> after) {
+    for (std::size_t r = 0; r < before.size(); ++r) {
+        if (before[r] != after[r]) {
+            write_bank_entry(static_cast<std::int32_t>(r), after[r], std::nullopt);
+        }
+    }
+    impl_->stream.synchronize();
 }
 
 void ExpertHelper::write_bank_entry(std::int32_t code, std::uint64_t bank_address,

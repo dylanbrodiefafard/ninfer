@@ -46,6 +46,7 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 
 class DecodeRoundTiming;
 class PrimaryFlexCopy;
+class PairExpertCopy;
 enum class FlexRefillPhase : std::uint8_t;
 
 // Adaptive residency's policy parameters for this identity (plans/deepseek-v4.1-flash.md Section
@@ -101,9 +102,10 @@ struct ProgramOptions {
     std::optional<ExpertHelperRoles> expert_helper_roles;
     // Qualification selects the durable interleave with or without upload-seeded peer copies.
     ExpertPairPlacementMode pair_placement = ExpertPairPlacementMode::RankedBand;
-    // Experimental: mirror static helper records in wholly unreserved KV extents.
-    bool expert_flex_mirrors = false;
-    // Legacy adaptive residency is only available on the interim layouts.
+    // Experimental: mirror helper records in wholly unreserved KV extents.
+    bool expert_flex_mirrors       = false;
+    MirrorDispatch mirror_dispatch = MirrorDispatch::UseCopies;
+    // Pair residency uses a three-device timing policy; interim layouts adapt the host tail.
     runtime::expert_offload::ExpertResidencyMode expert_residency =
         runtime::expert_offload::ExpertResidencyMode::Static;
     runtime::expert_offload::ExpertMovementParams expert_movement = expert_movement_defaults();
@@ -410,6 +412,8 @@ public:
     // residency stays fixed (copies already queued still run); counted rounds still count.
     void hold_expert_movement(bool hold) noexcept { movement_held_ = hold; }
 
+    [[nodiscard]] std::uint64_t flex_slices_submitted() const noexcept;
+
     // Tooling: services movement until no exchange, fence or snapshot is outstanding (std::logic_
     // error while a verify or speculative round is pending or with static residency).
     void settle_expert_movement();
@@ -420,6 +424,10 @@ public:
 
     [[nodiscard]] bool has_primary_flex() const noexcept {
         return experts_->primary_mirrors() != nullptr;
+    }
+
+    [[nodiscard]] bool has_decode_expert_refill() const noexcept {
+        return has_primary_flex() || !experts_->pair_records().empty();
     }
 
     // Called only after a settled decode/verify round, with no pending or interrupted prefill.
@@ -506,7 +514,7 @@ private:
     // epoch to stderr.
     bool service_expert_movement(bool counted_round);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    [[nodiscard]] bool service_primary_flex(FlexRefillPhase phase);
+    [[nodiscard]] bool service_copy_refill(FlexRefillPhase phase);
 #endif
 
     const LoadedModel& model_;
@@ -524,7 +532,8 @@ private:
     std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
     // Drained before teardown can release the shared staging or the destination KV pool.
     std::unique_ptr<PrimaryFlexCopy> flex_copy_;
-    std::uint64_t flex_rounds_ = 0, flex_snapshot_round_ = 0, flex_next_issue_round_ = 0;
+    std::unique_ptr<PairExpertCopy> pair_copy_;
+    std::uint64_t flex_rounds_ = 0, flex_snapshot_round_ = 0, next_copy_issue_round_ = 0;
     // Owns optional stamps borrowed by Forward and captured by the graphs.
     std::unique_ptr<DecodeRoundTiming> round_timing_;
 #endif

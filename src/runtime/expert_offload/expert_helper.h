@@ -199,7 +199,7 @@ public:
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                std::span<std::byte> upload_source, std::size_t upload_fences,
-               std::span<std::byte> iq_readback_staging = {});
+               std::span<std::byte> iq_readback_staging = {}, std::size_t iq_spare_bytes = 0);
     // Destruction calls settle_for_teardown and retains every resource of the helper until
     // process exit when it fails.
     ~ExpertHelper();
@@ -305,6 +305,17 @@ public:
     [[nodiscard]] BankCopyId begin_bank_copy(BankCopy direction, std::uint64_t bank_address,
                                              void* host, std::size_t bytes);
     [[nodiscard]] bool bank_copy_done(BankCopyId id);
+    // Retire an unpublished ToBank slice after completion. Publication fences the copy stream.
+    void retire_bank_write(BankCopyId id);
+    [[nodiscard]] std::uint64_t iq_spare_address() const;
+    // At a settled boundary check the existing IQ table and fence owner copies. The caller
+    // checks every bank before publishing any and keeps their tables unchanged in between.
+    void verify_iq_bank_update(std::span<const std::uint64_t> before,
+                               std::span<const std::uint64_t> after);
+    // Apply preflighted changes to the stable IQ table and fence the execution stream so old
+    // slots can be reused. A device write failure invalidates the placement.
+    void publish_iq_bank(std::span<const std::uint64_t> before,
+                         std::span<const std::uint64_t> after);
     // Queues on the execution stream, before the next round, the bank-table entry of `code`:
     // bank_address is the bank slot of a record moved into the bank (a 256-byte aligned record
     // inside the bank; std::logic_error otherwise), 0 for one moved out. The entry is the family's

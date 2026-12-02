@@ -143,14 +143,15 @@ public:
     [[nodiscard]] std::span<std::byte> iq_readback_staging() const noexcept;
     // The same, once, for IQ banks planned by the target. `durable` supplies one full record
     // mask per role; durable ownership is disjoint. `mirrors` has one mask per role (empty for
-    // none); a copy must name a peer-owned record on a static pair of distinct devices. The
+    // none); a copy must name a peer-owned record on a pair of distinct devices. Optional
+    // equal-sized IQ spare tails are reserved on both banks for staged moves. The
     // physical bank and upload checks cover the union. Invalid masks throw std::invalid_argument.
     // Each registration reserve covers that role's RAM pool registration (zero unless adaptive);
     // repeated placement or a wrong number of role entries throws std::logic_error. No flex slots.
     void place(const ExpertOffloadModel& model, std::span<const std::vector<bool>> durable,
                std::span<const std::vector<bool>> mirrors,
                std::span<const std::size_t> registration_bytes, std::span<std::byte> upload_source,
-               std::size_t upload_fences);
+               std::size_t upload_fences, std::size_t iq_spare_bytes = 0);
     // MoE family only; require the MoE place.
     [[nodiscard]] const ExpertHelperPlacement& placement() const;
     [[nodiscard]] const ExpertSlotPlan& primary_plan() const;
@@ -260,7 +261,8 @@ private:
                      const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
                      std::size_t primary_flex_slots,
                      const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
-                     std::span<std::byte> upload_source, std::size_t upload_fences);
+                     std::span<std::byte> upload_source, std::size_t upload_fences,
+                     std::size_t iq_spare_bytes = 0);
     // Runs one startup step of the helper of role index `owner` (its construction or placement,
     // or the read slots' registration) and charges every drop of another helper's free VRAM
     // during it to that helper: as foreign use on a shared device, as registration use on a

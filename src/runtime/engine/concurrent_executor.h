@@ -4414,7 +4414,7 @@ private:
             }
         }
         if constexpr (requires { instance_.program->poll_decode_expert_refill(); }) {
-            if (instance_.program->has_primary_flex() && !prefill_lane_ &&
+            if (instance_.program->has_decode_expert_refill() && !prefill_lane_ &&
                 !suspended_prefill_lane_ && recovery_queue_.empty()) {
                 bool allow = false;
                 {

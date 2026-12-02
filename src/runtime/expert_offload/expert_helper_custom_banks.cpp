@@ -14,7 +14,8 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
                             std::span<const std::vector<bool>> durable,
                             std::span<const std::vector<bool>> mirrors,
                             std::span<const std::size_t> registration_bytes,
-                            std::span<std::byte> upload_source, std::size_t upload_fences) {
+                            std::span<std::byte> upload_source, std::size_t upload_fences,
+                            std::size_t iq_spare_bytes) {
     if (moe_family(model)) {
         throw std::logic_error("the MoE family's banks are planned by the set (place with a "
                                "fixed primary plan)");
@@ -30,6 +31,9 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
     }
     const auto records = expert_record_count(model);
     const bool pair    = count_ == kMaxExpertHelpers;
+    if (iq_spare_bytes != 0 && (!pair || residency_ != ExpertResidencyMode::Adaptive)) {
+        throw std::invalid_argument("IQ bank spares require adaptive pair placement");
+    }
     for (std::size_t bank = 0; bank < count_; ++bank) {
         if (durable[bank].size() != records ||
             (!mirrors[bank].empty() && mirrors[bank].size() != records)) {
@@ -49,9 +53,9 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
             if (durable[bank][record]) { ++durable_count; }
             if (mirrors[bank].empty() || !mirrors[bank][record]) { continue; }
             if (!pair || instances_ != ExpertHelperInstances::PerDevice ||
-                residency_ != ExpertResidencyMode::Static || !durable[1 - bank][record]) {
+                !durable[1 - bank][record]) {
                 throw std::invalid_argument(
-                    "expert helper mirror requires a static peer owner at record " +
+                    "expert helper mirror requires a peer owner at record " +
                     std::to_string(record));
             }
             stocked[bank][record] = true;
@@ -63,7 +67,7 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
     // address table, and the uploader requires and checksums every encoded part of every slot.
     std::array<std::size_t, kMaxExpertHelpers> reserves{};
     std::ranges::copy(registration_bytes, reserves.begin());
-    place_banks(model, stocked, 0, reserves, upload_source, upload_fences);
+    place_banks(model, stocked, 0, reserves, upload_source, upload_fences, iq_spare_bytes);
     std::fprintf(stderr, "expert-helper banks records=%zu of %zu mirrors=%zu\n", durable_count,
                  records, mirror_count);
 }

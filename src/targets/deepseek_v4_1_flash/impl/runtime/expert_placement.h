@@ -1,7 +1,8 @@
 #pragma once
 
 // Every routed record has one durable owner: a primary slot, helper bank, or pinned host tail.
-// A pair has no host tail and can seed immutable mirrors of peer-owned records.
+// A pair has no host tail and can seed mirrors of peer-owned records. The adaptive pair
+// rotates same-class spares and publishes durable and mirror tables at settled boundaries.
 // The DSpark drafter's records, when the artifact carries them, all live in 5090 memory (Section
 // 3.2: drafting needs no host or helper reads) and stay outside residency. With adaptive residency
 // (Section 4.5, --expert-residency adaptive) the placement is also the IQ family's durable
@@ -10,6 +11,7 @@
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/pair_balance.h"
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -39,6 +41,11 @@ enum class ExpertHelperRole : std::uint8_t;
 } // namespace ninfer::runtime::expert_offload
 
 namespace ninfer::targets::deepseek_v4_1_flash {
+
+// One helper column: A8 codes and FP32 scales, six IDs and weights, and the BF16 response.
+inline constexpr std::int64_t kIqHelperColumnWireBytes =
+    std::int64_t{kHidden} + std::int64_t{kHidden / 32} * 4 + std::int64_t{2} * 4 * kRoutes +
+    std::int64_t{2} * kHidden;
 
 class State;
 class FlexMirrors;
@@ -265,14 +272,11 @@ usable_bank_bytes(const std::optional<runtime::expert_offload::ExpertBankBudget>
  * `helpers` set (std::invalid_argument otherwise). Throws artifact::ArtifactError on a file
  * mismatch and propagates I/O, allocation, CUDA and HIP failures.
  *
- * With static residency the tables, bitsets and records are immutable afterwards. With adaptive
- * residency construction also allocates the pinned slack (kExpertRamSlackSlots records of each
- * class), computes every record's checksum (expert_record_checksum) from the bytes it streams and
- * builds the directory; the movement executor then copies records between slots and commits their
- * moves through commit_moves, at settled boundaries only. The object must outlive every enqueued
- * expert Op that reads it. `helpers` is borrowed only during construction. A helper set that later
- * registers ram_chunks() must unregister them before destruction, or retain the pool through
- * release_on_teardown if the helper cannot be drained.
+ * Durable tables are immutable with static residency; optional flex publishes only primary
+ * copies. Adaptive residency computes startup checksums. Interim layouts allocate pinned slack
+ * and use commit_moves; an adaptive pair allocates unpublished class spares and uses publish_pair.
+ * The object must outlive every enqueued expert Op. A helper set that registers ram_chunks()
+ * must unregister them before destruction or retain the backing if it cannot be drained.
  */
 class ExpertPlacement final : public runtime::expert_offload::ExpertResidencyTables {
 public:
@@ -328,11 +332,37 @@ public:
 
     [[nodiscard]] const ExpertPlacementPlan& plan() const noexcept { return plan_; }
 
-    // Static placement with flex only. Seeded slots borrow physical spans of `flex_pool`,
-    // which must outlive this placement. Helper banks and durable masks remain immutable.
+    // Seeded flex slots borrow physical spans of `flex_pool`, which outlives this placement.
+    // With an adaptive pair, flex candidates follow the durable owner after each exchange.
     [[nodiscard]] FlexMirrors* primary_mirrors() const noexcept { return primary_mirrors_.get(); }
 
-    [[nodiscard]] std::span<const std::uint64_t> flex_checksums() const noexcept {
+    [[nodiscard]] std::span<const PairRecord> pair_records() const noexcept {
+        return pair_records_;
+    }
+
+    [[nodiscard]] std::span<const ops::IqPairRoundCost> pair_costs() const noexcept {
+        return pair_costs_;
+    }
+
+    [[nodiscard]] std::uint64_t pair_spare_base(PairSide side) const;
+    [[nodiscard]] static std::array<std::size_t, kExpertClassPairs.size()> pair_class_bytes();
+
+    // The mover has completed all writes and joined readers. Restore neither map on failure:
+    // the Program is poisoned and must not admit any forward after partial publication.
+    void publish_pair(std::vector<PairRecord> next,
+                      runtime::expert_offload::ExpertHelperSet& helpers, cudaStream_t stream);
+
+    // Called only when the primary DMA cannot be joined during teardown.
+    void retain_primary_on_teardown() noexcept;
+
+    [[nodiscard]] std::size_t fixed_primary_bytes() const noexcept { return device_records_.bytes; }
+
+    [[nodiscard]] std::uint64_t fixed_helper_bytes() const noexcept {
+        return plan_.helper_bytes + plan_.cold_helper_bytes + plan_.mirror_bytes[0] +
+               plan_.mirror_bytes[1] + pair_spare_bytes_ * kMaxExpertHelpers;
+    }
+
+    [[nodiscard]] std::span<const std::uint64_t> part_checksums() const noexcept {
         return checksums_;
     }
 
@@ -388,6 +418,9 @@ public:
 
 private:
     ExpertPlacementPlan plan_;
+    std::vector<PairRecord> pair_records_;
+    std::array<std::uint64_t, kPairSides> pair_spare_base_{};
+    std::size_t pair_spare_bytes_ = 0;
     DeviceBuffer eligibility_;
     ExpertOwnership::Eligibility eligibility_shadow_{};
     std::unique_ptr<FlexMirrors> primary_mirrors_;

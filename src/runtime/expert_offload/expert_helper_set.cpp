@@ -289,9 +289,8 @@ void ExpertHelperSet::prepare_upload(std::span<std::byte> upload_source) {
 }
 
 void ExpertHelperSet::prepare_iq_readback(std::size_t record_bytes) {
-    if (placed_ || iq_readback_ || residency_ != ExpertResidencyMode::Static ||
-        record_bytes < 4096 || record_bytes % 4096 != 0) {
-        throw std::logic_error("expert helper: invalid static IQ readback staging");
+    if (placed_ || iq_readback_ || record_bytes < 4096 || record_bytes % 4096 != 0) {
+        throw std::logic_error("expert helper: invalid IQ readback staging");
     }
     iq_readback_   = std::make_unique<PinnedHostBuffer>(record_bytes, 4096);
     const auto all = devices();
@@ -310,7 +309,7 @@ void ExpertHelperSet::place_banks(
     const ExpertOffloadModel& model, const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
     std::size_t primary_flex_slots,
     const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
-    std::span<std::byte> upload_source, std::size_t upload_fences) {
+    std::span<std::byte> upload_source, std::size_t upload_fences, std::size_t iq_spare_bytes) {
     if (!upload_registration_) {
         prepare_upload(upload_source);
     } else if (upload_registration_->host().data() != upload_source.data() ||
@@ -323,7 +322,7 @@ void ExpertHelperSet::place_banks(
         attributed(index, [&] {
             helpers_[index]->place(model, banks[index], primary_flex_slots,
                                    registration_bytes[index], upload_source, upload_fences,
-                                   iq_readback_staging());
+                                   iq_readback_staging(), iq_spare_bytes);
         });
     }
 }

@@ -23,7 +23,8 @@ struct Allocation {
     Banks banks;
     Reserves reserves{};
     std::span<std::byte> source;
-    std::size_t fences = 0;
+    std::size_t fences      = 0;
+    std::size_t spare_bytes = 0;
 };
 
 Allocation allocation;
@@ -46,13 +47,15 @@ ExpertHelperSet::~ExpertHelperSet() = default;
 void ExpertHelperSet::place_banks(const ExpertOffloadModel& model, const Banks& banks,
                                   std::size_t primary_flex_slots,
                                   const Reserves& registration_bytes,
-                                  std::span<std::byte> upload_source, std::size_t upload_fences) {
+                                  std::span<std::byte> upload_source, std::size_t upload_fences,
+                                  std::size_t iq_spare_bytes) {
     require(!placed_ && primary_flex_slots == 0 && banks[0].size() == expert_record_count(model),
             "wrong IQ allocation request");
-    allocation = {.banks    = banks,
-                  .reserves = registration_bytes,
-                  .source   = upload_source,
-                  .fences   = upload_fences};
+    allocation = {.banks       = banks,
+                  .reserves    = registration_bytes,
+                  .source      = upload_source,
+                  .fences      = upload_fences,
+                  .spare_bytes = iq_spare_bytes};
     placed_    = true;
 }
 } // namespace ninfer::runtime::expert_offload
@@ -105,7 +108,15 @@ int main() {
         const Banks no_mirrors;
         eo::ExpertHelperSet control(model, options, nullptr);
         control.place(model, durable, no_mirrors, reserves, source, fences);
-        require(allocation.banks == durable, "the non-mirror control acquired extra records");
+        require(allocation.banks == durable && allocation.spare_bytes == 0,
+                "the static control acquired extra records or movement spares");
+        auto adaptive      = options;
+        adaptive.residency = eo::ExpertResidencyMode::Adaptive;
+        const auto spare   = eo::expert_record_bytes(model, 1);
+        eo::ExpertHelperSet pair(model, adaptive, nullptr);
+        pair.place(model, durable, mirrors, reserves, source, fences, spare);
+        require(allocation.banks == Banks{both, both} && allocation.spare_bytes == spare,
+                "adaptive startup lost a mirror or the reserved bank tail");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert helper custom banks: %s\n", error.what());

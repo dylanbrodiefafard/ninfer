@@ -327,6 +327,12 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_flex_mirrors_test
   SOURCES targets/deepseek_v4_1_flash/test_flex_mirrors.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash)
 set_tests_properties(ninfer_deepseek_v4_1_flash_flex_mirrors_test PROPERTIES LABELS cpu)
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  ninfer_add_test(ninfer_deepseek_v4_1_flash_pair_residency_test
+    SOURCES targets/deepseek_v4_1_flash/test_pair_residency.cpp
+    LIBRARIES ninfer_deepseek_v4_1_flash)
+  set_tests_properties(ninfer_deepseek_v4_1_flash_pair_residency_test PROPERTIES LABELS cpu)
+endif()
 # The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp

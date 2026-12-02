@@ -36,6 +36,8 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 // most 128 columns of each lane) or the prefill staging transaction (one lane, any T up to the
 // workspace's).
 enum class WindowWrite : std::uint8_t { Append, Stage };
+// P5 can price the partition launch without changing the actual consuming side.
+enum class MirrorDispatch : std::uint8_t { UseCopies, DurableOnly, PartitionOnly };
 
 // Most lanes one forward or sampling call covers (the Engine's --max-concurrency bound).
 inline constexpr std::int32_t kMaxLanes = 12;
@@ -176,7 +178,8 @@ class Forward {
 public:
     Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
             std::int32_t max_tokens, std::int32_t head_columns, FeatureCapture capture,
-            runtime::expert_offload::ExpertHelperSet* helpers = nullptr, Tensor route_counts = {});
+            runtime::expert_offload::ExpertHelperSet* helpers = nullptr, Tensor route_counts = {},
+            MirrorDispatch mirror_dispatch = MirrorDispatch::UseCopies);
 
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -231,8 +234,8 @@ public:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Installs optional caller-owned device stamps before any decode/verify capture. The
     // allocation must outlive this Forward and its graphs; prefill uses a different mailbox.
-    void set_round_stamps(ExpertCudaRoundTimes* stamps) noexcept {
-        helpers_[0].view.rounds[0].mailbox.cuda_times = stamps;
+    void set_round_stamps(ExpertCudaRoundTimes* stamps, std::size_t bank = 0) {
+        helpers_.at(bank).view.rounds[0].mailbox.cuda_times = stamps;
     }
 #endif
 
@@ -275,6 +278,9 @@ private:
     const ExpertPlacement& experts_;
     State& state_;
     Tensor route_counts_;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    MirrorDispatch mirror_dispatch_;
+#endif
     std::size_t helper_count_ = 0;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     struct Helper {

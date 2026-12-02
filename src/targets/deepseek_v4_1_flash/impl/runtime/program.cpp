@@ -9,6 +9,7 @@
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "targets/deepseek_v4_1_flash/impl/runtime/decode_round_timing.h"
+#    include "targets/deepseek_v4_1_flash/impl/runtime/pair_expert_copy.h"
 #    include "targets/deepseek_v4_1_flash/impl/runtime/primary_flex_copy.h"
 
 #    include "core/hip_device.h"
@@ -92,8 +93,10 @@ ProgramOptions validated(const ProgramOptions& options) {
     }
     if (options.expert_flex_mirrors &&
         (options.expert_helper_pcis.empty() ||
-         options.expert_residency == runtime::expert_offload::ExpertResidencyMode::Adaptive)) {
-        throw std::invalid_argument("DeepSeek program: primary flex mirrors need static helpers");
+         (options.expert_residency == runtime::expert_offload::ExpertResidencyMode::Adaptive &&
+          options.expert_helper_pcis.size() != kMaxExpertHelpers))) {
+        throw std::invalid_argument(
+            "DeepSeek program: primary flex needs static helpers or an adaptive pair");
     }
     if (options.expert_flex_mirrors &&
         options.kv_capacity_tokens < std::int64_t{kFlexExtentPages} * ops::kCompressedPageTokens) {
@@ -259,10 +262,6 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
         const auto model_view = expert_offload_model(kExpertRouteCounts);
         if (helper_roles_) {
-            if (adaptive) {
-                throw std::invalid_argument(
-                    "DeepSeek program: the expert pair supports static residency only");
-            }
             pair_model = PairExpertPlacementModel::for_links(
                 primary_pair_path(device_, *helper_roles_), *helper_roles_);
         }
@@ -280,7 +279,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                        .residency = options_.expert_residency},
             device_.stream);
         helpers = helpers_.get();
-        if (flex) {
+        if (flex || (adaptive && pair_model)) {
             constexpr auto largest =
                 ops::iq_expert_record_bytes({ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xs});
             constexpr std::size_t alignment = 4096;
@@ -313,7 +312,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                               ExpertHelperStartup{.primary_budget_bytes = budget,
                                                                   .pair_model = *pair_model,
                                                                   .mode = options_.pair_placement},
-                                              device, eo::ExpertResidencyMode::Static, helpers,
+                                              device, options_.expert_residency, helpers,
                                               kExpertRouteCounts, 0, flex ? state_.get() : nullptr);
     } else if (helpers != nullptr) {
         const auto& helper = helpers->hot();
@@ -367,9 +366,18 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                     ? Tensor(route_counts_.p, DType::I64, {kExperts, kLayers})
                                     : Tensor();
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
-                                         head_columns, capture, helpers, route_counts);
+                                         head_columns, capture, helpers, route_counts,
+                                         options_.mirror_dispatch);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    // The timing collector describes one helper; a pair needs separate stamps for both banks.
+    if (adaptive && pair_model) {
+        pair_copy_ = std::make_unique<PairExpertCopy>(
+            *experts_, *helpers_, device_, kExpertRouteCounts,
+            options_.expert_movement.half_life_lookups,
+            static_cast<std::uint64_t>(options_.expert_movement.epoch_rounds));
+        for (std::size_t bank = 0; bank < helpers_->size(); ++bank) {
+            forward_->set_round_stamps(pair_copy_->device_stamps(bank), bank);
+        }
+    }
     if (helpers != nullptr && helpers->size() == 1) {
         const std::int32_t max_columns =
             options_.lanes *
@@ -377,7 +385,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         round_timing_ = DecodeRoundTiming::from_environment(device_, max_columns);
         if (round_timing_) { forward_->set_round_stamps(round_timing_->device_stamps()); }
     }
-    if (adaptive) {
+    if (adaptive && !pair_copy_) {
         if (helpers_) {
             // The pool is idle: no round or residency copy has run.
             helpers_->register_ram_pool(experts_->ram_chunks(),
@@ -543,6 +551,9 @@ ops::SamplingConfig Program::sampling_config(Lane lane) const {
 }
 
 void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pair_copy_) { pair_copy_->pause(PairResidency::Pause::Decode); }
+#endif
     cudaStream_t s    = device_.stream;
     ForwardBuffers& b = forward_->buffers();
     // The previous forward has completed, so neither staging is still being read.
@@ -718,13 +729,16 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
         try {
             namespace eo = runtime::expert_offload;
             helpers_->begin_round(rows, width, eo::HelperRoundSplit::Whole);
-            const bool measure = round_timing_ && round_timing_->begin();
+            const bool measure     = round_timing_ && round_timing_->begin();
+            const bool pair_sample = pair_copy_ && pair_copy_->sample_round();
             forward();
+            if (pair_sample) { pair_copy_->enqueue_timing_readback(); }
             if (measure) {
                 round_timing_->enqueue_readback(*forward_, rows * width, device_.stream);
             }
             helpers_->launch_cold_round();
             helpers_->finish_round();
+            if (pair_copy_) { pair_copy_->note_round({.rows = rows, .width = width}, pair_sample); }
             if (measure) {
                 round_timing_->settle(eo::RoundShape{.rows = rows, .width = width}, helpers_->hot(),
                                       *experts_);
@@ -766,6 +780,7 @@ void Program::run_prefill_round(const std::function<void()>& forward) {
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
                               bool last_logits, SampledToken* sample, const RoundMasks* masks) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pair_copy_) { pair_copy_->pause(PairResidency::Pause::Prefill); }
     if (flex_copy_) { experts_->primary_mirrors()->pause_for_prefill(*flex_copy_); }
 #endif
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
@@ -1384,6 +1399,7 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
 
 Program::~Program() {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pair_copy_) { pair_copy_->settle_for_teardown(); }
     if (flex_copy_ && !flex_copy_->settle_for_teardown()) {
         [[maybe_unused]] auto* const retained = state_.release();
     }
@@ -1420,7 +1436,7 @@ bool Program::service_expert_movement(bool counted_round) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (counted_round && flex_copy_) { ++flex_rounds_; }
     if (!movement_) { return false; }
-    // Observational timing does not gate movement: DeepSeek never exchanges directly between GPUs.
+    // Legacy host-tail movement keeps its independent route-count policy.
     if (counted_round) { movement_->note_round(); }
     if (movement_held_) { return false; }
     const bool pending = movement_->service(device_.stream);
@@ -1453,29 +1469,41 @@ bool Program::service_expert_movement(bool counted_round) {
 bool Program::poll_idle_expert_movement() {
     require_no_pending_verify();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (flex_copy_) { return service_primary_flex(FlexRefillPhase::Idle); }
+    if (pair_copy_ || flex_copy_) { return service_copy_refill(FlexRefillPhase::Idle); }
 #endif
     return service_expert_movement(false);
 }
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-bool Program::service_primary_flex(FlexRefillPhase phase) {
+bool Program::service_copy_refill(FlexRefillPhase phase) {
     if (movement_held_) { return false; }
     constexpr std::uint64_t kSnapshotRounds = 64;
-    // This candidate limits active traffic to a single 1 MiB DMA slice per eight
-    // settled rounds, across both directions. Idle service still issues one slice per poll.
+    // Pair moves and flex refills share the same live slice credit and staging record.
     constexpr std::uint64_t kSliceRounds = 8;
     const bool idle                      = phase == FlexRefillPhase::Idle;
-    const auto since_snapshot            = flex_rounds_ - flex_snapshot_round_;
-    if (since_snapshot >= kSnapshotRounds || (idle && since_snapshot != 0)) {
+    const auto rounds                    = pair_copy_ ? pair_copy_->rounds() : flex_rounds_;
+    const bool credit                    = idle || rounds >= next_copy_issue_round_;
+    if (pair_copy_) {
+        const auto submitted = pair_copy_->submitted_slices();
+        const auto boundary =
+            idle ? PairResidency::Boundary::Idle : PairResidency::Boundary::Decode;
+        const auto pending = pair_copy_->service(boundary, route_counts_, credit);
+        if (pair_copy_->submitted_slices() != submitted) {
+            next_copy_issue_round_ = rounds + kSliceRounds;
+            return true;
+        }
+        if (pending) { return true; }
+    }
+    if (!flex_copy_) { return false; }
+    const auto since_snapshot = rounds - flex_snapshot_round_;
+    if (!pair_copy_ && (since_snapshot >= kSnapshotRounds || (idle && since_snapshot != 0))) {
         flex_copy_->observe(route_counts_);
-        flex_snapshot_round_ = flex_rounds_;
+        flex_snapshot_round_ = rounds;
     }
     const auto submitted = flex_copy_->submitted_slices();
-    const bool pending   = experts_->primary_mirrors()->service(
-        *flex_copy_, phase, idle || flex_rounds_ >= flex_next_issue_round_);
+    const bool pending   = experts_->primary_mirrors()->service(*flex_copy_, phase, credit);
     if (flex_copy_->submitted_slices() != submitted) {
-        flex_next_issue_round_ = flex_rounds_ + kSliceRounds;
+        next_copy_issue_round_ = rounds + kSliceRounds;
     }
     return pending;
 }
@@ -1484,8 +1512,17 @@ bool Program::service_primary_flex(FlexRefillPhase phase) {
 void Program::poll_decode_expert_refill() {
     require_no_pending_verify();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (flex_copy_) { static_cast<void>(service_primary_flex(FlexRefillPhase::Decode)); }
+    if (pair_copy_ || flex_copy_) {
+        static_cast<void>(service_copy_refill(FlexRefillPhase::Decode));
+    }
 #endif
+}
+
+std::uint64_t Program::flex_slices_submitted() const noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_) { return flex_copy_->submitted_slices(); }
+#endif
+    return 0;
 }
 
 std::size_t Program::verify_primary_flex() const {
@@ -1499,6 +1536,10 @@ std::size_t Program::verify_primary_flex() const {
 void Program::settle_expert_movement() {
     require_no_pending_verify();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pair_copy_) {
+        while (poll_idle_expert_movement()) { std::this_thread::yield(); }
+        return;
+    }
     if (movement_) {
         // Copies complete on their own streams; each poll commits what finished and starts what
         // the queues still hold.
@@ -1512,6 +1553,7 @@ void Program::settle_expert_movement() {
 std::int32_t Program::verify_expert_residency() {
     require_no_pending_verify();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (pair_copy_) { return pair_copy_->verify(); }
     namespace eo = runtime::expert_offload;
     if (movement_ && movement_->idle()) {
         experts_->verify_tables(device_.stream);
@@ -1607,10 +1649,9 @@ Program::Memory Program::memory() const noexcept {
         .state_slot_bytes     = state_->slot_bytes(),
         .state_pool_bytes     = state_->pool_bytes(),
         .lane_bytes           = token_counts_.bytes,
-        .expert_device_bytes  = experts_->plan().device_bytes,
+        .expert_device_bytes  = experts_->fixed_primary_bytes(),
         .expert_host_bytes    = experts_->plan().host_bytes,
-        .expert_helper_bytes  = experts_->plan().helper_bytes + experts_->plan().cold_helper_bytes +
-                                experts_->plan().mirror_bytes[0] + experts_->plan().mirror_bytes[1],
+        .expert_helper_bytes  = experts_->fixed_helper_bytes(),
         .engram_resident_rows = feeder_->resident_rows(),
         .expert_helper        = helper_memory(),
     };
