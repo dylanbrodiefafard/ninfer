@@ -1616,6 +1616,27 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   and migration caller identify the target. A host relay could avoid a shared registration
   but would change the per-layer transport and would not itself remove ROCr's other queue
   mappings. No product fix is qualified.
+- **S12l2 mailbox VRAM probe** (2026-12-02, RTX 5090 + R9700, Linux 7.0.0-43, NVIDIA open
+  driver 580.178.04, CUDA 13.1 build, HIP 7.15.26333): the existing CUDA-owned pinned-host
+  transport passed exact GPU-to-GPU pattern checks over 96 × 16,048 B in each direction and
+  12,000 concurrent release/acquire payload exchanges. Flag-only RTT on the CUDA clock was
+  3.904 µs median and 5.408 µs p99 over 11,000 post-warmup exchanges. This is round-trip latency,
+  not two measured one-way latencies. The subsequent observation step found the R9700 busy
+  before launch and stopped the chain; there are no new eviction or panel bandwidth results.
+- **Peer feasibility remains open.** CUDA 13.1 documents device DMA-BUF export for `cuMemAlloc`
+  and fully mapped CUDA VMM memory; it limits generic DMA-BUF import to Jetson Thor onward.
+  HIP has no generic DMA-BUF handle type; its OpaqueFd import calls ROCr's interop mapping API.
+  The installed KFD metadata query rejects foreign exporters before either route reaches the
+  raw KFD import/map ioctls. DRM PRIME attachment is separate and can establish a BAR1 DMA
+  mapping without issuing peer traffic. The single API-only attempt stopped at the idle guard
+  before launch (R9700 74% busy). No export or import was exercised, and readable PCIe Advanced
+  Error Reporting counters were unchanged. Raw KFD import and GPU peer access are deferred until an operator is
+  available and a reboot is acceptable. The installed R9700 at `0000:13:00.0` is behind the
+  Gen4 x4 chipset uplink and shares IOMMU group 21 with storage and networking devices. The
+  future hot helper in the CPU-connected, bifurcated Gen5 x8 slot needs its own attachment and
+  latency tests, plus a concurrent test with both helpers. Protecting a raw import's CPU-only `PROT_NONE` reservation
+  would not invalidate the imported BO: it has no CPU pages or SVM/userptr notifier for that
+  alias. This probe does not qualify a production transport or queue-eviction remedy.
 - Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
   everywhere:
 
