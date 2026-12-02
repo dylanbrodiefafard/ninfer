@@ -368,7 +368,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         for (std::int32_t b = 1; b <= options_.lanes; ++b) {
             Graph& graph = decode_graphs_[static_cast<std::size_t>(b - 1)];
             graph.definition.capture(device_.stream, [this, b] {
-                forward_->layers(b, 0, 0, WindowWrite::Append, device_.stream);
+                const auto engram = enqueue_engram(b, device_.stream);
+                forward_->layers(b, 0, 0, WindowWrite::Append, device_.stream, engram);
                 forward_->commit(b, forward_->buffers().iota_columns, b, device_.stream);
                 project_features(b, forward_->buffers().positions.slice(0, 0, b));
                 forward_->head(0, b, device_.stream);
@@ -479,21 +480,28 @@ ops::SamplingConfig Program::sampling_config(Lane lane) const {
     return config;
 }
 
-void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t) {
+void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t,
+                             WindowWrite window) {
     cudaStream_t s    = device_.stream;
     ForwardBuffers& b = forward_->buffers();
-    // The previous forward has completed, so neither staging is still being read.
-    feeder_->gather(segments);
+    // Every caller has settled the previous forward, including the Engram branch.
+    feeder_->prepare(segments, t);
+    const auto rows =
+        window == WindowWrite::Stage ? feeder_->gather_now() : std::span<const std::uint8_t>{};
     const auto max_tokens  = static_cast<std::size_t>(forward_->max_tokens());
     const auto column_size = static_cast<std::size_t>(t) * sizeof(std::int32_t);
     CUDA_CHECK(cudaMemcpy2DAsync(b.inputs.data, max_tokens * sizeof(std::int32_t), inputs_.data(),
                                  column_size, column_size, kInputRows, cudaMemcpyHostToDevice, s));
-    // The staging holds the rows of both Engram layers, layer-major.
-    const std::span<const std::uint8_t> rows = feeder_->staging();
-    const std::size_t layer_bytes            = static_cast<std::size_t>(t) * kEngramColumnBytes;
-    CUDA_CHECK(cudaMemcpy2DAsync(b.engram_block.data, max_tokens * kEngramColumnBytes, rows.data(),
-                                 layer_bytes, layer_bytes, kEngramLayerIds.size(),
-                                 cudaMemcpyHostToDevice, s));
+    if (window == WindowWrite::Stage) {
+        const std::size_t module_bytes = static_cast<std::size_t>(t) * kEngramColumnBytes;
+        CUDA_CHECK(cudaMemcpy2DAsync(b.engram_block.data, max_tokens * kEngramColumnBytes,
+                                     rows.data(), module_bytes, module_bytes,
+                                     kEngramLayerIds.size(), cudaMemcpyHostToDevice, s));
+    }
+}
+
+EngramFeeder::Ready Program::enqueue_engram(std::int32_t t, cudaStream_t s) {
+    return feeder_->enqueue(forward_->buffers().engram_rows, t, s);
 }
 
 bool Program::upload_sampling(std::span<const Lane> rows, std::span<const std::uint8_t> masked) {
@@ -528,6 +536,7 @@ void Program::read_sampled(std::span<const Lane> rows, bool logprobs, std::span<
     CUDA_CHECK(cudaMemcpyAsync(sampled_.data(), b.sampled.data, copy_bytes, cudaMemcpyDeviceToHost,
                                device_.stream));
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    feeder_->check_failure();
     const auto* base   = static_cast<const std::byte*>(sampled_.data());
     const auto* tokens = reinterpret_cast<const std::int32_t*>(base);
     const auto* lp     = reinterpret_cast<const float*>(base + layout.logprob);
@@ -570,25 +579,27 @@ bool Program::bind_masks(const RoundMasks* masks, std::size_t rows) {
 
 namespace {
 
-// Drains the mask exchange when a sampling call unwinds after forking it, so no host node runs
-// against a fill whose referents the caller releases.
-class MaskDrain {
+// An exceptional enqueue can exit before joining the host branches. Keep their staging and
+// the mask callback's borrowed referents alive until both branches have drained.
+class RoundDrain {
 public:
-    MaskDrain(MaskExchange& exchange, cudaStream_t compute, bool armed) noexcept
-        : exchange_(exchange), compute_(compute), armed_(armed),
+    RoundDrain(cudaStream_t compute, EngramFeeder* engram, MaskExchange* masks = nullptr) noexcept
+        : compute_(compute), engram_(engram), masks_(masks),
           exceptions_(std::uncaught_exceptions()) {}
 
-    MaskDrain(const MaskDrain&)            = delete;
-    MaskDrain& operator=(const MaskDrain&) = delete;
+    RoundDrain(const RoundDrain&)            = delete;
+    RoundDrain& operator=(const RoundDrain&) = delete;
 
-    ~MaskDrain() {
-        if (armed_ && std::uncaught_exceptions() > exceptions_) { exchange_.drain(compute_); }
+    ~RoundDrain() {
+        if (std::uncaught_exceptions() <= exceptions_) { return; }
+        if (engram_ != nullptr) { engram_->drain(compute_); }
+        if (masks_ != nullptr) { masks_->drain(compute_); }
     }
 
 private:
-    MaskExchange& exchange_;
     cudaStream_t compute_;
-    bool armed_;
+    EngramFeeder* engram_;
+    MaskExchange* masks_;
     int exceptions_;
 };
 
@@ -706,7 +717,7 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
         words[std::ptrdiff_t{2} * t + i] = lane;
     }
     const EngramFeeder::Segment segment{l.history, tokens};
-    upload_columns(std::span(&segment, 1), t);
+    upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
     // The commit column is the last one: the frontier the sub-chunk leaves.
     std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
     *commit              = t - 1;
@@ -716,10 +727,10 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
 
     // The mask of the sampled token is built while the sub-chunk's forward runs; the helper's
     // round joins only the compute stream, so the host branch keeps running past it.
-    const MaskDrain drain(*mask_exchange_, s, masked);
+    const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
     cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
     run_prefill_round([&] {
-        forward_->layers(t, lane, start, WindowWrite::Stage, s);
+        forward_->layers(t, lane, start, WindowWrite::Stage, s, {});
         forward_->commit(t, b.commit_columns, 1, s);
     });
     {
@@ -803,12 +814,12 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         segments.at(static_cast<std::size_t>(i)) =
             EngramFeeder::Segment{l.history, tokens.subspan(static_cast<std::size_t>(i), 1)};
     }
-    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), b);
+    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), b, WindowWrite::Append);
     const bool masked = bind_masks(masks, lanes.size());
     const bool report =
         upload_sampling(lanes, masked ? masks->masked : std::span<const std::uint8_t>{});
     cudaStream_t s = device_.stream;
-    const MaskDrain drain(*mask_exchange_, s, masked);
+    const RoundDrain drain(s, feeder_.get(), masked ? mask_exchange_.get() : nullptr);
     // The grammar graph's mask exchange runs inside the helper's round: its sampling waits for
     // the masks, and finish_round waits for that sampling.
     run_round(b, 1, [&] {
@@ -818,7 +829,8 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
             return;
         }
         run(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b, s] {
-            forward_->layers(b, 0, 0, WindowWrite::Append, s);
+            const auto engram = enqueue_engram(b, s);
+            forward_->layers(b, 0, 0, WindowWrite::Append, s, engram);
             forward_->commit(b, forward_->buffers().iota_columns, b, s);
             project_features(b, forward_->buffers().positions.slice(0, 0, b));
             forward_->head(0, b, s);
@@ -836,9 +848,11 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
 }
 
 void Program::enqueue_grammar_decode(std::int32_t b, cudaStream_t s) {
-    // The exchange forks at the start of the forward and joins only the sampling.
+    // Fork Engram first: CUDA may serialize host callbacks, and layer 1 needs rows well before
+    // sampling needs the grammar masks.
+    const auto engram = enqueue_engram(b, s);
     cudaEvent_t ready = mask_exchange_->enqueue(s, static_cast<std::size_t>(b));
-    forward_->layers(b, 0, 0, WindowWrite::Append, s);
+    forward_->layers(b, 0, 0, WindowWrite::Append, s, engram);
     forward_->commit(b, forward_->buffers().iota_columns, b, s);
     project_features(b, forward_->buffers().positions.slice(0, 0, b));
     forward_->head(0, b, s);
@@ -877,17 +891,20 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
         }
         segments.at(static_cast<std::size_t>(i)) = EngramFeeder::Segment{l.history, row};
     }
-    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t);
-    cudaStream_t s                      = device_.stream;
+    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t, WindowWrite::Append);
+    cudaStream_t s = device_.stream;
+    const RoundDrain drain(s, feeder_.get());
     Graph& graph                        = verify_graphs_[{b, width}];
     const std::function<void()> enqueue = [this, t, s] {
-        forward_->layers(t, 0, 0, WindowWrite::Append, s);
+        const auto engram = enqueue_engram(t, s);
+        forward_->layers(t, 0, 0, WindowWrite::Append, s, engram);
         forward_->head(0, t, s);
     };
     // A first-use capture runs before the helper's round starts, outside its layer deadlines.
     prepare(graph, enqueue);
     run_round(b, width, [&] { run(graph, enqueue); });
     CUDA_CHECK(cudaStreamSynchronize(s));
+    feeder_->check_failure();
     last_head_columns_ = t;
     verify_lanes_.assign(lanes.begin(), lanes.end());
     verify_tokens_.assign(tokens.begin(), tokens.end());
@@ -1138,13 +1155,15 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
         host[spec::kIngress + 2 * kMaxLanes + i] = anchors[static_cast<std::size_t>(i)];
     }
     verify_tokens_.assign(words, words + t);
-    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t);
+    const RoundDrain drain(s, feeder_.get());
+    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t, WindowWrite::Append);
     CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(spec_device_.p) + spec::kIngress,
                                host + spec::kIngress, 3 * kMaxLanes * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
     Graph& round_graph                        = speculative_graphs_[{b, width}];
     const std::function<void()> round_enqueue = [this, b, k, width, t, device_configs, s] {
-        forward_->layers(t, 0, 0, WindowWrite::Append, s);
+        const auto engram = enqueue_engram(t, s);
+        forward_->layers(t, 0, 0, WindowWrite::Append, s, engram);
         forward_->head(0, t, s);
         const SpecViews v   = spec_views(b, width);
         const Tensor logits = forward_->buffers().logits.slice(1, 0, t);
@@ -1168,6 +1187,7 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
         host + spec::kLicensed, static_cast<std::int32_t*>(spec_device_.p) + spec::kLicensed,
         (spec::kEgressEnd - spec::kLicensed) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
+    feeder_->check_failure();
     last_head_columns_ = t;
     verify_lanes_.assign(lanes.begin(), lanes.end());
     verify_width_ = width;

@@ -442,9 +442,12 @@ private:
     // The lane's control after checking that it is open; std::invalid_argument otherwise.
     [[nodiscard]] LaneControl& open_control(Lane lane);
     [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane) const;
-    // Gathers the Engram rows of `segments` and uploads them and the column inputs of `t`
-    // columns from the pinned input words (filled by the caller).
-    void upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t);
+    // Hashes `segments` and uploads the `t` columns of pinned input words filled by the caller.
+    // Stage also gathers and uploads the Engram rows; Append leaves that work to the forward's
+    // transfer branch.
+    void upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t,
+                        WindowWrite window);
+    [[nodiscard]] EngramFeeder::Ready enqueue_engram(std::int32_t t, cudaStream_t s);
     // Uploads the configurations of the next sampling call's rows (the lanes, in row order), row
     // i restricted to the mask exchange's row i where masked[i] is set (masked empty: none), and
     // returns whether any row reports log probabilities.

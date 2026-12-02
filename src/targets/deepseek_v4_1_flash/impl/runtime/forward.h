@@ -57,10 +57,10 @@ inline constexpr std::int32_t kFeatureColumns = 132;
  * construction.
  */
 struct ForwardBuffers {
-    // Inputs, each uploaded by one copy: `inputs` I32 [T, 3] holds the token ids, positions and
-    // lanes I32 [T] (views of its three rows, each max_tokens apart); engram_block U8 [3456, T, 2]
-    // holds the Engram rows U8 [3456, T] of each Engram layer (views engram_rows, max_tokens
-    // columns apart).
+    // `inputs` I32 [T, 3] holds token ids, positions and lanes (three I32 [T] views spaced
+    // max_tokens apart). `engram_block` U8 [3456, T, 2] holds both modules (the U8 [3456, T]
+    // `engram_rows` views, max_tokens columns apart). Stage uploads both modules on compute;
+    // Append writes them on the feeder's transfer branch.
     Tensor inputs;
     Tensor token_ids;
     Tensor positions;
@@ -219,8 +219,10 @@ public:
 
     /**
      * Enqueues the 40 layers for columns 0..tokens-1. Column t is token token_ids[t] of lane
-     * lanes[t] at position positions[t]; the inputs in buffers() (token ids, positions, lanes,
-     * Engram rows) must already hold the columns, and every lane's pages must map its positions.
+     * lanes[t] at position positions[t]; the input buffers (token ids, positions, lanes) must
+     * already hold the columns, and every lane's pages must map its positions. Stage requires
+     * uploaded Engram rows. Append takes `rows_ready` from the feeder and joins each upload
+     * at its Engram layer.
      * Append: columns of one lane hold consecutive positions after the lane's frontier, at most
      * 128 per lane (the caller guarantees it). Stage: every column belongs to lane `lane` at
      * positions start..start + tokens - 1. Afterwards the head input of every column, the route
@@ -231,7 +233,8 @@ public:
      * is graph-capturable and replays as captured.
      */
     void layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
-                cudaStream_t stream);
+                cudaStream_t stream,
+                const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready);
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Installs optional caller-owned device stamps before any decode/verify capture. The

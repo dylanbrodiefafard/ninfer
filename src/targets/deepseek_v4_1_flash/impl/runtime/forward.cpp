@@ -274,7 +274,8 @@ std::size_t Forward::workspace_bytes(State& state, std::int32_t max_tokens,
 std::int64_t Forward::route_stride() const noexcept { return route_elements(max_tokens_); }
 
 void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
-                     cudaStream_t stream) {
+                     cudaStream_t stream,
+                     const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready) {
     const std::int32_t t = tokens;
     if (t < 1 || t > max_tokens_) {
         throw std::invalid_argument("DeepSeek forward: column count outside the workspace");
@@ -345,10 +346,13 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         // Engram injection, fused with the attention read of the updated residual (the read
         // uses the previous layer's FFN pre mix).
         if (const std::int32_t e = engram_index(layer); e >= 0) {
+            const auto module = static_cast<std::size_t>(e);
+            if (window == WindowWrite::Append) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, rows_ready[module], 0));
+            }
             ops::I8G32Activation input = columns(b.engram_input_i8, t);
             Tensor kv                  = columns(b.engram_kv, 1, t);
-            ops::engram_activation(columns(b.engram_rows.at(static_cast<std::size_t>(e)), 1, t),
-                                   input, stream);
+            ops::engram_activation(columns(b.engram_rows[module], 1, t), input, stream);
             ops::linear(input, w.engram.kv, kv, stream);
             const ops::MhcRead read{f_pre, w.attention_norm, &attention_input, &attention_input_i8};
             ops::engram_gate_inject(kv, w.engram.gate, x, &read, stream);
