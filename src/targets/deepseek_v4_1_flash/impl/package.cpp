@@ -76,6 +76,11 @@ void Package::validate_options(const EngineOptions& options) {
            "--expert-prefill-activation (the activation profile is fixed at A8)");
     static_cast<void>(validate_expert_helper_option(
         options.expert_helper_pcis, options.expert_helper_roles, Package::model_id));
+    if (options.expert_flex_mirrors && (options.expert_helper_pcis.empty() ||
+                                        options.expert_residency.mode != ExpertResidency::Static)) {
+        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-flex-mirrors "
+                                    "needs a static expert helper");
+    }
     // The policy plans no 5090 <-> helper exchange, so the gate that paces them has no meaning.
     reject(options.expert_residency.criticality_gate.has_value(), "--expert-residency-gate");
     if (options.expert_residency.tuned() &&

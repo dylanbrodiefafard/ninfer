@@ -59,7 +59,7 @@ std::size_t attention_op_workspace_bytes(State& state, std::int32_t t) {
 // shared by the phase buffers (each phase's scope restores the cursor).
 template <class Allocator>
 ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t attention_ops,
-                      FeatureCapture capture, bool helper_pair) {
+                      FeatureCapture capture, Forward::ExpertWorkspace expert) {
     ForwardBuffers b;
     if (capture == FeatureCapture::Dspark) {
         b.features = a.alloc(DType::FP32, {kDsparkFeatureWidth, kFeatureColumns});
@@ -116,8 +116,10 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     }
     {
         const auto phase = a.scope();
-        if (helper_pair) {
+        if (expert == Forward::ExpertWorkspace::Pair) {
             for (Tensor& map : b.prefill_maps) { map = a.alloc(DType::I32, {t}); }
+        }
+        if (expert != Forward::ExpertWorkspace::Fixed) {
             b.pair_partition =
                 a.alloc(DType::I32, {ops::kIqPairMaskStrideWords, ops::kIqPairPartitionPlanes});
         }
@@ -150,9 +152,9 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
 }
 
 std::size_t layout_bytes(std::int32_t t, std::int32_t h, std::size_t attention_ops,
-                         FeatureCapture capture, bool helper_pair) {
+                         FeatureCapture capture, Forward::ExpertWorkspace expert) {
     WorkspaceLayoutBuilder builder;
-    static_cast<void>(layout(builder, t, h, attention_ops, capture, helper_pair));
+    static_cast<void>(layout(builder, t, h, attention_ops, capture, expert));
     return builder.peak_bytes();
 }
 
@@ -164,6 +166,14 @@ ops::I8G32Activation columns(const ops::I8G32Activation& activation, std::int32_
     return ops::i8g32_activation_columns(activation, 0, t);
 }
 
+Forward::ExpertWorkspace expert_workspace(const ExpertPlacement& experts) {
+    if (experts.prefill_request_counts().size() == kMaxExpertHelpers) {
+        return Forward::ExpertWorkspace::Pair;
+    }
+    return experts.mirror_eligibility(0).data != nullptr ? Forward::ExpertWorkspace::PrimaryMirrors
+                                                         : Forward::ExpertWorkspace::Fixed;
+}
+
 } // namespace
 
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
@@ -172,7 +182,7 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
     : model_(model), experts_(experts), state_(state), route_counts_(route_counts),
       helper_count_(experts.prefill_request_counts().size()), max_tokens_(max_tokens),
       head_columns_(head_columns), capture_(capture),
-      arena_(workspace_bytes(state, max_tokens, head_columns, capture, helper_count_ == 2)) {
+      arena_(workspace_bytes(state, max_tokens, head_columns, capture, expert_workspace(experts))) {
     if (max_tokens < 1 || max_tokens > kMaxForwardTokens || head_columns < 1 ||
         head_columns > max_tokens) {
         throw std::invalid_argument("DeepSeek forward: invalid token or head column bound");
@@ -195,8 +205,9 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
         throw std::invalid_argument("DeepSeek forward: helpers require HIP");
     }
 #endif
-    buffers_ = layout(arena_, max_tokens, head_columns,
-                      attention_op_workspace_bytes(state, max_tokens), capture, helper_count_ == 2);
+    buffers_ =
+        layout(arena_, max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
+               capture, expert_workspace(experts));
     ForwardBuffers& b = buffers_;
     // The input rows and the Engram layers' row blocks are views of their upload blocks.
     auto* words = static_cast<std::int32_t*>(b.inputs.data);
@@ -235,9 +246,9 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
 
 std::size_t Forward::workspace_bytes(State& state, std::int32_t max_tokens,
                                      std::int32_t head_columns, FeatureCapture capture,
-                                     bool helper_pair) {
+                                     ExpertWorkspace expert) {
     return layout_bytes(max_tokens, head_columns, attention_op_workspace_bytes(state, max_tokens),
-                        capture, helper_pair);
+                        capture, expert);
 }
 
 std::int64_t Forward::route_stride() const noexcept { return route_elements(max_tokens_); }
@@ -281,6 +292,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         ops::mhc_read(x, read, stream);
     }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const bool choose_side = window == WindowWrite::Append && experts_.has_active_mirrors();
+#endif
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const LayerWeights& w    = model_.layers.at(static_cast<std::size_t>(layer));
         const ops::TailRope rope = tail_rope(layer);
@@ -403,12 +417,10 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
             // Publish both packets before computing the local share. Prefill may omit an
             // unowned layer; decode must still publish SKIP to keep that mailbox's graph moving.
-            const auto eligibility =
-                window == WindowWrite::Append ? experts_.mirror_eligibility(layer) : Tensor{};
-            const bool choose_side = eligibility.data != nullptr;
             if (choose_side) {
-                ops::iq_pair_round_partition(ids, eligibility, experts_.pair_round_cost(layer),
-                                             b.pair_partition, stream);
+                ops::iq_pair_round_partition(ids, experts_.mirror_eligibility(layer),
+                                             experts_.pair_round_cost(layer), b.pair_partition,
+                                             stream);
             }
             const auto partition_plane = [&](std::size_t plane) {
                 return Tensor(static_cast<std::int32_t*>(b.pair_partition.data) +

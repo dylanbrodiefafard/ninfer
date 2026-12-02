@@ -147,6 +147,9 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
     reject_flash_next_options(options, target_key);
+    if (options.expert_flex_mirrors) {
+        throw std::invalid_argument("--expert-flex-mirrors is a DeepSeek-V4.1-Flash option");
+    }
     const auto& identity = reader.identity();
     artifact::Binder binder(reader);
     const auto weights_profile                    = Target::resolve_weights(identity, binder);

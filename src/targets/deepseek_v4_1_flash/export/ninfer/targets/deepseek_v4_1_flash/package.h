@@ -329,6 +329,9 @@ public:
     // Polls pending expert movement when the executor has no requests. A failure poisons the
     // executor. A returned delay asks for another poll unless ingress wakes the worker first.
     [[nodiscard]] std::optional<std::chrono::milliseconds> poll_idle_expert_movement();
+    [[nodiscard]] bool has_primary_flex() const noexcept;
+    // Called after a joined decode only with no queued, active or interrupted prefill.
+    void poll_decode_expert_refill();
 
     [[nodiscard]] qwen3_6::detail::KvRamSnapshot kv_ram_snapshot() const noexcept { return {}; }
 

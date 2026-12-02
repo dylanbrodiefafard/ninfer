@@ -45,6 +45,8 @@ class ExpertMovement;
 namespace ninfer::targets::deepseek_v4_1_flash {
 
 class DecodeRoundTiming;
+class PrimaryFlexCopy;
+enum class FlexRefillPhase : std::uint8_t;
 
 // Adaptive residency's policy parameters for this identity (plans/deepseek-v4.1-flash.md Section
 // 4.5). A decode column makes 240 routed-set lookups (40 layers of six), so the Flash-Next
@@ -99,6 +101,8 @@ struct ProgramOptions {
     std::optional<ExpertHelperRoles> expert_helper_roles;
     // Qualification selects the durable interleave with or without upload-seeded peer copies.
     ExpertPairPlacementMode pair_placement = ExpertPairPlacementMode::RankedBand;
+    // Experimental: mirror static helper records in wholly unreserved KV extents.
+    bool expert_flex_mirrors = false;
     // Legacy adaptive residency is only available on the interim layouts.
     runtime::expert_offload::ExpertResidencyMode expert_residency =
         runtime::expert_offload::ExpertResidencyMode::Static;
@@ -414,6 +418,16 @@ public:
     // Throws on a failed move; the Engine poisons execution rather than retrying it.
     [[nodiscard]] bool poll_idle_expert_movement();
 
+    [[nodiscard]] bool has_primary_flex() const noexcept {
+        return experts_->primary_mirrors() != nullptr;
+    }
+
+    // Called only after a settled decode/verify round, with no pending or interrupted prefill.
+    // Direct parity drivers can hold the startup membership by not servicing live refill.
+    void poll_decode_expert_refill();
+    // Qualification: exact table and payload validation at a settled boundary, returns copies.
+    [[nodiscard]] std::size_t verify_primary_flex() const;
+
     // Qualification, at a settled boundary with movement idle (settle_expert_movement): checks
     // that the 5090's record table and local bitsets and the helper's bank table equal the
     // directory, and that every record's bytes at its location (and, for a bank record, as a
@@ -431,10 +445,15 @@ private:
         std::vector<std::int32_t> history;
     };
 
-    struct Graph {
+    struct GraphVersion {
         DecodeGraphDefinition definition;
         DecodeGraphExecutable executable;
     };
+
+    // The durable-only graph omits the layer partitions. Its workspace and addresses are shared
+    // with the mirrored graph, and it is captured lazily if all mirrors are reclaimed.
+    using Graph = std::array<GraphVersion, 2>;
+    [[nodiscard]] GraphVersion& graph_version(Graph& graph) const noexcept;
 
     // std::logic_error while a verify awaits commit_verify().
     void require_no_pending_verify() const;
@@ -486,6 +505,9 @@ private:
     // decode or verification round and services movement unless held, logging each completed
     // epoch to stderr.
     bool service_expert_movement(bool counted_round);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    [[nodiscard]] bool service_primary_flex(FlexRefillPhase phase);
+#endif
 
     const LoadedModel& model_;
     ProgramOptions options_;
@@ -500,10 +522,13 @@ private:
     std::unique_ptr<ExpertPlacement> experts_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
+    // Drained before teardown can release the shared staging or the destination KV pool.
+    std::unique_ptr<PrimaryFlexCopy> flex_copy_;
+    std::uint64_t flex_rounds_ = 0, flex_snapshot_round_ = 0, flex_next_issue_round_ = 0;
     // Owns optional stamps borrowed by Forward and captured by the graphs.
     std::unique_ptr<DecodeRoundTiming> round_timing_;
 #endif
-    // Adaptive residency: the lifetime decode/verification lookups, I64 [192, 40].
+    // Adaptive residency or primary flex: lifetime decode/verification lookups I64 [192, 40].
     DeviceBuffer route_counts_;
     std::unique_ptr<Forward> forward_;
     // Per-lane penalty counts, I32 [129280, lanes].

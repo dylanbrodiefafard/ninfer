@@ -1,5 +1,6 @@
 #include "runtime/expert_offload/expert_helper_set.h"
 
+#include "core/arena.h"
 #include "core/hip_device.h"
 #include "ninfer/ops/moe_expert_record.h"
 #include "runtime/expert_offload/expert_helper_device.h"
@@ -107,6 +108,8 @@ ExpertHelperSet::~ExpertHelperSet() {
         [[maybe_unused]] HipSharedHostRegistration* const leaked = registration.release();
     }
     [[maybe_unused]] HipSharedHostRegistration* const upload = upload_registration_.release();
+    [[maybe_unused]] auto* const readback_registration       = iq_readback_registration_.release();
+    [[maybe_unused]] auto* const readback                    = iq_readback_.release();
     if (retain_backing_) { retain_backing_(); }
     std::fprintf(stderr,
                  "expert helper set retaining %zu helpers, %zu RAM-pool registrations and their "
@@ -285,6 +288,24 @@ void ExpertHelperSet::prepare_upload(std::span<std::byte> upload_source) {
     qualify_aliases(*upload_registration_);
 }
 
+void ExpertHelperSet::prepare_iq_readback(std::size_t record_bytes) {
+    if (placed_ || iq_readback_ || residency_ != ExpertResidencyMode::Static ||
+        record_bytes < 4096 || record_bytes % 4096 != 0) {
+        throw std::logic_error("expert helper: invalid static IQ readback staging");
+    }
+    iq_readback_   = std::make_unique<PinnedHostBuffer>(record_bytes, 4096);
+    const auto all = devices();
+    attributed(kHot, [&] {
+        iq_readback_registration_ = std::make_unique<HipSharedHostRegistration>(
+            iq_readback_->data(), iq_readback_->size(), std::span(all).first(count_));
+    });
+    qualify_aliases(*iq_readback_registration_);
+}
+
+std::span<std::byte> ExpertHelperSet::iq_readback_staging() const noexcept {
+    return iq_readback_registration_ ? iq_readback_registration_->host() : std::span<std::byte>{};
+}
+
 void ExpertHelperSet::place_banks(
     const ExpertOffloadModel& model, const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
     std::size_t primary_flex_slots,
@@ -301,7 +322,8 @@ void ExpertHelperSet::place_banks(
     for (std::size_t index = 0; index < count_; ++index) {
         attributed(index, [&] {
             helpers_[index]->place(model, banks[index], primary_flex_slots,
-                                   registration_bytes[index], upload_source, upload_fences);
+                                   registration_bytes[index], upload_source, upload_fences,
+                                   iq_readback_staging());
         });
     }
 }

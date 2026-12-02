@@ -21,7 +21,8 @@
 
 namespace ninfer {
 class HipSharedHostRegistration;
-}
+class PinnedHostBuffer;
+} // namespace ninfer
 
 namespace ninfer::runtime::expert_offload {
 struct ExpertOffloadModel;
@@ -135,6 +136,11 @@ public:
     // Custom pair placement may register and qualify the upload source before sampling its
     // budgets. place must reuse the exact range; release_upload ends it, even if planning fails.
     void prepare_upload(std::span<std::byte> upload_source);
+    // Static IQ flex, once before bank budgeting/placement. Owns a CUDA-pinned record staging
+    // registered with every helper. Startup tests each alias; teardown retains it on failed
+    // bulk drain. The borrower must join CUDA consumers before this set is destroyed.
+    void prepare_iq_readback(std::size_t record_bytes);
+    [[nodiscard]] std::span<std::byte> iq_readback_staging() const noexcept;
     // The same, once, for IQ banks planned by the target. `durable` supplies one full record
     // mask per role; durable ownership is disjoint. `mirrors` has one mask per role (empty for
     // none); a copy must name a peer-owned record on a static pair of distinct devices. The
@@ -284,6 +290,8 @@ private:
     std::optional<ExpertSlotPlan> primary_;
     // Ended after every helper's upload joined (finish_upload, release_upload).
     std::unique_ptr<HipSharedHostRegistration> upload_registration_;
+    std::unique_ptr<PinnedHostBuffer> iq_readback_;
+    std::unique_ptr<HipSharedHostRegistration> iq_readback_registration_;
     // The RAM pool's registrations and what keeps their backing when teardown retains them.
     std::vector<std::unique_ptr<HipSharedHostRegistration>> ram_registrations_;
     std::function<void()> retain_backing_;

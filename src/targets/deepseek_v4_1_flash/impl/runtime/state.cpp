@@ -15,13 +15,18 @@ constexpr std::int32_t kScaleRowBytes = 4;
 constexpr std::size_t kRingBytes    = static_cast<std::size_t>(kRingRowBytes) * ops::kSwaRingSlots;
 constexpr std::size_t kPendingBytes = static_cast<std::size_t>(kKvDim) * 2 * sizeof(float);
 
-} // namespace
-
-State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_lane)
-    : lanes_(lanes), pages_(pages), max_pages_per_lane_(max_pages_per_lane) {
-    if (lanes <= 0 || pages <= 0 || max_pages_per_lane <= 0) {
+std::int32_t checked_pages(std::int32_t lanes, std::int32_t pages, std::int32_t lane_pages) {
+    if (lanes <= 0 || pages <= 0 || lane_pages <= 0) {
         throw std::invalid_argument("DeepSeek state: lanes and pages must be positive");
     }
+    return pages;
+}
+
+} // namespace
+
+State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_lane, bool flex)
+    : lanes_(lanes), max_pages_per_lane_(max_pages_per_lane),
+      page_inventory_(checked_pages(lanes, pages, max_pages_per_lane), flex) {
     const auto r = static_cast<std::size_t>(lanes);
     const auto p = static_cast<std::size_t>(pages);
     slots_       = DeviceBuffer(kLayers * kRingBytes * r + kPendingSources * kPendingBytes * r);
@@ -66,12 +71,28 @@ State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_
     }
 
     lane_pages_.resize(r);
-    free_.resize(p);
-    // Lowest pages first: free_ is consumed from the back.
-    for (std::int32_t i = 0; i < pages; ++i) { free_[static_cast<std::size_t>(i)] = pages - 1 - i; }
 }
 
-bool State::reserve(std::int32_t lane, std::int64_t positions, cudaStream_t stream) {
+std::array<DeviceSpan, 3 * kKvSources> State::flex_ranges(std::size_t extent) const {
+    if (extent >= extent_free_pages().size()) {
+        throw std::out_of_range("DeepSeek state: flex extent");
+    }
+    const auto first =
+        static_cast<std::size_t>(page_inventory_.first_extent_page()) + extent * kFlexExtentPages;
+    std::array<DeviceSpan, 3 * kKvSources> ranges;
+    std::size_t i = 0;
+    for (const auto& source : compressed_) {
+        for (const Tensor* plane : {&source.main, &source.index_codes, &source.index_scales}) {
+            const auto stride = static_cast<std::size_t>(plane->nb[2]);
+            ranges.at(i++)    = {static_cast<std::byte*>(plane->data) + first * stride,
+                                 kFlexExtentPages * stride};
+        }
+    }
+    return ranges;
+}
+
+bool State::reserve(std::int32_t lane, std::int64_t positions, cudaStream_t stream,
+                    const std::function<void(std::size_t)>& reclaim) {
     if (lane < 0 || lane >= lanes_ || positions < 0) {
         throw std::invalid_argument("DeepSeek state: lane or position count out of range");
     }
@@ -80,13 +101,8 @@ bool State::reserve(std::int32_t lane, std::int64_t positions, cudaStream_t stre
         (positions + ops::kCompressedPageTokens - 1) / ops::kCompressedPageTokens;
     if (needed <= static_cast<std::int64_t>(owned.size())) { return true; }
     const std::int64_t added = needed - static_cast<std::int64_t>(owned.size());
-    if (needed > max_pages_per_lane_ || added > static_cast<std::int64_t>(free_.size())) {
-        return false;
-    }
-    for (std::int64_t i = 0; i < added; ++i) {
-        owned.push_back(free_.back());
-        free_.pop_back();
-    }
+    if (needed > max_pages_per_lane_ || added > free_pages()) { return false; }
+    page_inventory_.take(owned, static_cast<std::size_t>(added), reclaim);
     upload_row(lane, stream);
     return true;
 }
@@ -94,8 +110,7 @@ bool State::reserve(std::int32_t lane, std::int64_t positions, cudaStream_t stre
 void State::release(std::int32_t lane, cudaStream_t stream) {
     if (lane < 0 || lane >= lanes_) { throw std::invalid_argument("DeepSeek state: bad lane"); }
     std::vector<std::int32_t>& owned = lane_pages_.at(static_cast<std::size_t>(lane));
-    free_.insert(free_.end(), owned.rbegin(), owned.rend());
-    owned.clear();
+    page_inventory_.release(owned);
     upload_row(lane, stream);
 }
 

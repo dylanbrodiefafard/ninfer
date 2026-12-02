@@ -52,6 +52,10 @@ int main() {
     failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
                               .expert_helper_pcis == std::vector<std::string>{"abcd:ef:1f.7"},
                       "server did not normalize the complete helper PCI address");
+    failures += check(
+        !parse({"ninfer-serve", "model.ninfer"}).expert_flex_mirrors &&
+            parse({"ninfer-serve", "model.ninfer", "--expert-flex-mirrors"}).expert_flex_mirrors,
+        "server should opt into primary flex mirrors only with the flag");
     {
         const auto two =
             parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "0000:13:00.0",

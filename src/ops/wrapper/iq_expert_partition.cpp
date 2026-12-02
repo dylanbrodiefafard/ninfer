@@ -45,7 +45,7 @@ void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility
                 is_tensor(expert_ids, DType::I32, kIqExpertRoutesPerToken, tokens),
             kOp, "expert_ids must be aligned contiguous I32 [6,T], 1 <= T <= 96");
     require(is_tensor(eligibility, DType::I32, kIqPairMaskStrideWords, kIqPairEligibilityPlanes),
-            kOp, "eligibility must be aligned contiguous I32 [8,4]");
+            kOp, "eligibility must be aligned contiguous I32 [8,6]");
     require(is_tensor(partition, DType::I32, kIqPairMaskStrideWords, kIqPairPartitionPlanes), kOp,
             "partition must be aligned contiguous I32 [8,3]");
     require(!overlaps(partition, expert_ids) && !overlaps(partition, eligibility), kOp,
@@ -55,6 +55,7 @@ void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility
                     side.record_ns <= kIqPairMaxServiceNs && side.fixed_ns <= kIqPairMaxServiceNs,
                 kOp, "costs out of bounds");
     }
+    require(cost.host_extra_record_ns <= kIqPairMaxServiceNs, kOp, "host cost out of bounds");
     detail::iq_pair_round_partition_launch(static_cast<const std::int32_t*>(expert_ids.data),
                                            static_cast<const std::uint32_t*>(eligibility.data),
                                            cost, static_cast<std::uint32_t*>(partition.data),

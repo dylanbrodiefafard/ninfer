@@ -346,6 +346,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.expert_helper_pcis        = options_.expert_helper_pcis;
     engine_options.expert_helper_roles       = options_.expert_helper_roles;
     engine_options.expert_residency          = options_.expert_residency;
+    engine_options.expert_flex_mirrors       = options_.expert_flex_mirrors;
     engine_options.qsa_select_budget         = options_.qsa_select_budget;
     engine_options.expert_prefill_activation = options_.expert_prefill_activation;
     engine_options.load_progress             = std::move(load_progress);

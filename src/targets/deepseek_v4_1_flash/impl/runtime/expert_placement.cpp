@@ -1,5 +1,8 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 
+#include "targets/deepseek_v4_1_flash/impl/runtime/flex_mirrors.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/state.h"
+
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -31,6 +34,11 @@ std::optional<std::size_t> helper_bank(ExpertTier tier) noexcept {
     if (tier == ExpertTier::Helper) { return 0; }
     if (tier == ExpertTier::ColdHelper) { return 1; }
     return std::nullopt;
+}
+
+constexpr std::size_t eligibility_word(std::size_t record, std::size_t plane) noexcept {
+    return ((record / kExperts) * ops::kIqPairEligibilityPlanes + plane) * kMaskStrideWords +
+           (record % kExperts) / 32;
 }
 
 std::uint64_t record_bytes(std::int32_t layer) {
@@ -729,8 +737,10 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
         ownership.offsets[record] = offset;
         offset += bytes;
         if (!bank_index) { ownership.local[word] |= bit; }
-        const auto eligibility =
-            layer * kMaskStrideWords * ops::kIqPairEligibilityPlanes + expert / 32;
+        const auto eligibility = eligibility_word(record, 0);
+        if (tier == ExpertTier::Host) {
+            ownership.eligibility[eligibility_word(record, ops::kIqPairHostOwnerPlane)] |= bit;
+        }
         for (std::size_t i = 0; i < helper_count; ++i) {
             auto& bank        = ownership.banks[i];
             const bool mirror = !plan.mirrors[i].empty() && plan.mirrors[i][record];
@@ -846,7 +856,8 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         startup.pair_model, startup.mode));
 }
 
-ops::IqPairRoundCost pair_layer_cost(const PairExpertPlacementModel& model, std::int32_t layer) {
+ops::IqPairRoundCost pair_layer_cost(const PairExpertPlacementModel& model, std::int32_t layer,
+                                     double mapped_bytes_per_second = 0.0) {
     const auto ns = [](double seconds, std::uint32_t max, bool positive) {
         const auto rounded = std::round(seconds * 1e9);
         if (rounded < (positive ? 1.0 : 0.0) || rounded > max) {
@@ -861,13 +872,18 @@ ops::IqPairRoundCost pair_layer_cost(const PairExpertPlacementModel& model, std:
             .column_ns = ns(kColumnLinkBytes / link_rate, ops::kIqPairMaxColumnNs, true),
             .fixed_ns  = ns(fixed_seconds, ops::kIqPairMaxServiceNs, false)};
     };
-    return {.primary =
-                side(model.primary_read_bytes_per_second, model.primary_link_bytes_per_second,
-                     model.shared_expert_seconds / kLayers),
-            .hot  = side(model.hot.read_bytes_per_second, model.hot.link_bytes_per_second,
-                         model.hot.exchange_seconds),
-            .cold = side(model.cold.read_bytes_per_second, model.cold.link_bytes_per_second,
-                         model.cold.exchange_seconds)};
+    const auto primary =
+        side(model.primary_read_bytes_per_second, model.primary_link_bytes_per_second,
+             model.shared_expert_seconds / kLayers);
+    const auto mapped = mapped_bytes_per_second > 0
+                            ? ns(bytes / mapped_bytes_per_second, ops::kIqPairMaxServiceNs, true)
+                            : primary.record_ns;
+    return {.primary = primary,
+            .hot     = side(model.hot.read_bytes_per_second, model.hot.link_bytes_per_second,
+                            model.hot.exchange_seconds),
+            .cold    = side(model.cold.read_bytes_per_second, model.cold.link_bytes_per_second,
+                            model.cold.exchange_seconds),
+            .host_extra_record_ns = std::max(mapped, primary.record_ns) - primary.record_ns};
 }
 } // namespace
 #endif
@@ -877,8 +893,11 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                                  DeviceContext& device, eo::ExpertResidencyMode residency,
                                  runtime::expert_offload::ExpertHelperSet* helpers,
                                  std::span<const std::uint64_t> counts,
-                                 std::size_t registration_reserve_bytes) {
+                                 std::size_t registration_reserve_bytes, const State* flex_pool) {
     const bool adaptive = residency == eo::ExpertResidencyMode::Adaptive;
+    if (flex_pool != nullptr && (adaptive || helpers == nullptr)) {
+        throw std::invalid_argument("expert placement: primary flex needs static helper banks");
+    }
     // A pair registers its read slots before sampling bank budgets. Keep the source alive until
     // both upload streams have settled and the set has released the registration, also on unwind.
     std::optional<artifact::PinnedReadBuffers> staging;
@@ -906,7 +925,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         staging.emplace();
         const auto& startup = std::get<ExpertHelperStartup>(placement);
         plan_               = plan_pair_startup(startup, *helpers, counts, staging->block());
-        if (plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0) {
+        if (flex_pool != nullptr || plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0) {
             for (std::size_t layer = 0; layer < pair_costs_.size(); ++layer) {
                 pair_costs_[layer] =
                     pair_layer_cost(startup.pair_model, static_cast<std::int32_t>(layer));
@@ -920,6 +939,42 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         throw std::invalid_argument("expert placement: the helper pair requires static residency");
     }
     auto ownership = expert_ownership(plan_, helper_count_);
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_pool != nullptr) {
+        std::vector<FlexExtentRanges> ranges;
+        ranges.reserve(flex_pool->extent_free_pages().size());
+        for (std::size_t x = 0; x < flex_pool->extent_free_pages().size(); ++x) {
+            ranges.push_back(flex_pool->flex_ranges(x));
+        }
+        std::vector<FlexMirrorRecord> candidates(kRecords);
+        for (std::size_t r = 0; r < kRecords; ++r) {
+            const auto bank = helper_bank(plan_.tiers[r]);
+            if (!bank) { continue; }
+            const auto layer = static_cast<std::int32_t>(r / kExperts);
+            candidates[r]    = {expert_record_class(layer),
+                                static_cast<std::size_t>(record_bytes(layer)),
+                                *bank == static_cast<std::size_t>(eo::ExpertHelperRole::Cold)};
+        }
+        primary_mirrors_ = std::make_unique<FlexMirrors>(ranges, candidates, counts);
+        if (primary_mirrors_->empty()) {
+            throw std::invalid_argument(
+                "--expert-flex-mirrors: no helper record fits the KV extents");
+        }
+        if (helper_count_ == 1) {
+            constexpr HelperPlacementModel single;
+            constexpr PairExpertPlacementModel dispatch{
+                .primary_read_bytes_per_second = single.device_bytes_per_second,
+                .primary_link_bytes_per_second = single.link_bytes_per_second,
+                .shared_expert_seconds         = single.shared_expert_seconds,
+                .hot = {single.helper_bytes_per_second, single.link_bytes_per_second,
+                        single.exchange_seconds}};
+            for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+                pair_costs_.at(static_cast<std::size_t>(layer)) =
+                    pair_layer_cost(dispatch, layer, single.host_bytes_per_second);
+            }
+        }
+    }
+#endif
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (adaptive) {
         throw std::invalid_argument("expert placement: adaptive residency requires "
@@ -957,6 +1012,13 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
             break;
         case ExpertTier::Helper:
         case ExpertTier::ColdHelper:
+            if (primary_mirrors_) {
+                if (auto* mirror = primary_mirrors_->address(record)) {
+                    address[record] = mirror;
+                    ownership.eligibility[eligibility_word(record, ops::kIqPairPrimaryCopyPlane)] |=
+                        1U << (record % 32);
+                }
+            }
             break;
         }
     }
@@ -988,7 +1050,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     };
     // Adaptive residency: each target record's two part checksums (gate|up, then down at its
     // word offset), each written once by the chunk that carries the part.
-    std::vector<std::uint64_t> part_checksums(adaptive ? 2 * kRecords : 0);
+    std::vector<std::uint64_t> part_checksums(adaptive || primary_mirrors_ ? 2 * kRecords : 0);
     const artifact::Reader reader(files.artifact);
     if (!staging) { staging.emplace(); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -1053,14 +1115,23 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                     const std::size_t owner = helper_bank(plan_.tiers[record]).value();
                     const auto upload       = [&](std::size_t bank) {
                         uploaded[bank] = true;
-                        static_cast<void>(bank_helpers[bank]->upload_record(
-                            static_cast<std::int32_t>(record), down ? 1 : 0,
-                            std::span(source, plane_bytes)));
+                        return bank_helpers[bank]->upload_record(static_cast<std::int32_t>(record),
+                                                                 down ? 1 : 0,
+                                                                 std::span(source, plane_bytes));
                     };
-                    upload(owner);
+                    const auto checksum = upload(owner);
+                    if (primary_mirrors_) {
+                        part_checksums[2 * record + (down ? 1 : 0)] = checksum;
+                        if (address[record] != nullptr) {
+                            CUDA_CHECK(cudaMemcpyAsync(address[record] + (down ? down_offset : 0),
+                                                       source, plane_bytes, cudaMemcpyHostToDevice,
+                                                       stream));
+                            copied_to_device = true;
+                        }
+                    }
                     const auto peer = 1 - owner;
                     if (!plan_.mirrors[peer].empty() && plan_.mirrors[peer][record]) {
-                        upload(peer);
+                        static_cast<void>(upload(peer));
                     }
 #endif
                     break;
@@ -1135,7 +1206,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         return buffer;
     };
     local_experts_ = upload_mask(ownership.local);
-    if (plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0) {
+    if (primary_mirrors_ || plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0) {
         eligibility_ = DeviceBuffer(sizeof(ownership.eligibility));
         eligibility_.copy_from_host(ownership.eligibility.data(), sizeof(ownership.eligibility));
     }
@@ -1152,6 +1223,12 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                               DType::I64, {kExperts}),
             .codecs  = expert_codecs(layer),
         };
+    }
+    if (primary_mirrors_) {
+        checksums_          = std::move(part_checksums);
+        eligibility_shadow_ = ownership.eligibility;
+        table_shadow_.assign(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(kRecords));
+        local_shadow_.assign(ownership.local.begin(), ownership.local.end());
     }
     if (!adaptive) { return; }
 
@@ -1281,8 +1358,47 @@ void ExpertPlacement::commit_moves(std::span<const eo::ExpertCommit> moves, cuda
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+void ExpertPlacement::set_primary_mirrors(std::span<const PrimaryMirrorEdit> edits,
+                                          cudaStream_t stream) {
+    if (!primary_mirrors_ || edits.empty()) {
+        throw std::logic_error("expert placement: primary mirror update without flex slots");
+    }
+    auto table       = table_shadow_;
+    auto eligibility = eligibility_shadow_;
+    for (const auto& edit : edits) {
+        const auto r      = edit.record;
+        const auto bank   = helper_bank(plan_.tiers.at(r));
+        const auto word   = eligibility_word(r, ops::kIqPairPrimaryCopyPlane);
+        const auto bit    = 1U << (r % 32);
+        const auto before = reinterpret_cast<std::uintptr_t>(edit.before);
+        const auto after  = reinterpret_cast<std::uintptr_t>(edit.after);
+        if (!bank || (eligibility[eligibility_word(r, *bank)] & bit) == 0 ||
+            (local_shadow_[(r / kExperts) * kMaskStrideWords + (r % kExperts) / 32] & bit) != 0 ||
+            (edit.before == nullptr) == (edit.after == nullptr) ||
+            after % ops::kIqRecordAlignment != 0 || primary_mirrors_->address(r) != edit.before ||
+            table[r] != static_cast<std::int64_t>(before) ||
+            ((eligibility[word] & bit) != 0) != (edit.before != nullptr)) {
+            throw eo::ExpertMoveError("expert placement: primary mirror pre-state at record " +
+                                      std::to_string(r));
+        }
+        table[r] = static_cast<std::int64_t>(after);
+        eligibility[word] ^= bit;
+    }
+    // Graphs keep both addresses. Only the flex entries and the primary-copy bits change;
+    // complete both writes before any forward or reuse of a retired address.
+    CUDA_CHECK(cudaMemcpyAsync(addresses_.p, table.data(), table.size() * sizeof(std::int64_t),
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(eligibility_.p, eligibility.data(), sizeof(eligibility),
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    table_shadow_.swap(table);
+    eligibility_shadow_ = eligibility;
+}
+
 void ExpertPlacement::verify_tables(cudaStream_t stream) const {
-    if (!directory_) { throw std::logic_error("expert placement: a static placement"); }
+    if (!directory_ && !primary_mirrors_) {
+        throw std::logic_error("expert placement: no changing placement to verify");
+    }
     std::vector<std::int64_t> table(kRecords);
     std::vector<std::uint32_t> local(local_shadow_.size());
     CUDA_CHECK(cudaMemcpyAsync(table.data(), addresses_.p, table.size() * sizeof(std::int64_t),
@@ -1290,6 +1406,44 @@ void ExpertPlacement::verify_tables(cudaStream_t stream) const {
     CUDA_CHECK(cudaMemcpyAsync(local.data(), local_experts_.p, local.size() * sizeof(std::uint32_t),
                                cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (primary_mirrors_) {
+        ExpertOwnership::Eligibility eligibility;
+        CUDA_CHECK(cudaMemcpyAsync(eligibility.data(), eligibility_.p, sizeof(eligibility),
+                                   cudaMemcpyDeviceToHost, stream));
+        const auto owners = expert_ownership(plan_, helper_count_);
+        std::array<ExpertOwnership::Masks, kMaxExpertHelpers> excluded{};
+        for (std::size_t bank = 0; bank < helper_count_ && helper_count_ == kMaxExpertHelpers;
+             ++bank) {
+            CUDA_CHECK(cudaMemcpyAsync(excluded[bank].data(), helper_excluded_[bank].p,
+                                       sizeof(excluded[bank]), cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (table != table_shadow_ || local != local_shadow_ ||
+            eligibility != eligibility_shadow_) {
+            throw eo::ExpertMoveError("expert placement: primary tables differ from flex shadows");
+        }
+        for (std::size_t bank = 0; bank < helper_count_ && helper_count_ == kMaxExpertHelpers;
+             ++bank) {
+            if (excluded[bank] != owners.banks[bank].excluded) {
+                throw eo::ExpertMoveError("expert placement: helper exclusion mask mismatch");
+            }
+        }
+        auto expected = owners.eligibility;
+        for (std::size_t r = 0; r < kRecords; ++r) {
+            const auto address = primary_mirrors_->address(r);
+            if (address != nullptr) {
+                expected[eligibility_word(r, ops::kIqPairPrimaryCopyPlane)] |= 1U << (r % 32);
+            }
+            if (helper_bank(plan_.tiers[r]) &&
+                table[r] != static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(address))) {
+                throw eo::ExpertMoveError("expert placement: primary mirror directory mismatch");
+            }
+        }
+        if (eligibility != expected) {
+            throw eo::ExpertMoveError("expert placement: live eligibility differs from ownership");
+        }
+        return;
+    }
     std::vector<std::uint32_t> want(local.size(), 0);
     for (std::int32_t code = 0; code < directory_->records(); ++code) {
         const eo::ExpertSlotId id = directory_->slot_of(code);
@@ -1338,6 +1492,11 @@ Tensor ExpertPlacement::local_experts(std::int32_t layer) const {
 Tensor ExpertPlacement::helper_excluded(std::size_t bank, std::int32_t layer) const {
     if (helper_count_ != 2) { throw std::logic_error("expert placement: no helper pair"); }
     return layer_mask(helper_excluded_.at(bank), layer);
+}
+
+bool ExpertPlacement::has_active_mirrors() const noexcept {
+    return plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0 ||
+           (primary_mirrors_ && primary_mirrors_->published() != 0);
 }
 
 Tensor ExpertPlacement::mirror_eligibility(std::int32_t layer) const {

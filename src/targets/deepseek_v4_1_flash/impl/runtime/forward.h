@@ -194,11 +194,13 @@ public:
     // Device bytes of the workspace, and of the workspace a Forward of these bounds allocates.
     [[nodiscard]] std::size_t workspace_bytes() const noexcept { return arena_.capacity(); }
 
-    // The second form sizes the attention Ops' workspace for `state`'s capacity.
+    enum class ExpertWorkspace : std::uint8_t { Fixed, PrimaryMirrors, Pair };
+    // The second form includes the attention workspace for `state`'s capacity and the
+    // mirror partition and/or pair prefill maps when the placement needs them.
     [[nodiscard]] static std::size_t workspace_bytes(State& state, std::int32_t max_tokens,
                                                      std::int32_t head_columns,
                                                      FeatureCapture capture,
-                                                     bool helper_pair = false);
+                                                     ExpertWorkspace expert);
 
     // The first forward column whose features a capturing layers() call of `tokens` keeps.
     [[nodiscard]] static constexpr std::int32_t feature_first(std::int32_t tokens) noexcept {

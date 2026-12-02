@@ -9,6 +9,7 @@
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "targets/deepseek_v4_1_flash/impl/runtime/decode_round_timing.h"
+#    include "targets/deepseek_v4_1_flash/impl/runtime/primary_flex_copy.h"
 
 #    include "core/hip_device.h"
 #    include "runtime/expert_offload/expert_helper_placement.h"
@@ -88,6 +89,15 @@ ProgramOptions validated(const ProgramOptions& options) {
     if (options.pair_placement != ExpertPairPlacementMode::RankedBand &&
         options.expert_helper_pcis.size() != kMaxExpertHelpers) {
         throw std::invalid_argument("DeepSeek program: interleaved placement requires two helpers");
+    }
+    if (options.expert_flex_mirrors &&
+        (options.expert_helper_pcis.empty() ||
+         options.expert_residency == runtime::expert_offload::ExpertResidencyMode::Adaptive)) {
+        throw std::invalid_argument("DeepSeek program: primary flex mirrors need static helpers");
+    }
+    if (options.expert_flex_mirrors &&
+        options.kv_capacity_tokens < std::int64_t{kFlexExtentPages} * ops::kCompressedPageTokens) {
+        throw std::invalid_argument("--expert-flex-mirrors requires at least 65536 KV tokens");
     }
     if (!options.expert_helper_pcis.empty()) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -202,8 +212,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     feeder_ = std::make_unique<EngramFeeder>(options_.engram_tier, model.engram_binding(),
                                              model.engram_hash(), options_.engram_ram_bytes,
                                              options_.prefill_chunk);
-    state_  = std::make_unique<State>(options_.lanes, pages_for(options_.kv_capacity_tokens),
-                                      pages_for(options_.max_context));
+    state_ = std::make_unique<State>(options_.lanes, pages_for(options_.kv_capacity_tokens),
+                                     pages_for(options_.max_context), options_.expert_flex_mirrors);
     if (options_.dspark && !model.view().dspark) {
         throw std::invalid_argument(
             "DeepSeek program: DSpark needs the artifact's dspark/ companion");
@@ -234,7 +244,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
 
     namespace eo        = runtime::expert_offload;
     const bool adaptive = options_.expert_residency == eo::ExpertResidencyMode::Adaptive;
-    if (adaptive) {
+    const bool flex     = options_.expert_flex_mirrors;
+    if (adaptive || flex) {
         route_counts_ =
             DeviceBuffer(static_cast<std::size_t>(kLayers) * kExperts * sizeof(std::int64_t));
         CUDA_CHECK(cudaMemset(route_counts_.p, 0, route_counts_.bytes));
@@ -269,6 +280,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                        .residency = options_.expert_residency},
             device_.stream);
         helpers = helpers_.get();
+        if (flex) {
+            constexpr auto largest =
+                ops::iq_expert_record_bytes({ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xs});
+            constexpr std::size_t alignment = 4096;
+            helpers_->prepare_iq_readback((largest + alignment - 1) / alignment * alignment);
+        }
     }
 #endif
 
@@ -276,25 +293,28 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    using Workspace = Forward::ExpertWorkspace;
+    const auto workspace =
+        pair_model ? Workspace::Pair : (flex ? Workspace::PrimaryMirrors : Workspace::Fixed);
     const std::uint64_t other =
         Forward::workspace_bytes(*state_, options_.prefill_chunk, head_columns, capture,
-                                 pair_model.has_value()) +
+                                 workspace) +
         dspark_bytes + options_.device_reserve_bytes +
-        (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) +
-                          sizeof(ExpertOwnership::Eligibility)
-                    : 0);
+        (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) : 0) +
+        (pair_model || flex ? sizeof(ExpertOwnership::Eligibility) : 0);
     const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
     // Without DSpark the placement must not read the companion's records.
     ExpertRecordFiles records = model.expert_records();
     if (!options_.dspark) { records.dspark.reset(); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (pair_model) {
-        experts_ = std::make_unique<ExpertPlacement>(
-            records,
-            ExpertHelperStartup{.primary_budget_bytes = budget,
-                                .pair_model           = *pair_model,
-                                .mode                 = options_.pair_placement},
-            device, eo::ExpertResidencyMode::Static, helpers, kExpertRouteCounts);
+        experts_ =
+            std::make_unique<ExpertPlacement>(records,
+                                              ExpertHelperStartup{.primary_budget_bytes = budget,
+                                                                  .pair_model = *pair_model,
+                                                                  .mode = options_.pair_placement},
+                                              device, eo::ExpertResidencyMode::Static, helpers,
+                                              kExpertRouteCounts, 0, flex ? state_.get() : nullptr);
     } else if (helpers != nullptr) {
         const auto& helper = helpers->hot();
         // With adaptive residency the RAM pool's registration takes helper VRAM, and a smaller
@@ -303,7 +323,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         std::size_t registration = 0;
         std::optional<ExpertPlacementPlan> plan;
         for (int iteration = 0; iteration < 32 && !plan; ++iteration) {
-            const std::uint64_t helper_budget = usable_bank_bytes(helper.bank_budget(registration));
+            const std::uint64_t helper_budget =
+                usable_bank_bytes(flex ? helper.bank_budget_after_upload_registration()
+                                       : helper.bank_budget(registration));
             ExpertPlacementPlan candidate =
                 plan_helper_expert_placement(kExpertRouteCounts, budget, helper_budget);
             // One registration per nonempty allocation (ExpertPlacement::ram_chunks).
@@ -328,9 +350,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             throw std::runtime_error("DeepSeek program: the expert placement gives the helper no "
                                      "records");
         }
-        experts_ =
-            std::make_unique<ExpertPlacement>(records, *plan, device, options_.expert_residency,
-                                              helpers_.get(), kExpertRouteCounts, registration);
+        experts_ = std::make_unique<ExpertPlacement>(
+            records, *plan, device, options_.expert_residency, helpers_.get(), kExpertRouteCounts,
+            registration, flex ? state_.get() : nullptr);
+    }
+    if (experts_ && experts_->primary_mirrors()) {
+        flex_copy_ = std::make_unique<PrimaryFlexCopy>(*experts_, *helpers_, device_);
     }
 #endif
     if (!experts_) {
@@ -338,8 +363,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             records, plan_expert_placement(kExpertRouteCounts, budget), device,
             options_.expert_residency);
     }
-    const Tensor route_counts =
-        adaptive ? Tensor(route_counts_.p, DType::I64, {kExperts, kLayers}) : Tensor();
+    const Tensor route_counts = adaptive || has_primary_flex()
+                                    ? Tensor(route_counts_.p, DType::I64, {kExperts, kLayers})
+                                    : Tensor();
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
                                          head_columns, capture, helpers, route_counts);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -395,22 +421,16 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         // position 0 stands in for the batch's inputs, and the commit and sampling read only
         // their device lists and configurations.
         for (std::int32_t b = 1; b <= options_.lanes; ++b) {
-            Graph& graph = decode_graphs_[static_cast<std::size_t>(b - 1)];
-            graph.definition.capture(device_.stream, [this, b] {
+            prepare(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b] {
                 forward_->layers(b, 0, 0, WindowWrite::Append, device_.stream);
                 forward_->commit(b, forward_->buffers().iota_columns, b, device_.stream);
                 project_features(b, forward_->buffers().positions.slice(0, 0, b));
                 forward_->head(0, b, device_.stream);
                 forward_->sample(0, b, ops::kSamplePurposeDecode, device_.stream);
             });
-            graph.executable.instantiate(graph.definition);
-            graph.executable.upload(device_.stream);
             // The grammar graph forks the mask exchange; capture needs only its fixed addresses.
-            Graph& grammar = grammar_graphs_[static_cast<std::size_t>(b - 1)];
-            grammar.definition.capture(device_.stream,
-                                       [this, b] { enqueue_grammar_decode(b, device_.stream); });
-            grammar.executable.instantiate(grammar.definition);
-            grammar.executable.upload(device_.stream);
+            prepare(grammar_graphs_[static_cast<std::size_t>(b - 1)],
+                    [this, b] { enqueue_grammar_decode(b, device_.stream); });
         }
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     }
@@ -440,7 +460,18 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
     const auto it =
         std::find_if(lanes_.begin(), lanes_.end(), [](const LaneControl& l) { return !l.open; });
     const auto lane = static_cast<Lane>(it - lanes_.begin());
-    if (!state_->reserve(lane, reserve_tokens, device_.stream)) { return std::nullopt; }
+    require_no_pending_verify();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_) { experts_->primary_mirrors()->pause_for_prefill(*flex_copy_); }
+#endif
+    const auto reclaim = [this](std::size_t extent) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (flex_copy_) { experts_->primary_mirrors()->reclaim_through(extent, *flex_copy_); }
+#else
+        static_cast<void>(extent);
+#endif
+    };
+    if (!state_->reserve(lane, reserve_tokens, device_.stream, reclaim)) { return std::nullopt; }
     CUDA_CHECK(cudaMemsetAsync(
         static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::ptrdiff_t>(lane) * kVocab, 0,
         static_cast<std::size_t>(kVocab) * sizeof(std::int32_t), device_.stream));
@@ -458,6 +489,9 @@ void Program::close_lane(Lane lane) {
     static_cast<void>(open_control(lane));
     state_->release(lane, device_.stream);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_) { experts_->primary_mirrors()->lend_free(state_->extent_free_pages()); }
+#endif
     lanes_[static_cast<std::size_t>(lane)] = LaneControl{};
 }
 
@@ -577,11 +611,17 @@ void Program::read_sampled(std::span<const Lane> rows, bool logprobs, std::span<
     }
 }
 
+Program::GraphVersion& Program::graph_version(Graph& graph) const noexcept {
+    return graph[static_cast<std::size_t>(experts_->has_active_mirrors())];
+}
+
 void Program::prepare(Graph& graph, const std::function<void()>& enqueue) {
-    if (options_.execution == DecodeExecution::Eager || graph.executable.ready()) { return; }
-    graph.definition.capture(device_.stream, enqueue);
-    graph.executable.instantiate(graph.definition);
-    graph.executable.upload(device_.stream);
+    if (options_.execution == DecodeExecution::Eager) { return; }
+    auto& version = graph_version(graph);
+    if (version.executable.ready()) { return; }
+    version.definition.capture(device_.stream, enqueue);
+    version.executable.instantiate(version.definition);
+    version.executable.upload(device_.stream);
 }
 
 bool Program::bind_masks(const RoundMasks* masks, std::size_t rows) {
@@ -629,7 +669,7 @@ void Program::run(Graph& graph, const std::function<void()>& enqueue) {
         return;
     }
     prepare(graph, enqueue);
-    graph.executable.launch(device_.stream);
+    graph_version(graph).executable.launch(device_.stream);
 }
 
 void Program::advance(LaneControl& control, std::span<const std::int32_t> tokens) {
@@ -673,6 +713,7 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
                         const std::function<void()>& forward) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
+        if (flex_copy_) { experts_->primary_mirrors()->check_failure(); }
         helpers_->check_failure();
         try {
             namespace eo = runtime::expert_offload;
@@ -724,6 +765,9 @@ void Program::run_prefill_round(const std::function<void()>& forward) {
 
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
                               bool last_logits, SampledToken* sample, const RoundMasks* masks) {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_) { experts_->primary_mirrors()->pause_for_prefill(*flex_copy_); }
+#endif
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
     const auto t          = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s        = device_.stream;
@@ -841,22 +885,23 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         upload_sampling(lanes, masked ? masks->masked : std::span<const std::uint8_t>{});
     cudaStream_t s = device_.stream;
     const MaskDrain drain(*mask_exchange_, s, masked);
-    // The grammar graph's mask exchange runs inside the helper's round: its sampling waits for
-    // the masks, and finish_round waits for that sampling.
-    run_round(b, 1, [&] {
+    // Capture the selected variant before starting the helper's round. The grammar graph's
+    // mask exchange runs inside that round: sampling waits for masks, and finish waits for
+    // sampling.
+    auto& graph = (masked ? grammar_graphs_ : decode_graphs_)[static_cast<std::size_t>(b - 1)];
+    const auto enqueue = [this, b, s, masked] {
         if (masked) {
-            run(grammar_graphs_[static_cast<std::size_t>(b - 1)],
-                [this, b, s] { enqueue_grammar_decode(b, s); });
+            enqueue_grammar_decode(b, s);
             return;
         }
-        run(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b, s] {
-            forward_->layers(b, 0, 0, WindowWrite::Append, s);
-            forward_->commit(b, forward_->buffers().iota_columns, b, s);
-            project_features(b, forward_->buffers().positions.slice(0, 0, b));
-            forward_->head(0, b, s);
-            forward_->sample(0, b, ops::kSamplePurposeDecode, s);
-        });
-    });
+        forward_->layers(b, 0, 0, WindowWrite::Append, s);
+        forward_->commit(b, forward_->buffers().iota_columns, b, s);
+        project_features(b, forward_->buffers().positions.slice(0, 0, b));
+        forward_->head(0, b, s);
+        forward_->sample(0, b, ops::kSamplePurposeDecode, s);
+    };
+    prepare(graph, enqueue);
+    run_round(b, 1, [&] { run(graph, enqueue); });
     last_head_columns_ = b;
     if (report) { forward_->logprobs(b, s); }
     read_sampled(lanes, report, next);
@@ -1339,6 +1384,9 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
 
 Program::~Program() {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_ && !flex_copy_->settle_for_teardown()) {
+        [[maybe_unused]] auto* const retained = state_.release();
+    }
     if (round_timing_) {
         try {
             round_timing_->write_report(std::cerr);
@@ -1370,6 +1418,7 @@ runtime::expert_offload::ExpertMovement* Program::expert_movement() noexcept {
 
 bool Program::service_expert_movement(bool counted_round) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (counted_round && flex_copy_) { ++flex_rounds_; }
     if (!movement_) { return false; }
     // Observational timing does not gate movement: DeepSeek never exchanges directly between GPUs.
     if (counted_round) { movement_->note_round(); }
@@ -1403,7 +1452,48 @@ bool Program::service_expert_movement(bool counted_round) {
 
 bool Program::poll_idle_expert_movement() {
     require_no_pending_verify();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_) { return service_primary_flex(FlexRefillPhase::Idle); }
+#endif
     return service_expert_movement(false);
+}
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+bool Program::service_primary_flex(FlexRefillPhase phase) {
+    if (movement_held_) { return false; }
+    constexpr std::uint64_t kSnapshotRounds = 64;
+    // This candidate limits active traffic to a single 1 MiB DMA slice per eight
+    // settled rounds, across both directions. Idle service still issues one slice per poll.
+    constexpr std::uint64_t kSliceRounds = 8;
+    const bool idle                      = phase == FlexRefillPhase::Idle;
+    const auto since_snapshot            = flex_rounds_ - flex_snapshot_round_;
+    if (since_snapshot >= kSnapshotRounds || (idle && since_snapshot != 0)) {
+        flex_copy_->observe(route_counts_);
+        flex_snapshot_round_ = flex_rounds_;
+    }
+    const auto submitted = flex_copy_->submitted_slices();
+    const bool pending   = experts_->primary_mirrors()->service(
+        *flex_copy_, phase, idle || flex_rounds_ >= flex_next_issue_round_);
+    if (flex_copy_->submitted_slices() != submitted) {
+        flex_next_issue_round_ = flex_rounds_ + kSliceRounds;
+    }
+    return pending;
+}
+#endif
+
+void Program::poll_decode_expert_refill() {
+    require_no_pending_verify();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_) { static_cast<void>(service_primary_flex(FlexRefillPhase::Decode)); }
+#endif
+}
+
+std::size_t Program::verify_primary_flex() const {
+    require_no_pending_verify();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (flex_copy_) { return flex_copy_->verify(); }
+#endif
+    throw std::logic_error("DeepSeek program: primary flex verification needs a mirror inventory");
 }
 
 void Program::settle_expert_movement() {

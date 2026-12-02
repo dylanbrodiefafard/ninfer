@@ -70,6 +70,7 @@ struct ServeOptions {
     std::vector<std::string> expert_helper_pcis;
     std::optional<ExpertHelperRoles> expert_helper_roles;
     ExpertResidencyOptions expert_residency;
+    bool expert_flex_mirrors = false;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     bool enable_thinking =

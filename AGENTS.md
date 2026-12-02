@@ -152,9 +152,13 @@ startup-pinned host tail; the startup placement balances the two GPUs' modelled 
 Residency is static by default; `--expert-residency adaptive` (in the HIP-enabled build, with or
 without a helper) exchanges same-class records between pinned RAM and either GPU's fixed slots
 at settled boundaries, following volume-decayed counts of distinct routed records per
-decode/verification forward. It does not exchange records directly between GPUs
-or maintain mirrors. With the helper, earlier traffic can change whether a record contributes to
-the helper's BF16 partial, so greedy output need not repeat. Decode and verification exchange each
+decode/verification forward. Adaptive residency neither exchanges records directly between GPUs
+nor maintains mirrors. With static helper residency, the experimental opt-in
+`--expert-flex-mirrors` lends wholly unreserved KV extents to primary copies of helper records.
+KV admission retires those copies before reusing the pages. One unpublished record refills at a
+time at settled boundaries; prefill uses only durable records. Default residency and pair
+admission are unchanged. With a helper, earlier traffic can change which records contribute to
+its BF16 partial, so greedy output need not repeat. Decode and verification exchange each
 layer's helper routes through the decode mailbox; prefill sends every sub-chunk through the DMA
 ring. The primary retains everything else and all request state, and the helper returns its FP32
 partial rounded to BF16, which the primary adds in FP32 to its unrounded sum of the local routed
