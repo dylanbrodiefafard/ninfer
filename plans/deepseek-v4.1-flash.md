@@ -732,20 +732,19 @@ Estimated full-forward prefill (model, unmeasured):
   It computes the rolling XOR products in u64 with the layer multipliers, then
   `row = (r mod prime) + offset` for 24 columns per module. The integer oracle is `engram.py`, and
   the result must be exactly equal.
-- **Gathering.** A row feeder over the core row store (§5.4), structured like Flash-Next's
-  `PleRowFeeder`:
-  - Prefill prefetches the next sub-chunk's rows while the current one computes, about 196,608 row
-    reads per 4,096 tokens before the cache.
-  - Decode gathers 48 rows per column after sampling, overlapped with layer 0.
-  - Verify gathers the draft columns' rows between the draft graph and the verify graph, as
-    Flash-Next's draft-column gather does (`plans/flash-next-ngram-gather.md`).
-  - Rows land in a pinned staging buffer that the graph's Engram projection reads as int8 codes and
-    FP16 block scales (§4.1 step 1).
-- **Exposed latency.** Layer 1 needs module 0's 24 rows about one layer (about 150 µs at C1) after
-  the gather starts; one SSD page read is 80–100 µs. The exposed cost is at most 0.1–0.2 ms per
-  round without RAM hits, and under speculation the draft-column gather is about 1% of a cycle.
-  Layer 14's rows have 13 layers of slack. The RAM tier and module-0 ranking reduce the C1 cost;
-  that is why the default is small.
+- **Gathering.** A row feeder over the core row store (§5.4) gathers both modules together for
+  each prefill sub-chunk, about 196,608 row lookups per 4,096 tokens before cache hits. Decode and
+  verify hash the known columns on the host, then fork a transfer branch at the start of the
+  forward. The branch gathers module 0 first and module 1 second, uploading each from pinned
+  staging before signaling its own readiness. The forward waits at layers 1 and 14, respectively.
+  The Engram activation Op reads the device IQ4_NL rows as int8 codes and FP16 block scales
+  (§4.1 step 1).
+- **Exposed latency.** Layer 0, including its helper publish, has no dependency on either gather.
+  Layer 1 has one layer of slack; layer 14 has thirteen layers of intervening work.
+  Decode and verify gather inside the helper round: SSD latency beyond the slack delays the next
+  publish and can hit the helper's 5 s mailbox import deadline. A gather or mailbox failure is
+  fatal to Engine execution; the forward cannot roll back device state. The RAM tier and module-0
+  ranking reduce reads on the critical path.
 - **RAM budget** (shared host, 124 GiB, about 30 GB used by other services): the 4 GiB tier
   (D5) plus, in the interim layout, about 16.5 GB of pinned expert tail, and in the bring-up
   layout 41.3 GB (§4.5).
@@ -2693,7 +2692,79 @@ was run. All eight P5 runs passed the route envelope and sampling checks, verifi
 routed records, and had bit-identical held-residency graph/eager logits within each build at
 B1, B4 and 2 × 4 verify. The five affected Op suites passed on the 5090, including FP64/codec
 checks; memcheck, racecheck and synccheck were clean on the four affected suites. GPU jobs
-took about 16 minutes excluding queue waits. Neither change is enabled.
+took about 16 minutes excluding queue waits. The combined batch was not enabled; the split
+follow-up below controls expert placement.
+
+**S12d split attribution — Engram overlap only.** F is the three launch fusions; E is the
+Engram feeder, including the captured column-count check and the grammar callback ordering.
+F, E and F+E were built separately from the same execution base. These P5 ABBA comparisons used
+the same code and prose panels, 1,100-token prompts, eight parity steps and 128 p-less 1.5 speed
+rounds per width. All timing held the 5090, R9700 and build locks. The static comparisons started
+with identical placement: **24,932,505,600 bytes on the 5090, 32,495,063,040 on the R9700 and
+8,609,126,400 in pinned host RAM**. No records moved in static mode. These were also the startup
+byte totals in the adaptive comparisons.
+
+Static P5, mean aggregate decode tok/s (base → candidate):
+
+| Candidate / panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| F / code | 110.02 → 109.23 | 281.46 → 284.34 | 394.86 → 378.49 | 462.35 → 454.43 |
+| F / prose | 49.33 → 50.74 | 91.07 → 93.56 | 115.77 → 122.17 | 142.94 → 145.19 |
+| E / code | 110.03 → 110.49 | 281.54 → 284.27 | 394.98 → 400.62 | 462.29 → 467.91 |
+| E / prose | 49.04 → 49.50 | 90.01 → 91.49 | 114.30 → 115.90 | 141.35 → 143.95 |
+
+Code passed P5. In every static prose run, including the baseline, width-2 verify versus solo
+matched 13 of 14 top-1 token IDs (92.86%, below the 95% floor); the route-envelope results matched
+exactly between E and base. Held graph/eager and sampling checks passed in every static run.
+All adaptive E and base runs passed P5 and verified all 7,680 routed records. The movement totals
+matched within each panel (122 code and 545 prose commits per run).
+
+**Why F regressed at code B8.** The Nsight Systems graph-node capture did not reproduce the
+regression. The shared gate/up plus SwiGLU was **0.635 → 0.683 ms/round**, while the SWA append
+plus query normalization was **0.270 → 0.171 ms/round** on that trace. S12b's per-round telemetry
+without the profiler reproduced the end-to-end regression in ABBA:
+replay took **19.84 → 20.65 ms/round**, with different sampled input-token histories between the
+builds and identical histories between repeats of each build. The 5090 local branch's time in
+layers that read at least one RAM-mapped expert rose **7.05 → 8.17 ms/round**, while its time in
+resident-only layers fell **5.07 → 4.83 ms/round**. The sampled rounds touched **13.5 → 16.0**
+distinct mapped records per round; helper routes rose **493 → 509** and exposed 5090 mailbox
+wait rose only **1.39 → 1.45 ms/round**. Host preparation changed **0.33 → 0.38 ms/round**.
+The extra time is concentrated in the local routed IQ workload on mapped-tail layers, not an
+observed slowdown of an individual fused kernel. Static placement fixes ownership, not which
+experts the autoregressive workload selects. F was dropped; no additional static F+E run was
+needed.
+
+**Adaptive P5 confirmation, E only.** Each entry gives the range of the two ABBA repeats for
+aggregate decode tok/s, base → E, then the change of the means:
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 109.83–110.12 → 110.49–110.52 (+0.48%) | 287.00–287.02 → 289.60–290.01 (+0.97%) | 407.84–408.13 → 414.04–414.71 (+1.57%) | 499.20–499.60 → 506.27–506.40 (+1.39%) |
+| Prose | 65.01–65.10 → 65.76–65.98 (+1.26%) | 144.53–144.92 → 146.61–147.44 (+1.59%) | 174.93–175.12 → 176.91–179.36 (+1.78%) | 242.12–242.95 → 248.36–249.21 (+2.58%) |
+
+**Served confirmation, E only.** Same GPU pair, adaptive residency, p-less 1.5,
+`--spec none`, twelve configured lanes and seed 7711. For each concurrency and build a fresh
+server ran the S7c code panel then the prose panel, with one 512-token warmup and two 300-token
+measured waves per panel. These are repeated-wave results with adaptive residency still learning,
+not a settled-placement or cold-start comparison. Decode is the token-weighted server rate
+scaled to the wave width; client tok/s includes prefill. Values are means of the two measured
+waves, base → E. Every wave returned HTTP 200 and reached its token cap.
+
+| Panel / concurrency | Decode tok/s | Client tok/s |
+|---|---:|---:|
+| Code C1 | 110.05 → 109.95 | 99.10 → 99.00 |
+| Code C4 | 297.00 → 298.60 | 228.45 → 229.45 |
+| Code C8 | 452.40 → 462.80 | 310.90 → 315.50 |
+| Code C12 | 553.80 → 564.60 | 354.45 → 359.10 |
+| Prose C1 | 84.60 → 85.40 | 83.40 → 84.15 |
+| Prose C4 | 176.20 → 180.80 | 170.05 → 174.30 |
+| Prose C8 | 266.40 → 272.40 | 251.45 → 256.75 |
+| Prose C12 | 324.60 → 336.60 | 300.60 → 309.75 |
+
+E is enabled. It was neutral in served code C1 and improved served decode by 0.5–3.7% in the
+other cells. An additional helper-on JSON-schema request exercised the grammar graph and
+returned the required object. The split follow-up used about 57 minutes of GPU time excluding
+queue waits.
 
 ## 9. Risks, open questions and user decisions
 
