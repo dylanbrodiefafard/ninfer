@@ -104,8 +104,6 @@ using ::ninfer::runtime::expert_offload::RoundTimingLedger;
 using ::ninfer::runtime::expert_offload::TailDemand;
 using ::ninfer::runtime::expert_offload::helper_round_sides;
 using ::ninfer::runtime::expert_offload::invalid_helper_round;
-using ::ninfer::runtime::expert_offload::link_5090_bytes;
-using ::ninfer::runtime::expert_offload::link_r9700_bytes;
 using ::ninfer::runtime::expert_offload::primary_round_sides;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 using ::ninfer::runtime::expert_offload::ExpertHelper;

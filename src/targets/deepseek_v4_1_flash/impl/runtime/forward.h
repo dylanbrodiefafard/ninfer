@@ -188,6 +188,8 @@ public:
 
     [[nodiscard]] ForwardBuffers& buffers() noexcept { return buffers_; }
 
+    [[nodiscard]] const ForwardBuffers& buffers() const noexcept { return buffers_; }
+
     [[nodiscard]] std::int32_t max_tokens() const noexcept { return max_tokens_; }
 
     [[nodiscard]] std::int32_t head_columns() const noexcept { return head_columns_; }
@@ -227,6 +229,14 @@ public:
      */
     void layers(std::int32_t tokens, std::int32_t lane, std::int32_t start, WindowWrite window,
                 cudaStream_t stream);
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // Installs optional caller-owned device stamps before any decode/verify capture. The
+    // allocation must outlive this Forward and its graphs; prefill uses a different mailbox.
+    void set_round_stamps(ExpertCudaRoundTimes* stamps) noexcept {
+        helper_view_.rounds[0].mailbox.cuda_times = stamps;
+    }
+#endif
 
     /**
      * Enqueues the compressor commit of a layers() call of `tokens` columns: for each of the first

@@ -6,7 +6,6 @@
 // other. Pure host code; the Program feeds it at settled round boundaries.
 
 #include "core/expert_mailbox_protocol.h"
-#include "runtime/expert_offload/expert_model.h"
 
 #include <array>
 #include <cstdint>
@@ -30,7 +29,7 @@ struct RoundShape {
 
 // Per-layer durations of a helper round, microseconds, indexed [ring][layer]; ring 1 is used
 // only by split rounds.
-using LayerTimes = std::array<std::array<double, kMoeOffloadLayers>, 2>;
+using LayerTimes = std::array<std::array<double, kExpertMailboxMaxLayers>, 2>;
 
 // One helper packet, from its request header and route plane in the mailbox: its packet columns
 // T, its compact tokens N (the tokens with a helper route) and its active helper routes.
@@ -38,25 +37,14 @@ struct PacketCounts {
     std::uint32_t columns = 0, tokens = 0, routes = 0;
 };
 
-using LayerPackets = std::array<std::array<PacketCounts, kMoeOffloadLayers>, 2>;
+using LayerPackets = std::array<std::array<PacketCounts, kExpertMailboxMaxLayers>, 2>;
 
-// The round's lookups and demand misses in the 5090 cache's admission domain (decode admit
-// counters), per codec (ops::MoeExpertCodec order: NVFP4, F3). With a helper the domain is the F3
-// records of the tail; without one every routed record. Every miss moves one whole record over
-// the 5090's link, by an admitted fill or a mapped read inside the expert kernel; the counters
-// are kept per round, not per layer.
+// Round lookups and misses in the primary cache's admission domain, or distinct mapped records
+// for an uncached tail. record_bytes is their logical demand payload, excluding refills not
+// caused by a miss. The caller counts it using its own record layout and placement.
 struct TailDemand {
-    std::array<std::uint64_t, 2> lookups{}, misses{};
+    std::uint64_t lookups = 0, misses = 0, record_bytes = 0;
 };
-
-// Logical payload bytes of one round on each card's PCIe link (headers, sequence polls, mirror
-// refills and the speculative staging of the next layer's records excluded). 5090: every packet's
-// request rows, N x (5120 activation + 80 route) bytes, and response rows, N x 5120, plus each
-// demand miss's record (mirror refills excluded). R9700: the request rows it reads (all T rows on
-// the DMA route, T >= 48, else N) and the N response rows it writes.
-[[nodiscard]] double link_5090_bytes(const LayerPackets& packets, std::size_t rings,
-                                     const TailDemand& tail) noexcept;
-[[nodiscard]] double link_r9700_bytes(const LayerPackets& packets, std::size_t rings) noexcept;
 
 // The final stamps of a helper round on each card's clock: its last packet's acquire end on the
 // 5090 and its round-end stamp on the R9700. Every stamp a later round writes is strictly later,
@@ -68,7 +56,8 @@ struct RoundEnds {
 // One settled round. Without a helper only replay_us, tail and link_5090 (records only) are set.
 struct RoundSides {
     RoundShape shape;
-    bool helper = false;
+    std::uint32_t layers = 0; // Timed mailbox layers; zero without a helper.
+    bool helper          = false;
     // False when a helper round's stamps were not ordered as stream order guarantees for a
     // completed round or did not follow the previous round's (a stamp it did not write), or its
     // shape or request headers were inconsistent; its durations are then zero and the ledger
@@ -89,7 +78,10 @@ struct RoundSides {
     double hip_lead_us = 0.0;
     double hip_wait_us = 0.0;
     double hip_busy_us = 0.0;
-    LayerTimes cuda_wait{}, hip_wait{}, hip_busy{};
+    // cuda_local spans publication to acquire entry: the primary's local branch (routed and,
+    // where scheduled here, shared expert work), not the dense work before publication. It is
+    // not subtracted from any HIP timestamp.
+    LayerTimes cuda_local{}, cuda_wait{}, hip_wait{}, hip_busy{};
     LayerPackets packets{};
     TailDemand tail;
     double link_5090_bytes = 0.0, link_r9700_bytes = 0.0;
@@ -107,13 +99,14 @@ struct RoundSides {
 [[nodiscard]] RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda,
                                             const ExpertHipRoundTimes& hip,
                                             const LayerPackets& packets, const TailDemand& tail,
-                                            RoundShape shape, std::uint32_t first_tokens,
-                                            double hip_ticks_per_us, float replay_ms,
-                                            RoundEnds previous) noexcept;
+                                            ExpertMailboxGeometry geometry, RoundShape shape,
+                                            std::uint32_t first_tokens, double hip_ticks_per_us,
+                                            float replay_ms, RoundEnds previous) noexcept;
 
 // An invalid helper round: its counts and link bytes without durations, ends left at previous.
 [[nodiscard]] RoundSides invalid_helper_round(RoundShape shape, const LayerPackets& packets,
-                                              const TailDemand& tail, float replay_ms,
+                                              const TailDemand& tail,
+                                              ExpertMailboxGeometry geometry, float replay_ms,
                                               RoundEnds previous) noexcept;
 
 // A round without a helper: the 5090 stream span and its demand misses.
@@ -126,10 +119,11 @@ class RoundTimingLedger {
 public:
     struct Totals {
         std::uint64_t rounds = 0, invalid_rounds = 0;
-        bool helper      = false;
+        std::uint32_t layers = 0;
+        bool helper          = false;
         double replay_us = 0.0, cuda_wait_us = 0.0, cuda_layer_us = 0.0;
         double hip_span_us = 0.0, hip_lead_us = 0.0, hip_wait_us = 0.0, hip_busy_us = 0.0;
-        LayerTimes cuda_wait{}, hip_wait{}, hip_busy{};
+        LayerTimes cuda_local{}, cuda_wait{}, hip_wait{}, hip_busy{};
         // Per [ring][layer]: summed compact tokens and helper routes.
         LayerTimes tokens{}, routes{};
         double tail_lookups = 0.0, tail_misses = 0.0;
@@ -140,9 +134,12 @@ public:
 
     [[nodiscard]] const std::map<RoundShape, Totals>& classes() const noexcept { return classes_; }
 
+    enum class Detail { Summary, ByLayer };
+
     // One `round-timing` line per shape class, per-round means (milliseconds, routes, tokens,
     // MB); helper classes add the per-side fields and the 5090 wait share of the replay span.
-    void write_report(std::ostream& out) const;
+    // ByLayer also writes `round-timing-layer` means (microseconds and route counts).
+    void write_report(std::ostream& out, Detail detail = Detail::Summary) const;
 
 private:
     std::map<RoundShape, Totals> classes_;

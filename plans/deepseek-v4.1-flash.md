@@ -802,14 +802,27 @@ independent of context (about 60 MB for selection at any context, §5.1).
 - **Adaptive residency (S11a).** `--expert-residency adaptive` starts from the same solver and
   compiled prior as static. The shared `src/runtime/expert_offload` policy makes settled,
   same-class exchanges between pinned RAM and either GPU. It never exchanges directly between
-  GPUs; the startup solver time-balances them, and there is no per-round criticality timing.
-  Every executed decode/verification forward counts distinct routed records per layer, including
+  GPUs; the startup solver time-balances them, and timing does not gate placement. Every executed decode/verification forward counts distinct routed records per layer, including
   rejected or masked verification columns that ran. Prefill does not train the policy. Rates
   decay over a half-life of 1,048,576 routed-set lookups (move guard: one quarter); the cost model
   uses 6/16/273 µs per primary/helper/mapped lookup. Four pinned slack slots per class let a
   demotion publish before the promoted record reuses its slot. A helper registers the host pool;
   startup reserves that mapping's VRAM before assigning bank slots. No mirrors or flex slots are
   required. Idle polling settles queued exchanges if traffic stops.
+- **Round diagnostics (S12b).** In a helper-enabled process, set
+  `NINFER_DEEPSEEK_ROUND_TIMING` to the number of decode/verify forwards to skip before measuring
+  (`0` measures from the first round). The setting is ignored without a helper. On orderly
+  shutdown stderr reports `round-timing` and `round-timing-layer` means per shape, using the same
+  device-local mailbox stamps as Flash-Next. `5090-local-us` spans publication to acquire entry:
+  it includes the shared and local routed experts, not the dense work before publication.
+  `5090-wait-us` includes the ready-response poll but excludes its payload copy. The helper's
+  first wait includes launch skew. Later helper waits can include the primary's work between
+  layers. `round-timing-tail` counts distinct `(layer, expert)` mapped records before adaptive
+  moves, and measures return within 1, 4, 16 and 64 decode/verify forwards; the first 64 timed
+  forwards seed the history but do not enter the reuse denominator. `round-timing-tail-layer`
+  compares local branch and acquire means with and without a mapped record. None of the rows
+  require a profiler. With the variable unset there are no extra CUDA stamps, events, copies or
+  host route scans; there is no change to the helper's existing stamps.
 - **Mirrors.** Neither primary nor helper-to-helper mirrors are in S10. The primary's budget is
   assigned to unique records, DeepSeek has no KV lending or flex slots, and a mirrored route
   would move work and change BF16 partials. Revisit primary mirrors only if serving measurements

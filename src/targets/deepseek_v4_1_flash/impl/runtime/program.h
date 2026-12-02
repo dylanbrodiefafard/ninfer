@@ -43,6 +43,8 @@ class ExpertMovement;
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
+class DecodeRoundTiming;
+
 // Adaptive residency's policy parameters for this identity (plans/deepseek-v4.1-flash.md Section
 // 4.5). A decode column makes 240 routed-set lookups (40 layers of six), so the Flash-Next
 // half-life of 2^25 lookups would be about 140,000 C1 tokens; 2^20 (about 4,400 C1 tokens) lets
@@ -50,8 +52,8 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 // of it. The costs per lookup are the measured served decode fit: a mapped host-tail read of a
 // record costs about 273 us (ms/token = 10.17 + 0.273 x tail records per token, S7c), a 5090 read
 // about 6 us (an 8.9 MB record at 1.5 TB/s) and a helper read about 16 us (0.55 TB/s). P <-> H
-// exchanges are off: the startup solver balances the two GPUs' expert time and no per-round
-// timing signal gates them, so the policy trades the 5090's and the helper's coldest records with
+// exchanges and the timing gate are off: the startup solver balances the two GPUs' expert time,
+// and the policy trades the 5090's and the helper's coldest records with
 // the host tail's hottest only.
 [[nodiscard]] constexpr runtime::expert_offload::ExpertMovementParams expert_movement_defaults() {
     runtime::expert_offload::ExpertMovementParams params;
@@ -261,7 +263,7 @@ public:
 
     Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device);
 
-    // With adaptive residency, reports the movement statistics to stderr.
+    // Reports adaptive movement statistics and any enabled round timing to stderr.
     ~Program();
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
@@ -498,6 +500,8 @@ private:
     std::unique_ptr<ExpertPlacement> experts_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
+    // Owns optional stamps borrowed by Forward and captured by the graphs.
+    std::unique_ptr<DecodeRoundTiming> round_timing_;
 #endif
     // Adaptive residency: the lifetime decode/verification lookups, I64 [192, 40].
     DeviceBuffer route_counts_;
