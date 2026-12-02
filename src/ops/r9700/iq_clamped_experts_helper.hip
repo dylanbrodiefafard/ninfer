@@ -126,7 +126,7 @@ constexpr int item_cap(int max_tokens) {
 
 // The occupancy target (waves per SIMD, so at most 1536 / waves VGPRs) of each kernel per codec
 // and item cap 1..8 (cap 64: gate|up 8, the bound of its LDS, and down 6, or 7 for IQ2_XXS, the
-// highest without spills). Without it the allocator's choice varies by codec and cap (from 86 to
+// highest without VGPR spills). Without it the allocator's choice varies by codec and cap (from 86 to
 // 163 VGPRs for the same Simt code).
 // Each entry is the highest target at which the kernel does not spill VGPRs (the down entries
 // stop at 12, the most its 12-wave workgroups reach); the kernels take the lower of it and the
@@ -1430,10 +1430,9 @@ __device__ __forceinline__ void gate_up_item_blocks(GateUpLds<Codec<CodecId>, Ca
     }
 }
 
-// W8 over an item of 2 .. min(Cap, 8) columns at the one width min(Cap, 8): a kernel with a single
-// W8 instantiation keeps its scalar registers without spills (one instantiation per column count,
-// or two widths, spill SGPRs into VGPR lanes from cap 5 on); a narrower item wastes only the
-// scale loads, FP32 accumulation and epilogue of its unused columns.
+// W8 uses one instantiation at min(Cap, 8), so narrower items compute unused columns.
+// A single width limits code and register pressure but does not eliminate scalar spills:
+// on gfx1201 the cap-8 kernel spills SGPRs into VGPR lanes without using private scratch.
 template <IqExpertCodec CodecId, int Cap>
 __device__ __forceinline__ void gate_up_w8(GateUpLds<Codec<CodecId>, Cap>& lds, const Params& p,
                                         int row_block, int first, int tokens, GlobalBytes plane,
