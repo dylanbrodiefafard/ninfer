@@ -2661,6 +2661,40 @@ KL divergence stayed below 0.001. No production kernel change landed in S11g.
   gate; the short-chunk/decode references, decode speed controls, and serving were not run on the
   rejected candidate. The base dispatch is retained for both items.
 
+**S12d, K14 ranks 6–7 and MoE tail — combined P5 gate (not landed).** The candidate folded
+the shared FP32 and helper BF16 partials into `mhc_write` with the original FP32 add order,
+fused the shared Q5_K gate/up with clamped SwiGLU and I8G32 output at T ≤ 16, and put query
+RMSNorm/I8G32 and the SWA ring append in one launch. The router stayed separate: a plain
+epilogue does not own all 192 scores in the current row tiling, and the cross-CTA replacement
+was refused by `tools.kdev`. For decode and verification, it hashed Engram row IDs on the host,
+then gathered and copied each module in a side stream, joined at layer 1 or 14. Prefill still
+gathered both modules together. The Engram branch forked before the grammar-mask branch because
+CUDA may serialize the host callbacks. Layer 0's helper publish did not wait for rows; if an SSD
+read outlasted the available slack, the delayed layer 1 or 14 publish counted against the helper's
+5 s mailbox import deadline. An I/O failure was fatal to the Engine because the graph could
+already have modified device state before reporting it.
+
+With the GSQ-RCO Coder artifact, RTX 5090 (CUDA 13.1) and R9700 (`0000:13:00.0`), P5 ran the
+base (`e434acd66`) and combined candidate in ABBA order under both GPU locks and the build lock.
+Each run started with fresh adaptive residency, used 1,100-token prompts and 32 parity steps,
+and timed 256 p-less 1.5 decode rounds per width. Code used the S7b panels; prose used twelve
+public-domain excerpts. Cells show mean aggregate tok/s over each pair of runs, base → candidate.
+
+| Panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 110.38 → 111.25 (+0.79%) | 302.10 → 307.60 (+1.82%) | 432.44 → 394.48 (−8.78%) | 525.14 → 510.94 (−2.70%) |
+| Prose | 85.97 → 88.18 (+2.57%) | 180.71 → 202.34 (+11.97%) | 271.91 → 273.04 (+0.42%) | 338.85 → 340.92 (+0.61%) |
+
+Both repeats agreed on the direction in every cell. The B1 savings were 0.07 ms/token on code
+and 0.29 on prose, but the repeatable code B8/B12 regressions disqualified the batch. The two
+builds had identical startup placement byte totals but different adaptive movement totals, so
+these timings do not isolate a kernel or a specific cause of the regressions. No served timing
+was run. All eight P5 runs passed the route envelope and sampling checks, verified all 7,680
+routed records, and had bit-identical held-residency graph/eager logits within each build at
+B1, B4 and 2 × 4 verify. The five affected Op suites passed on the 5090, including FP64/codec
+checks; memcheck, racecheck and synccheck were clean on the four affected suites. GPU jobs
+took about 16 minutes excluding queue waits. Neither change is enabled.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
