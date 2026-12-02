@@ -12,6 +12,7 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/state.h"
 
 #include "core/arena.h"
+#include "core/cuda_event.h"
 #include "ninfer/ops/i8g32_activation.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_offload/expert_helper.h"
@@ -81,7 +82,8 @@ struct ForwardBuffers {
     Tensor first_pre;
     Tensor attention_pre, attention_post, attention_comb;
     Tensor ffn_pre, ffn_post, ffn_comb;
-    // Both coefficient calls use this region between phases while no phase scratch is live.
+    // Coefficients have private scratch disjoint from the phase scratch. Each coefficient fork
+    // joins before the next one starts, so both calls can share this region.
     DeviceSpan mhc_workspace;
     // The attention input (BF16 and I8G32 [5120, T]), the FFN input, and the head input.
     Tensor attention_input;
@@ -155,10 +157,11 @@ struct SampledLayout {
 };
 
 /**
- * Runs the layers, the commit, the head and sampling on one stream. The model, placement and state
- * are borrowed and must outlive the object. Construction allocates the workspace for `max_tokens`
- * columns (1..kMaxForwardTokens) and a head and sampler of up to `head_columns` columns per call
- * (1..max_tokens).
+ * Enqueues the layers, the commit, the head and sampling on the caller's stream. Captured Append
+ * forwards fork each mHC coefficient call to a private stream and join before the in-place
+ * residual write. The model, placement and state are borrowed and must outlive the object.
+ * Construction allocates the workspace for `max_tokens` columns (1..kMaxForwardTokens) and a
+ * head and sampler of up to `head_columns` columns per call (1..max_tokens).
  *
  * With `helper` (the expert helper that holds the placement's helper records; borrowed, it must
  * outlive the object) every layer splits its routed experts (plan Section 4.5): the 5090 computes
@@ -289,6 +292,9 @@ private:
     DeviceArena arena_;
     ForwardBuffers buffers_;
     SampledLayout sampled_layout_;
+    CudaStream coefficients_stream_;
+    CudaEvent coefficients_input_{cudaEventDisableTiming};
+    CudaEvent coefficients_ready_{cudaEventDisableTiming};
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash
