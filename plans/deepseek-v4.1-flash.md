@@ -2225,6 +2225,10 @@ open; this single-wave matrix is not a reliability qualification. Flash-Next led
 DeepSeek delivered 34–43% of its aggregate code rate and 24–33% of its aggregate prose rate.
 DSpark remains off for this one-helper configuration.
 
+**S12g outcome:** Neither R9700 gate/up candidate passed the routed Op gate, so no speed path
+changed and neither advanced to P5 or served A/B. The
+[C12 helper trace and Op results](#s12g-r9700-iq-chain) separate IQ busy time from launch gaps.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -2690,6 +2694,75 @@ side saves only the part not replaced by wait on the other.
 
 Locked job time was 29 min 17 s excluding lock waits and pre-run idle checks, including the
 longer prose warmup and unsuccessful capture attempts. No product code changes.
+
+#### S12g R9700 IQ chain
+
+**C12 baseline, 2026-12-01.** Same executable, RTX 5090 + gfx1201 (ROCm core-10.0), adaptive
+placement, model, prompts, flags and seed as K15. The final 440-token wave supplied 438
+complete C12 HIP graphs per panel after 8 code or 20 prose warm waves of 512 tokens per request.
+The last three warm waves had median client rates of 406.2 code and 364.8 prose tok/s. The
+traced wave reached 397.7/368.7 client tok/s and 549.6/397.2 aggregate server decode tok/s
+(21.83/30.21 ms per round). These are baseline observations under tracing, not candidate speed.
+
+| R9700 phase, mean ms/round | Code C12 | Prose C12 |
+|---|---:|---:|
+| Group / gate-up / down busy | 0.11 / 7.04 / 4.20 | 0.11 / 12.15 / 6.77 |
+| **Total IQ busy** | **11.34** | **19.03** |
+| Import end → group start | 0.25 | 0.25 |
+| Group end → gate-up start | 0.25 | 0.25 |
+| Gate-up end → down start | 0.41 | 0.41 |
+| Previous down end → next import start | 0.25 | 0.25 |
+| Import resident, including polling | 8.25 | 8.88 |
+
+The five longest IQ spans (layer ID and µs, group start through down end) were
+19:468, 38:449, 39:431, 23:420, 15:409 for code; and 39:642, 19:618, 35:612, 38:611, 23:605
+for prose. The last six complete movement epochs averaged 651/1,125 distinct helper lookups
+per round. At the artifact's mean record length (8.599 MB), this gives a rough useful-byte
+rate of 493/508 GB/s over IQ busy time, 80/82% of the R9700's 620 GB/s cold-record roof. This
+estimate uses neither measured DRAM traffic nor the precise codec mix of the routed records.
+It does not imply every layer is memory-bound.
+
+The two gaps inside the IQ chain add to 0.66 ms for either panel, as at C8. Eliminating them
+without changing compute or overlap would remove at most ~3.0%/2.2% of the respective C12 decode
+rounds. Fusing gate/up and down would still have to make every intermediate row of an item
+visible; waiting for the existing gate/up grid from down CTAs without guaranteed co-residency
+is not a valid fusion. The response already publishes in the last down CTA. Import includes
+waiting for the CUDA producer, so its resident duration does not license an 8–9 ms mailbox
+copy optimization. A transport change needs separate evidence of exposed payload transfer
+or publication time, not the whole poll interval.
+
+**Routed Op gate.** K4 only removed grouping at T = 1; K5 changed the source of WMMA A
+fragments and lost at routed widths. S12g kept grouping, the packed record format, LDS-staged
+A and the original WMMA atom. The split experiment distributed cap-8 W8 scale and accumulator
+work over both wave halves. The narrow experiment kept uniform scalar scale loads and used
+a four-column gate/up body for 2–4 live columns (525 of 548 multi-column items in the fixture),
+with the original eight-column body for 5–8. R9700 public `ninfer_iq_clamped_experts_helper_bench`,
+cold graph chains, fixed seeds, 40% and 57% ownership. Each table value is candidate latency
+change relative to baseline, using the midpoint of the two medians from one isolated ABBA per
+candidate. Positive is slower. All timing jobs held the 5090, R9700 and build locks.
+
+| Codec in both projections | Split B8, 40% / 57% | Split B12, 40% / 57% | Narrow B8, 40% / 57% | Narrow B12, 40% / 57% |
+|---|---:|---:|---:|---:|
+| IQ1_M | +2.9% / +2.5% | −0.4% / −1.1% | +4.3% / +2.5% | +3.1% / +4.1% |
+| IQ2_XXS | −0.2% / −0.6% | −0.5% / −0.9% | +5.8% / +4.9% | +5.0% / +5.0% |
+| IQ2_XS | −0.5% / −1.1% | −0.5% / −0.4% | +12.4% / +11.1% | +11.7% / +11.7% |
+
+B1/B4 were unchanged dispatch controls and moved by up to 1.1%. A uniform per-expert T = 8
+IQ1_M win of 11.9% did not carry over to routed B8 for the split. The narrow build with the
+original effective eight-wave target consumed 181/180/144 VGPRs in cap-8 gate/up
+(IQ1_M/IQ2_XXS/IQ2_XS), versus 179/178/191 for baseline. It raised SGPR spills from 6/3/6 to
+7/5/6 at the same allocation of 107 SGPRs per wave. Reducing the effective target to seven
+waves left those SGPR counts unchanged and moved VGPRs to 181/209/193 in the timed candidate.
+None of the three builds had VGPR spills or private scratch. The narrow timing does not
+separate the changed register target from the added path.
+
+Both timed candidates passed 336 synthetic and 144 real-artifact FP64 Op cases. The narrow
+candidate matched all 31,211,520 BF16 output bytes against baseline at fixed routing, including
+short and full items in cap-8 calls and all eight deployed codec pairs. Each candidate built
+with `-Werror` and passed the CPU expert placement and mailbox word checks. ROCm device ASan
+is unavailable for this gfx1201 target; no CUDA device code changed. Both candidates were
+removed at the Op gate: no P5 or served candidate timings, and no speed claim. Locked GPU
+jobs used 14 min 47 s, excluding lock waits and pre-run idle checks.
 
 **S11d K1 experiment (RTX 5090, CUDA 13.1).** A private selector table and two byte permutes
 replaced IQ2's sign arithmetic; a separate IQ1_M permutation lost at the Op and was dropped.
