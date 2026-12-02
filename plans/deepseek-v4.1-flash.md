@@ -802,14 +802,27 @@ independent of context (about 60 MB for selection at any context, §5.1).
 - **Adaptive residency (S11a).** `--expert-residency adaptive` starts from the same solver and
   compiled prior as static. The shared `src/runtime/expert_offload` policy makes settled,
   same-class exchanges between pinned RAM and either GPU. It never exchanges directly between
-  GPUs; the startup solver time-balances them, and there is no per-round criticality timing.
-  Every executed decode/verification forward counts distinct routed records per layer, including
+  GPUs; the startup solver time-balances them, and timing does not gate placement. Every executed decode/verification forward counts distinct routed records per layer, including
   rejected or masked verification columns that ran. Prefill does not train the policy. Rates
   decay over a half-life of 1,048,576 routed-set lookups (move guard: one quarter); the cost model
   uses 6/16/273 µs per primary/helper/mapped lookup. Four pinned slack slots per class let a
   demotion publish before the promoted record reuses its slot. A helper registers the host pool;
   startup reserves that mapping's VRAM before assigning bank slots. No mirrors or flex slots are
   required. Idle polling settles queued exchanges if traffic stops.
+- **Round diagnostics (S12b).** In a helper-enabled process, set
+  `NINFER_DEEPSEEK_ROUND_TIMING` to the number of decode/verify forwards to skip before measuring
+  (`0` measures from the first round). The setting is ignored without a helper. On orderly
+  shutdown stderr reports `round-timing` and `round-timing-layer` means per shape, using the same
+  device-local mailbox stamps as Flash-Next. `5090-local-us` spans publication to acquire entry:
+  it includes the shared and local routed experts, not the dense work before publication.
+  `5090-wait-us` includes the ready-response poll but excludes its payload copy. The helper's
+  first wait includes launch skew. Later helper waits can include the primary's work between
+  layers. `round-timing-tail` counts distinct `(layer, expert)` mapped records before adaptive
+  moves, and measures return within 1, 4, 16 and 64 decode/verify forwards; the first 64 timed
+  forwards seed the history but do not enter the reuse denominator. `round-timing-tail-layer`
+  compares local branch and acquire means with and without a mapped record. None of the rows
+  require a profiler. With the variable unset there are no extra CUDA stamps, events, copies or
+  host route scans; there is no change to the helper's existing stamps.
 - **Mirrors.** Neither primary nor helper-to-helper mirrors are in S10. The primary's budget is
   assigned to unique records, DeepSeek has no KV lending or flex slots, and a mirrored route
   would move work and change BF16 partials. Revisit primary mirrors only if serving measurements
@@ -2355,6 +2368,95 @@ For prose, K12 remains the first lever: the tail penalties above are 17.79 / 5.8
 larger than every fixed-path candidate. For code C8, the combined resident MoE branch is the
 largest tail-independent cost. Measure that branch after changing tail residency, because its
 helper wait is partly hidden in the current placement. No implementation changes in S11j.
+
+**S12b, untraced two-card timing after adaptive warmup.** The RTX 5090 (CUDA 13.1) and one
+R9700 (gfx1201) served the S7c chat panels with the base GSQ-RCO Coder artifact, 12 startup lanes,
+8,192 context, auto KV, default 4 GiB Engram RAM, adaptive residency, `--spec none`, p-less 1.5,
+and seed 7711. A fresh server per cell warmed on the same prompt panel for eight waves (24 for
+prose C8). Waves capped at 768 tokens per row at C1 and 512 elsewhere; the two measured waves
+used caps of 1,024 and 512, respectively. Every request reached its cap. `round-timing` (§4.5)
+contains 2,049 full-width C1 rounds and 1,025 per wider cell, including three warm rounds per
+cell beyond the programmed skip. All stamps were valid. These are repeated-panel plateaus;
+movement remained enabled. Both GPU locks and the build lock covered each job.
+
+| Panel | 5090 replay (ms) | 5090 local / wait (ms) | R9700 busy / wait (ms) | Mapped records/round | Client tok/s |
+|---|---:|---:|---:|---:|---:|
+| Code C1 | 8.666 | 2.676 / 0.417 | 2.090 / 6.104 | 0.68 | 108.9 |
+| Code C4 | 12.616 | 4.824 / 1.957 | 5.766 / 6.357 | 1.50 | 259.9 |
+| Code C8 | 16.621 | 6.938 / 3.376 | 9.168 / 6.889 | 2.46 | 365.8 |
+| Code C12 | 20.662 | 8.724 / 4.702 | 12.166 / 7.881 | 3.44 | 422.4 |
+| Prose C1 | 9.444 | 2.804 / 1.114 | 2.984 / 5.976 | 1.79 | 101.8 |
+| Prose C8 | 22.555 | 8.288 / 8.098 | 14.748 / 7.288 | 8.05 | 325.1 |
+
+The 5090 local column is only the overlapping post-publication branch (shared and local routed
+experts); primary replay also includes the dense work and head. R9700 wait excludes its first
+import (launch and first publication); its later waits include inter-layer primary work and do
+not make the primary expert branch critical. For layer attribution, count materially exposed
+helper time when the mean 5090 acquire wait is at least **10 µs**, above the usual few-microsecond
+ready-response poll. The other layers are primary-side or near balance at that resolution. This
+is a layer-mean exposure classification, not a fixed per-round assignment: a mapped record can
+make the primary critical on a round that would otherwise wait for the helper.
+
+| Panel | Layers with materially exposed R9700 latency (zero-based) | Other layers | Peak 5090 waits (layer: µs) |
+|---|---|---|---|
+| Code C1 | 0–2, 12–13, 15, 18–19, 22–23, 27, 33, 35, 37–39 (16) | 3–11, 14, 16–17, 20–21, 24–26, 28–32, 34, 36 | 23: 22; 38: 21; 19: 21 |
+| Code C4 | All except 25, 28, 31 (37) | 25, 28, 31 | 38: 111; 19: 100; 23: 100 |
+| Code C8 | All except 25 (39) | 25 | 38: 196; 23: 180; 15: 177 |
+| Code C12 | All except 25 (39) | 25 | 38: 258; 15: 245; 23: 245 |
+| Prose C1 | All except 6 (39) | 6 | 39: 64; 19: 53; 35: 52 |
+| Prose C8 | All 40 | None | 38: 330; 35: 308; 19: 308 |
+
+The primary dominates whole-round code C1: the helper is waiting for about three quarters of its
+span, and the primary's full set of acquire polls takes only 0.42 ms. At code C8 the helper
+exposes 3.38 ms of acquire including polling, and at prose C8 that grows to 8.10 ms across the
+model, not just the last layers. A whole-round busy comparison would miss these per-layer
+bottlenecks, because the primary also performs the serial dense work. Use exposed waits and the
+MoE branch lengths, not the raw gap between the two busy totals, to price a placement change.
+
+- **C1 intercept:** this settled code cell is **8.39 ms tail-free replay + about 0.27 ms net
+  mapped penalty**, not 9.2 + 1 ms. The 1,144 actually zero-tail rounds average 8.394 ms; all
+  2,049 average 8.666 ms. The last two requests averaged 112.6 decode tok/s excluding prefill
+  (about 8.88 ms per emitted token including host boundaries). The CUDA replay excludes Engram
+  gather and sampled-token readback; a served token time is not a tail-free graph intercept.
+- **K14 slow IQ mode:** for code C1/C8, condition on whether the executed layer routed to at
+  least one mapped record, then weight the same-layer means by the count of mapped-active
+  rounds. Local branch means go from **61/150 µs resident to 471/592 µs mapped**. The mean
+  acquire in those same strata goes from **9.4/86.5 to 1.7/2.4 µs**: the extra time is on
+  the primary with mapped records, not a longer helper response. This confirms the mapped-read
+  attribution of K14's slow mode without charging CUDA/HIP profiler launch delays. It is not an
+  isolated PCIe bandwidth measurement. Replacing each mapped-active layer's local-plus-acquire
+  mean with its resident mean estimates net penalties of **0.27 / 0.59 / 0.83 / 1.02 ms**
+  for code C1/C4/C8/C12 and **0.65 / 1.46 ms** for prose C1/C8, after accounting for the
+  helper wait that the slow local branch hides. These are conditional estimates, not exact
+  same-route counterfactuals: resident and mapped samples can have different routed loads.
+
+Tail reuse is the fraction of distinct mapped lookups that saw the same `(layer, expert)` in
+pinned RAM in a prior decode round within the window. Denominators start after the first 64
+measured forwards. This is temporal locality, not a hit rate for a finite cache with eviction.
+
+| Panel | Tail lookups in denominator | Within 1 round | Within 4 | Within 16 | Within 64 |
+|---|---:|---:|---:|---:|---:|
+| Code C1 | 1,375 | 5.0% | 11.1% | 19.1% | 34.1% |
+| Code C8 | 2,425 | 5.7% | 11.0% | 21.3% | 40.7% |
+| Prose C1 | 3,573 | 18.7% | 28.0% | 37.7% | 50.0% |
+| Prose C8 | 7,945 | 13.3% | 27.7% | 41.7% | 63.4% |
+
+**S12b qualification.** P5 with timing enabled preserved bitwise graph/eager identity at
+B1/B4 decode and W4 verify (32/128/60 rows); no greedy sampling mismatches, and all 7,680
+records passed the settled residency checks. All seven timing classes had 40 layers and no
+invalid rounds. Timing-off P5 used matched placements and two executions of each build in ABBA
+order per panel, 128 speed rounds per cell, p-less 1.5, helper adaptive. Rates are baseline →
+telemetry build with the variable unset, aggregate tok/s:
+
+| P5 panel | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|
+| Code | 112.43 → 112.38 | 298.87 → 298.73 | 427.40 → 427.61 | 515.18 → 515.35 |
+| Prose | 86.42 → 86.61 | 174.55 → 174.65 | 245.25 → 245.49 | 303.98 → 304.80 |
+
+All eight ABBA legs passed P5. The relative differences are −0.05% to +0.27%; there is no
+material off-path overhead and no speed gain to promote through a served A/B. The untraced
+served cells above measure attribution, not a speedup. Locked job time was 34 min 45 s, including
+startup and the readiness-wrapper retry, excluding queue and idle-check time.
 
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second

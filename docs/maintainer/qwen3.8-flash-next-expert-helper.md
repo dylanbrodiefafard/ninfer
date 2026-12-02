@@ -702,10 +702,11 @@ records; with the per-card times they let a cost model rescale the exchange to a
 width. A round whose stamps are not in stream order or not all later than the previous settled round's
 final stamps (a stamp it did not write keeps an older value), or whose request words (this round's Work or Skip packets) or shape
 are inconsistent, keeps its counts but no durations and is reported as `invalid`; timing never
-throws and never fails a round. Per layer and ring the 5090
-wait, R9700 wait and R9700 busy time are kept too. A layer with a
-5090 wait has a longer remote branch (the R9700 is critical there); a layer with an R9700 wait
-has a longer 5090 branch. Without a helper only `replay`, `tail-*` and `5090-link` exist. Every round is recorded: the
+throws and never fails a round. Per layer and ring the 5090's publication-to-acquire span and
+wait, and the R9700's import wait and busy time, are kept too. A 5090 wait above the
+ready-response polling floor is exposed helper latency. The R9700's import wait also includes
+work between layer exchanges on the 5090; the two waits are not complementary measures of one
+layer's critical path. Without a helper only `replay`, `tail-*` and `5090-link` exist. Every round is recorded: the
 stamps cost a few nanoseconds of device time each; on the host the round's route planes are
 counted (up to 46,080 ids at 96 columns, a few tens of microseconds on the CPU between rounds) and
 the rest is derived in a few microseconds. Fixed-work timing (`lanes-time`, two alternating pairs)

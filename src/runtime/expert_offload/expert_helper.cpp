@@ -1197,24 +1197,22 @@ void ExpertHelper::finish_round() {
 RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
                                      const TailDemand& tail, float replay_ms,
                                      RoundEnds previous) const noexcept {
-    // The joined-boundary readers below cannot throw once the mailbox is drained. The round timing
-    // model is the MoE family's (48 layers of ten-route packets); another family's round is
-    // reported invalid.
-    const bool joined =
-        impl_->shape.moe && impl_->mailbox.drained() && impl_->round_tokens != 0 &&
-        impl_->round_tokens == static_cast<std::uint32_t>(shape.rows * shape.width) &&
-        shape.split == (impl_->round_first_tokens != 0);
-    // Each ring's request word names its packet's columns and compact count; the route plane
-    // holds ten I32 ids per compact token, kMoeHelperInactiveExpert for a route kept local. A word
-    // of another round, a Failed word or one whose width is not the ring's packet width this round
-    // (expert_packet_tokens of the round's shape) cannot belong to a completed round.
+    // The joined-boundary readers below cannot throw once the mailbox is drained.
+    const auto geometry = impl_->shape.geometry;
+    const bool joined   = impl_->mailbox.drained() && impl_->round_tokens != 0 && shape.rows > 0 &&
+                          shape.width > 0 &&
+                          impl_->round_tokens == std::int64_t{shape.rows} * shape.width &&
+                          shape.split == (impl_->round_first_tokens != 0);
+    // Each ring's request word names its packet's columns and compact count. In both families
+    // the route plane holds nonnegative ids for helper records and -1 for routes kept local.
+    // A stale sequence, Failed word or wrong packet width cannot belong to a completed round.
     LayerPackets packets{};
     bool headers_valid      = joined;
     const std::size_t rings = shape.split ? 2 : 1;
     for (std::size_t ring = 0; joined && ring < rings; ++ring) {
         const ExpertMailboxView& view =
             impl_->mailbox.host_view(static_cast<ExpertDecodeRing>(ring));
-        for (std::size_t layer = 0; layer < static_cast<std::size_t>(kMoeOffloadLayers); ++layer) {
+        for (std::size_t layer = 0; layer < geometry.layers; ++layer) {
             const std::uint64_t word = view.slots[layer].request->word;
             const std::uint32_t columns =
                 expert_packet_tokens(static_cast<ExpertDecodeRing>(ring), impl_->round_tokens,
@@ -1227,18 +1225,19 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
             }
             const std::span<const std::int32_t> ids(
                 static_cast<const std::int32_t*>(view.slots[layer].ids),
-                std::size_t{compact} * ops::kMoeTopK);
-            packets[ring][layer] = {
-                .columns = columns,
-                .tokens  = compact,
-                .routes  = static_cast<std::uint32_t>(std::ranges::count_if(
-                    ids, [](std::int32_t id) { return id != ops::kMoeHelperInactiveExpert; }))};
+                std::size_t{compact} * geometry.routes);
+            packets[ring][layer] = {.columns = columns,
+                                    .tokens  = compact,
+                                    .routes  = static_cast<std::uint32_t>(std::ranges::count_if(
+                                        ids, [](std::int32_t id) { return id >= 0; }))};
         }
     }
-    if (!headers_valid) { return invalid_helper_round(shape, packets, tail, replay_ms, previous); }
-    return helper_round_sides(cuda, impl_->mailbox.hip_round_times(), packets, tail, shape,
-                              impl_->round_first_tokens, impl_->wall_clock_ticks_per_us, replay_ms,
-                              previous);
+    if (!headers_valid) {
+        return invalid_helper_round(shape, packets, tail, geometry, replay_ms, previous);
+    }
+    return helper_round_sides(cuda, impl_->mailbox.hip_round_times(), packets, tail, geometry,
+                              shape, impl_->round_first_tokens, impl_->wall_clock_ticks_per_us,
+                              replay_ms, previous);
 }
 
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {

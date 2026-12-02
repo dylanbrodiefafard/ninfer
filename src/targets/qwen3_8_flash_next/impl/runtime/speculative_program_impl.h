@@ -248,21 +248,20 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
     for (const auto& ring : sides.packets) {
         for (const PacketCounts& packet : ring) { routes += packet.routes; }
     }
-    records[counts.size()] =
-        LoggedRoundTiming{.batch         = batch,
-                          .concurrency   = counts.size(),
-                          .k             = k,
-                          .helper        = sides.helper,
-                          .split         = sides.shape.split,
-                          .valid         = sides.valid,
-                          .replay_ms     = sides.replay_us * 1e-3,
-                          .tail_misses   = sides.tail.misses[0] + sides.tail.misses[1],
-                          .link_5090_mb  = sides.link_5090_bytes * 1e-6,
-                          .wait_5090_ms  = sides.cuda_wait_us * 1e-3,
-                          .busy_r9700_ms = sides.hip_busy_us * 1e-3,
-                          .wait_r9700_ms = sides.hip_wait_us * 1e-3,
-                          .lead_r9700_ms = sides.hip_lead_us * 1e-3,
-                          .helper_routes = routes,
-                          .link_r9700_mb = sides.link_r9700_bytes * 1e-6};
+    records[counts.size()] = LoggedRoundTiming{.batch         = batch,
+                                               .concurrency   = counts.size(),
+                                               .k             = k,
+                                               .helper        = sides.helper,
+                                               .split         = sides.shape.split,
+                                               .valid         = sides.valid,
+                                               .replay_ms     = sides.replay_us * 1e-3,
+                                               .tail_misses   = sides.tail.misses,
+                                               .link_5090_mb  = sides.link_5090_bytes * 1e-6,
+                                               .wait_5090_ms  = sides.cuda_wait_us * 1e-3,
+                                               .busy_r9700_ms = sides.hip_busy_us * 1e-3,
+                                               .wait_r9700_ms = sides.hip_wait_us * 1e-3,
+                                               .lead_r9700_ms = sides.hip_lead_us * 1e-3,
+                                               .helper_routes = routes,
+                                               .link_r9700_mb = sides.link_r9700_bytes * 1e-6};
     speculation_log_->submit(std::span(records).first(counts.size() + 1));
 }

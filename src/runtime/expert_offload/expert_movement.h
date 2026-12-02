@@ -131,8 +131,10 @@ public:
     ExpertMovement(const ExpertMovement&)            = delete;
     ExpertMovement& operator=(const ExpertMovement&) = delete;
 
-    // A settled decode or verification round: counts toward the epoch and, for a valid helper
-    // round, toward the criticality gate's busy sums.
+    // Counts a settled decode or verification forward without contributing timing to the gate.
+    void note_round() noexcept { ++epoch_rounds_; }
+
+    // Counts the forward and adds a valid helper round's busy times to the gate's epoch sums.
     void note_round(const RoundSides& sides);
 
     // One settled boundary, on `stream` (ordered after every round, joined into the compute

@@ -38,6 +38,8 @@ target_link_libraries(ninfer_deepseek_v4_1_flash
 # residency, from the shared expert-offload runtime.
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_compile_definitions(ninfer_deepseek_v4_1_flash PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
+  target_sources(ninfer_deepseek_v4_1_flash PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/decode_round_timing.cpp)
 endif()
 
 # The package and its Engine adapter compile into ninfer_engine like every registered target.

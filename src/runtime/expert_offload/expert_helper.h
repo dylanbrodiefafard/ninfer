@@ -347,8 +347,8 @@ public:
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
     // request headers and route planes (helper_round_sides; previous is the last settled
-    // round's ends). MoE family only: another family's round is invalid. Any inconsistency (not at
-    // a joined decode boundary, another shape, a request header outside its packet) gives an
+    // round's ends), interpreted in the helper's mailbox geometry. Any inconsistency (not at a
+    // joined decode boundary, another shape, a request header outside its packet) gives an
     // invalid round.
     [[nodiscard]] RoundSides round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
                                          const TailDemand& tail, float replay_ms,

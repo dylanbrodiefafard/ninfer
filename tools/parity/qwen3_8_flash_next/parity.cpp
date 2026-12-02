@@ -2145,9 +2145,8 @@ int run_lanes_time(const Options& options, std::span<const std::int32_t> stream_
                    << ",\"cuda_layer_us\":" << r.cuda_layer_us
                    << ",\"hip_span_us\":" << r.hip_span_us << ",\"hip_lead_us\":" << r.hip_lead_us
                    << ",\"hip_wait_us\":" << r.hip_wait_us << ",\"hip_busy_us\":" << r.hip_busy_us
-                   << ",\"tail_lookups\":[" << r.tail.lookups[0] << "," << r.tail.lookups[1]
-                   << "],\"tail_misses\":[" << r.tail.misses[0] << "," << r.tail.misses[1]
-                   << "],\"link_5090_bytes\":" << r.link_5090_bytes
+                   << ",\"tail_lookups\":" << r.tail.lookups << ",\"tail_misses\":" << r.tail.misses
+                   << ",\"link_5090_bytes\":" << r.link_5090_bytes
                    << ",\"link_r9700_bytes\":" << r.link_r9700_bytes << "}";
         }
         report << "],\"steady_layers\":[";

@@ -11,10 +11,12 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace ninfer;
 using namespace ninfer::targets::qwen3_8_flash_next;
+namespace eo = ninfer::runtime::expert_offload;
 
 void check(bool ok, const std::string& message) {
     if (!ok) { throw std::runtime_error(message); }
@@ -32,11 +34,19 @@ struct Stamps {
     ExpertHipRoundTimes hip{};
 };
 
-Stamps synthetic_round(std::size_t rings, std::uint64_t cuda_wait_ns, std::uint64_t hip_wait_us) {
+constexpr ExpertMailboxGeometry kMoeGeometry{.layers       = 48,
+                                             .routes       = 10,
+                                             .scale_bytes  = 0,
+                                             .result_bytes = 5120,
+                                             .prefill_a8   = {2560, 4},
+                                             .prefill_a16  = true};
+
+Stamps synthetic_round(std::size_t rings, std::uint64_t cuda_wait_ns, std::uint64_t hip_wait_us,
+                       std::size_t layers = kMoeOffloadLayers) {
     Stamps times;
     std::uint64_t cuda = 7'000'000'000'000ULL;
     std::uint64_t hip  = 3'000'000'000ULL;
-    for (std::size_t layer = 0; layer < kMoeOffloadLayers; ++layer) {
+    for (std::size_t layer = 0; layer < layers; ++layer) {
         for (std::size_t ring = 0; ring < rings; ++ring) {
             auto& c = times.cuda.cuda[ring][layer];
             cuda += 40'000;
@@ -70,9 +80,9 @@ LayerPackets uniform_packets(std::size_t rings, std::uint32_t columns, std::uint
 void check_unsplit() {
     const auto times = synthetic_round(1, 12'000, 3);
     // A DMA-route packet (48 columns) moves all 48 request rows to the R9700 whatever its count.
-    const auto packets     = uniform_packets(1, 48, 5, 12);
-    const TailDemand tail  = {.lookups = {4, 60}, .misses = {1, 3}};
-    const RoundSides sides = helper_round_sides(times.cuda, times.hip, packets, tail,
+    const auto packets = uniform_packets(1, 48, 5, 12);
+    const TailDemand tail{.lookups = 64, .misses = 4, .record_bytes = 2'764'800 + 3 * 1'996'800};
+    const RoundSides sides = helper_round_sides(times.cuda, times.hip, packets, tail, kMoeGeometry,
                                                 {.rows = 12, .width = 4}, 0, 100.0, 15.0F, {});
     check(sides.helper && sides.valid && near(sides.replay_us, 15'000.0), "replay span");
     check(near(sides.cuda_wait_us, 48 * 12.0), "5090 acquire waits");
@@ -91,11 +101,11 @@ void check_unsplit() {
 
 void check_split_and_ledger() {
     const RoundShape shape{.rows = 8, .width = 4, .split = true};
-    const auto packets    = uniform_packets(2, 16, 10, 30);
-    const TailDemand tail = {.lookups = {0, 50}, .misses = {0, 2}};
-    const Stamps first    = synthetic_round(2, 0, 9);
-    const RoundSides sides =
-        helper_round_sides(first.cuda, first.hip, packets, tail, shape, 16, 100.0, 22.0F, {});
+    const auto packets = uniform_packets(2, 16, 10, 30);
+    const TailDemand tail{.lookups = 50, .misses = 2, .record_bytes = 2 * 1'996'800};
+    const Stamps first     = synthetic_round(2, 0, 9);
+    const RoundSides sides = helper_round_sides(first.cuda, first.hip, packets, tail, kMoeGeometry,
+                                                shape, 16, 100.0, 22.0F, {});
     check(sides.ends.cuda == first.cuda.cuda[1][47].acquire_end &&
               sides.ends.hip == first.hip.round_end,
           "round ends");
@@ -109,18 +119,18 @@ void check_split_and_ledger() {
     RoundTimingLedger ledger;
     ledger.add(sides);
     const Stamps second = synthetic_round(2, 2'000, 9);
-    ledger.add(
-        helper_round_sides(second.cuda, second.hip, packets, tail, shape, 16, 100.0, 24.0F, {}));
+    ledger.add(helper_round_sides(second.cuda, second.hip, packets, tail, kMoeGeometry, shape, 16,
+                                  100.0, 24.0F, {}));
     // A round with a stamp it did not write is counted apart, without its durations.
     auto unwritten                           = synthetic_round(2, 0, 9);
     unwritten.hip.hip[1][30].import_acquired = unwritten.hip.hip[1][30].import_start - 1;
     const RoundSides invalid = helper_round_sides(unwritten.cuda, unwritten.hip, packets, tail,
-                                                  shape, 16, 100.0, 50.0F, {});
+                                                  kMoeGeometry, shape, 16, 100.0, 50.0F, {});
     check(!invalid.valid && near(invalid.hip_busy_us, 0.0) && near(invalid.replay_us, 50'000.0),
           "reversed stamps were accepted");
     ledger.add(invalid);
-    ledger.add(
-        primary_round_sides({.rows = 1, .width = 1}, {.lookups = {3, 7}, .misses = {1, 0}}, 8.5F));
+    ledger.add(primary_round_sides({.rows = 1, .width = 1},
+                                   {.lookups = 10, .misses = 1, .record_bytes = 2'764'800}, 8.5F));
     const auto& classes = ledger.classes();
     check(classes.size() == 2, "shape classes");
     const auto& split = classes.at(shape);
@@ -144,12 +154,12 @@ void check_split_and_ledger() {
 void check_rejects_stale_stamps() {
     const auto times = synthetic_round(1, 1'000, 2);
     const RoundShape shape{.rows = 2, .width = 3};
-    const RoundSides fresh = helper_round_sides(times.cuda, times.hip, {}, {}, shape, 0, 100.0,
-                                                5.0F, {.cuda = 1, .hip = 1});
+    const RoundSides fresh = helper_round_sides(times.cuda, times.hip, {}, {}, kMoeGeometry, shape,
+                                                0, 100.0, 5.0F, {.cuda = 1, .hip = 1});
     check(fresh.valid, "a round after older ends was rejected");
     // The same stamps again: every one is at or before the previous round's ends.
-    const RoundSides stale =
-        helper_round_sides(times.cuda, times.hip, {}, {}, shape, 0, 100.0, 5.0F, fresh.ends);
+    const RoundSides stale = helper_round_sides(times.cuda, times.hip, {}, {}, kMoeGeometry, shape,
+                                                0, 100.0, 5.0F, fresh.ends);
     check(!stale.valid && stale.ends.cuda == fresh.ends.cuda, "repeated stamps were accepted");
     // One 5090 packet not rewritten in an otherwise later round.
     auto later = synthetic_round(1, 1'000, 2);
@@ -163,22 +173,53 @@ void check_rejects_stale_stamps() {
         program.import_acquired += 1'000'000'000;
     }
     later.hip.round_end += 1'000'000'000;
-    check(
-        helper_round_sides(later.cuda, later.hip, {}, {}, shape, 0, 100.0, 5.0F, fresh.ends).valid,
-        "a later round was rejected");
+    check(helper_round_sides(later.cuda, later.hip, {}, {}, kMoeGeometry, shape, 0, 100.0, 5.0F,
+                             fresh.ends)
+              .valid,
+          "a later round was rejected");
     later.cuda.cuda[0][20] = times.cuda.cuda[0][20];
-    check(
-        !helper_round_sides(later.cuda, later.hip, {}, {}, shape, 0, 100.0, 5.0F, fresh.ends).valid,
-        "a stale 5090 packet was accepted");
+    check(!helper_round_sides(later.cuda, later.hip, {}, {}, kMoeGeometry, shape, 0, 100.0, 5.0F,
+                              fresh.ends)
+               .valid,
+          "a stale 5090 packet was accepted");
 }
 
 void check_rejects_inconsistent_split() {
     // A split shape with no first-half columns names no ring layout.
     const auto times = synthetic_round(2, 0, 1);
-    check(!helper_round_sides(times.cuda, times.hip, {}, {}, {.rows = 8, .width = 4, .split = true},
-                              0, 100.0, 5.0F, {})
+    check(!helper_round_sides(times.cuda, times.hip, {}, {}, kMoeGeometry,
+                              {.rows = 8, .width = 4, .split = true}, 0, 100.0, 5.0F, {})
                .valid,
           "an inconsistent split was accepted");
+}
+
+void check_iq_geometry() {
+    constexpr std::size_t kIqLayers = 40;
+    const auto geometry             = eo::expert_mailbox_geometry(
+        {.records = eo::IqExpertRecords{.layers = std::vector<ops::IqExpertCodecPair>(kIqLayers)}});
+    const Stamps times = synthetic_round(1, 12'000, 3, kIqLayers);
+    // Compact request and response payloads must use the IQ codec's scales, six routes and
+    // wide BF16 result. The unused slots deliberately contain packets but no timestamps.
+    const auto packets = uniform_packets(1, 8, 5, 12);
+    const TailDemand tail{.lookups = 2, .misses = 2, .record_bytes = 17'000'000};
+    const auto sides = helper_round_sides(times.cuda, times.hip, packets, tail, geometry,
+                                          {.rows = 8, .width = 1}, 0, 100.0, 12.0F, {});
+    check(sides.valid && sides.layers == kIqLayers &&
+              sides.ends.cuda == times.cuda.cuda[0][39].acquire_end &&
+              near(sides.hip_busy_us, 1'000.0) && near(sides.cuda_wait_us, 480.0),
+          "IQ timing must end at layer 39");
+    check(near(sides.link_r9700_bytes, 40.0 * 5 * (5808 + 10240)) &&
+              near(sides.link_5090_bytes, sides.link_r9700_bytes + 17'000'000),
+          "IQ link payload");
+    RoundTimingLedger ledger;
+    ledger.add(sides);
+    std::ostringstream report;
+    ledger.write_report(report, RoundTimingLedger::Detail::ByLayer);
+    check(report.str().ends_with(
+              "round-timing-layer rows=8 width=1 split=0 layer=39 ring=0 5090-local-us=30.00 "
+              "5090-wait-us=12.00 R9700-wait-us=3.00 R9700-busy-us=25.00 helper-tokens=5.00 "
+              "helper-routes=12.00\n"),
+          "IQ layer report must end with its last layer's means");
 }
 } // namespace
 
@@ -188,6 +229,7 @@ int main() {
         check_split_and_ledger();
         check_rejects_stale_stamps();
         check_rejects_inconsistent_split();
+        check_iq_geometry();
     } catch (const std::exception& error) {
         std::cerr << "round timing test failed: " << error.what() << '\n';
         return 1;

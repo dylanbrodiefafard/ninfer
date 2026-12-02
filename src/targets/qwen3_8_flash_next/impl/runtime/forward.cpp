@@ -753,11 +753,15 @@ void Forward::settle_round_sides(std::int32_t rows, std::int32_t width,
     // and settle_round_cache_counts advances the baseline afterwards.
     const auto* counts = static_cast<const std::uint64_t*>(round_cache_counts_.data());
     TailDemand tail;
-    for (std::size_t codec = 0; codec < tail.lookups.size(); ++codec) {
-        const auto lookups  = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Lookups);
-        const auto misses   = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Misses);
-        tail.lookups[codec] = counts[lookups] - previous_round_cache_counts_[lookups];
-        tail.misses[codec]  = counts[misses] - previous_round_cache_counts_[misses];
+    constexpr std::array<std::uint64_t, 2> record_bytes{ops::kMoeNvfp4RecordBytes,
+                                                        ops::kMoeF3RecordBytes};
+    for (std::size_t codec = 0; codec < record_bytes.size(); ++codec) {
+        const auto lookups = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Lookups);
+        const auto misses  = 2 * codec + static_cast<std::size_t>(ops::MoeCacheCounter::Misses);
+        const auto demand_misses = counts[misses] - previous_round_cache_counts_[misses];
+        tail.lookups += counts[lookups] - previous_round_cache_counts_[lookups];
+        tail.misses += demand_misses;
+        tail.record_bytes += demand_misses * record_bytes[codec];
     }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helper_) {

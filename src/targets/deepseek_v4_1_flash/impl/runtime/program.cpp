@@ -7,6 +7,8 @@
 #include "runtime/speculation/chain_round.h"
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "targets/deepseek_v4_1_flash/impl/runtime/decode_round_timing.h"
+
 #    include "core/hip_device.h"
 #    include "runtime/expert_offload/expert_helper_placement.h"
 #    include "runtime/expert_offload/expert_helper_set.h"
@@ -21,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -312,6 +315,13 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
                                          head_columns, capture, helper, route_counts);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helper != nullptr) {
+        const std::int32_t max_columns =
+            options_.lanes *
+            std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
+        round_timing_ = DecodeRoundTiming::from_environment(device_, max_columns);
+        if (round_timing_) { forward_->set_round_stamps(round_timing_->device_stamps()); }
+    }
     if (adaptive) {
         if (helpers_) {
             // The pool is idle: no round or residency copy has run.
@@ -636,9 +646,18 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
     if (helpers_) {
         helpers_->check_failure();
         try {
-            helpers_->begin_round(rows, width, runtime::expert_offload::HelperRoundSplit::Whole);
+            namespace eo = runtime::expert_offload;
+            helpers_->begin_round(rows, width, eo::HelperRoundSplit::Whole);
+            const bool measure = round_timing_ && round_timing_->begin();
             forward();
+            if (measure) {
+                round_timing_->enqueue_readback(*forward_, rows * width, device_.stream);
+            }
             helpers_->finish_round();
+            if (measure) {
+                round_timing_->settle(eo::RoundShape{.rows = rows, .width = width}, helpers_->hot(),
+                                      *experts_);
+            }
         } catch (...) {
             helpers_->cancel_and_drain();
             throw;
@@ -1288,6 +1307,13 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
 
 Program::~Program() {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (round_timing_) {
+        try {
+            round_timing_->write_report(std::cerr);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "round-timing report failed: %s\n", error.what());
+        }
+    }
     if (movement_) {
         const runtime::expert_offload::ExpertMovementStats& stats = movement_->stats();
         std::fprintf(
@@ -1313,10 +1339,8 @@ runtime::expert_offload::ExpertMovement* Program::expert_movement() noexcept {
 bool Program::service_expert_movement(bool counted_round) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (!movement_) { return false; }
-    // DeepSeek rounds carry no per-card timing; the criticality gate is off (no P <-> H).
-    if (counted_round) {
-        movement_->note_round(runtime::expert_offload::RoundSides{.valid = false});
-    }
+    // Observational timing does not gate movement: DeepSeek never exchanges directly between GPUs.
+    if (counted_round) { movement_->note_round(); }
     if (movement_held_) { return false; }
     const bool pending = movement_->service(device_.stream);
     if (movement_->stats().epochs == movement_epochs_logged_) { return pending; }

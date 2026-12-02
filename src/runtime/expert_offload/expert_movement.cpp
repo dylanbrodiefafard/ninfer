@@ -111,7 +111,7 @@ bool ExpertMovement::idle() const noexcept {
 }
 
 void ExpertMovement::note_round(const RoundSides& sides) {
-    ++epoch_rounds_;
+    note_round();
     if (sides.helper && sides.valid) {
         busy_r9700_us_ += sides.hip_busy_us;
         busy_5090_us_ += std::max(0.0, sides.replay_us - sides.cuda_wait_us);
