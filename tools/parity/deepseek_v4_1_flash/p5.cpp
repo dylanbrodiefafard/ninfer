@@ -413,6 +413,7 @@ void held(ds::Program& program, F&& cells) {
 
 namespace eo = ninfer::runtime::expert_offload;
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // Teacher-forced decode of `stream` (one decode forward per input, AppendRoute::Decode) with
 // movement held: the logits after every input and how often each record was routed.
 struct Forced {
@@ -540,8 +541,12 @@ int exchange_test(ds::Program& program, const std::vector<Stream>& streams,
     }
     return ok ? 0 : 2;
 }
+#endif
 
 int run(const Options& o) {
+#ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (o.adaptive) { throw std::invalid_argument("P5 adaptive residency requires a HIP build"); }
+#endif
     static_cast<void>(
         ninfer::targets::validate_expert_helper_option(o.helper_pcis, {}, "deepseek-v4.1-flash"));
     const std::vector<Stream> streams = read_streams(o);
@@ -575,6 +580,7 @@ int run(const Options& o) {
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
                                         {"helper_bytes", memory.expert_helper_bytes},
                                         {"host_bytes", memory.expert_host_bytes}};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.exchange_test) {
         const int status = exchange_test(program, streams, summary);
         summary["ok"]    = status == 0;
@@ -582,6 +588,7 @@ int run(const Options& o) {
         std::cout << summary.dump(1) << '\n';
         return status;
     }
+#endif
     Check check;
     bool ok = true;
 
