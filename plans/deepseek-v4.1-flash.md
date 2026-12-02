@@ -1623,20 +1623,26 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   3.904 µs median and 5.408 µs p99 over 11,000 post-warmup exchanges. This is round-trip latency,
   not two measured one-way latencies. The subsequent observation step found the R9700 busy
   before launch and stopped the chain; there are no new eviction or panel bandwidth results.
-- **Peer feasibility remains open.** CUDA 13.1 documents device DMA-BUF export for `cuMemAlloc`
-  and fully mapped CUDA VMM memory; it limits generic DMA-BUF import to Jetson Thor onward.
-  HIP has no generic DMA-BUF handle type; its OpaqueFd import calls ROCr's interop mapping API.
-  The installed KFD metadata query rejects foreign exporters before either route reaches the
-  raw KFD import/map ioctls. DRM PRIME attachment is separate and can establish a BAR1 DMA
-  mapping without issuing peer traffic. The single API-only attempt stopped at the idle guard
-  before launch (R9700 74% busy). No export or import was exercised, and readable PCIe Advanced
-  Error Reporting counters were unchanged. Raw KFD import and GPU peer access are deferred until an operator is
-  available and a reboot is acceptable. The installed R9700 at `0000:13:00.0` is behind the
-  Gen4 x4 chipset uplink and shares IOMMU group 21 with storage and networking devices. The
-  future hot helper in the CPU-connected, bifurcated Gen5 x8 slot needs its own attachment and
-  latency tests, plus a concurrent test with both helpers. Protecting a raw import's CPU-only `PROT_NONE` reservation
-  would not invalidate the imported BO: it has no CPU pages or SVM/userptr notifier for that
-  alias. This probe does not qualify a production transport or queue-eviction remedy.
+- **Device DMA-BUF does not provide a VRAM mailbox on the tested stack.** The API-only retry
+  ran after the chipset R9700 settled, with both GPU locks held. The 5090 reported zero for
+  device and host DMA-BUF export support and for both GPUDirect RDMA attributes (116 and 110).
+  `cuMemGetHandleForAddressRange` returned `CUDA_ERROR_NOT_SUPPORTED` for all six combinations:
+  `cudaMalloc`, `cuMemAlloc` and mapped CUDA VMM, each with default and explicit PCIe export
+  flags. AMD exported 2 MiB of VRAM, but CUDA rejected it as a DMA-BUF (`NOT_SUPPORTED`) and
+  as an opaque FD (`UNKNOWN`). CUDA 13.1 documents generic DMA-BUF import only on Jetson Thor
+  onward. No forward importer was reached, no peer traffic or raw KFD import ran, and all
+  readable PCIe Advanced Error Reporting counters were unchanged.
+- **Topology is a separate gate.** DRM PRIME attachment may establish a BAR1 mapping without
+  traffic. HIP OpaqueFd internally calls ROCr's interop mapping API, and the installed KFD
+  metadata check rejects foreign exporters before those APIs reach the raw import/map ioctls.
+  The installed R9700 at `0000:13:00.0` is behind the Gen4 x4 chipset uplink and shares IOMMU
+  group 21 with storage and networking devices. The pending hot helper in the CPU-connected,
+  bifurcated Gen5 x8 slot cannot resolve the tested export failure by changing the importer;
+  if export becomes available, its attachment, latency and contention with both helpers need
+  separate tests. Raw KFD import and peer traffic are deferred until an operator is available
+  and a reboot is acceptable. Protecting a raw import's CPU-only `PROT_NONE` reservation would
+  not invalidate the imported BO: that alias has no CPU pages or SVM/userptr notifier. The probe
+  does not qualify a production transport or queue-eviction remedy.
 - Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
   everywhere:
 
