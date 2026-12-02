@@ -2305,6 +2305,43 @@ final P5 parity recheck, excluding waits and pre-run idle checks.
 changed and neither advanced to P5 or served A/B. The
 [C12 helper trace and Op results](#s12g-r9700-iq-chain) separate IQ busy time from launch gaps.
 
+#### M4 integration qualification (2026-12-02)
+
+Merged S12a profiling, S12b telemetry, S12c mHC coefficient overlap, S12d Engram gather
+overlap through `32d64a8e7`, S12g HIP comment corrections and results, S12h dense bandwidth
+results, and the S12k C16/3M experiment record, in that order. The only conflict was in this plan;
+both records were kept. The merge `c5f0bd434` excludes later S12d commits and C16 experiment code.
+The tested head `b8988dff4` separately gates P5's scripted expert exchanges on HIP, fixing a
+non-HIP link failure already present at the integration base. The non-HIP product CLI rejected
+helper-free `--expert-residency adaptive` on the Coder artifact; P5's refusal matches that contract.
+
+- **Build and unit tests.** Full Release builds with and without HIP passed with `-Werror`
+  in `ninfer-builder-dual-gpu` (`/build/deepseek-m4` and `/build/deepseek-m4-nohip`; CUDA 13.1.115,
+  RTX 5090 `sm_120a`, one gfx1201 R9700 at `0000:13:00.0`). Changed clang-tidy against
+  `e434acd66` covered 38 translation units with no diagnostics. Pre-commit and all 23 host checks
+  passed, including the DeepSeek grammar suite. `run-unit-tests.sh --fast` in the HIP build,
+  split by device use, had 215 passes and one skip (27B DFlash load-plan artifact unavailable).
+  The Flash-Next KV tier test needed a shorter `TMPDIR` under the build volume and passed there.
+- **DeepSeek P3.** Both helper residency modes (static and adaptive) passed all eight teacher-forced
+  1,024-token panels. Mean KL, p99 KL and top-1 agreement against the exact oracle were
+  0.02261 / 0.43568 / 0.96472 in both modes, against the matched FP8 envelope of
+  0.03426 / 0.54627 / 0.95227. Adaptive residency completed 37 primary↔RAM exchanges.
+- **DeepSeek P5.** Both adaptive runs on twelve coding panels (`--speed-rounds 0`) had bitwise
+  graph/eager agreement at matched residency, batched and verify logits within the route floor,
+  and zero sampling mismatches. Both verified all 7,680 settled records after 14 primary↔RAM
+  exchanges with the helper and 313 without. With timing enabled, the helper run reported 672
+  valid captured decode/verify forwards and no invalid records.
+- **Engine and Flash-Next parity.** The DeepSeek real suite with the DSpark companion passed
+  primary-only static, helper static, and helper adaptive, including admission, cancellation,
+  constrained JSON and tools, and greedy and p-less DSpark. The adaptive run completed live
+  helper↔RAM exchanges. Flash-Next's adaptive helper Engine suite passed and moved records between
+  the GPUs. Its C4/K3 fixed-work `lanes-time` smoke produced all four lane count digests, a packet
+  digest, and 64 valid two-sided timing records.
+
+The locked GPU jobs took 33 min 37 s, excluding idle checks and lock waits. The last job ended
+before 06:00 CST. These are correctness regressions, not speed or mailbox reliability
+qualification; no model run hit a mailbox deadline.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
