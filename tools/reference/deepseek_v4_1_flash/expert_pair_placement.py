@@ -75,20 +75,30 @@ def record_bytes(path: Path) -> np.ndarray:
     return np.array(sizes, dtype=np.int64)
 
 
-def probabilities() -> np.ndarray:
+def compiled_counts() -> np.ndarray:
     text = COUNTS_HEADER.read_text()
-    counts = np.array([int(n) for n in re.findall(r"(\d+)ULL", text)], dtype=np.float64)
-    counts = counts.reshape(LAYERS, EXPERTS)
+    return np.array([int(n) for n in re.findall(r"(\d+)ULL", text)]).reshape(LAYERS, EXPERTS)
+
+
+def probabilities(counts: np.ndarray) -> np.ndarray:
+    counts = np.asarray(counts, dtype=np.float64)
+    if counts.shape != (LAYERS, EXPERTS) or not np.all(np.isfinite(counts) & (counts >= 0)):
+        raise ValueError("expected nonnegative finite counts for each routed record")
     layer_total = counts.sum(axis=1, keepdims=True)
     uniform = np.full_like(counts, ROUTES / EXPERTS)
     return np.divide(ROUTES * counts, layer_total, out=uniform, where=layer_total != 0).clip(0, 1)
 
 
-def decode_bottleneck(read_seconds, compact_columns, reached, cold_link):
+def decode_sides(read_seconds, compact_columns, reached, cold_link):
     """Busy seconds of one layer, with the primary link carrying both envelopes."""
     primary = read_seconds[0] + 0.68e-3 / LAYERS + sum(compact_columns) * COLUMN_BYTES / FAST_LINK
     hot = read_seconds[1] + 30e-6 * reached[0] + compact_columns[0] * COLUMN_BYTES / FAST_LINK
     cold = read_seconds[2] + 30e-6 * reached[1] + compact_columns[1] * COLUMN_BYTES / cold_link
+    return primary, hot, cold
+
+
+def decode_bottleneck(read_seconds, compact_columns, reached, cold_link):
+    primary, hot, cold = decode_sides(read_seconds, compact_columns, reached, cold_link)
     return np.maximum(np.maximum(primary, hot), cold)
 
 
@@ -113,8 +123,8 @@ class Placement:
 
 
 class Oracle:
-    def __init__(self, sizes: np.ndarray):
-        q = probabilities()
+    def __init__(self, sizes: np.ndarray, counts: np.ndarray | None = None):
+        q = probabilities(compiled_counts() if counts is None else counts)
         hits = np.array([[1 - math.pow(1 - p, int(t)) for t in ROUNDS] for p in q.ravel()])
         rank_weight = (hits * WEIGHTS).sum(axis=1)
         self.order = np.argsort(-rank_weight, kind="stable")
