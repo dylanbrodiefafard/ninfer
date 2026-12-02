@@ -2248,8 +2248,8 @@ same partition, so their compact maps also determine which partial additions are
 symmetric directed-prefix search is not the symmetric water-fill arm below. Because another
 request in the batch can change the selected partition and the BF16 helper partials, even greedy
 output can depend on co-batching. Require exact agreement for a fixed route and batch, but use
-the P5 route floors across different batchings or side assignments. Price the separate partition
-launch and calibrate on the installed pair before making a speed claim.
+the P5 route floors across different batchings or side assignments. Calibrate the fused partition and mailbox
+control on the installed pair before making a speed claim.
 
 **S12j single-primary qualification (2026-12-02).** On the RTX 5090 (`sm_120a`, CUDA 13.1),
 `ninfer_iq_pair_round_partition_test` matched its exact oracle in CPU and CUDA modes, including
@@ -2409,10 +2409,44 @@ uses wall time including prefill. The two pairs agree on the main result.
 | Prose | 8 | 122.4 → 120.8 | −1.3% | −1.6% |
 | Prose | 12 | 136.8 → 136.2 | −0.4% | −0.4% |
 
-Keep primary flex **off by default**. The benefit at code C8 did not generalize; where copies
-are published the extra partition remains on the per-layer path, and these measurements do not
-isolate its cost from route changes or refill. Two-helper hardware and live DMA headroom remain
+Keep primary flex **off by default**. The benefit at code C8 did not generalize; the measured
+one-helper path launches a separate partition when copies are published, and these measurements
+do not isolate its cost from route changes or refill. Two-helper hardware and live DMA headroom remain
 unqualified. GPU execution totaled 26 min 38 s excluding lock waits and idle checks.
+
+###### S13e pair mailbox control
+
+Pair decode and verification use one 5090 launch to publish both compact A8 packets and one to
+collect and add both BF16 responses. Each bank has an independent publishing CTA and wire word.
+On the mirrored path both CTAs evaluate the same partition without a cross-CTA rendezvous;
+only H1's CTA writes P's inclusion mask. The durable path uses its existing exclusion masks.
+Publish writes the packet directly into its mapped slot, preserving the Split48 write guard on
+H1, mapped import on H2, and SKIP on both. The pair allocates only the compact maps and counts
+in primary VRAM for decode transport; one-helper decode and prefill retain their staging. The
+acquisition kernel stages H1 then H2 from the
+mapped responses in registers and adds them to the local FP32 result in that order, skipping
+absent adds. One leader records CUDA failures in that order; host cross-abort and final failure
+selection are unchanged. Neither one-helper decode nor either prefill path uses this fusion.
+
+When timing is enabled, each bank keeps its own `RoundSides` samples, clocks and actual import
+route. The ordered H2 wait starts after H1 staging on the timing CTA. These are exposed waits on
+that CTA, not aggregate or independently measured helper idle times. The separate compaction,
+publish, acquire and join Ops serve as the exact comparison in the mapped-host mock; they are
+not a pair execution mode. The one-helper control's 91–98% execution fill (S13c) does not support
+a launch-spacing speed claim. Price the eliminated copies and concurrent publications on the
+actual pair; a 5090-only mock cannot establish PCIe visibility from HIP or real pair speed.
+
+**Qualification (2026-12-02, RTX 5090, `sm_120a`, CUDA 13.1).** At widths spanning 1–96
+columns, the CUDA graph mock matched the separate chain on both request words, compact
+maps/counts, all four packet planes, the primary mask and ordered FP32 sums. The CPU scalar
+oracle independently checked packet formation and the ordered accumulation.
+The CUDA test replayed fresh sequences and exercised SKIP, odd widths, mapped and Split48
+publication, malformed responses, a simulated host cross-abort and the Hot DMA seal, and checked
+independent bank timing stamps. The separate IQ partition tests and five focused CPU tests
+passed; the pair mock passed memcheck, racecheck, synccheck and initcheck. HIP-on/off Release
+`-Werror` builds and changed-line clang-tidy passed. The six locked 5090 jobs used about 12 s of
+execution excluding queue and idle checks. No R9700 ran; pair timing, physical transport and
+admission qualification remain pending.
 
 #### S11a adaptive expert residency
 

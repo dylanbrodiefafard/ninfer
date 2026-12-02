@@ -6,7 +6,13 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include <array>
 #include <cstdint>
+#include <variant>
+
+namespace ninfer {
+struct ExpertMailboxView;
+}
 
 namespace ninfer::ops {
 
@@ -74,6 +80,49 @@ struct IqPairRoundCost {
  */
 void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility,
                              const IqPairRoundCost& cost, Tensor& partition, cudaStream_t stream);
+
+// Two independent primary-ring mailboxes in Hot, Cold order. Each bank borrows a CUDA alias
+// and stream-owned VRAM for a compact map of T I32 entries and one U32 count. The maps and counts
+// are disjoint, stay live through acquire, and are rewritten by each layer in stream order.
+struct IqPairMailboxBank {
+    const ExpertMailboxView& view;
+    std::int32_t* map;
+    std::uint32_t* count;
+};
+
+using IqPairMailbox = std::array<IqPairMailboxBank, 2>;
+
+struct IqPairDurableMasks {
+    std::array<Tensor, 2> excluded;
+};
+
+struct IqPairMirrorDispatch {
+    Tensor eligibility;
+    IqPairRoundCost cost;
+    Tensor primary;
+};
+
+using IqPairMailboxDispatch = std::variant<IqPairDurableMasks, IqPairMirrorDispatch>;
+
+// One graph-capturable launch selects the round assignment (when dispatching mirrors) and
+// publishes both compact A8 requests directly into their mapped slots. Stable compact order,
+// route bits, SKIP and wire-guard behavior match iq_expert_partition + mailbox publication.
+// Eligibility/costs follow iq_pair_round_partition; `primary` receives its six inclusion words.
+// With a durable assignment the exclusion masks are I32 [6] and no primary mask is written.
+// Both banks have the IQ layout and capacity >= T, 1 <= T <= 96. The caller owns the mailbox
+// aliases and keeps all data live and inputs/outputs disjoint until stream work is done. Host
+// shape violations throw std::invalid_argument before enqueue; wire errors latch per bank.
+void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
+                             const Tensor& route_weights, const IqPairMailboxDispatch& dispatch,
+                             const IqPairMailbox& banks, std::uint32_t layer, cudaStream_t stream);
+
+// After local work, one capturable launch consumes the matching BF16 responses directly from
+// the aliases and updates aligned FP32 y [5120,T] (disjoint from both banks). Each present add
+// rounds in FP32, Hot then Cold; absent columns are not added. Uses the maps/counts from the
+// publication for this layer. Failure drains without reading that bank's payload; no partial
+// output is licensed on failure. Host errors and buffer lifetimes follow publication.
+void iq_pair_mailbox_acquire_join(const IqPairMailbox& banks, std::uint32_t layer, Tensor& y,
+                                  cudaStream_t stream);
 
 // Expert id of a compact route entry the helper does not own (iq_clamped_experts_helper's
 // inactive id).

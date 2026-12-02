@@ -36,7 +36,8 @@ struct ExpertHelperMemory {
 // model family's mailbox geometry g (expert_mailbox_geometry): an unsplit round uses the primary
 // ring's, the halves of a pipelined round one ring each (first half on the primary ring). Compact
 // VRAM sources: the target's partition Op writes compact_*, then core owns the guarded mapped
-// copy; the BF16 remote partial feeds the join.
+// copy; the BF16 remote partial feeds the join. The IQ pair uses the mapped slots directly:
+// only mailbox, compact_map and compact_count are present.
 struct ExpertRoundPanels {
     ExpertMailboxView mailbox;
     // U32[experts / 32] (16 MoE, 6 IQ): the layer's routed local set of this ring's packet that the
@@ -108,6 +109,9 @@ inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
 // the second helper's bank (ExpertHelperPlacement::cold).
 enum class ExpertHelperRole : std::uint8_t { Hot, Cold };
 
+// The IQ pair writes and reads the mapped slots directly, retaining only map/count in VRAM.
+enum class ExpertDecodeStorage : std::uint8_t { Staged, Direct };
+
 // Poll checks the HIP event without waiting. Wait sleeps between checks and is used by
 // diagnostics and helper teardown. If an abandoned readback is still in flight at teardown,
 // Wait uses the readback's original deadline rather than starting a new timeout.
@@ -149,7 +153,7 @@ public:
     ExpertHelper(const ExpertOffloadModel& model, std::string_view pci, ExpertHelperRole role,
                  std::int32_t lanes, std::int32_t round_width, std::uint32_t prefill_tokens,
                  HelperPipeline pipeline, const ExpertSideTable& sides,
-                 ExpertResidencyMode residency, void* cuda_stream);
+                 ExpertResidencyMode residency, ExpertDecodeStorage decode, void* cuda_stream);
     [[nodiscard]] ExpertHelperRole role() const noexcept;
     // This helper's bank budget for planning, with registration_bytes of helper VRAM held for
     // the RAM pool's registration: the free VRAM at construction less foreign use and that
@@ -210,18 +214,6 @@ public:
     [[nodiscard]] bool settle_for_teardown() noexcept;
     ExpertHelper(const ExpertHelper&)            = delete;
     ExpertHelper& operator=(const ExpertHelper&) = delete;
-    // CUDA device bytes of the helper's panels for `model`'s family: each ring's ExpertRoundPanels
-    // (routed local set, partials and compact sources; with a split ring also the halves' round
-    // inputs and write scales) for decode/verify rounds of up to max_tokens in
-    // [1, kExpertMailboxMaxTokens] columns and second halves of pipelined rounds of up to
-    // split_tokens in [0, kExpertMailboxMaxTokens] columns (0: no pipelined round, no split ring).
-    // Only the split ring needs the round-wide routed-id panel of max_tokens columns the second
-    // half admits from. The total also includes the side table and the prefill panels for
-    // requests of prefill_tokens.
-    [[nodiscard]] static std::size_t cuda_device_bytes(const ExpertOffloadModel& model,
-                                                       std::uint32_t max_tokens,
-                                                       std::uint32_t split_tokens,
-                                                       std::uint32_t prefill_tokens);
     // Columns of the widest second half among the round shapes (batch in [1, lanes], width in
     // [1, round_width]) the policy pipelines: the split ring's capacity, 0 when none qualifies.
     [[nodiscard]] static std::uint32_t split_capacity(HelperPipeline pipeline, std::int32_t lanes,

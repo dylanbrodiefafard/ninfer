@@ -8,7 +8,8 @@ namespace {
 // Logical PCIe payload: no headers, sequence polls, mirror fills or lookahead staging. The
 // 5090 publishes N compact rows, the R9700 imports N (all T on the DMA route), and both move N
 // result rows. The 5090 also fetches any demand records absent from VRAM.
-void set_link_bytes(RoundSides& sides, ExpertMailboxGeometry geometry) noexcept {
+void set_link_bytes(RoundSides& sides, ExpertMailboxGeometry geometry,
+                    ExpertImportRoute route) noexcept {
     sides.link_5090_bytes      = static_cast<double>(sides.tail.record_bytes);
     const double request_bytes = static_cast<double>(kExpertActivationBytes + geometry.scale_bytes +
                                                      2 * expert_route_plane_bytes(geometry));
@@ -18,7 +19,7 @@ void set_link_bytes(RoundSides& sides, ExpertMailboxGeometry geometry) noexcept 
         for (std::size_t layer = 0; layer < sides.layers; ++layer) {
             const PacketCounts& packet = sides.packets[ring][layer];
             const auto read =
-                packet.columns >= kExpertMailboxDmaTokens ? packet.columns : packet.tokens;
+                expert_request_dma(route, packet.columns) ? packet.columns : packet.tokens;
             sides.link_5090_bytes += packet.tokens * (request_bytes + response_bytes);
             sides.link_r9700_bytes += read * request_bytes + packet.tokens * response_bytes;
         }
@@ -40,8 +41,9 @@ RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda, const ExpertHipR
                               const LayerPackets& packets, const TailDemand& tail,
                               ExpertMailboxGeometry geometry, RoundShape shape,
                               std::uint32_t first_tokens, double hip_ticks_per_us, float replay_ms,
-                              RoundEnds previous) noexcept {
-    RoundSides sides = invalid_helper_round(shape, packets, tail, geometry, replay_ms, previous);
+                              RoundEnds previous, ExpertImportRoute route) noexcept {
+    RoundSides sides =
+        invalid_helper_round(shape, packets, tail, geometry, replay_ms, previous, route);
     if (sides.layers == 0 || !(hip_ticks_per_us > 0.0) || shape.split != (first_tokens != 0)) {
         return sides;
     }
@@ -88,7 +90,7 @@ RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda, const ExpertHipR
     sides.hip_span_us =
         elapsed_us(hip.hip[0][0].import_start, hip.round_end, hip_ticks_per_us, ordered);
     if (!ordered) {
-        return invalid_helper_round(shape, packets, tail, geometry, replay_ms, previous);
+        return invalid_helper_round(shape, packets, tail, geometry, replay_ms, previous, route);
     }
     sides.valid = true;
     sides.ends  = {.cuda = last.acquire_end, .hip = hip.round_end};
@@ -97,7 +99,8 @@ RoundSides helper_round_sides(const ExpertCudaRoundTimes& cuda, const ExpertHipR
 
 RoundSides invalid_helper_round(RoundShape shape, const LayerPackets& packets,
                                 const TailDemand& tail, ExpertMailboxGeometry geometry,
-                                float replay_ms, RoundEnds previous) noexcept {
+                                float replay_ms, RoundEnds previous,
+                                ExpertImportRoute route) noexcept {
     const std::uint32_t layers = expert_mailbox_geometry_valid(geometry) ? geometry.layers : 0;
     RoundSides sides{.shape     = shape,
                      .layers    = layers,
@@ -107,7 +110,7 @@ RoundSides invalid_helper_round(RoundShape shape, const LayerPackets& packets,
                      .packets   = packets,
                      .tail      = tail,
                      .ends      = previous};
-    set_link_bytes(sides, geometry);
+    set_link_bytes(sides, geometry, route);
     return sides;
 }
 

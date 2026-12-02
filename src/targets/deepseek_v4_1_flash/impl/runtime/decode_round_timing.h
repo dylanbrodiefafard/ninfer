@@ -4,6 +4,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/expert_helper_pci.h"
 #include "runtime/expert_offload/round_timing.h"
 
 #include <array>
@@ -12,9 +13,10 @@
 #include <map>
 #include <memory>
 #include <ostream>
+#include <span>
 
 namespace ninfer::runtime::expert_offload {
-class ExpertHelper;
+class ExpertHelperSet;
 }
 
 namespace ninfer::targets::deepseek_v4_1_flash {
@@ -30,19 +32,19 @@ public:
     // Null unless NINFER_DEEPSEEK_ROUND_TIMING is set to the number of forwards to skip.
     // A malformed value throws std::invalid_argument; device allocation errors propagate.
     [[nodiscard]] static std::unique_ptr<DecodeRoundTiming>
-    from_environment(const DeviceContext& device, std::int32_t max_columns);
+    from_environment(const DeviceContext& device, std::int32_t max_columns, std::size_t banks);
 
-    [[nodiscard]] ExpertCudaRoundTimes* device_stamps() const noexcept {
-        return static_cast<ExpertCudaRoundTimes*>(device_stamps_.p);
+    [[nodiscard]] std::span<ExpertCudaRoundTimes> device_stamps() const noexcept {
+        return {static_cast<ExpertCudaRoundTimes*>(device_stamps_.p), bank_count_};
     }
 
     // Returns true for a measured round, which must enqueue its readback and settle once.
     [[nodiscard]] bool begin();
     // Throws std::logic_error if columns is outside the allocated readback capacity.
     void enqueue_readback(const Forward& forward, std::int32_t columns, cudaStream_t stream);
-    // Requires both devices to have joined the round and the executed placement to be live.
+    // Requires the primary and all helper banks to have joined, with the executed placement live.
     void settle(runtime::expert_offload::RoundShape shape,
-                const runtime::expert_offload::ExpertHelper& helper,
+                const runtime::expert_offload::ExpertHelperSet& helpers,
                 const ExpertPlacement& experts);
     void write_report(std::ostream& out) const;
 
@@ -65,15 +67,21 @@ private:
         std::array<std::uint64_t, kReuseWindows.size()> reused{};
     };
 
-    DecodeRoundTiming(const DeviceContext& device, std::int32_t max_columns, std::uint64_t skip);
+    struct BankTiming {
+        runtime::expert_offload::RoundEnds ends;
+        runtime::expert_offload::RoundTimingLedger ledger;
+    };
+
+    DecodeRoundTiming(const DeviceContext& device, std::int32_t max_columns, std::uint64_t skip,
+                      std::size_t banks);
 
     const std::int32_t max_columns_;
+    const std::size_t bank_count_;
     std::uint64_t skip_;
     CudaEventTimer timer_;
     DeviceBuffer device_stamps_;
     PinnedHostBuffer stamps_, routes_;
-    runtime::expert_offload::RoundEnds ends_;
-    runtime::expert_offload::RoundTimingLedger ledger_;
+    std::array<BankTiming, kMaxExpertHelpers> banks_;
     std::map<runtime::expert_offload::RoundShape, TailStats> tail_stats_;
     // Most recent measured decode/verify round that looked up this record while it was in RAM.
     std::array<std::uint64_t, static_cast<std::size_t>(kLayers) * kExperts> last_tail_round_{};

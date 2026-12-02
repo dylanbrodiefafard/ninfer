@@ -2,6 +2,7 @@
 // parameters and dispatch to the launcher. Host-compiled; never includes the kernel code.
 #include "ninfer/ops/iq_expert_partition.h"
 
+#include "core/expert_mailbox_protocol.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ops/common/i8g32_activation_check.h"
 #include "ops/launcher/iq_expert_partition.h"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -21,19 +23,76 @@ void require(bool condition, const char* op, const char* what) {
     if (!condition) { throw std::invalid_argument(std::string(op) + ": " + what); }
 }
 
-bool is_tensor(const Tensor& t, DType dtype, std::int32_t ne0, std::int32_t ne1) {
-    return t.dtype == dtype && t.ne[0] == ne0 && t.ne[1] == ne1 && t.ne[2] == 1 && t.ne[3] == 1 &&
-           t.is_contiguous() && t.data != nullptr &&
-           (reinterpret_cast<std::uintptr_t>(t.data) % 16) == 0;
+bool aligned(const void* ptr) {
+    return ptr != nullptr && (reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0;
 }
 
-bool overlaps(const Tensor& a, const Tensor& b) {
+bool is_tensor(const Tensor& t, DType dtype, std::int32_t ne0, std::int32_t ne1) {
+    return t.dtype == dtype && t.ne[0] == ne0 && t.ne[1] == ne1 && t.ne[2] == 1 && t.ne[3] == 1 &&
+           t.is_contiguous() && aligned(t.data);
+}
+
+bool overlaps(const Tensor& a, const Tensor& b, std::size_t b_bytes) {
     const auto a_begin = reinterpret_cast<std::uintptr_t>(a.data);
     const auto b_begin = reinterpret_cast<std::uintptr_t>(b.data);
-    return a_begin < b_begin + b.bytes() && b_begin < a_begin + a.bytes();
+    return a_begin <= b_begin ? b_begin - a_begin < a.bytes() : a_begin - b_begin < b_bytes;
+}
+
+bool overlaps(const Tensor& a, const Tensor& b) { return overlaps(a, b, b.bytes()); }
+
+// A column slice still strides across the original group's capacity. Its address range extends
+// through the last group's last live column, beyond Tensor::bytes() for a padded layout.
+std::size_t activation_span_bytes(const Tensor& plane, const char* op) {
+    const auto columns_bytes = static_cast<std::size_t>(plane.ne[1]) * plane.nb[1];
+    const auto stride        = static_cast<std::size_t>(plane.nb[2]);
+    const auto last_group    = static_cast<std::size_t>(plane.ne[2] - 1);
+    require(last_group <= (std::numeric_limits<std::size_t>::max() - columns_bytes) / stride, op,
+            "activation address range overflows");
+    return last_group * stride + columns_bytes;
 }
 
 constexpr std::int32_t kGroups = kIqExpertHidden / detail::kI8G32GroupRows;
+static_assert(kIqExpertHidden == kExpertActivationBytes);
+
+void validate_pair_cost(const IqPairRoundCost& cost, const char* op) {
+    for (const auto& side : {cost.primary, cost.hot, cost.cold}) {
+        require(side.column_ns > 0 && side.column_ns <= kIqPairMaxColumnNs && side.record_ns > 0 &&
+                    side.record_ns <= kIqPairMaxServiceNs && side.fixed_ns <= kIqPairMaxServiceNs,
+                op, "costs out of bounds");
+    }
+    require(cost.host_extra_record_ns <= kIqPairMaxServiceNs, op, "host cost out of bounds");
+}
+
+std::array<Tensor, 4> validate_mailboxes(const IqPairMailbox& banks, std::uint32_t layer,
+                                         std::int32_t tokens, const char* op) {
+    require(tokens >= 1 && tokens <= kIqPartitionMaxTokens, op, "T must be in [1,96]");
+    require(banks[0].view.control != banks[1].view.control &&
+                banks[0].view.failure != banks[1].view.failure &&
+                (banks[0].view.cuda_times == nullptr ||
+                 banks[0].view.cuda_times != banks[1].view.cuda_times),
+            op, "the two banks need independent control, failure and timestamp lines");
+    for (const auto& bank : banks) {
+        const auto& view = bank.view;
+        require(view.ring == ExpertDecodeRing::Primary &&
+                    expert_mailbox_geometry_valid(view.geometry) && layer < view.geometry.layers &&
+                    view.geometry.routes == kIqExpertRoutesPerToken &&
+                    view.geometry.scale_bytes == kGroups * sizeof(float) &&
+                    view.geometry.result_bytes == kIqExpertHidden * sizeof(ExpertDecodeResult) &&
+                    view.capacity >= static_cast<std::uint32_t>(tokens) &&
+                    view.capacity <= kIqPartitionMaxTokens,
+                op, "each bank needs an IQ primary slot of capacity T..96 at this layer");
+        require(aligned(bank.map) && aligned(bank.count), op, "unaligned map or count");
+    }
+    const std::array scratch{
+        Tensor(banks[0].map, DType::I32, {tokens}), Tensor(banks[0].count, DType::I32, {1}),
+        Tensor(banks[1].map, DType::I32, {tokens}), Tensor(banks[1].count, DType::I32, {1})};
+    for (std::size_t i = 0; i < scratch.size(); ++i) {
+        for (std::size_t j = i + 1; j < scratch.size(); ++j) {
+            require(!overlaps(scratch[i], scratch[j]), op, "bank maps and counts must be disjoint");
+        }
+    }
+    return scratch;
+}
 
 } // namespace
 
@@ -50,16 +109,84 @@ void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility
             "partition must be aligned contiguous I32 [8,3]");
     require(!overlaps(partition, expert_ids) && !overlaps(partition, eligibility), kOp,
             "the output must be disjoint from both inputs");
-    for (const auto& side : {cost.primary, cost.hot, cost.cold}) {
-        require(side.column_ns > 0 && side.column_ns <= kIqPairMaxColumnNs && side.record_ns > 0 &&
-                    side.record_ns <= kIqPairMaxServiceNs && side.fixed_ns <= kIqPairMaxServiceNs,
-                kOp, "costs out of bounds");
-    }
-    require(cost.host_extra_record_ns <= kIqPairMaxServiceNs, kOp, "host cost out of bounds");
+    validate_pair_cost(cost, kOp);
     detail::iq_pair_round_partition_launch(static_cast<const std::int32_t*>(expert_ids.data),
                                            static_cast<const std::uint32_t*>(eligibility.data),
                                            cost, static_cast<std::uint32_t*>(partition.data),
                                            tokens, stream);
+}
+
+void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
+                             const Tensor& route_weights, const IqPairMailboxDispatch& dispatch,
+                             const IqPairMailbox& banks, std::uint32_t layer, cudaStream_t stream) {
+    constexpr const char* kOp = "iq_pair_mailbox_publish";
+    const auto tokens         = detail::validate_i8g32_activation(x, kIqExpertHidden, kOp);
+    const auto scratch        = validate_mailboxes(banks, layer, tokens, kOp);
+    require(is_tensor(expert_ids, DType::I32, kIqExpertRoutesPerToken, tokens), kOp,
+            "expert_ids must be aligned contiguous I32 [6,T]");
+    require(is_tensor(route_weights, DType::FP32, kIqExpertRoutesPerToken, tokens), kOp,
+            "route_weights must be aligned contiguous FP32 [6,T]");
+    const auto codes_bytes  = activation_span_bytes(x.codes, kOp);
+    const auto params_bytes = activation_span_bytes(x.group_params, kOp);
+    const auto check_inputs = [&](const Tensor& output) {
+        require(!overlaps(output, x.codes, codes_bytes) &&
+                    !overlaps(output, x.group_params, params_bytes) &&
+                    !overlaps(output, expert_ids) && !overlaps(output, route_weights),
+                kOp, "outputs must be disjoint from activations, ids and weights");
+    };
+    for (const auto& panel : scratch) { check_inputs(panel); }
+
+    std::array<const std::uint32_t*, 2> excluded{};
+    const std::uint32_t* eligibility = nullptr;
+    std::uint32_t* primary           = nullptr;
+    IqPairRoundCost cost{};
+    if (const auto* mirrors = std::get_if<IqPairMirrorDispatch>(&dispatch)) {
+        require(is_tensor(mirrors->eligibility, DType::I32, kIqPairMaskStrideWords,
+                          kIqPairEligibilityPlanes),
+                kOp, "eligibility must be aligned contiguous I32 [8,6]");
+        require(is_tensor(mirrors->primary, DType::I32, kIqExpertMaskWords, 1), kOp,
+                "primary must be aligned contiguous I32 [6]");
+        validate_pair_cost(mirrors->cost, kOp);
+        check_inputs(mirrors->primary);
+        require(!overlaps(mirrors->primary, mirrors->eligibility), kOp,
+                "primary output must be disjoint from eligibility");
+        for (const auto& panel : scratch) {
+            require(!overlaps(panel, mirrors->primary) && !overlaps(panel, mirrors->eligibility),
+                    kOp, "bank maps and counts must be disjoint from primary and eligibility");
+        }
+        eligibility = static_cast<const std::uint32_t*>(mirrors->eligibility.data);
+        primary     = static_cast<std::uint32_t*>(mirrors->primary.data);
+        cost        = mirrors->cost;
+    } else {
+        const auto& masks = std::get<IqPairDurableMasks>(dispatch).excluded;
+        for (std::size_t bank = 0; bank < banks.size(); ++bank) {
+            require(is_tensor(masks[bank], DType::I32, kIqExpertMaskWords, 1), kOp,
+                    "each exclusion mask must be aligned contiguous I32 [6]");
+            for (const auto& panel : scratch) {
+                require(!overlaps(panel, masks[bank]), kOp,
+                        "bank maps and counts must be disjoint from exclusion masks");
+            }
+            excluded[bank] = static_cast<const std::uint32_t*>(masks[bank].data);
+        }
+    }
+    detail::iq_pair_mailbox_publish_launch(x, static_cast<const std::int32_t*>(expert_ids.data),
+                                           static_cast<const float*>(route_weights.data),
+                                           eligibility, cost, primary, excluded, banks, layer,
+                                           tokens, stream);
+}
+
+void iq_pair_mailbox_acquire_join(const IqPairMailbox& banks, std::uint32_t layer, Tensor& y,
+                                  cudaStream_t stream) {
+    constexpr const char* kOp = "iq_pair_mailbox_acquire_join";
+    const auto tokens         = y.ne[1];
+    const auto scratch        = validate_mailboxes(banks, layer, tokens, kOp);
+    require(is_tensor(y, DType::FP32, kIqExpertHidden, tokens), kOp,
+            "y must be aligned contiguous FP32 [5120,T]");
+    for (const auto& panel : scratch) {
+        require(!overlaps(y, panel), kOp, "y must be disjoint from bank maps and counts");
+    }
+    detail::iq_pair_mailbox_acquire_join_launch(banks, layer, static_cast<float*>(y.data), tokens,
+                                                stream);
 }
 
 void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,

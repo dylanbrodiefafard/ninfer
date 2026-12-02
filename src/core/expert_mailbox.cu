@@ -71,10 +71,11 @@ __global__ void __launch_bounds__(kCopyThreads)
             std::uint64_t hold_ns) {
     __shared__ bool writable;
     const bool guarded = expert_request_dma(view.import_route, tokens);
+    const auto slot    = expert_wire_cuda::decode_slot(view, layer);
     expert_wire_cuda::Ingress round{};
     if (threadIdx.x == 0) {
         round    = expert_wire_cuda::ingress(view);
-        writable = !guarded || expert_wire_cuda::claim_writer(view, layer, round.sequence);
+        writable = !guarded || expert_wire_cuda::claim_writer(slot, layer, round.sequence);
         if constexpr (kHeld) {
             const std::uint64_t start = expert_wire_cuda::now_ns();
             while (writable && expert_wire_cuda::now_ns() - start < hold_ns) { __nanosleep(1000); }
@@ -95,7 +96,7 @@ __global__ void __launch_bounds__(kCopyThreads)
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x != 0) { return; }
-    expert_wire_cuda::publish_request(view, layer, tokens, n, round);
+    expert_wire_cuda::publish_request(slot, layer, tokens, n, round);
     if (guarded) {
         expert_wire_cuda::Sequence(view.slots[layer].request->copy_guard)
             .store(0, cuda::memory_order_release);
@@ -131,8 +132,9 @@ __global__ void __launch_bounds__(kCopyThreads)
     }
     if (first >= n) { return; }
     if (threadIdx.x == 0) {
-        valid = blockIdx.x == 0 ? expert_wire_cuda::acquire_response(view, layer, n)
-                                : expert_wire_cuda::observe_response(view, layer, n);
+        const auto slot = expert_wire_cuda::decode_slot(view, layer);
+        valid           = blockIdx.x == 0 ? expert_wire_cuda::acquire_response(slot, layer, n)
+                                          : expert_wire_cuda::observe_response(slot, layer, n);
         if (timer) {
             auto& times = view.cuda_times->cuda[static_cast<std::uint32_t>(view.ring)][layer];
             times.acquire_start = entry;

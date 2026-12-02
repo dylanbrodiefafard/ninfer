@@ -76,11 +76,14 @@ ExpertHelperSet::ExpertHelperSet(const ExpertOffloadModel& model,
         pcis_[kHot]  = options.pcis[0];
         description_ = "expert-helper set: " + options.pcis[0] + " (hot)";
     }
+    const auto decode = count_ == kMaxExpertHelpers && !moe_family(model)
+                            ? ExpertDecodeStorage::Direct
+                            : ExpertDecodeStorage::Staged;
     for (std::size_t index = 0; index < count_; ++index) {
         attributed(index, [&] {
             helpers_[index] = std::make_unique<ExpertHelper>(
                 model, pcis_[index], role_of(index), options.lanes, options.round_width,
-                options.prefill_tokens, options.pipeline, options.sides, options.residency,
+                options.prefill_tokens, options.pipeline, options.sides, options.residency, decode,
                 cuda_stream);
         });
     }

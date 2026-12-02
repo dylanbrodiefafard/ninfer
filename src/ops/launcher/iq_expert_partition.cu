@@ -1,6 +1,7 @@
 #include "ops/launcher/iq_expert_partition.h"
 
 #include "core/device.h"
+#include "core/expert_mailbox.cuh"
 #include "ninfer/ops/iq_expert_partition.h"
 #include "ninfer/ops/iq_expert_record.h"
 #include "ops/kernel/iq_pair_round_partition.h"
@@ -23,15 +24,15 @@ constexpr int kPairKeysPerThread = 3;
 constexpr int kPairKeys          = kPairThreads * kPairKeysPerThread;
 static_assert(kPairKeys == 2 * kIqExpertsPerLayer);
 
-// One CTA per layer, at most 96 columns and 192 experts. A thread gathers one column's
-// routes into shared per-expert incidence masks, and warp ballots form each bank's column
+// One CTA computes the assignment for at most 96 columns and 192 experts. A thread gathers one
+// column's routes into shared per-expert incidence masks, and warp ballots form each bank's column
 // reach. After a block barrier, threads rank active mirrored experts from those masks. The
 // block sorts the helper and primary candidates together; lane 0 scans them and emits
 // the three 16-byte-aligned mask planes. No pass rereads the global route array.
-__global__ void __launch_bounds__(kPairThreads)
-    pair_round_partition(const std::int32_t* __restrict__ ids,
-                         const std::uint32_t* __restrict__ eligibility, IqPairRoundCost cost,
-                         std::uint32_t* __restrict__ partition, int tokens) {
+__device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
+                                      const std::uint32_t* __restrict__ eligibility,
+                                      IqPairRoundCost cost, std::uint32_t* __restrict__ partition,
+                                      int tokens) {
     namespace pair = iq_pair;
     using Sort     = cub::BlockRadixSort<std::uint32_t, kPairThreads, kPairKeysPerThread>;
     __shared__ Sort::TempStorage sort;
@@ -128,6 +129,12 @@ __global__ void __launch_bounds__(kPairThreads)
     }
 }
 
+__global__ void __launch_bounds__(kPairThreads)
+    pair_round_partition(const std::int32_t* ids, const std::uint32_t* eligibility,
+                         IqPairRoundCost cost, std::uint32_t* partition, int tokens) {
+    select_pair_partition(ids, eligibility, cost, partition, tokens);
+}
+
 // A compact row is the token's A8 activation in the helper's row-major planes: for every group g,
 // the 32 codes (two 16-byte copies from the group-major I8G32 codes) at compact_codes[r][32 g]
 // and the group scale at compact_scales[r][g]. The block strides over the N rows' 160 x 2 code
@@ -163,6 +170,128 @@ struct I8G32RowPayload {
         }
     }
 };
+
+struct PairMailboxSlot {
+    expert_wire_cuda::DecodeSlot wire;
+    ExpertCudaPacketTimes* times;
+    std::int32_t* map;
+    std::uint32_t* count;
+};
+
+PairMailboxSlot pair_slot(const IqPairMailboxBank& bank, std::uint32_t layer) {
+    const auto& view = bank.view;
+    return {expert_wire_cuda::decode_slot(view, layer),
+            view.cuda_times == nullptr ? nullptr : &view.cuda_times->cuda[0][layer], bank.map,
+            bank.count};
+}
+
+struct PairRequest {
+    PairMailboxSlot slot;
+    const std::uint32_t* excluded;
+    std::int8_t* codes;
+    float* scales;
+    std::int32_t* ids;
+    float* weights;
+    bool guarded;
+};
+
+struct PairPublish {
+    PairRequest request[2];
+    const std::uint32_t* eligibility;
+    IqPairRoundCost cost;
+    std::uint32_t* primary;
+};
+
+// Two 128-thread CTAs, one per mailbox. On the mirror route both independently select the
+// same partition in shared memory so neither waits for a different SM; only Hot writes the
+// primary mask. A thread computes all six routes of its token. Warp ballots and a block
+// barrier give the stable compact index; a shared inverse map lets the block stripe the
+// I8G32-to-A8 copy directly into the pinned slot. Only the slot leader touches the guard and
+// publication word. Every payload writer fences at system scope before the final CTA barrier.
+template <bool kMirrors>
+__global__ void __launch_bounds__(kPairThreads)
+    pair_mailbox_publish(I8G32RowPayload::Args input, const std::int32_t* ids, const float* weights,
+                         PairPublish publish, std::uint32_t layer, int tokens) {
+    namespace wire      = expert_wire_cuda;
+    const auto& request = publish.request[blockIdx.x];
+    const int thread    = static_cast<int>(threadIdx.x);
+    const int lane      = thread % 32;
+    const int warp      = thread / 32;
+    wire::Ingress round{};
+    if (thread == 0) { round = wire::ingress(request.slot.wire); }
+
+    const std::uint32_t* excluded = request.excluded;
+    if constexpr (kMirrors) {
+        __shared__ std::uint32_t partition[kIqPairPartitionPlanes * kIqPairMaskStrideWords];
+        select_pair_partition(ids, publish.eligibility, publish.cost, partition, tokens);
+        __syncthreads();
+        if (blockIdx.x == 0 && thread < IqPartition::kMaskWords) {
+            publish.primary[thread] = partition[thread];
+        }
+        excluded = partition + (1 + blockIdx.x) * kIqPairMaskStrideWords;
+    }
+
+    __shared__ unsigned ballots[iq_pair::kColumnWords];
+    __shared__ int source[kIqPartitionMaxTokens];
+    __shared__ bool writable;
+    int routes[kIqExpertRoutesPerToken];
+    unsigned owned = 0U;
+    if (thread < tokens) {
+#pragma unroll
+        for (int i = 0; i < kIqExpertRoutesPerToken; ++i) {
+            const int expert = iq_pair::clamp_id(ids[thread * kIqExpertRoutesPerToken + i]);
+            routes[i]        = expert;
+            owned |= !iq_pair::contains(excluded, expert) ? (1U << i) : 0U;
+        }
+    }
+    if (warp < iq_pair::kColumnWords) {
+        const auto ballot = __ballot_sync(0xffffffffU, owned != 0U);
+        if (lane == 0) { ballots[warp] = ballot; }
+    }
+    if (thread == 0) {
+        writable = !request.guarded || wire::claim_writer(request.slot.wire, layer, round.sequence);
+    }
+    __syncthreads();
+    int count = 0;
+#pragma unroll
+    for (int w = 0; w < iq_pair::kColumnWords; ++w) { count += __popc(ballots[w]); }
+    if (thread == 0) { *request.slot.count = static_cast<std::uint32_t>(count); }
+    if (thread < tokens) {
+        int row = -1;
+        if (owned != 0U) {
+            row = __popc(ballots[warp] & ((1U << lane) - 1U));
+            for (int w = 0; w < warp; ++w) { row += __popc(ballots[w]); }
+            source[row] = thread;
+            if (writable) {
+#pragma unroll
+                for (int i = 0; i < kIqExpertRoutesPerToken; ++i) {
+                    const int out    = row * kIqExpertRoutesPerToken + i;
+                    const bool local = (owned & (1U << i)) == 0U;
+                    request.ids[out] = local ? kIqPartitionInactiveExpert : routes[i];
+                    request.weights[out] =
+                        local ? 0.0F : weights[thread * kIqExpertRoutesPerToken + i];
+                }
+            }
+        }
+        request.slot.map[thread] = row;
+    }
+    if (!writable) { return; }
+    __syncthreads();
+    input.compact_codes  = request.codes;
+    input.compact_scales = request.scales;
+    I8G32RowPayload::copy(input, source, count, thread, kPairThreads);
+    __threadfence_system();
+    __syncthreads();
+    if (thread == 0) {
+        wire::publish_request(request.slot.wire, layer, static_cast<std::uint32_t>(tokens),
+                              static_cast<std::uint32_t>(count), round);
+        if (request.guarded) {
+            wire::Sequence(request.slot.wire.request->copy_guard)
+                .store(0, cuda::memory_order_release);
+        }
+        if (request.slot.times != nullptr) { request.slot.times->publish_end = wire::now_ns(); }
+    }
+}
 
 // Grid ceil(T/256), block 256: one thread owns all six routes of its token, so it can mark the
 // token's contribution without atomics, shared memory or synchronization. T <= 4096.
@@ -237,6 +366,17 @@ __device__ inline float widen_high(std::uint32_t pair) {
     return __uint_as_float(pair & 0xFFFF0000U);
 }
 
+__device__ inline void add_partial(uint4 bits, float4& lo, float4& hi) {
+    lo.x += widen_low(bits.x);
+    lo.y += widen_high(bits.x);
+    lo.z += widen_low(bits.y);
+    lo.w += widen_high(bits.y);
+    hi.x += widen_low(bits.z);
+    hi.y += widen_high(bits.z);
+    hi.z += widen_low(bits.w);
+    hi.w += widen_high(bits.w);
+}
+
 __global__ void __launch_bounds__(kJoinThreads)
     join_kernel(const std::uint16_t* __restrict__ remote, int columns,
                 const std::int32_t* __restrict__ compact_map, float* __restrict__ y) {
@@ -252,16 +392,78 @@ __global__ void __launch_bounds__(kJoinThreads)
         reinterpret_cast<float4*>(y + static_cast<std::int64_t>(token) * kIqExpertHidden + row);
     float4 lo = out[0];
     float4 hi = out[1];
-    lo.x += widen_low(bits.x);
-    lo.y += widen_high(bits.x);
-    lo.z += widen_low(bits.y);
-    lo.w += widen_high(bits.y);
-    hi.x += widen_low(bits.z);
-    hi.y += widen_high(bits.z);
-    hi.z += widen_low(bits.w);
-    hi.w += widen_high(bits.w);
+    add_partial(bits, lo, hi);
     out[0] = lo;
     out[1] = hi;
+}
+
+constexpr int kPairJoinThreads  = 256;
+constexpr int kResponseUnits    = kIqExpertHidden / 8; // 16-byte units of BF16.
+constexpr int kUnitsPerPairLane = (kResponseUnits + kPairJoinThreads - 1) / kPairJoinThreads;
+
+struct PairResponse {
+    PairMailboxSlot slot;
+    const uint4* partial;
+};
+
+// On each bank the leader of CTA 0 is the only bounded poller and failure writer, even if that
+// token has no row. Other leaders poll just the banks this token reads. A leader acquires the
+// word at system scope, then broadcasts its decision before any of the CTA's payload loads.
+__device__ void stage_response(const PairResponse& response, std::uint32_t layer, int& row,
+                               uint4 (&bits)[kUnitsPerPairLane]) {
+    namespace wire = expert_wire_cuda;
+    if (threadIdx.x == 0) {
+        const bool owner = blockIdx.x == 0;
+        const bool timed = owner && response.slot.times != nullptr;
+        const auto start = timed ? wire::now_ns() : 0;
+        const auto count = *response.slot.count;
+        const int map    = response.slot.map[blockIdx.x];
+        const bool valid =
+            count != 0 &&
+            (owner ? wire::acquire_response(response.slot.wire, layer, count)
+                   : map >= 0 && wire::observe_response(response.slot.wire, layer, count));
+        row = valid ? map : -1;
+        if (timed) {
+            response.slot.times->acquire_start = start;
+            response.slot.times->acquire_end   = count == 0 ? start : wire::now_ns();
+        }
+    }
+    __syncthreads();
+    if (row < 0) { return; }
+    const auto* source = response.partial + row * kResponseUnits;
+#pragma unroll
+    for (int i = 0; i < kUnitsPerPairLane; ++i) {
+        const int unit = static_cast<int>(threadIdx.x) + i * kPairJoinThreads;
+        if (unit < kResponseUnits) { bits[i] = source[unit]; }
+    }
+}
+
+// One 256-thread CTA per original token, each thread handles up to three aligned vector units
+// across its hidden dimension. H1's response is acquired and staged in registers before H2's
+// wait starts on that CTA. Shared rows carry both leaders' acquire decisions. The barrier
+// between banks preserves the ordered wait attribution on CTA 0, including on SKIP or failure.
+// Absent responses do not even touch y. Dimensions (T <= 96) bound all offsets below 2^31.
+__global__ void __launch_bounds__(kPairJoinThreads)
+    pair_mailbox_acquire_join(PairResponse hot, PairResponse cold, std::uint32_t layer, float* y) {
+    __shared__ int hot_row, cold_row;
+    uint4 hot_bits[kUnitsPerPairLane], cold_bits[kUnitsPerPairLane];
+    stage_response(hot, layer, hot_row, hot_bits);
+    __syncthreads();
+    stage_response(cold, layer, cold_row, cold_bits);
+    if (hot_row < 0 && cold_row < 0) { return; }
+    auto* out = reinterpret_cast<float4*>(y + blockIdx.x * kIqExpertHidden);
+#pragma unroll
+    for (int i = 0; i < kUnitsPerPairLane; ++i) {
+        const int unit = static_cast<int>(threadIdx.x) + i * kPairJoinThreads;
+        if (unit < kResponseUnits) {
+            float4 lo = out[2 * unit];
+            float4 hi = out[2 * unit + 1];
+            if (hot_row >= 0) { add_partial(hot_bits[i], lo, hi); }
+            if (cold_row >= 0) { add_partial(cold_bits[i], lo, hi); }
+            out[2 * unit]     = lo;
+            out[2 * unit + 1] = hi;
+        }
+    }
 }
 
 } // namespace
@@ -288,6 +490,53 @@ void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
                                     cudaStream_t stream) {
     pair_round_partition<<<1, kPairThreads, 0, stream>>>(expert_ids, eligibility, cost, partition,
                                                          tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t* expert_ids,
+                                    const float* route_weights, const std::uint32_t* eligibility,
+                                    IqPairRoundCost cost, std::uint32_t* primary,
+                                    const std::array<const std::uint32_t*, 2>& excluded,
+                                    const IqPairMailbox& banks, std::uint32_t layer,
+                                    std::int32_t tokens, cudaStream_t stream) {
+    PairPublish args{.request = {}, .eligibility = eligibility, .cost = cost, .primary = primary};
+    for (std::size_t bank = 0; bank < banks.size(); ++bank) {
+        const auto& view   = banks[bank].view;
+        const auto& slot   = view.slots[layer];
+        args.request[bank] = {
+            pair_slot(banks[bank], layer),
+            excluded[bank],
+            static_cast<std::int8_t*>(slot.activations),
+            static_cast<float*>(expert_slot_scales(slot.activations, view.capacity)),
+            static_cast<std::int32_t*>(slot.ids),
+            static_cast<float*>(slot.weights),
+            expert_request_dma(view.import_route, static_cast<std::uint32_t>(tokens))};
+    }
+    const I8G32RowPayload::Args input{static_cast<const std::int8_t*>(x.codes.data),
+                                      x.codes.nb[2],
+                                      static_cast<const float*>(x.group_params.data),
+                                      x.group_params.nb[2] /
+                                          static_cast<std::int64_t>(sizeof(float)),
+                                      nullptr,
+                                      nullptr};
+    if (eligibility == nullptr) {
+        pair_mailbox_publish<false>
+            <<<2, kPairThreads, 0, stream>>>(input, expert_ids, route_weights, args, layer, tokens);
+    } else {
+        pair_mailbox_publish<true>
+            <<<2, kPairThreads, 0, stream>>>(input, expert_ids, route_weights, args, layer, tokens);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void iq_pair_mailbox_acquire_join_launch(const IqPairMailbox& banks, std::uint32_t layer, float* y,
+                                         std::int32_t tokens, cudaStream_t stream) {
+    const auto response = [&](std::size_t bank) {
+        return PairResponse{pair_slot(banks[bank], layer),
+                            static_cast<const uint4*>(banks[bank].view.slots[layer].partial)};
+    };
+    pair_mailbox_acquire_join<<<static_cast<unsigned>(tokens), kPairJoinThreads, 0, stream>>>(
+        response(0), response(1), layer, y);
     CUDA_CHECK(cudaGetLastError());
 }
 

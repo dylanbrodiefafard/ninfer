@@ -81,18 +81,19 @@ constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
 // I32 entries of a pipelined half's per-row inputs (lanes, valid columns, PLE snapshot slots).
 constexpr std::size_t kHalfRowEntries = kExpertRoundMaxRows;
 
-// The family's panel shapes: its mailbox geometry, the words of its per-layer expert bitset and
-// whether it keeps the MoE family's FP32 local partials on the helper's panels.
+// The family's mailbox geometry, size of a per-layer mask and CUDA decode storage contract.
 struct PanelShape {
     ExpertMailboxGeometry geometry;
     std::size_t mask_words;
     bool moe;
+    ExpertDecodeStorage decode;
 };
 
-PanelShape panel_shape(const ExpertOffloadModel& model) {
+PanelShape panel_shape(const ExpertOffloadModel& model, ExpertDecodeStorage decode) {
     return {.geometry   = expert_mailbox_geometry(model),
             .mask_words = static_cast<std::size_t>(experts_per_layer(model)) / 32,
-            .moe        = moe_family(model)};
+            .moe        = moe_family(model),
+            .decode     = decode};
 }
 
 // FP32 bytes of one MoE local-partial column (hidden 2560).
@@ -108,20 +109,23 @@ ExpertRoundPanels allocate_round_panels(const PanelShape& shape, std::uint32_t c
     const auto& geometry          = shape.geometry;
     const std::size_t route_bytes = expert_route_plane_bytes(geometry);
     ExpertRoundPanels panels{};
-    panels.routed_local =
-        static_cast<std::uint32_t*>(allocate(shape.mask_words * sizeof(std::uint32_t)));
-    if (shape.moe && ring == ExpertDecodeRing::Primary) {
-        panels.local_partial = static_cast<float*>(allocate(c * kMoePartialBytes));
+    if (shape.decode == ExpertDecodeStorage::Staged) {
+        panels.routed_local =
+            static_cast<std::uint32_t*>(allocate(shape.mask_words * sizeof(std::uint32_t)));
+        if (shape.moe && ring == ExpertDecodeRing::Primary) {
+            panels.local_partial = static_cast<float*>(allocate(c * kMoePartialBytes));
+        }
+        panels.remote_partial =
+            static_cast<ExpertDecodeResult*>(allocate(c * geometry.result_bytes));
+        panels.compact_x = allocate(c * kExpertActivationBytes);
+        if (geometry.scale_bytes != 0) {
+            panels.compact_scales = static_cast<float*>(allocate(c * geometry.scale_bytes));
+        }
+        panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * route_bytes));
+        panels.compact_weights = static_cast<float*>(allocate(c * route_bytes));
     }
-    panels.remote_partial = static_cast<ExpertDecodeResult*>(allocate(c * geometry.result_bytes));
-    panels.compact_x      = allocate(c * kExpertActivationBytes);
-    if (geometry.scale_bytes != 0) {
-        panels.compact_scales = static_cast<float*>(allocate(c * geometry.scale_bytes));
-    }
-    panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * route_bytes));
-    panels.compact_weights = static_cast<float*>(allocate(c * route_bytes));
-    panels.compact_map     = static_cast<std::int32_t*>(allocate(c * sizeof(std::int32_t)));
-    panels.compact_count   = static_cast<std::uint32_t*>(allocate(sizeof(std::uint32_t)));
+    panels.compact_map   = static_cast<std::int32_t*>(allocate(c * sizeof(std::int32_t)));
+    panels.compact_count = static_cast<std::uint32_t*>(allocate(sizeof(std::uint32_t)));
     if (split) {
         constexpr auto kI32       = sizeof(std::int32_t);
         panels.write_scale        = static_cast<float*>(allocate(c * 4 * sizeof(float)));
@@ -178,6 +182,27 @@ std::uint32_t checked_prefill_tokens(const ExpertOffloadModel& model, std::uint3
         throw std::invalid_argument("expert helper prefill tokens outside the helper Op's range");
     }
     return tokens;
+}
+
+// Size the same panels the constructor allocates, including alignment. Only a split round
+// needs round-wide route ids/weights and shared scales exposed to both halves.
+std::size_t cuda_panel_bytes(const PanelShape& shape, std::uint32_t max_tokens,
+                             std::uint32_t split_tokens, std::uint32_t prefill_tokens) {
+    const bool split          = split_tokens != 0;
+    std::size_t prefill_bytes = 0;
+    ExpertHelperCudaView unused{};
+    allocate_prefill_panels(shape, prefill_tokens, unused,
+                            [&prefill_bytes](std::size_t n) -> void* {
+                                prefill_bytes += aligned(n);
+                                return nullptr;
+                            });
+    const std::size_t route_bytes = expert_route_plane_bytes(shape.geometry);
+    return round_panel_bytes(shape, max_tokens, ExpertDecodeRing::Primary, split) +
+           (split ? round_panel_bytes(shape, split_tokens, ExpertDecodeRing::Split, true) +
+                        2 * aligned(std::size_t{max_tokens} * route_bytes) +
+                        aligned(std::size_t{max_tokens} * sizeof(float))
+                  : 0) +
+           aligned(kExpertSideClasses * sizeof(ops::MoeMirrorSide)) + prefill_bytes;
 }
 } // namespace
 
@@ -411,15 +436,15 @@ struct ExpertHelper::Impl {
     Impl(const ExpertOffloadModel& model, std::string_view pci, ExpertHelperRole helper_role,
          std::int32_t lane_count, std::int32_t width, std::uint32_t prefill_tokens,
          HelperPipeline round_pipeline, const ExpertSideTable& sides,
-         ExpertResidencyMode residency_mode, void* cuda_stream)
+         ExpertResidencyMode residency_mode, ExpertDecodeStorage decode, void* cuda_stream)
         : device(pci), role(helper_role), initial(device.info()), cuda_queue(cuda_stream),
           pipeline(round_pipeline),
           split_tokens(ExpertHelper::split_capacity(round_pipeline, lane_count, width)),
-          shape(panel_shape(model)), record_count(expert_record_count(model)),
+          shape(panel_shape(model, decode)), record_count(expert_record_count(model)),
           parts(record_parts(model)), lanes(lane_count), round_width(width),
-          cuda_storage(ExpertHelper::cuda_device_bytes(
-              model, ExpertHelper::round_capacity(lanes, round_width), split_tokens,
-              checked_prefill_tokens(model, prefill_tokens))),
+          cuda_storage(cuda_panel_bytes(shape, ExpertHelper::round_capacity(lanes, round_width),
+                                        split_tokens,
+                                        checked_prefill_tokens(model, prefill_tokens))),
           mailbox(shape.geometry, ExpertHelper::round_capacity(lanes, round_width), split_tokens,
                   prefill_tokens,
                   !shape.moe && role == ExpertHelperRole::Cold ? ExpertImportRoute::Mapped
@@ -797,10 +822,14 @@ ExpertHelper::ExpertHelper(const ExpertOffloadModel& model, std::string_view pci
                            ExpertHelperRole role, std::int32_t lanes, std::int32_t round_width,
                            std::uint32_t prefill_tokens, HelperPipeline pipeline,
                            const ExpertSideTable& sides, ExpertResidencyMode residency,
-                           void* cuda_stream) {
+                           ExpertDecodeStorage decode, void* cuda_stream) {
     check_model(model);
+    if (decode == ExpertDecodeStorage::Direct &&
+        (moe_family(model) || pipeline != HelperPipeline::Disabled)) {
+        throw std::invalid_argument("expert helper: direct decode requires the unsplit IQ path");
+    }
     impl_ = std::make_unique<Impl>(model, pci, role, lanes, round_width, prefill_tokens, pipeline,
-                                   sides, residency, cuda_stream);
+                                   sides, residency, decode, cuda_stream);
 }
 
 ExpertHelperRole ExpertHelper::role() const noexcept { return impl_->role; }
@@ -886,31 +915,6 @@ std::uint32_t ExpertHelper::split_capacity(HelperPipeline pipeline, std::int32_t
         }
     }
     return widest;
-}
-
-std::size_t ExpertHelper::cuda_device_bytes(const ExpertOffloadModel& model,
-                                            std::uint32_t max_tokens, std::uint32_t split_tokens,
-                                            std::uint32_t prefill_tokens) {
-    if (max_tokens == 0 || max_tokens > kExpertMailboxMaxTokens ||
-        split_tokens > kExpertMailboxMaxTokens) {
-        throw std::invalid_argument("expert helper CUDA capacities must be in [1,96] and [0,96]");
-    }
-    const PanelShape shape    = panel_shape(model);
-    const bool split          = split_tokens != 0;
-    std::size_t prefill_bytes = 0;
-    ExpertHelperCudaView unused{};
-    allocate_prefill_panels(shape, checked_prefill_tokens(model, prefill_tokens), unused,
-                            [&prefill_bytes](std::size_t n) -> void* {
-                                prefill_bytes += aligned(n);
-                                return nullptr;
-                            });
-    const std::size_t route_bytes = expert_route_plane_bytes(shape.geometry);
-    return round_panel_bytes(shape, max_tokens, ExpertDecodeRing::Primary, split) +
-           (split ? round_panel_bytes(shape, split_tokens, ExpertDecodeRing::Split, true) +
-                        2 * aligned(std::size_t{max_tokens} * route_bytes) +
-                        aligned(std::size_t{max_tokens} * sizeof(float))
-                  : 0) +
-           aligned(kExpertSideClasses * sizeof(ops::MoeMirrorSide)) + prefill_bytes;
 }
 
 ExpertHelperCudaView ExpertHelper::cuda_view() const noexcept { return impl_->cuda; }
@@ -1274,12 +1278,13 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
                                         ids, [](std::int32_t id) { return id >= 0; }))};
         }
     }
+    const auto route = impl_->mailbox.cuda_view(ExpertDecodeRing::Primary).import_route;
     if (!headers_valid) {
-        return invalid_helper_round(shape, packets, tail, geometry, replay_ms, previous);
+        return invalid_helper_round(shape, packets, tail, geometry, replay_ms, previous, route);
     }
     return helper_round_sides(cuda, impl_->mailbox.hip_round_times(), packets, tail, geometry,
                               shape, impl_->round_first_tokens, impl_->wall_clock_ticks_per_us,
-                              replay_ms, previous);
+                              replay_ms, previous, route);
 }
 
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {

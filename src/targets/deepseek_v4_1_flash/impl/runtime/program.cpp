@@ -369,12 +369,11 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     forward_ = std::make_unique<Forward>(model.view(), *experts_, *state_, options_.prefill_chunk,
                                          head_columns, capture, helpers, route_counts);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    // The timing collector describes one helper; a pair needs separate stamps for both banks.
-    if (helpers != nullptr && helpers->size() == 1) {
+    if (helpers != nullptr) {
         const std::int32_t max_columns =
             options_.lanes *
             std::max(options_.max_verify_width, options_.dspark ? kSpecMaxWidth : 1);
-        round_timing_ = DecodeRoundTiming::from_environment(device_, max_columns);
+        round_timing_ = DecodeRoundTiming::from_environment(device_, max_columns, helpers->size());
         if (round_timing_) { forward_->set_round_stamps(round_timing_->device_stamps()); }
     }
     if (adaptive) {
@@ -726,7 +725,7 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
             helpers_->launch_cold_round();
             helpers_->finish_round();
             if (measure) {
-                round_timing_->settle(eo::RoundShape{.rows = rows, .width = width}, helpers_->hot(),
+                round_timing_->settle(eo::RoundShape{.rows = rows, .width = width}, *helpers_,
                                       *experts_);
             }
         } catch (...) {
