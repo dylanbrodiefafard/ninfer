@@ -2246,6 +2246,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K12 | Static placement on non-coding content (R1 realized, 2026-11-30) | `kExpertRouteCounts` comes from M0 coding dumps; prose routes 8.6–30% of helper-on routes to the 8.44 GB pinned host tail (code 0.6–1%). Decode fits ms/token = 10.17 + 0.273 × tail records per token (r 0.997): served C1 prose 40 vs code 92.5 tok/s with the helper; mixing prose counts into the static prior cuts prose tail reads only 23–27% and costs code about 14% | prose decode within noise of code decode once the placement settles; code unchanged | S11a qualified as opt-in (§4.5); keep static as default. Non-speculative helper C1 prose settles at 93.4 decode tok/s vs 36.6 static, near adaptive code at 95.5. The helper DSpark and primary-only cells also show prose gains, but higher-concurrency prose still lags code (§8.2) |
 | K13 | Concurrent prompts prefill one at a time | at C8/C12 each 748-token prompt prefills alone (about 330 ms), so the last TTFT reaches 2.6 s (C8) and 4.2 s (C12), about 20% of wall time in 300-token cells | TTFT of a simultaneous burst close to one batched prefill | PARKED 2026-11-30 (user): prefill tok/s long/short ratio, the ceiling of packing's gain, is 2.07x on the 5090 alone but only 1.09x with the R9700 helper (748 vs 6,000 tokens: 2,331 vs 2,551 tok/s); about 1.3x modeled for two helpers. The packed implementation (primary-only P5 bit-exact over 162 rows) stays staged on branch deepseek-s11c, records in 92b48a4f3; revisit only if two-helper measurements reach ~1.3x and burst TTFT matters |
 | K14 | Attribute the K12 decode intercept (S11j, 2026-11-30) | Code without the estimated mapped-tail penalty spends 8.75 ms/round (C1) and 15.88 ms/round (C8) in the CUDA graph. At C1 the largest terms are dense projections, the resident MoE branch and mHC, not CPU dispatch or a stalled helper join. | Reduce the measured tail-independent path, not the whole 10.17 ms intercept as if it were unexplained overhead. | Prioritize dense decode and mHC at C1, and the per-layer expert balance at C8 after K12. See attribution below. |
+| K15 | Re-attribute settled adaptive decode after S11a and S11k (S12a, 2026-12-01) | Code/prose C1 spend 8.54/8.87 ms per token in the graph after the tail adjustment; C8 spends 1.99/2.71. R9700 IQ compute, not extra launch gaps, explains most of the prose C8 helper branch growth. | Reduce dense work at C1 and the per-layer resident MoE maximum at C8. | Use the CUDA and HIP layer evidence below; measure any placement change on both code and prose rather than backing out useful tail exchanges. |
 
 **K14 evidence.** `ninfer-serve` at integration head `d62f5fa7d`, RTX 5090 (CUDA 13.1) and
 one R9700 (`0000:13:00.0`, HIP), static placement, base artifact, `--spec none`, p-less 1.5,
@@ -2471,6 +2472,224 @@ The cleared incremental gain is **0.69% served code C1 decode**, with both candi
 faster than both baseline runs. No change was resolved in the other cells. Prose C8 initially
 measured 123.6 → 122.4 decode tok/s, then 119.6 → 120.4 in a second isolated ABBA; the table
 pools the two panels. All decision timings held both GPU locks and the build lock.
+
+**K15 fresh attribution (S12a).** Reused M2's `/build/deepseek-v41/apps/ninfer-serve` from
+`8a7470411` (execution code unchanged through `e434acd66`). RTX 5090, CUDA 13.1, R9700 at
+`0000:13:00.0`, base GSQ-RCO Coder, 12 lanes, 8,192 context, auto KV, 4 GiB Engram RAM,
+`--spec none`, p-less 1.5, seed 7711, same S7c prompts as K14. Each cell starts with a fresh
+server. All runs held both GPU locks and the build lock. The static C1 control retains K14's
+128-token warmup; adaptive uses repeated 768-token waves at C1 and 512 per request at C8.
+Settled rates are medians of the last three warm waves, before node collection. Prose C8
+needed more than eight waves: waves 12–24 stayed within 319–329 client tok/s, while movement
+continued. These are repeated-prompt plateaus, not a claim about unseen prompts or a frozen
+placement. Decode rates scale the token-weighted server request rate by the wave width; client
+rates include prefill. All reported waves returned HTTP 200 and reached their token caps.
+
+| Helper panel | Warm waves | First wave → settled decode tok/s | First wave → settled client tok/s | Full traced rounds | Traced ms/round | Traced ms/token | Traced tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Code C1 adaptive | 8 | 96.8 → 106.7 | 92.8 → 102.3 | 221 | 10.05 | 10.05 | 99.5 |
+| Code C8 adaptive | 8 | 364.8 → 450.4 | 295.3 → 355.3 | 175 | 18.16 | 2.27 | 441 |
+| Prose C1 adaptive | 8 | 55.5 → 98.9 | 55.2 → 98.2 | 251 | 10.47 | 10.47 | 95.5 |
+| Prose C8 adaptive | 24 | 159.2 → 342.4 | 155.8 → 323.7 | 166 | 23.75 | 2.97 | 337 |
+| Code C1 static | 1 | 88.1 warmup | 71.4 warmup | 191 | 11.65 | 11.65 | 85.8 |
+
+Nsight Systems 2025.4.1 captured CUDA graph nodes and OS runtime calls during a subsequent
+440-token wave. The means cover only complete rounds at the requested width. As in K14, an
+overlapping device node is charged only for its extension of the timeline. CPU preparation
+starts at the previous sampled-token sync, so it includes any intervening residency service.
+
+| 5090 timeline, mean ms/round | Code C1 | Code C8 | Prose C1 | Prose C8 | Static code C1 |
+|---|---:|---:|---:|---:|---:|
+| Dense attention, indexer and compressor projections | 2.75 | 2.78 | 2.75 | 2.78 | 2.75 |
+| Shared expert, including activation | 0.91 | 0.93 | 0.91 | 0.93 | 0.91 |
+| mHC coefficients and mix | 0.93 | 0.94 | 0.92 | 0.93 | 0.93 |
+| Sparse MQA / index selection / attention state, norms and quantizers | 0.48 / 0.12 / 0.24 | 0.94 / 0.12 / 0.30 | 0.48 / 0.05 / 0.24 | 0.86 / 0.06 / 0.31 | 0.48 / 0.11 / 0.24 |
+| Engram activation and projection (injection included in mHC) | 0.15 | 0.15 | 0.15 | 0.15 | 0.15 |
+| Router projection and selection | 0.34 | 0.35 | 0.34 | 0.35 | 0.34 |
+| Head and sampler | 0.31 | 0.32 | 0.31 | 0.32 | 0.31 |
+| Local routed IQ, including mapped reads | 1.74 | 5.78 | 1.63 | 6.87 | 3.40 |
+| Mailbox partition/publish/join / acquire | 0.25 / 0.46 | 0.32 / 3.53 | 0.26 / 1.12 | 0.33 / 8.78 | 0.25 / 0.41 |
+| Embedding, residual add and internal graph gaps | 0.15 | 0.16 | 0.15 | 0.16 | 0.15 |
+| Adaptive route count | 0.002 | 0.002 | 0.002 | 0.002 | — |
+| **Graph span (including acquire waits)** | **8.82** | **16.62** | **9.31** | **22.83** | **10.42** |
+| CPU preparation through first H2D API (includes Engram) | 0.14 | 0.45 | 0.22 | 0.07 | 0.15 |
+| Input H2D submission and helper start | 0.03 | 0.04 | 0.03 | 0.03 | 0.03 |
+| Traced graph submission to first kernel | 0.88 | 0.97 | 0.77 | 0.75 | 0.88 |
+| Graph end through sampled-token sync | 0.18 | 0.07 | 0.14 | 0.07 | 0.17 |
+
+- **Mapped tail versus resident work.** Use K14's 140/275 µs C1/C8 cutoff. Here every layer
+  has in-cell short samples, and moving the cutoff within 120–175/240–315 µs leaves the result
+  unchanged to 0.01 ms/round. Replace slow IQ layers' publish-end to acquire-end envelopes by
+  the same layer's short-mode mean. This includes the helper wait exposed when local IQ is
+  shorter; it is not a measured PCIe byte count. The adaptive code/prose panels' first six
+  64-round epochs counted **1.55/13.81%** mapped distinct lookups at C1 and **1.25/9.05%** at
+  C8; the last six complete epochs counted **0.27/0.45%** and **0.20/0.43%**. In the late C8
+  epochs the helper served **40%** of distinct code lookups versus **57%** for prose.
+
+| Tail-mode estimate, mean ms/round except as noted | Code C1 | Code C8 | Prose C1 | Prose C8 | Static code C1 |
+|---|---:|---:|---:|---:|---:|
+| Slow layers per round | 0.67 | 2.03 | 1.16 | 5.74 | 4.47 |
+| Net mapped penalty | 0.28 | 0.72 | 0.45 | 1.17 | 1.91 |
+| Resident local IQ / exposed acquire | 1.45 / 0.47 | 4.89 / 3.70 | 1.16 / 1.14 | 4.33 / 10.14 | 1.47 / 0.44 |
+| Tail-adjusted publish-end to acquire-end | 2.89 | 9.59 | 3.28 | 15.48 | 2.88 |
+| **Tail-adjusted graph** | **8.54** | **15.90** | **8.87** | **21.65** | **8.51** |
+
+- **What changed since K14.** Static code C1's 11.29 → 10.42 ms graph includes a smaller tail
+  sample (2.54 → 1.91 ms estimated); the tail-adjusted static graph is 8.75 → 8.51 ms. The
+  mHC coefficients alone are about 0.75 → 0.65 ms at C1 and 0.69 → 0.65 at code C8, despite
+  two extra nodes per layer. `output_a` plus its quantization is 0.724 → 0.661 ms/round in
+  static C1 and 0.732 → 0.669 in code C8. It removes 40 quantizer nodes and moves their work
+  from the attention-state row into the dense projection. These are historical trace
+  comparisons, not a paired build A/B. Settled adaptive code C8 retains K14's roughly
+  15.9 ms tail-independent graph, while prose C8 still costs 21.65 ms even without the
+  estimated tail penalty. K14's static prose clean estimate also fell back to code layers
+  where no short samples existed. On the new placement, prose C8 exposes 10.14 ms of acquire
+  versus 3.70 for code, after short-mode substitution.
+- **Host boundaries.** Internal graph gaps remain about 0.10 ms/round, not a per-layer CPU
+  launch tax. The 0.75–0.97 ms submission times are profiler-sensitive as in K14.
+  Sampled-token D2H takes under 1 µs and the median post-graph interval is 0.07 ms in all
+  five cells. Engram `pread` span averages 0.061/0.330 ms for code C1/C8 and 0.143/0 for prose;
+  the settled prose C8 window saw no SSD reads. This is not a cold Engram measurement.
+
+**R9700 layer attribution.** Separate ROCm core-10.0 `rocprofv3 --kernel-trace` runs on the
+same binary and panels. Each mean uses 439 complete full-width decode graphs from its last
+440-token wave. `import_packet` polls for and reads the CUDA request; its duration is not pure
+copy time or exposed NVIDIA wait. No cross-device clock alignment or subtraction is used.
+
+| R9700, mean ms/round | Code C1 | Code C8 | Prose C1 | Prose C8 |
+|---|---:|---:|---:|---:|
+| IQ kernel busy (group, gate/up and down) | 1.78 | 8.47 | 2.43 | 14.07 |
+| Of which gate/up | 1.09 | 5.22 | 1.52 | 8.93 |
+| IQ span (first group start through down completion) | 2.36 | 9.14 | 3.05 | 14.73 |
+| No IQ kernel in flight within the span | 0.58 | 0.67 | 0.62 | 0.66 |
+| Import end to group start, uncovered | 0.25 | 0.25 | 0.25 | 0.25 |
+| Previous down end to next layer's import start, uncovered | 0.29 | 0.26 | 0.29 | 0.25 |
+| Import resident, including polling | 6.03 | 7.27 | 5.80 | 7.46 |
+
+S11k's static code IQ busy was 1.86/7.74 ms at C1/C8. Adaptive code C8's 8.47 ms is larger;
+prose C8 adds another 5.60 ms of actual IQ kernels while the dispatch gaps are flat. Layers
+38, 19, 23, 39 and 15 have the longest code C8 IQ spans (345, 339, 327, 320 and 304 µs); prose
+C8 is heavy throughout, with layers 39, 38, 19, 35 and 18 at 471, 468, 451, 450 and 445 µs.
+Layers 32–39 account for 0.88 ms (code) and 2.02 ms (prose) of raw NVIDIA acquire at C8;
+restricting a placement experiment to that band would miss substantial exposed wait elsewhere.
+
+Per-layer means below are **IQ busy / uncovered gaps, µs**. Gaps include import-end to
+IQ-start and the gaps within the IQ chain; import polling and gaps between layers are excluded.
+
+| Layer | Code C1 | Code C8 | Prose C1 | Prose C8 |
+|---:|---:|---:|---:|---:|
+| 0 | 40.8 / 23.0 | 217.5 / 28.3 | 51.1 / 25.3 | 258.8 / 23.3 |
+| 1 | 48.2 / 23.3 | 252.7 / 23.7 | 59.7 / 24.5 | 315.9 / 22.5 |
+| 2 | 49.6 / 22.0 | 230.0 / 22.6 | 56.2 / 23.2 | 291.9 / 22.5 |
+| 3 | 41.9 / 20.9 | 197.3 / 22.5 | 59.0 / 22.4 | 325.5 / 22.5 |
+| 4 | 43.3 / 20.9 | 232.9 / 22.6 | 58.7 / 22.4 | 335.6 / 22.4 |
+| 5 | 43.5 / 20.7 | 222.7 / 22.6 | 61.1 / 22.5 | 347.6 / 22.6 |
+| 6 | 29.9 / 19.2 | 154.0 / 22.8 | 40.7 / 20.4 | 271.5 / 22.5 |
+| 7 | 42.4 / 20.2 | 193.2 / 22.9 | 54.1 / 21.6 | 311.4 / 22.6 |
+| 8 | 41.3 / 20.4 | 188.9 / 22.9 | 52.1 / 21.1 | 328.5 / 22.6 |
+| 9 | 29.6 / 19.4 | 168.8 / 22.8 | 47.4 / 21.5 | 315.9 / 22.6 |
+| 10 | 38.9 / 20.2 | 171.2 / 22.9 | 61.6 / 21.8 | 365.6 / 22.6 |
+| 11 | 40.7 / 20.6 | 188.8 / 22.7 | 62.2 / 21.9 | 411.4 / 22.6 |
+| 12 | 54.8 / 21.4 | 273.1 / 22.6 | 53.7 / 21.2 | 420.0 / 22.5 |
+| 13 | 51.8 / 21.5 | 238.7 / 22.7 | 63.1 / 22.4 | 371.6 / 22.6 |
+| 14 | 43.3 / 20.9 | 208.4 / 22.7 | 49.6 / 21.9 | 340.8 / 22.3 |
+| 15 | 61.4 / 21.8 | 287.8 / 22.6 | 76.2 / 21.8 | 378.0 / 22.6 |
+| 16 | 34.8 / 20.0 | 172.8 / 22.9 | 42.8 / 20.6 | 308.4 / 22.6 |
+| 17 | 42.1 / 20.5 | 204.0 / 22.9 | 64.9 / 21.6 | 371.2 / 22.5 |
+| 18 | 49.4 / 21.0 | 236.4 / 22.8 | 67.8 / 22.0 | 428.7 / 22.6 |
+| 19 | 65.1 / 21.6 | 322.7 / 22.6 | 82.0 / 21.9 | 434.5 / 22.4 |
+| 20 | 34.2 / 19.7 | 177.6 / 22.9 | 42.5 / 20.4 | 287.6 / 22.5 |
+| 21 | 34.2 / 19.9 | 196.1 / 22.6 | 51.2 / 21.7 | 285.1 / 22.6 |
+| 22 | 50.6 / 21.1 | 206.1 / 22.8 | 77.9 / 21.7 | 358.2 / 22.8 |
+| 23 | 68.4 / 21.6 | 310.1 / 22.5 | 82.9 / 21.6 | 423.8 / 22.6 |
+| 24 | 42.6 / 20.8 | 183.1 / 22.5 | 64.2 / 21.8 | 394.8 / 22.8 |
+| 25 | 25.0 / 18.9 | 125.1 / 22.8 | 54.5 / 21.7 | 348.8 / 22.7 |
+| 26 | 31.9 / 19.5 | 166.3 / 22.9 | 58.8 / 21.6 | 396.9 / 22.6 |
+| 27 | 52.6 / 21.3 | 218.3 / 22.7 | 67.8 / 21.8 | 384.8 / 22.4 |
+| 28 | 29.8 / 19.3 | 131.3 / 22.8 | 53.8 / 21.2 | 313.9 / 22.6 |
+| 29 | 34.4 / 19.9 | 172.2 / 22.7 | 42.4 / 20.7 | 319.1 / 22.5 |
+| 30 | 27.5 / 19.5 | 139.2 / 22.8 | 37.6 / 20.1 | 273.3 / 22.6 |
+| 31 | 23.8 / 19.1 | 142.1 / 22.9 | 60.7 / 21.5 | 255.2 / 22.7 |
+| 32 | 48.2 / 21.2 | 193.7 / 22.6 | 65.5 / 21.8 | 372.8 / 22.7 |
+| 33 | 50.0 / 21.1 | 213.1 / 22.7 | 74.6 / 21.6 | 356.6 / 22.6 |
+| 34 | 46.6 / 21.0 | 189.1 / 22.8 | 53.8 / 21.3 | 361.8 / 22.7 |
+| 35 | 57.6 / 21.3 | 260.1 / 22.5 | 83.2 / 21.8 | 434.0 / 22.4 |
+| 36 | 42.1 / 20.6 | 195.8 / 22.6 | 66.6 / 22.0 | 329.0 / 22.6 |
+| 37 | 57.2 / 21.4 | 256.5 / 22.5 | 57.8 / 21.6 | 338.1 / 22.5 |
+| 38 | 68.2 / 21.8 | 328.2 / 22.8 | 76.0 / 22.0 | 451.2 / 22.7 |
+| 39 | 63.0 / 21.8 | 303.9 / 22.7 | 91.3 / 21.8 | 454.5 / 22.8 |
+
+**CPU-only launch inventory.** Count launches, not CTAs, following CUDA graph node order
+and `Forward`. Counts apply to both widths. Layer numbers are zero-based. K14's helper-off
+column differs only by omitting the four mailbox nodes per layer.
+
+| K14 timeline row | Launches per layer, K14 → K15; round-only exceptions |
+|---|---|
+| Dense projections | 4 → 4 normally; 8 at 2/8/14, 7 at 20, 6 at 24/28/32/36 (183/round) |
+| Shared expert including activation | 3 → 3 (paired gate/up, SwiGLU and I8G32, down) |
+| mHC coefficients and mix | 4 → 6 normally (two mix nodes and two coefficient calls); one extra mix at 0/1/14 |
+| Sparse MQA / index selection / attention state, norms and quantizers | 1 / 0 / 3 → 1 / 0 / 2 normally; 2 index nodes at 2/8/14/20/24/28/32/36, one extra state node at 2/8/14/20, and 3 compressor commits per round |
+| Engram activation and projection | 2 at each of 1/14, zero elsewhere; no change |
+| Router projection and selection | 2 → 2 |
+| Head and sampler | No per-layer launches; 1 head and 3 sampler nodes per round |
+| Local routed IQ | 4 → 4 (group, gate/up, down, merge) |
+| Mailbox control / acquire | 3 / 1 → 3 / 1 |
+| Embedding, residual add and internal graph gaps | 1 residual add per layer, 1 embedding launch and 4 D2D non-kernel nodes per round; gaps are not launches |
+| CPU boundaries (prep, H2D/start, submission, sampled-token sync) | No per-layer CUDA launches; 1 CUDA Graph submission per round |
+| **Round kernel total** | **1,098 → 1,138 static / 1,139 adaptive** (one adaptive count over all 40 layers) |
+
+Adjacent small-node runs worth pricing; adjacency is not a guarantee that fusion saves time:
+
+- **mHC:** attention and FFN each have mix/read (already fused with RMSNorm and I8G32 where
+  needed) → coefficient partials → finish before the next projection. The two-pass retile
+  needs reduction across K slices; a fused path must keep enough SMs busy and preserve the
+  coefficient arithmetic. After local IQ, residual add → acquire → join → FFN write/next
+  read is also contiguous. Join into the write is a candidate only if it preserves the BF16
+  helper boundary and can consume a complete residual; do not absorb the polling acquire
+  into a wide CTA grid.
+- **Attention state:** `q_a|kv` → query-rank RMSNorm/I8G32 → `q_b`; the norm is a possible
+  producer/consumer fusion, but it spans the full rank. SWA norm/RoPE/quantization/write is
+  already one node after `q_b`. At 2/8/14 the two small compressor BF16 projections are
+  adjacent to compression, so a paired projection or producer epilogue can feed the same
+  state commit. Layer 20 has one compressor projection immediately before compression.
+  Index head-weight projection → index slice → merge is contiguous on the eight index
+  layers; for short contexts a cooperative slice/merge may remove a boundary
+  if it maintains top-k and pool semantics. The three end-of-round compressor commits can
+  share a grid. Sparse MQA and the `q_b` and output GEMVs separate the other small nodes;
+  the `output_a` quantizer is already fused. Shared gate/up → SwiGLU/I8G32 → down is also
+  contiguous; a gate/up producer epilogue would replace the middle node, which accounts
+  for 0.07–0.08 ms/round before overlap.
+- **Router:** BF16 projection → sqrt-softplus/top-six → partition → publish is contiguous
+  on every layer. Projection/top-six needs a whole-logit reduction; top-six/partition is a
+  separate candidate that can save a launch and preserve the early publish. Do not move
+  publish past the shared or local expert kernels: this is where helper overlap starts.
+
+**Ranked tail-independent contributors.** Values are **ms per emitted token** and are
+non-additive as optimization budgets. Ranks are for code at C1/C8; the prose columns expose
+where the priority changes. Mailbox includes the short-mode acquire, not the helper busy
+sum a second time. Projections exclude shared activation here, matching the K14 rank table.
+
+| Code rank C1 / C8 | Contributor | K14 code C1 / C8 | K15 code C1 / C8 | K15 prose C1 / C8 |
+|---:|---|---:|---:|---:|
+| 1 / 3 | Dense and shared projections | 3.59 / 0.45 | 3.59 / 0.455 | 3.58 / 0.455 |
+| 2 / 1 | Resident local IQ | 1.39 / 0.62 | 1.45 / 0.611 | 1.16 / 0.541 |
+| 3 / 5 | mHC | 1.03 / 0.12 | 0.93 / 0.117 | 0.92 / 0.116 |
+| 4 / 4 | Sparse attention, index and state | 0.89 / 0.18 | 0.84 / 0.170 | 0.77 / 0.153 |
+| 5 / 2 | Mailbox control and exposed acquire | 0.83 / 0.48 | 0.71 / 0.502 | 1.40 / 1.309 |
+| 6 / 7 | Router | 0.35 / 0.045 | 0.34 / 0.044 | 0.34 / 0.044 |
+| 7 / 8 | Head and sampler | 0.31 / 0.040 | 0.31 / 0.040 | 0.31 / 0.040 |
+| 8 / 6 | CPU preparation including Engram | 0.20 / 0.077 | 0.14 / 0.056 | 0.22 / 0.009 |
+
+At C1, start with `q_b` and `output_b` (about 0.82 ms/round each) and the remaining dense
+paths, then resident IQ and mHC. At C8, the whole short-mode MoE contribution, including
+shared activation and mailbox, is **1.23 ms/token code and 1.97 ms/token prose**. Improve
+helper gate/up or move the per-layer branch maximum, not isolated host sync or grouping.
+Any placement change must be priced with the mapped tail and both panels: trading useful
+helper residency for a lower busy sum can increase the critical path. An IQ speedup on one
+side saves only the part not replaced by wait on the other.
+
+Locked job time was 29 min 17 s excluding lock waits and pre-run idle checks, including the
+longer prose warmup and unsuccessful capture attempts. No product code changes.
 
 **S11d K1 experiment (RTX 5090, CUDA 13.1).** A private selector table and two byte permutes
 replaced IQ2's sign arithmetic; a separate IQ1_M permutation lost at the Op and was dropped.
