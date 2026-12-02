@@ -2318,7 +2318,7 @@ and after; an item that does not move the claimed level is dropped. Status: open
 | K4 | R9700 IQ experts, T = 1 | Skipping grouping: IQ2_XXS 127.92 → 121.88 µs (449.2 GB/s, 72.4% of the measured 620 GB/s cold-record roof, 70.2% of the 640 GB/s rating) | IQ2_XXS ≥ 75% of 640 GB/s | Candidate dropped: misses the bandwidth target and shows no material C1 decode gain |
 | K5 | R9700 IQ experts, T = 7–8 | Global A fragments improved uniform IQ2 T = 7–8 but regressed all routed N = 4/8/12 cells by 0.6–4.2% | ≥ 60% (plan: ≥ 75% at T ≥ 8) | Candidate dropped; keep LDS-staged WMMA. An alternative is to distribute valid WMMA outputs across both wave halves to reduce the per-lane scale epilogue |
 | K6 | R9700 IQ prefill | 42–48 ms per 4,096-token sub-chunk if the helper owns all experts; 11–12.5% of iu8 WMMA peak | ≥ 25–30% within the A8 profile | Report only: tune the per-32 scale epilogue and down-kernel per-item issue; qualifying a coarser prefill-only scale (e.g. per 256) requires user approval and P3/P4 evidence |
-| K7 | Dense decode, small problems | T = 1: q_a\|kv 66%, shexp gate\|up 67%, shexp_down 64%, router [192,5120] 33% of 1,792 GB/s (S11g). Wide-T router dispatch was 12–17× faster in the Op A/B but did not clear isolated P5 ABBA; dropped | ≥ 70% at T = 1 (open) | row partitioning and fixed-K preload did not qualify. Producer fusion and BF16 K partitioning remain unmeasured |
+| K7 | Dense decode, small problems | T = 1: `q_b`, `output_a` and `output_b` reach 85–86% of the sustained read roof; `q_a\|kv`, shared gate\|up and shared down reach 68–72% (S12h). Wide-T router dispatch did not clear isolated P5 ABBA (S11g). | ≥ 70% at T = 1 (open) | Row partitioning, fixed-K preload and a compact single-column K-split epilogue did not qualify. The bandwidth sweep and remaining opportunities are below. |
 | K8 | Dense prefill T = 4,096 | 4–20× the MMA floor (S2 staged route) | ≤ 2× | the per-sub-block FP32 scale epilogue and one CTA per SM; S11h staged tile dropped at the Program gate |
 | K9 | `index_select` decode | 24.6 µs Full, 30 µs layer 20 at 32K; 17.2 µs at 4K (13.7 before S5b) | ≤ 20 µs at 32K, no 4K regression | fewer scoring-epilogue instructions; a cheaper multi-CTA merge; re-measure with the Engine's maximum-context state |
 | K10 | `mhc` coefficient merge and scheduling | S11k qualifies compact L2 exchange at T ≤ 12; wide calls use DSMEM. S12c hides both coefficient calls in the decode/verify graph, saving 0.44 ms/token at B1 in P5. | Move the coefficient calls off the decode critical path without changing arithmetic | The captured fork/join qualifies in §8.2; eager and prefill stay serial. No further coefficient kernel change is required for this schedule. |
@@ -3095,6 +3095,51 @@ All four P5 legs passed: zero greedy sampling mismatches, bitwise graph/eager pa
 checked cells, and wide W8 verification within the P5 tolerance relative to solo decode. At B8
 and B12, W8 top-1 agreement was 99.40% for baseline and 99.70% / 99.80% for the candidate; mean
 KL divergence stayed below 0.001. No production kernel change landed in S11g.
+
+**S12h, K7 dense decode (2026-12-01).** RTX 5090, CUDA 13.1.115 (`sm_120a`), baseline
+execution as in K15. Public Ops over CUDA Graph chains of 32 distinct weights used the target's
+output types, including the grouped I8G32 epilogue and BF16 head. BF16 projection chains were
+also flushed before replay. The byte column is compulsory model bytes per call: stored weights
+plus `T` times activation and output bytes. Each timing cell is median µs / percentage of the
+1,674.5 GB/s sustained read roof. Multiply the percentages by 0.934 for the 1,792 GB/s rating;
+these are effective model-byte rates, not hardware counter readings.
+
+| Projection (codec, N × K) | Bytes per call | T = 1 | T = 4 | T = 8 | T = 12 |
+|---|---:|---:|---:|---:|---:|
+| `q_a\|kv` (W8, 1280\|512 × 5120) | 9,748,480 + 13,568T | 8.26 / 70.6% | 8.32 / 70.4% | 8.38 / 70.3% | 10.89 / 54.3% |
+| `q_b` (Q5_K, 32768 × 1280) | 28,835,840 + 132,672T | 20.06 / 86.3% | 20.15 / 87.0% | 20.43 / 87.4% | 22.42 / 81.0% |
+| `output_a` (Q5_K, 8192 × 4096, 8 groups) | 23,068,672 + 51,200T | 16.25 / 85.0% | 16.25 / 85.5% | 16.44 / 85.3% | 20.49 / 69.0% |
+| `output_b` (Q5_K, 5120 × 8192) | 28,835,840 + 30,720T | 20.16 / 85.5% | 20.31 / 85.2% | 20.47 / 84.8% | 23.46 / 74.3% |
+| Shared gate\|up (Q5_K, 2304\|2304 × 5120) | 16,220,160 + 24,832T | 13.57 / 71.5% | 13.63 / 71.5% | 13.81 / 71.0% | 17.39 / 56.7% |
+| Shared down (Q5_K, 5120 × 2304) | 8,110,080 + 23,360T | 7.10 / 68.4% | 7.16 / 68.4% | 7.29 / 68.0% | 9.02 / 55.6% |
+| Engram (Q5_K, 25600 × 6144) | 108,134,400 + 110,080T | 70.71 / 91.4% | 71.15 / 91.1% | 71.58 / 91.0% | 77.02 / 84.9% |
+| LM head (Q5_K, 129280 × 5120) | 455,065,600 + 264,960T | 285.55 / 95.2% | 286.65 / 95.0% | 287.63 / 94.9% | 301.13 / 90.9% |
+| Indexer query (BF16, 4096 × 1280) | 10,485,760 + 18,944T | 8.13 / 77.2% | 8.13 / 77.6% | 8.19 / 77.6% | 8.26 / 77.5% |
+| Indexer head weights (BF16, 32 × 5120) | 327,680 + 10,368T | 2.94 / 6.9% | 3.01 / 7.3% | 3.14 / 7.8% | 3.39 / 8.0% |
+| Compressor KV or gate (BF16, 512 × 5120) | 5,242,880 + 12,288T | 5.25 / 59.8% | 5.25 / 60.2% | 5.25 / 60.8% | 5.31 / 60.6% |
+| Router (BF16, 192 × 5120) | 1,966,080 + 11,008T | 3.39 / 34.8% | 3.39 / 35.4% | 3.46 / 35.5% | 3.65 / 34.4% |
+
+`q_b` and `output_b` each cost about 0.81 ms/round at T = 1 across 40 layers, consistent with K15.
+Together their gap to the sustained roof is only 0.23 ms/round. Leave those C1 kernels,
+`output_a`, Engram and the head unchanged. `q_a` → `q_b` spans a full 1,280-row RMS reduction and
+also feeds the BF16 indexer on eight layers. `output_a` already emits compact I8G32; each
+`output_b` tile consumes that activation across all eight producer groups, so direct SM-local
+fusion would require replicated projection work or a cross-CTA exchange. The small BF16
+compressor and indexer calls offer little C1 leverage by themselves. The T = 12 drops coincide
+with the second MMA token tile in the integer path or, for `output_a`, leaving the fused
+quantizer route; the C1 experiment does not address them.
+
+For `q_a\|kv` and shared down, the `kdev recipe` profiled-overhead gate admitted a single-column
+reduction: keep the existing S8 MMA and ascending K sums, and publish just the live partials
+contiguously in rows. This neither repartitions rows nor preloads a fixed K. With all three
+locks held, the cold public-Op ABBA at T = 1 regressed **8.289 → 9.242 µs (+11.5%)** and
+**7.148 → 9.596 µs (+34.2%)**, respectively (means of the two leg medians); T = 2/4/8/12 was
+within 0.03 µs. Nsight Compute confirmed zero shared-load bank conflicts (from 3,360 / 2,880 per
+launch) and halved the warp shared-store instruction count. Removing those conflicts did not
+shorten either Op; the baseline profile was dominated by long-scoreboard stalls, not shared
+latency. Both affected FP64 suites, focused memcheck and racecheck, and the bitwise match of all
+186,624 FP32 outputs passed. The candidate was removed at the Op gate, so no adaptive P5 or
+served A/B was run. Total locked GPU job time was 65 s, excluding lock waits and idle checks.
 
 **S11h result (RTX 5090, CUDA 13.1, `sm_120a`): neither K3 nor K8 ships.**
 
