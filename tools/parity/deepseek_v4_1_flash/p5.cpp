@@ -10,7 +10,8 @@
 //               count (the rejected columns' state writes must not reach later columns), against
 //               solo; and graph against eager verify (bit-identical required);
 //   - sampling: every greedy decode row's on-device sample against the argmax of its logits;
-//   - speed:    p-less decode at temperature 1.5 at B = 1, 4, 8 and 12.
+//   - speed:    p-less decode at temperature 1.5 at B = 1, 4, 8 and 12, either sampled or fed
+//               the same panel continuations for comparisons that must not feed back samples.
 //
 // Gates: bit identity for graph against eager, the argmax for greedy samples, and the route-floor
 // envelope (kRouteFloorKl, kRouteFloorTop1) for batched and verify columns against solo. Writes a
@@ -68,7 +69,7 @@ namespace fs = std::filesystem;
 constexpr std::string_view kUsage =
     R"(usage: ninfer_deepseek_v4_1_flash_p5 --weights PATH --engram-tier PATH --out FILE.json
                                      [--prompt N] [--steps S] [--speed-rounds R]
-                                     [--expert-helper-pci ADDRESS]
+                                     [--teacher-forced-speed] [--expert-helper-pci ADDRESS]
                                      [--expert-residency static|adaptive] [--half-life LOOKUPS]
                                      [--hysteresis RATIO] [--exchange-test] PANEL.json x 12
 
@@ -76,7 +77,8 @@ constexpr std::string_view kUsage =
                prompt and the next S tokens the teacher-forced decode inputs
   --prompt N   shortest prompt (default 1100)
   --steps S    decode steps per stream (default 32)
-  --speed-rounds R  p-less decode rounds per speed cell (default 64; 0 skips timing)
+  --speed-rounds R  p-less decode rounds per speed cell including one warmup (default 64; 0 skips)
+  --teacher-forced-speed  feed R panel continuation tokens per lane, ignoring sampled IDs
   --expert-helper-pci ADDRESS  run the routed experts split with this R9700 expert helper
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
@@ -90,6 +92,8 @@ constexpr std::int32_t kLanes = 12;
 constexpr double kRouteFloorKl   = 0.025;
 constexpr double kRouteFloorTop1 = 0.95;
 
+enum class SpeedInput : std::uint8_t { Sampled, TeacherForced };
+
 struct Options {
     fs::path weights;
     fs::path tier;
@@ -97,6 +101,7 @@ struct Options {
     std::int32_t prompt       = 1100;
     std::int32_t steps        = 32;
     std::int32_t speed_rounds = 64;
+    SpeedInput speed_input    = SpeedInput::Sampled;
     std::vector<std::string> helper_pcis;
     bool adaptive      = false;
     bool exchange_test = false;
@@ -125,6 +130,8 @@ Options parse(int argc, char** argv) {
             o.steps = std::stoi(take());
         } else if (a == "--speed-rounds") {
             o.speed_rounds = std::stoi(take());
+        } else if (a == "--teacher-forced-speed") {
+            o.speed_input = SpeedInput::TeacherForced;
         } else if (a == "--expert-helper-pci") {
             ninfer::append_helper_pci(o.helper_pcis, take());
         } else if (a == "--expert-residency") {
@@ -151,7 +158,8 @@ Options parse(int argc, char** argv) {
             "--half-life and --hysteresis need policy-driven adaptive residency");
     }
     if (o.weights.empty() || o.tier.empty() || o.out.empty() || o.panels.size() != kLanes ||
-        o.prompt < 1 || o.steps < 8 || o.speed_rounds < 0) {
+        o.prompt < 1 || o.steps < 8 || o.speed_rounds < 0 ||
+        (o.speed_input == SpeedInput::TeacherForced && o.speed_rounds < 2)) {
         throw std::invalid_argument("missing or invalid options\n" + std::string(kUsage));
     }
     return o;
@@ -160,22 +168,25 @@ Options parse(int argc, char** argv) {
 struct Stream {
     std::vector<std::int32_t> prompt;
     std::vector<std::int32_t> inputs;
+    std::vector<std::int32_t> speed_inputs;
 };
 
 std::vector<Stream> read_streams(const Options& o) {
+    const auto forced   = o.speed_input == SpeedInput::TeacherForced ? o.speed_rounds : 0;
+    const auto required = static_cast<std::size_t>(std::max(o.steps, forced));
     std::vector<Stream> streams;
     for (std::size_t l = 0; l < o.panels.size(); ++l) {
         std::ifstream file(o.panels[l]);
         if (!file) { throw std::runtime_error("cannot read " + o.panels[l].string()); }
         const auto ids    = nlohmann::json::parse(file).get<std::vector<std::int32_t>>();
         const auto prompt = static_cast<std::size_t>(o.prompt) + 8 * l;
-        if (ids.size() < prompt + static_cast<std::size_t>(o.steps)) {
+        if (ids.size() < prompt + required) {
             throw std::runtime_error(o.panels[l].string() + ": panel too short");
         }
-        streams.push_back(
-            Stream{.prompt = {ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(prompt)},
-                   .inputs = {ids.begin() + static_cast<std::ptrdiff_t>(prompt),
-                              ids.begin() + static_cast<std::ptrdiff_t>(prompt + o.steps)}});
+        const auto first = ids.begin() + static_cast<std::ptrdiff_t>(prompt);
+        streams.push_back(Stream{.prompt       = {ids.begin(), first},
+                                 .inputs       = {first, first + o.steps},
+                                 .speed_inputs = {first, first + forced}});
     }
     return streams;
 }
@@ -377,15 +388,29 @@ double speed(ds::Program& program, const std::vector<Stream>& streams, std::int3
         lanes.push_back(*lane);
         tokens.push_back(step.next.token);
     }
-    std::vector<ds::SampledToken> next(lanes.size());
-    // One warm-up round.
-    program.decode(lanes, tokens, next);
-    for (std::size_t i = 0; i < lanes.size(); ++i) { tokens[i] = next[i].token; }
-    const auto start = std::chrono::steady_clock::now();
-    for (std::int32_t r = 1; r < rounds; ++r) {
-        program.decode(lanes, tokens, next);
-        for (std::size_t i = 0; i < lanes.size(); ++i) { tokens[i] = next[i].token; }
+    const bool forced = !streams.front().speed_inputs.empty();
+    std::vector<std::int32_t> blocks;
+    if (forced) {
+        blocks.reserve(static_cast<std::size_t>(rounds) * lanes.size());
+        for (std::int32_t r = 0; r < rounds; ++r) {
+            for (std::size_t i = 0; i < lanes.size(); ++i) {
+                blocks.push_back(streams[i].speed_inputs[static_cast<std::size_t>(r)]);
+            }
+        }
     }
+    std::vector<ds::SampledToken> next(lanes.size());
+    const auto decode = [&](std::int32_t r) {
+        if (forced) {
+            const auto first = static_cast<std::size_t>(r) * lanes.size();
+            program.decode(lanes, std::span(blocks).subspan(first, lanes.size()), next);
+        } else {
+            program.decode(lanes, tokens, next);
+            for (std::size_t i = 0; i < lanes.size(); ++i) { tokens[i] = next[i].token; }
+        }
+    };
+    decode(0); // Warm up using the first input block, outside the timed interval.
+    const auto start = std::chrono::steady_clock::now();
+    for (std::int32_t r = 1; r < rounds; ++r) { decode(r); }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     for (const ds::Lane lane : lanes) { program.close_lane(lane); }
@@ -643,9 +668,11 @@ int run(const Options& o) {
     summary["sampling_mismatches"] = check.sampling_mismatches;
     ok                             = ok && check.sampling_mismatches == 0;
     if (o.speed_rounds > 0) {
+        const char* key = o.speed_input == SpeedInput::TeacherForced
+                              ? "speed_teacher_forced_p_less_1_5_tok_s"
+                              : "speed_p_less_1_5_tok_s";
         for (const std::int32_t b : {1, 4, 8, 12}) {
-            summary["speed_p_less_1_5_tok_s"][std::to_string(b)] =
-                speed(program, streams, b, o.speed_rounds);
+            summary[key][std::to_string(b)] = speed(program, streams, b, o.speed_rounds);
         }
     }
     if (eo::ExpertMovement* movement = program.expert_movement()) {
