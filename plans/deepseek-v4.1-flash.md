@@ -3831,8 +3831,12 @@ each to be confirmed by its kill test.
    S13b routed-chain bench at 30% and 57% ownership.
 5. **PDL weight prologue for S8 kernels.** Load the first super-block before
    `wait_for_dependencies()`. This reads no extra bytes, unlike L2 prefetch. Estimate
-   0.17–0.29 ms; the ceiling is 0.6 ms. Kill test: a `q_a|kv` → norm → `q_b` cold-chain ABBA
-   at T 1/8/12/16.
+   0.17–0.29 ms; the ceiling is 0.6 ms. S15c's candidate keeps the incumbent register tiles
+   and K reduction. It targets mHC → `q_a|kv` in captured decode, fused SWA append/norm →
+   `q_b`, sparse attention → `output_a`, fused `output_a` → `output_b` at T ≤ 8, and clamped
+   SwiGLU → shared down. The helper's publish → shared gate/up edge remains ordered. GPU
+   qualification is pending: cold-chain ABBA with exact output comparison (every T through 8,
+   plus 12 and 16), then helper-on P5 only for a qualifying candidate.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
    0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.

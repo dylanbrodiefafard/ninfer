@@ -189,9 +189,10 @@ struct DeviceActivation {
 };
 
 void run_op(const ProblemCase& p, const ops::I8G32Activation& x, const Weight& w, Tensor& out,
-            cudaStream_t stream) {
+            cudaStream_t stream,
+            ops::I8G32WeightPrologue prologue = ops::I8G32WeightPrologue::Ordered) {
     if (p.groups == 1) {
-        ops::linear(x, w, out, stream);
+        ops::linear(x, w, out, stream, prologue);
     } else {
         ops::grouped_linear(x, w, p.groups, out, stream);
     }
@@ -317,12 +318,13 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     int failures   = 0;
-    const auto run = [&](std::int32_t first, std::int32_t t, DType dtype) {
+    const auto run = [&](std::int32_t first, std::int32_t t, DType dtype,
+                         ops::I8G32WeightPrologue prologue = ops::I8G32WeightPrologue::Ordered) {
         const std::size_t count = static_cast<std::size_t>(p.n) * t;
         GuardedDeviceBuffer out(count * dtype_size(dtype));
         out.fill(0x7f);
         Tensor result(out.data(), dtype, {p.n, t});
-        run_op(p, x.columns(input_rows, max_t, first, t), weight, result, stream);
+        run_op(p, x.columns(input_rows, max_t, first, t), weight, result, stream, prologue);
         cuda_check(cudaStreamSynchronize(stream), "op");
         failures += check_case(p, oracle_rows, rows, x_host, first, t, dtype,
                                read_output(out, dtype, count));
@@ -331,6 +333,13 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     for (const std::int32_t t : fp32_tokens) { run(0, t, DType::FP32); }
     for (const std::int32_t t : bf16_tokens) { run(0, t, DType::BF16); }
     for (const std::int32_t t : {1, 73}) { run(kSliceFirst, t, DType::FP32); }
+    // The two token tiles run the same independent FP64 oracle with the dependency wait.
+    if (p.groups == 1) {
+        for (const std::int32_t t : {1, 16}) {
+            run(kSliceFirst, t, DType::FP32, ops::I8G32WeightPrologue::ImmutableWeights);
+            run(kSliceFirst, t, DType::BF16, ops::I8G32WeightPrologue::ImmutableWeights);
+        }
+    }
     if (graph_replay) {
         failures += run_graph_replay(p, x.columns(input_rows, max_t, 0, 1), weight, stream);
     }
@@ -368,7 +377,8 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
         ops::grouped_linear(x, weight, p.groups, raw, stream.get());
         std::vector<std::int8_t> codes(codes_count), control_codes(codes_count);
         std::vector<float> params(params_count), control_params(params_count);
-        const auto read_activation = [&](bool fused, auto& c, auto& s) {
+        const auto read_activation = [&](bool fused, ops::I8G32WeightPrologue prologue, auto& c,
+                                         auto& s) {
             GuardedDeviceBuffer code_buffer(codes_count);
             GuardedDeviceBuffer param_buffer(params_count * sizeof(float));
             code_buffer.fill(0x59);
@@ -379,7 +389,7 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
                 Tensor(param_buffer.data(), DType::FP32, {2, capacity, out_groups})};
             auto out = ops::i8g32_activation_columns(all, kFirst, t);
             if (fused) {
-                ops::grouped_linear(x, weight, p.groups, out, workspace, stream.get());
+                ops::grouped_linear(x, weight, p.groups, out, workspace, stream.get(), prologue);
             } else {
                 ops::i8g32_quantize(raw, out, stream.get());
             }
@@ -389,8 +399,20 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
             failures += code_buffer.verify_guards("grouped_linear I8G32 codes");
             failures += param_buffer.verify_guards("grouped_linear I8G32 params");
         };
-        read_activation(true, codes, params);
-        read_activation(false, control_codes, control_params);
+        read_activation(true, ops::I8G32WeightPrologue::Ordered, codes, params);
+        read_activation(false, ops::I8G32WeightPrologue::Ordered, control_codes, control_params);
+        if (t <= 16) {
+            std::vector<std::int8_t> dependent_codes(codes_count);
+            std::vector<float> dependent_params(params_count);
+            read_activation(true, ops::I8G32WeightPrologue::ImmutableWeights, dependent_codes,
+                            dependent_params);
+            failures += verify_exact("dependent grouped_linear codes", dependent_codes, codes);
+            if (std::memcmp(dependent_params.data(), params.data(), params_count * sizeof(float)) !=
+                0) {
+                std::cerr << "FAIL dependent grouped_linear parameter bytes T=" << t << '\n';
+                ++failures;
+            }
+        }
         // Supplement the mathematical oracle with profile parity and padding/offset checks.
         failures += verify_exact("grouped_linear I8G32 codes", codes, control_codes);
         if (std::memcmp(params.data(), control_params.data(), params_count * sizeof(float)) != 0) {
@@ -484,7 +506,8 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     int failures   = 0;
-    const auto run = [&](std::int32_t t, DType dtype) {
+    const auto run = [&](std::int32_t t, DType dtype,
+                         ops::I8G32WeightPrologue prologue = ops::I8G32WeightPrologue::Ordered) {
         const ops::I8G32Activation columns = x.columns(first.k, max_t, 0, t);
         const auto bytes_of                = [&](const Part& part) {
             return static_cast<std::size_t>(part.p.n) * t * dtype_size(dtype);
@@ -502,7 +525,7 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
         Tensor single_first(single[0].data(), dtype, {parts[0].p.n, t});
         Tensor single_second(single[1].data(), dtype, {parts[1].p.n, t});
         ops::linear_pair(columns, parts[0].weight, parts[1].weight, paired_first, paired_second,
-                         stream);
+                         stream, prologue);
         ops::linear(columns, parts[0].weight, single_first, stream);
         ops::linear(columns, parts[1].weight, single_second, stream);
         cuda_check(cudaStreamSynchronize(stream), "pair");
@@ -524,6 +547,10 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
     bool bf16_wide = false;
     for (const std::int32_t t : tokens) {
         run(t, DType::FP32);
+        // The q_a|kv pair has unequal row counts and uses the early-weight decode path.
+        if (first.n != second.n && (t == 1 || t == 16)) {
+            run(t, DType::FP32, ops::I8G32WeightPrologue::ImmutableWeights);
+        }
         if (t == 1 || (t > 16 && !bf16_wide)) {
             run(t, DType::BF16);
             bf16_wide = bf16_wide || t > 16;

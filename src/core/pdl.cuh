@@ -15,8 +15,9 @@ struct LaunchConfig {
 };
 
 // Launches a consumer kernel as a programmatic dependent of the immediately preceding producer
-// kernel in the same stream. Every consumer control path that reads producer output must first call
-// wait_for_dependencies().
+// kernel in the same stream. Stream capture records a programmatic dependency from the producer's
+// programmatic port. Every consumer control path that accesses producer-dependent data must first
+// call wait_for_dependencies().
 template <class... KernelArgs, class... CallArgs>
 [[nodiscard]] inline cudaError_t
 launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...), CallArgs&&... args) {

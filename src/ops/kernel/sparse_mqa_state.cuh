@@ -4,6 +4,7 @@
 // (include/ninfer/ops/sparse_mqa.h): sliding-window row append and staging, the staging-to-ring
 // commit, the compressor and its pending commit.
 
+#include "core/pdl.cuh"
 #include "ops/common/kv_row_codec.cuh"
 #include "ops/common/rms_i8g32.cuh"
 #include "ops/common/tail_rope.cuh"
@@ -134,6 +135,8 @@ __global__ void __launch_bounds__(kSwaQueryThreads)
                                           detail::TailRopeFreqs freqs, std::uint8_t* rows,
                                           std::int64_t lane_stride, std::int32_t lane_count,
                                           SwaNormalizedQueryArgs q) {
+    // The following query projection can read its weights while the rank is normalized.
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     __shared__ float warp_sums[kSwaQueryWarps];
     const int column = static_cast<int>(blockIdx.x);
     const int thread = static_cast<int>(threadIdx.x);

@@ -189,8 +189,11 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
  * @param[in] w Registered GGML_Q5_K or W8G32_F16S weight [N,K].
  * @param[out] out FP32 or BF16 [N,T].
  * @param[in] stream CUDA stream on which execution is enqueued.
+ * @param[in] prologue Opt-in early weight reads at T <= 16, subject to the
+ * `I8G32WeightPrologue` readiness and lifetime requirements.
  */
-void linear(const I8G32Activation& x, const Weight& w, Tensor& out, cudaStream_t stream);
+void linear(const I8G32Activation& x, const Weight& w, Tensor& out, cudaStream_t stream,
+            I8G32WeightPrologue prologue = I8G32WeightPrologue::Ordered);
 
 /**
  * @brief Applies Linear independently to each packed sequence of `sequence_width` columns.

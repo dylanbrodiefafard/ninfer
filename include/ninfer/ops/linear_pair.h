@@ -41,9 +41,11 @@ void linear_pair(const Tensor& x, const Weight& first_weight, const Weight& seco
  * carries its numerical contract. In the decode band (T <= 16) both projections run as one
  * launch; wider T runs one launch per projection. No workspace and no persistent state;
  * asynchronous on `stream` and graph-capturable; invalid arguments throw std::invalid_argument
- * before any work is queued.
+ * before any work is queued. `prologue` can permit early reads of both decode-band weights,
+ * subject to the `I8G32WeightPrologue` readiness and lifetime requirements.
  */
 void linear_pair(const I8G32Activation& x, const Weight& first_weight, const Weight& second_weight,
-                 Tensor& first_out, Tensor& second_out, cudaStream_t stream);
+                 Tensor& first_out, Tensor& second_out, cudaStream_t stream,
+                 I8G32WeightPrologue prologue = I8G32WeightPrologue::Ordered);
 
 } // namespace ninfer::ops

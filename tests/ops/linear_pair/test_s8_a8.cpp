@@ -29,7 +29,7 @@ constexpr ProblemCase kDsparkUp{
 
 // The decode band's two token tiles (1..8, 9..16) and its first staged width.
 constexpr std::array<std::int32_t, 6> kTokens{1, 2, 8, 9, 16, 17};
-constexpr std::array<std::int32_t, 2> kSanitizerTokens{1, 17};
+constexpr std::array<std::int32_t, 3> kSanitizerTokens{1, 16, 17};
 
 } // namespace
 
