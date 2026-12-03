@@ -527,12 +527,12 @@ private:
     std::vector<Graph> decode_graphs_;
     std::vector<Graph> grammar_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> verify_graphs_;
-    // DSpark: the drafter, its draft graphs and the speculative round graphs per (batch, K), the
-    // round's device buffers (SpecBuffers in program.cpp) and pinned staging, and the pending
-    // round's licensed counts.
+    // DSpark: the drafter and the draft and speculative round graphs per (batch, K).
     std::unique_ptr<Dspark> dspark_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> draft_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> speculative_graphs_;
+    // Round buffers use SpecLayout and SpecViews. The pinned staging holds the pending round's
+    // extents and licensed counts until resolve_speculation() consumes them.
     DeviceBuffer spec_device_;
     DeviceBuffer accept_workspace_;
     PinnedHostBuffer spec_host_;
