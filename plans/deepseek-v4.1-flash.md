@@ -3024,6 +3024,45 @@ No served C12 throughput loss appeared in either pair. Those runs do not invalid
 and B8 P5 results, so the strict no-slower-cell gate is not established. Total GPU job time was
 35 min 23 s, excluding queue and idle checks. No product code changed.
 
+**S14a attribution (2026-12-03).** With the same code-panel P5 workload, compare A
+(`04813dcc6`, v5/T96), C (`6703f6348` product, v6/T128), and V (a separate C scratch build
+with `kMaximumConcurrency` and DeepSeek `kMaxLanes` back at 12, still v6/T128). V omits the
+four unused DSpark policy entries and preserves the C harness's workload at 12 configured
+lanes. Both launch blocks are mirrored: each build's two positions have the same midpoint,
+so linear launch-order drift cancels in its mean. The second block rotates the builds to
+change which one runs back-to-back. All 12 legs passed parity and matched expert allocation
+sizes and movement counts (17 epochs, 76 primary/RAM exchanges, no helper/RAM exchanges,
+drops or sampling mismatches, 7,680 settled records verified per leg).
+
+| Code cell | Launch order | ms/round in launch order | C vs. A | V vs. A | C vs. V | Repeat drift |
+|---|---|---|---:|---:|---:|---:|
+| B4 | A C V V C A | 12.9968 / 13.0305 / 13.0433 / 12.9904 / 12.9863 / 12.9847 | +0.136% | +0.201% | −0.065% | 0.407% |
+| B4 | V A C C A V | 12.9714 / 12.9854 / 12.9811 / 13.0138 / 12.9854 / 12.9918 | +0.093% | −0.029% | +0.122% | 0.251% |
+| B8 | A C V V C A | 17.9959 / 17.9499 / 17.9301 / 17.9403 / 17.9837 / 17.8767 | +0.170% | −0.006% | +0.176% | 0.665% |
+| B8 | V A C C A V | 17.8816 / 17.8867 / 17.9222 / 17.9315 / 17.9239 / 17.9239 | +0.120% | −0.014% | +0.135% | 0.237% |
+
+Drift is the largest of the three same-build repeat differences divided by the A mean.
+The C-over-A slowdown recurs in the means of both blocks, but not beyond repeat drift.
+B4 does not consistently separate the variants: the C-vs.-V and V-vs.-A signs flip.
+At B8, V tracks A in both blocks while C is slower than V by 0.14–0.18%. That pattern
+points toward the compiled lane ceiling rather than v6/T128, but is not larger than the
+observed repeat spread and does not establish a cause or show that the original result was
+solely a cross-build artifact. The strict merge gate remains open.
+
+P5 calls `Program` directly, not the Engine executor. The graph tables, KV state and helper
+mailbox allocation already use the configured 12 lanes (a T96 mailbox with the eight-column
+verify bound); the v6/T128 builds still change the wire encoding and IQ partition kernel
+specialization. The `Forward` commit and iota lists grow from 48 to 64 bytes each, but each
+fits one 256-byte-aligned arena slot in either build, so they do not shift subsequent device
+buffers. DSpark scratch is not allocated. The remaining lane-dependent layout candidates
+are host-side: `Program::decode` value-initializes `kMaxLanes` Engram segments even though
+it fills and passes only the active prefix, and `Program::spec_extents_` changes the layout
+around the adaptive movement fields. Initializing just the active prefix and sizing
+lane-owned staging by the runtime configuration would remove those specific differences in
+work and storage, but this experiment does not show either is responsible or that such a
+change would recover the B8 time. GPU job time was 18 min 28 s, excluding queue and idle
+checks. No product code changed.
+
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second
 launch reduces the partials and evaluates the same coefficient epilogue. Wider calls retain
