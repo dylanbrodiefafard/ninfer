@@ -380,10 +380,10 @@ int main() {
         check(configured.max_concurrency == 4, "--max-concurrency did not reach serving options");
     bool excessive_concurrency_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "13"});
+        (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "17"});
     } catch (const std::invalid_argument&) { excessive_concurrency_rejected = true; }
-    failures += check(excessive_concurrency_rejected, "--max-concurrency 13 was accepted");
-    for (const std::uint32_t concurrency : {6U, 8U, 9U, 12U}) {
+    failures += check(excessive_concurrency_rejected, "--max-concurrency 17 was accepted");
+    for (const std::uint32_t concurrency : {6U, 8U, 9U, 12U, 16U}) {
         failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency",
                                  std::to_string(concurrency)})
                                   .max_concurrency == concurrency,

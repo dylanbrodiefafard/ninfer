@@ -445,10 +445,12 @@ std::size_t ExpertMailbox::allocation_bytes(const ExpertMailboxGeometry& geometr
         throw std::invalid_argument("expert mailbox geometry outside the transfer kernels' range");
     }
     if (capacity == 0 || capacity > kExpertMailboxMaxTokens) {
-        throw std::invalid_argument("expert mailbox capacity must be in [1,96]");
+        throw std::invalid_argument("expert mailbox capacity must be in [1," +
+                                    std::to_string(kExpertMailboxMaxTokens) + "]");
     }
     if (split_capacity > kExpertMailboxMaxTokens) {
-        throw std::invalid_argument("expert mailbox split capacity must be in [0,96]");
+        throw std::invalid_argument("expert mailbox split capacity must be in [0," +
+                                    std::to_string(kExpertMailboxMaxTokens) + "]");
     }
     return times_offset(geometry, capacity, split_capacity, prefill_capacity) +
            sizeof(ExpertHipRoundTimes);

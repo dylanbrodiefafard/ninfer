@@ -265,15 +265,16 @@ int run(const Options& o) {
     const ds::LoadedModel model(reader, device);
     const bool all_logits = o.logits && o.generate == 0;
     const ds::ProgramOptions program_options{
-        .engram_tier        = o.tier,
-        .engram_ram_bytes   = o.engram_ram_bytes,
-        .lanes              = 1,
-        .kv_capacity_tokens = o.max_context,
-        .max_context        = o.max_context,
-        .prefill_chunk      = o.chunk,
-        .head_columns       = all_logits ? std::min(o.chunk, 256) : 1,
-        .expert_helper_pci  = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front(),
-        .expert_residency   = o.residency,
+        .engram_tier      = o.tier,
+        .engram_ram_bytes = o.engram_ram_bytes,
+        .lanes            = 1,
+        .kv_capacity_pages =
+            static_cast<std::int32_t>(ds::pages_for(static_cast<std::uint32_t>(o.max_context))),
+        .max_context       = o.max_context,
+        .prefill_chunk     = o.chunk,
+        .head_columns      = all_logits ? std::min(o.chunk, 256) : 1,
+        .expert_helper_pci = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front(),
+        .expert_residency  = o.residency,
     };
     ds::Program program(model, program_options, device);
     const double load_seconds        = seconds_since(load_start);

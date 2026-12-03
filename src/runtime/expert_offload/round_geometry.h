@@ -1,8 +1,7 @@
 #pragma once
 
-// The round geometry the expert-offload runtime serves: the Engine's request rows per round and the
-// packed columns per row a decode ring carries. The expert layers belong to the model's family
-// (expert_model.h).
+// Flash-Next's split-round and mirror-side geometry, and the maximum columns per request
+// supported by either family's helper graph. The transport bounds the packed round separately.
 
 #include "core/expert_mailbox_protocol.h"
 #include "ninfer/types.h"
@@ -11,12 +10,8 @@
 
 namespace ninfer::runtime::expert_offload {
 
-// Request rows of one decode or verification round: the Engine's concurrency ceiling.
-inline constexpr std::int32_t kExpertRoundMaxRows = static_cast<std::int32_t>(kMaximumConcurrency);
-// Packed columns per row of the widest round: the decode ring's tokens over its rows.
-inline constexpr std::int32_t kExpertRoundMaxWidth =
-    static_cast<std::int32_t>(kExpertMailboxMaxTokens) / kExpertRoundMaxRows;
-static_assert(kExpertRoundMaxRows * kExpertRoundMaxWidth ==
-              static_cast<std::int32_t>(kExpertMailboxMaxTokens));
+inline constexpr std::int32_t kExpertRoundMaxRows  = 12;
+inline constexpr std::int32_t kExpertRoundMaxWidth = 8;
+static_assert(kMaximumConcurrency * kExpertRoundMaxWidth <= kExpertMailboxMaxTokens);
 
 } // namespace ninfer::runtime::expert_offload

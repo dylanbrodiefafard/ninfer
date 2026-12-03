@@ -51,28 +51,20 @@ double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-std::uint32_t pages_for_tokens(std::uint64_t tokens) {
-    return static_cast<std::uint32_t>((tokens + ops::kCompressedPageTokens - 1) /
-                                      ops::kCompressedPageTokens);
-}
-
 ProgramOptions program_options(const EngineOptions& options) {
-    const std::int64_t capacity = options.kv_capacity.mode == KvCapacityMode::Automatic
-                                      ? std::int64_t{options.max_concurrency} * options.max_context
-                                      : std::int64_t{options.kv_capacity.explicit_tokens};
     const bool adaptive = options.expert_residency.mode == ninfer::ExpertResidency::Adaptive;
     return ProgramOptions{
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
             options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
-        .lanes              = static_cast<std::int32_t>(options.max_concurrency),
-        .kv_capacity_tokens = std::max<std::int64_t>(capacity, options.max_context),
-        .max_context        = static_cast<std::int32_t>(options.max_context),
-        .prefill_chunk      = static_cast<std::int32_t>(options.prefill_chunk),
-        .head_columns       = 1,
-        .max_verify_width   = 1,
-        .execution          = DecodeExecution::Graph,
-        .dspark             = options.speculative.backend == SpeculativeBackend::DSpark,
+        .lanes             = static_cast<std::int32_t>(options.max_concurrency),
+        .kv_capacity_pages = static_cast<std::int32_t>(kv_capacity_pages(options)),
+        .max_context       = static_cast<std::int32_t>(options.max_context),
+        .prefill_chunk     = static_cast<std::int32_t>(options.prefill_chunk),
+        .head_columns      = 1,
+        .max_verify_width  = 1,
+        .execution         = DecodeExecution::Graph,
+        .dspark            = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pci =
             options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],
         .expert_residency = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
@@ -463,28 +455,28 @@ public:
     // The batch-table row (batch size - 1) of the pending DSpark round.
     std::size_t spec_reference = 0;
     std::int32_t spec_width    = 0;
-    std::array<TokenId, std::size_t{kMaximumConcurrency} * (kDsparkBlock + 1)> spec_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> spec_extents{};
-    std::array<float, kMaximumConcurrency> spec_temperatures{};
-    std::array<std::uint8_t, kMaximumConcurrency> spec_masked{};
-    std::array<std::uint32_t, kMaximumConcurrency> spec_members{};
+    std::array<TokenId, std::size_t{kMaxLanes} * (kDsparkBlock + 1)> spec_tokens{};
+    std::array<std::int32_t, kMaxLanes> spec_extents{};
+    std::array<float, kMaxLanes> spec_temperatures{};
+    std::array<std::uint8_t, kMaxLanes> spec_masked{};
+    std::array<std::uint32_t, kMaxLanes> spec_members{};
     // Scratch of a constrained row's root eligibility check.
     std::array<std::uint32_t, kAllowedTokenWords> root_words{};
-    std::array<LaneRecord, kMaximumConcurrency> records{};
+    std::array<LaneRecord, kMaxLanes> records{};
     // The executor lanes of a sampling call's rows, read by its mask fill.
     std::array<std::uint32_t, 1> prefill_rows{};
-    std::array<std::uint8_t, kMaximumConcurrency> decode_masked{};
+    std::array<std::uint8_t, kMaxLanes> decode_masked{};
 
     // The pending decode round, rows in the executor's membership order.
     std::size_t pending_size = 0;
-    std::array<std::uint32_t, kMaximumConcurrency> pending_members{};
-    std::array<Lane, kMaximumConcurrency> decode_lanes{};
-    std::array<TokenId, kMaximumConcurrency> decode_inputs{};
-    std::array<SampledToken, kMaximumConcurrency> decode_next{};
-    std::array<TokenId, kMaximumConcurrency> round_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> round_counts{};
-    std::array<float, kMaximumConcurrency> round_logprobs{};
-    static constexpr std::size_t kTopSlots = std::size_t{kMaximumConcurrency} * kMaximumTopLogprobs;
+    std::array<std::uint32_t, kMaxLanes> pending_members{};
+    std::array<Lane, kMaxLanes> decode_lanes{};
+    std::array<TokenId, kMaxLanes> decode_inputs{};
+    std::array<SampledToken, kMaxLanes> decode_next{};
+    std::array<TokenId, kMaxLanes> round_tokens{};
+    std::array<std::int32_t, kMaxLanes> round_counts{};
+    std::array<float, kMaxLanes> round_logprobs{};
+    static constexpr std::size_t kTopSlots = std::size_t{kMaxLanes} * kMaximumTopLogprobs;
     std::array<TokenId, kTopSlots> round_top_ids{};
     std::array<float, kTopSlots> round_top_logprobs{};
 };
@@ -528,7 +520,7 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
         summary.prompt_tokens + std::max(summary.effective_output_tokens, 1U) - 1U;
     summary.lifetime_admission = runtime::AdmissionResources{
         .active_lanes     = 1,
-        .main_kv_pages    = pages_for_tokens(base.reserve_tokens_),
+        .main_kv_pages    = static_cast<std::uint32_t>(pages_for(base.reserve_tokens_)),
         .backend_kv_pages = 0,
     };
     summary.admission            = summary.lifetime_admission;
@@ -585,8 +577,7 @@ bool EngineProgram::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) 
 runtime::AdmissionResources EngineProgram::admission_capacity() const noexcept {
     return runtime::AdmissionResources{
         .active_lanes     = static_cast<std::uint32_t>(impl_->program.lanes()),
-        .main_kv_pages    = static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens() /
-                                                       ops::kCompressedPageTokens),
+        .main_kv_pages    = static_cast<std::uint32_t>(impl_->program.kv_capacity_pages()),
         .backend_kv_pages = 0,
     };
 }
@@ -800,7 +791,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
     }
     self.pending_size = 0;
     if (std::exchange(self.pending_speculative, false)) {
-        std::array<std::int32_t, kMaximumConcurrency> published{};
+        std::array<std::int32_t, kMaxLanes> published{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             published.at(row) = static_cast<std::int32_t>(accepted_tokens[row]);
         }
@@ -833,7 +824,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
 }
 
 void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
-    if (lane >= kMaximumConcurrency) { return; }
+    if (lane >= kMaxLanes) { return; }
     Impl& self = *impl_;
     // The executor aborts only once an outcome is decided (cancellation, a failed request, or
     // fail_all after a device fault). Releasing the Program lane issues device work; if that
@@ -847,9 +838,8 @@ void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
 
 qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
     const Program& program = impl_->program;
-    const auto page_tokens = std::int64_t{ops::kCompressedPageTokens};
-    const auto pages       = static_cast<std::uint32_t>(program.kv_capacity_tokens() / page_tokens);
-    const auto free_pages  = static_cast<std::uint32_t>(program.kv_free_tokens() / page_tokens);
+    const auto pages       = static_cast<std::uint32_t>(program.kv_capacity_pages());
+    const auto free_pages  = static_cast<std::uint32_t>(program.kv_free_pages());
     qwen3_6::detail::KvGpuSnapshot snapshot;
     snapshot.main = qwen3_6::detail::KvGpuPoolSnapshot{
         .page_group_count = pages,
@@ -863,7 +853,7 @@ qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
 void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
 
 SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const noexcept {
-    if (lane >= kMaximumConcurrency) { return {}; }
+    if (lane >= kMaxLanes) { return {}; }
     try {
         return impl_->records.at(lane).stats;
     } catch (...) {
@@ -873,16 +863,17 @@ SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const
 }
 
 GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) const noexcept {
-    if (lane >= kMaximumConcurrency) { return {}; }
+    if (lane >= kMaxLanes) { return {}; }
     return impl_->records.at(lane).timings;
 }
 
 MemorySummary EngineProgram::memory_summary() const noexcept {
     const Program::Memory memory = impl_->program.memory();
     MemorySummary out;
-    out.device       = impl_->device.device;
-    out.max_context  = impl_->capacity;
-    out.kv_capacity  = static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens());
+    out.device      = impl_->device.device;
+    out.max_context = impl_->capacity;
+    out.kv_capacity =
+        static_cast<std::uint32_t>(impl_->program.kv_capacity_pages() * ops::kCompressedPageTokens);
     const auto state = memory.state_slot_bytes + memory.state_pool_bytes + memory.lane_bytes;
     out.sequence     = ArenaMemorySummary{state, state, state};
     out.workspace =

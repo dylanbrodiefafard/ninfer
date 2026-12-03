@@ -1,10 +1,10 @@
 // P5 route invariants and Program decode speed of DeepSeek-V4.1-Flash
 // (plans/deepseek-v4.1-flash.md Section 6.2): loads the artifact, the Engram tier and one
-// 12-lane Program, then, over teacher-forced token streams cut from the given panels,
+// Program, then, over teacher-forced token streams cut from the given panels,
 //
 //   - solo:     each stream decoded alone (B = 1, graph replay), the reference;
-//   - batched:  B = 2, 4 and 12 streams in one compact decode batch, against solo;
-//   - eager:    B = 1 and 4 with the decode enqueue issued eagerly, against the graph runs
+//   - batched:  B = 2, 4, 12 and optionally 16 streams in one compact decode batch, against solo;
+//   - eager:    B = 1, 4 and optionally 16 with decode issued eagerly, against the graph runs
 //               (bit-identical required);
 //   - verify:   B = 2 streams verified W = 2, 4 and 8 columns at a time with a cycling accepted
 //               count (the rejected columns' state writes must not reach later columns), against
@@ -68,13 +68,14 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kUsage =
     R"(usage: ninfer_deepseek_v4_1_flash_p5 --weights PATH --engram-tier PATH --out FILE.json
-                                     [--prompt N] [--steps S] [--speed-rounds R]
+                                     [--lanes B] [--prompt N] [--steps S] [--speed-rounds R]
                                      [--teacher-forced-speed] [--expert-helper-pci ADDRESS]
                                      [--expert-residency static|adaptive] [--half-life LOOKUPS]
-                                     [--hysteresis RATIO] [--exchange-test] PANEL.json x 12
+                                     [--hysteresis RATIO] [--exchange-test] PANEL.json ...
 
-  PANEL.json   twelve token-id lists; stream l is panel l: its first N + 8 l tokens are the
-               prompt and the next S tokens the teacher-forced decode inputs
+  PANEL.json   one token-id list per lane; its first N + 8 l tokens are the prompt for lane l,
+               and the next S tokens are the teacher-forced decode inputs
+  --lanes B    12 (default) or 16
   --prompt N   shortest prompt (default 1100)
   --steps S    decode steps per stream (default 32)
   --speed-rounds R  p-less decode rounds per speed cell including one warmup (default 64; 0 skips)
@@ -85,7 +86,7 @@ constexpr std::string_view kUsage =
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
 )";
 
-constexpr std::int32_t kLanes = 12;
+constexpr std::int32_t kBaselineLanes = 12;
 // Route-floor envelope for a different route (batched or verify columns against solo decode):
 // the S7a prefill-against-decode floor on P3, mean KL 0.025 and top-1 0.964 (plans/
 // deepseek-v4.1-flash.md Section 8.2), with the top-1 floor rounded down for 64-384-row panels.
@@ -98,6 +99,7 @@ struct Options {
     fs::path weights;
     fs::path tier;
     fs::path out;
+    std::int32_t lanes        = kBaselineLanes;
     std::int32_t prompt       = 1100;
     std::int32_t steps        = 32;
     std::int32_t speed_rounds = 64;
@@ -124,6 +126,8 @@ Options parse(int argc, char** argv) {
             o.tier = take();
         } else if (a == "--out") {
             o.out = take();
+        } else if (a == "--lanes") {
+            o.lanes = std::stoi(take());
         } else if (a == "--prompt") {
             o.prompt = std::stoi(take());
         } else if (a == "--steps") {
@@ -157,7 +161,8 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument(
             "--half-life and --hysteresis need policy-driven adaptive residency");
     }
-    if (o.weights.empty() || o.tier.empty() || o.out.empty() || o.panels.size() != kLanes ||
+    if ((o.lanes != kBaselineLanes && o.lanes != ds::kMaxLanes) || o.weights.empty() ||
+        o.tier.empty() || o.out.empty() || o.panels.size() != static_cast<std::size_t>(o.lanes) ||
         o.prompt < 1 || o.steps < 8 || o.speed_rounds < 0 ||
         (o.speed_input == SpeedInput::TeacherForced && o.speed_rounds < 2)) {
         throw std::invalid_argument("missing or invalid options\n" + std::string(kUsage));
@@ -579,13 +584,13 @@ int run(const Options& o) {
     const ninfer::artifact::Reader reader(o.weights);
     const ds::LoadedModel model(reader, device);
     constexpr std::int32_t kMaxContext = 4096;
-    ds::ProgramOptions options{.engram_tier        = o.tier,
-                               .lanes              = kLanes,
-                               .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
-                               .max_context        = kMaxContext,
-                               .max_verify_width   = 8,
-                               .expert_helper_pci =
-                                   o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()};
+    ds::ProgramOptions options{
+        .engram_tier       = o.tier,
+        .lanes             = o.lanes,
+        .kv_capacity_pages = o.lanes * static_cast<std::int32_t>(ds::pages_for(kMaxContext)),
+        .max_context       = kMaxContext,
+        .max_verify_width  = 8,
+        .expert_helper_pci = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()};
     if (o.adaptive) {
         options.expert_residency = eo::ExpertResidencyMode::Adaptive;
         if (o.half_life) {
@@ -617,35 +622,40 @@ int run(const Options& o) {
     Check check;
     bool ok = true;
 
-    Run solo(kLanes);
-    for (std::int32_t l = 0; l < kLanes; ++l) {
+    Run solo(static_cast<std::size_t>(o.lanes));
+    for (std::int32_t l = 0; l < o.lanes; ++l) {
         const std::int32_t id[]           = {l};
         solo[static_cast<std::size_t>(l)] = std::move(decode_run(program, streams, id, check)[0]);
     }
-    std::vector<std::int32_t> all(kLanes);
+    std::vector<std::int32_t> all(static_cast<std::size_t>(o.lanes));
     std::iota(all.begin(), all.end(), 0);
-    for (const std::int32_t b : {2, 4, 12}) {
+    for (const std::int32_t b : {2, 4, kBaselineLanes, ds::kMaxLanes}) {
+        if (b > o.lanes) { break; }
         const std::span<const std::int32_t> ids(all.data(), static_cast<std::size_t>(b));
         const Run batched                     = decode_run(program, streams, ids, check);
         const Distance floor                  = compare(solo, ids, batched);
         summary["batched"][std::to_string(b)] = floor.json();
         ok                                    = ok && floor.within_route_floor();
-        if (b == 4) {
+        if (b == 4 || b == ds::kMaxLanes) {
             // Graph and eager runs of one residency: the graph references are rerun held.
             held(program, [&] {
                 const Run graph = decode_run(program, streams, ids, check);
                 program.set_decode_execution(ds::DecodeExecution::Eager);
-                const Run eager            = decode_run(program, streams, ids, check);
-                const Distance d           = compare(graph, eager);
-                summary["eager"]["4"]      = d.json();
-                ok                         = ok && d.identical == d.rows;
-                const std::int32_t first[] = {0};
-                const Run eager_solo       = decode_run(program, streams, first, check);
-                program.set_decode_execution(ds::DecodeExecution::Graph);
-                const Run graph_solo  = decode_run(program, streams, first, check);
-                const Distance d1     = compare(graph_solo, eager_solo);
-                summary["eager"]["1"] = d1.json();
-                ok                    = ok && d1.identical == d1.rows;
+                const Run eager                     = decode_run(program, streams, ids, check);
+                const Distance d                    = compare(graph, eager);
+                summary["eager"][std::to_string(b)] = d.json();
+                ok                                  = ok && d.identical == d.rows;
+                if (b == 4) {
+                    const std::int32_t first[] = {0};
+                    const Run eager_solo       = decode_run(program, streams, first, check);
+                    program.set_decode_execution(ds::DecodeExecution::Graph);
+                    const Run graph_solo  = decode_run(program, streams, first, check);
+                    const Distance d1     = compare(graph_solo, eager_solo);
+                    summary["eager"]["1"] = d1.json();
+                    ok                    = ok && d1.identical == d1.rows;
+                } else {
+                    program.set_decode_execution(ds::DecodeExecution::Graph);
+                }
             });
         }
     }
@@ -678,7 +688,8 @@ int run(const Options& o) {
         const char* key = o.speed_input == SpeedInput::TeacherForced
                               ? "speed_teacher_forced_p_less_1_5_tok_s"
                               : "speed_p_less_1_5_tok_s";
-        for (const std::int32_t b : {1, 4, 8, 12}) {
+        for (const std::int32_t b : {1, 4, 8, kBaselineLanes, ds::kMaxLanes}) {
+            if (b > o.lanes) { break; }
             summary[key][std::to_string(b)] = speed(program, streams, b, o.speed_rounds);
         }
     }

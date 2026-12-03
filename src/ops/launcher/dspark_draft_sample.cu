@@ -22,16 +22,24 @@ void dspark_draft_sample_launch(const Tensor& head_logits, const Tensor& residua
                                 void* candidates, cudaStream_t stream) {
     static_assert(kDsparkScoreThreads == kDsparkMarkovRank &&
                   kDsparkMergeThreads == kDsparkMarkovRank);
-    const std::int32_t batch = anchors.ne[0];
-    auto* keys               = static_cast<std::uint64_t*>(candidates);
-    auto* draft_ids          = static_cast<int*>(drafts.data);
-    for (std::int32_t hop = 0; hop < hops; ++hop) {
-        dspark_markov_topk_kernel<<<kDsparkChunks, kDsparkScoreThreads, 0, stream>>>(
+    const std::int32_t batch   = anchors.ne[0];
+    auto* keys                 = static_cast<std::uint64_t*>(candidates);
+    auto* draft_ids            = static_cast<int*>(drafts.data);
+    constexpr int kNarrowBatch = 12;
+    const auto score           = [&]<int MaxBatch>(int hop) {
+        dspark_markov_topk_kernel<MaxBatch><<<kDsparkChunks, kDsparkScoreThreads, 0, stream>>>(
             static_cast<const float*>(head_logits.data),
             static_cast<const uint4*>(markov_head.data),
             static_cast<const __nv_bfloat16*>(markov_embed.data),
             static_cast<const int*>(anchors.data), draft_ids, hops, hop, batch, keys);
         CUDA_CHECK(cudaGetLastError());
+    };
+    for (std::int32_t hop = 0; hop < hops; ++hop) {
+        if (batch <= kNarrowBatch) {
+            score.template operator()<kNarrowBatch>(hop);
+        } else {
+            score.template operator()<kDsparkMaxBatch>(hop);
+        }
         dspark_draft_merge_kernel<<<static_cast<unsigned int>(batch), kDsparkMergeThreads, 0,
                                     stream>>>(
             keys, static_cast<const float*>(residual.data), static_cast<const float*>(pre.data),

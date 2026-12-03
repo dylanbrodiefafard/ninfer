@@ -1,7 +1,7 @@
 #pragma once
 
 // The DeepSeek-V4.1-Flash lane Program (plans/deepseek-v4.1-flash.md Sections 4.1 to 4.4 and 7.4):
-// 1..12 lanes over one paged KV pool, the Forward with its decode and verify CUDA Graphs, on-device
+// 1..16 lanes over one paged KV pool, the Forward with its decode and verify CUDA Graphs, on-device
 // sampling, the Engram feeder and the static RTX 5090 plus pinned host tail expert placement.
 // Prefill is the full 40-layer forward of one lane in sub-chunks; decode appends one token to each
 // lane of a compact batch per forward; verify appends W columns to each lane of a batch.
@@ -75,9 +75,9 @@ struct ProgramOptions {
     std::uint64_t engram_ram_bytes = std::uint64_t{4} << 30;
     // Lanes 0 .. lanes - 1 (1..kMaxLanes); decode graphs are captured for every batch 1 .. lanes.
     std::int32_t lanes = 1;
-    // Positions the paged pool holds over all lanes, and the most one lane may hold.
-    std::int64_t kv_capacity_tokens = 131072;
-    std::int32_t max_context        = 131072;
+    // Physical pages in the shared pool and logical positions in one lane's context.
+    std::int32_t kv_capacity_pages = 2048;
+    std::int32_t max_context       = 131072;
     // Columns of one prefill forward (1..4096); at least lanes * max_verify_width.
     std::int32_t prefill_chunk = 4096;
     // Columns one prefill head call produces (1..prefill_chunk): 1 serves the last position of
@@ -278,9 +278,9 @@ public:
         options_.execution = execution;
     }
 
-    // Positions the pool holds, and those no open lane reserves.
-    [[nodiscard]] std::int64_t kv_capacity_tokens() const noexcept;
-    [[nodiscard]] std::int64_t kv_free_tokens() const noexcept;
+    // Pages the pool holds, and those no open lane reserves.
+    [[nodiscard]] std::int32_t kv_capacity_pages() const noexcept;
+    [[nodiscard]] std::int32_t kv_free_pages() const noexcept;
 
     // std::invalid_argument for sampling parameters open_lane and set_sampling reject.
     static void validate_sampling(const LaneSampling& sampling);
@@ -495,6 +495,8 @@ private:
     ProgramOptions options_;
     DeviceContext& device_;
     std::unique_ptr<EngramFeeder> feeder_;
+    // Sized for the configured lanes. The feeder consumes the active spans synchronously.
+    std::vector<EngramFeeder::Segment> engram_segments_;
     std::unique_ptr<State> state_;
     // The placement owns the host pool, which the helper set registers with adaptive residency,
     // so it is declared first and destroyed after the set. The expert helper is constructed
@@ -525,18 +527,17 @@ private:
     std::vector<Graph> decode_graphs_;
     std::vector<Graph> grammar_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> verify_graphs_;
-    // DSpark: the drafter, its draft graphs and the speculative round graphs per (batch, K), the
-    // round's device buffers (SpecBuffers in program.cpp) and pinned staging, and the pending
-    // round's licensed counts.
+    // DSpark: the drafter and the draft and speculative round graphs per (batch, K).
     std::unique_ptr<Dspark> dspark_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> draft_graphs_;
     std::map<std::pair<std::int32_t, std::int32_t>, Graph> speculative_graphs_;
+    // Round buffers use SpecLayout and SpecViews. The pinned staging holds the pending round's
+    // extents and licensed counts until resolve_speculation() consumes them.
     DeviceBuffer spec_device_;
     DeviceBuffer accept_workspace_;
     PinnedHostBuffer spec_host_;
-    std::vector<std::int32_t> spec_counts_;
-    std::array<std::int32_t, kMaxLanes> spec_extents_{};
-    // The constrained rows' column bitsets, U32 [kAllowedTokenWords, 6, 12], and their staging.
+    // The constrained verify columns' bitsets, sized for the configured lanes at maximum
+    // speculative width, and their pinned staging.
     DeviceBuffer spec_masks_;
     std::unique_ptr<PinnedHostBuffer> spec_mask_host_;
     bool spec_pending_ = false;

@@ -45,6 +45,11 @@ void reject(bool unsupported, const char* what) {
 ModelSamplingDefaults Package::sampling_defaults() { return kDeepSeekDefaults; }
 
 void Package::validate_options(const EngineOptions& options) {
+    static_assert(kMaxLanes <= kMaximumConcurrency);
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaxLanes) {
+        throw std::invalid_argument("DeepSeek --max-concurrency must be in [1," +
+                                    std::to_string(kMaxLanes) + "]");
+    }
     reject(options.kv_cache != KvCacheStorage::Nvfp4,
            "--kv-dtype (the state codecs are fixed by the model)");
     reject(options.enable_vision, "Vision (--vision)");
@@ -109,10 +114,19 @@ void Package::validate_options(const EngineOptions& options) {
             "deepseek-v4.1-flash/gsq-rco-coder max_context must be at most " +
             std::to_string(kMaxContext));
     }
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
-        options.kv_capacity.explicit_tokens < options.max_context) {
-        throw std::invalid_argument(
-            "deepseek-v4.1-flash/gsq-rco-coder --kv-capacity must hold at least one max context");
+    const bool automatic = options.kv_capacity.mode == KvCapacityMode::Automatic;
+    if (!automatic && options.kv_capacity.explicit_tokens < options.max_context) {
+        throw std::invalid_argument("DeepSeek --kv-capacity must hold at least one max context");
+    }
+    if (kv_capacity_pages(options) > kMaxKvPages) {
+        const std::string limit = std::to_string(kMaxKvCapacity);
+        if (automatic) {
+            throw std::invalid_argument("DeepSeek --kv-capacity auto exceeds " + limit +
+                                        " tokens after rounding each lane's context to whole "
+                                        "pages; set --kv-capacity " +
+                                        limit + " or reduce concurrency or context");
+        }
+        throw std::invalid_argument("DeepSeek --kv-capacity must be at most " + limit + " tokens");
     }
 }
 

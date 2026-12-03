@@ -427,7 +427,7 @@ BenchOptions parse_args(int argc, char** argv) {
                 parse_unit_interval_flag(value("--xattn-tau").c_str(), "--xattn-tau");
         } else if (arg == "--concurrency") {
             options.concurrency = parse_u32(value("--concurrency"), "concurrency");
-            if (options.concurrency > kMaximumConcurrency) {
+            if (options.concurrency > 12) {
                 throw std::invalid_argument("--concurrency must be in [1,12]");
             }
         } else if (arg == "--spec") {

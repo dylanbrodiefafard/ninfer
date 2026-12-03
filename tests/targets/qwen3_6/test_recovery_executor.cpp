@@ -3279,8 +3279,10 @@ struct PrefillScheduleProbe {
     ProbeMemory request_memory;
 };
 
-// Gates hold complete round boundaries so all eight admissions and a middle-lane cancellation
+// Gates hold complete round boundaries so all admissions and a middle-lane cancellation
 // have deterministic membership, independent of worker/client thread timing.
+constexpr std::uint32_t kFullBatch = 16;
+
 class FullBatchProgram final : public PrefillScheduleProgram {
 public:
     std::atomic<bool> full_entered{false};
@@ -3291,7 +3293,7 @@ public:
     [[nodiscard]] BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> members,
                  std::span<const RoundBudget> budgets) override {
-        if (members.size() == 8 && !full_entered.load()) {
+        if (members.size() == kFullBatch && !full_entered.load()) {
             full_members.assign(members.begin(), members.end());
             full_entered.store(true);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -3302,9 +3304,10 @@ public:
                 std::this_thread::yield();
             }
         }
-        if (full_entered.load() && members.size() == 7) {
-            compact_seen = std::find(members.begin(), members.end(), 3U) == members.end() &&
-                           std::find(members.begin(), members.end(), 7U) != members.end();
+        if (full_entered.load() && members.size() == kFullBatch - 1) {
+            compact_seen =
+                std::find(members.begin(), members.end(), 3U) == members.end() &&
+                std::find(members.begin(), members.end(), kFullBatch - 1) != members.end();
         }
         (void)PrefillScheduleProgram::decode_batch(members, budgets);
         for (std::size_t row = 0; row < members.size(); ++row) {
@@ -3323,14 +3326,15 @@ private:
 
 int run_full_batch_compaction(Frontend& frontend) {
     FullBatchProgram program;
-    program.lanes       = 8;
+    program.lanes       = kFullBatch;
     program.gate_decode = true;
     ProbeLoaded loaded{frontend};
     PrefillScheduleProbe instance{&program, &loaded, {}};
-    auto options                = engine_options();
-    options.max_concurrency     = 8;
-    options.max_context         = 32768;
-    options.generation_recovery = false;
+    auto options                 = engine_options();
+    options.max_concurrency      = kFullBatch;
+    options.max_pending_requests = kFullBatch;
+    options.max_context          = 32768;
+    options.generation_recovery  = false;
     ninfer::runtime::ConcurrentExecutor<PrefillScheduleProbe> executor(instance, options);
     auto submit = [&] {
         auto prompt        = frontend.prepare_tokens(std::vector<TokenId>(16, 1000 + 'a'));
@@ -3351,7 +3355,7 @@ int run_full_batch_compaction(Frontend& frontend) {
         }
     };
     using Submission = decltype(submit());
-    std::array<Submission, 8> requests;
+    std::array<Submission, kFullBatch> requests;
     requests[0] = submit();
     wait_gate(program.decode_entered);
     for (std::size_t lane = 1; lane < requests.size(); ++lane) { requests[lane] = submit(); }
@@ -3376,10 +3380,10 @@ int run_full_batch_compaction(Frontend& frontend) {
                                   }),
                   "compact row output was attributed to the wrong lane");
     }
-    failures +=
-        check(program.full_members == std::vector<std::uint32_t>({0, 1, 2, 3, 4, 5, 6, 7}) &&
-                  program.compact_seen,
-              "full C8 round or lane7 after middle-lane cancellation was lost");
+    std::vector<std::uint32_t> expected(kFullBatch);
+    std::iota(expected.begin(), expected.end(), 0U);
+    failures += check(program.full_members == expected && program.compact_seen,
+                      "full C16 round or last lane after middle-lane cancellation was lost");
     return failures;
 }
 

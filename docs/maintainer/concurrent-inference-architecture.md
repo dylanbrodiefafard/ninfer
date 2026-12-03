@@ -25,7 +25,7 @@ runtime, operator, and qualification documents.
 
 - One NVIDIA primary GPU, single resident model instance; Flash-Next alone may select one
   gfx1201 expert-compute helper at startup (not a general ROCm port or multi-GPU Engine);
-- `max_concurrency=C` is fixed at startup, and `C=1..12` is supported;
+- `max_concurrency=C` is fixed at startup: `C=1..12` for Qwen or `C=1..16` for DeepSeek-V4.1-Flash;
 - `0..C` admitted requests at run time;
 - Text and image/video prompts (text only for qwen3.8-flash-next, §1.4);
 - ordinary decoding and engine-wide speculative decoding;
@@ -40,7 +40,7 @@ round. Prefill stays on the primary. Helper errors poison the round/Engine; no C
 is licensed. No helper state enters request lanes, KV pools, retained/RAM/SSD continuations or
 scheduler policy. Helper-enabled numerical/lifecycle qualification remains pending.
 
-### Eight-lane execution geometry
+### Qwen3.8-27B execution geometry
 
 Startup concurrency determines the lane pool, replay/history capacity, graph frontier, and
 per-row metadata. Compact batch rows are transient: physical state-slot identities survive
@@ -119,7 +119,8 @@ answers:
   interleaves `--mixed-forward-rounds` decode rounds between super-chunks, and a short prompt may
   start on a spare lane between two super-chunks of a suspended owner, whose per-lane state needs
   no restaging. There is no mixed forward (`prefill_mixable` is false).
-- **Decode.** One round is one graph replay over all decode-ready lanes (`B = 1..12`). Before the
+- **Decode.** One round is one graph replay over all decode-ready lanes (up to the target's
+  startup concurrency). Before the
   round the adapter re-arms each lane's one-shot token mask (`OutputSession::fill_token_masks` at
   the committed root), its cycle-exit exclusion and its suppressed tokens, as the family Program
   does for ordinary rounds; logprobs and the 20 ranked alternatives come from the unmodified

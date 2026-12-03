@@ -42,9 +42,6 @@ namespace ninfer::targets::deepseek_v4_1_flash {
 // workspace's).
 enum class WindowWrite : std::uint8_t { Append, Stage };
 
-// Most lanes one forward or sampling call covers (the Engine's --max-concurrency bound).
-inline constexpr std::int32_t kMaxLanes = 12;
-
 // Whether a forward captures the DSpark drafter's features (the stream means of the residual
 // entering layers 37..39) of its last columns.
 enum class FeatureCapture : std::uint8_t { None, Dspark };

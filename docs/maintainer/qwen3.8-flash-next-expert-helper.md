@@ -411,11 +411,13 @@ export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
 the output is **5120 BF16 bytes**. The original-token map stays in CUDA, so it is not transmitted.
-Each decode header is one 64-bit **publication word** (`ExpertDecodeHeader`, wire version 4):
-the round sequence (bits 63..22, below 2^42), the layer (21..16), the status (15..14: Work, Skip
-or Failed), the packet width (13..7: T for an unsplit round, the half's columns for a pipelined
-one, §12) and N (6..0). One aligned 64-bit system-scope release store publishes a packet, so a
-consumer's matching poll load returns every field it checks and its payload reads follow the
+In wire version 6, each decode header is one 64-bit **publication word** (`ExpertDecodeHeader`):
+the round sequence
+(bits 63..24, below 2^40), the layer (23..18), the status (17..16: Work, Skip or Failed), the
+packet width (15..8: T for an unsplit round, the half's columns for a pipelined one, §12) and N
+(7..0). The width and count fields also carry the 128-column DeepSeek transport bound; Flash-Next
+packets still have at most 96 columns. One aligned 64-bit system-scope release store publishes a
+packet, so a consumer's matching poll load returns every field it checks and its payload reads follow the
 acquire fence without another mapped round trip (one R9700 round trip, R ≈ 1.9 µs idle, and one
 5090 round trip, r ≈ 0.63 µs idle, per packet; under a concurrent bulk copy on the same link they
 grow to about 14.5 and 3.2 µs). The word's fields share one load with the sequence's low bits, so
@@ -1364,7 +1366,7 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
   (`ExpertHelper::split_capacity`).
 - The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
 - Both runtimes derive each ring's packet width (`expert_packet_tokens`), and publication words
-  carry it (wire version 4). Both packets use mapped request transfers, even when the full round is 48
+  carry it. Both split packets use mapped request transfers, even when the full round is 48
   columns.
 - A split round completes when both rings' 48 responses are published.
 - The startup nonce exchange covers a split round.

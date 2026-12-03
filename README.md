@@ -427,6 +427,16 @@ BF16 before residual injection, and DeepSeek's adds it in FP32 to its FP32 exper
 startup/lifecycle and end-to-end performance qualification are **pending**; no speedup or
 production-readiness claim is made. Ordinary Flash-Next measurements above are CUDA-only.
 
+### DeepSeek-V4.1-Flash concurrency
+
+`ninfer-serve --max-concurrency` accepts up to 16 for DeepSeek-V4.1-Flash (12 for either Qwen
+model). DeepSeek supports up to 1,048,576 tokens per request and 3,000,000 tokens in its shared
+KV pool. Auto reserves one max context per lane, rounded up to 64-token pages; if that exceeds
+3,000,000 tokens, select an explicit `--kv-capacity` within the limit. Admission reserves each request through completion, so 16 lanes
+do not imply room for 16 maximum-length requests. With the DSpark companion, adaptive rounds of
+13–16 requests run without drafting until those widths are measured; fixed arms remain available.
+C16 and the 3M pool await qualification on the product path.
+
 ## Docker
 
 Requires Docker and the NVIDIA Container Toolkit on a Linux host with the supported GPU and

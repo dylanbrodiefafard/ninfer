@@ -76,14 +76,12 @@ bool State::reserve(std::int32_t lane, std::int64_t positions, cudaStream_t stre
         throw std::invalid_argument("DeepSeek state: lane or position count out of range");
     }
     std::vector<std::int32_t>& owned = lane_pages_.at(static_cast<std::size_t>(lane));
-    const std::int64_t needed =
-        (positions + ops::kCompressedPageTokens - 1) / ops::kCompressedPageTokens;
-    if (needed <= static_cast<std::int64_t>(owned.size())) { return true; }
-    const std::int64_t added = needed - static_cast<std::int64_t>(owned.size());
-    if (needed > max_pages_per_lane_ || added > static_cast<std::int64_t>(free_.size())) {
-        return false;
-    }
-    for (std::int64_t i = 0; i < added; ++i) {
+    const std::uint64_t needed       = pages_for(static_cast<std::uint64_t>(positions));
+    if (needed > static_cast<std::uint64_t>(max_pages_per_lane_)) { return false; }
+    if (needed <= owned.size()) { return true; }
+    const std::uint64_t added = needed - owned.size();
+    if (added > free_.size()) { return false; }
+    for (std::uint64_t i = 0; i < added; ++i) {
         owned.push_back(free_.back());
         free_.pop_back();
     }

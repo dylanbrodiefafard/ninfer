@@ -74,9 +74,9 @@ number of token columns in one forward, and "W" the number of columns per lane (
    registered formats and the Lucebox draft by acceptance per GB (§3.2). Until DSpark works, the
    identity runs without speculation; there is no throwaway fallback drafter.
 8. **State.** Request state is small: 890 B/token of global KV plus 5.6 MB per lane. v1 keeps
-   retention in VRAM and defers every RAM and SSD KV tier. The identity's default context is
-   131,072 tokens, so `auto` capacity at C12 is 1,572,864 tokens (1.40 GB) and holds every
-   active completion reservation (§4.2).
+   retention in VRAM and defers every RAM and SSD KV tier. The sizing model uses 131,072 tokens
+   of context. At that context, `auto` capacity is 1,572,864 tokens
+   (1.40 GB) at C12 or 2,097,152 tokens (1.87 GB) at C16 (§4.2).
 9. **Expected speed** (model, §7; final two-helper layout with time-balanced helpers, DSpark at
    per-hop acceptance 0.70, +25 µs fixed cost per layer, against one provisional p-less Flash-Next
    curve): about 219 tok/s at C1 and 737 at C12, **0.81** of Flash-Next weighted by decode time
@@ -133,10 +133,11 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > With two helpers, the primary adds the present hot then cold partial in that fixed order,
 > omitting an absent partial rather than adding zero. Request state has model-defined formats: FP8 sliding-window rings and compressor, Engram and
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
-> sized by `--kv-capacity` (`auto` reserves `max_concurrency × max_context`, with a default context
-> of 131,072); `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
+> sized by `--kv-capacity` (at most 3,000,000 tokens; `auto` reserves
+> `max_concurrency × ceil(max_context / 64)` pages and rejects totals above 46,875 pages);
+> `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
-> boundaries. It serves one to twelve requests under the same Engine scheduling, retains idle
+> boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
 > lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
 > has no RAM or SSD continuation tier, idle-timeout eviction, live suspension or context
 > checkpoint, and reserves output KV to completion. Its optional DSpark companion, converted from
@@ -220,7 +221,7 @@ Change these rows:
 | `--expert-residency static\|adaptive` and its tuning options | static by default; adaptive in a HIP-enabled build, with or without a helper, over the shared offload runtime (§4.5). `--expert-residency-gate` is not supported |
 | `--ngram-table PATH` | required; the identity's Engram tier file, validated by its header |
 | `--ngram-ram-capacity BYTES` | default 4 GiB (D5); 0 disables |
-| `--kv-capacity`, `--max-context` (default 131,072, at most 1,048,576), `--max-concurrency 1..12`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context: 1,572,864 tokens (1.40 GB) at C12 |
+| `--kv-capacity` (at most 3,000,000), `--max-context` (at most 1,048,576), `--max-concurrency 1..16`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × ceil(max_context / 64) pages, at most 46,875 pages |
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
@@ -669,10 +670,12 @@ The index codes and scales are separate planes, so every row stays 16-byte-align
 
 **Capacity.** Output KV is reserved to completion (`prompt + effective_output − 1`,
 `concurrent-inference-architecture.md` §6.2), so the pool must hold every active lane's
-reservation plus retention. The identity's default `--max-context` is 131,072, so `auto`
-(`max_concurrency × max_context`) is 1,572,864 tokens, 1.40 GB, at C12: twelve agent requests of
-64K prompt plus 32K output (1.15M tokens) fit with about 420K tokens for retained lanes. Longer
-contexts are an explicit `--max-context` with a lower concurrency or an explicit `--kv-capacity`.
+reservation. The ceiling is 46,875 physical pages (3,000,000 tokens). Auto multiplies the lane
+count by the page-rounded context length. At 131,072 context this is 1,572,864 tokens at C12
+and 2,097,152 at C16. At C16 the largest automatic context is 187,456 tokens per lane.
+A larger context (up to 1,048,576 per lane) needs reduced concurrency or an explicit pool when
+`auto` exceeds the ceiling. With an explicit pool, the sum of page-rounded reservations limits
+admission independently of the configured lane count.
 
 **Per-lane fixed slots**, a lane-slot arena of max concurrency plus retained lanes, as Flash-Next's
 GDN/PLE slots are:
@@ -844,7 +847,7 @@ independent of context (about 60 MB for selection at any context, §5.1).
 
 | Flash-Next feature | v1 | Reason |
 |---|---|---|
-| C1–C12 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared |
+| C1–C16 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared; Qwen remains at C1–C12 |
 | Retained idle lanes, exact-prefix reuse at the current frontier | yes | 890 B/token: a 64K conversation is 58 MB |
 | Disposable turns (`cache_write: false`) | yes | fork is 5.6 MB plus page copies |
 | Reasoning-token budgets | yes | the close id 128822 |
@@ -2919,10 +2922,192 @@ budget without DSpark, S10's nominal no-tail map fits all experts; its per-layer
 17.54 → 20.88 ms/replay (684 → 766 aggregate tok/s) at short C12 → C16. This is a coding-prior
 projection, not measured three-card throughput.
 
-Keep C16 experimental. Qualify high physical page IDs, 1M-context state boundaries, completion
-reservations and constrained C16 decoding on the final two-R9700 topology, then repeat the
-served comparison before changing the product limits. If adopted, give DeepSeek a target-local
-C16/3M ceiling and the shared executor a C16 transport bound; keep Qwen geometry unchanged.
+**S14a adoption.** DeepSeek sets a target-local C16/3M ceiling. Auto reserves a page-rounded
+max context on each lane and rejects totals above 46,875 pages. The shared executor carries 16
+request rows, and mailbox wire v6 carries 128 packed columns (16 × 8) with eight bits each for
+width and compact count. Qwen's lane, verify and split geometry is unchanged. DSpark sizes its
+staging and fixed-arm graphs for C16; adaptive C13–C16 runs K0 rather than extrapolating the
+measured C1–C12 table.
+
+**S14a qualification (2026-12-03, one helper).** RTX 5090 (`sm_120a`, CUDA 13.1) and one R9700
+(`gfx1201`, HIP 7.15), adaptive expert residency on the reviewed C16 build. The IQ mailbox
+matched payload bytes through T128 including full, partial and empty packets; publication-word
+atomicity ran 60 seconds in each direction with zero tears, regressions or timeouts. The IQ
+partition exact oracle passed at T16 and T128; the DSpark Op oracle passed B12 and B16 K5, and
+both Ops passed memcheck and racecheck. The C16 cancellation/compaction executor test and the
+unchanged Flash-Next helper graphs through T96 passed.
+
+P5 used the base GSQ-RCO Coder artifact, 1,100-token prompts and 32 teacher-forced decode steps.
+B16 graph/eager matched 512/512 logit rows at held residency for each panel. B16 against solo
+had mean KL 0.00212/0.00582 and top-1 agreement 98.83%/96.88% for code/prose. There were no
+sampling mismatches; B2 W2/W4/W8 passed the verify route floor, B2 W4 verify graph/eager was
+bit-identical, and all 7,680 settled expert records passed on both panels.
+
+The served comparisons used fresh C16-configured servers, 8,192 max context, 131,072 shared KV
+tokens, 4 GiB Engram RAM and speculation off, with p-less 1.5 and seed 7711. They used the S12k
+panels (first 12 prompts common, four distinct prompts added at C16). Each arm warmed eight
+code or 24 prose waves, then measured two waves with a 512-token cap per request. All measured
+requests reached their caps, and all 1,022 measured decode rounds per arm ran at the requested
+width. Aggregate rates are emitted tokens divided by total client wall time of the two waves;
+TTFT and decode latency are server means per request.
+
+| Panel | Client tok/s, C12 → C16 | TTFT, C12 → C16 | Decode ms/token, C12 → C16 |
+|---|---:|---:|---:|
+| Code | 433.9 → 483.3 (+11.4%) | 2.00 → 2.63 s | 20.44 → 23.38 |
+| Prose | 386.2 → 433.3 (+12.2%) | 0.60 → 0.82 s | 28.94 → 33.93 |
+
+The measured-wave ranges did not overlap: 433.7–434.0 vs. 481.5–485.1 tok/s for code and
+384.8–387.5 vs. 431.2–435.4 tok/s for prose. C16 raised aggregate throughput on both panels at
+higher individual-stream latency. Paired timing held both GPU locks and the build lock;
+qualification used 41 min 41 s of device-job time excluding lock waits and idle checks. A natural
+stop in a prose warmup exposed an overly strict client assertion; the matched prose pair was
+rerun allowing normal stops and counting actual emitted tokens. No product code changed.
+
+At explicit 3M, the server allocated 46,875 pages and 2.58 GiB of runtime state. All 16 code
+requests reached the 512-token cap in each of three waves, the last with 511 full-width decode
+rounds; all pages were returned. The primary expert allocation was 20.75 GiB (23.13 GiB at
+131,072 tokens), the helper bank was 30.40 GiB and 602.5 MiB of primary memory remained free
+after startup. With the DSpark companion and the same pool, all 16 constrained requests
+returned valid JSON; 44 timed B16 forwards used W1 and no B13–B16 forward used drafting. Fixed
+K5 recorded 37 B16 W6 forwards with zero invalid timing stamps, reached 128 tokens on all 16
+requests and accepted 1,317 of 3,478 draft tokens across the wave (37.9%). Both runs returned
+all KV pages.
+
+A separate C16 auto test at max context 258 resolved 80 pages, not the 65 obtained by rounding
+the sum. All 16 equal-length requests held their full reservations, ran 219 full-width decode
+rounds and stopped at context capacity (the final emitted token is not entered into KV). The
+state/Op boundary fixture used a 3M physical pool and a 1,048,576-position logical table: at
+position 1,048,575, compression bytes, selections and attention were identical with physical
+page 46,874 versus control page 16,383 for all four sources. It seeded only the last two logical
+pages, exercised the pending ratio-2 pair, refused a blocked final-page reservation and a request
+past the table limit, readmitted on release, and returned every page. Memcheck found no errors.
+This is not a full million-token generation or an occupied-3M throughput measurement. The final
+two-R9700 topology still needs its pair Op/transport checks, B16 parity, matched serving and
+3M/DSpark smoke after integration.
+
+**S14a non-regression gate (2026-12-03).** A is integration base `04813dcc6`, built separately;
+B is the C16 product at `6703f6348` (the product code at `6353d6c53`). Both are CUDA 13.1/HIP
+7.15 Release builds on the same RTX 5090/R9700. P5 on each fixed 12-prompt panel used a 12-lane
+Program, 1,100-token base prompts, 32 parity steps, and 128 p-less 1.5 rounds per cell (one warmup
+excluded) with the base artifact, no DSpark and adaptive expert residency. Timing instrumentation
+was off. Both device locks and the build lock covered each ABBA or served pair. All eight P5
+legs passed parity and the 7,680 settled-record checks; pre-movement device, helper and host
+expert byte totals matched across legs.
+
+| Panel | Batch | A1 / B1 / B2 / A2, ms/round | B vs. A latency | Repeat drift |
+|---|---:|---:|---:|---:|
+| Code | 1 | 8.411 / 8.417 / 8.400 / 8.408 | −0.01% | 0.20% |
+| Code | 4 | 12.992 / 13.019 / 13.007 / 12.998 | **+0.14%** | 0.09% |
+| Code | 8 | 17.880 / 17.928 / 17.920 / 17.884 | **+0.23%** | 0.05% |
+| Code | 12 | 21.908 / 22.040 / 21.941 / 21.930 | +0.33% | 0.45% |
+| Prose | 1 | 11.347 / 11.482 / 11.386 / 11.639 | −0.52% | 2.54% |
+| Prose | 4 | 21.466 / 21.835 / 21.548 / 21.672 | +0.57% | 1.33% |
+| Prose | 8 | 31.498 / 32.073 / 31.620 / 31.846 | +0.55% | 1.43% |
+| Prose | 12 | 37.090 / 37.796 / 37.115 / 37.449 | +0.50% | 1.83% |
+
+Times are wall milliseconds per packed decode round in P5. The latency delta compares the
+means of the two legs per build. Drift is the larger same-build leg-to-leg difference divided
+by the A mean; it is an observed spread, not a confidence interval. Only code B4 and B8 were
+slower beyond this spread, with both B legs slower than both A legs.
+
+The follow-up served C12 A/B used the same first 12 chat prompts in each arm, startup C12,
+8,192 max context, 131,072 KV tokens, 4 GiB Engram, speculation off, p-less 1.5 and seed 7711.
+After eight code or 24 prose warm waves, both measured waves per arm completed all 12 × 512
+output tokens and 1,022 decode rounds at exact width 12.
+
+| Panel | Client tok/s A → B (measured-wave ranges) | Mean TTFT A → B | Mean decode ms/token A → B |
+|---|---:|---:|---:|
+| Code | 436.9 → 437.5 (+0.13%), 434.8–438.9 vs. 436.7–438.2 | 1.992 → 2.002 s | 20.28 → 20.23 |
+| Prose | 380.2 → 387.8 (+1.98%), 377.9–382.5 vs. 386.6–388.9 | 0.578 → 0.580 s | 29.50 → 28.89 |
+
+No served C12 throughput loss appeared in either pair. Those runs do not invalidate the B4
+and B8 P5 results, so the strict no-slower-cell gate is not established. Total GPU job time was
+35 min 23 s, excluding queue and idle checks. No product code changed.
+
+**S14a attribution (2026-12-03).** With the same code-panel P5 workload, compare A
+(`04813dcc6`, v5/T96), C (`6703f6348` product, v6/T128), and V (a separate C scratch build
+with `kMaximumConcurrency` and DeepSeek `kMaxLanes` back at 12, still v6/T128). V omits the
+four unused DSpark policy entries and preserves the C harness's workload at 12 configured
+lanes. Both launch blocks are mirrored: each build's two positions have the same midpoint,
+so linear launch-order drift cancels in its mean. The second block rotates the builds to
+change which one runs back-to-back. All 12 legs passed parity and matched expert allocation
+sizes and movement counts (17 epochs, 76 primary/RAM exchanges, no helper/RAM exchanges,
+drops or sampling mismatches, 7,680 settled records verified per leg).
+
+| Code cell | Launch order | ms/round in launch order | C vs. A | V vs. A | C vs. V | Repeat drift |
+|---|---|---|---:|---:|---:|---:|
+| B4 | A C V V C A | 12.9968 / 13.0305 / 13.0433 / 12.9904 / 12.9863 / 12.9847 | +0.136% | +0.201% | −0.065% | 0.407% |
+| B4 | V A C C A V | 12.9714 / 12.9854 / 12.9811 / 13.0138 / 12.9854 / 12.9918 | +0.093% | −0.029% | +0.122% | 0.251% |
+| B8 | A C V V C A | 17.9959 / 17.9499 / 17.9301 / 17.9403 / 17.9837 / 17.8767 | +0.170% | −0.006% | +0.176% | 0.665% |
+| B8 | V A C C A V | 17.8816 / 17.8867 / 17.9222 / 17.9315 / 17.9239 / 17.9239 | +0.120% | −0.014% | +0.135% | 0.237% |
+
+Drift is the largest of the three same-build repeat differences divided by the A mean.
+The C-over-A slowdown recurs in the means of both blocks, but not beyond repeat drift.
+B4 does not consistently separate the variants: the C-vs.-V and V-vs.-A signs flip.
+At B8, V tracks A in both blocks while C is slower than V by 0.14–0.18%. That pattern
+points toward the compiled lane ceiling rather than v6/T128, but is not larger than the
+observed repeat spread and does not establish a cause or show that the original result was
+solely a cross-build artifact. The attribution run did not clear the strict merge gate.
+
+P5 calls `Program` directly, not the Engine executor. The graph tables, KV state and helper
+mailbox allocation already use the configured 12 lanes (a T96 mailbox with the eight-column
+verify bound); the v6/T128 builds still change the wire encoding and IQ partition kernel
+specialization. The `Forward` commit and iota lists grow from 48 to 64 bytes each, but each
+fits one 256-byte-aligned arena slot in either build, so they do not shift subsequent device
+buffers. DSpark scratch is not allocated. The remaining lane-dependent layout candidates
+are host-side: `Program::decode` value-initializes `kMaxLanes` Engram segments even though
+it fills and passes only the active prefix, and `Program::spec_extents_` changes the layout
+around the adaptive movement fields. Initializing just the active prefix and sizing
+lane-owned staging by the runtime configuration would remove those specific differences in
+work and storage, but this experiment does not show either is responsible or that such a
+change would recover the B8 time. GPU job time was 18 min 28 s, excluding queue and idle
+checks. No product code changed.
+
+**S14a active-row staging gate (2026-12-03, one helper).** `3066db875` writes only active
+Engram rows in decode and both verify paths, sizes staging by configured lanes, and packs
+DSpark transfers by active shape without changing captured addresses for that shape.
+Compare A (`04813dcc6`) against B (`3066db875`, rebuilt with the comment-only `774c3f7af`)
+using the same Release CUDA 13.1/HIP 7.15 builds, RTX 5090/R9700, code/prose panels, adaptive
+expert residency and 12-lane P5 workload above, with no DSpark or round stamps. All 12 legs
+passed P5 parity, had zero sampling mismatches, matched expert allocation and movement
+counts within each panel, and verified all 7,680 settled records per leg.
+
+| Panel/block | Batch | ms/round in launch order | B vs. A latency | Repeat drift |
+|---|---:|---|---:|---:|
+| Code 1, ABBA | 1 | 8.4107 / 8.4066 / 8.4031 / 8.3829 | +0.095% | 0.332% |
+| Code 1, ABBA | 4 | 12.9919 / 12.9980 / 12.9906 / 13.0150 | −0.070% | 0.178% |
+| Code 1, ABBA | 8 | 17.9084 / 17.8705 / 17.9597 / 17.8853 | +0.102% | 0.499% |
+| Code 1, ABBA | 12 | 21.9868 / 21.9492 / 21.9717 / 21.9047 | +0.067% | 0.374% |
+| Code 2, BAAB | 1 | 8.3980 / 8.4104 / 8.4103 / 8.4057 | −0.101% | 0.091% |
+| Code 2, BAAB | 4 | 12.9948 / 12.9980 / 13.0016 / 13.0145 | +0.037% | 0.151% |
+| Code 2, BAAB | 8 | 17.9206 / 17.8703 / 17.9301 / 17.8630 | −0.047% | 0.334% |
+| Code 2, BAAB | 12 | 21.8961 / 21.9166 / 21.9227 / 21.9119 | −0.072% | 0.072% |
+| Prose 1, ABBA | 1 | 11.4377 / 11.2937 / 11.4961 / 11.4556 | −0.452% | 1.768% |
+| Prose 1, ABBA | 4 | 21.3061 / 21.2993 / 21.6829 / 21.3881 | +0.675% | 1.797% |
+| Prose 1, ABBA | 8 | 31.1562 / 31.0594 / 31.0554 / 32.0639 | −1.748% | 2.872% |
+| Prose 1, ABBA | 12 | 36.8990 / 36.6010 / 36.6167 / 36.7020 | −0.521% | 0.535% |
+
+Latency compares the two-leg means; drift is the largest same-build repeat difference within
+each block divided by the A mean. No cell was slower beyond drift. Code B4 and B8 changed
+sign between the two blocks, so the approved baseline gate passes without establishing a
+speedup or proving the cause of the earlier sub-percent differences.
+
+DSpark B12/B16 K5 proposal oracles passed with clean CUDA memcheck and racecheck. The exact
+rollback Op oracle also passed. On the real companion artifact with one helper, a Program
+fixture forced singleton target masks and mixed extents at B4 and B16. K5, K2 and K5 graph
+replay matched the expected licensed tokens, clamped extents, full penalty-count pool before
+and after rollback, and per-lane commit frontiers exactly. The fixture published nonempty
+partial prefixes in every round, cancelled one row at each width's final K5 replay, and
+returned all pages.
+
+At a 3M pool, three C16 serving waves returned all 46,875 pages and had zero invalid round
+stamps. Adaptive constrained prose returned 16 valid JSON objects with 35 B16 W1 forwards
+and no B13–B16 drafting. Fixed K5 code reached 128 tokens on all 16 streams, with 37 B16 W6
+forwards and 1,317/3,478 drafts accepted, matching its prior aggregate checks. Fixed K5
+constrained prose returned 16 valid JSON objects, with 12 B16 W6 forwards and 563/1,730 drafts
+accepted. These are correctness and accounting checks, not a served speed claim. The
+one-helper staging gate passes; the final pair remains unqualified. GPU job time was
+23 min 44 s, excluding queue and idle checks.
 
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second

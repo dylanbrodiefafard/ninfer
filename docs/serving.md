@@ -920,14 +920,14 @@ curl http://127.0.0.1:8080/v1/models \
 | `--api-key KEY` | required bearer or `x-api-key` value | unset |
 | `--model-id ID` | override the public OpenAI model alias | artifact `identity.model_id` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
-| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
+| `--kv-capacity N\|auto` | explicit shared KV capacity, or automatic sizing for the selected target | `auto` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
 | `--kv-idle-headroom TOKENS` | Flash-Next idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--max-concurrency N` | maximum admitted requests; valid range `1..12` | `1` |
+| `--max-concurrency N` | maximum admitted requests; `1..16` for DeepSeek-V4.1-Flash, `1..12` for Qwen | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
 | `--prefill-chunk N` | text-prefill chunk | `4096` |
@@ -1367,11 +1367,18 @@ handler processing; these logs alone cannot attribute such a gap to a client or 
 
 ## Execution behavior
 
-The server owns one resident Engine with a startup-fixed capacity of `1..12` active generation
-requests. At each decode boundary, every decode-ready request is compacted into one batch and
+The server owns one resident Engine with a startup-fixed capacity of `1..16` active generation
+requests for DeepSeek-V4.1-Flash or `1..12` for Qwen. At each decode boundary, every decode-ready
+request is compacted into one batch and
 processed by one model traversal and, when graphs are enabled, one exact-batch CUDA Graph replay. A
 request joins that batch only after its single-request prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.
+
+DeepSeek reserves prompt and output KV to completion from a shared pool of up to 3,000,000
+positions, with up to 1,048,576 tokens per request. `--kv-capacity auto` reserves one max context
+rounded up to 64-token pages for each lane and rejects totals above 46,875 pages. With a smaller
+explicit pool, requests that cannot be funded together wait in the FIFO. Adaptive DSpark uses ordinary decode for active
+batches of 13–16; fixed K1–5 still uses block verification.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes
@@ -1421,9 +1428,9 @@ network serialization run outside the GPU executor and do not delay formation of
 sequence's logical ceiling; the latter sizes the shared Main Text KV pool used by all active
 requests and retained prefixes. Both are represented with 64-token pages internally, while a
 sequence can never cross the exact `--max-context` frontier. `--kv-capacity N` requests an explicit
-capacity; `--kv-capacity auto` chooses the largest legal capacity that fits the memory remaining
-after weights are loaded, leaving `--kv-capacity-headroom` MiB free (default 32; raise it when a
-desktop or another process shares the GPU). Automatic sizing is the default when the option is
+capacity. On qwen3.8-27b, `--kv-capacity auto` chooses the largest legal capacity that fits the
+memory remaining after weights are loaded, leaving `--kv-capacity-headroom` MiB free (default 32;
+raise it when a desktop or another process shares the GPU). Automatic sizing is the default when the option is
 omitted. The 32 MiB default margin targets a dedicated headless GPU; desktop-display and
 concurrent-load configurations have not been qualified. The shared pool is fixed at startup
 and is not divided evenly among request lanes.

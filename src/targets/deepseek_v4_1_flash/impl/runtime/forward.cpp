@@ -615,7 +615,8 @@ void Forward::helper_receive(std::int32_t layer, std::int32_t t, WindowWrite win
 void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
                      cudaStream_t stream) {
     if (tokens < 1 || tokens > max_tokens_ || count < 1 || count > kMaxLanes) {
-        throw std::invalid_argument("DeepSeek forward: commit of 1 to 12 of 1..max_tokens columns");
+        throw std::invalid_argument(
+            "DeepSeek forward: commit column count outside the round bounds");
     }
     const std::int32_t t   = tokens;
     const Tensor list      = column_list.slice(0, 0, count);

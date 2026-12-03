@@ -14,6 +14,8 @@
 
 namespace ninfer::targets::qwen3_6 {
 
+inline constexpr std::uint32_t kQwenMaximumConcurrency = 12;
+
 inline constexpr std::uint32_t kMtpDecodeMaximumDrafts    = 5;
 inline constexpr std::uint32_t kMtpDecodeMaximumWidth     = kMtpDecodeMaximumDrafts + 1;
 inline constexpr std::uint32_t kDFlashDecodeMaximumDrafts = 15;
@@ -68,87 +70,88 @@ struct PrefillLogprobFrame {
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
 // once per round; only its exact-B prefixes are consumed by the model schedule.
 struct OrdinaryDecodeIngress {
-    std::array<TokenId, kMaximumConcurrency> tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> cache_positions{};
-    std::array<std::int32_t, kMaximumConcurrency> rope_positions{};
-    std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> lanes{};
+    std::array<TokenId, kQwenMaximumConcurrency> tokens{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> cache_positions{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> rope_positions{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> text_kv_table_rows{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> lanes{};
     // Nonzero for a row whose request reports token logprobs.
-    std::array<std::int32_t, kMaximumConcurrency> logprob_rows{};
-    std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> logprob_rows{};
+    std::array<ops::SamplingConfig, kQwenMaximumConcurrency> sampling{};
 };
 
 struct OrdinaryDecodeEgress {
-    std::array<TokenId, kMaximumConcurrency> sampled_tokens{};
-    RoundLogprobRecords<kMaximumConcurrency> logprobs;
+    std::array<TokenId, kQwenMaximumConcurrency> sampled_tokens{};
+    RoundLogprobRecords<kQwenMaximumConcurrency> logprobs;
 };
 
 // Stable pinned/device transfer formats for concurrent MTP decode. The arrays use the maximum
 // product domain; RoundState binds only the configured [K,C] and [K+1,C] prefixes.
 struct MtpDecodeIngress {
-    std::array<TokenId, kMaximumConcurrency> anchors{};
-    std::array<std::int32_t, kMaximumConcurrency> base_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> remaining_budgets{};
-    std::array<std::int32_t, kMaximumConcurrency> current_extents{};
-    std::array<std::int32_t, kMaximumConcurrency> target_valid_columns{};
-    std::array<TokenId, std::size_t{kMaximumConcurrency} * kMtpDecodeMaximumDrafts>
+    std::array<TokenId, kQwenMaximumConcurrency> anchors{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> base_frontiers{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> remaining_budgets{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> current_extents{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> target_valid_columns{};
+    std::array<TokenId, std::size_t{kQwenMaximumConcurrency} * kMtpDecodeMaximumDrafts>
         current_drafts{};
-    std::array<std::int32_t, std::size_t{kMaximumConcurrency} * kMtpDecodeMaximumWidth>
+    std::array<std::int32_t, std::size_t{kQwenMaximumConcurrency} * kMtpDecodeMaximumWidth>
         target_rope_positions{};
-    std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> mtp_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> lanes{};
-    std::array<std::int32_t, kMaximumConcurrency> rope_deltas{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> text_kv_table_rows{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> mtp_kv_table_rows{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> lanes{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> rope_deltas{};
     // Nonzero for a row whose request reports token logprobs.
-    std::array<std::int32_t, kMaximumConcurrency> logprob_rows{};
-    std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> logprob_rows{};
+    std::array<ops::SamplingConfig, kQwenMaximumConcurrency> sampling{};
 };
 
 struct MtpDecodeEgress {
-    std::array<TokenId, std::size_t{kMaximumConcurrency} * kMtpDecodeMaximumWidth>
+    std::array<TokenId, std::size_t{kQwenMaximumConcurrency} * kMtpDecodeMaximumWidth>
         licensed_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> licensed_counts{};
-    std::array<std::int32_t, kMaximumConcurrency> accepted_drafts{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> licensed_counts{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> accepted_drafts{};
     // Step-major: all B rows for proposal step 0, followed by all B rows for step 1, etc.
-    std::array<TokenId, std::size_t{kMaximumConcurrency} * kMtpDecodeMaximumDrafts> next_drafts{};
-    std::array<std::int32_t, kMaximumConcurrency> next_extents{};
+    std::array<TokenId, std::size_t{kQwenMaximumConcurrency} * kMtpDecodeMaximumDrafts>
+        next_drafts{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> next_extents{};
     // Slot (i,b) scores licensed_tokens[i,b] at the frame's configured width.
-    RoundLogprobRecords<std::size_t{kMaximumConcurrency} * kMtpDecodeMaximumWidth> logprobs;
+    RoundLogprobRecords<std::size_t{kQwenMaximumConcurrency} * kMtpDecodeMaximumWidth> logprobs;
 };
 
 // Stable pinned/device transfer formats for one exact-B DFlash transaction. The proposal is
 // produced and verified in the same round, so no draft state crosses the round boundary.
 struct DFlashDecodeIngress {
-    std::array<TokenId, kMaximumConcurrency> anchors{};
-    std::array<std::int32_t, kMaximumConcurrency> execution_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> context_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> proposal_extents{};
-    std::array<std::int32_t, kMaximumConcurrency> target_valid_columns{};
-    std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> lanes{};
+    std::array<TokenId, kQwenMaximumConcurrency> anchors{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> execution_frontiers{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> context_frontiers{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> proposal_extents{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> target_valid_columns{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> text_kv_table_rows{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> lanes{};
     // DFlash companion positions remain absolute. The target verifier applies this per-row
     // MRoPE delta to its own position panel after proposal construction.
-    std::array<std::int32_t, kMaximumConcurrency> rope_deltas{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> rope_deltas{};
     // Nonzero for a row whose request reports token logprobs.
-    std::array<std::int32_t, kMaximumConcurrency> logprob_rows{};
-    std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> logprob_rows{};
+    std::array<ops::SamplingConfig, kQwenMaximumConcurrency> sampling{};
 };
 
 struct DFlashDecodeEgress {
-    std::array<TokenId, std::size_t{kMaximumConcurrency} * kDFlashDecodeMaximumWidth>
+    std::array<TokenId, std::size_t{kQwenMaximumConcurrency} * kDFlashDecodeMaximumWidth>
         licensed_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> licensed_counts{};
-    std::array<std::int32_t, kMaximumConcurrency> accepted_drafts{};
-    std::array<std::int32_t, kMaximumConcurrency> accepted_column{};
-    std::array<std::int32_t, std::size_t{kMaximumConcurrency} * kDFlashDecodeMaximumWidth>
+    std::array<std::int32_t, kQwenMaximumConcurrency> licensed_counts{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> accepted_drafts{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> accepted_column{};
+    std::array<std::int32_t, std::size_t{kQwenMaximumConcurrency} * kDFlashDecodeMaximumWidth>
         fold_path{};
     // Chain p-less proposal calibration [G,k,B] of the round
     // (ops::speculative_accept_greedy_drafts), packed at the round's k and batch.
     std::array<float, std::size_t{ops::kPLessProposalCalibrationTemperatureCount} *
-                          kDFlashDecodeMaximumDrafts * kMaximumConcurrency>
+                          kDFlashDecodeMaximumDrafts * kQwenMaximumConcurrency>
         proposal_calibration{};
     // Slot (i,b) scores licensed_tokens[i,b] at the frame's configured width.
-    RoundLogprobRecords<std::size_t{kMaximumConcurrency} * kDFlashDecodeMaximumWidth> logprobs;
+    RoundLogprobRecords<std::size_t{kQwenMaximumConcurrency} * kDFlashDecodeMaximumWidth> logprobs;
 };
 
 struct OrdinaryDecodeStateLayout {

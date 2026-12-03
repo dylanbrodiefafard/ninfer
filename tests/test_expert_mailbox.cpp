@@ -287,7 +287,7 @@ void replay() {
     ExpertMailbox box(kGeometry, kTokens, 0, 0);
     qualify_expert_mailbox(box, cuda.value, hip);
     // Changing packed T reuses the same slots/ingress; graph shape is fixed within each replay.
-    // 47 is the widest mapped-copy round, 48 the narrowest DMA round and 96 the widest one. On
+    // 47 is the widest mapped-copy round, 48 the narrowest DMA round and kTokens the widest. On
     // the mapped route 1, 46 and 47 leave one-, two- and three-row last import CTAs, whose batch
     // lanes past the rows reread the last unit and store nothing.
     for (const auto t : {1U, 4U, 20U, 46U, 47U, 48U, 60U, kTokens, 4U, 1U}) {

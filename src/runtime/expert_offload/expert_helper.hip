@@ -2,6 +2,7 @@
 
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 #include "ninfer/ops/moe_helper_experts.h"
+#include "runtime/expert_offload/round_geometry.h"
 
 #include <hip/hip_runtime.h>
 
@@ -419,12 +420,14 @@ ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox,
                                              std::int32_t round_width, HelperPipeline pipeline,
                                              const HipStream& stream,
                                              const HipStream& prefill_response_stream) {
-    if (lanes < 1 || round_width < 1 ||
+    const bool moe = std::holds_alternative<std::vector<ExpertHelperBank>>(banks);
+    const auto max_lanes =
+        moe ? kExpertRoundMaxRows : static_cast<std::int32_t>(kMaximumConcurrency);
+    if (lanes < 1 || lanes > max_lanes || round_width < 1 || round_width > kExpertRoundMaxWidth ||
         mailbox.capacity != static_cast<std::uint32_t>(lanes * round_width) ||
         mailbox.capacity > kExpertMailboxMaxTokens) {
         throw std::invalid_argument("expert helper graph capacity/lanes/round width");
     }
-    const bool moe = std::holds_alternative<std::vector<ExpertHelperBank>>(banks);
     const std::size_t layers =
         moe ? std::get<std::vector<ExpertHelperBank>>(banks).size()
             : std::get<std::vector<IqHelperBank>>(banks).size();

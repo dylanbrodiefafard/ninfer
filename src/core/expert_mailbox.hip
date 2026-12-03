@@ -107,7 +107,7 @@ __device__ void copy_units(CopyUnit* __restrict__ destination,
 
 // Copies whole activation, scale or response rows (multiples of 16 bytes for every valid
 // geometry) with a CTA of kThreads threads: bases are 16-byte aligned and `bytes` is at most
-// 96 * 10240, so 32-bit unit indices cannot overflow.
+// kExpertMailboxMaxTokens * kExpertMailboxMaxResultBytes, below 2^32.
 template <std::uint32_t kThreads, std::uint32_t kBatch>
 __device__ void copy_rows(void* destination, const void* source, std::uint32_t bytes) {
     static_assert(kExpertActivationBytes % 16 == 0 && kExpertMailboxMaxResultBytes % 16 == 0);
@@ -125,7 +125,7 @@ constexpr std::uint32_t kImportBatch =
     kImportTokens * kExpertActivationBytes / 16 / kImportThreads;
 static_assert(kImportBatch * kImportThreads * 16 == kImportTokens * kExpertActivationBytes);
 
-// store_partial's single CTA: up to 96 response rows in batches of 16 units per thread.
+// store_partial's single CTA copies response rows in batches of 16 units per thread.
 constexpr std::uint32_t kStoreThreads = 256;
 constexpr std::uint32_t kStoreBatch   = 16;
 
