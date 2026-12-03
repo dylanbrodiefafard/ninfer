@@ -33,7 +33,8 @@ constexpr std::int32_t kWindowRow = 528;
 constexpr std::int32_t kCombMixes = kCopies * kCopies;
 constexpr auto kEngramBlocks      = static_cast<std::int32_t>(kEngramLayerIds.size());
 
-// S15c helper-on P5 cleared drift on both panels at B1/B4/B8, but not at prose B12.
+// With the helper, gains clear drift on both panels at 1, 4 and 8 packed columns but not at 12.
+// Wider rounds use the ordered launch.
 constexpr std::int32_t kMaxWeightPrologueColumns = 8;
 
 // Elements between consecutive layers' route ids: six per column, rounded up to whole 16-byte
