@@ -3805,6 +3805,50 @@ fusion. S13d stays conditional on its prose result.
    standalone test); dispatch it only at batch width 1.
 9. Served C16 qualification on the final topology, then product limits.
 
+**Round-3 targets (2026-12-03).** A Fable review of the S14d profile (`deepseek-s14d`
+`260132b23`) ranked these remaining decode levers. All are bit-identical and transfer to two
+helpers. The durations are raw measurements from the S14d exports; the gains are estimates,
+each to be confirmed by its kill test.
+
+1. **S8 second token tile at T 9–16.** Going from C8 to C12 adds 16.4 µs per layer across the
+   dense projections, 0.65 ms per round (3.0% of code C12). Give each token tile its own warp
+   over the same K ranges, and extend fused `output_a` to 16 columns. Dispatch only at 9–16
+   columns. Estimate 0.3–0.5 ms at C12/C16. Kill test: cold public-Op ABBA at T 9/12/16.
+2. **Pre-dispatch control chain.** Router, top-six, partition and publish take 14.7 µs per
+   layer at C1 (6.7%) and 19.3 µs at C12. Two changes:
+   - (a) A one-barrier rank select inside the partition/publish CTA, building on S13e. It
+     keeps the same tie rule and the same k-order sum. Estimate −5 µs per layer.
+   - (b) Start the mHC coefficient fork after publish, since it delays the router projection
+     (5.5 vs. 3.46 µs isolated). Estimate −2 µs per layer when wide.
+
+   Kill test: a graph-chain Op bench, then a P5 ABBA.
+3. **Engram gather before graph launch.** The delay from submission to the first GPU node
+   grows with pread count: 0.05 ms with no preads up to 0.36–0.59 ms with 90–235 preads at
+   C8/C12. Start the row I/O at `prepare()` and leave the host node only to join it. Estimate
+   up to 0.2–0.5 ms wide. Kill test: served C8 with zero preads against 4 GiB.
+4. **R9700 grouping folded into the import leader workgroup.** Removes one 6.2 µs HIP edge per
+   layer, 0.25 ms per round. This differs from the S13b one-launch and from K4. Kill test: the
+   S13b routed-chain bench at 30% and 57% ownership.
+5. **PDL weight prologue for S8 kernels.** Load the first super-block before
+   `wait_for_dependencies()`. This reads no extra bytes, unlike L2 prefetch. Estimate
+   0.17–0.29 ms; the ceiling is 0.6 ms. Kill test: a `q_a|kv` → norm → `q_b` cold-chain ABBA
+   at T 1/8/12/16.
+6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
+   projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
+   0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
+
+The review corrects four profile readings:
+- mHC is mostly off the critical path; its common-path mix is 0.29 ms.
+- The "Router" row understates the control chain.
+- Traced rounds include about 5% of node-tracing overhead.
+- Prose IQ rows do not predict two-helper behaviour. One-helper adaptive never exchanges
+  records between primary and helper, so part of the prose excess comes from policy.
+
+On the pair, first measure the settled per-layer prose maxima under S12o `PairBalance`, then
+decide whether anything new is needed. For the C1 dense gap, persistent and stream-K designs
+are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 is the
+untried structural lever; D6 (NVFP4 dense, lossy) remains the user's decision.
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions
