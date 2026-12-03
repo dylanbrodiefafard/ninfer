@@ -2985,6 +2985,45 @@ This is not a full million-token generation or an occupied-3M throughput measure
 two-R9700 topology still needs its pair Op/transport checks, B16 parity, matched serving and
 3M/DSpark smoke after integration.
 
+**S14a non-regression gate (2026-12-03).** A is integration base `04813dcc6`, built separately;
+B is the C16 product at `6703f6348` (the product code at `6353d6c53`). Both are CUDA 13.1/HIP
+7.15 Release builds on the same RTX 5090/R9700. P5 on each fixed 12-prompt panel used a 12-lane
+Program, 1,100-token base prompts, 32 parity steps, and 128 p-less 1.5 rounds per cell (one warmup
+excluded) with the base artifact, no DSpark and adaptive expert residency. Timing instrumentation
+was off. Both device locks and the build lock covered each ABBA or served pair. All eight P5
+legs passed parity and the 7,680 settled-record checks; pre-movement device, helper and host
+expert byte totals matched across legs.
+
+| Panel | Batch | A1 / B1 / B2 / A2, ms/round | B vs. A latency | Repeat drift |
+|---|---:|---:|---:|---:|
+| Code | 1 | 8.411 / 8.417 / 8.400 / 8.408 | −0.01% | 0.20% |
+| Code | 4 | 12.992 / 13.019 / 13.007 / 12.998 | **+0.14%** | 0.09% |
+| Code | 8 | 17.880 / 17.928 / 17.920 / 17.884 | **+0.23%** | 0.05% |
+| Code | 12 | 21.908 / 22.040 / 21.941 / 21.930 | +0.33% | 0.45% |
+| Prose | 1 | 11.347 / 11.482 / 11.386 / 11.639 | −0.52% | 2.54% |
+| Prose | 4 | 21.466 / 21.835 / 21.548 / 21.672 | +0.57% | 1.33% |
+| Prose | 8 | 31.498 / 32.073 / 31.620 / 31.846 | +0.55% | 1.43% |
+| Prose | 12 | 37.090 / 37.796 / 37.115 / 37.449 | +0.50% | 1.83% |
+
+Times are wall milliseconds per packed decode round in P5. The latency delta compares the
+means of the two legs per build. Drift is the larger same-build leg-to-leg difference divided
+by the A mean; it is an observed spread, not a confidence interval. Only code B4 and B8 were
+slower beyond this spread, with both B legs slower than both A legs.
+
+The follow-up served C12 A/B used the same first 12 chat prompts in each arm, startup C12,
+8,192 max context, 131,072 KV tokens, 4 GiB Engram, speculation off, p-less 1.5 and seed 7711.
+After eight code or 24 prose warm waves, both measured waves per arm completed all 12 × 512
+output tokens and 1,022 decode rounds at exact width 12.
+
+| Panel | Client tok/s A → B (measured-wave ranges) | Mean TTFT A → B | Mean decode ms/token A → B |
+|---|---:|---:|---:|
+| Code | 436.9 → 437.5 (+0.13%), 434.8–438.9 vs. 436.7–438.2 | 1.992 → 2.002 s | 20.28 → 20.23 |
+| Prose | 380.2 → 387.8 (+1.98%), 377.9–382.5 vs. 386.6–388.9 | 0.578 → 0.580 s | 29.50 → 28.89 |
+
+No served C12 throughput loss appeared in either pair. Those runs do not invalidate the B4
+and B8 P5 results, so the strict no-slower-cell gate is not established. Total GPU job time was
+35 min 23 s, excluding queue and idle checks. No product code changed.
+
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second
 launch reduces the partials and evaluates the same coefficient epilogue. Wider calls retain
