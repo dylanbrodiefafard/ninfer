@@ -1355,9 +1355,10 @@ Final layout, K0 rounds with DSpark resident, central f, ms per round:
 2. **Fixed-cost fusion (S5).** Each 25 µs per layer is worth about 0.05–0.06 weighted.
 3. **The drafter budget (§3.2, decided in M0).** Each 5 points of 5090 lookup share is about +0.06.
 4. **Time-balanced placement from measured route profiles (S7c, S10)**, then adaptive residency.
-5. **L2 prefetch of the next layer's attention weights.** Not admitted. S13c (§8.2) found
-   substantially faster isolated warm projections, but the bounded `q_a|kv` + `q_b` set does not
-   project a 1% round-time reduction even in the longer C8/C12 one-helper acquire windows.
+5. **L2 prefetch of the next layer's weights.** Not admitted. S14c (§8.2) confirmed that
+   several prefetched projections retain a latency benefit, but every explicit fill policy
+   regresses at zero helper wait. Early reads within the existing projection launch (no extra
+   weight traffic) pass the replay gate at selected widths; Program qualification is pending.
 6. **Confidence scheduler** (S11, from S9 logs). A few percent at C1 when acceptance is uneven.
 7. **Dense re-quantization of Q5_K to NVFP4 (lossy, D6).** About −1.0 GB per round, so −0.7 ms at
    every C. It needs quality evidence that does not exist yet.
@@ -2652,6 +2653,95 @@ Both composed legs beat both baseline legs for this cell; it does not qualify ot
 or mailbox reliability. Locked GPU jobs took 36 min 22 s for correctness and 4 min 45 s for
 speed, excluding waits and idle checks. The last job ended at 07:37 CST.
 
+#### S14c L2 survival and dependent launch (2026-12-03)
+
+**No explicit weight fill qualifies.** Programmatic dependent launch (PDL) without a separate
+fill qualifies for a **Program candidate only**: the three projections together at T = 1/4/8,
+with `q_a|kv` alone as a T = 1 alternative. No production dispatch changed. The decision is
+based on measured ABBA critical-path savings beyond drift at every tested cell at a passing
+width, including zero helper wait, not on a projected percentage.
+
+RTX 5090, CUDA 13.1.115 (`sm_120a`), graph flags 0 and the default-priority launch stream.
+The GPU reported 96 MiB L2. Before each leg, a separate 288 MiB read sweep evicted old lines
+without the dirty-cache writeback confound of a memset-only flush. The candidate issued ordered
+per-plane reads, farthest use first, on a detached branch joined at the end of the transition.
+The synthetic fixture replays seven representative successor layers with real helper-partial
+mHC joins, coefficient and index forks, compression, pitched/paged KV reads, attention, output
+projections, and router/shared experts. It covers T = 1/4/8/12/16 at 2,048 and 32,768 tokens per
+lane, ready and late Engram projections, and matched waits from 0 to 384 µs. The delay is not
+helper transport, and the fixture has no concurrent HIP/PCIe traffic or Engram I/O.
+
+The following are signed µs saved (negative is slower). Segment values are medians at 2K over
+widths and ordinary successor classes, comparing 384 µs far fill with a direct-at-group-entry
+control. They report retained **latency** benefit, not hit rate. Critical-path ranges are the
+per-width medians at 2K/32K, from separate graphs without segment events. The 384 µs column is
+for ordinary transitions; the zero-wait column includes both Engram placements.
+
+| Fill arm | MiB / isolated fill µs | Group saved far / direct (µs) | Net at 384 µs | Net at zero wait |
+|---|---:|---|---:|---:|
+| `q_a\|kv` + `q_b` (S13c head) | 36.80 / 30.7 | head 10.8 / 12.0 | −10.3 to −6.2 | −13.4 to −8.3 |
+| Full attention | 86.30 / 67.6 | head 10.8 / 12.0; output 16.4 / 16.4 | −2.1 to +12.2 | −34.8 to −19.5 |
+| Shared gate/up/down + router | 25.08 / 24.2–24.6 | shared 8.2 / 8.2 | +0.9 to +3.0 | −6.2 to −4.2 |
+| Index projections | 10.31 / 12.3 | index path 3.9 / 21.2 | +2.0 to +4.0 | −4.1 to −0.1 |
+| Head + shared (density pick) | 61.88 / 51.2–53.3 | head 10.8 / 12.0; shared 8.2 / 8.2 | +10.2 to +14.3 | −18.4 to −13.4 |
+| Head + shared + `output_a` + index | 94.19 / 77.8–79.9 on index layers | output 8.2 / 8.2 | +16.3 to +27.6 | −36.9 to −22.6 |
+| Full attention + shared (stress) | 111.38 / 88.0–88.1 | output 16.4 / 16.4 | +13.2 to +27.6 | −42.1 to −27.7 |
+| Full attention + shared + index (stress) | 121.69 / 98.3 on index layers | index path 11.1 / 21.2 | +14.3 to +28.7 | −45.1 to −36.1 |
+
+**Corrected S13c reference:** at 2K and T = 4/8/12, the head-only fill retains 10.85/11.97/8.54 µs
+in the consumer segment on ordinary transitions, and 10.78/10.92/7.11 µs with late Engram. Despite
+that, the uninstrumented ordinary transition **loses** 6.24/7.23/10.30 µs at the 384 µs matched wait.
+No head-only cell wins. These data supersede the optimistic acquire-window projection, not the
+historical isolated warm measurements. No standalone `output_a`, `output_b` or index fill has
+positive zero-wait density across its cells, so none is added to the density pick. The bounded
+single-output combinations and the over-capacity combinations, with or without PDL, also lose
+at zero wait. The timed segment and critical-path spans are not additive across graph forks.
+
+**PDL:** only the first already-required weight chunk moves before the consumer's grid wait;
+activation reads remain after the wait. Per-width figures below are the median and range over
+18 real-Op fixture cells across both contexts and the Engram arrivals. A positive median alone
+is insufficient: T = 12 includes a measured loss, and T = 16 has a cell within ABBA drift.
+
+| T | `q_a\|kv` alone, µs | All three, µs | All three wins / ties / losses |
+|---:|---:|---:|---:|
+| 1 | +3.85 (+2.05 to +4.10) | +5.46 (+3.97 to +6.13) | 18 / 0 / 0 |
+| 4 | +2.02 (0.00 to +2.94) | +4.06 (+1.15 to +5.09) | 18 / 0 / 0 |
+| 8 | +2.05 (+1.02 to +4.05) | +3.07 (+2.03 to +4.21) | 18 / 0 / 0 |
+| 12 | +2.05 (−2.05 to +6.11) | +2.03 (−3.09 to +5.10) | 9 / 8 / 1 |
+| 16 | +2.05 (−1.14 to +4.10) | +3.07 (+1.06 to +7.17) | 17 / 1 / 0 |
+
+Gate/up or down alone clears no width. A follow-up must use the actual helper-publish edge for
+shared gate/up (the fixture uses the route kernel) and qualify the T = 1/4/8 dispatch with
+paired P5 and served A/B on code and prose, checking the unaffected widths for regressions.
+
+**Informational projections**, code at 2K with Engram ready: each entry is one-helper `ms (%)`
+then half-wait sensitivity `ms (%)`. Sum measured signed deltas by layer using S12b one-helper
+mean waits for C1/C4/C8/C12 and the S12k 96-round P5 parity slice for experimental C16. Halving
+waits is not a physical two-helper test. For example the 94.19 MiB bounded combination projects
++0.577/+0.448 ms at C8/C12 with one helper, but loses 0.981/1.032 ms projected at zero wait; the
+positive projection cannot override the measured losses.
+
+| Arm | C1 | C4 | C8 | C12 | C16 |
+|---|---|---|---|---|---|
+| S13c head | −0.294 (−3.40%) / −0.307 (−3.63%) | −0.269 (−2.13%) / −0.272 (−2.34%) | −0.276 (−1.66%) / −0.279 (−1.87%) | −0.373 (−1.81%) / −0.375 (−2.05%) | −0.381 (−1.38%) / −0.386 (−1.48%) |
+| Full attention | −0.473 (−5.46%) / −0.644 (−7.62%) | +0.141 (+1.12%) / −0.131 (−1.12%) | +0.232 (+1.40%) / +0.027 (+0.18%) | −0.091 (−0.44%) / −0.222 (−1.21%) | −0.376 (−1.36%) / −0.603 (−2.31%) |
+| Shared + router | −0.038 (−0.44%) / −0.108 (−1.28%) | +0.057 (+0.45%) / +0.034 (+0.29%) | +0.029 (+0.17%) / +0.012 (+0.08%) | +0.047 (+0.23%) / +0.040 (+0.22%) | +0.024 (+0.09%) / +0.014 (+0.05%) |
+| Index projections | +0.020 (+0.23%) / +0.017 (+0.20%) | +0.018 (+0.15%) / +0.016 (+0.14%) | +0.017 (+0.10%) / +0.012 (+0.08%) | +0.009 (+0.04%) / +0.013 (+0.07%) | +0.016 (+0.06%) / +0.011 (+0.04%) |
+| Head + shared | −0.344 (−3.97%) / −0.439 (−5.20%) | +0.271 (+2.15%) / +0.005 (+0.04%) | +0.371 (+2.23%) / +0.195 (+1.31%) | +0.327 (+1.58%) / +0.229 (+1.25%) | +0.111 (+0.40%) / −0.080 (−0.31%) |
+| Full + shared + index (stress) | −0.990 (−11.42%) / −1.107 (−13.08%) | +0.044 (+0.35%) / −0.604 (−5.19%) | +0.446 (+2.68%) / −0.158 (−1.06%) | +0.300 (+1.45%) / −0.155 (−0.85%) | −0.376 (−1.36%) / −0.797 (−3.05%) |
+| PDL together | +0.228 (+2.63%) / +0.228 (+2.70%) | +0.141 (+1.11%) / +0.141 (+1.21%) | +0.132 (+0.79%) / +0.132 (+0.88%) | +0.032 (+0.16%) / +0.032 (+0.18%) | +0.151 (+0.55%) / +0.151 (+0.58%) |
+
+With prose waits, the combined PDL projection is +0.228/+0.132/+0.151 ms at C1/C8/C16
+(+2.42/+0.58/+0.32% one helper, +2.57/+0.71/+0.34% with halved waits). The prose archive has no
+C4/C12 cells. Complete per-context, ready/late, and per-arm tables: S14c worktree
+`out/tmp-s14c/{survival.csv,admission.txt,projection.txt}`.
+
+**Checks:** smoke at T1/2K and T12/32K, bitwise fixture output checks in every ABBA arm,
+programmatic edge counts, memcheck and racecheck at T1/T12 (zero errors or hazards), and two CPU
+CTests passed. The initial smoke rejected a BF16 fixture `output_b`; FP32 matches the Program's
+mHC boundary and no timings from the failed capture were used. All timing jobs held both GPU
+locks and the build lock; 20 min 24 s of locked subprocess time excluding queue/idle checks.
+
 ### 8.3 S11 kernel backlog (recorded 2026-11-29 from S2–S5b)
 
 Each item is measured at the end-to-end level (decode tok/s or prefill tok/s in the Engine) before
@@ -2684,8 +2774,8 @@ workgroup utilization or record streaming rather than treating the entire gap as
 **S13c disposition (§8.2).** No launch-spacing fusion for mailbox control (91–98% fill). The
 ready R9700 import's incremental payload work is 5–11 µs, so sizing a transport change against
 the full residual requires measuring both directions, not treating it as a request read. For K7,
-next-layer L2 prefetch is not admitted: the measured ordinary-transition savings and available
-acquire windows project less than 1% at C8/C12, and Engram reduces retained benefit further.
+[S14c](#s14c-l2-survival-and-dependent-launch-2026-12-03) rejects explicit weight fills on measured
+zero-wait regressions. PDL without an extra fill is a Program candidate at T = 1/4/8 only.
 
 **K14 evidence.** `ninfer-serve` at integration head `d62f5fa7d`, RTX 5090 (CUDA 13.1) and
 one R9700 (`0000:13:00.0`, HIP), static placement, base artifact, `--spec none`, p-less 1.5,
