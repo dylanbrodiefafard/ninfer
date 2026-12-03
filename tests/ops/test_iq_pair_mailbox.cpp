@@ -410,7 +410,8 @@ void await(const auto& ready, const char* what) {
     }
 }
 
-void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError failure, bool sealed) {
+void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError failure,
+                bool write_blocked) {
     const auto& host = *bank.host;
     const auto& ctrl = host.control;
     require(host.request.copy_guard == 0, "request writer guard was not released");
@@ -422,14 +423,15 @@ void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError fail
                     host.cuda_failure.ring == ExpertDecodeRing::Primary,
                 "failure attribution");
     }
-    require(host.request.word == (sealed
-                                      ? expert_decode_word(ctrl.sequence - 1, kLayer,
-                                                           ExpertDecodeStatus::Skip, ctrl.tokens, 0)
-                                      : packet.word(ctrl.sequence, ctrl.tokens)),
-            "request bits");
-    const auto check_plane = [sealed, count = packet.count](const auto& actual, const auto& prefix,
-                                                            std::size_t width, auto untouched) {
-        const auto written = sealed ? 0 : count * width;
+    const auto expected_word = write_blocked
+                                   ? expert_decode_word(ctrl.sequence - 1, kLayer,
+                                                        ExpertDecodeStatus::Skip, ctrl.tokens, 0)
+                                   : packet.word(ctrl.sequence, ctrl.tokens);
+    require(host.request.word == expected_word, "request bits");
+    const auto check_plane = [write_blocked,
+                              count = packet.count](const auto& actual, const auto& prefix,
+                                                    std::size_t width, auto untouched) {
+        const auto written = write_blocked ? 0 : count * width;
         if (written != 0) {
             require(std::memcmp(actual.data(), prefix.data(), written * sizeof(untouched)) == 0,
                     "compact packet prefix bytes");
@@ -498,34 +500,72 @@ void check_device(const DeviceContext& device, const Input& in,
             ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{eligibility, kCosts, primary}}
             : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{durable}};
     const auto stream = device.stream;
+    const auto reject = [](const auto& call, const char* what) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error(what);
+    };
     if (publish == Publish::Pair && in.mirror && in.tokens == 47) {
-        const auto reject = [](const auto& call) {
-            try {
-                call();
-            } catch (const std::invalid_argument&) { return; }
-            throw std::runtime_error("pair mailbox accepted overlapping live tensors");
-        };
         auto aliased   = views;
         aliased[1].map = aliased[0].map;
-        reject([&] {
-            ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
-        });
+        reject(
+            [&] {
+                ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
+            },
+            "pair publish accepted overlapping bank maps");
         aliased[1].map = views[1].map;
         // The last live group lies beyond the logical byte count of this padded column slice.
         aliased[1].count = reinterpret_cast<std::uint32_t*>(
             static_cast<std::int8_t*>(x.codes.data) + (kGroups - 1) * x.codes.nb[2]);
-        reject([&] {
-            ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
-        });
-        reject([&] {
-            const Tensor bad_primary(eligibility.data, DType::I32, {kMask});
-            ops::iq_pair_mailbox_publish(
-                x, ids, weights, ops::IqPairMirrorDispatch{eligibility, kCosts, bad_primary}, views,
-                kLayer, stream);
-        });
+        reject(
+            [&] {
+                ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, aliased, kLayer, stream);
+            },
+            "pair publish accepted a count overlapping the last activation group");
+        reject(
+            [&] {
+                const Tensor bad_primary(eligibility.data, DType::I32, {kMask});
+                ops::iq_pair_mailbox_publish(
+                    x, ids, weights, ops::IqPairMirrorDispatch{eligibility, kCosts, bad_primary},
+                    views, kLayer, stream);
+            },
+            "pair publish accepted primary output overlapping eligibility");
         aliased[1].count = views[1].count;
         aliased[1].map   = static_cast<std::int32_t*>(y.data);
-        reject([&] { ops::iq_pair_mailbox_acquire_join(aliased, kLayer, y, stream); });
+        reject([&] { ops::iq_pair_mailbox_acquire_join(aliased, kLayer, y, stream); },
+               "pair join accepted an output overlapping a bank map");
+
+        constexpr int kWide    = ops::kIqPairRouteMaxTokens + 1;
+        const auto wide_logits = arena.alloc(DType::FP32, {kExperts, kWide});
+        const auto wide_bias   = arena.alloc(DType::FP32, {kExperts});
+        auto wide_ids          = ids.slice(1, 0, kWide);
+        auto wide_weights      = weights.slice(1, 0, kWide);
+        const auto wide_x      = ops::i8g32_activation_columns(x, 0, kWide);
+        reject(
+            [&] {
+                ops::iq_pair_route_publish(wide_x, wide_logits, wide_bias, kRouteScale, wide_ids,
+                                           wide_weights, dispatch, views, kLayer, stream);
+            },
+            "ranked pair publish accepted T above the fused width limit");
+    }
+    if (publish == Publish::RankedPair && in.mirror && in.tokens == ops::kIqPairRouteMaxTokens &&
+        fault == Fault::None) {
+        Tensor aliased_weights(ids.data, DType::FP32, {kRoutes, in.tokens});
+        reject(
+            [&] {
+                ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, aliased_weights,
+                                           dispatch, views, kLayer, stream);
+            },
+            "ranked pair publish accepted overlapping route IDs and weights");
+        auto aliased   = views;
+        aliased[1].map = static_cast<std::int32_t*>(ids.data);
+        reject(
+            [&] {
+                ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, weights, dispatch,
+                                           aliased, kLayer, stream);
+            },
+            "ranked pair publish accepted a Cold map overlapping the Hot route IDs");
     }
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
@@ -561,12 +601,16 @@ void check_device(const DeviceContext& device, const Input& in,
         }
     });
     graph.instantiate(definition);
-    const bool sealed      = fault == Fault::HotSealed;
+    // Hot's preposted failure installs a seal even in the narrow fixture. Only Split48 DMA
+    // honors the seal on publication; a mapped request is written but its response still drains.
+    const bool hot_failed = fault == Fault::HotSealed;
+    const bool hot_write_blocked =
+        hot_failed && in.tokens >= static_cast<int>(kExpertMailboxDmaTokens);
     const bool cross_abort = fault == Fault::HotInvalidCrossAbort;
     std::array<ExpertCudaPacketTimes, 2> previous{};
     for (const auto sequence : {kFirstSequence, kFirstSequence + 3}) {
         for (int bank = 0; bank < 2; ++bank) {
-            mock[bank].start(sequence + bank, in.tokens, bank == 0 && sealed);
+            mock[bank].start(sequence + bank, in.tokens, bank == 0 && hot_failed);
         }
         upload(y, in.local);
         if (router != nullptr) {
@@ -576,7 +620,7 @@ void check_device(const DeviceContext& device, const Input& in,
         graph.launch(stream);
         try {
             for (int bank = 0; bank < 2; ++bank) {
-                if (bank == 0 && sealed) { continue; }
+                if (bank == 0 && hot_write_blocked) { continue; }
                 auto& header = mock[bank].host->request;
                 await(
                     [&] {
@@ -588,7 +632,7 @@ void check_device(const DeviceContext& device, const Input& in,
             }
             // Cold is published first, but cannot outrank Hot's acquire or FP32 add.
             if (!cross_abort) { mock[1].respond(packets[1], 1, fault == Fault::ColdInvalid); }
-            if (!sealed) { mock[0].respond(packets[0], 0, cross_abort); }
+            if (!hot_failed) { mock[0].respond(packets[0], 0, cross_abort); }
             if (cross_abort) {
                 auto& failure = mock[0].host->cuda_failure.code;
                 await(
@@ -611,7 +655,8 @@ void check_device(const DeviceContext& device, const Input& in,
         }
         device.synchronize();
         check_bank(mock[0], packets[0],
-                   cross_abort ? ExpertWireError::Protocol : ExpertWireError::None, sealed);
+                   cross_abort ? ExpertWireError::Protocol : ExpertWireError::None,
+                   hot_write_blocked);
         check_bank(mock[1], packets[1],
                    cross_abort                   ? ExpertWireError::Cancelled
                    : fault == Fault::ColdInvalid ? ExpertWireError::Protocol
@@ -649,8 +694,8 @@ void check_device(const DeviceContext& device, const Input& in,
             mock[bank].times.copy_to_host(&times, sizeof(times));
             stamps[bank]  = times.cuda[0][kLayer];
             const auto& s = stamps[bank];
-            require((bank == 0 && sealed ? s.publish_end == 0
-                                         : s.publish_end > previous[bank].acquire_end) &&
+            require((bank == 0 && hot_write_blocked ? s.publish_end == 0
+                                                    : s.publish_end > previous[bank].acquire_end) &&
                         s.acquire_start >= s.publish_end && s.acquire_start <= s.acquire_end &&
                         (packets[bank].count != 0 || s.acquire_start == s.acquire_end),
                     "bank timestamps must be fresh, ordered, and zero-wait for SKIP");
@@ -701,6 +746,14 @@ void run(bool cpu) {
                 } else {
                     check_device(*device, in, packets, Publish::Separate, Fault::None, &router);
                     check_device(*device, in, packets, Publish::RankedPair, Fault::None, &router);
+                    if (tokens == ops::kIqPairRouteMaxTokens) {
+                        require(packets[0].count != 0 && packets[1].count != 0,
+                                "ranked fault fixture must reach both banks");
+                        for (const Fault fault :
+                             {Fault::HotSealed, Fault::HotInvalidCrossAbort, Fault::ColdInvalid}) {
+                            check_device(*device, in, packets, Publish::RankedPair, fault, &router);
+                        }
+                    }
                 }
             }
         }

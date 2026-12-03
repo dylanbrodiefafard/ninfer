@@ -39,8 +39,9 @@ __device__ __forceinline__ int iq_rank_in_shortlist(const IqRankRoutes::Key* lis
     return list[1] > key ? 2 + static_cast<int>(list[2] > key) : static_cast<int>(list[0] > key);
 }
 
-// All 256 threads call this routine with 1 <= T <= 8. First, warps stride over
-// (token, 32-expert group) tiles, one expert per lane. The bitonic network keeps the six best
+// Every thread of a one-dimensional CTA of full warps calls this routine with 1 <= T <=
+// min(CTA warp count, kIqPairRouteMaxTokens). First, warps stride over (token, 32-expert
+// group) tiles, one expert per lane. The bitonic network keeps the six best
 // in each group (any discarded expert has at least six better ones). One block barrier makes
 // the shortlists visible to the merge warps, one per token. Each lane independently
 // ranks one or two candidates against the six shortlists; the unique winners recompute their

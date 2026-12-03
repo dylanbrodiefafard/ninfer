@@ -21,8 +21,10 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstdio>
-#include <optional>
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include <cstdio>
+#    include <optional>
+#endif
 #include <stdexcept>
 #include <vector>
 
@@ -370,9 +372,10 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                                      branch.ready.get());
         }
     }
+    const bool defer_ffn_coefficients = coefficient_fork.has_value();
 #else
-    constexpr bool fused_routes     = false;
-    constexpr bool coefficient_fork = false;
+    constexpr bool fused_routes           = false;
+    constexpr bool defer_ffn_coefficients = false;
 #endif
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const LayerWeights& w    = model_.layers.at(static_cast<std::size_t>(layer));
@@ -472,7 +475,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             ops::mhc_coefficients(x, w.hc_ffn.fn, w.hc_ffn.scale, w.hc_ffn.base, f_pre, f_post,
                                   f_comb, b.mhc_workspace, queue);
         };
-        if (!coefficient_fork) { ffn_coefficients(stream); }
+        if (!defer_ffn_coefficients) { ffn_coefficients(stream); }
 
         // Routing and expert work use ffn_read's input; only the final write needs the FFN mixes.
         Tensor logits  = columns(b.router_logits, 1, t);
