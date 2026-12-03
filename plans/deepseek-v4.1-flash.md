@@ -3832,14 +3832,36 @@ each to be confirmed by its kill test.
 5. **PDL weight prologue for S8 kernels.** Load the first super-block before
    `wait_for_dependencies()`. This reads no extra bytes, unlike L2 prefetch. Estimate
    0.17–0.29 ms; the ceiling is 0.6 ms. S15c keeps the incumbent register tiles and K
-   reduction. On an RTX 5090 (CUDA 13.1), a cold captured public-Op ABBA at T=1–8, 12 and 16
-   matched output, ring and I8G32 bytes across all four legs. The query chain reduced median
-   latency by 3.35–7.04% and the shared-expert chain by 4.71–8.22%, beyond drift at every
-   width. The sparse attention/output chain regressed 2.69–9.30%; both output projections
-   stay ordered. S15c retains only mHC → `q_a|kv` in captured decode, fused SWA append/norm →
-   `q_b`, and clamped SwiGLU → shared down. The helper's publish → shared gate/up edge
-   remains ordered. The initial candidate passed the six affected Op tests and
-   memcheck/racecheck/synccheck; restricted-chain requalification and helper-on P5 are pending.
+   reduction. The initial cold captured public-Op ABBA (RTX 5090, CUDA 13.1, T=1–8, 12 and
+   16) found a 2.69–9.30% regression in the sparse attention/output chain, so both output
+   projections stay ordered. The restricted candidate (`418acc7d0`) uses only mHC → `q_a|kv`
+   in captured decode, fused SWA append/norm → `q_b`, and clamped SwiGLU → shared down.
+   The helper's publish → shared gate/up edge remains ordered.
+
+   In the restricted cold ABBA (32 distinct weight copies, T=1–12 and 16), query latency
+   fell 1.75–6.99% and shared-expert latency fell 4.35–8.23%, beyond drift at every width.
+   Across all four legs, projection, ring and I8G32 output bytes matched. The restored
+   output chain used identical GPU instructions and was within drift at every width when
+   timed separately from the changed chains. The affected Linear/Grouped Op tests passed,
+   and memcheck, racecheck and synccheck were clean. Nsight graph-node traces at T=1 and 16
+   showed all three consumers entering 1.25–3.97 µs before their producers ended; none did
+   so in the ordered baseline.
+
+   Helper-on P5 (RTX 5090 + static R9700, 128 teacher-forced rounds per cell, p-less 1.5).
+   Cells report mean baseline → candidate aggregate decode tok/s and relative gain:
+
+   | Panel | B1 | B4 | B8 | B12 |
+   |---|---:|---:|---:|---:|
+   | Code | 113.46 → 116.00 (+2.24%) | 285.82 → 289.00 (+1.11%) | 407.94 → 411.84 (+0.96%) | 484.12 → 488.08 (+0.82%) |
+   | Prose | 50.48 → 50.87 (+0.77%) | 84.42 → 84.66 (+0.29%) | 113.74 → 114.07 (+0.29%) | 138.19 → 138.14 (−0.04%) |
+
+   All eight P5 runs passed their correctness checks. Every candidate run verified 120
+   expected dense programmatic edges in each of the production T=1 and T=12 decode graphs.
+   Both paired comparisons improved and mean gain cleared drift in seven of eight cells.
+   Prose B12 did not qualify: the legs disagreed, and the mean difference was within 0.39%
+   drift. **Do not merge the unrestricted-width candidate.** The measured follow-up is
+   to enable PDL only through T=8 and qualify that dispatch; a wide-path speedup is not
+   established. S15c used about 17 minutes of locked GPU time across both candidates.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
    0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
@@ -3853,8 +3875,8 @@ The review corrects four profile readings:
 
 On the pair, first measure the settled per-layer prose maxima under S12o `PairBalance`, then
 decide whether anything new is needed. For the C1 dense gap, persistent and stream-K designs
-are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 is the structural
-lever under qualification; D6 (NVFP4 dense, lossy) remains the user's decision.
+are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 qualifies at the
+narrow P5 cells only; D6 (NVFP4 dense, lossy) remains the user's decision.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
