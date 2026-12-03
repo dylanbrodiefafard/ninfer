@@ -7,16 +7,20 @@
 #include "core/expert_mailbox.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ninfer/ops/iq_expert_partition.h"
+#include "ninfer/ops/sqrt_softplus_route.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -28,6 +32,8 @@ using namespace ninfer;
 constexpr int kHidden                  = ops::kIqExpertHidden;
 constexpr int kGroups                  = kHidden / 32;
 constexpr int kRoutes                  = ops::kIqExpertRoutesPerToken;
+constexpr int kExperts                 = ops::kIqExpertsPerLayer;
+constexpr float kRouteScale            = 2.5F;
 constexpr int kMask                    = ops::kIqExpertMaskWords;
 constexpr int kStride                  = ops::kIqPairMaskStrideWords;
 constexpr int kCapacity                = ops::kIqPartitionMaxTokens;
@@ -43,6 +49,7 @@ constexpr ExpertMailboxGeometry kGeometry{kLayer + 1,
 
 enum class Routes { Both, Mixed, Local, Hot, Cold };
 enum class Fault { None, HotInvalidCrossAbort, ColdInvalid, HotSealed };
+enum class Publish { Separate, Pair, RankedPair };
 
 void require(bool ok, const char* what) {
     if (!ok) { throw std::runtime_error(what); }
@@ -104,6 +111,65 @@ struct Input {
         }
     }
 };
+
+struct RouterInput {
+    std::vector<float> logits;
+    std::array<float, kExperts> bias;
+};
+
+// Choose inputs with represented scores exactly zero (exp(-128) underflows in FP32) or the
+// roots of exact squares large enough for FP32 softplus to be x. The independent full sort
+// uses float comparisons, not router keys. Include cross-warp ties, NaNs and ties with unequal
+// unbiased scores, including interleaved large and small terms that expose sum order.
+RouterInput rank_fixture(Input& in) {
+    RouterInput router{std::vector<float>(static_cast<std::size_t>(in.tokens) * kExperts), {}};
+    for (int e = 0; e < kExperts; ++e) {
+        router.bias[e] = e % 31 == 0 ? -0x1p24F : static_cast<float>(e % 3 - 2);
+    }
+    router.bias[31] = -0x1p24F + 2.0F;
+    router.bias[62] = -0x1p24F + 4.0F;
+    router.bias[65] = -10.0F;
+    router.bias[97] = router.bias[129] = router.bias[161] = -12.0F;
+    for (int t = 0; t < in.tokens; ++t) {
+        std::array<float, kExperts> score{};
+        std::array<int, kExperts> order{};
+        const auto offset = static_cast<std::size_t>(t) * kExperts;
+        for (int e = 0; e < kExperts; ++e) {
+            float s = 0.0F;
+            if (t % 6 == 1 && e % 31 == 0) {
+                s = 0x1p24F;
+            } else if (t % 6 == 1 && e % 32 == 1) {
+                s = 13.0F;
+            } else if ((t == 3 || in.tokens == 1) && (e == 1 || e == 2 || e == kExperts - 1)) {
+                // Both helper packets must consume the ranks, including the mirrored candidate.
+                s = 25.0F;
+            } else if (t % 6 >= 2 && (43 * e + 57 * t) % 191 < 87) {
+                s = static_cast<float>(12 + ((e ^ t) % 5));
+            }
+            if (t == 2 && (e == 5 || e == 74)) {
+                constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+                s                    = e == 5 ? kNan : -kNan;
+            }
+            score[e]                  = s;
+            router.logits[offset + e] = s == 0.0F ? -128.0F : std::isnan(s) ? s : s * s;
+            order[e]                  = e;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            const float left  = score[a] + router.bias[a];
+            const float right = score[b] + router.bias[b];
+            return !std::isnan(left) && (std::isnan(right) || left > right);
+        });
+        const auto winners = std::span(order).first<kRoutes>();
+        const float total  = std::accumulate(winners.begin(), winners.end(), 0.0F,
+                                             [&](float sum, int e) { return sum + score[e]; });
+        for (std::size_t r = 0; r < winners.size(); ++r) {
+            const auto i  = static_cast<std::size_t>(t) * kRoutes + r;
+            in.ids[i]     = winners[r];
+            in.weights[i] = score[winners[r]] / (total + 1e-20F) * kRouteScale;
+        }
+    }
+    return router;
+}
 
 using Mask = std::array<std::uint32_t, kMask>;
 
@@ -384,11 +450,12 @@ void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError fail
 }
 
 void check_device(const DeviceContext& device, const Input& in,
-                  const std::array<Packet, 2>& packets, bool fused, Fault fault) {
+                  const std::array<Packet, 2>& packets, Publish publish, Fault fault,
+                  const RouterInput* router = nullptr) {
     DeviceArena arena(std::size_t{8} << 20);
     auto x                 = ops::allocate_i8g32_activation(arena, kHidden, in.group_stride);
-    const auto ids         = arena.alloc(DType::I32, {kRoutes, in.tokens});
-    const auto weights     = arena.alloc(DType::FP32, {kRoutes, in.tokens});
+    auto ids               = arena.alloc(DType::I32, {kRoutes, in.tokens});
+    auto weights           = arena.alloc(DType::FP32, {kRoutes, in.tokens});
     auto y                 = arena.alloc(DType::FP32, {kHidden, in.tokens});
     auto partition         = arena.alloc(DType::I32, {kStride, ops::kIqPairPartitionPlanes});
     const auto eligibility = arena.alloc(DType::I32, {kStride, ops::kIqPairEligibilityPlanes});
@@ -400,8 +467,17 @@ void check_device(const DeviceContext& device, const Input& in,
     upload(x.codes, in.codes);
     upload(x.group_params, in.params);
     x = ops::i8g32_activation_columns(x, 0, in.tokens);
-    upload(ids, in.ids);
-    upload(weights, in.weights);
+    Tensor logits;
+    Tensor bias;
+    if (router != nullptr) {
+        logits = arena.alloc(DType::FP32, {kExperts, in.tokens});
+        bias   = arena.alloc(DType::FP32, {kExperts});
+        upload(logits, router->logits);
+        upload(bias, router->bias);
+    } else {
+        upload(ids, in.ids);
+        upload(weights, in.weights);
+    }
     std::array<std::uint32_t, kStride * ops::kIqPairEligibilityPlanes> copies{};
     copies[0]                                      = 1U << 1;
     copies[kStride]                                = 1U << 2;
@@ -422,7 +498,7 @@ void check_device(const DeviceContext& device, const Input& in,
             ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{eligibility, kCosts, primary}}
             : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{durable}};
     const auto stream = device.stream;
-    if (fused && in.mirror && in.tokens == 47) {
+    if (publish == Publish::Pair && in.mirror && in.tokens == 47) {
         const auto reject = [](const auto& call) {
             try {
                 call();
@@ -454,10 +530,17 @@ void check_device(const DeviceContext& device, const Input& in,
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
     definition.capture(stream, [&] {
-        if (fused) {
+        if (publish == Publish::RankedPair) {
+            ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, weights, dispatch, views,
+                                       kLayer, stream);
+            ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
+        } else if (publish == Publish::Pair) {
             ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, views, kLayer, stream);
             ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
         } else {
+            if (router != nullptr) {
+                ops::sqrt_softplus_route(logits, bias, kRouteScale, ids, weights, stream);
+            }
             if (in.mirror) {
                 ops::iq_pair_round_partition(ids, eligibility, kCosts, partition, stream);
             }
@@ -486,6 +569,10 @@ void check_device(const DeviceContext& device, const Input& in,
             mock[bank].start(sequence + bank, in.tokens, bank == 0 && sealed);
         }
         upload(y, in.local);
+        if (router != nullptr) {
+            CUDA_CHECK(cudaMemset(ids.data, 0xff, ids.bytes()));
+            CUDA_CHECK(cudaMemset(weights.data, 0xff, weights.bytes()));
+        }
         graph.launch(stream);
         try {
             for (int bank = 0; bank < 2; ++bank) {
@@ -539,7 +626,18 @@ void check_device(const DeviceContext& device, const Input& in,
                 cudaMemcpy(actual.data(), primary.data, primary.bytes(), cudaMemcpyDeviceToHost));
             require(actual == want, "primary inclusion bits");
         }
-        if (fused || fault == Fault::None) {
+        if (router != nullptr) {
+            std::vector<std::int32_t> actual_ids(in.ids.size());
+            std::vector<float> actual_weights(in.weights.size());
+            CUDA_CHECK(
+                cudaMemcpy(actual_ids.data(), ids.data, ids.bytes(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(actual_weights.data(), weights.data, weights.bytes(),
+                                  cudaMemcpyDeviceToHost));
+            require(actual_ids == in.ids, "selected expert IDs and rank order");
+            require(std::memcmp(actual_weights.data(), in.weights.data(), weights.bytes()) == 0,
+                    "selected route weight bits");
+        }
+        if (publish != Publish::Separate || fault == Fault::None) {
             const auto want = expected_output(in, packets, fault);
             std::vector<float> actual(want.size());
             CUDA_CHECK(cudaMemcpy(actual.data(), y.data, y.bytes(), cudaMemcpyDeviceToHost));
@@ -589,8 +687,21 @@ void run(bool cpu) {
             if (device == nullptr) {
                 check_cpu(in, packets);
             } else {
-                check_device(*device, in, packets, false, fault);
-                check_device(*device, in, packets, true, fault);
+                check_device(*device, in, packets, Publish::Separate, fault);
+                check_device(*device, in, packets, Publish::Pair, fault);
+            }
+        }
+        for (const int tokens : {1, 4, ops::kIqPairRouteMaxTokens}) {
+            for (const bool mirror : {false, true}) {
+                Input in(tokens, Routes::Both, mirror);
+                const auto router = rank_fixture(in);
+                const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
+                if (device == nullptr) {
+                    check_cpu(in, packets);
+                } else {
+                    check_device(*device, in, packets, Publish::Separate, Fault::None, &router);
+                    check_device(*device, in, packets, Publish::RankedPair, Fault::None, &router);
+                }
             }
         }
     };

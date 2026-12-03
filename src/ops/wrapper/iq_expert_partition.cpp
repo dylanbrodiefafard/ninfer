@@ -7,6 +7,7 @@
 #include "ops/common/i8g32_activation_check.h"
 #include "ops/launcher/iq_expert_partition.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -116,23 +117,62 @@ void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility
                                            tokens, stream);
 }
 
-void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
-                             const Tensor& route_weights, const IqPairMailboxDispatch& dispatch,
-                             const IqPairMailbox& banks, std::uint32_t layer, cudaStream_t stream) {
-    constexpr const char* kOp = "iq_pair_mailbox_publish";
-    const auto tokens         = detail::validate_i8g32_activation(x, kIqExpertHidden, kOp);
-    const auto scratch        = validate_mailboxes(banks, layer, tokens, kOp);
+namespace {
+
+struct PairRouter {
+    const Tensor& logits;
+    const Tensor& bias;
+    float scale;
+};
+
+void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tensor& route_weights,
+                  const IqPairMailboxDispatch& dispatch, const IqPairMailbox& banks,
+                  std::uint32_t layer, cudaStream_t stream, const PairRouter* router) {
+    const char* const kOp = router == nullptr ? "iq_pair_mailbox_publish" : "iq_pair_route_publish";
+    const auto tokens     = detail::validate_i8g32_activation(x, kIqExpertHidden, kOp);
+    const auto scratch    = validate_mailboxes(banks, layer, tokens, kOp);
     require(is_tensor(expert_ids, DType::I32, kIqExpertRoutesPerToken, tokens), kOp,
             "expert_ids must be aligned contiguous I32 [6,T]");
     require(is_tensor(route_weights, DType::FP32, kIqExpertRoutesPerToken, tokens), kOp,
             "route_weights must be aligned contiguous FP32 [6,T]");
-    const auto codes_bytes  = activation_span_bytes(x.codes, kOp);
-    const auto params_bytes = activation_span_bytes(x.group_params, kOp);
-    const auto check_inputs = [&](const Tensor& output) {
+    const auto codes_bytes      = activation_span_bytes(x.codes, kOp);
+    const auto params_bytes     = activation_span_bytes(x.group_params, kOp);
+    const auto check_activation = [&](const Tensor& output) {
         require(!overlaps(output, x.codes, codes_bytes) &&
-                    !overlaps(output, x.group_params, params_bytes) &&
-                    !overlaps(output, expert_ids) && !overlaps(output, route_weights),
-                kOp, "outputs must be disjoint from activations, ids and weights");
+                    !overlaps(output, x.group_params, params_bytes),
+                kOp, "outputs must be disjoint from activations");
+    };
+    detail::IqPairRouteSelection selection{};
+    if (router != nullptr) {
+        require(tokens <= kIqPairRouteMaxTokens, kOp, "T must be in [1,8]");
+        require(is_tensor(router->logits, DType::FP32, kIqExpertsPerLayer, tokens) &&
+                    is_tensor(router->bias, DType::FP32, kIqExpertsPerLayer, 1) &&
+                    std::isfinite(router->scale),
+                kOp,
+                "expected aligned contiguous FP32 logits [192,T], bias [192] and finite scale");
+        require(!overlaps(expert_ids, route_weights), kOp, "ids and weights must be disjoint");
+        for (const Tensor* output : {&expert_ids, &route_weights}) {
+            check_activation(*output);
+            require(!overlaps(*output, router->logits) && !overlaps(*output, router->bias), kOp,
+                    "rank outputs must be disjoint from logits and bias");
+        }
+        selection = {static_cast<const float*>(router->logits.data),
+                     static_cast<const float*>(router->bias.data), router->scale,
+                     static_cast<std::int32_t*>(expert_ids.data),
+                     static_cast<float*>(route_weights.data)};
+    }
+    const auto check_inputs = [&](const Tensor& output) {
+        check_activation(output);
+        require(!overlaps(output, expert_ids) && !overlaps(output, route_weights), kOp,
+                "outputs must be disjoint from ids and weights");
+        require(router == nullptr ||
+                    (!overlaps(output, router->logits) && !overlaps(output, router->bias)),
+                kOp, "outputs must be disjoint from logits and bias");
+    };
+    const auto check_dispatch_input = [&](const Tensor& input) {
+        require(router == nullptr ||
+                    (!overlaps(input, expert_ids) && !overlaps(input, route_weights)),
+                kOp, "rank outputs must be disjoint from dispatch masks");
     };
     for (const auto& panel : scratch) { check_inputs(panel); }
 
@@ -148,6 +188,7 @@ void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
                 "primary must be aligned contiguous I32 [6]");
         validate_pair_cost(mirrors->cost, kOp);
         check_inputs(mirrors->primary);
+        check_dispatch_input(mirrors->eligibility);
         require(!overlaps(mirrors->primary, mirrors->eligibility), kOp,
                 "primary output must be disjoint from eligibility");
         for (const auto& panel : scratch) {
@@ -162,6 +203,7 @@ void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
         for (std::size_t bank = 0; bank < banks.size(); ++bank) {
             require(is_tensor(masks[bank], DType::I32, kIqExpertMaskWords, 1), kOp,
                     "each exclusion mask must be aligned contiguous I32 [6]");
+            check_dispatch_input(masks[bank]);
             for (const auto& panel : scratch) {
                 require(!overlaps(panel, masks[bank]), kOp,
                         "bank maps and counts must be disjoint from exclusion masks");
@@ -170,9 +212,25 @@ void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
         }
     }
     detail::iq_pair_mailbox_publish_launch(x, static_cast<const std::int32_t*>(expert_ids.data),
-                                           static_cast<const float*>(route_weights.data),
+                                           static_cast<const float*>(route_weights.data), selection,
                                            eligibility, cost, primary, excluded, banks, layer,
                                            tokens, stream);
+}
+
+} // namespace
+
+void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
+                             const Tensor& route_weights, const IqPairMailboxDispatch& dispatch,
+                             const IqPairMailbox& banks, std::uint32_t layer, cudaStream_t stream) {
+    publish_pair(x, expert_ids, route_weights, dispatch, banks, layer, stream, nullptr);
+}
+
+void iq_pair_route_publish(const I8G32Activation& x, const Tensor& logits, const Tensor& bias,
+                           float route_scale, Tensor& expert_ids, Tensor& route_weights,
+                           const IqPairMailboxDispatch& dispatch, const IqPairMailbox& banks,
+                           std::uint32_t layer, cudaStream_t stream) {
+    const PairRouter router{logits, bias, route_scale};
+    publish_pair(x, expert_ids, route_weights, dispatch, banks, layer, stream, &router);
 }
 
 void iq_pair_mailbox_acquire_join(const IqPairMailbox& banks, std::uint32_t layer, Tensor& y,

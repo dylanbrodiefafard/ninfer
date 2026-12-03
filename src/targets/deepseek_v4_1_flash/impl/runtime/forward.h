@@ -14,6 +14,7 @@
 #include "core/arena.h"
 #include "ninfer/ops/i8g32_activation.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+#    include "core/cuda_event.h"
 #    include "runtime/expert_offload/expert_helper.h"
 #endif
 #include "ninfer/ops/sampling.h"
@@ -25,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace ninfer::runtime::expert_offload {
@@ -289,6 +291,16 @@ private:
     DeviceArena arena_;
     ForwardBuffers buffers_;
     SampledLayout sampled_layout_;
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    // On captured narrow pair rounds, FFN coefficients overlap local expert work.
+    struct PairCoefficientStream {
+        CudaStream stream;
+        CudaEvent input{cudaEventDisableTiming};
+        CudaEvent ready{cudaEventDisableTiming};
+    };
+
+    std::optional<PairCoefficientStream> pair_coefficients_;
+#endif
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

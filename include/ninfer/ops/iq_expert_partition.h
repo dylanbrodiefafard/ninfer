@@ -29,6 +29,8 @@ namespace ninfer::ops {
 
 // Columns of one decode or verification round: twelve requests of up to eight chain columns.
 inline constexpr std::int32_t kIqPartitionMaxTokens = 96;
+// The fused selector merges one column per warp on each of the two publishing CTAs.
+inline constexpr std::int32_t kIqPairRouteMaxTokens = 8;
 
 // Six mask words padded to eight to keep each plane 16-byte aligned.
 inline constexpr std::int32_t kIqPairMaskStrideWords   = 8;
@@ -115,6 +117,18 @@ using IqPairMailboxDispatch = std::variant<IqPairDurableMasks, IqPairMirrorDispa
 void iq_pair_mailbox_publish(const I8G32Activation& x, const Tensor& expert_ids,
                              const Tensor& route_weights, const IqPairMailboxDispatch& dispatch,
                              const IqPairMailbox& banks, std::uint32_t layer, cudaStream_t stream);
+
+// Selects the ordered top six as sqrt_softplus_route, writes I32 ids and FP32 weights [6,T],
+// and partitions and publishes them as iq_pair_mailbox_publish, all in one capturable launch.
+// FP32 logits [192,T] and bias [192] are contiguous and 16-byte aligned, 1 <= T <= 8;
+// route_scale is finite. At least six biased scores per column must be greater than -infinity.
+// NaNs are skipped, ties favor the lower expert ID, and weights use the ordered FP32 sum of
+// unbiased scores. The two output tensors must be disjoint from all other operands and slots.
+// Mailbox geometry, lifetimes and errors follow iq_pair_mailbox_publish.
+void iq_pair_route_publish(const I8G32Activation& x, const Tensor& logits, const Tensor& bias,
+                           float route_scale, Tensor& expert_ids, Tensor& route_weights,
+                           const IqPairMailboxDispatch& dispatch, const IqPairMailbox& banks,
+                           std::uint32_t layer, cudaStream_t stream);
 
 // After local work, one capturable launch consumes the matching BF16 responses directly from
 // the aliases and updates aligned FP32 y [5120,T] (disjoint from both banks). Each present add

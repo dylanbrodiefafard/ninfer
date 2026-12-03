@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -89,14 +90,15 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     b.route_ids = a.alloc(DType::I32, {static_cast<std::int32_t>(route_elements(t) * kLayers)});
     b.sampling_configs =
         a.alloc_bytes(sizeof(ops::SamplingConfig) * static_cast<std::size_t>(h), 16);
-    b.logprob_rows    = a.alloc(DType::I32, {h});
-    b.sampled         = a.alloc(DType::I32, {h});
-    b.sampled_logprob = a.alloc(DType::FP32, {1, h});
-    b.top_ids         = a.alloc(DType::I32, {ops::kMaximumTopLogprobs, 1, h});
-    b.top_logprobs    = a.alloc(DType::FP32, {ops::kMaximumTopLogprobs, 1, h});
-    {
+    b.logprob_rows       = a.alloc(DType::I32, {h});
+    b.sampled            = a.alloc(DType::I32, {h});
+    b.sampled_logprob    = a.alloc(DType::FP32, {1, h});
+    b.top_ids            = a.alloc(DType::I32, {ops::kMaximumTopLogprobs, 1, h});
+    b.top_logprobs       = a.alloc(DType::FP32, {ops::kMaximumTopLogprobs, 1, h});
+    const auto mhc_bytes = ops::mhc_coefficients_workspace_capacity_bytes(1, t);
+    if (expert != Forward::ExpertWorkspace::Pair) {
         const auto phase = a.scope();
-        b.mhc_workspace  = a.alloc_bytes(ops::mhc_coefficients_workspace_capacity_bytes(1, t));
+        b.mhc_workspace  = a.alloc_bytes(mhc_bytes);
     }
     {
         const auto phase = a.scope();
@@ -133,6 +135,11 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.routed_output    = a.alloc(DType::FP32, {kHidden, t});
         b.expert_workspace = a.alloc_bytes(
             ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Target, t));
+        // In pair graphs, the FFN coefficient scratch cannot alias the running MoE phase.
+        // The attention coefficient call is still ordered before the attention phase.
+        if (expert == Forward::ExpertWorkspace::Pair) {
+            b.mhc_workspace = a.alloc_bytes(mhc_bytes);
+        }
     }
     {
         const auto phase  = a.scope();
@@ -175,6 +182,53 @@ Forward::ExpertWorkspace expert_workspace(const ExpertPlacement& experts) {
                                                          : Forward::ExpertWorkspace::Fixed;
 }
 
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// The fork exists only within graph capture. On unwind, attempt to rejoin before the caller
+// discards the capture; an invalidated capture may reject it, so preserve the original error.
+class CoefficientFork {
+public:
+    CoefficientFork(cudaStream_t main, cudaStream_t side, cudaEvent_t input, cudaEvent_t ready)
+        : main_(main), side_(side), input_(input), ready_(ready) {}
+
+    ~CoefficientFork() noexcept {
+        if (!pending_) { return; }
+        const char* operation = "cudaEventRecord";
+        cudaError_t status    = cudaEventRecord(ready_, side_);
+        if (status == cudaSuccess) {
+            operation = "cudaStreamWaitEvent";
+            status    = cudaStreamWaitEvent(main_, ready_, 0);
+        }
+        if (status != cudaSuccess) {
+            std::fprintf(stderr, "DeepSeek coefficient fork cleanup failed during %s: %s: %s\n",
+                         operation, cudaGetErrorName(status), cudaGetErrorString(status));
+        }
+    }
+
+    CoefficientFork(const CoefficientFork&)            = delete;
+    CoefficientFork& operator=(const CoefficientFork&) = delete;
+
+    [[nodiscard]] cudaStream_t begin() {
+        CUDA_CHECK(cudaEventRecord(input_, main_));
+        CUDA_CHECK(cudaStreamWaitEvent(side_, input_, 0));
+        pending_ = true;
+        return side_;
+    }
+
+    void join() {
+        CUDA_CHECK(cudaEventRecord(ready_, side_));
+        CUDA_CHECK(cudaStreamWaitEvent(main_, ready_, 0));
+        pending_ = false;
+    }
+
+private:
+    cudaStream_t main_;
+    cudaStream_t side_;
+    cudaEvent_t input_;
+    cudaEvent_t ready_;
+    bool pending_ = false;
+};
+#endif
+
 } // namespace
 
 Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& state,
@@ -201,6 +255,7 @@ Forward::Forward(const ModelView& model, const ExpertPlacement& experts, State& 
         auto& helper = helpers->helper(static_cast<runtime::expert_offload::ExpertHelperRole>(i));
         helpers_[i]  = {.device = &helper, .view = helper.cuda_view()};
     }
+    if (helper_count_ == kMaxExpertHelpers) { pair_coefficients_.emplace(); }
 #else
     if (helpers != nullptr) {
         throw std::invalid_argument("DeepSeek forward: helpers require HIP");
@@ -303,6 +358,21 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         };
         pair_mailbox.emplace(ops::IqPairMailbox{bank(0), bank(1)});
     }
+    // At larger packed widths the selector needs a second merge pass, losing its benefit.
+    const bool fused_routes = pair_mailbox.has_value() && t <= ops::kIqPairRouteMaxTokens;
+    std::optional<CoefficientFork> coefficient_fork;
+    if (fused_routes) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+        if (status == cudaStreamCaptureStatusActive) {
+            const auto& branch = pair_coefficients_.value();
+            coefficient_fork.emplace(stream, branch.stream.get(), branch.input.get(),
+                                     branch.ready.get());
+        }
+    }
+#else
+    constexpr bool fused_routes     = false;
+    constexpr bool coefficient_fork = false;
 #endif
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         const LayerWeights& w    = model_.layers.at(static_cast<std::size_t>(layer));
@@ -398,17 +468,22 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         ops::linear(latent_i8, w.output_b, attention, stream);
         const ops::MhcRead ffn_read{a_pre, w.ffn_norm, &ffn_input, &ffn_input_i8};
         ops::mhc_write(attention, x, a_post, a_comb, x, &ffn_read, stream);
-        ops::mhc_coefficients(x, w.hc_ffn.fn, w.hc_ffn.scale, w.hc_ffn.base, f_pre, f_post, f_comb,
-                              b.mhc_workspace, stream);
+        const auto ffn_coefficients = [&](cudaStream_t queue) {
+            ops::mhc_coefficients(x, w.hc_ffn.fn, w.hc_ffn.scale, w.hc_ffn.base, f_pre, f_post,
+                                  f_comb, b.mhc_workspace, queue);
+        };
+        if (!coefficient_fork) { ffn_coefficients(stream); }
 
-        // Router, shared expert and routed experts.
+        // Routing and expert work use ffn_read's input; only the final write needs the FFN mixes.
         Tensor logits  = columns(b.router_logits, 1, t);
         Tensor weights = columns(b.route_weights, 1, t);
         Tensor ids(static_cast<std::int32_t*>(b.route_ids.data) +
                        static_cast<std::ptrdiff_t>(layer) * route_stride(),
                    DType::I32, {kRoutes, t});
         ops::bf16_projection(ffn_input, w.router_gate, logits, stream);
-        ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream);
+        if (!fused_routes) {
+            ops::sqrt_softplus_route(logits, w.router_bias, kRouteScale, ids, weights, stream);
+        }
         Tensor gate                 = columns(b.shared_gate, 1, t);
         Tensor up                   = columns(b.shared_up, 1, t);
         ops::I8G32Activation hidden = columns(b.shared_hidden_i8, t);
@@ -432,18 +507,20 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
             const Tensor local = choose_side ? partition_plane(0) : experts_.local_experts(layer);
             const auto wire_layer = static_cast<std::uint32_t>(layer);
             if (pair_mailbox) {
-                if (choose_side) {
-                    ops::iq_pair_mailbox_publish(
-                        ffn_input_i8, ids, weights,
-                        ops::IqPairMirrorDispatch{experts_.mirror_eligibility(layer),
-                                                  experts_.pair_round_cost(layer), local},
-                        *pair_mailbox, wire_layer, stream);
+                const ops::IqPairMailboxDispatch dispatch =
+                    choose_side ? ops::IqPairMailboxDispatch{ops::IqPairMirrorDispatch{
+                                      experts_.mirror_eligibility(layer),
+                                      experts_.pair_round_cost(layer), local}}
+                                : ops::IqPairMailboxDispatch{ops::IqPairDurableMasks{
+                                      {experts_.helper_excluded(0, layer),
+                                       experts_.helper_excluded(1, layer)}}};
+                if (fused_routes) {
+                    ops::iq_pair_route_publish(ffn_input_i8, logits, w.router_bias, kRouteScale,
+                                               ids, weights, dispatch, *pair_mailbox, wire_layer,
+                                               stream);
                 } else {
-                    ops::iq_pair_mailbox_publish(
-                        ffn_input_i8, ids, weights,
-                        ops::IqPairDurableMasks{{experts_.helper_excluded(0, layer),
-                                                 experts_.helper_excluded(1, layer)}},
-                        *pair_mailbox, wire_layer, stream);
+                    ops::iq_pair_mailbox_publish(ffn_input_i8, ids, weights, dispatch,
+                                                 *pair_mailbox, wire_layer, stream);
                 }
             } else {
                 if (choose_side) {
@@ -461,6 +538,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                                 stream);
                 }
             }
+            if (coefficient_fork) { ffn_coefficients(coefficient_fork->begin()); }
             ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
             ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
             ops::linear(hidden, w.shared_down, shared, stream);
@@ -479,6 +557,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 
         // The FFN write, fused with the next read: the next layer's attention input, or the head
         // input after the last layer. An Engram layer reads after its injection instead.
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (coefficient_fork) { coefficient_fork->join(); }
+#endif
         const std::int32_t next = layer + 1;
         if (next == kLayers) {
             const ops::MhcRead read{f_pre, model_.output_norm, nullptr, &head_input_i8};
