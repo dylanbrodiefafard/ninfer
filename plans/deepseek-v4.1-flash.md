@@ -4207,6 +4207,28 @@ decide whether anything new is needed. For the C1 dense gap, persistent and stre
 are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 cleared the helper-on
 P5 gate on the tested widths; D6 (NVFP4 dense, lossy) remains the user's decision.
 
+**Night window 2026-12-03, outcome.**
+
+Merged:
+- C16 (S14a, `fe3a72d31`) with active-row staging.
+- S8 PDL on the `q_a|kv` → `q_b` and shared gate/up → down chains (S15c, `e11e1a8ed`).
+
+Dropped:
+- Explicit L2 prefetch (S14c).
+- Wide S8 token tiles (S15a).
+
+Held:
+- S15b fused route select at T ≤ 8 (`deepseek-s15b`, `528d846ff`). It won on code, but prose B4/B8 stayed inside drift on the tail-bound one-helper prose panel. Requalify it on the pair through S15e.
+- S13d, for the pair.
+
+Ready for the next window:
+- S15d Engram read-ahead (`deepseek-s15d`, `dff1ee249` on `e11e1a8ed`). It is reviewed; its GPU steps are in its review request.
+
+Ready for the second R9700:
+- S15e fused route select in `pair_mailbox_publish` (`deepseek-s15e`, `582966332` on S13e). It is reviewed. Run the pair Op oracle and sanitizers, then pair P5 ABBA against S13e at identical static placement, B1/B4/B8/B12/B16, code and prose.
+
+Remaining round-3 targets: item 4 (R9700 grouping fold) and item 6 (index hoist).
+
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
 ## 9. Risks, open questions and user decisions
