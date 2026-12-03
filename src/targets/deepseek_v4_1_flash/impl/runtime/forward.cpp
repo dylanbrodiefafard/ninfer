@@ -33,6 +33,9 @@ constexpr std::int32_t kWindowRow = 528;
 constexpr std::int32_t kCombMixes = kCopies * kCopies;
 constexpr auto kEngramBlocks      = static_cast<std::int32_t>(kEngramLayerIds.size());
 
+// S15c helper-on P5 cleared drift on both panels at B1/B4/B8, but not at prose B12.
+constexpr std::int32_t kMaxWeightPrologueColumns = 8;
+
 // Elements between consecutive layers' route ids: six per column, rounded up to whole 16-byte
 // units so every layer's I32 [6, T] block is 16-byte aligned (the router and expert Ops require
 // it).
@@ -318,7 +321,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
     }
     const bool captured        = capture_status == cudaStreamCaptureStatusActive;
-    const auto weight_prologue = window == WindowWrite::Append
+    const auto weight_prologue = window == WindowWrite::Append && t <= kMaxWeightPrologueColumns
                                      ? ops::I8G32WeightPrologue::ImmutableWeights
                                      : ops::I8G32WeightPrologue::Ordered;
     CaptureFork coefficient_fork(stream, captured ? coefficients_stream_.get() : nullptr,

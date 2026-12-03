@@ -3859,9 +3859,10 @@ each to be confirmed by its kill test.
    expected dense programmatic edges in each of the production T=1 and T=12 decode graphs.
    Both paired comparisons improved and mean gain cleared drift in seven of eight cells.
    Prose B12 did not qualify: the legs disagreed, and the mean difference was within 0.39%
-   drift. **Do not merge the unrestricted-width candidate.** The measured follow-up is
-   to enable PDL only through T=8 and qualify that dispatch; a wide-path speedup is not
-   established. S15c used about 17 minutes of locked GPU time across both candidates.
+   drift. **Do not merge the unrestricted-width candidate.** The width-gated candidate
+   enables PDL only for decode and verification with at most eight packed columns. Its
+   P5 requalification is pending; B12 is an ordered control. Measurements before the
+   width gate used about 17 minutes of locked GPU time.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
    0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
