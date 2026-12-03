@@ -377,8 +377,7 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
         ops::grouped_linear(x, weight, p.groups, raw, stream.get());
         std::vector<std::int8_t> codes(codes_count), control_codes(codes_count);
         std::vector<float> params(params_count), control_params(params_count);
-        const auto read_activation = [&](bool fused, ops::I8G32WeightPrologue prologue, auto& c,
-                                         auto& s) {
+        const auto read_activation = [&](bool fused, auto& c, auto& s) {
             GuardedDeviceBuffer code_buffer(codes_count);
             GuardedDeviceBuffer param_buffer(params_count * sizeof(float));
             code_buffer.fill(0x59);
@@ -389,7 +388,7 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
                 Tensor(param_buffer.data(), DType::FP32, {2, capacity, out_groups})};
             auto out = ops::i8g32_activation_columns(all, kFirst, t);
             if (fused) {
-                ops::grouped_linear(x, weight, p.groups, out, workspace, stream.get(), prologue);
+                ops::grouped_linear(x, weight, p.groups, out, workspace, stream.get());
             } else {
                 ops::i8g32_quantize(raw, out, stream.get());
             }
@@ -399,20 +398,8 @@ int run_quantized_grouped(const ProblemCase& p, std::span<const std::int32_t> to
             failures += code_buffer.verify_guards("grouped_linear I8G32 codes");
             failures += param_buffer.verify_guards("grouped_linear I8G32 params");
         };
-        read_activation(true, ops::I8G32WeightPrologue::Ordered, codes, params);
-        read_activation(false, ops::I8G32WeightPrologue::Ordered, control_codes, control_params);
-        if (t <= 16) {
-            std::vector<std::int8_t> dependent_codes(codes_count);
-            std::vector<float> dependent_params(params_count);
-            read_activation(true, ops::I8G32WeightPrologue::ImmutableWeights, dependent_codes,
-                            dependent_params);
-            failures += verify_exact("dependent grouped_linear codes", dependent_codes, codes);
-            if (std::memcmp(dependent_params.data(), params.data(), params_count * sizeof(float)) !=
-                0) {
-                std::cerr << "FAIL dependent grouped_linear parameter bytes T=" << t << '\n';
-                ++failures;
-            }
-        }
+        read_activation(true, codes, params);
+        read_activation(false, control_codes, control_params);
         // Supplement the mathematical oracle with profile parity and padding/offset checks.
         failures += verify_exact("grouped_linear I8G32 codes", codes, control_codes);
         if (std::memcmp(params.data(), control_params.data(), params_count * sizeof(float)) != 0) {

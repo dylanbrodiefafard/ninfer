@@ -51,8 +51,7 @@ std::size_t grouped_linear_i8g32_workspace_bytes(std::int32_t columns) {
 }
 
 void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t groups,
-                    I8G32Activation& out, DeviceSpan workspace, cudaStream_t stream,
-                    I8G32WeightPrologue prologue) {
+                    I8G32Activation& out, DeviceSpan workspace, cudaStream_t stream) {
     constexpr const char* kOp = "grouped_linear I8G32";
     constexpr auto problem    = detail::kQ5kGroupedOutput;
     if (groups != problem.groups) {
@@ -81,11 +80,11 @@ void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t grou
         }
     }
     if (bytes == 0) {
-        detail::s8_a8_grouped_quantized_launch(w, x, out, stream, prologue);
+        detail::s8_a8_grouped_quantized_launch(w, x, out, stream);
         return;
     }
     Tensor latent(workspace.data, DType::FP32, {problem.n, columns});
-    detail::s8_a8_linear_launch(problem, w, x, latent, stream, prologue);
+    detail::s8_a8_linear_launch(problem, w, x, latent, stream, I8G32WeightPrologue::Ordered);
     i8g32_quantize(latent, out, stream);
 }
 

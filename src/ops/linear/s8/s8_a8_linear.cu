@@ -164,24 +164,14 @@ void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const
 }
 
 void s8_a8_grouped_quantized_launch(const Weight& weight, const I8G32Activation& x,
-                                    I8G32Activation& out, cudaStream_t stream,
-                                    I8G32WeightPrologue prologue) {
+                                    I8G32Activation& out, cudaStream_t stream) {
     const S8A8Launch launch{S8A8Route::DecodeBand, 1, 2, kQ5kGroupedKSplit};
     const S8A8LinearArgs args = make_args(kQ5kGroupedOutput, weight, x, nullptr, launch);
-    const dim3 grid(kQ5kGroupedOutput.n / 32);
-    const dim3 block(32 * kS8A8GroupedQuantizedWarps);
-    auto* const codes   = static_cast<std::int8_t*>(out.codes.data);
-    auto* const params  = static_cast<float2*>(out.group_params.data);
-    const auto capacity = out.codes.nb[2] / 32;
-    if (prologue == I8G32WeightPrologue::ImmutableWeights) {
-        CUDA_CHECK(pdl::launch_dependent({grid, block, 0, stream},
-                                         s8_a8_grouped_quantized_kernel<true>, args, codes, params,
-                                         capacity));
-    } else {
-        s8_a8_grouped_quantized_kernel<false>
-            <<<grid, block, 0, stream>>>(args, codes, params, capacity);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    s8_a8_grouped_quantized_kernel<<<kQ5kGroupedOutput.n / 32, 32 * kS8A8GroupedQuantizedWarps, 0,
+                                     stream>>>(args, static_cast<std::int8_t*>(out.codes.data),
+                                               static_cast<float2*>(out.group_params.data),
+                                               out.codes.nb[2] / 32);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weight,

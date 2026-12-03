@@ -82,8 +82,7 @@ void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const
 
 // Enqueues the compact grouped Q5_K projection directly into a validated I8G32 output.
 void s8_a8_grouped_quantized_launch(const Weight& weight, const I8G32Activation& x,
-                                    I8G32Activation& out, cudaStream_t stream,
-                                    I8G32WeightPrologue prologue);
+                                    I8G32Activation& out, cudaStream_t stream);
 
 // Enqueues both projections of a validated pair.
 void s8_a8_linear_pair_launch(const S8A8Problem& first, const Weight& first_weight,

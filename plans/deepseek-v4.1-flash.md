@@ -3831,12 +3831,15 @@ each to be confirmed by its kill test.
    S13b routed-chain bench at 30% and 57% ownership.
 5. **PDL weight prologue for S8 kernels.** Load the first super-block before
    `wait_for_dependencies()`. This reads no extra bytes, unlike L2 prefetch. Estimate
-   0.17–0.29 ms; the ceiling is 0.6 ms. S15c's candidate keeps the incumbent register tiles
-   and K reduction. It targets mHC → `q_a|kv` in captured decode, fused SWA append/norm →
-   `q_b`, sparse attention → `output_a`, fused `output_a` → `output_b` at T ≤ 8, and clamped
-   SwiGLU → shared down. The helper's publish → shared gate/up edge remains ordered. GPU
-   qualification is pending: cold-chain ABBA with exact output comparison (every T through 8,
-   plus 12 and 16), then helper-on P5 only for a qualifying candidate.
+   0.17–0.29 ms; the ceiling is 0.6 ms. S15c keeps the incumbent register tiles and K
+   reduction. On an RTX 5090 (CUDA 13.1), a cold captured public-Op ABBA at T=1–8, 12 and 16
+   matched output, ring and I8G32 bytes across all four legs. The query chain reduced median
+   latency by 3.35–7.04% and the shared-expert chain by 4.71–8.22%, beyond drift at every
+   width. The sparse attention/output chain regressed 2.69–9.30%; both output projections
+   stay ordered. S15c retains only mHC → `q_a|kv` in captured decode, fused SWA append/norm →
+   `q_b`, and clamped SwiGLU → shared down. The helper's publish → shared gate/up edge
+   remains ordered. The initial candidate passed the six affected Op tests and
+   memcheck/racecheck/synccheck; restricted-chain requalification and helper-on P5 are pending.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
    0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
@@ -3850,8 +3853,8 @@ The review corrects four profile readings:
 
 On the pair, first measure the settled per-layer prose maxima under S12o `PairBalance`, then
 decide whether anything new is needed. For the C1 dense gap, persistent and stream-K designs
-are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 is the
-untried structural lever; D6 (NVFP4 dense, lossy) remains the user's decision.
+are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 is the structural
+lever under qualification; D6 (NVFP4 dense, lossy) remains the user's decision.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 

@@ -485,13 +485,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         if (window == WindowWrite::Stage) { ops::swa_ring_commit(staging, t, lane, ring, stream); }
         ops::I8G32Activation latent_i8 = columns(b.output_latent_i8, t);
         ops::grouped_linear(attention_output, w.output_a, kOutputGroups, latent_i8,
-                            b.output_latent_workspace, stream, weight_prologue);
+                            b.output_latent_workspace, stream);
         Tensor attention = columns(b.attention_output, 1, t);
-        // Above eight columns the grouped Op ends in a separate, ordered quantizer.
-        const auto output_b_prologue = ops::grouped_linear_i8g32_workspace_bytes(t) == 0
-                                           ? weight_prologue
-                                           : ops::I8G32WeightPrologue::Ordered;
-        ops::linear(latent_i8, w.output_b, attention, stream, output_b_prologue);
+        ops::linear(latent_i8, w.output_b, attention, stream);
         // The in-place write needs the attention mixes and must not race their read of x.
         coefficient_fork.join();
         const ops::MhcRead ffn_read{a_pre, w.ffn_norm, &ffn_input, &ffn_input_i8};

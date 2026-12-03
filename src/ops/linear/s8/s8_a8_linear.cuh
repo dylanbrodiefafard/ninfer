@@ -305,9 +305,6 @@ __global__ void __launch_bounds__(32 * MaxKSplit)
 // aligned, and their common padded token stride counts groups from the slice's column zero.
 inline constexpr int kS8A8GroupedQuantizedWarps = 2 * kQ5kGroupedKSplit;
 
-// A dependent projection may issue its weight prologue while this grid computes the I8G32
-// activation, but must wait for both output planes before using it.
-template <bool Programmatic>
 __global__ void __launch_bounds__(32 * kS8A8GroupedQuantizedWarps)
     s8_a8_grouped_quantized_kernel(S8A8LinearArgs args, std::int8_t* codes, float2* params,
                                    std::int64_t capacity) {
@@ -322,12 +319,9 @@ __global__ void __launch_bounds__(32 * kS8A8GroupedQuantizedWarps)
     const int row0     = static_cast<int>(blockIdx.x) * 32 + row_tile * 16;
     args.k             = kQ5kGroupedOutput.k;
     args.group_rows    = kQ5kGroupedOutput.n / kQ5kGroupedOutput.groups;
-    if constexpr (Programmatic) {
-        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-    }
     float acc[1][2][2] = {};
-    s8_a8_decode_dot<S8A8Q5kWeights, Programmatic>(args, row0, split * kSliceBlocks,
-                                                   (split + 1) * kSliceBlocks, acc);
+    s8_a8_decode_dot<S8A8Q5kWeights, false>(args, row0, split * kSliceBlocks,
+                                            (split + 1) * kSliceBlocks, acc);
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row = row_tile * 16 + (lane >> 2) + 8 * r;

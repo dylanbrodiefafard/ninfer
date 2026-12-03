@@ -49,11 +49,8 @@ void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t grou
  * either activation may be a strided column slice. The weight, input, outputs and active scratch
  * must have disjoint storage spans. The caller owns all storage through stream completion.
  * The compact route has no global FP32 intermediate; wider calls materialize it in `workspace`.
- * `prologue` can permit early weight reads at T <= 16 subject to the `I8G32WeightPrologue`
- * readiness and lifetime requirements. Invalid shapes, spans or scratch throw
- * std::invalid_argument. */
+ * Invalid shapes, spans or scratch throw std::invalid_argument. */
 void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t groups,
-                    I8G32Activation& out, DeviceSpan workspace, cudaStream_t stream,
-                    I8G32WeightPrologue prologue = I8G32WeightPrologue::Ordered);
+                    I8G32Activation& out, DeviceSpan workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops
