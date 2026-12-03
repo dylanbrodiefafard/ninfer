@@ -572,8 +572,7 @@ int exchange_test(ds::Program& program, const std::vector<Stream>& streams,
 // Inspect the production graph, including the coefficient and index forks. Only edges into
 // dense kernels are counted; other programmatic consumers (IQ, attention, index) do not
 // establish that a weight prologue survived capture.
-void check_weight_prologue_edges(const ds::Program& program, std::int32_t columns,
-                                 std::int32_t expected_per_producer) {
+void check_weight_prologue_edges(const ds::Program& program, std::int32_t columns) {
     constexpr std::string_view kLinear  = "s8_a8_linear_kernel";
     constexpr std::string_view kGrouped = "s8_a8_grouped_quantized_kernel";
 
@@ -621,10 +620,10 @@ void check_weight_prologue_edges(const ds::Program& program, std::int32_t column
     }
     std::int32_t matched = 0;
     for (const Producer& producer : producers) {
-        if (producer.observed != expected_per_producer) {
+        if (producer.observed != ds::kLayers) {
             throw std::runtime_error(
                 "P5: dense programmatic edges at T=" + std::to_string(columns) + " for " +
-                std::string(producer.name) + ": expected " + std::to_string(expected_per_producer) +
+                std::string(producer.name) + ": expected " + std::to_string(ds::kLayers) +
                 ", captured " + std::to_string(producer.observed));
         }
         matched += producer.observed;
@@ -665,8 +664,7 @@ int run(const Options& o) {
         }
     }
     ds::Program program(model, options, device);
-    check_weight_prologue_edges(program, 1, ds::kLayers);
-    check_weight_prologue_edges(program, 12, 0);
+    for (const auto columns : {1, 12}) { check_weight_prologue_edges(program, columns); }
     nlohmann::json summary;
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
