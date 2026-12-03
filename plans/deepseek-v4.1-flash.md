@@ -2922,14 +2922,68 @@ budget without DSpark, S10's nominal no-tail map fits all experts; its per-layer
 17.54 → 20.88 ms/replay (684 → 766 aggregate tok/s) at short C12 → C16. This is a coding-prior
 projection, not measured three-card throughput.
 
-**S14a adoption.** DeepSeek sets a target-local C16/3M ceiling. The shared executor carries 16
-request rows, and the mailbox carries 128 packed columns (16 × 8) without changing Qwen's lane,
-verify or split geometry. The publication word has eight bits each for width and compact count.
-DSpark sizes its staging and fixed-arm graphs for C16; adaptive C13–C16 runs K0 rather than
-extrapolating the measured C1–C12 table. The S12k numbers above are not product qualification.
-On the final two-R9700 topology, rerun P5 B16, the served C12/C16 code and prose comparison, and
-the 3M pool smoke. Also qualify high physical page IDs, 1M-context state boundaries, completion
-reservations, constrained C16 and a fixed DSpark arm.
+**S14a adoption.** DeepSeek sets a target-local C16/3M ceiling. Auto reserves a page-rounded
+max context on each lane and rejects totals above 46,875 pages. The shared executor carries 16
+request rows, and mailbox wire v6 carries 128 packed columns (16 × 8) with eight bits each for
+width and compact count. Qwen's lane, verify and split geometry is unchanged. DSpark sizes its
+staging and fixed-arm graphs for C16; adaptive C13–C16 runs K0 rather than extrapolating the
+measured C1–C12 table.
+
+**S14a qualification (2026-12-03, one helper).** RTX 5090 (`sm_120a`, CUDA 13.1) and one R9700
+(`gfx1201`, HIP 7.15), adaptive expert residency on the reviewed C16 build. The IQ mailbox
+matched payload bytes through T128 including full, partial and empty packets; publication-word
+atomicity ran 60 seconds in each direction with zero tears, regressions or timeouts. The IQ
+partition exact oracle passed at T16 and T128; the DSpark Op oracle passed B12 and B16 K5, and
+both Ops passed memcheck and racecheck. The C16 cancellation/compaction executor test and the
+unchanged Flash-Next helper graphs through T96 passed.
+
+P5 used the base GSQ-RCO Coder artifact, 1,100-token prompts and 32 teacher-forced decode steps.
+B16 graph/eager matched 512/512 logit rows at held residency for each panel. B16 against solo
+had mean KL 0.00212/0.00582 and top-1 agreement 98.83%/96.88% for code/prose. There were no
+sampling mismatches; B2 W2/W4/W8 passed the verify route floor, B2 W4 verify graph/eager was
+bit-identical, and all 7,680 settled expert records passed on both panels.
+
+The served comparisons used fresh C16-configured servers, 8,192 max context, 131,072 shared KV
+tokens, 4 GiB Engram RAM and speculation off, with p-less 1.5 and seed 7711. They used the S12k
+panels (first 12 prompts common, four distinct prompts added at C16). Each arm warmed eight
+code or 24 prose waves, then measured two waves with a 512-token cap per request. All measured
+requests reached their caps, and all 1,022 measured decode rounds per arm ran at the requested
+width. Aggregate rates are emitted tokens divided by total client wall time of the two waves;
+TTFT and decode latency are server means per request.
+
+| Panel | Client tok/s, C12 → C16 | TTFT, C12 → C16 | Decode ms/token, C12 → C16 |
+|---|---:|---:|---:|
+| Code | 433.9 → 483.3 (+11.4%) | 2.00 → 2.63 s | 20.44 → 23.38 |
+| Prose | 386.2 → 433.3 (+12.2%) | 0.60 → 0.82 s | 28.94 → 33.93 |
+
+The measured-wave ranges did not overlap: 433.7–434.0 vs. 481.5–485.1 tok/s for code and
+384.8–387.5 vs. 431.2–435.4 tok/s for prose. C16 raised aggregate throughput on both panels at
+higher individual-stream latency. Paired timing held both GPU locks and the build lock;
+qualification used 41 min 41 s of device-job time excluding lock waits and idle checks. A natural
+stop in a prose warmup exposed an overly strict client assertion; the matched prose pair was
+rerun allowing normal stops and counting actual emitted tokens. No product code changed.
+
+At explicit 3M, the server allocated 46,875 pages and 2.58 GiB of runtime state. All 16 code
+requests reached the 512-token cap in each of three waves, the last with 511 full-width decode
+rounds; all pages were returned. The primary expert allocation was 20.75 GiB (23.13 GiB at
+131,072 tokens), the helper bank was 30.40 GiB and 602.5 MiB of primary memory remained free
+after startup. With the DSpark companion and the same pool, all 16 constrained requests
+returned valid JSON; 44 timed B16 forwards used W1 and no B13–B16 forward used drafting. Fixed
+K5 recorded 37 B16 W6 forwards with zero invalid timing stamps, reached 128 tokens on all 16
+requests and accepted 1,317 of 3,478 draft tokens across the wave (37.9%). Both runs returned
+all KV pages.
+
+A separate C16 auto test at max context 258 resolved 80 pages, not the 65 obtained by rounding
+the sum. All 16 equal-length requests held their full reservations, ran 219 full-width decode
+rounds and stopped at context capacity (the final emitted token is not entered into KV). The
+state/Op boundary fixture used a 3M physical pool and a 1,048,576-position logical table: at
+position 1,048,575, compression bytes, selections and attention were identical with physical
+page 46,874 versus control page 16,383 for all four sources. It seeded only the last two logical
+pages, exercised the pending ratio-2 pair, refused a blocked final-page reservation and a request
+past the table limit, readmitted on release, and returned every page. Memcheck found no errors.
+This is not a full million-token generation or an occupied-3M throughput measurement. The final
+two-R9700 topology still needs its pair Op/transport checks, B16 parity, matched serving and
+3M/DSpark smoke after integration.
 
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second
