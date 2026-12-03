@@ -78,8 +78,7 @@ void validate_s8_a8_pair(const S8A8Problem& first, const Weight& first_weight,
 
 // Enqueues y = W x for a validated call.
 void s8_a8_linear_launch(const S8A8Problem& problem, const Weight& weight, const I8G32Activation& x,
-                         Tensor& out, cudaStream_t stream,
-                         I8G32WeightPrologue prologue = I8G32WeightPrologue::Ordered);
+                         Tensor& out, cudaStream_t stream, I8G32WeightPrologue prologue);
 
 // Enqueues the compact grouped Q5_K projection directly into a validated I8G32 output.
 void s8_a8_grouped_quantized_launch(const Weight& weight, const I8G32Activation& x,

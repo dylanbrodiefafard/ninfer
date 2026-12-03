@@ -30,6 +30,10 @@ public:
 
     void capture(cudaStream_t stream, const std::function<void()>& body);
     [[nodiscard]] bool ready() const noexcept;
+
+    // Borrows the graph for inspection until reset or destruction. Callers must not mutate it.
+    [[nodiscard]] cudaGraph_t inspection_handle() const noexcept { return graph_; }
+
     void reset() noexcept;
 
 private:

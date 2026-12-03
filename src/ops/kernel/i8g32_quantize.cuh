@@ -69,12 +69,14 @@ struct I8G32ClampedSwigluSource {
     }
 };
 
-template <bool TriggerDependents, class Source>
+enum class I8G32ProducerLaunch : std::uint8_t { Ordered, TriggerDependents };
+
+template <I8G32ProducerLaunch Launch, class Source>
 __global__ void i8g32_produce_kernel(Source source, uint2* __restrict__ codes,
                                      float2* __restrict__ group_params, std::int64_t groups,
                                      std::int32_t groups_per_column, std::int64_t capacity) {
-    // The shared down projection can load weights before this grid publishes its activation.
-    if constexpr (TriggerDependents) {
+    // Dependent kernels may run an independent prologue before either activation plane is ready.
+    if constexpr (Launch == I8G32ProducerLaunch::TriggerDependents) {
         if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     }
     const std::int64_t lanes        = groups * 4;

@@ -13,13 +13,13 @@ namespace {
 constexpr int kBlock   = 256;
 constexpr int kGridCap = 4096;
 
-template <bool TriggerDependents = false, class Source>
+template <I8G32ProducerLaunch Launch = I8G32ProducerLaunch::Ordered, class Source>
 void produce(const Source& source, std::int64_t elements, std::int32_t rows, I8G32Activation& out,
              cudaStream_t stream) {
     const std::int64_t groups = elements / kI8G32GroupRows;
     const std::int64_t blocks = std::clamp<std::int64_t>(
         div_up(groups * 4, static_cast<std::int64_t>(kBlock)), 1, kGridCap);
-    i8g32_produce_kernel<TriggerDependents><<<static_cast<int>(blocks), kBlock, 0, stream>>>(
+    i8g32_produce_kernel<Launch><<<static_cast<int>(blocks), kBlock, 0, stream>>>(
         source, static_cast<uint2*>(out.codes.data), static_cast<float2*>(out.group_params.data),
         groups, rows / kI8G32GroupRows, out.codes.nb[2] / kI8G32GroupRows);
     CUDA_CHECK(cudaGetLastError());
@@ -39,9 +39,10 @@ void i8g32_quantize_launch(const Tensor& x, I8G32Activation& out, cudaStream_t s
 
 void clamped_swiglu_i8g32_launch(const Tensor& gate, const Tensor& up, I8G32Activation& out,
                                  cudaStream_t stream) {
-    produce<true>(I8G32ClampedSwigluSource{static_cast<const float4*>(gate.data),
-                                           static_cast<const float4*>(up.data)},
-                  gate.numel(), gate.ne[0], out, stream);
+    produce<I8G32ProducerLaunch::TriggerDependents>(
+        I8G32ClampedSwigluSource{static_cast<const float4*>(gate.data),
+                                 static_cast<const float4*>(up.data)},
+        gate.numel(), gate.ne[0], out, stream);
 }
 
 } // namespace ninfer::ops::detail

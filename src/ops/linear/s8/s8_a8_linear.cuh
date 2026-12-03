@@ -163,8 +163,8 @@ __device__ __forceinline__ void s8_a8_store(void* out, std::int64_t index, float
 
 // One warp computes a 16-row MMA tile across [kb0, kb1) super-blocks. Each weight byte
 // is used by one warp across all live tokens, so weight loads stream (evict-first). The
-// programmatic variant can issue the existing first loads before the activation is ready.
-// No thread reads activation codes or group parameters, or writes output, before the wait.
+// programmatic variant issues the first super-block's weight loads before waiting. No thread
+// reads activation codes or group parameters, or writes output, before the wait.
 template <class Weights, bool Programmatic, int NTiles>
 __device__ __forceinline__ void s8_a8_decode_dot(const S8A8LinearArgs& a, int row0, int kb0,
                                                  int kb1, float (&acc)[NTiles][2][2]) {

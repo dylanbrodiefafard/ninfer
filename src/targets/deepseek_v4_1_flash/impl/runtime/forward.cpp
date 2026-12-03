@@ -488,7 +488,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
                             b.output_latent_workspace, stream, weight_prologue);
         Tensor attention = columns(b.attention_output, 1, t);
         // Above eight columns the grouped Op ends in a separate, ordered quantizer.
-        const auto output_b_prologue = t <= 8 ? weight_prologue : ops::I8G32WeightPrologue::Ordered;
+        const auto output_b_prologue = ops::grouped_linear_i8g32_workspace_bytes(t) == 0
+                                           ? weight_prologue
+                                           : ops::I8G32WeightPrologue::Ordered;
         ops::linear(latent_i8, w.output_b, attention, stream, output_b_prologue);
         // The in-place write needs the attention mixes and must not race their read of x.
         coefficient_fork.join();

@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(kMhcMixThreads) mhc_mix_kernel(MhcMixArgs a) {
     const int d0              = kMhcMixSlice * rank + 8 * thread;
     const std::int64_t base   = column * kMhcFlat;
 
-    // The following query/KV pair can issue its immutable weight loads during the mix and norm.
+    // A dependent of the I8G32 result can begin independent work during the mix and norm.
     if (thread == 0 && a.y_codes != nullptr) { pdl::trigger_dependents(); }
     float x[kMhcCopies][8];
 #pragma unroll
