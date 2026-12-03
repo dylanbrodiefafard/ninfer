@@ -6,7 +6,8 @@
 #include <cstdint>
 
 namespace ninfer {
-inline constexpr std::uint32_t kExpertWireVersion = 5;
+// Version 6 widens the decode publication word's column and compact-count fields to eight bits.
+inline constexpr std::uint32_t kExpertWireVersion = 6;
 // Expert layers one mailbox can serve: the publication word's layer field and the slot table of a
 // ring view. A mailbox allocates slots for its geometry's layers only.
 inline constexpr std::uint32_t kExpertMailboxMaxLayers = 48;

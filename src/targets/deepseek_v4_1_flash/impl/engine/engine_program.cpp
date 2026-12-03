@@ -51,25 +51,20 @@ double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-std::uint32_t pages_for_tokens(std::uint64_t tokens) {
-    return static_cast<std::uint32_t>((tokens + ops::kCompressedPageTokens - 1) /
-                                      ops::kCompressedPageTokens);
-}
-
 ProgramOptions program_options(const EngineOptions& options) {
     const bool adaptive = options.expert_residency.mode == ninfer::ExpertResidency::Adaptive;
     return ProgramOptions{
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
             options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
-        .lanes              = static_cast<std::int32_t>(options.max_concurrency),
-        .kv_capacity_tokens = static_cast<std::int64_t>(kv_capacity_tokens(options)),
-        .max_context        = static_cast<std::int32_t>(options.max_context),
-        .prefill_chunk      = static_cast<std::int32_t>(options.prefill_chunk),
-        .head_columns       = 1,
-        .max_verify_width   = 1,
-        .execution          = DecodeExecution::Graph,
-        .dspark             = options.speculative.backend == SpeculativeBackend::DSpark,
+        .lanes             = static_cast<std::int32_t>(options.max_concurrency),
+        .kv_capacity_pages = static_cast<std::int32_t>(kv_capacity_pages(options)),
+        .max_context       = static_cast<std::int32_t>(options.max_context),
+        .prefill_chunk     = static_cast<std::int32_t>(options.prefill_chunk),
+        .head_columns      = 1,
+        .max_verify_width  = 1,
+        .execution         = DecodeExecution::Graph,
+        .dspark            = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pci =
             options.expert_helper_pcis.empty() ? std::string() : options.expert_helper_pcis[0],
         .expert_residency = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
@@ -525,7 +520,7 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
         summary.prompt_tokens + std::max(summary.effective_output_tokens, 1U) - 1U;
     summary.lifetime_admission = runtime::AdmissionResources{
         .active_lanes     = 1,
-        .main_kv_pages    = pages_for_tokens(base.reserve_tokens_),
+        .main_kv_pages    = static_cast<std::uint32_t>(pages_for(base.reserve_tokens_)),
         .backend_kv_pages = 0,
     };
     summary.admission            = summary.lifetime_admission;
@@ -582,8 +577,7 @@ bool EngineProgram::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) 
 runtime::AdmissionResources EngineProgram::admission_capacity() const noexcept {
     return runtime::AdmissionResources{
         .active_lanes     = static_cast<std::uint32_t>(impl_->program.lanes()),
-        .main_kv_pages    = static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens() /
-                                                       ops::kCompressedPageTokens),
+        .main_kv_pages    = static_cast<std::uint32_t>(impl_->program.kv_capacity_pages()),
         .backend_kv_pages = 0,
     };
 }
@@ -844,9 +838,8 @@ void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
 
 qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
     const Program& program = impl_->program;
-    const auto page_tokens = std::int64_t{ops::kCompressedPageTokens};
-    const auto pages       = static_cast<std::uint32_t>(program.kv_capacity_tokens() / page_tokens);
-    const auto free_pages  = static_cast<std::uint32_t>(program.kv_free_tokens() / page_tokens);
+    const auto pages       = static_cast<std::uint32_t>(program.kv_capacity_pages());
+    const auto free_pages  = static_cast<std::uint32_t>(program.kv_free_pages());
     qwen3_6::detail::KvGpuSnapshot snapshot;
     snapshot.main = qwen3_6::detail::KvGpuPoolSnapshot{
         .page_group_count = pages,
@@ -877,9 +870,10 @@ GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) con
 MemorySummary EngineProgram::memory_summary() const noexcept {
     const Program::Memory memory = impl_->program.memory();
     MemorySummary out;
-    out.device       = impl_->device.device;
-    out.max_context  = impl_->capacity;
-    out.kv_capacity  = static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens());
+    out.device      = impl_->device.device;
+    out.max_context = impl_->capacity;
+    out.kv_capacity =
+        static_cast<std::uint32_t>(impl_->program.kv_capacity_pages() * ops::kCompressedPageTokens);
     const auto state = memory.state_slot_bytes + memory.state_pool_bytes + memory.lane_bytes;
     out.sequence     = ArenaMemorySummary{state, state, state};
     out.workspace =

@@ -10,8 +10,7 @@
 
 namespace ninfer::runtime::expert_offload {
 
-inline constexpr std::int32_t kExpertRoundMaxRows =
-    static_cast<std::int32_t>(kQwenMaximumConcurrency);
+inline constexpr std::int32_t kExpertRoundMaxRows  = 12;
 inline constexpr std::int32_t kExpertRoundMaxWidth = 8;
 static_assert(kMaximumConcurrency * kExpertRoundMaxWidth <= kExpertMailboxMaxTokens);
 

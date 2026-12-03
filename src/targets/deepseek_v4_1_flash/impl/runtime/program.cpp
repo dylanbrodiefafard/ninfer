@@ -45,7 +45,6 @@ constexpr std::int32_t kSpecMaxWidth = kDsparkBlock + 1;
 constexpr std::int32_t kSpecColumns  = kMaxLanes * kSpecMaxWidth;
 constexpr std::int32_t kCalibration  = ops::kPLessProposalCalibrationTemperatureCount;
 static_assert(kSpecColumns <= kFeatureColumns && kMaxLanes <= ops::kDsparkMaxBatch);
-static_assert(kMaxKvCapacity % ops::kCompressedPageTokens == 0);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // The helper's round width covers a DSpark verify round.
 static_assert(kSpecMaxWidth <= runtime::expert_offload::kExpertRoundMaxWidth);
@@ -82,20 +81,26 @@ ProgramOptions validated(const ProgramOptions& options) {
     if (options.lanes < 1 || options.lanes > kMaxLanes || options.prefill_chunk < 1 ||
         options.prefill_chunk > kMaxForwardTokens || options.head_columns < 1 ||
         options.head_columns > options.prefill_chunk || options.max_context < 1 ||
-        options.max_context > kMaxContext || options.kv_capacity_tokens < options.max_context ||
-        options.kv_capacity_tokens > kMaxKvCapacity || options.max_verify_width < 1 ||
+        options.max_context > kMaxContext || options.kv_capacity_pages < 1 ||
+        static_cast<std::uint64_t>(options.kv_capacity_pages) <
+            pages_for(static_cast<std::uint64_t>(options.max_context)) ||
+        options.kv_capacity_pages > kMaxKvPages || options.max_verify_width < 1 ||
         options.max_verify_width > ops::kSparseMqaWindow ||
         std::int64_t{options.lanes} * options.max_verify_width > options.prefill_chunk) {
         throw std::invalid_argument(
-            "DeepSeek program: lanes (1..16), prefill chunk (1..4096, at least lanes x verify "
-            "width), head columns (1..prefill chunk), verify width (1..128), max context "
-            "(1..1048576) and a KV capacity between max context and 3000000 are required");
+            "DeepSeek program: lanes (1.." + std::to_string(kMaxLanes) + "), prefill chunk (1.." +
+            std::to_string(kMaxForwardTokens) +
+            ", at least lanes x verify width), head columns (1..prefill chunk), verify width (1.." +
+            std::to_string(ops::kSparseMqaWindow) + "), max context (1.." +
+            std::to_string(kMaxContext) + ") and a KV pool that holds max context in at most " +
+            std::to_string(kMaxKvPages) + " pages are required");
     }
     if (!options.expert_helper_pci.empty()) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (options.max_verify_width > runtime::expert_offload::kExpertRoundMaxWidth) {
             throw std::invalid_argument(
-                "DeepSeek program: with an expert helper the verify width is at most 8");
+                "DeepSeek program: with an expert helper the verify width is at most " +
+                std::to_string(runtime::expert_offload::kExpertRoundMaxWidth));
         }
 #else
         throw std::invalid_argument(
@@ -111,15 +116,6 @@ ProgramOptions validated(const ProgramOptions& options) {
 #endif
     }
     return options;
-}
-
-std::int32_t pages_for(std::int64_t positions) {
-    const std::int64_t pages =
-        (positions + ops::kCompressedPageTokens - 1) / ops::kCompressedPageTokens;
-    if (pages > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument("DeepSeek program: KV capacity exceeds the page index range");
-    }
-    return static_cast<std::int32_t>(pages);
 }
 
 } // namespace
@@ -181,8 +177,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     feeder_ = std::make_unique<EngramFeeder>(options_.engram_tier, model.engram_binding(),
                                              model.engram_hash(), options_.engram_ram_bytes,
                                              options_.prefill_chunk);
-    state_  = std::make_unique<State>(options_.lanes, pages_for(options_.kv_capacity_tokens),
-                                      pages_for(options_.max_context));
+    state_  = std::make_unique<State>(
+        options_.lanes, options_.kv_capacity_pages,
+        static_cast<std::int32_t>(pages_for(static_cast<std::uint64_t>(options_.max_context))));
     if (options_.dspark && !model.view().dspark) {
         throw std::invalid_argument(
             "DeepSeek program: DSpark needs the artifact's dspark/ companion");
@@ -390,22 +387,16 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     }
 }
 
-std::int64_t Program::kv_capacity_tokens() const noexcept {
-    return std::int64_t{options_.kv_capacity_tokens};
-}
+std::int32_t Program::kv_capacity_pages() const noexcept { return options_.kv_capacity_pages; }
 
-std::int64_t Program::kv_free_tokens() const noexcept {
-    return std::int64_t{state_->free_pages()} * ops::kCompressedPageTokens;
-}
+std::int32_t Program::kv_free_pages() const noexcept { return state_->free_pages(); }
 
 bool Program::can_admit(std::int64_t reserve_tokens) const noexcept {
     if (reserve_tokens < 1 || reserve_tokens > options_.max_context) { return false; }
     const bool lane_free =
         std::any_of(lanes_.begin(), lanes_.end(), [](const LaneControl& l) { return !l.open; });
-    // reserve_tokens <= max_context, so the page count fits the pool's page index range.
-    const std::int64_t pages =
-        (reserve_tokens + ops::kCompressedPageTokens - 1) / ops::kCompressedPageTokens;
-    return lane_free && pages <= state_->free_pages();
+    return lane_free && pages_for(static_cast<std::uint64_t>(reserve_tokens)) <=
+                            static_cast<std::uint64_t>(state_->free_pages());
 }
 
 std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSampling& sampling) {

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::ops {
 namespace {
@@ -40,7 +41,8 @@ bool overlap(const Tensor& a, const Tensor& b) {
 
 std::size_t dspark_draft_sample_workspace_bytes(std::int32_t batch) {
     if (batch < 1 || batch > kDsparkMaxBatch) {
-        throw std::invalid_argument("dspark_draft_sample: batch must be in [1,16]");
+        throw std::invalid_argument("dspark_draft_sample: batch must be in [1," +
+                                    std::to_string(kDsparkMaxBatch) + "]");
     }
     return detail::dspark_draft_sample_candidate_bytes(batch);
 }
@@ -54,8 +56,9 @@ void dspark_draft_sample(const Tensor& head_logits, const Tensor& residual, cons
     const std::int32_t batch = anchors.ne[0];
     if (batch < 1 || batch > kDsparkMaxBatch || hops < 1 || hops > kDsparkBlock ||
         configs == nullptr) {
-        throw std::invalid_argument(
-            "dspark_draft_sample: 1..16 rows, 1..5 hops and device configs are required");
+        throw std::invalid_argument("dspark_draft_sample: 1.." + std::to_string(kDsparkMaxBatch) +
+                                    " rows, 1.." + std::to_string(kDsparkBlock) +
+                                    " hops and device configs are required");
     }
     if (!has_shape(head_logits, DType::FP32, {kDsparkVocab, kDsparkBlock, batch}) ||
         !has_shape(residual, DType::FP32, {kDsparkHidden, 4, kDsparkBlock * batch}) ||

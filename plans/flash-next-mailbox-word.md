@@ -7,8 +7,9 @@ Branch `flash-next-mailbox-word` from `qwen3.8-flash-next` `678165f73`. Inputs:
 - the alternatives review `.../review-alternatives.md`;
 - the round-trip probe `.../probe/`.
 
-This plan is temporary. Once the change merges, its stable content moves into
-`docs/maintainer/qwen3.8-flash-next-expert-helper.md` (§ decode slots), and this file is removed.
+The wire version and field widths below describe the original v4 change, not the current
+protocol. See [the expert-helper reference](../docs/maintainer/qwen3.8-flash-next-expert-helper.md)
+for the current wire.
 
 ## 1. Decision
 

@@ -431,9 +431,6 @@ struct ExpertHelper::Impl {
             return cuda_storage.alloc_bytes(bytes).data;
         };
         const bool split = split_tokens != 0;
-        if (shape.moe && lanes > kExpertRoundMaxRows) {
-            throw std::invalid_argument("expert helper lane count outside the MoE round bounds");
-        }
         if (!shape.moe && (split || sides.helper_classes() != 0)) {
             throw std::invalid_argument("expert helper: pipelined rounds and mirror side tables "
                                         "serve the MoE family only");

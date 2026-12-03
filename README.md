@@ -431,8 +431,8 @@ production-readiness claim is made. Ordinary Flash-Next measurements above are C
 
 `ninfer-serve --max-concurrency` accepts up to 16 for DeepSeek-V4.1-Flash (12 for either Qwen
 model). DeepSeek supports up to 1,048,576 tokens per request and 3,000,000 tokens in its shared
-KV pool. Auto reserves concurrency times context; if that exceeds 3,000,000, select an explicit
-`--kv-capacity` within the limit. Admission reserves each request through completion, so 16 lanes
+KV pool. Auto reserves one max context per lane, rounded up to 64-token pages; if that exceeds
+3,000,000 tokens, select an explicit `--kv-capacity` within the limit. Admission reserves each request through completion, so 16 lanes
 do not imply room for 16 maximum-length requests. With the DSpark companion, adaptive rounds of
 13–16 requests run without drafting until those widths are measured; fixed arms remain available.
 C16 and the 3M pool await qualification on the product path.

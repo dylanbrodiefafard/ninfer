@@ -346,6 +346,7 @@ int run_case(const Model& m, const Case& c) {
 // seeds against the recorded q: Pearson chi-square over the candidates with expected count >= 5
 // (the rest pooled), failing above 60 (probability below 1e-6 at <= 15 degrees of freedom).
 int run_distribution(const Model& m, std::int32_t rounds) {
+    // Keep the distribution sweep on the 12-row score-kernel specialization.
     constexpr std::int32_t kRows = 12;
     const std::vector<float> one = make_logits(1, 901U);
     std::vector<float> u(static_cast<std::size_t>(kVocab) * kBlock * kRows);
@@ -427,9 +428,9 @@ int main(int argc, char** argv) {
         failures += run_case(
             model,
             Case{"dspark_draft_sample B=16 K=5 mixed", ops::kDsparkMaxBatch, 5, {1, 0, 2}, 31U});
+        failures +=
+            run_case(model, Case{"dspark_draft_sample B=12 K=5 mixed", 12, 5, {1, 0, 2}, 31U});
         if (!sanitizer) {
-            failures +=
-                run_case(model, Case{"dspark_draft_sample B=12 K=5 mixed", 12, 5, {1, 0, 2}, 31U});
             failures += run_case(model, Case{"dspark_draft_sample B=1 K=5 p-less", 1, 5, {1}, 32U});
             failures += run_case(model, Case{"dspark_draft_sample B=1 K=1 greedy", 1, 1, {0}, 33U});
             failures +=

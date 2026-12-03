@@ -180,13 +180,19 @@ static_assert(kDsparkFirstFeature + kDsparkStages == kLayers);
 // below 2^24.
 inline constexpr std::int32_t kMaxContext    = 1'048'576;
 inline constexpr std::int32_t kMaxLanes      = 16;
-inline constexpr std::int64_t kMaxKvCapacity = 3'000'000;
+inline constexpr std::int32_t kMaxKvCapacity = 3'000'000;
+static_assert(kMaxKvCapacity % ops::kCompressedPageTokens == 0);
+inline constexpr std::int32_t kMaxKvPages = kMaxKvCapacity / ops::kCompressedPageTokens;
 
-// Auto sizes the shared pool from startup concurrency and per-lane context, not free VRAM.
-[[nodiscard]] constexpr std::uint64_t kv_capacity_tokens(const EngineOptions& options) noexcept {
+[[nodiscard]] constexpr std::uint64_t pages_for(std::uint64_t tokens) noexcept {
+    return tokens / ops::kCompressedPageTokens + (tokens % ops::kCompressedPageTokens != 0);
+}
+
+// Auto funds a complete context on each lane; partial last pages cannot be shared between lanes.
+[[nodiscard]] constexpr std::uint64_t kv_capacity_pages(const EngineOptions& options) noexcept {
     return options.kv_capacity.mode == KvCapacityMode::Automatic
-               ? std::uint64_t{options.max_concurrency} * options.max_context
-               : options.kv_capacity.explicit_tokens;
+               ? options.max_concurrency * pages_for(options.max_context)
+               : pages_for(options.kv_capacity.explicit_tokens);
 }
 
 // The prefill sub-chunk bound: the widest forward the workspace and the expert Op admit.

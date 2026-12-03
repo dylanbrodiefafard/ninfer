@@ -409,12 +409,6 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     artifact::Reader reader = timed_startup_phase(
         "artifact-open", [&] { return artifact::Reader(options.artifact_path); });
     const auto& identity = reader.identity();
-    if ((identity.model_id == Qwen3_6_27B::model_id ||
-         identity.model_id == Qwen3_8FlashNext::model_id) &&
-        options.max_concurrency > kQwenMaximumConcurrency) {
-        throw std::invalid_argument("Qwen max_concurrency must be in [1," +
-                                    std::to_string(kQwenMaximumConcurrency) + "]");
-    }
     if (identity.model_id == Qwen3_6_27B::model_id) {
         return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(
             options, device, reader, load_start, Qwen3_6_27B::target_key);

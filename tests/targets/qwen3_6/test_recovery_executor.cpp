@@ -3279,7 +3279,7 @@ struct PrefillScheduleProbe {
     ProbeMemory request_memory;
 };
 
-// Gates hold complete round boundaries so all eight admissions and a middle-lane cancellation
+// Gates hold complete round boundaries so all admissions and a middle-lane cancellation
 // have deterministic membership, independent of worker/client thread timing.
 constexpr std::uint32_t kFullBatch = 16;
 

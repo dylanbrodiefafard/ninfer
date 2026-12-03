@@ -58,9 +58,9 @@ inline constexpr int kDsparkDraftSamplePurpose = 17;
  *   i + 5 b, contiguous; markov_embed and markov_head BF16 ne {256, 129280} (one
  *   contiguous 256-row per token), contiguous; confidence FP32 [5376]; anchors and positions I32
  *   [B]; drafts I32 [hops, B]; selector_ids I32 [16, hops, B]; selector_q FP32 [16, hops, B];
- *   confidence_logits FP32 [hops, B]. 1 <= B <= kDsparkMaxBatch, 1 <= hops <= 5. configs points to
- * a device-resident SamplingConfig[B]. Every anchor is in [0, 129280). Every tensor is 16-byte
- *   aligned; outputs do not overlap each other or any input.
+ *   confidence_logits FP32 [hops, B]. 1 <= B <= kDsparkMaxBatch, 1 <= hops <= kDsparkBlock.
+ *   configs points to a device-resident SamplingConfig[B]. Every anchor is in [0, 129280).
+ *   Every tensor is 16-byte aligned; outputs do not overlap each other or any input.
  *
  * Numeric:
  *   The oracle evaluates z_i in FP64 from the represented inputs. The kernel's z_i is an FP32 sum

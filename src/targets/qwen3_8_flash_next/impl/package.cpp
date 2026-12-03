@@ -50,6 +50,11 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 void Package::validate_options(const EngineOptions& options) {
+    if (options.max_concurrency == 0 ||
+        options.max_concurrency > static_cast<std::uint32_t>(kMaxLanes)) {
+        throw std::invalid_argument("qwen3.8-flash-next max_concurrency must be in [1," +
+                                    std::to_string(kMaxLanes) + "]");
+    }
     static_cast<void>(validate_expert_helper_option(options.expert_helper_pcis,
                                                     options.expert_helper_roles, model_id));
     validate_speculative_options(options.speculative);

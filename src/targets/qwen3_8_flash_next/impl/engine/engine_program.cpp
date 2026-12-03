@@ -252,7 +252,7 @@ public:
         for (std::uint32_t lane = 0; lane < options.max_concurrency; ++lane) {
             bind_images(records.at(lane), lane);
         }
-        suspended.reserve(kQwenMaximumConcurrency);
+        suspended.reserve(kMaxLanes);
         system_prompt_limit = options.kv_ram_system_prompts;
         if (host.kv_ram) {
             ram = std::make_unique<tier::KVRamCache>(std::move(*host.kv_ram), system_prompt_limit);
@@ -938,37 +938,36 @@ public:
     std::int64_t idle_headroom_tokens;
     std::int64_t idle_headroom_extents;
     // A two-phase expiry claims its complete RAM image until release or lane activity.
-    std::array<std::uint64_t, kQwenMaximumConcurrency> idle_capture_ids{};
+    std::array<std::uint64_t, kMaxLanes> idle_capture_ids{};
     std::uint64_t use_tick = 0;
-    std::array<LaneFence, kQwenMaximumConcurrency> lane_fences{};
-    std::array<LaneRecord, kQwenMaximumConcurrency> records{};
+    std::array<LaneFence, kMaxLanes> lane_fences{};
+    std::array<LaneRecord, kMaxLanes> records{};
     std::unordered_map<std::uint64_t, Suspended> suspended;
     std::vector<std::uint32_t> mask_words =
         std::vector<std::uint32_t>(static_cast<std::size_t>(kAllowedTokenWords));
     // The Program call of a decode round over its compacted rows.
-    static constexpr std::size_t kRoundTokens = std::size_t{kQwenMaximumConcurrency} * kDflashWidth;
+    static constexpr std::size_t kRoundTokens     = std::size_t{kMaxLanes} * kDflashWidth;
     static constexpr std::size_t kRoundTopEntries = kRoundTokens * kMaximumTopLogprobs;
-    std::array<Lane, kQwenMaximumConcurrency> decode_lanes{};
-    std::array<TokenId, kQwenMaximumConcurrency> decode_inputs{};
-    std::array<std::uint32_t, kQwenMaximumConcurrency> decode_limits{}, pending_members{};
-    std::array<std::uint64_t, kQwenMaximumConcurrency> pending_request_ids{};
+    std::array<Lane, kMaxLanes> decode_lanes{};
+    std::array<TokenId, kMaxLanes> decode_inputs{};
+    std::array<std::uint32_t, kMaxLanes> decode_limits{}, pending_members{};
+    std::array<std::uint64_t, kMaxLanes> pending_request_ids{};
     bool pending_logged_round = false;
     std::size_t pending_size  = 0;
     // Successful executor rows map back into the full Program packet. Matcher root
     // errors resolve with zero publication before their lanes can be closed.
-    std::array<std::size_t, kQwenMaximumConcurrency> pending_program_rows{};
+    std::array<std::size_t, kMaxLanes> pending_program_rows{};
     std::size_t pending_program_size = 0;
     // Storage of the last decode round by membership row, which the executor reads until the
     // next round.
     std::array<TokenId, kRoundTokens> round_tokens{};
     std::array<float, kRoundTokens> round_logprobs{};
-    std::array<std::int32_t, kQwenMaximumConcurrency> round_counts{};
+    std::array<std::int32_t, kMaxLanes> round_counts{};
     std::array<TokenId, kRoundTopEntries> round_top_ids{};
     std::array<float, kRoundTopEntries> round_top_logprobs{};
 };
 
 static_assert(static_cast<std::uint32_t>(kTopLogprobs) == kMaximumTopLogprobs);
-static_assert(static_cast<std::uint32_t>(kMaxLanes) == kQwenMaximumConcurrency);
 static_assert(static_cast<std::size_t>(kTokenDomain) == qwen3_6::kTokenDomain);
 
 std::future<EngineProgram::HostArenas>
@@ -1202,7 +1201,7 @@ bool EngineProgram::can_admit_lane_after_releasing(
     }
     std::int64_t available = impl_->program.kv_free_tokens() / ops::kQsaPageTokens;
     if (has_retained_lane(lane)) { available += pages_for_tokens(entry.reserve_tokens); }
-    std::array<bool, kQwenMaximumConcurrency> counted{};
+    std::array<bool, kMaxLanes> counted{};
     counted.at(lane) = true;
     for (const auto victim : release_lanes) {
         if (victim >= static_cast<std::uint32_t>(impl_->program.lanes()) || counted.at(victim) ||
@@ -1219,7 +1218,7 @@ bool EngineProgram::can_admit_lane_after_releasing(
 
 bool EngineProgram::can_admit_lane_after_retained_eviction(std::uint32_t lane,
                                                            const RequestPlan& plan) const noexcept {
-    std::array<std::uint32_t, kQwenMaximumConcurrency> victims{};
+    std::array<std::uint32_t, kMaxLanes> victims{};
     const auto count = static_cast<std::uint32_t>(impl_->program.lanes());
     for (std::uint32_t i = 0; i < count; ++i) { victims.at(i) = i; }
     return can_admit_lane_after_releasing(lane, plan, std::span(victims).first(count));
@@ -1386,7 +1385,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     self.round_counts.fill(0);
     bool logprobs = false;
     // Rows that reach the Program, compacted; row_of maps them back to membership rows.
-    std::array<std::size_t, kQwenMaximumConcurrency> row_of{};
+    std::array<std::size_t, kMaxLanes> row_of{};
     std::size_t sampled_rows = 0;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         Impl::LaneRecord& entry = self.record(lanes[row]);
@@ -1481,7 +1480,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         }
         self.pending_size = pending_rows;
         if (pending_rows == 0) {
-            const std::array<std::int32_t, kQwenMaximumConcurrency> discard{};
+            const std::array<std::int32_t, kMaxLanes> discard{};
             self.program.resolve_round(
                 std::span(discard).first(self.pending_program_size),
                 std::span(self.pending_request_ids).first(request_ids.empty() ? 0 : sampled_rows));
@@ -1600,7 +1599,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
     if (lanes.size() != self.pending_size) {
         throw std::logic_error("Flash-Next resolution differs from its compact pending membership");
     }
-    std::array<std::int32_t, kQwenMaximumConcurrency> counts{};
+    std::array<std::int32_t, kMaxLanes> counts{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const Impl::LaneRecord& entry = self.record(lanes[row]);
         const bool discard            = !rejected.empty() && rejected[row] != 0;
@@ -1653,7 +1652,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
 }
 
 void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
-    if (lane >= kQwenMaximumConcurrency) { return; }
+    if (lane >= kMaxLanes) { return; }
     // The executor aborts only once an outcome is decided (cancellation, a failed request, or
     // fail_all after a device fault). Releasing the Program lane issues device work; if that
     // fails, the device error is sticky and the next Program call reports it, while the record
@@ -1883,7 +1882,7 @@ SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const
 }
 
 GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) const noexcept {
-    if (lane >= kQwenMaximumConcurrency) { return {}; }
+    if (lane >= kMaxLanes) { return {}; }
     return impl_->records.at(lane).timings;
 }
 

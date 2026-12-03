@@ -584,13 +584,13 @@ int run(const Options& o) {
     const ninfer::artifact::Reader reader(o.weights);
     const ds::LoadedModel model(reader, device);
     constexpr std::int32_t kMaxContext = 4096;
-    ds::ProgramOptions options{.engram_tier        = o.tier,
-                               .lanes              = o.lanes,
-                               .kv_capacity_tokens = std::int64_t{o.lanes} * kMaxContext,
-                               .max_context        = kMaxContext,
-                               .max_verify_width   = 8,
-                               .expert_helper_pci =
-                                   o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()};
+    ds::ProgramOptions options{
+        .engram_tier       = o.tier,
+        .lanes             = o.lanes,
+        .kv_capacity_pages = o.lanes * static_cast<std::int32_t>(ds::pages_for(kMaxContext)),
+        .max_context       = kMaxContext,
+        .max_verify_width  = 8,
+        .expert_helper_pci = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()};
     if (o.adaptive) {
         options.expert_residency = eo::ExpertResidencyMode::Adaptive;
         if (o.half_life) {

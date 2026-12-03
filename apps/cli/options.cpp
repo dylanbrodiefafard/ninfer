@@ -173,7 +173,7 @@ std::string usage_text(const char* argv0) {
            "deepseek-v4.1-flash artifact contains its dspark/ companion; otherwise speculation\n"
            "stays off.\n"
            "--spec none disables speculation. MTP execution is disabled.\n"
-           "--kv-capacity defaults to auto and sizes the KV pool from all free GPU memory except\n"
+           "--kv-capacity defaults to auto. On qwen3.8-27b it uses free GPU memory except\n"
            "--kv-capacity-headroom MiB (default " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            "); raise it when other processes, such as a desktop, share the GPU.\n"
@@ -210,7 +210,7 @@ std::string usage_text(const char* argv0) {
            "deepseek-v4.1-flash/gsq-rco-coder requires --ngram-table (its Engram tier file) and\n"
            "accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
            "DeepSeek --max-context is at most 1048576 and --kv-capacity is at most 3000000\n"
-           "tokens. Auto reserves one max context for this single-request CLI.\n"
+           "tokens. Auto reserves one max context rounded up to 64-token pages.\n"
            "qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and accepts\n"
            "--ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked subset of\n"
            "the table's rows, loaded at startup; default off),\n"

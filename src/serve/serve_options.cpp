@@ -172,8 +172,8 @@ std::string serve_usage_text(const char* argv0) {
            "       Qwen3.8 NVFP4 artifact contains DFlash2, or adaptive DSpark when DeepSeek\n"
            "       contains its dspark/ companion; otherwise speculation stays off\n"
            "       --spec none disables speculation; MTP execution is disabled\n"
-           "       --kv-capacity defaults to auto and sizes KV from all free GPU memory except "
-           "--kv-capacity-headroom "
+           "       --kv-capacity defaults to auto. On qwen3.8-27b it uses free GPU memory "
+           "except --kv-capacity-headroom "
            "MiB (default " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            "); raise it when a desktop or other process shares the GPU\n"
@@ -213,8 +213,8 @@ std::string serve_usage_text(const char* argv0) {
            "and accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
            "       --max-concurrency supports 1..16 for DeepSeek and 1..12 for Qwen.\n"
            "       DeepSeek supports up to 1048576 tokens per request and 3000000 shared KV\n"
-           "       tokens. Its auto pool reserves --max-concurrency x --max-context; use\n"
-           "       explicit --kv-capacity N when that product exceeds 3000000.\n"
+           "       tokens. Auto reserves --max-context rounded up to 64-token pages per lane.\n"
+           "       Use explicit --kv-capacity N if those reservations exceed 3000000 tokens.\n"
            "       Adaptive DSpark runs without drafting at batch sizes 13..16.\n"
            "       qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and "
            "accepts --ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked "

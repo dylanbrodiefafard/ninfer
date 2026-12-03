@@ -22,9 +22,8 @@ public:
     // geometry is the payload dimensions (expert_mailbox_geometry_valid, std::invalid_argument
     // otherwise); capacity is the primary decode ring's packet capacity (the widest round);
     // split_capacity is the split ring's capacity. Both are bounded by kExpertMailboxMaxTokens
-    // (split_capacity = 0: no split ring, every round is
-    // unsplit); prefill_capacity is the token capacity of one prefill ring entry (0: no prefill
-    // ring).
+    // (split_capacity = 0: every round is unsplit and no split ring is allocated).
+    // prefill_capacity is the token capacity of one prefill ring entry (0: no prefill ring).
     ExpertMailbox(const ExpertMailboxGeometry& geometry, std::uint32_t capacity,
                   std::uint32_t split_capacity, std::uint32_t prefill_capacity);
     ~ExpertMailbox();

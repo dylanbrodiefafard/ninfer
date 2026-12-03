@@ -403,16 +403,16 @@ int run(const Options& o) {
     const ds::LoadedModel model(reader, device);
     constexpr std::int32_t kLanes      = 12;
     constexpr std::int32_t kMaxContext = 8192;
-    ds::Program program(model,
-                        ds::ProgramOptions{.engram_tier        = o.tier,
-                                           .lanes              = kLanes,
-                                           .kv_capacity_tokens = std::int64_t{kLanes} * kMaxContext,
-                                           .max_context        = kMaxContext,
-                                           .dspark             = o.dspark,
-                                           .expert_helper_pci  = o.helper_pcis.empty()
-                                                                     ? std::string{}
-                                                                     : o.helper_pcis.front()},
-                        device);
+    ds::Program program(
+        model,
+        ds::ProgramOptions{
+            .engram_tier       = o.tier,
+            .lanes             = kLanes,
+            .kv_capacity_pages = kLanes * static_cast<std::int32_t>(ds::pages_for(kMaxContext)),
+            .max_context       = kMaxContext,
+            .dspark            = o.dspark,
+            .expert_helper_pci = o.helper_pcis.empty() ? std::string{} : o.helper_pcis.front()},
+        device);
     nlohmann::json summary;
     bool ok = true;
     if (o.greedy) { summary["greedy"] = greedy_gate(program, prompts, o.greedy_steps, ok); }

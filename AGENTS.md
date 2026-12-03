@@ -160,8 +160,8 @@ ring. The primary retains everything else and all request state, and the helper 
 partial rounded to BF16, which the primary adds in FP32 to its unrounded sum of the local routed
 and shared experts. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
-3,000,000 shared tokens; `auto` reserves `max_concurrency × max_context` and rejects products
-above the ceiling); `--kv-dtype` is rejected. Prefill runs the full forward in
+3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
+rejects totals above 46,875 pages); `--kv-dtype` is rejected. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
 serves one to sixteen requests under the same Engine scheduling without lane retention, reuse, RAM
 or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. Its DSpark

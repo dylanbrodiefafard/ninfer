@@ -1,9 +1,11 @@
 #include "artifact_fixture.h"
 #include "ninfer/engine.h"
 #include "product/startup_options.h"
+#include "targets/deepseek_v4_1_flash/impl/config.h"
 #include "targets/startup_options.h"
 
 #include <ninfer/targets/deepseek_v4_1_flash/package.h>
+#include <ninfer/targets/qwen3_8_flash_next/package.h>
 
 #include <exception>
 #include <iostream>
@@ -19,6 +21,7 @@ namespace {
 
 void check_deepseek_capacity() {
     using namespace ninfer;
+    using targets::deepseek_v4_1_flash::kv_capacity_pages;
     using DeepSeek     = targets::deepseek_v4_1_flash::Package;
     const auto rejects = [](const EngineOptions& options, std::string_view reason) {
         try {
@@ -32,13 +35,30 @@ void check_deepseek_capacity() {
 
     EngineOptions options;
     options.ngram_table_path         = "engram.ninfer";
-    options.max_concurrency          = 16;
-    options.max_context              = 187500;
+    options.max_concurrency          = 3;
+    options.max_context              = 1000000;
     options.kv_capacity              = KvCapacityPolicy::automatic();
     options.speculative.backend      = SpeculativeBackend::DSpark;
     options.speculative.draft_tokens = 5;
-    DeepSeek::validate_options(options); // Auto exactly at the ceiling, with fixed K5.
+    DeepSeek::validate_options(options); // Three 15,625-page contexts exactly fill the pool.
+    if (kv_capacity_pages(options) != 46875) {
+        throw std::runtime_error("DeepSeek auto did not reach the 3M ceiling");
+    }
     ++options.max_context;
+    rejects(options, "--kv-capacity auto");
+
+    options.max_concurrency = 16;
+    options.max_context     = 187455;
+    DeepSeek::validate_options(options);
+    if (kv_capacity_pages(options) != 46864) {
+        throw std::runtime_error("DeepSeek auto did not fund a partial last page per lane");
+    }
+    ++options.max_context;
+    DeepSeek::validate_options(options);
+    ++options.max_context;
+    // A single extra token per lane needs 16 more pages, but only 11 remain.
+    rejects(options, "--kv-capacity auto");
+    options.max_context = 187500;
     rejects(options, "--kv-capacity auto");
     options.max_context = 1048576;
     options.kv_capacity = KvCapacityPolicy::explicit_capacity(3000000);
@@ -47,6 +67,24 @@ void check_deepseek_capacity() {
     rejects(options, "--kv-capacity must be at most");
     options.max_concurrency = 17;
     rejects(options, "--max-concurrency");
+}
+
+void check_flash_next_concurrency() {
+    using FlashNext = ninfer::targets::qwen3_8_flash_next::Package;
+    ninfer::EngineOptions options;
+    options.ngram_table_path = "ngram.bin";
+    options.max_concurrency  = 12;
+    FlashNext::validate_options(options);
+    ++options.max_concurrency;
+    try {
+        FlashNext::validate_options(options);
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find("max_concurrency") != std::string_view::npos) {
+            return;
+        }
+        throw;
+    }
+    throw std::runtime_error("Flash-Next accepted a thirteenth lane");
 }
 
 } // namespace
@@ -59,6 +97,7 @@ int main() {
     using test::artifact_fixture::write_fixture;
     try {
         check_deepseek_capacity();
+        check_flash_next_concurrency();
         using targets::resolve_kv_idle_timeout;
         if (resolve_kv_idle_timeout({}, 1024, "qwen3.8-flash-next") != 30 ||
             resolve_kv_idle_timeout({}, 0, "qwen3.8-flash-next") != 0 ||

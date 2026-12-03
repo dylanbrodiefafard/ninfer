@@ -134,7 +134,8 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > omitting an absent partial rather than adding zero. Request state has model-defined formats: FP8 sliding-window rings and compressor, Engram and
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
 > sized by `--kv-capacity` (at most 3,000,000 tokens; `auto` reserves
-> `max_concurrency × max_context` and rejects products above the ceiling); `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
+> `max_concurrency × ceil(max_context / 64)` pages and rejects totals above 46,875 pages);
+> `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
 > boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
 > lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
@@ -220,7 +221,7 @@ Change these rows:
 | `--expert-residency static\|adaptive` and its tuning options | static by default; adaptive in a HIP-enabled build, with or without a helper, over the shared offload runtime (§4.5). `--expert-residency-gate` is not supported |
 | `--ngram-table PATH` | required; the identity's Engram tier file, validated by its header |
 | `--ngram-ram-capacity BYTES` | default 4 GiB (D5); 0 disables |
-| `--kv-capacity` (at most 3,000,000), `--max-context` (at most 1,048,576), `--max-concurrency 1..16`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context, at most 3,000,000 tokens |
+| `--kv-capacity` (at most 3,000,000), `--max-context` (at most 1,048,576), `--max-concurrency 1..16`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × ceil(max_context / 64) pages, at most 46,875 pages |
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
@@ -669,8 +670,9 @@ The index codes and scales are separate planes, so every row stays 16-byte-align
 
 **Capacity.** Output KV is reserved to completion (`prompt + effective_output − 1`,
 `concurrent-inference-architecture.md` §6.2), so the pool must hold every active lane's
-reservation. The ceiling is 46,875 physical pages (3,000,000 tokens). At the planning context of
-131,072, `auto` (`max_concurrency × max_context`) is 1,572,864 tokens at C12 and 2,097,152 at C16.
+reservation. The ceiling is 46,875 physical pages (3,000,000 tokens). Auto multiplies the lane
+count by the page-rounded context length. At 131,072 context this is 1,572,864 tokens at C12
+and 2,097,152 at C16. At C16 the largest automatic context is 187,456 tokens per lane.
 A larger context (up to 1,048,576 per lane) needs reduced concurrency or an explicit pool when
 `auto` exceeds the ceiling. With an explicit pool, the sum of page-rounded reservations limits
 admission independently of the configured lane count.

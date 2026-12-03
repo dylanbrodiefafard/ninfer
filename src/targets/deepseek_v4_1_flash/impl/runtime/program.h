@@ -75,9 +75,9 @@ struct ProgramOptions {
     std::uint64_t engram_ram_bytes = std::uint64_t{4} << 30;
     // Lanes 0 .. lanes - 1 (1..kMaxLanes); decode graphs are captured for every batch 1 .. lanes.
     std::int32_t lanes = 1;
-    // Positions the paged pool holds over all lanes, and the most one lane may hold.
-    std::int64_t kv_capacity_tokens = 131072;
-    std::int32_t max_context        = 131072;
+    // Physical pages in the shared pool and logical positions in one lane's context.
+    std::int32_t kv_capacity_pages = 2048;
+    std::int32_t max_context       = 131072;
     // Columns of one prefill forward (1..4096); at least lanes * max_verify_width.
     std::int32_t prefill_chunk = 4096;
     // Columns one prefill head call produces (1..prefill_chunk): 1 serves the last position of
@@ -278,9 +278,9 @@ public:
         options_.execution = execution;
     }
 
-    // Positions the pool holds, and those no open lane reserves.
-    [[nodiscard]] std::int64_t kv_capacity_tokens() const noexcept;
-    [[nodiscard]] std::int64_t kv_free_tokens() const noexcept;
+    // Pages the pool holds, and those no open lane reserves.
+    [[nodiscard]] std::int32_t kv_capacity_pages() const noexcept;
+    [[nodiscard]] std::int32_t kv_free_pages() const noexcept;
 
     // std::invalid_argument for sampling parameters open_lane and set_sampling reject.
     static void validate_sampling(const LaneSampling& sampling);

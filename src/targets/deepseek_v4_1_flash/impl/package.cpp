@@ -114,17 +114,17 @@ void Package::validate_options(const EngineOptions& options) {
             "deepseek-v4.1-flash/gsq-rco-coder max_context must be at most " +
             std::to_string(kMaxContext));
     }
-    const std::uint64_t capacity = kv_capacity_tokens(options);
-    if (capacity < options.max_context) {
+    const bool automatic = options.kv_capacity.mode == KvCapacityMode::Automatic;
+    if (!automatic && options.kv_capacity.explicit_tokens < options.max_context) {
         throw std::invalid_argument("DeepSeek --kv-capacity must hold at least one max context");
     }
-    if (capacity > kMaxKvCapacity) {
+    if (kv_capacity_pages(options) > kMaxKvPages) {
         const std::string limit = std::to_string(kMaxKvCapacity);
-        if (options.kv_capacity.mode == KvCapacityMode::Automatic) {
-            throw std::invalid_argument("DeepSeek --kv-capacity auto (--max-concurrency x "
-                                        "--max-context) exceeds " +
-                                        limit + " tokens; set --kv-capacity " + limit +
-                                        " or reduce concurrency or context");
+        if (automatic) {
+            throw std::invalid_argument("DeepSeek --kv-capacity auto exceeds " + limit +
+                                        " tokens after rounding each lane's context to whole "
+                                        "pages; set --kv-capacity " +
+                                        limit + " or reduce concurrency or context");
         }
         throw std::invalid_argument("DeepSeek --kv-capacity must be at most " + limit + " tokens");
     }
