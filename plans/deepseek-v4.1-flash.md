@@ -4088,7 +4088,9 @@ each to be confirmed by its kill test.
 1. **S8 second token tile at T 9–16.** Going from C8 to C12 adds 16.4 µs per layer across the
    dense projections, 0.65 ms per round (3.0% of code C12). Give each token tile its own warp
    over the same K ranges, and extend fused `output_a` to 16 columns. Dispatch only at 9–16
-   columns. Estimate 0.3–0.5 ms at C12/C16. Kill test: cold public-Op ABBA at T 9/12/16.
+   columns. Estimate 0.3–0.5 ms at C12/C16. Kill test: cold public-Op ABBA at T 9/12/16,
+   with T = 8 as the unchanged control. **S15a did not pass the Op gate** (results below);
+   keep the original dense dispatch and eight-column fused `output_a`.
 2. **Pre-dispatch control chain.** Router, top-six, partition and publish take 14.7 µs per
    layer at C1 (6.7%) and 19.3 µs at C12. Two changes:
    - (a) A one-barrier rank select inside the partition/publish CTA, building on S13e. It
@@ -4111,6 +4113,31 @@ each to be confirmed by its kill test.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
    0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
+
+**S15a, S8 second token tile (2026-12-03, not landed).** On the RTX 5090 (CUDA 13.1.115,
+`sm_120a`), the candidate assigned each eight-column tile its own warp at T = 9–16. The two
+warps for a K slice shared a single global weight pass through CTA-local packed-weight staging;
+K bounds, FP32 accumulation and split merge order were unchanged. The `output_a` test timed
+its complete I8G32 output Op (including the baseline quantizer launch above T = 8). The cold
+public-Op CUDA Graph ABBA held both GPU locks and the build lock. Each graph cycled 32 weight
+allocations; values below are the two per-arm medians averaged, in µs/call.
+
+| Public Op | T = 8, base → test | T = 9, base → test | T = 12, base → test | T = 16, base → test |
+|---|---:|---:|---:|---:|
+| `q_a\|kv` | 8.384 → 8.370 | 11.011 → 10.615 | 11.209 → 11.132 | 11.442 → 11.470 |
+| `q_b` | 20.404 → 20.402 | 21.715 → 26.277 | 22.462 → 26.485 | 22.588 → 26.976 |
+| `output_a` (I8G32) | 16.511 → 16.507 | 20.497 → 22.766 | 20.703 → 22.866 | 21.242 → 23.162 |
+| `output_b` | 20.467 → 20.477 | 23.380 → 25.190 | 23.580 → 25.507 | 23.654 → 26.943 |
+| Shared gate/up | 13.851 → 13.872 | 17.227 → 20.788 | 17.534 → 21.718 | 17.843 → 22.162 |
+| Shared down | 7.293 → 7.294 | 8.834 → 9.934 | 9.095 → 10.162 | 9.303 → 10.573 |
+
+The three FP64 suites and Compute Sanitizer memcheck, racecheck and synccheck passed. Every
+output bit matched across all four runs (FP32 and BF16 projections; both grouped I8G32 planes).
+The T = 8 control moved at most 0.16%. The five Q5_K Ops lost 7.7–24.2% across the changed
+widths. `q_a|kv` improved at T = 9 and T = 12 (3.60% and 0.69%) but did not improve at T = 16
+(the candidate was 0.24% slower, with both baseline medians below both candidate medians).
+Halving serial MMA issue per warp did not offset the cost of this staging and warp mapping.
+No route passed the all-width gate, so the candidate was removed and no Engine P5 ABBA was run.
 
 The review corrects four profile readings:
 - mHC is mostly off the critical path; its common-path mix is 0.29 ms.
