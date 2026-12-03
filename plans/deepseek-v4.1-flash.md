@@ -3860,9 +3860,21 @@ each to be confirmed by its kill test.
    Both paired comparisons improved and mean gain cleared drift in seven of eight cells.
    Prose B12 did not qualify: the legs disagreed, and the mean difference was within 0.39%
    drift. **Do not merge the unrestricted-width candidate.** The width-gated candidate
-   enables PDL only for decode and verification with at most eight packed columns. Its
-   P5 requalification is pending; B12 is an ordered control. Measurements before the
-   width gate used about 17 minutes of locked GPU time.
+   (`ca3d43247`) enables PDL only for decode and verification with at most eight packed
+   columns. B12 is an ordered control. The same helper-on P5 ABBA measured:
+
+   | Panel | B1 | B4 | B8 | B12 ordered control |
+   |---|---:|---:|---:|---:|
+   | Code | 113.49 → 116.07 (+2.27%) | 285.73 → 289.05 (+1.16%) | 408.05 → 411.76 (+0.91%) | 484.89 → 484.37 (−0.11%) |
+   | Prose | 50.51 → 50.87 (+0.72%) | 84.40 → 84.76 (+0.43%) | 113.69 → 114.03 (+0.30%) | 138.09 → 138.33 (+0.17%) |
+
+   All eight P5 runs passed correctness with identical non-speed reports within each panel.
+   Each candidate run verified 120 dense programmatic edges at T=1 and zero at T=12.
+   All six active cells improved beyond drift. Prose B12 was within drift (0.28%), but
+   code B12 was 0.11% slower versus 0.04% drift despite using ordered launches. The
+   cause was not established. **The width-gated candidate did not clear the no-regression
+   gate.** The width-gated ABBA used 13.5 minutes of locked GPU time, in addition to about
+   17 minutes before the width gate.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
    0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
@@ -3876,8 +3888,9 @@ The review corrects four profile readings:
 
 On the pair, first measure the settled per-layer prose maxima under S12o `PairBalance`, then
 decide whether anything new is needed. For the C1 dense gap, persistent and stream-K designs
-are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 qualifies at the
-narrow P5 cells only; D6 (NVFP4 dense, lossy) remains the user's decision.
+are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 improves the
+narrow P5 cells but has not cleared the B12 control; D6 (NVFP4 dense, lossy) remains the user's
+decision.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
