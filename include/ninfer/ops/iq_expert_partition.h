@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/expert_mailbox_protocol.h"
 #include "core/tensor.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_expert_record.h"
@@ -19,8 +20,8 @@ namespace ninfer::ops {
 // join the local output in mhc_write. Partitioning uses a per-layer local_experts bitset: I32 [6]
 // holding U32 bit patterns, bit e % 32 of word e / 32 set when expert e is local.
 
-// Columns of one decode or verification round: twelve requests of up to eight chain columns.
-inline constexpr std::int32_t kIqPartitionMaxTokens = 96;
+// The compact operands of a decode or verification round fit one mailbox packet.
+inline constexpr auto kIqPartitionMaxTokens = static_cast<std::int32_t>(kExpertMailboxMaxTokens);
 
 // Expert id of a compact route entry the helper does not own (iq_clamped_experts_helper's
 // inactive id).

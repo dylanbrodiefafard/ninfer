@@ -114,9 +114,11 @@ std::vector<std::int32_t> parse_tokens(const char* raw) {
 
 std::vector<std::int32_t> production_tokens(const ProfileSpec& spec) {
     std::set<std::int32_t> values;
-    for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(kMaximumConcurrency); ++batch)
+    for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(kQwenMaximumConcurrency);
+         ++batch)
         values.insert(batch);
-    for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(kMaximumConcurrency); ++batch) {
+    for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(kQwenMaximumConcurrency);
+         ++batch) {
         for (std::int32_t k = 1; k <= spec.max_proposal_k; ++k) { values.insert(batch * (k + 1)); }
     }
     return {values.begin(), values.end()};

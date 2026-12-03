@@ -57,16 +57,13 @@ std::uint32_t pages_for_tokens(std::uint64_t tokens) {
 }
 
 ProgramOptions program_options(const EngineOptions& options) {
-    const std::int64_t capacity = options.kv_capacity.mode == KvCapacityMode::Automatic
-                                      ? std::int64_t{options.max_concurrency} * options.max_context
-                                      : std::int64_t{options.kv_capacity.explicit_tokens};
     const bool adaptive = options.expert_residency.mode == ninfer::ExpertResidency::Adaptive;
     return ProgramOptions{
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
             options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
         .lanes              = static_cast<std::int32_t>(options.max_concurrency),
-        .kv_capacity_tokens = std::max<std::int64_t>(capacity, options.max_context),
+        .kv_capacity_tokens = static_cast<std::int64_t>(kv_capacity_tokens(options)),
         .max_context        = static_cast<std::int32_t>(options.max_context),
         .prefill_chunk      = static_cast<std::int32_t>(options.prefill_chunk),
         .head_columns       = 1,
@@ -463,28 +460,28 @@ public:
     // The batch-table row (batch size - 1) of the pending DSpark round.
     std::size_t spec_reference = 0;
     std::int32_t spec_width    = 0;
-    std::array<TokenId, std::size_t{kMaximumConcurrency} * (kDsparkBlock + 1)> spec_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> spec_extents{};
-    std::array<float, kMaximumConcurrency> spec_temperatures{};
-    std::array<std::uint8_t, kMaximumConcurrency> spec_masked{};
-    std::array<std::uint32_t, kMaximumConcurrency> spec_members{};
+    std::array<TokenId, std::size_t{kMaxLanes} * (kDsparkBlock + 1)> spec_tokens{};
+    std::array<std::int32_t, kMaxLanes> spec_extents{};
+    std::array<float, kMaxLanes> spec_temperatures{};
+    std::array<std::uint8_t, kMaxLanes> spec_masked{};
+    std::array<std::uint32_t, kMaxLanes> spec_members{};
     // Scratch of a constrained row's root eligibility check.
     std::array<std::uint32_t, kAllowedTokenWords> root_words{};
-    std::array<LaneRecord, kMaximumConcurrency> records{};
+    std::array<LaneRecord, kMaxLanes> records{};
     // The executor lanes of a sampling call's rows, read by its mask fill.
     std::array<std::uint32_t, 1> prefill_rows{};
-    std::array<std::uint8_t, kMaximumConcurrency> decode_masked{};
+    std::array<std::uint8_t, kMaxLanes> decode_masked{};
 
     // The pending decode round, rows in the executor's membership order.
     std::size_t pending_size = 0;
-    std::array<std::uint32_t, kMaximumConcurrency> pending_members{};
-    std::array<Lane, kMaximumConcurrency> decode_lanes{};
-    std::array<TokenId, kMaximumConcurrency> decode_inputs{};
-    std::array<SampledToken, kMaximumConcurrency> decode_next{};
-    std::array<TokenId, kMaximumConcurrency> round_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> round_counts{};
-    std::array<float, kMaximumConcurrency> round_logprobs{};
-    static constexpr std::size_t kTopSlots = std::size_t{kMaximumConcurrency} * kMaximumTopLogprobs;
+    std::array<std::uint32_t, kMaxLanes> pending_members{};
+    std::array<Lane, kMaxLanes> decode_lanes{};
+    std::array<TokenId, kMaxLanes> decode_inputs{};
+    std::array<SampledToken, kMaxLanes> decode_next{};
+    std::array<TokenId, kMaxLanes> round_tokens{};
+    std::array<std::int32_t, kMaxLanes> round_counts{};
+    std::array<float, kMaxLanes> round_logprobs{};
+    static constexpr std::size_t kTopSlots = std::size_t{kMaxLanes} * kMaximumTopLogprobs;
     std::array<TokenId, kTopSlots> round_top_ids{};
     std::array<float, kTopSlots> round_top_logprobs{};
 };
@@ -800,7 +797,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
     }
     self.pending_size = 0;
     if (std::exchange(self.pending_speculative, false)) {
-        std::array<std::int32_t, kMaximumConcurrency> published{};
+        std::array<std::int32_t, kMaxLanes> published{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             published.at(row) = static_cast<std::int32_t>(accepted_tokens[row]);
         }
@@ -833,7 +830,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
 }
 
 void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
-    if (lane >= kMaximumConcurrency) { return; }
+    if (lane >= kMaxLanes) { return; }
     Impl& self = *impl_;
     // The executor aborts only once an outcome is decided (cancellation, a failed request, or
     // fail_all after a device fault). Releasing the Program lane issues device work; if that
@@ -863,7 +860,7 @@ qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
 void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
 
 SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const noexcept {
-    if (lane >= kMaximumConcurrency) { return {}; }
+    if (lane >= kMaxLanes) { return {}; }
     try {
         return impl_->records.at(lane).stats;
     } catch (...) {
@@ -873,7 +870,7 @@ SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const
 }
 
 GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) const noexcept {
-    if (lane >= kMaximumConcurrency) { return {}; }
+    if (lane >= kMaxLanes) { return {}; }
     return impl_->records.at(lane).timings;
 }
 

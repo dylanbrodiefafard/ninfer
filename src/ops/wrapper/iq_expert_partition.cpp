@@ -45,7 +45,7 @@ void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
     constexpr const char* kOp   = "iq_expert_partition";
     const std::int32_t tokens   = detail::validate_i8g32_activation(x, kIqExpertHidden, kOp);
     const std::int32_t capacity = compact_codes.ne[1];
-    require(tokens <= kIqPartitionMaxTokens, kOp, "T must be in [1,96]");
+    require(tokens <= kIqPartitionMaxTokens, kOp, "T exceeds the decode mailbox capacity");
     require(is_tensor(expert_ids, DType::I32, kIqExpertRoutesPerToken, tokens), kOp,
             "expert_ids must be aligned contiguous I32 [6,T]");
     require(is_tensor(route_weights, DType::FP32, kIqExpertRoutesPerToken, tokens), kOp,

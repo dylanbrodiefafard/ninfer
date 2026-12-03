@@ -923,8 +923,8 @@ Limits (startup ceiling K_c = `--draft-tokens`, chain width W_c = K_c + 1):
   forced arm. The request ceiling starts at seven and is lowered only by acceptance
   step-downs until a probe; the batch row's arm caps the executed width each round.
 
-**Helper transport.** The decode mailbox capacity is `lanes × W_c` ≤ 96 tokens
-(`kExpertMailboxMaxTokens`). Request DMA transfers all columns of each packet of at least 48
+**Helper transport.** Flash-Next allocates decode mailbox capacity of `lanes × W_c` ≤ 96 tokens,
+independent of the shared transport's larger bound. Request DMA transfers all columns of each packet of at least 48
 columns (`kExpertMailboxDmaTokens`); smaller packets use mapped transfers. On the R9700, rounds
 above 48 columns take the helper Op's grouped route
 (`kMoeHelperPersistentMaxTokens` = 48 bounds the persistent route); the grouped route has no

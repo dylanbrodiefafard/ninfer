@@ -44,7 +44,8 @@ constexpr std::int32_t kInputRows = 3;
 constexpr std::int32_t kSpecMaxWidth = kDsparkBlock + 1;
 constexpr std::int32_t kSpecColumns  = kMaxLanes * kSpecMaxWidth;
 constexpr std::int32_t kCalibration  = ops::kPLessProposalCalibrationTemperatureCount;
-static_assert(kSpecColumns <= kFeatureColumns);
+static_assert(kSpecColumns <= kFeatureColumns && kMaxLanes <= ops::kDsparkMaxBatch);
+static_assert(kMaxKvCapacity % ops::kCompressedPageTokens == 0);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // The helper's round width covers a DSpark verify round.
 static_assert(kSpecMaxWidth <= runtime::expert_offload::kExpertRoundMaxWidth);
@@ -53,15 +54,15 @@ static_assert(kSpecMaxWidth <= runtime::expert_offload::kExpertRoundMaxWidth);
 // Word offsets of the speculative round's device block (spec_device_) and of its pinned staging
 // (spec_host_). Each group the host uploads or reads back in one copy is contiguous in both.
 namespace spec {
-// Device and host: the accept ingress [extents, lengths, anchors] x 12.
+// Device and host: the accept ingress [extents, lengths, anchors] per lane.
 constexpr std::int32_t kIngress = 0;
-// Device and host: the accept egress [licensed 72, counts 12, accepted 12, calibration 480].
+// Device and host: the accept egress (licensed columns, counts, accepted drafts, calibration).
 constexpr std::int32_t kLicensed   = kIngress + 3 * kMaxLanes;
 constexpr std::int32_t kCounts     = kLicensed + kSpecColumns;
 constexpr std::int32_t kAccepted   = kCounts + kMaxLanes;
 constexpr std::int32_t kCalibrated = kAccepted + kMaxLanes;
 constexpr std::int32_t kEgressEnd  = kCalibrated + kCalibration * kDsparkBlock * kMaxLanes;
-// Device and host: the rollback ingress [produced, published, enabled, lanes] x 12.
+// Device and host: the rollback ingress [produced, published, enabled, lanes] per lane.
 constexpr std::int32_t kRollback = kEgressEnd;
 // Device and host: the ring positions of a commit's verify columns (at most kFeatureColumns).
 constexpr std::int32_t kRingPositions = kRollback + 4 * kMaxLanes;
@@ -82,12 +83,13 @@ ProgramOptions validated(const ProgramOptions& options) {
         options.prefill_chunk > kMaxForwardTokens || options.head_columns < 1 ||
         options.head_columns > options.prefill_chunk || options.max_context < 1 ||
         options.max_context > kMaxContext || options.kv_capacity_tokens < options.max_context ||
-        options.max_verify_width < 1 || options.max_verify_width > ops::kSparseMqaWindow ||
+        options.kv_capacity_tokens > kMaxKvCapacity || options.max_verify_width < 1 ||
+        options.max_verify_width > ops::kSparseMqaWindow ||
         std::int64_t{options.lanes} * options.max_verify_width > options.prefill_chunk) {
         throw std::invalid_argument(
-            "DeepSeek program: lanes (1..12), prefill chunk (1..4096, at least lanes x verify "
+            "DeepSeek program: lanes (1..16), prefill chunk (1..4096, at least lanes x verify "
             "width), head columns (1..prefill chunk), verify width (1..128), max context "
-            "(1..1048576) and a KV capacity of at least one max context are required");
+            "(1..1048576) and a KV capacity between max context and 3000000 are required");
     }
     if (!options.expert_helper_pci.empty()) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

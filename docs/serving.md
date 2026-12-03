@@ -927,7 +927,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--max-concurrency N` | maximum admitted requests; valid range `1..12` | `1` |
+| `--max-concurrency N` | maximum admitted requests; `1..16` for DeepSeek-V4.1-Flash, `1..12` for Qwen | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
 | `--prefill-chunk N` | text-prefill chunk | `4096` |
@@ -1367,11 +1367,18 @@ handler processing; these logs alone cannot attribute such a gap to a client or 
 
 ## Execution behavior
 
-The server owns one resident Engine with a startup-fixed capacity of `1..12` active generation
-requests. At each decode boundary, every decode-ready request is compacted into one batch and
+The server owns one resident Engine with a startup-fixed capacity of `1..16` active generation
+requests for DeepSeek-V4.1-Flash or `1..12` for Qwen. At each decode boundary, every decode-ready
+request is compacted into one batch and
 processed by one model traversal and, when graphs are enabled, one exact-batch CUDA Graph replay. A
 request joins that batch only after its single-request prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.
+
+DeepSeek reserves prompt and output KV to completion from a shared pool of up to 3,000,000
+positions, with up to 1,048,576 tokens per request. `--kv-capacity auto` reserves concurrency times
+context and rejects products above the pool ceiling. With a smaller explicit pool, requests that
+cannot be funded together wait in the FIFO. Adaptive DSpark uses ordinary decode for active
+batches of 13–16; fixed K1–5 still uses block verification.
 
 qwen3.8-flash-next runs the same scheduler with its own Program: an ordinary decode round replays
 one graph; DFlash2 uses two graphs around the host n-gram gather, over all decode-ready lanes

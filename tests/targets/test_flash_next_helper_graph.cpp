@@ -1,3 +1,4 @@
+#include "ninfer/ops/moe_helper_contract.h"
 #include "ops/moe_expert_record_reference.h"
 #include "runtime/expert_offload/expert_helper.h"
 #include "runtime/expert_offload/expert_helper_device.h"
@@ -90,7 +91,7 @@ struct CudaBuffer {
 // exchange floor per layer.
 void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution, Primary& primary,
                        const HipStream& hip) {
-    constexpr std::size_t kCapacity = kExpertMailboxMaxTokens, kLayers = 48;
+    constexpr std::size_t kCapacity = ops::kMoeHelperMaxTokens, kLayers = 48;
     CudaBuffer x(kCapacity * kExpertActivationBytes), ids(kCapacity * 40), weights(kCapacity * 40),
         partial(kLayers * kCapacity * kExpertDecodeResultBytes);
     check(cudaMemset(x.data, 0x3c, kCapacity * kExpertActivationBytes));
@@ -166,7 +167,7 @@ std::uint16_t bf16_bits(float value) {
 // the BF16 rounding of each response. The transport nonce separately checks the exact bytes.
 void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
                             const Primary& primary, const HipStream& hip) {
-    constexpr std::size_t kLayers = 48, kRoutes = 10, kMaxT = kExpertMailboxMaxTokens;
+    constexpr std::size_t kLayers = 48, kRoutes = 10, kMaxT = ops::kMoeHelperMaxTokens;
     CudaBuffer x(kMaxT * kExpertActivationBytes), ids(kMaxT * kRoutes * sizeof(std::int32_t)),
         weights(kMaxT * kRoutes * sizeof(float)), counts(3 * sizeof(std::uint32_t)),
         reference(kLayers * kMaxT * kExpertDecodeResultBytes),

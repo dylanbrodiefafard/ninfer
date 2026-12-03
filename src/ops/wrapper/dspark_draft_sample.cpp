@@ -40,7 +40,7 @@ bool overlap(const Tensor& a, const Tensor& b) {
 
 std::size_t dspark_draft_sample_workspace_bytes(std::int32_t batch) {
     if (batch < 1 || batch > kDsparkMaxBatch) {
-        throw std::invalid_argument("dspark_draft_sample: batch must be in [1,12]");
+        throw std::invalid_argument("dspark_draft_sample: batch must be in [1,16]");
     }
     return detail::dspark_draft_sample_candidate_bytes(batch);
 }
@@ -55,7 +55,7 @@ void dspark_draft_sample(const Tensor& head_logits, const Tensor& residual, cons
     if (batch < 1 || batch > kDsparkMaxBatch || hops < 1 || hops > kDsparkBlock ||
         configs == nullptr) {
         throw std::invalid_argument(
-            "dspark_draft_sample: 1..12 rows, 1..5 hops and device configs are required");
+            "dspark_draft_sample: 1..16 rows, 1..5 hops and device configs are required");
     }
     if (!has_shape(head_logits, DType::FP32, {kDsparkVocab, kDsparkBlock, batch}) ||
         !has_shape(residual, DType::FP32, {kDsparkHidden, 4, kDsparkBlock * batch}) ||

@@ -169,7 +169,8 @@ std::string serve_usage_text(const char* argv0) {
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
            "       --vision enables media and loads the fixed Vision GPU allocations\n"
            "       omitted --spec enables adaptive DFlash K7 with its optimized head when the\n"
-           "       Qwen3.8 NVFP4 artifact contains DFlash2; otherwise speculation stays off\n"
+           "       Qwen3.8 NVFP4 artifact contains DFlash2, or adaptive DSpark when DeepSeek\n"
+           "       contains its dspark/ companion; otherwise speculation stays off\n"
            "       --spec none disables speculation; MTP execution is disabled\n"
            "       --kv-capacity defaults to auto and sizes KV from all free GPU memory except "
            "--kv-capacity-headroom "
@@ -210,6 +211,11 @@ std::string serve_usage_text(const char* argv0) {
            "       --speculation-log PATH appends numeric Flash-Next DFlash2 statistics as JSONL.\n"
            "       deepseek-v4.1-flash/gsq-rco-coder requires --ngram-table (its Engram tier file) "
            "and accepts --ngram-ram-capacity off|N (the tier's hot rows; default 4096 MiB).\n"
+           "       --max-concurrency supports 1..16 for DeepSeek and 1..12 for Qwen.\n"
+           "       DeepSeek supports up to 1048576 tokens per request and 3000000 shared KV\n"
+           "       tokens. Its auto pool reserves --max-concurrency x --max-context; use\n"
+           "       explicit --kv-capacity N when that product exceeds 3000000.\n"
+           "       Adaptive DSpark runs without drafting at batch sizes 13..16.\n"
            "       qwen3.8-flash-next requires --ngram-table (its 8-bit n-gram table file) and "
            "accepts --ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked "
            "subset of the table's rows, loaded at startup; default off), --qsa-select-budget (QSA "
@@ -520,7 +526,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
                              options.kv_disk_location);
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("--max-concurrency must be in [1,12]");
+        throw std::invalid_argument("--max-concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
     }
     if (options.max_pending_requests == 0) {
         throw std::invalid_argument("--max-pending-requests must be positive");

@@ -868,7 +868,7 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
     if (options.mixed_forward_rounds == 0) {
         throw std::invalid_argument("mixed_forward_rounds must be at least 1");
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
+    if (options.max_concurrency == 0 || options.max_concurrency > kQwenMaximumConcurrency) {
         throw std::invalid_argument("max_concurrency must be in [1,12]");
     }
     const std::uint32_t logical_pages = page_count(options.max_context);

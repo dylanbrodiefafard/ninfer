@@ -431,6 +431,9 @@ struct ExpertHelper::Impl {
             return cuda_storage.alloc_bytes(bytes).data;
         };
         const bool split = split_tokens != 0;
+        if (shape.moe && lanes > kExpertRoundMaxRows) {
+            throw std::invalid_argument("expert helper lane count outside the MoE round bounds");
+        }
         if (!shape.moe && (split || sides.helper_classes() != 0)) {
             throw std::invalid_argument("expert helper: pipelined rounds and mirror side tables "
                                         "serve the MoE family only");
@@ -462,7 +465,7 @@ struct ExpertHelper::Impl {
         // otherwise. (The Whole class of a pipelined shape is reached only by an explicit unsplit
         // schedule.)
         std::int32_t helper_classes = 0, reachable = 0;
-        for (std::int32_t rows = 1; rows <= lanes; ++rows) {
+        for (std::int32_t rows = 1; shape.moe && rows <= lanes; ++rows) {
             for (std::int32_t columns = 1; columns <= round_width; ++columns) {
                 const HelperRoundSplit split_class = helper_round_pipelined(pipeline, rows, columns)
                                                          ? HelperRoundSplit::Halves
@@ -829,10 +832,9 @@ bool ExpertHelper::settle_for_teardown() noexcept {
 }
 
 std::uint32_t ExpertHelper::round_capacity(std::int32_t lanes, std::int32_t round_width) {
-    if (lanes < 1 || lanes > kExpertRoundMaxRows || round_width < 1 ||
+    if (lanes < 1 || lanes > static_cast<std::int32_t>(kMaximumConcurrency) || round_width < 1 ||
         round_width > kExpertRoundMaxWidth) {
-        throw std::invalid_argument("expert helper lanes must be in [1,12] and round width in "
-                                    "[1,8]");
+        throw std::invalid_argument("expert helper lane count or width outside the round bounds");
     }
     return static_cast<std::uint32_t>(lanes * round_width);
 }
@@ -840,6 +842,10 @@ std::uint32_t ExpertHelper::round_capacity(std::int32_t lanes, std::int32_t roun
 std::uint32_t ExpertHelper::split_capacity(HelperPipeline pipeline, std::int32_t lanes,
                                            std::int32_t round_width) {
     static_cast<void>(round_capacity(lanes, round_width));
+    if (pipeline == HelperPipeline::Disabled) { return 0; }
+    if (lanes > kExpertRoundMaxRows) {
+        throw std::invalid_argument("expert helper lane count outside the MoE split-round bounds");
+    }
     std::uint32_t widest = 0;
     for (std::int32_t width = 1; width <= round_width; ++width) {
         for (std::int32_t rows = 1; rows <= lanes; ++rows) {
@@ -857,7 +863,7 @@ std::size_t ExpertHelper::cuda_device_bytes(const ExpertOffloadModel& model,
                                             std::uint32_t prefill_tokens) {
     if (max_tokens == 0 || max_tokens > kExpertMailboxMaxTokens ||
         split_tokens > kExpertMailboxMaxTokens) {
-        throw std::invalid_argument("expert helper CUDA capacities must be in [1,96] and [0,96]");
+        throw std::invalid_argument("expert helper CUDA capacity outside the mailbox bounds");
     }
     const PanelShape shape    = panel_shape(model);
     const bool split          = split_tokens != 0;
@@ -1150,7 +1156,7 @@ bool ExpertHelper::settle_mirror_drain(MirrorReadback mode) {
 std::uint64_t ExpertHelper::start_round(std::int32_t rows, std::int32_t width,
                                         HelperRoundSplit split) {
     impl_->require_records();
-    if (rows < 1 || width < 1 ||
+    if (rows < 1 || rows > impl_->lanes || width < 1 || width > impl_->round_width ||
         (split == HelperRoundSplit::Halves &&
          round_split(rows, width) != HelperRoundSplit::Halves)) {
         throw std::invalid_argument("expert helper round shape or split outside the policy");

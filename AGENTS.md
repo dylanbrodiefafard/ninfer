@@ -159,17 +159,19 @@ layer's helper routes through the decode mailbox; prefill sends every sub-chunk 
 ring. The primary retains everything else and all request state, and the helper returns its FP32
 partial rounded to BF16, which the primary adds in FP32 to its unrounded sum of the local routed
 and shared experts. Request state has
-model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (`auto` reserves
-`max_concurrency × max_context`); `--kv-dtype` is rejected. Prefill runs the full forward in
+model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
+3,000,000 shared tokens; `auto` reserves `max_concurrency × max_context` and rejects products
+above the ceiling); `--kv-dtype` is rejected. Prefill runs the full forward in
 sub-chunks of at most 4,096 tokens, interrupted only at 16,384-token super-chunk boundaries. It
-serves one to twelve requests under the same Engine scheduling without lane retention, reuse, RAM
-or SSD tiers, suspension, speculation or context checkpoints, and reserves output KV to
-completion. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
+serves one to sixteen requests under the same Engine scheduling without lane retention, reuse, RAM
+or SSD tiers, suspension or context checkpoints, and reserves output KV to completion. Its DSpark
+companion supports fixed K1–5 or adaptive speculation; unmeasured batches of 13–16 run adaptive
+K0. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. It rejects Vision, DFlash2, MTP and sparse
 or Sage attention.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
-instance, and a startup-fixed one to twelve active
-requests. The Engine forms one compact decode batch per round boundary with bounded FIFO
+instance, and a startup-fixed one to twelve active requests on Qwen or one to sixteen on DeepSeek.
+The Engine forms one compact decode batch per round boundary with bounded FIFO
 ingress. A short text prefill may interrupt a large prefill at a completed chunk boundary only on a genuinely
 available spare lane with its own feasible resources; the suspended owner retains its lane
 and state and must advance another chunk before another interruption. With RAM caching enabled, output KV is reserved in windows of at most 8192 tokens. Settled

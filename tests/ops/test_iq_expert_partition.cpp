@@ -303,7 +303,7 @@ int main() {
     try {
         std::mt19937_64 rng(20261129);
         int failures = 0;
-        for (const int tokens : {1, 5, 31, 32, 33, 64, 96}) {
+        for (const int tokens : {1, 5, 16, 31, 32, 33, 64, 96, ops::kIqPartitionMaxTokens}) {
             for (const int mode : {0, 1, 2}) {
                 failures += check_partition(tokens, tokens, mode, false, rng);
             }
@@ -316,7 +316,7 @@ int main() {
         for (const int tokens : {1, 37, 4096}) {
             failures += check_prefill_activation(tokens, rng);
         }
-        for (const int tokens : {1, 12, 72, 96, 4096}) {
+        for (const int tokens : {1, 16, 72, ops::kIqPartitionMaxTokens, 4096}) {
             failures += check_route_counts(tokens, 40, 3, rng);
             failures += check_route_counts(tokens, 40, kExperts, rng);
         }

@@ -3,6 +3,8 @@
 #include "product/startup_options.h"
 #include "targets/startup_options.h"
 
+#include <ninfer/targets/deepseek_v4_1_flash/package.h>
+
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -13,6 +15,42 @@
 #include <utility>
 #include <vector>
 
+namespace {
+
+void check_deepseek_capacity() {
+    using namespace ninfer;
+    using DeepSeek     = targets::deepseek_v4_1_flash::Package;
+    const auto rejects = [](const EngineOptions& options, std::string_view reason) {
+        try {
+            DeepSeek::validate_options(options);
+        } catch (const std::invalid_argument& error) {
+            if (std::string_view(error.what()).find(reason) != std::string_view::npos) { return; }
+            throw;
+        }
+        throw std::runtime_error("DeepSeek accepted options beyond " + std::string(reason));
+    };
+
+    EngineOptions options;
+    options.ngram_table_path         = "engram.ninfer";
+    options.max_concurrency          = 16;
+    options.max_context              = 187500;
+    options.kv_capacity              = KvCapacityPolicy::automatic();
+    options.speculative.backend      = SpeculativeBackend::DSpark;
+    options.speculative.draft_tokens = 5;
+    DeepSeek::validate_options(options); // Auto exactly at the ceiling, with fixed K5.
+    ++options.max_context;
+    rejects(options, "--kv-capacity auto");
+    options.max_context = 1048576;
+    options.kv_capacity = KvCapacityPolicy::explicit_capacity(3000000);
+    DeepSeek::validate_options(options);
+    options.kv_capacity = KvCapacityPolicy::explicit_capacity(3000001);
+    rejects(options, "--kv-capacity must be at most");
+    options.max_concurrency = 17;
+    rejects(options, "--max-concurrency");
+}
+
+} // namespace
+
 int main() {
     using namespace ninfer;
     using product::SpeculativeSelection;
@@ -20,6 +58,7 @@ int main() {
     using test::artifact_fixture::Json;
     using test::artifact_fixture::write_fixture;
     try {
+        check_deepseek_capacity();
         using targets::resolve_kv_idle_timeout;
         if (resolve_kv_idle_timeout({}, 1024, "qwen3.8-flash-next") != 30 ||
             resolve_kv_idle_timeout({}, 0, "qwen3.8-flash-next") != 0 ||

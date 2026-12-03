@@ -46,7 +46,7 @@ struct DsparkBuffers {
  * of position p) and the drafter's workspace. The model view (with its dspark weights), the
  * expert placement (its DSpark tables) and the target's head and embedding are borrowed and
  * must outlive the object. Construction throws std::invalid_argument without the companion or
- * for lanes outside [1, 12].
+ * for lanes outside [1, kDsparkMaxBatch].
  *
  * Ring contents need no initialization: a draft of a lane at anchor position P reads ring rows
  * [max(0, P - 128), P - 1], which ring maintenance wrote when those positions were committed, and

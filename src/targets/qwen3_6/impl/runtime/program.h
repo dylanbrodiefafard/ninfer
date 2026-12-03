@@ -529,9 +529,9 @@ public:
     const std::vector<std::uint32_t> captured_ks;
     const std::vector<DFlashRoundShape> dflash_shapes;
     // Adaptive DFlash arm ids runnable at each batch size (index B-1).
-    const std::array<std::vector<std::uint32_t>, kMaximumConcurrency> dflash_arms_by_batch;
-    std::array<qwen3_6::AdaptiveRoundTimeState, kMaximumConcurrency> adaptive_t_by_batch{};
-    std::array<qwen3_6::AdaptiveBatchKState, kMaximumConcurrency> adaptive_batch_k_by_c{};
+    const std::array<std::vector<std::uint32_t>, kQwenMaximumConcurrency> dflash_arms_by_batch;
+    std::array<qwen3_6::AdaptiveRoundTimeState, kQwenMaximumConcurrency> adaptive_t_by_batch{};
+    std::array<qwen3_6::AdaptiveBatchKState, kQwenMaximumConcurrency> adaptive_batch_k_by_c{};
     const SpeculativeBackend speculative_backend;
     const std::vector<std::uint32_t> context_marks;
     const DType kv_dtype;
@@ -562,7 +562,7 @@ public:
     std::optional<GdnReplayRecords> replay_records;
     std::optional<GdnHistory> gdn_history;
     // Host frontier mirrors the validated main-stream count publications, including the anchor.
-    std::array<std::uint32_t, kMaximumConcurrency> gdn_history_lengths{};
+    std::array<std::uint32_t, kQwenMaximumConcurrency> gdn_history_lengths{};
     std::optional<DFlashPersistentState> dflash;
     qwen3_6::RoundState io;
     Tensor prefill_hidden;
@@ -576,8 +576,8 @@ public:
     // Every pinned checkpoint image (per-lane rewrite images and the context-checkpoint pool),
     // prefaulted and registered at startup. Declared before every head that views it.
     std::optional<HostPinnedArena> checkpoint_image_slab_;
-    std::array<SequenceState, kMaximumConcurrency> sequences;
-    std::array<RequestControl, kMaximumConcurrency> requests;
+    std::array<SequenceState, kQwenMaximumConcurrency> sequences;
+    std::array<RequestControl, kQwenMaximumConcurrency> requests;
 
     DecodeGraphFamily ordinary_graphs;
     DecodeGraphFamily mtp_graphs;

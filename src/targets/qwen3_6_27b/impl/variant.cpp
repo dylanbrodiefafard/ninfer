@@ -80,12 +80,12 @@ bool split_verify_panels(qwen3_6::TextPhase phase, std::int32_t route_tokens,
 // trees have a separate single-tile budget; explicit W16 at C8 spans multiple M48 tiles.
 constexpr std::int32_t kMaximumAggregateVerifyWidth = 16;
 constexpr std::int32_t kMaximumAggregateVerifyTokens =
-    kMaximumAggregateVerifyWidth * static_cast<std::int32_t>(kMaximumConcurrency);
+    kMaximumAggregateVerifyWidth * static_cast<std::int32_t>(kQwenMaximumConcurrency);
 static_assert(kMaximumAggregateVerifyWidth >=
               static_cast<std::int32_t>(kMaximumDFlashDraftTokens) + 1);
 // The DFlash2 drafter and verify Ops compile only the round extents of ninfer/ops.
 static_assert(static_cast<std::int32_t>(kMaximumDFlashDraftTokens) == ops::kDflash2MaxDraftTokens);
-static_assert(static_cast<std::int32_t>(kMaximumConcurrency) <= ops::kDflash2MaxBatch);
+static_assert(static_cast<std::int32_t>(kQwenMaximumConcurrency) <= ops::kDflash2MaxBatch);
 static_assert(kMaximumAggregateVerifyWidth == ops::kDflash2TreeMaxWidth);
 
 bool aggregate_verify_extent(qwen3_6::TextPhase phase, std::int32_t route_tokens,

@@ -1,9 +1,9 @@
 #pragma once
 
 // Implements: include/ninfer/ops/dspark_draft_sample.h
-// Match: V = 129280, Markov rank 256, hidden 5120, block 5, 1 <= B <= 12, 16-byte aligned
-// tensors (the wrapper validates the host-visible preconditions; the caller keeps every anchor in
-// the vocabulary).
+// Match: V = 129280, Markov rank 256, hidden 5120, block 5, 1 <= B <= kDsparkMaxBatch, 16-byte
+// aligned tensors (the wrapper validates the host-visible preconditions; the caller keeps every
+// anchor in the vocabulary).
 
 #include "ninfer/ops/dspark_draft_sample.h"
 #include "ops/kernel/sampling_device.cuh"
@@ -79,24 +79,27 @@ __device__ __forceinline__ int dspark_hop_token(const int* __restrict__ anchors,
  * Score and chunk top-16 of one hop for every row.
  *
  * Grid: kDsparkChunks CTAs, CTA c covering Markov rows [512 c, min(512 c + 512, V)). Block: 256
- * threads (8 warps). Shared memory: emb FP32 [B][256] (each row's W1[:, y_i], 12 KiB at B = 12)
- * and z FP32 [B][512] (24 KiB). Phase 1: thread k stages rank k of every row's embedding;
+ * threads (8 warps). Shared memory: emb FP32 [MaxBatch][256] (each row's W1[:, y_i]) and z
+ * FP32 [MaxBatch][512], 36 KiB for up to twelve rows or 48 KiB for up to sixteen. Keeping the
+ * smaller tile for B <= 12 preserves its register and shared-memory footprint. Phase 1: thread k
+ * stages rank k of every row's embedding;
  * __syncthreads. Phase 2: warp w scores rows base + g (base = 8 w + 64 j, g = lane / 4) with
  * lane quarter q = lane % 4 reading the 16-byte groups 4 m + q (m < 8) of the W2 row, so the
  * eight rows of a warp read one contiguous 4 KiB span; the four quarter sums of each batch row
  * reduce by two xor shuffles, and quarter 0 adds U and stores z. The embedding reads of the four
  * quarters fall in disjoint banks. __syncthreads. Phase 3: warp w selects the top 16 keys of rows
  * b = w, w + 8 from z (16 keys per lane, 16 warp-max rounds) into cand[c][b][0..15], rank order.
- * The W2 row offset v * 32 (uint4) stays below 2^22; U's column offset (i + 5 b) V below 2^23.
+ * The W2 row offset v * 32 (uint4) stays below 2^22; U's column offset (i + 5 b) V below 2^24.
  */
+template <int MaxBatch>
 __global__ void __launch_bounds__(kDsparkScoreThreads)
     dspark_markov_topk_kernel(const float* __restrict__ head_logits,
                               const uint4* __restrict__ markov_head,
                               const __nv_bfloat16* __restrict__ markov_embed,
                               const int* __restrict__ anchors, const int* __restrict__ drafts,
                               int hops, int hop, int batch, std::uint64_t* __restrict__ cand) {
-    __shared__ float4 emb[kDsparkMaxBatch][kDsparkMarkovRank / 4];
-    __shared__ float z[kDsparkMaxBatch][kDsparkChunkRows];
+    __shared__ float4 emb[MaxBatch][kDsparkMarkovRank / 4];
+    __shared__ float z[MaxBatch][kDsparkChunkRows];
     const int tid   = static_cast<int>(threadIdx.x);
     const int chunk = static_cast<int>(blockIdx.x);
     const int row0  = chunk * kDsparkChunkRows;
@@ -117,9 +120,9 @@ __global__ void __launch_bounds__(kDsparkScoreThreads)
     for (int base = warp * kDsparkWarpRows; base < kDsparkChunkRows;
          base += kDsparkScoreWarps * kDsparkWarpRows) {
         const int local = base + g;
-        float acc[kDsparkMaxBatch];
+        float acc[MaxBatch];
 #pragma unroll
-        for (int b = 0; b < kDsparkMaxBatch; ++b) { acc[b] = 0.0f; }
+        for (int b = 0; b < MaxBatch; ++b) { acc[b] = 0.0f; }
         if (local < rows) {
             const uint4* row =
                 markov_head + static_cast<std::int64_t>(row0 + local) * kDsparkRowGroups;
@@ -133,7 +136,7 @@ __global__ void __launch_bounds__(kDsparkScoreThreads)
                 const float2 w45   = __bfloat1622float2(pairs[2]);
                 const float2 w67   = __bfloat1622float2(pairs[3]);
 #pragma unroll
-                for (int b = 0; b < kDsparkMaxBatch; ++b) {
+                for (int b = 0; b < MaxBatch; ++b) {
                     if (b < batch) {
                         const float4 e0 = emb[b][2 * group];
                         const float4 e1 = emb[b][2 * group + 1];
@@ -150,7 +153,7 @@ __global__ void __launch_bounds__(kDsparkScoreThreads)
             }
         }
 #pragma unroll
-        for (int b = 0; b < kDsparkMaxBatch; ++b) {
+        for (int b = 0; b < MaxBatch; ++b) {
             if (b < batch) {
                 acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 1);
                 acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 2);
@@ -159,7 +162,7 @@ __global__ void __launch_bounds__(kDsparkScoreThreads)
         if (q == 0 && local < rows) {
             const int v = row0 + local;
 #pragma unroll
-            for (int b = 0; b < kDsparkMaxBatch; ++b) {
+            for (int b = 0; b < MaxBatch; ++b) {
                 if (b < batch) {
                     z[b][local] =
                         acc[b] + head_logits[static_cast<std::int64_t>(hop + kDsparkBlock * b) *

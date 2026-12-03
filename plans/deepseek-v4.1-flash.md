@@ -74,9 +74,9 @@ number of token columns in one forward, and "W" the number of columns per lane (
    registered formats and the Lucebox draft by acceptance per GB (§3.2). Until DSpark works, the
    identity runs without speculation; there is no throwaway fallback drafter.
 8. **State.** Request state is small: 890 B/token of global KV plus 5.6 MB per lane. v1 keeps
-   retention in VRAM and defers every RAM and SSD KV tier. The identity's default context is
-   131,072 tokens, so `auto` capacity at C12 is 1,572,864 tokens (1.40 GB) and holds every
-   active completion reservation (§4.2).
+   retention in VRAM and defers every RAM and SSD KV tier. The sizing model uses 131,072 tokens
+   of context. At that context, `auto` capacity is 1,572,864 tokens
+   (1.40 GB) at C12 or 2,097,152 tokens (1.87 GB) at C16 (§4.2).
 9. **Expected speed** (model, §7; final two-helper layout with time-balanced helpers, DSpark at
    per-hop acceptance 0.70, +25 µs fixed cost per layer, against one provisional p-less Flash-Next
    curve): about 219 tok/s at C1 and 737 at C12, **0.81** of Flash-Next weighted by decode time
@@ -133,10 +133,10 @@ Insert after the Flash-Next paragraph (before "The workload is one NVIDIA primar
 > With two helpers, the primary adds the present hot then cold partial in that fixed order,
 > omitting an absent partial rather than adding zero. Request state has model-defined formats: FP8 sliding-window rings and compressor, Engram and
 > drafter histories in per-lane slots, and FP4 compressed-KV and index-key rows in its paged pool,
-> sized by `--kv-capacity` (`auto` reserves `max_concurrency × max_context`, with a default context
-> of 131,072); `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
+> sized by `--kv-capacity` (at most 3,000,000 tokens; `auto` reserves
+> `max_concurrency × max_context` and rejects products above the ceiling); `--kv-dtype` is rejected. Prefill runs the full forward of all 40 layers in
 > sub-chunks of at most 4,096 tokens and is interrupted only at 16,384-token super-chunk
-> boundaries. It serves one to twelve requests under the same Engine scheduling, retains idle
+> boundaries. It serves one to sixteen requests under the same Engine scheduling, retains idle
 > lanes in VRAM for exact-prefix reuse at the current frontier, and supports disposable turns; it
 > has no RAM or SSD continuation tier, idle-timeout eviction, live suspension or context
 > checkpoint, and reserves output KV to completion. Its optional DSpark companion, converted from
@@ -220,7 +220,7 @@ Change these rows:
 | `--expert-residency static\|adaptive` and its tuning options | static by default; adaptive in a HIP-enabled build, with or without a helper, over the shared offload runtime (§4.5). `--expert-residency-gate` is not supported |
 | `--ngram-table PATH` | required; the identity's Engram tier file, validated by its header |
 | `--ngram-ram-capacity BYTES` | default 4 GiB (D5); 0 disables |
-| `--kv-capacity`, `--max-context` (default 131,072, at most 1,048,576), `--max-concurrency 1..12`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context: 1,572,864 tokens (1.40 GB) at C12 |
+| `--kv-capacity` (at most 3,000,000), `--max-context` (at most 1,048,576), `--max-concurrency 1..16`, `--prefill-chunk` (at most 4,096) | `auto` = max_concurrency × max_context, at most 3,000,000 tokens |
 | `--spec none\|dspark`, `--draft-tokens 1..5`, `--adaptive-draft` | DSpark when the companion is present, otherwise off |
 | sampling options, p-less at temperature 1.5 by default | unchanged semantics |
 | `--json-object`, `--json-schema FILE`, `--grammar FILE`; declared tools | constrained decoding from S7d (§4.7); the HTTP `response_format`, `grammar` and `tools` fields likewise |
@@ -669,10 +669,11 @@ The index codes and scales are separate planes, so every row stays 16-byte-align
 
 **Capacity.** Output KV is reserved to completion (`prompt + effective_output − 1`,
 `concurrent-inference-architecture.md` §6.2), so the pool must hold every active lane's
-reservation plus retention. The identity's default `--max-context` is 131,072, so `auto`
-(`max_concurrency × max_context`) is 1,572,864 tokens, 1.40 GB, at C12: twelve agent requests of
-64K prompt plus 32K output (1.15M tokens) fit with about 420K tokens for retained lanes. Longer
-contexts are an explicit `--max-context` with a lower concurrency or an explicit `--kv-capacity`.
+reservation. The ceiling is 46,875 physical pages (3,000,000 tokens). At the planning context of
+131,072, `auto` (`max_concurrency × max_context`) is 1,572,864 tokens at C12 and 2,097,152 at C16.
+A larger context (up to 1,048,576 per lane) needs reduced concurrency or an explicit pool when
+`auto` exceeds the ceiling. With an explicit pool, the sum of page-rounded reservations limits
+admission independently of the configured lane count.
 
 **Per-lane fixed slots**, a lane-slot arena of max concurrency plus retained lanes, as Flash-Next's
 GDN/PLE slots are:
@@ -844,7 +845,7 @@ independent of context (about 60 MB for selection at any context, §5.1).
 
 | Flash-Next feature | v1 | Reason |
 |---|---|---|
-| C1–C12 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared |
+| C1–C16 Engine scheduling, FIFO ingress, compact batches, prefill interruption at super-chunk boundaries, spare-lane short prefill | yes | the Engine is shared; Qwen remains at C1–C12 |
 | Retained idle lanes, exact-prefix reuse at the current frontier | yes | 890 B/token: a 64K conversation is 58 MB |
 | Disposable turns (`cache_write: false`) | yes | fork is 5.6 MB plus page copies |
 | Reasoning-token budgets | yes | the close id 128822 |
@@ -2919,10 +2920,14 @@ budget without DSpark, S10's nominal no-tail map fits all experts; its per-layer
 17.54 → 20.88 ms/replay (684 → 766 aggregate tok/s) at short C12 → C16. This is a coding-prior
 projection, not measured three-card throughput.
 
-Keep C16 experimental. Qualify high physical page IDs, 1M-context state boundaries, completion
-reservations and constrained C16 decoding on the final two-R9700 topology, then repeat the
-served comparison before changing the product limits. If adopted, give DeepSeek a target-local
-C16/3M ceiling and the shared executor a C16 transport bound; keep Qwen geometry unchanged.
+**S14a adoption.** DeepSeek sets a target-local C16/3M ceiling. The shared executor carries 16
+request rows, and the mailbox carries 128 packed columns (16 × 8) without changing Qwen's lane,
+verify or split geometry. The publication word has eight bits each for width and compact count.
+DSpark sizes its staging and fixed-arm graphs for C16; adaptive C13–C16 runs K0 rather than
+extrapolating the measured C1–C12 table. The S12k numbers above are not product qualification.
+On the final two-R9700 topology, rerun P5 B16, the served C12/C16 code and prose comparison, and
+the 3M pool smoke. Also qualify high physical page IDs, 1M-context state boundaries, completion
+reservations, constrained C16 and a fixed DSpark arm.
 
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second

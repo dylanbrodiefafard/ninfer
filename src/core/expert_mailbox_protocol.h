@@ -10,8 +10,8 @@ inline constexpr std::uint32_t kExpertWireVersion = 5;
 // Expert layers one mailbox can serve: the publication word's layer field and the slot table of a
 // ring view. A mailbox allocates slots for its geometry's layers only.
 inline constexpr std::uint32_t kExpertMailboxMaxLayers = 48;
-// Packed columns of the widest round: twelve requests of eight chain columns.
-inline constexpr std::uint32_t kExpertMailboxMaxTokens = 96;
+// Packed columns of the widest round: sixteen requests of eight columns.
+inline constexpr std::uint32_t kExpertMailboxMaxTokens = 128;
 // Rounds of at least this many packed columns move all T request rows by DMA, whatever the compact
 // count (the measured faster route at 48); narrower rounds copy their populated prefix through
 // the mapped aliases.
@@ -83,7 +83,7 @@ inline constexpr std::uint64_t kExpertPrefillRoundNs = 300'000'000'000ULL;
 inline constexpr std::uint32_t kExpertPrefillMaxRequests = (1U << 20) - 1;
 // Round sequences (decode and prefill share one counter) stay below this bound, the width of the
 // decode publication word's sequence field; prefill tickets (round << 20) fit 64 bits with room.
-inline constexpr unsigned kExpertDecodeSequenceShift = 22;
+inline constexpr unsigned kExpertDecodeSequenceShift = 24;
 inline constexpr std::uint64_t kExpertSequenceLimit  = std::uint64_t{1}
                                                        << (64 - kExpertDecodeSequenceShift);
 
@@ -158,18 +158,19 @@ struct alignas(128) ExpertDecodeHeader {
     std::uint64_t copy_guard;
 };
 
-// Decode publication word: bits 63..22 the round sequence (< kExpertSequenceLimit), 21..16 the
-// layer, 15..14 the ExpertDecodeStatus, 13..7 the packet's columns (expert_packet_tokens) and 6..0
+// Decode publication word: bits 63..24 the round sequence (< kExpertSequenceLimit), 23..18 the
+// layer, 17..16 the ExpertDecodeStatus, 15..8 the packet's columns (expert_packet_tokens) and 7..0
 // the compact count N <= columns. Every field is masked to its width, so an out-of-range input
 // never changes another field. A Failed word carries zero columns and count.
-inline constexpr unsigned kExpertDecodeLayerShift       = 16;
-inline constexpr unsigned kExpertDecodeStatusShift      = 14;
-inline constexpr unsigned kExpertDecodeColumnsShift     = 7;
+inline constexpr unsigned kExpertDecodeLayerShift       = 18;
+inline constexpr unsigned kExpertDecodeStatusShift      = 16;
+inline constexpr unsigned kExpertDecodeColumnsShift     = 8;
 inline constexpr std::uint64_t kExpertDecodeLayerMask   = 0x3f;
 inline constexpr std::uint64_t kExpertDecodeStatusMask  = 0x3;
-inline constexpr std::uint64_t kExpertDecodeColumnsMask = 0x7f;
-inline constexpr std::uint64_t kExpertDecodeCompactMask = 0x7f;
+inline constexpr std::uint64_t kExpertDecodeColumnsMask = 0xff;
+inline constexpr std::uint64_t kExpertDecodeCompactMask = 0xff;
 static_assert(kExpertMailboxMaxTokens <= kExpertDecodeColumnsMask &&
+              kExpertMailboxMaxTokens <= kExpertDecodeCompactMask &&
               kExpertMailboxMaxLayers <= kExpertDecodeLayerMask + 1);
 
 [[nodiscard]] NINFER_WIRE_HOST_DEVICE constexpr std::uint64_t

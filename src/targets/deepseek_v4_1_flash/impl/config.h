@@ -11,6 +11,7 @@
 #include "ninfer/ops/iq_expert_record.h"
 #include "ninfer/ops/mhc.h"
 #include "ninfer/ops/sparse_mqa.h"
+#include "ninfer/types.h"
 
 #include <array>
 #include <cstdint>
@@ -177,7 +178,16 @@ static_assert(kDsparkFirstFeature + kDsparkStages == kLayers);
 
 // The model's context (YaRN factor 16 over 65,536 positions); the state Ops admit positions
 // below 2^24.
-inline constexpr std::int32_t kMaxContext = 1'048'576;
+inline constexpr std::int32_t kMaxContext    = 1'048'576;
+inline constexpr std::int32_t kMaxLanes      = 16;
+inline constexpr std::int64_t kMaxKvCapacity = 3'000'000;
+
+// Auto sizes the shared pool from startup concurrency and per-lane context, not free VRAM.
+[[nodiscard]] constexpr std::uint64_t kv_capacity_tokens(const EngineOptions& options) noexcept {
+    return options.kv_capacity.mode == KvCapacityMode::Automatic
+               ? std::uint64_t{options.max_concurrency} * options.max_context
+               : options.kv_capacity.explicit_tokens;
+}
 
 // The prefill sub-chunk bound: the widest forward the workspace and the expert Op admit.
 inline constexpr std::int32_t kMaxForwardTokens = ops::kIqExpertsMaxTokens;

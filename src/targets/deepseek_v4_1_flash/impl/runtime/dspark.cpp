@@ -30,7 +30,7 @@ constexpr ops::TailRope kRope      = ops::TailRope::Theta10000;
 
 std::int32_t checked_lanes(std::int32_t lanes) {
     if (lanes < 1 || lanes > ops::kDsparkMaxBatch) {
-        throw std::invalid_argument("DSpark: 1 to 12 lanes");
+        throw std::invalid_argument("DSpark: 1 to 16 lanes");
     }
     return lanes;
 }

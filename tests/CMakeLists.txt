@@ -534,6 +534,8 @@ target_include_directories(ninfer_cli_options_test PRIVATE ${PROJECT_SOURCE_DIR}
 ninfer_add_test(ninfer_product_startup_test
   SOURCES test_product_startup.cpp
   LIBRARIES ninfer_product_startup ninfer_engine)
+target_include_directories(ninfer_product_startup_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/deepseek_v4_1_flash/export)
 ninfer_add_test(ninfer_serve_system_prepend_real_test
   SOURCES test_serve_system_prepend_real.cpp
   LIBRARIES ninfer_serve ninfer_engine)

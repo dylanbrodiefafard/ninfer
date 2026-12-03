@@ -158,7 +158,7 @@ The RTX 5090 tree investigation is in
 | Option | Meaning | Default |
 |---|---|---:|
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
-| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
+| `--kv-capacity N\|auto` | explicit shared KV capacity, or automatic sizing for the selected target (see [Context and memory](#context-and-memory)) | `auto` |
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | Flash-Next RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with Flash-Next RAM enabled; otherwise `0` |
@@ -355,12 +355,20 @@ recommendation or a qualified performance result.
 
 ## Context and memory
 
-The registered model IDs have a native context limit of 262,144 tokens. The practical
-allocation on one RTX 5090 depends on the selected artifact, media workload, output budget, and
-KV-cache type.
+The Qwen models have a native context limit of 262,144 tokens. The practical allocation on one
+RTX 5090 depends on the artifact, media workload, output budget, and KV-cache type.
 NVFP4 KV is the default and recommended storage. BF16 and INT8 remain available for explicit
 numerical comparisons and diagnostics. The prepared prompt must fit
 `--max-context`; generation stops at the remaining context capacity when necessary.
+
+DeepSeek-V4.1-Flash caps `--max-context` at 1,048,576 tokens and `--kv-capacity` at 3,000,000
+shared tokens. It uses model-defined state formats, not `--kv-dtype`. Auto reserves
+`--max-concurrency × --max-context` tokens (one max context in the single-request CLI). In
+[`ninfer-serve`](serving.md#execution-behavior), DeepSeek allows `--max-concurrency 1..16`;
+Qwen remains at `1..12`. If DeepSeek's automatic product exceeds 3,000,000 tokens, choose an
+explicit pool from `--max-context` through 3,000,000, or lower concurrency or context. DeepSeek
+admits requests only when it can reserve their output through completion. Adaptive DSpark runs
+K0 at unmeasured batch sizes 13–16; an explicit fixed K1–5 is not limited by the adaptive table.
 `--kv-capacity N` controls the shared physical Main Text KV pool independently and is rounded up to
 the 64-token page size. `--kv-capacity auto` loads the selected weights, measures the remaining GPU
 memory, and directly chooses the largest legal page capacity for the complete enabled runtime

@@ -219,9 +219,9 @@ public:
     // [1, round_width]) the policy pipelines: the split ring's capacity, 0 when none qualifies.
     [[nodiscard]] static std::uint32_t split_capacity(HelperPipeline pipeline, std::int32_t lanes,
                                                       std::int32_t round_width);
-    // Packed columns of the widest round: lanes * round_width; throws std::invalid_argument for
-    // lanes outside [1, kExpertRoundMaxRows] or round_width outside [1,
-    // kExpertRoundMaxWidth].
+    // Packed columns of the widest round: lanes * round_width. Throws std::invalid_argument for
+    // lanes outside [1, kMaximumConcurrency] or width outside [1, kExpertRoundMaxWidth]. MoE's
+    // side table and split rounds are limited separately to kExpertRoundMaxRows.
     [[nodiscard]] static std::uint32_t round_capacity(std::int32_t lanes, std::int32_t round_width);
     // The R9700 device address of every record's bank slot, layer-major [expert_record_count], 0
     // for a record the startup placement does not give this helper: for the hot MoE helper, the H

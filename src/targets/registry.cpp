@@ -59,7 +59,8 @@ void validate_options(const EngineOptions& options) {
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,12]");
+        throw std::invalid_argument("Engine max_concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
@@ -408,6 +409,12 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     artifact::Reader reader = timed_startup_phase(
         "artifact-open", [&] { return artifact::Reader(options.artifact_path); });
     const auto& identity = reader.identity();
+    if ((identity.model_id == Qwen3_6_27B::model_id ||
+         identity.model_id == Qwen3_8FlashNext::model_id) &&
+        options.max_concurrency > kQwenMaximumConcurrency) {
+        throw std::invalid_argument("Qwen max_concurrency must be in [1," +
+                                    std::to_string(kQwenMaximumConcurrency) + "]");
+    }
     if (identity.model_id == Qwen3_6_27B::model_id) {
         return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(
             options, device, reader, load_start, Qwen3_6_27B::target_key);
