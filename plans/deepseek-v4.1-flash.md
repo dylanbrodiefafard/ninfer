@@ -3757,9 +3757,14 @@ whole-night window; until then work is CPU-only. Status: open unless marked.
 
 **User decisions.** C16 is approved. Risky peer-access and raw KFD probes may run while the user
 is available for sudo recovery. The CPU relay probe and the L2 prefetch survival tests are
-approved. Prefetch and other levers are built into the Program only when the cumulative
-projection is at least about 1% at C8/C12. NVFP4 dense weights: not recommended (user decision
-pending).
+approved. Sub-1% levers are accepted when measured, not projected: a paired ABBA must show a
+gain on every tested cell (code and prose, C1–C16) with no cell slower beyond noise; gains below
+the noise floor do not count as either. Levers that win only at some widths are dispatched only
+there. NVFP4 dense weights: not recommended (user decision pending).
+
+**Sub-1% candidates revived under this rule.** L2 prefetch (projected 0.8–0.9% one-helper upper
+bound; measure in S14c), the C1-only singleton down epilogue, and router top-six + partition
+fusion. S13d stays conditional on its prose result.
 
 **CPU now (branches off `04813dcc6`).**
 
@@ -3797,7 +3802,7 @@ pending).
 6. DSpark re-priced on the pair.
 7. K13 packed concurrent prefill (`deepseek-s11c`; modeled 1.3× for two helpers).
 8. C1-only singleton down epilogue (S13b; −0.3 to −1.8% helper chain latency at B1 in the
-   standalone test).
+   standalone test); dispatch it only at batch width 1.
 9. Served C16 qualification on the final topology, then product limits.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
