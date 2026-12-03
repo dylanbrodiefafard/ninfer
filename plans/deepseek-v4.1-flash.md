@@ -3750,6 +3750,58 @@ round relative to E. F2 replaces F. All six affected Op suites passed; memcheck,
 synccheck were clean on the five sanitizer cases. The split used 25.3 minutes of GPU time
 excluding queue waits.
 
+### 8.4 Work queue (2026-12-02)
+
+Integration head `04813dcc6`. Production Flash-Next holds both GPUs until the user grants a
+whole-night window; until then work is CPU-only. Status: open unless marked.
+
+**User decisions.** C16 is approved. Risky peer-access and raw KFD probes may run while the user
+is available for sudo recovery. The CPU relay probe and the L2 prefetch survival tests are
+approved. Prefetch and other levers are built into the Program only when the cumulative
+projection is at least about 1% at C8/C12. NVFP4 dense weights: not recommended (user decision
+pending).
+
+**CPU now (branches off `04813dcc6`).**
+
+| Stage | Work | Next |
+|---|---|---|
+| S14a | DeepSeek-local C16 and 3M shared-KV ceilings, executor/mailbox bound for 16 columns, DSpark tables, CLI/serve/docs; Qwen limits unchanged | Review point, then P5 B16 parity, served C16 vs C12, 3M smoke |
+| S14b | CPU relay into R9700 VRAM: a host thread copies the request into VRAM through a CPU mapping and the R9700 polls locally; costs one spinning core per helper while requests run | One locked probe (≤ 30 min): mapping, pickup, W1–W16 delivery vs host-pinned import. Rough upper bound 1–3% |
+| S14c | L2 prefetch survival: full attention set (adds `output_a`/`output_b`), shared expert and router, next index-path weights, programmatic dependent launch for small projections, then the cumulative set at T = 1–16 with real attention, Engram and no-wait cases | ≤ 2 h locked steps; projections for one and two helpers |
+
+**First whole-night single-card window, in order.**
+
+1. Fresh whole-decode Nsight profile of the integration head at C1/C8/C12/C16 (about 20 min),
+   then a Fable round-3 targeting review from it. It ranks the unmeasured fusion candidates:
+   router top-six + partition, join folded into the FFN write, the index-layer projection →
+   slice → merge chain, paired compressor projections at layers 2/8/14 and one grid for the
+   end-of-round compressor commits.
+2. S14b relay probe.
+3. S14c prefetch tests.
+4. S14a C16 GPU checks.
+5. S13d pre-armed mailbox (`ad8077e8a`, unmerged; code +0.7–1.3%, prose −0.3 to −3.9% in P5):
+   repeat with held placement and correlate the prose loss with tail reads per round. Merge
+   only if the pair shows gains on both panels.
+6. Peer-access and raw KFD probes, user present.
+7. 5090 NVML utilization: if it still reads 100% with SM 0% while idle, the user runs
+   `nvidia-smi -r` with production stopped.
+
+**Second R9700 (two-helper topology).**
+
+1. Qualify the link and both mailboxes.
+2. Static pair (S12j `b859530f0`).
+3. Pair-fused mailbox control (S13e `5753f64f4`).
+4. Pair adaptive residency (S12o `67115f77e`) and KV-backed 5090 flex mirrors (S12n
+   `7bd27966d`, off by default; lost 0.4–4.5% with one helper).
+5. S13d decision on the pair; L2 prefetch re-priced with measured pair acquire windows.
+6. DSpark re-priced on the pair.
+7. K13 packed concurrent prefill (`deepseek-s11c`; modeled 1.3× for two helpers).
+8. C1-only singleton down epilogue (S13b; −0.3 to −1.8% helper chain latency at B1 in the
+   standalone test).
+9. Served C16 qualification on the final topology, then product limits.
+
+**Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
+
 ## 9. Risks, open questions and user decisions
 
 ### 9.1 Risks
