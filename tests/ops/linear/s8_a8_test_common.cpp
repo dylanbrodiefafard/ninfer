@@ -189,9 +189,10 @@ struct DeviceActivation {
 };
 
 void run_op(const ProblemCase& p, const ops::I8G32Activation& x, const Weight& w, Tensor& out,
-            cudaStream_t stream) {
+            cudaStream_t stream,
+            ops::I8G32WeightPrologue prologue = ops::I8G32WeightPrologue::Ordered) {
     if (p.groups == 1) {
-        ops::linear(x, w, out, stream);
+        ops::linear(x, w, out, stream, prologue);
     } else {
         ops::grouped_linear(x, w, p.groups, out, stream);
     }
@@ -317,12 +318,13 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     int failures   = 0;
-    const auto run = [&](std::int32_t first, std::int32_t t, DType dtype) {
+    const auto run = [&](std::int32_t first, std::int32_t t, DType dtype,
+                         ops::I8G32WeightPrologue prologue = ops::I8G32WeightPrologue::Ordered) {
         const std::size_t count = static_cast<std::size_t>(p.n) * t;
         GuardedDeviceBuffer out(count * dtype_size(dtype));
         out.fill(0x7f);
         Tensor result(out.data(), dtype, {p.n, t});
-        run_op(p, x.columns(input_rows, max_t, first, t), weight, result, stream);
+        run_op(p, x.columns(input_rows, max_t, first, t), weight, result, stream, prologue);
         cuda_check(cudaStreamSynchronize(stream), "op");
         failures += check_case(p, oracle_rows, rows, x_host, first, t, dtype,
                                read_output(out, dtype, count));
@@ -331,6 +333,13 @@ int run_problem(const ProblemCase& p, std::span<const std::int32_t> fp32_tokens,
     for (const std::int32_t t : fp32_tokens) { run(0, t, DType::FP32); }
     for (const std::int32_t t : bf16_tokens) { run(0, t, DType::BF16); }
     for (const std::int32_t t : {1, 73}) { run(kSliceFirst, t, DType::FP32); }
+    // The two token tiles run the same independent FP64 oracle with the dependency wait.
+    if (p.groups == 1) {
+        for (const std::int32_t t : {1, 16}) {
+            run(kSliceFirst, t, DType::FP32, ops::I8G32WeightPrologue::ImmutableWeights);
+            run(kSliceFirst, t, DType::BF16, ops::I8G32WeightPrologue::ImmutableWeights);
+        }
+    }
     if (graph_replay) {
         failures += run_graph_replay(p, x.columns(input_rows, max_t, 0, 1), weight, stream);
     }
@@ -484,7 +493,8 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     int failures   = 0;
-    const auto run = [&](std::int32_t t, DType dtype) {
+    const auto run = [&](std::int32_t t, DType dtype,
+                         ops::I8G32WeightPrologue prologue = ops::I8G32WeightPrologue::Ordered) {
         const ops::I8G32Activation columns = x.columns(first.k, max_t, 0, t);
         const auto bytes_of                = [&](const Part& part) {
             return static_cast<std::size_t>(part.p.n) * t * dtype_size(dtype);
@@ -502,7 +512,7 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
         Tensor single_first(single[0].data(), dtype, {parts[0].p.n, t});
         Tensor single_second(single[1].data(), dtype, {parts[1].p.n, t});
         ops::linear_pair(columns, parts[0].weight, parts[1].weight, paired_first, paired_second,
-                         stream);
+                         stream, prologue);
         ops::linear(columns, parts[0].weight, single_first, stream);
         ops::linear(columns, parts[1].weight, single_second, stream);
         cuda_check(cudaStreamSynchronize(stream), "pair");
@@ -524,6 +534,10 @@ int run_pair(const ProblemCase& first, const ProblemCase& second,
     bool bf16_wide = false;
     for (const std::int32_t t : tokens) {
         run(t, DType::FP32);
+        // The q_a|kv pair has unequal row counts and uses the early-weight decode path.
+        if (first.n != second.n && (t == 1 || t == 16)) {
+            run(t, DType::FP32, ops::I8G32WeightPrologue::ImmutableWeights);
+        }
         if (t == 1 || (t > 16 && !bf16_wide)) {
             run(t, DType::BF16);
             bf16_wide = bf16_wide || t > 16;

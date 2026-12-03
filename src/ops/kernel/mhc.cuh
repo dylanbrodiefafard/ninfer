@@ -3,6 +3,7 @@
 // ninfer::ops - manifold-constrained hyper-connection kernels (include/ninfer/ops/mhc.h) and the
 // Engram gated injection that shares their residual mapping (include/ninfer/ops/engram.h).
 
+#include "core/pdl.cuh"
 #include "ninfer/ops/engram.h"
 #include "ninfer/ops/mhc.h"
 
@@ -337,6 +338,8 @@ __global__ void __launch_bounds__(kMhcMixThreads) mhc_mix_kernel(MhcMixArgs a) {
     const int d0              = kMhcMixSlice * rank + 8 * thread;
     const std::int64_t base   = column * kMhcFlat;
 
+    // A dependent of the I8G32 result can begin independent work during the mix and norm.
+    if (thread == 0 && a.y_codes != nullptr) { pdl::trigger_dependents(); }
     float x[kMhcCopies][8];
 #pragma unroll
     for (int j = 0; j < kMhcCopies; ++j) { load8(a.x_in + base + kMhcWidth * j + d0, x[j]); }

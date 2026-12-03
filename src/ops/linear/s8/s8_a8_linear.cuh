@@ -47,6 +47,7 @@
 // every weight row 16-byte aligned, and the products of the shape bounded below 2^31 except where
 // 64-bit offsets are used (weight rows, token strides).
 
+#include "core/pdl.cuh"
 #include "ops/common/ggml_q5k.cuh"
 #include "ops/common/i8g32_quantize.cuh"
 #include "ops/common/mma.cuh"
@@ -161,8 +162,10 @@ __device__ __forceinline__ void s8_a8_store(void* out, std::int64_t index, float
 }
 
 // One warp computes a 16-row MMA tile across [kb0, kb1) super-blocks. Each weight byte
-// is used by one warp across all live tokens, so weight loads stream (evict-first).
-template <class Weights, int NTiles>
+// is used by one warp across all live tokens, so weight loads stream (evict-first). The
+// programmatic variant issues the first super-block's weight loads before waiting. No thread
+// reads activation codes or group parameters, or writes output, before the wait.
+template <class Weights, bool Programmatic, int NTiles>
 __device__ __forceinline__ void s8_a8_decode_dot(const S8A8LinearArgs& a, int row0, int kb0,
                                                  int kb1, float (&acc)[NTiles][2][2]) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -175,6 +178,7 @@ __device__ __forceinline__ void s8_a8_decode_dot(const S8A8LinearArgs& a, int ro
         cur[0] = Weights::template load<true>(a, row0 + g, kb0, t);
         cur[1] = Weights::template load<true>(a, row0 + g + 8, kb0, t);
     }
+    if constexpr (Programmatic) { pdl::wait_for_dependencies(); }
     for (int kb = kb0; kb < kb1; ++kb) {
         typename Weights::Lane next[2] = {cur[0], cur[1]};
         if (kb + 1 < kb1) {
@@ -229,7 +233,7 @@ __device__ __forceinline__ void s8_a8_decode_dot(const S8A8LinearArgs& a, int ro
 // Each CTA owns 16 output rows, split along K across its warps. A lone warp stores its
 // accumulators directly; multiple warps exchange partials in shared memory, then sum them
 // in ascending split order after the CTA barrier.
-template <class Weights, int NTiles, int MaxKSplit, class Out>
+template <class Weights, int NTiles, int MaxKSplit, class Out, bool Programmatic = false>
 __global__ void __launch_bounds__(32 * MaxKSplit)
     s8_a8_linear_kernel(const S8A8LinearArgs first, const S8A8LinearArgs second,
                         const std::int32_t first_tiles) {
@@ -246,8 +250,8 @@ __global__ void __launch_bounds__(32 * MaxKSplit)
     const int kb_total      = a.k / kS8A8SuperK;
     const int row0          = (second_part ? tile - first_tiles : tile) * 16;
     float acc[NTiles][2][2] = {};
-    s8_a8_decode_dot<Weights>(a, row0, kw * kb_total / a.k_split, (kw + 1) * kb_total / a.k_split,
-                              acc);
+    s8_a8_decode_dot<Weights, Programmatic>(a, row0, kw * kb_total / a.k_split,
+                                            (kw + 1) * kb_total / a.k_split, acc);
 
     if (a.k_split == 1) {
 #pragma unroll
@@ -316,8 +320,8 @@ __global__ void __launch_bounds__(32 * kS8A8GroupedQuantizedWarps)
     args.k             = kQ5kGroupedOutput.k;
     args.group_rows    = kQ5kGroupedOutput.n / kQ5kGroupedOutput.groups;
     float acc[1][2][2] = {};
-    s8_a8_decode_dot<S8A8Q5kWeights>(args, row0, split * kSliceBlocks, (split + 1) * kSliceBlocks,
-                                     acc);
+    s8_a8_decode_dot<S8A8Q5kWeights, false>(args, row0, split * kSliceBlocks,
+                                            (split + 1) * kSliceBlocks, acc);
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row = row_tile * 16 + (lane >> 2) + 8 * r;

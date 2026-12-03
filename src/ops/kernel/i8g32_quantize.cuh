@@ -14,6 +14,7 @@
 // in the quad shuffles; lanes past the last group load zeros and store nothing. No shared memory.
 // Requires K a multiple of 32, contiguous 16-byte-aligned inputs and 8-byte-aligned outputs.
 
+#include "core/pdl.cuh"
 #include "ops/common/i8g32_quantize.cuh"
 #include "ops/kernel/iq_expert_common.h"
 
@@ -68,10 +69,16 @@ struct I8G32ClampedSwigluSource {
     }
 };
 
-template <class Source>
+enum class I8G32ProducerLaunch : std::uint8_t { Ordered, TriggerDependents };
+
+template <I8G32ProducerLaunch Launch, class Source>
 __global__ void i8g32_produce_kernel(Source source, uint2* __restrict__ codes,
                                      float2* __restrict__ group_params, std::int64_t groups,
                                      std::int32_t groups_per_column, std::int64_t capacity) {
+    // Dependent kernels may run an independent prologue before either activation plane is ready.
+    if constexpr (Launch == I8G32ProducerLaunch::TriggerDependents) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
     const std::int64_t lanes        = groups * 4;
     const std::int64_t padded_lanes = (lanes + 31) / 32 * 32;
     const std::int64_t stride       = static_cast<std::int64_t>(gridDim.x) * blockDim.x;

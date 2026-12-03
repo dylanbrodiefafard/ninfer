@@ -229,10 +229,11 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
     dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
 }
 
-void linear(const I8G32Activation& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+void linear(const I8G32Activation& x, const Weight& w, Tensor& out, cudaStream_t stream,
+            I8G32WeightPrologue prologue) {
     const detail::S8A8Problem problem{w.qtype, w.n, w.k, 1};
     detail::validate_s8_a8_call(problem, w, x, out, "linear");
-    detail::s8_a8_linear_launch(problem, w, x, out, stream);
+    detail::s8_a8_linear_launch(problem, w, x, out, stream, prologue);
 }
 
 void linear_packed_sequences(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,

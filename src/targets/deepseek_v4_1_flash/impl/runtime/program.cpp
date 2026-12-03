@@ -400,6 +400,15 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     }
 }
 
+cudaGraph_t Program::plain_decode_graph(std::int32_t columns) const {
+    if (columns < 1 || columns > options_.lanes) {
+        throw std::invalid_argument("DeepSeek decode graph: invalid column count");
+    }
+    const auto& definition = decode_graphs_[static_cast<std::size_t>(columns - 1)].definition;
+    if (!definition.ready()) { throw std::logic_error("DeepSeek decode graph: not captured"); }
+    return definition.inspection_handle();
+}
+
 std::int32_t Program::kv_capacity_pages() const noexcept { return options_.kv_capacity_pages; }
 
 std::int32_t Program::kv_free_pages() const noexcept { return state_->free_pages(); }

@@ -40,7 +40,7 @@ void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t grou
     if (groups <= 1) { throw std::invalid_argument("grouped_linear: groups must exceed one"); }
     const detail::S8A8Problem problem{w.qtype, w.n, w.k, groups};
     detail::validate_s8_a8_call(problem, w, x, out, "grouped_linear");
-    detail::s8_a8_linear_launch(problem, w, x, out, stream);
+    detail::s8_a8_linear_launch(problem, w, x, out, stream, I8G32WeightPrologue::Ordered);
 }
 
 std::size_t grouped_linear_i8g32_workspace_bytes(std::int32_t columns) {
@@ -84,7 +84,7 @@ void grouped_linear(const I8G32Activation& x, const Weight& w, std::int32_t grou
         return;
     }
     Tensor latent(workspace.data, DType::FP32, {problem.n, columns});
-    detail::s8_a8_linear_launch(problem, w, x, latent, stream);
+    detail::s8_a8_linear_launch(problem, w, x, latent, stream, I8G32WeightPrologue::Ordered);
     i8g32_quantize(latent, out, stream);
 }
 

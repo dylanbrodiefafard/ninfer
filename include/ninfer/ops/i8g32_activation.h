@@ -46,6 +46,11 @@ struct I8G32Activation {
     Tensor group_params;
 };
 
+// Allows a decode projection to read its weight planes before the activation producer
+// completes. ImmutableWeights requires all weight bytes to be ready independently of the
+// immediately preceding kernel and to remain immutable through stream/graph completion.
+enum class I8G32WeightPrologue : std::uint8_t { Ordered, ImmutableWeights };
+
 namespace detail {
 
 inline constexpr std::int32_t kI8G32GroupRows = 32;

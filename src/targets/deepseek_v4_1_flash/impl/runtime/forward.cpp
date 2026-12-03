@@ -317,7 +317,10 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
     if (window == WindowWrite::Append) {
         CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
     }
-    const bool captured = capture_status == cudaStreamCaptureStatusActive;
+    const bool captured        = capture_status == cudaStreamCaptureStatusActive;
+    const auto weight_prologue = window == WindowWrite::Append
+                                     ? ops::I8G32WeightPrologue::ImmutableWeights
+                                     : ops::I8G32WeightPrologue::Ordered;
     CaptureFork coefficient_fork(stream, captured ? coefficients_stream_.get() : nullptr,
                                  coefficients_events_.input.get(),
                                  coefficients_events_.ready.get());
@@ -384,7 +387,9 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 
         // The drafter's features: the mean of the four copies entering layers 37..39, for the
         // columns from feature_first(T).
-        if (capture_ == FeatureCapture::Dspark && layer >= kDsparkFirstFeature) {
+        const bool captures_features =
+            capture_ == FeatureCapture::Dspark && layer >= kDsparkFirstFeature;
+        if (captures_features) {
             const std::int32_t first = feature_first(t);
             const Tensor input       = x.slice(2, first, t - first);
             Tensor out = b.features.slice(0, (layer - kDsparkFirstFeature) * kHidden, kHidden)
@@ -407,10 +412,13 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         }
         coefficients(w.hc_attention, a_pre, a_post, a_comb);
 
-        // Attention uses the input prepared by the previous layer (or by Engram), not a_pre.
+        // Only the forked schedule leaves the mHC producer immediately before the pair.
+        // Draft feature capture inserts a main-stream node between them.
+        const auto pair_prologue =
+            captured && !captures_features ? weight_prologue : ops::I8G32WeightPrologue::Ordered;
         Tensor q_a = columns(b.q_a, 1, t);
         Tensor kv  = columns(b.kv, 1, t);
-        ops::linear_pair(attention_input_i8, w.q_a, w.kv, q_a, kv, stream);
+        ops::linear_pair(attention_input_i8, w.q_a, w.kv, q_a, kv, stream, pair_prologue);
         ops::I8G32Activation query_rank_i8 = columns(b.query_rank_i8, t);
         Tensor query_rank                  = columns(b.query_rank, 1, t);
         ops::SwaRing& ring                 = state_.ring(layer);
@@ -428,7 +436,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         cudaStream_t index_stream = captured && index_layer ? index_fork.begin() : stream;
         Tensor query              = columns(b.query, 2, t);
         Tensor query_flat         = query.view({kQueryDim, t});
-        ops::linear(query_rank_i8, w.q_b, query_flat, stream);
+        ops::linear(query_rank_i8, w.q_b, query_flat, stream, weight_prologue);
         if (window == WindowWrite::Stage) {
             ops::swa_kv_stage(kv, w.kv_norm, positions, rope, staging, stream);
         }
@@ -509,7 +517,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         Tensor up   = columns(b.shared_up, 1, t);
         ops::linear_pair(ffn_input_i8, w.shared_gate, w.shared_up, gate, up, stream);
         ops::clamped_swiglu_i8g32(gate, up, hidden, stream);
-        ops::linear(hidden, w.shared_down, shared, stream);
+        ops::linear(hidden, w.shared_down, shared, stream, weight_prologue);
         DeviceArena expert_workspace(b.expert_workspace);
         ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer),
                                 local.data != nullptr ? &local : nullptr, routed, expert_workspace,

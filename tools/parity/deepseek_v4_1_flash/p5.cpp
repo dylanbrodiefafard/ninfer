@@ -33,8 +33,8 @@
 // envelope (moved records change side).
 
 #include "artifact/reader.h"
-#include "core/expert_helper_pci.h"
 #include "core/device.h"
+#include "core/expert_helper_pci.h"
 #include "runtime/expert_offload/expert_movement.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
@@ -43,6 +43,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -573,6 +574,69 @@ int exchange_test(ds::Program& program, const std::vector<Stream>& streams,
 }
 #endif
 
+// Inspect the production graph, including the coefficient and index forks. Only edges into
+// dense kernels are counted; other programmatic consumers (IQ, attention, index) do not
+// establish that a weight prologue survived capture.
+void check_weight_prologue_edges(const ds::Program& program, std::int32_t columns) {
+    constexpr std::string_view kLinear  = "s8_a8_linear_kernel";
+    constexpr std::string_view kGrouped = "s8_a8_grouped_quantized_kernel";
+
+    struct Producer {
+        std::string_view name;
+        std::int32_t observed = 0;
+    };
+
+    std::array producers{
+        Producer{"mhc_mix_kernel"},
+        Producer{"swa_kv_append_normalized_query_kernel"},
+        Producer{"i8g32_produce_kernel"},
+    };
+    const auto kernel_name = [](cudaGraphNode_t node) -> std::string_view {
+        cudaKernelNodeParams params{};
+        CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params));
+        const char* name = nullptr;
+        CUDA_CHECK(cudaFuncGetName(&name, params.func));
+        return name;
+    };
+    auto* const graph = program.plain_decode_graph(columns);
+    std::size_t count = 0;
+    CUDA_CHECK(cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &count));
+    std::vector<cudaGraphNode_t> from(count), to(count);
+    std::vector<cudaGraphEdgeData> data(count);
+    CUDA_CHECK(cudaGraphGetEdges(graph, from.data(), to.data(), data.data(), &count));
+    for (std::size_t i = 0; i < count; ++i) {
+        if (data[i].type != cudaGraphDependencyTypeProgrammatic) { continue; }
+        const auto consumer = kernel_name(to[i]);
+        if (consumer.find(kLinear) == std::string_view::npos &&
+            consumer.find(kGrouped) == std::string_view::npos) {
+            continue;
+        }
+        const auto producer = kernel_name(from[i]);
+        const auto expected = std::ranges::find_if(producers, [&](const Producer& item) {
+            return producer.find(item.name) != std::string_view::npos;
+        });
+        if (data[i].from_port != cudaGraphKernelNodePortProgrammatic || data[i].to_port != 0 ||
+            consumer.find(kLinear) == std::string_view::npos || expected == producers.end()) {
+            throw std::runtime_error(
+                "P5: unexpected dense producer edge at T=" + std::to_string(columns) + ": " +
+                std::string(producer) + " -> " + std::string(consumer));
+        }
+        ++expected->observed;
+    }
+    std::int32_t matched = 0;
+    for (const Producer& producer : producers) {
+        if (producer.observed != ds::kLayers) {
+            throw std::runtime_error(
+                "P5: dense programmatic edges at T=" + std::to_string(columns) + " for " +
+                std::string(producer.name) + ": expected " + std::to_string(ds::kLayers) +
+                ", captured " + std::to_string(producer.observed));
+        }
+        matched += producer.observed;
+    }
+    std::cout << "decode graph T=" << columns << ": " << matched
+              << " dense programmatic edges verified\n";
+}
+
 int run(const Options& o) {
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.adaptive) { throw std::invalid_argument("P5 adaptive residency requires a HIP build"); }
@@ -605,6 +669,7 @@ int run(const Options& o) {
         }
     }
     ds::Program program(model, options, device);
+    for (const auto columns : {1, 12}) { check_weight_prologue_edges(program, columns); }
     nlohmann::json summary;
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},

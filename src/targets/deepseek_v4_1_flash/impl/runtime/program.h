@@ -278,6 +278,10 @@ public:
         options_.execution = execution;
     }
 
+    // Tooling: borrows the plain decode graph for inspection for the lifetime of this Program.
+    // Throws if the width is invalid or its graph is not yet captured.
+    [[nodiscard]] cudaGraph_t plain_decode_graph(std::int32_t columns) const;
+
     // Pages the pool holds, and those no open lane reserves.
     [[nodiscard]] std::int32_t kv_capacity_pages() const noexcept;
     [[nodiscard]] std::int32_t kv_free_pages() const noexcept;
