@@ -3047,7 +3047,7 @@ B4 does not consistently separate the variants: the C-vs.-V and V-vs.-A signs fl
 At B8, V tracks A in both blocks while C is slower than V by 0.14–0.18%. That pattern
 points toward the compiled lane ceiling rather than v6/T128, but is not larger than the
 observed repeat spread and does not establish a cause or show that the original result was
-solely a cross-build artifact. The strict merge gate remains open.
+solely a cross-build artifact. The attribution run did not clear the strict merge gate.
 
 P5 calls `Program` directly, not the Engine executor. The graph tables, KV state and helper
 mailbox allocation already use the configured 12 lanes (a T96 mailbox with the eight-column
@@ -3062,6 +3062,52 @@ lane-owned staging by the runtime configuration would remove those specific diff
 work and storage, but this experiment does not show either is responsible or that such a
 change would recover the B8 time. GPU job time was 18 min 28 s, excluding queue and idle
 checks. No product code changed.
+
+**S14a active-row staging gate (2026-12-03, one helper).** `3066db875` writes only active
+Engram rows in decode and both verify paths, sizes staging by configured lanes, and packs
+DSpark transfers by active shape without changing captured addresses for that shape.
+Compare A (`04813dcc6`) against B (`3066db875`, rebuilt with the comment-only `774c3f7af`)
+using the same Release CUDA 13.1/HIP 7.15 builds, RTX 5090/R9700, code/prose panels, adaptive
+expert residency and 12-lane P5 workload above, with no DSpark or round stamps. All 12 legs
+passed P5 parity, had zero sampling mismatches, matched expert allocation and movement
+counts within each panel, and verified all 7,680 settled records per leg.
+
+| Panel/block | Batch | ms/round in launch order | B vs. A latency | Repeat drift |
+|---|---:|---|---:|---:|
+| Code 1, ABBA | 1 | 8.4107 / 8.4066 / 8.4031 / 8.3829 | +0.095% | 0.332% |
+| Code 1, ABBA | 4 | 12.9919 / 12.9980 / 12.9906 / 13.0150 | −0.070% | 0.178% |
+| Code 1, ABBA | 8 | 17.9084 / 17.8705 / 17.9597 / 17.8853 | +0.102% | 0.499% |
+| Code 1, ABBA | 12 | 21.9868 / 21.9492 / 21.9717 / 21.9047 | +0.067% | 0.374% |
+| Code 2, BAAB | 1 | 8.3980 / 8.4104 / 8.4103 / 8.4057 | −0.101% | 0.091% |
+| Code 2, BAAB | 4 | 12.9948 / 12.9980 / 13.0016 / 13.0145 | +0.037% | 0.151% |
+| Code 2, BAAB | 8 | 17.9206 / 17.8703 / 17.9301 / 17.8630 | −0.047% | 0.334% |
+| Code 2, BAAB | 12 | 21.8961 / 21.9166 / 21.9227 / 21.9119 | −0.072% | 0.072% |
+| Prose 1, ABBA | 1 | 11.4377 / 11.2937 / 11.4961 / 11.4556 | −0.452% | 1.768% |
+| Prose 1, ABBA | 4 | 21.3061 / 21.2993 / 21.6829 / 21.3881 | +0.675% | 1.797% |
+| Prose 1, ABBA | 8 | 31.1562 / 31.0594 / 31.0554 / 32.0639 | −1.748% | 2.872% |
+| Prose 1, ABBA | 12 | 36.8990 / 36.6010 / 36.6167 / 36.7020 | −0.521% | 0.535% |
+
+Latency compares the two-leg means; drift is the largest same-build repeat difference within
+each block divided by the A mean. No cell was slower beyond drift. Code B4 and B8 changed
+sign between the two blocks, so the approved baseline gate passes without establishing a
+speedup or proving the cause of the earlier sub-percent differences.
+
+DSpark B12/B16 K5 proposal oracles passed with clean CUDA memcheck and racecheck. The exact
+rollback Op oracle also passed. On the real companion artifact with one helper, a Program
+fixture forced singleton target masks and mixed extents at B4 and B16. K5, K2 and K5 graph
+replay matched the expected licensed tokens, clamped extents, full penalty-count pool before
+and after rollback, and per-lane commit frontiers exactly. The fixture published nonempty
+partial prefixes in every round, cancelled one row at each width's final K5 replay, and
+returned all pages.
+
+At a 3M pool, three C16 serving waves returned all 46,875 pages and had zero invalid round
+stamps. Adaptive constrained prose returned 16 valid JSON objects with 35 B16 W1 forwards
+and no B13–B16 drafting. Fixed K5 code reached 128 tokens on all 16 streams, with 37 B16 W6
+forwards and 1,317/3,478 drafts accepted, matching its prior aggregate checks. Fixed K5
+constrained prose returned 16 valid JSON objects, with 12 B16 W6 forwards and 563/1,730 drafts
+accepted. These are correctness and accounting checks, not a served speed claim. The
+one-helper staging gate passes; the final pair remains unqualified. GPU job time was
+23 min 44 s, excluding queue and idle checks.
 
 **S11k, K14 rank 3 — mHC coefficient retile.** At T = 1–12 a CTA owns one FP32 weight row and
 one of eight K slices, reusing the weight slice for up to four columns. A stream-ordered second
