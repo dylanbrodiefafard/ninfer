@@ -42,40 +42,47 @@ constexpr std::int32_t kInputRows = 3;
 
 // DSpark rounds: at most 5 drafts, so a speculative verify is at most 6 columns per lane.
 constexpr std::int32_t kSpecMaxWidth = kDsparkBlock + 1;
-constexpr std::int32_t kSpecColumns  = kMaxLanes * kSpecMaxWidth;
 constexpr std::int32_t kCalibration  = ops::kPLessProposalCalibrationTemperatureCount;
-static_assert(kSpecColumns <= kFeatureColumns && kMaxLanes <= ops::kDsparkMaxBatch);
+static_assert(kMaxLanes * kSpecMaxWidth <= kFeatureColumns && kMaxLanes <= ops::kDsparkMaxBatch);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // The helper's round width covers a DSpark verify round.
 static_assert(kSpecMaxWidth <= runtime::expert_offload::kExpertRoundMaxWidth);
 #endif
 
-// Word offsets of the speculative round's device block (spec_device_) and of its pinned staging
-// (spec_host_). Each group the host uploads or reads back in one copy is contiguous in both.
-namespace spec {
-// Device and host: the accept ingress [extents, lengths, anchors] per lane.
-constexpr std::int32_t kIngress = 0;
-// Device and host: the accept egress (licensed columns, counts, accepted drafts, calibration).
-constexpr std::int32_t kLicensed   = kIngress + 3 * kMaxLanes;
-constexpr std::int32_t kCounts     = kLicensed + kSpecColumns;
-constexpr std::int32_t kAccepted   = kCounts + kMaxLanes;
-constexpr std::int32_t kCalibrated = kAccepted + kMaxLanes;
-constexpr std::int32_t kEgressEnd  = kCalibrated + kCalibration * kDsparkBlock * kMaxLanes;
-// Device and host: the rollback ingress [produced, published, enabled, lanes] per lane.
-constexpr std::int32_t kRollback = kEgressEnd;
-// Device and host: the ring positions of a commit's verify columns (at most kFeatureColumns).
-constexpr std::int32_t kRingPositions = kRollback + 4 * kMaxLanes;
-// Device only: the target argmax of every verify column.
-constexpr std::int32_t kTargets   = kRingPositions + kFeatureColumns;
-constexpr std::int32_t kDeviceEnd = kTargets + kSpecColumns;
-// Host only: the drafter's inputs ([T, 4] block then [B, 2] rows, as DsparkBuffers), the drafts
-// [K, B] and confidence logits [K, B] read back.
-constexpr std::int32_t kDraftInputs = kRingPositions + kFeatureColumns;
-constexpr std::int32_t kDraftRows   = kDraftInputs + 4 * kDsparkBlock * kMaxLanes;
-constexpr std::int32_t kDrafts      = kDraftRows + 2 * kMaxLanes;
-constexpr std::int32_t kConfidence  = kDrafts + kDsparkBlock * kMaxLanes;
-constexpr std::int32_t kHostEnd     = kConfidence + kDsparkBlock * kMaxLanes;
-} // namespace spec
+// Word offsets in the device block and pinned staging. Both blocks start with the ring
+// positions for up to kFeatureColumns ordinary or speculative verify columns. Each following
+// transfer group is packed for the graph's fixed (batch, width); storage is allocated once at
+// the largest configured shape, and no other round uses it until the current one settles.
+struct SpecLayout {
+    constexpr SpecLayout(std::int32_t batch, std::int32_t width) noexcept
+        : rows(static_cast<std::size_t>(batch)), columns(rows * static_cast<std::size_t>(width)),
+          draft_columns(columns - rows) {}
+
+    std::size_t rows;
+    std::size_t columns;
+    std::size_t draft_columns;
+    // Device and host: accept inputs and outputs, then rollback inputs.
+    static constexpr std::size_t extents = kFeatureColumns;
+    std::size_t lengths                  = extents + rows;
+    std::size_t anchors                  = lengths + rows;
+    std::size_t licensed                 = anchors + rows;
+    std::size_t counts                   = licensed + columns;
+    std::size_t accepted                 = counts + rows;
+    std::size_t calibration              = accepted + rows;
+    std::size_t produced                 = calibration + kCalibration * draft_columns;
+    std::size_t published                = produced + rows;
+    std::size_t enabled                  = published + rows;
+    std::size_t lanes                    = enabled + rows;
+    // Device only: the target argmax of each verify column.
+    std::size_t targets    = lanes + rows;
+    std::size_t device_end = targets + columns;
+    // Host only: drafter inputs ([T, 4], [B, 2]), then drafts and confidence read back ([K, B]).
+    std::size_t draft_inputs = lanes + rows;
+    std::size_t draft_rows   = draft_inputs + 4 * kDsparkBlock * rows;
+    std::size_t drafts       = draft_rows + 2 * rows;
+    std::size_t confidence   = drafts + draft_columns;
+    std::size_t host_end     = confidence + draft_columns;
+};
 
 ProgramOptions validated(const ProgramOptions& options) {
     if (options.lanes < 1 || options.lanes > kMaxLanes || options.prefill_chunk < 1 ||
@@ -161,11 +168,12 @@ float widen(std::uint16_t bits) {
 
 Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
     : model_(model), options_(validated(options)), device_(device),
+      engram_segments_(static_cast<std::size_t>(options_.lanes)),
       token_counts_(static_cast<std::size_t>(kVocab) * static_cast<std::size_t>(options_.lanes) *
                     sizeof(std::int32_t)),
       inputs_(
           (static_cast<std::size_t>(kInputRows) * static_cast<std::size_t>(options_.prefill_chunk) +
-           kMaxLanes) *
+           static_cast<std::size_t>(options_.lanes)) *
           sizeof(std::int32_t)),
       configs_(static_cast<std::size_t>(options_.prefill_chunk) *
                (sizeof(ops::SamplingConfig) + sizeof(std::int32_t))),
@@ -174,6 +182,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
               static_cast<std::size_t>(options_.prefill_chunk) * sizeof(std::int32_t)),
       lanes_(static_cast<std::size_t>(options_.lanes)), spec_host_(1) {
     device_.bind_to_current_thread();
+    verify_lanes_.reserve(lanes_.size());
+    verify_tokens_.reserve(lanes_.size() *
+                           static_cast<std::size_t>(std::max(options_.max_verify_width,
+                                                             options_.dspark ? kSpecMaxWidth : 1)));
     feeder_ = std::make_unique<EngramFeeder>(options_.engram_tier, model.engram_binding(),
                                              model.engram_hash(), options_.engram_ram_bytes,
                                              options_.prefill_chunk);
@@ -342,14 +354,15 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     }
 #endif
     if (options_.dspark) {
+        const SpecLayout capacity(options_.lanes, kSpecMaxWidth);
         dspark_           = std::make_unique<Dspark>(model.view(), *experts_, options_.lanes);
-        spec_device_      = DeviceBuffer(spec::kDeviceEnd * sizeof(std::int32_t));
+        spec_device_      = DeviceBuffer(capacity.device_end * sizeof(std::int32_t));
         accept_workspace_ = DeviceBuffer(std::max<std::size_t>(accept_bytes, 256));
-        spec_host_        = PinnedHostBuffer(spec::kHostEnd * sizeof(std::int32_t));
-        constexpr std::size_t kMaskBytes =
-            static_cast<std::size_t>(kAllowedTokenWords) * kSpecColumns * sizeof(std::uint32_t);
-        spec_masks_     = DeviceBuffer(kMaskBytes);
-        spec_mask_host_ = std::make_unique<PinnedHostBuffer>(kMaskBytes);
+        spec_host_        = PinnedHostBuffer(capacity.host_end * sizeof(std::int32_t));
+        const std::size_t mask_bytes =
+            static_cast<std::size_t>(kAllowedTokenWords) * capacity.columns * sizeof(std::uint32_t);
+        spec_masks_     = DeviceBuffer(mask_bytes);
+        spec_mask_host_ = std::make_unique<PinnedHostBuffer>(mask_bytes);
     }
     sampled_ = PinnedHostBuffer(forward_->sampled_layout().bytes);
     logits_  = PinnedHostBuffer(static_cast<std::size_t>(kVocab) *
@@ -792,8 +805,8 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
             "DeepSeek program: decode of 1..lanes rows with one token each");
     }
     validate_tokens(tokens);
-    std::array<EngramFeeder::Segment, kMaxLanes> segments{};
-    auto* words = static_cast<std::int32_t*>(inputs_.data());
+    const auto segments = std::span(engram_segments_).first(lanes.size());
+    auto* words         = static_cast<std::int32_t*>(inputs_.data());
     for (std::int32_t i = 0; i < b; ++i) {
         const Lane lane = lanes[static_cast<std::size_t>(i)];
         LaneControl& l  = open_control(lane);
@@ -804,10 +817,10 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         words[i]                         = tokens[static_cast<std::size_t>(i)];
         words[b + i]                     = static_cast<std::int32_t>(l.position);
         words[std::ptrdiff_t{2} * b + i] = lane;
-        segments.at(static_cast<std::size_t>(i)) =
-            EngramFeeder::Segment{l.history, tokens.subspan(static_cast<std::size_t>(i), 1)};
+        const auto row                   = static_cast<std::size_t>(i);
+        segments[row]                    = {l.history, tokens.subspan(row, 1)};
     }
-    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), b, WindowWrite::Append);
+    upload_columns(segments, b, WindowWrite::Append);
     const bool masked = bind_masks(masks, lanes.size());
     const bool report =
         upload_sampling(lanes, masked ? masks->masked : std::span<const std::uint8_t>{});
@@ -864,8 +877,8 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
     }
     validate_tokens(tokens);
     const std::int32_t t = b * width;
-    std::array<EngramFeeder::Segment, kMaxLanes> segments{};
-    auto* words = static_cast<std::int32_t*>(inputs_.data());
+    const auto segments  = std::span(engram_segments_).first(lanes.size());
+    auto* words          = static_cast<std::int32_t*>(inputs_.data());
     for (std::int32_t i = 0; i < b; ++i) {
         const Lane lane = lanes[static_cast<std::size_t>(i)];
         LaneControl& l  = open_control(lane);
@@ -882,9 +895,9 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
             words[t + c]                     = static_cast<std::int32_t>(l.position) + j;
             words[std::ptrdiff_t{2} * t + c] = lane;
         }
-        segments.at(static_cast<std::size_t>(i)) = EngramFeeder::Segment{l.history, row};
+        segments[static_cast<std::size_t>(i)] = {l.history, row};
     }
-    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t, WindowWrite::Append);
+    upload_columns(segments, t, WindowWrite::Append);
     cudaStream_t s = device_.stream;
     const RoundDrain drain(s, feeder_.get());
     Graph& graph                        = verify_graphs_[{b, width}];
@@ -930,7 +943,7 @@ void Program::commit_verify(std::span<const std::int32_t> accepted) {
     forward_->commit(t, forward_->buffers().commit_columns, b, s);
     if (dspark_) {
         // The committed columns' features enter the rings; the others are skipped.
-        auto* ring = static_cast<std::int32_t*>(spec_host_.data()) + spec::kRingPositions;
+        auto* ring = static_cast<std::int32_t*>(spec_host_.data());
         for (std::int32_t i = 0; i < b; ++i) {
             const std::int64_t base =
                 lanes_[static_cast<std::size_t>(verify_lanes_[static_cast<std::size_t>(i)])]
@@ -941,8 +954,7 @@ void Program::commit_verify(std::span<const std::int32_t> accepted) {
                                                   : -1;
             }
         }
-        Tensor positions(static_cast<std::int32_t*>(spec_device_.p) + spec::kRingPositions,
-                         DType::I32, {t});
+        Tensor positions(spec_device_.p, DType::I32, {t});
         CUDA_CHECK(cudaMemcpyAsync(positions.data, ring,
                                    static_cast<std::size_t>(t) * sizeof(std::int32_t),
                                    cudaMemcpyHostToDevice, s));
@@ -977,22 +989,22 @@ struct Program::SpecViews {
 };
 
 Program::SpecViews Program::spec_views(std::int32_t rows, std::int32_t width) const {
+    const SpecLayout layout(rows, width);
     auto* w      = static_cast<std::int32_t*>(spec_device_.p);
-    const auto r = [&](std::int32_t offset) { return Tensor(w + offset, DType::I32, {rows}); };
+    const auto r = [&](std::size_t offset) { return Tensor(w + offset, DType::I32, {rows}); };
     SpecViews v;
-    v.extents     = r(spec::kIngress);
-    v.lengths     = r(spec::kIngress + kMaxLanes);
-    v.anchors     = r(spec::kIngress + 2 * kMaxLanes);
-    v.licensed    = Tensor(w + spec::kLicensed, DType::I32, {width, rows});
-    v.counts      = r(spec::kCounts);
-    v.accepted    = r(spec::kAccepted);
-    v.calibration = Tensor(reinterpret_cast<float*>(w + spec::kCalibrated), DType::FP32,
-                           {kCalibration, width - 1, rows});
-    v.produced    = r(spec::kRollback);
-    v.published   = r(spec::kRollback + kMaxLanes);
-    v.enabled     = r(spec::kRollback + 2 * kMaxLanes);
-    v.lanes       = r(spec::kRollback + 3 * kMaxLanes);
-    v.targets     = Tensor(w + spec::kTargets, DType::I32, {width * rows});
+    v.extents     = r(SpecLayout::extents);
+    v.lengths     = r(layout.lengths);
+    v.anchors     = r(layout.anchors);
+    v.licensed    = Tensor(w + layout.licensed, DType::I32, {width, rows});
+    v.counts      = r(layout.counts);
+    v.accepted    = r(layout.accepted);
+    v.calibration = Tensor(w + layout.calibration, DType::FP32, {kCalibration, width - 1, rows});
+    v.produced    = r(layout.produced);
+    v.published   = r(layout.published);
+    v.enabled     = r(layout.enabled);
+    v.lanes       = r(layout.lanes);
+    v.targets     = Tensor(w + layout.targets, DType::I32, {width * rows});
     return v;
 }
 
@@ -1032,9 +1044,11 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
     }
     const std::int32_t width = k + 1;
     const std::int32_t t     = b * width;
-    cudaStream_t s           = device_.stream;
-    ForwardBuffers& fb       = forward_->buffers();
-    auto* host               = static_cast<std::int32_t*>(spec_host_.data());
+    const SpecLayout layout(b, width);
+    cudaStream_t s     = device_.stream;
+    ForwardBuffers& fb = forward_->buffers();
+    auto* host         = static_cast<std::int32_t*>(spec_host_.data());
+    auto* device       = static_cast<std::int32_t*>(spec_device_.p);
 
     // The rows' sampling, with the round's draft temperatures (read by the drafter for p-less
     // rows and by nothing else).
@@ -1050,8 +1064,8 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
 
     // The draft block: row i at columns 5 i .. 5 i + 4, [x, noise x 4] at P .. P + 4.
     const std::int32_t block   = kDsparkBlock * b;
-    std::int32_t* draft_inputs = host + spec::kDraftInputs;
-    std::int32_t* draft_rows   = host + spec::kDraftRows;
+    std::int32_t* draft_inputs = host + layout.draft_inputs;
+    std::int32_t* draft_rows   = host + layout.draft_rows;
     for (std::int32_t i = 0; i < b; ++i) {
         const Lane lane = lanes[static_cast<std::size_t>(i)];
         const auto p = static_cast<std::int32_t>(lanes_[static_cast<std::size_t>(lane)].position);
@@ -1079,17 +1093,17 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
                                  cudaMemcpyHostToDevice, s));
     run(draft_graphs_[{b, k}],
         [this, b, k, device_configs, s] { dspark_->draft(b, k, device_configs, s); });
-    const std::size_t draft_bytes = static_cast<std::size_t>(k) * b * sizeof(std::int32_t);
-    CUDA_CHECK(cudaMemcpyAsync(host + spec::kDrafts, db.drafts.data, draft_bytes,
+    const std::size_t draft_bytes = layout.draft_columns * sizeof(std::int32_t);
+    CUDA_CHECK(cudaMemcpyAsync(host + layout.drafts, db.drafts.data, draft_bytes,
                                cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(host + spec::kConfidence, db.confidence.data, draft_bytes,
+    CUDA_CHECK(cudaMemcpyAsync(host + layout.confidence, db.confidence.data, draft_bytes,
                                cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
 
     // The verify columns [x, d_0 .. d_{K-1}] of each row; columns past its extent are padding.
-    const std::int32_t* drafts = host + spec::kDrafts;
-    std::array<EngramFeeder::Segment, kMaxLanes> segments{};
-    auto* words = static_cast<std::int32_t*>(inputs_.data());
+    const std::int32_t* drafts = host + layout.drafts;
+    const auto segments        = std::span(engram_segments_).first(layout.rows);
+    auto* words                = static_cast<std::int32_t*>(inputs_.data());
     for (std::int32_t i = 0; i < b; ++i) {
         for (std::int32_t j = 0; j < width; ++j) {
             words[i * width + j] =
@@ -1097,7 +1111,7 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
         }
     }
     // Constrained rows: one bitset per verify column, the extent clamped to the usable columns.
-    std::array<std::int32_t, kMaxLanes> row_extents{};
+    const std::span row_extents(host + SpecLayout::extents, layout.rows);
     std::copy(extents.begin(), extents.end(), row_extents.begin());
     if (masks != nullptr) {
         auto* bits           = static_cast<std::uint32_t*>(spec_mask_host_->data());
@@ -1114,8 +1128,8 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
             if (usable < 1 || usable > width) {
                 throw std::logic_error("DeepSeek program: chain mask fill returned no column");
             }
-            row_extents.at(static_cast<std::size_t>(i)) =
-                std::min(row_extents.at(static_cast<std::size_t>(i)), usable - 1);
+            auto& extent = row_extents[static_cast<std::size_t>(i)];
+            extent       = std::min(extent, usable - 1);
             // Columns past the usable ones are never accepted; they stay unrestricted so every
             // column keeps an eligible token.
             std::fill(row_bits.begin() + static_cast<std::ptrdiff_t>(usable) * kAllowedTokenWords,
@@ -1132,26 +1146,25 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
                                    cudaMemcpyHostToDevice, s));
     }
     for (std::int32_t i = 0; i < b; ++i) {
-        const Lane lane      = lanes[static_cast<std::size_t>(i)];
+        const auto row       = static_cast<std::size_t>(i);
+        const Lane lane      = lanes[row];
         const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
-        const std::int32_t e = row_extents.at(static_cast<std::size_t>(i));
+        const std::int32_t e = row_extents[row];
         for (std::int32_t j = 0; j < width; ++j) {
             const std::int32_t c = i * width + j;
             words[t + c]         = j <= e ? static_cast<std::int32_t>(l.position) + j : -1;
             words[std::ptrdiff_t{2} * t + c] = lane;
         }
-        segments.at(static_cast<std::size_t>(i)) = EngramFeeder::Segment{
-            l.history, std::span<const std::int32_t>(words + std::ptrdiff_t{i} * width,
-                                                     static_cast<std::size_t>(width))};
-        host[spec::kIngress + i]                 = e;
-        host[spec::kIngress + kMaxLanes + i]     = static_cast<std::int32_t>(l.position);
-        host[spec::kIngress + 2 * kMaxLanes + i] = anchors[static_cast<std::size_t>(i)];
+        segments[row] = {l.history, std::span<const std::int32_t>(words + std::ptrdiff_t{i} * width,
+                                                                  static_cast<std::size_t>(width))};
+        host[layout.lengths + row] = static_cast<std::int32_t>(l.position);
+        host[layout.anchors + row] = anchors[row];
     }
     verify_tokens_.assign(words, words + t);
     const RoundDrain drain(s, feeder_.get());
-    upload_columns(std::span(segments.data(), static_cast<std::size_t>(b)), t, WindowWrite::Append);
-    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(spec_device_.p) + spec::kIngress,
-                               host + spec::kIngress, 3 * kMaxLanes * sizeof(std::int32_t),
+    upload_columns(segments, t, WindowWrite::Append);
+    CUDA_CHECK(cudaMemcpyAsync(device + SpecLayout::extents, row_extents.data(),
+                               (layout.licensed - SpecLayout::extents) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
     Graph& round_graph                        = speculative_graphs_[{b, width}];
     const std::function<void()> round_enqueue = [this, b, k, width, t, device_configs, s] {
@@ -1176,34 +1189,31 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
     // A first-use capture runs before the helper's round starts, outside its layer deadlines.
     prepare(round_graph, round_enqueue);
     run_round(b, width, [&] { run(round_graph, round_enqueue); });
-    CUDA_CHECK(cudaMemcpyAsync(
-        host + spec::kLicensed, static_cast<std::int32_t*>(spec_device_.p) + spec::kLicensed,
-        (spec::kEgressEnd - spec::kLicensed) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(host + layout.licensed, device + layout.licensed,
+                               (layout.produced - layout.licensed) * sizeof(std::int32_t),
+                               cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
     feeder_->check_failure();
     last_head_columns_ = t;
     verify_lanes_.assign(lanes.begin(), lanes.end());
     verify_width_ = width;
     spec_pending_ = true;
-    spec_counts_.assign(host + spec::kCounts, host + spec::kCounts + b);
-    for (std::int32_t i = 0; i < b; ++i) {
-        const std::int32_t count = spec_counts_[static_cast<std::size_t>(i)];
-        if (count < 1 || count > row_extents.at(static_cast<std::size_t>(i)) + 1) {
+    const std::span<const std::int32_t> counts(host + layout.counts, layout.rows);
+    for (std::size_t row = 0; row < layout.rows; ++row) {
+        if (counts[row] < 1 || counts[row] > row_extents[row] + 1) {
             throw std::logic_error("DeepSeek program: the accept Op licensed an invalid prefix");
         }
     }
-    const auto* calibration = reinterpret_cast<const float*>(host + spec::kCalibrated);
-    const auto* confidence  = reinterpret_cast<const float*>(host + spec::kConfidence);
-    const auto rows         = static_cast<std::size_t>(b);
-    std::copy(row_extents.begin(), row_extents.begin() + b, spec_extents_.begin());
     return SpeculativeRound{
         .width       = width,
-        .extents     = {spec_extents_.data(), rows},
-        .tokens      = {host + spec::kLicensed, rows * static_cast<std::size_t>(width)},
-        .counts      = {host + spec::kCounts, rows},
-        .accepted    = {host + spec::kAccepted, rows},
-        .calibration = {calibration, rows * static_cast<std::size_t>(k) * kCalibration},
-        .confidence  = {confidence, rows * static_cast<std::size_t>(k)},
+        .extents     = row_extents,
+        .tokens      = {host + layout.licensed, layout.columns},
+        .counts      = counts,
+        .accepted    = {host + layout.accepted, layout.rows},
+        .calibration = {reinterpret_cast<const float*>(host + layout.calibration),
+                        layout.draft_columns * kCalibration},
+        .confidence  = {reinterpret_cast<const float*>(host + layout.confidence),
+                        layout.draft_columns},
     };
 }
 
@@ -1212,30 +1222,33 @@ void Program::resolve_speculation(std::span<const std::int32_t> published) {
         throw std::invalid_argument(
             "DeepSeek program: resolve_speculation needs one count per row of the last round");
     }
-    const auto b        = static_cast<std::int32_t>(published.size());
+    const auto b = static_cast<std::int32_t>(published.size());
+    const SpecLayout layout(b, verify_width_);
     cudaStream_t s      = device_.stream;
     auto* host          = static_cast<std::int32_t*>(spec_host_.data());
     const auto* configs = static_cast<const ops::SamplingConfig*>(configs_.data());
-    std::vector<std::int32_t> commit(published.size());
+    // The draft input transfer has joined; reuse the host-only row staging for commit counts.
+    const std::span commit(host + layout.draft_rows, layout.rows);
     bool rollback = false;
-    for (std::int32_t i = 0; i < b; ++i) {
-        const std::int32_t n     = published[static_cast<std::size_t>(i)];
-        const std::int32_t count = spec_counts_[static_cast<std::size_t>(i)];
+    for (std::size_t row = 0; row < layout.rows; ++row) {
+        const std::int32_t n     = published[row];
+        const std::int32_t count = host[layout.counts + row];
         if (n < 0 || n > count) {
             throw std::invalid_argument("DeepSeek program: published beyond the licensed prefix");
         }
-        const bool undo = n < count && runtime::speculation::sampling_counts_roll_back(configs[i]);
-        host[spec::kRollback + i]                 = count;
-        host[spec::kRollback + kMaxLanes + i]     = n;
-        host[spec::kRollback + 2 * kMaxLanes + i] = undo ? 1 : 0;
-        host[spec::kRollback + 3 * kMaxLanes + i] = verify_lanes_[static_cast<std::size_t>(i)];
-        rollback                                  = rollback || undo;
-        commit[static_cast<std::size_t>(i)]       = std::max(n, 1);
+        const bool undo =
+            n < count && runtime::speculation::sampling_counts_roll_back(configs[row]);
+        host[layout.produced + row]  = count;
+        host[layout.published + row] = n;
+        host[layout.enabled + row]   = undo ? 1 : 0;
+        host[layout.lanes + row]     = verify_lanes_[row];
+        rollback                     = rollback || undo;
+        commit[row]                  = std::max(n, 1);
     }
     if (rollback) {
         const SpecViews v = spec_views(b, verify_width_);
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(spec_device_.p) + spec::kRollback,
-                                   host + spec::kRollback, 4 * kMaxLanes * sizeof(std::int32_t),
+        CUDA_CHECK(cudaMemcpyAsync(v.produced.data, host + layout.produced,
+                                   (layout.targets - layout.produced) * sizeof(std::int32_t),
                                    cudaMemcpyHostToDevice, s));
         Tensor counts(token_counts_.p, DType::I32, {kVocab, options_.lanes});
         ops::speculative_rollback_token_counts(v.licensed, v.produced, v.published, v.enabled,

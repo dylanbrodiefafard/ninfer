@@ -495,6 +495,8 @@ private:
     ProgramOptions options_;
     DeviceContext& device_;
     std::unique_ptr<EngramFeeder> feeder_;
+    // Sized for the configured lanes. The feeder consumes the active spans synchronously.
+    std::vector<EngramFeeder::Segment> engram_segments_;
     std::unique_ptr<State> state_;
     // The placement owns the host pool, which the helper set registers with adaptive residency,
     // so it is declared first and destroyed after the set. The expert helper is constructed
@@ -534,10 +536,8 @@ private:
     DeviceBuffer spec_device_;
     DeviceBuffer accept_workspace_;
     PinnedHostBuffer spec_host_;
-    std::vector<std::int32_t> spec_counts_;
-    std::array<std::int32_t, kMaxLanes> spec_extents_{};
-    // The constrained rows' column bitsets, U32 [kAllowedTokenWords, kDsparkBlock + 1, kMaxLanes],
-    // and their staging.
+    // The constrained verify columns' bitsets, sized for the configured lanes at maximum
+    // speculative width, and their pinned staging.
     DeviceBuffer spec_masks_;
     std::unique_ptr<PinnedHostBuffer> spec_mask_host_;
     bool spec_pending_ = false;
