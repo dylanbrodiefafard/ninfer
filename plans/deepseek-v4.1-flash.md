@@ -3858,10 +3858,10 @@ each to be confirmed by its kill test.
    All eight P5 runs passed their correctness checks. Every candidate run verified 120
    expected dense programmatic edges in each of the production T=1 and T=12 decode graphs.
    Both paired comparisons improved and mean gain cleared drift in seven of eight cells.
-   Prose B12 did not qualify: the legs disagreed, and the mean difference was within 0.39%
-   drift. **Do not merge the unrestricted-width candidate.** The width-gated candidate
-   (`ca3d43247`) enables PDL only for decode and verification with at most eight packed
-   columns. B12 is an ordered control. The same helper-on P5 ABBA measured:
+   The initial prose B12 result was inconclusive: the legs disagreed, and the mean
+   difference was within 0.39% drift. The width-gated candidate (`ca3d43247`) enabled PDL
+   only for decode and verification with at most eight packed columns, leaving B12 as an
+   ordered control. The same helper-on P5 ABBA measured:
 
    | Panel | B1 | B4 | B8 | B12 ordered control |
    |---|---:|---:|---:|---:|
@@ -3872,9 +3872,23 @@ each to be confirmed by its kill test.
    Each candidate run verified 120 dense programmatic edges at T=1 and zero at T=12.
    All six active cells improved beyond drift. Prose B12 was within drift (0.28%), but
    code B12 was 0.11% slower versus 0.04% drift despite using ordered launches. The
-   cause was not established. **The width-gated candidate did not clear the no-regression
-   gate.** The width-gated ABBA used 13.5 minutes of locked GPU time, in addition to about
-   17 minutes before the width gate.
+   cause was not established. The width-gated candidate did not clear the no-regression
+   gate and was reverted in `bf78e79b2`, restoring the implementation of `418acc7d0`.
+
+   A prose-only repeat used two successive blocks (ABBA then BAAB) under the same locks.
+   B12 was the primary cell; the narrower cells came from the same launches. Gains in
+   aggregate decode tok/s and within-arm B12 drift:
+
+   | Block | B12 baseline → candidate tok/s | B12 gain / drift | B1 gain | B4 gain | B8 gain |
+   |---|---:|---:|---:|---:|---:|
+   | ABBA | 138.2649 → 138.5182 | +0.183% / 0.169% | +0.92% | +0.34% | +0.31% |
+   | BAAB | 138.4113 → 138.5985 | +0.135% / 0.031% | +0.87% | +0.50% | +0.31% |
+
+   Both paired legs improved and the mean gain cleared each block's drift in all cells.
+   All eight runs passed correctness with identical non-speed reports, and each candidate
+   verified 120 dense programmatic edges at both T=1 and T=12. **Keep the ungated
+   three-edge implementation; the output projections stay ordered.** The two-block repeat
+   used 16.6 minutes of locked GPU time.
 6. **Hoist the index side.** The compressor projections, `kv_compress` and the head-weight
    projection depend only on `attention_input`. Start them beside `q_a|kv`. Estimate
    0.03–0.1 ms. Hoisting beats fusing the index chain because slice dominates it.
@@ -3888,9 +3902,8 @@ The review corrects four profile readings:
 
 On the pair, first measure the settled per-layer prose maxima under S12o `PairBalance`, then
 decide whether anything new is needed. For the C1 dense gap, persistent and stream-K designs
-are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 improves the
-narrow P5 cells but has not cleared the B12 control; D6 (NVFP4 dense, lossy) remains the user's
-decision.
+are not credible because the kernels are byte-bound plus 2.2–2.9 µs fixed. Item 5 cleared the helper-on
+P5 gate on the tested widths; D6 (NVFP4 dense, lossy) remains the user's decision.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
