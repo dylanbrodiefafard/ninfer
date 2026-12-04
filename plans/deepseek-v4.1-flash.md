@@ -607,11 +607,12 @@ are negligible):
      latest index layer's top-k.
    - Scores never materialize beyond a CTA's tile; the workspace is bounded in T and the selection
      sizes, not in the context (§5.1).
-   - In captured decode and verify, index layers fork after the fused SWA append and query-rank
-     normalization. The index branch runs beside `q_b`; on a KV source layer it compresses the
-     new keys before selection. Non-index source layers compress on the primary stream. The
-     branch joins before sparse attention reads the selection and reuses the workspace. Eager
-     and prefill keep compression and selection on the primary stream.
+   - In captured decode and verify, index layers fork from the attention input before `q_a|kv`.
+     On a KV source layer the branch projects and compresses the new rows; on every index layer
+     it projects the head weights. The index query projection waits for the BF16 rank from the
+     fused SWA append and query-rank normalization, without adding a wait to `q_b`. The branch
+     joins before sparse attention reads the selection and reuses the workspace. Eager and
+     prefill keep compression and selection on the primary stream.
 7. **Sparse core.** 64 heads × 512 against [SWA rows ‖ top-k compressed rows] with K = V, the scale
    512^−½ and the learned sink in the denominator. The output gets the inverse RoPE at p.
 8. **Output projection.** `W_oa` as 8 groups of [1024 × 4096] (Q5_K), then `W_ob` (Q5_K). Then
@@ -1168,11 +1169,15 @@ attribution, not a gate.
 | P2 Op | each Op of §5.1 against its FP64 oracle at the real shapes, T ∈ {1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 48, 72, 4096}, every codec pair; compute-sanitizer memcheck and racecheck on kernels with shared-memory staging; HIP numerical tests on the R9700 | each Op's named criterion; sanitizer clean |
 | P3 model, short | teacher-forced 8 × 1,024 tokens of coding text (agent transcript slices and source code) against the exact FP64 reference, with the reference FP8-activation profile, the primary comparator, against the same | the model gate |
 | P4 model, long | one 40K-token coding sequence (exercises ratio-2 groups, the 16,384-position candidate pool restriction at layers 24–36 and the 512 top-k) against the FP32 reference, both profiles | the model gate |
-| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 12 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; one- and two-helper against primary-only placement; retained-lane reuse and fork against fresh prefill | Flash-Next's rules: bit-identity where the route is the same, route-floor envelope otherwise |
+| P5 route invariants | chunked prefill against decode; sub-chunk sizes 512/4,096; B = 2, 4, 8, 12 and optionally 16 batched against solo; graph against eager (bit-identical); verify of W columns against W sequential decodes; one- and two-helper against primary-only placement; retained-lane reuse and fork against fresh prefill | Flash-Next's rules: bit-identity where the route is the same, route-floor envelope otherwise |
 | P6 llama.cpp (secondary) | the same P3/P4 token streams through llama.cpp b11870 or later (CUDA build, the same six shards), logits saved with `llama-perplexity --kl-divergence-base`. The record documents llama.cpp's real per-op numerics: the build and flags (`--n-cpu-moe`, `--no-op-offload` or not), which expert matmuls run on the CPU (Q8_K activations, int8 per 256) and which on the GPU (Q8_1 MMVQ, int8 MMQ, or IQ1_M's dequantize plus FP16 cuBLAS beyond the MMVQ batch), and its KV state types (whether it applies the FP8 SWA, FP4 compressed-KV and MXFP4 index codecs or stores BF16/F16) | recorded, not a gate: llama.cpp's KL against the oracle and NInfer-against-llama.cpp KL and top-1, beside the gate result; a NInfer KL above llama.cpp's triggers per-layer attribution before merge |
 | P7 DSpark | drafter Ops against `dspark.py`; the existing lossless distribution test of the accept Op with 16-candidate recorded laws; acceptance per hop on P3 under p-less 1.5 | exact distribution test; acceptance recorded |
 | P8 smoke prompts | a few coding prompts through the HTTP server at effort 50: a code-generation task, a multi-turn DSML tool-call exchange (OpenAI and Anthropic), a reasoning-budget cap and a `none` effort turn | well-formed tool calls and reasoning framing, correct code on the generation task |
 | Engine and serving | Engine tests with the real artifact; OpenAI and Anthropic schema tests for DSML tool calls, effort values and rejections | pass |
+
+For cross-build comparisons of the same static route, P5's `--speed-rounds 0 --logit-output FILE`
+writes the decode and verify logits in run, round, then column order. Compare the files byte for
+byte; matching aggregate correctness reports alone do not establish bit identity.
 
 **Model gate** (P3 and P4). The envelope E is the reference FP8-activation profile's mean
 KL(oracle‖ref-FP8), with its p99 and top-1. Pass when NInfer's mean KL(oracle‖NInfer) ≤ 1.10 × E,
