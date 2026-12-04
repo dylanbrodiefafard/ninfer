@@ -370,6 +370,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     ops/r9700/moe_helper_experts.hip
     ops/r9700/moe_helper_experts_grouped.hip)
   ninfer_hip_target(ninfer_hip_ops)
+  target_link_libraries(ninfer_hip_ops PRIVATE ninfer_hip_core)
   target_include_directories(ninfer_hip_ops PUBLIC ${PROJECT_SOURCE_DIR}/include)
 endif()
 

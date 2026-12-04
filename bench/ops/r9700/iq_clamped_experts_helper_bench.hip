@@ -6,25 +6,36 @@
 //            only the device's work and kernel boundaries remain; also its integer TOPS (two
 //            operations per weight per active route entry).
 //
-// One layer bank holds 192 distinct records of the codec pair (random bytes: every bit pattern is
-// a valid code, and the values do not change the work). Each timed call uses one of kRouteSets
-// route sets naming different experts, rotating between calls, so neither the L2 nor the 64 MiB
-// last-level cache carries a call's records into the next. Routing modes:
+// One layer bank holds 192 distinct records of the codec pair. Code bytes are pseudorandom;
+// the FP16 scales are finite so the exact check compares meaningful partials. Each timed call uses
+// one of kRouteSets route sets naming different experts, rotating between calls, so neither the L2
+// nor the 64 MiB last-level cache carries a call's records into the next. Routing modes:
 //   uniform  E experts (--experts, default 6) at exactly T columns each: N = T tokens all route
 //            slots 0..E-1 to the set's E experts (one layer at per-expert T).
 //   routed   router-like decode or verification rounds: N = T tokens, six distinct experts per
 //            token by Zipf-like popularity, the helper owning --owned percent of the experts (the
 //            other entries inactive).
 //
+// --mailbox compares separate and fused import on the same host-mapped packets, with exact
+// partial and response-word comparison followed by chained ABBA timing. Requests are published
+// before the graph runs; this measures the helper's work, not the wait for the NVIDIA producer.
+//
 //   ninfer_iq_clamped_experts_helper_bench [--pairs iq1_m/iq1_m,iq2_xxs/iq2_xxs,...]
-//       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...]
+//       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...] [--mailbox]
 #include "ninfer/ops/iq_clamped_experts_helper.h"
+
+#include "core/expert_mailbox.h"
+#include "ops/kernel/iq_expert_common.h"
+#include "ops/r9700/iq_clamped_experts_mailbox.h"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -37,6 +48,7 @@
 
 namespace {
 
+using namespace ninfer;
 using namespace ninfer::ops;
 
 constexpr int kRouteSets    = 8;
@@ -85,6 +97,32 @@ __global__ void fill_random(std::uint64_t* out, std::size_t words, std::uint64_t
         z               = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         out[i]          = z ^ (z >> 31);
     }
+}
+
+// One thread per chunk across all records; each chunk ends in 16 FP16 D scales (four U64s).
+// Keep the random sign and mantissa and use an exponent of -6 instead of random special values.
+__global__ void bound_record_scales(std::uint8_t* records, std::size_t stride, std::size_t plane,
+                                    std::size_t chunks, std::size_t chunk_bytes,
+                                    std::size_t d_offset) {
+    const std::size_t idx = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+    if (idx >= chunks * kIqExpertsPerLayer) { return; }
+    const auto addr = idx / chunks * stride + plane + idx % chunks * chunk_bytes + d_offset;
+    auto* const d   = reinterpret_cast<std::uint64_t*>(records + addr);
+    for (int i = 0; i < 4; ++i) { d[i] = (d[i] & 0x83FF83FF83FF83FFULL) | 0x2400240024002400ULL; }
+}
+
+std::size_t scale_offset(IqExpertCodec codec) {
+    switch (codec) {
+    case IqExpertCodec::Iq1M:
+        return iq::Iq1MChunk::kDOffset;
+    case IqExpertCodec::Iq2Xxs:
+        return iq::Iq2XxsChunk::kDOffset;
+    case IqExpertCodec::Iq2Xs:
+        return iq::Iq2XsChunk::kDOffset;
+    case IqExpertCodec::Mxfp4:
+        break;
+    }
+    throw std::invalid_argument("unsupported mailbox bench codec");
 }
 
 IqExpertCodec parse_codec(const std::string& name) {
@@ -145,7 +183,7 @@ RouteSet routed_set(int tokens, int owned_percent, std::mt19937_64& rng, IqExper
             const int e = pick(rng);
             p[e]        = 0.0;
             r.experts.push_back(owned[e] ? e : kIqHelperInactiveExpert);
-            r.weights.push_back(0.25F);
+            r.weights.push_back(static_cast<float>(j + 1) / 21.0F);
             if (owned[e]) {
                 distinct.insert(e);
                 ++r.entries;
@@ -156,11 +194,220 @@ RouteSet routed_set(int tokens, int owned_percent, std::mt19937_64& rng, IqExper
     return r;
 }
 
+// A HIP-owned mapped region stands in for the CUDA-owned mapping: both legs read the same
+// payload and use the production request acquire, staging and completion code. Only the
+// setup/checks touch the host alias, with the HIP stream idle.
+class DecodePackets {
+public:
+    explicit DecodePackets(std::uint32_t tokens)
+        : tokens_(tokens), route_stride_((tokens * kRoutesBytes + 15) / 16 * 16),
+          result_bytes_(tokens * kResultBytes),
+          slot_bytes_(tokens * (kExpertActivationBytes + kScaleBytes) + 2 * route_stride_ +
+                      result_bytes_),
+          memory_(sizeof(Control) + kRouteSets * slot_bytes_) {
+        void* alias = nullptr;
+        hip_check(hipHostGetDevicePointer(&alias, memory_.data(), 0), "mailbox bench alias");
+        host_              = std::construct_at(static_cast<Control*>(memory_.data()));
+        auto* const device = static_cast<Control*>(alias);
+        host_->round       = {.sequence = kSequence, .tokens = tokens, .first_tokens = 0};
+        view_.control      = &device->round;
+        view_.cancellation = &device->cancel;
+        view_.failure      = &device->failure;
+        view_.peer_failure = &device->peer_failure;
+        view_.hip_times    = &device->times;
+        view_.geometry     = {.layers       = kRouteSets,
+                              .routes       = kIqExpertRoutesPerToken,
+                              .scale_bytes  = kScaleBytes,
+                              .result_bytes = kResultBytes};
+        view_.capacity     = tokens;
+        view_.ring         = ExpertDecodeRing::Primary;
+        for (std::uint32_t s = 0; s < kRouteSets; ++s) {
+            auto* const base = payload(device, s);
+            auto* const ids  = base + tokens * (kExpertActivationBytes + kScaleBytes);
+            view_.slots[s]   = {.request     = &device->request[s],
+                                .response    = &device->response[s],
+                                .activations = base,
+                                .ids         = ids,
+                                .weights     = ids + route_stride_,
+                                .partial     = ids + 2 * route_stride_};
+        }
+    }
+
+    [[nodiscard]] const ExpertMailboxView& view() const { return view_; }
+
+    void fill(std::uint32_t s, const RouteSet& routes, const void* codes,
+              const std::vector<float>& scales, std::uint32_t compact) const {
+        auto* const base = payload(host_, s);
+        auto* const ids  = base + tokens_ * (kExpertActivationBytes + kScaleBytes);
+        std::memcpy(base, codes, tokens_ * kExpertActivationBytes);
+        std::memcpy(expert_slot_scales(base, tokens_), scales.data(), tokens_ * kScaleBytes);
+        std::memcpy(ids, routes.experts.data(), tokens_ * kRoutesBytes);
+        std::memcpy(ids + route_stride_, routes.weights.data(), tokens_ * kRoutesBytes);
+        host_->request[s].word = expert_decode_word(
+            kSequence, s, compact == 0 ? ExpertDecodeStatus::Skip : ExpertDecodeStatus::Work,
+            tokens_, compact);
+    }
+
+    void clear_response(std::uint32_t s) const {
+        host_->response[s].word = 0;
+        std::memset(result(s), 0xA5, result_bytes_);
+    }
+
+    [[nodiscard]] std::vector<std::byte> read_response(std::uint32_t s) const {
+        if (host_->response[s].word != host_->request[s].word ||
+            host_->failure.code != ExpertWireError::None) {
+            throw std::runtime_error(
+                "mailbox bench: unexpected response word or transport failure");
+        }
+        return {result(s), result(s) + result_bytes_};
+    }
+
+private:
+    static constexpr std::uint64_t kSequence  = 1;
+    static constexpr std::size_t kScaleBytes  = kIqActivationGroups * sizeof(float);
+    static constexpr std::size_t kRoutesBytes = kIqExpertRoutesPerToken * sizeof(std::int32_t);
+    static constexpr std::size_t kResultBytes = kIqExpertHidden * sizeof(std::uint16_t);
+
+    struct Control {
+        ExpertWireControl round{};
+        ExpertWireCancellation cancel{};
+        ExpertWireFailure failure{.code = ExpertWireError::None, .side = ExpertWireSide::Hip};
+        ExpertWireFailure peer_failure{.code = ExpertWireError::None, .side = ExpertWireSide::Cuda};
+        ExpertHipRoundTimes times{};
+        std::array<ExpertDecodeHeader, kRouteSets> request{}, response{};
+    };
+
+    [[nodiscard]] std::byte* payload(Control* control, std::uint32_t s) const {
+        return reinterpret_cast<std::byte*>(control) + sizeof(Control) + s * slot_bytes_;
+    }
+
+    [[nodiscard]] std::byte* result(std::uint32_t s) const {
+        return payload(host_, s) + slot_bytes_ - result_bytes_;
+    }
+
+    std::uint32_t tokens_;
+    std::size_t route_stride_, result_bytes_, slot_bytes_;
+    HipPinnedBuffer memory_;
+    Control* host_ = nullptr;
+    ExpertMailboxView view_{};
+};
+
+void mailbox_abba(int t, const std::vector<RouteSet>& sets, const DeviceBuffer& codes,
+                  IqHelperExpertBank bank, IqClampedExpertsHelperWorkspace& workspace,
+                  const HipStream& stream, hipEvent_t start, hipEvent_t stop) {
+    if (t < 1 || t >= static_cast<int>(kExpertMailboxDmaTokens)) {
+        throw std::invalid_argument("mailbox bench requires a mapped packet width");
+    }
+    const auto tokens = static_cast<std::uint32_t>(t);
+    const auto rows   = static_cast<std::size_t>(tokens);
+    const auto queue  = static_cast<hipStream_t>(stream.get());
+    DecodePackets packets(tokens);
+    std::vector<std::int8_t> host_codes(rows * kIqExpertHidden);
+    hip_check(hipMemcpy(host_codes.data(), codes.as<std::int8_t>(), host_codes.size(),
+                        hipMemcpyDeviceToHost),
+              "mailbox bench code readback");
+    std::vector<float> scales(rows * kIqActivationGroups);
+    for (std::size_t i = 0; i < scales.size(); ++i) {
+        scales[i] = static_cast<float>((i * 37) % 251 + 1) / 32768.0F;
+    }
+    DeviceBuffer imported_codes(host_codes.size()), imported_scales(scales.size() * sizeof(float));
+    DeviceBuffer ids(sets.front().experts.size() * sizeof(std::int32_t));
+    DeviceBuffer weights(sets.front().weights.size() * sizeof(float));
+    DeviceBuffer count(sizeof(std::uint32_t)), publication(sizeof(std::uint64_t));
+    const IqHelperDecodeStaging staging{.codes       = imported_codes.as<std::int8_t>(),
+                                        .ids         = ids.as<std::int32_t>(),
+                                        .weights     = weights.as<float>(),
+                                        .count       = count.as<std::uint32_t>(),
+                                        .publication = publication.as<std::uint64_t>()};
+    enum class Schedule { Separate, Fused };
+    const auto call = [&](std::uint32_t s, Schedule schedule) {
+        const auto& view = packets.view();
+        if (schedule == Schedule::Fused) {
+            iq_clamped_experts_mailbox(view, s, tokens, staging, bank, workspace, stream);
+            return;
+        }
+        auto* const x_scales = imported_scales.as<float>();
+        expert_mailbox_hip_import(view, s, staging.codes, x_scales, staging.ids, staging.weights,
+                                  staging.count, staging.publication, tokens, stream);
+        iq_clamped_experts_helper(
+            {.tokens     = count.as<std::int32_t>(),
+             .max_tokens = t,
+             .x          = {.codes = staging.codes, .scales = x_scales},
+             .routes     = {.experts = staging.ids, .weights = staging.weights},
+             .bank       = bank,
+             .y          = static_cast<std::uint16_t*>(view.slots[s].partial),
+             .completion = {.flag = &view.slots[s].response->word, .value = staging.publication}},
+            workspace, queue);
+    };
+    bool nonzero           = false;
+    const auto check_exact = [&](std::uint32_t s, std::uint32_t compact) {
+        packets.fill(s, sets[s], host_codes.data(), scales, compact);
+        packets.clear_response(s);
+        call(s, Schedule::Separate);
+        stream.synchronize();
+        const auto expected   = packets.read_response(s);
+        const auto live_bytes = std::size_t{compact} * kIqExpertHidden * sizeof(std::uint16_t);
+        for (std::size_t i = 0; i < live_bytes; i += sizeof(std::uint16_t)) {
+            std::uint16_t value = 0;
+            std::memcpy(&value, expected.data() + i, sizeof(value));
+            if ((value & 0x7F80U) == 0x7F80U) {
+                throw std::runtime_error("mailbox bench: nonfinite BF16 partial");
+            }
+            nonzero |= (value & 0x7FFFU) != 0;
+        }
+        packets.clear_response(s);
+        call(s, Schedule::Fused);
+        stream.synchronize();
+        if (packets.read_response(s) != expected) {
+            throw std::runtime_error("mailbox bench: partial bytes differ (width " +
+                                     std::to_string(t) + ", compact " + std::to_string(compact) +
+                                     ", set " + std::to_string(s) + ")");
+        }
+    };
+    for (std::uint32_t s = 0; s < kRouteSets; ++s) { check_exact(s, tokens); }
+    check_exact(0, tokens / 2);
+    check_exact(0, 0);
+    if (!nonzero) { throw std::runtime_error("mailbox bench: no nonzero output to compare"); }
+    packets.fill(0, sets.front(), host_codes.data(), scales, tokens);
+
+    const auto capture = [&](Schedule schedule) {
+        auto graph = std::make_unique<HipGraph>(stream);
+        for (std::uint32_t i = 0; i < kIterations; ++i) { call(i % kRouteSets, schedule); }
+        graph->instantiate();
+        stream.synchronize();
+        return graph;
+    };
+    const auto separate = capture(Schedule::Separate);
+    const auto fused    = capture(Schedule::Fused);
+    const auto time     = [&](const HipGraph& graph) {
+        for (int w = 0; w < kWarmupRounds; ++w) { graph.launch(stream); }
+        std::array<double, kRepeats> us{};
+        for (double& sample : us) {
+            hip_check(hipEventRecord(start, queue), "record");
+            graph.launch(stream);
+            hip_check(hipEventRecord(stop, queue), "record");
+            hip_check(hipEventSynchronize(stop), "synchronize");
+            float ms = 0.0F;
+            hip_check(hipEventElapsedTime(&ms, start, stop), "elapsed");
+            sample = 1000.0 * ms / kIterations;
+        }
+        std::ranges::sort(us);
+        return us[kRepeats / 2];
+    };
+    const std::array legs{time(*separate), time(*fused), time(*fused), time(*separate)};
+    const double drift  = std::abs(legs[0] - legs[3]);
+    const double margin = std::min(legs[0], legs[3]) - std::max(legs[1], legs[2]);
+    std::printf(
+        "  T=%-5d exact; mailbox chained ABBA %.3f %.3f %.3f %.3f us; margin %.3f, drift %.3f\n", t,
+        legs[0], legs[1], legs[2], legs[3], margin, drift);
+}
+
 int main_impl(int argc, char** argv) {
     std::vector<IqExpertCodecPair> pairs;
     std::string mode  = "uniform";
     int experts       = 6;
     int owned_percent = 100;
+    bool mailbox      = false;
     std::vector<int> extents;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -180,10 +427,12 @@ int main_impl(int argc, char** argv) {
             owned_percent = std::stoi(argv[++i]);
         } else if (arg == "--tokens" && i + 1 < argc) {
             extents.push_back(std::stoi(argv[++i]));
+        } else if (arg == "--mailbox") {
+            mailbox = true;
         } else {
             std::cerr << "usage: " << argv[0]
                       << " [--pairs iq1_m/iq1_m,...] [--mode uniform|routed] [--experts E]"
-                         " [--owned P] [--tokens T ...]\n";
+                         " [--owned P] [--tokens T ...] [--mailbox]\n";
             return 2;
         }
     }
@@ -210,8 +459,8 @@ int main_impl(int argc, char** argv) {
     }
     if (device < 0) { throw std::runtime_error("no gfx1201 device"); }
     hip_check(hipSetDevice(device), "hipSetDevice");
-    hipStream_t stream = nullptr;
-    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate");
+    const HipStream owned_stream;
+    const auto stream = static_cast<hipStream_t>(owned_stream.get());
     hipEvent_t start = nullptr;
     hipEvent_t stop  = nullptr;
     hip_check(hipEventCreate(&start), "hipEventCreate");
@@ -226,6 +475,18 @@ int main_impl(int argc, char** argv) {
         fill_random<<<1024, 256, 0, stream>>>(records.as<std::uint64_t>(),
                                              stride * kIqExpertsPerLayer / 8, rng());
         hip_check(hipGetLastError(), "fill_random");
+        const auto bound_scales = [&](IqExpertCodec codec, std::size_t plane, std::size_t chunks) {
+            constexpr auto kThreads = 256U;
+            const auto blocks =
+                static_cast<unsigned>((chunks * kIqExpertsPerLayer + kThreads - 1) / kThreads);
+            bound_record_scales<<<blocks, kThreads, 0, stream>>>(
+                records.as<std::uint8_t>(), stride, plane, chunks,
+                static_cast<std::size_t>(iq_expert_chunk_bytes(codec)), scale_offset(codec));
+            hip_check(hipGetLastError(), "bound record scales");
+        };
+        bound_scales(pair.gate_up, 0, kIqGateUpTiles * kIqGateUpKb);
+        bound_scales(pair.down, static_cast<std::size_t>(iq_gate_up_plane_bytes(pair.gate_up)),
+                     kIqDownTiles * kIqDownKb);
         std::vector<std::uint64_t> table(kIqExpertsPerLayer);
         for (int e = 0; e < kIqExpertsPerLayer; ++e) {
             table[e] = reinterpret_cast<std::uint64_t>(records.as<std::uint8_t>()) + stride * e;
@@ -256,10 +517,18 @@ int main_impl(int argc, char** argv) {
             for (int s = 0; s < kRouteSets; ++s) {
                 sets.push_back(mode == "uniform" ? uniform_set(t, experts, s, pair)
                                                  : routed_set(t, owned_percent, rng, pair));
+                if (mailbox) { continue; }
                 set_experts.push_back(std::make_unique<DeviceBuffer>(n * kIqExpertRoutesPerToken * 4));
                 set_weights.push_back(std::make_unique<DeviceBuffer>(n * kIqExpertRoutesPerToken * 4));
                 set_experts.back()->upload(sets.back().experts.data(), n * kIqExpertRoutesPerToken * 4);
                 set_weights.back()->upload(sets.back().weights.data(), n * kIqExpertRoutesPerToken * 4);
+            }
+            if (mailbox) {
+                owned_stream.synchronize();
+                mailbox_abba(t, sets, codes,
+                             {.records = table_device.as<std::uint64_t>(), .codecs = pair},
+                             workspace, owned_stream, start, stop);
+                continue;
             }
             const auto call = [&](int s) {
                 iq_clamped_experts_helper(
@@ -328,7 +597,6 @@ int main_impl(int argc, char** argv) {
     }
     hip_check(hipEventDestroy(start), "event destroy");
     hip_check(hipEventDestroy(stop), "event destroy");
-    hip_check(hipStreamDestroy(stream), "stream destroy");
     return 0;
 }
 
