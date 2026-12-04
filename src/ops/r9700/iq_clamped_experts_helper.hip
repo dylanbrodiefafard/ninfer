@@ -1,8 +1,7 @@
 // iq_clamped_experts_helper (ninfer/ops/iq_clamped_experts_helper.h) on the R9700 (gfx1201,
 // wave32), over the joint IQ expert record (ninfer/ops/iq_expert_record.h).
 //
-// --- Call structure
-// -------------------------------------------------------------------------------
+// --- Call structure ---------------------------------------------------------------------------
 //
 // Each grid is fixed by max_tokens (a captured graph keeps it). The mapped mailbox route runs
 // group in the import leader workgroup; calls over staged inputs launch group separately:
@@ -23,8 +22,7 @@
 //            float atomics); tokens with no active entry get zero rows; the last workgroup to
 //            finish publishes the completion signal.
 //
-// --- Paths
-// ----------------------------------------------------------------------------------------
+// --- Paths ------------------------------------------------------------------------------------
 //
 // Every item runs one of three paths, chosen by its column count T (the kernels instantiate W8 at
 // one width, min(cap, 8), and pass T at run time), all over the same chunk decode (column
@@ -45,12 +43,11 @@
 // (per-16-scale codecs: e = level0 d0 + level1 d1), sb = fma(e, xs, sb) over the eight sub-blocks
 // of a super-block from sb = 0, acc = fma(sb, d / 8, acc) over the range's super-blocks from acc =
 // 0, and the ranges' sums added in range order. A column's result therefore depends only on its own
-// inputs, which makes the order of entries within an expert (the group launch's LDS atomics)
-// irrelevant: the output is bit-identical for identical inputs. |e| <= 32 x 43 x 128 x 31 < 2^23:
-// the integer products are exact 24-bit multiplies and e is exact in FP32.
+// inputs, so the order assigned by the LDS cursors within an expert does not affect the output
+// bits. |e| <= 32 x 43 x 128 x 31 < 2^23: the integer products are exact 24-bit multiplies and e
+// is exact in FP32.
 //
-// --- Column ownership
-// -----------------------------------------------------------------------------
+// --- Column ownership -------------------------------------------------------------------------
 //
 // The kernels read the record's quad-lane streams with a different lane mapping: lane
 // L = 16 kh + c owns tile row c (row r = c / 8 of quad g = c % 8) in the two groups t_s = 2 s + kh,
@@ -1055,16 +1052,16 @@ __device__ __forceinline__ void wb_ranges(const float (&acc)[Sh::kPassBlocks][8]
 
 // --- Shared item machinery ------------------------------------------------------------------------
 
-// One item: `tokens` columns at sorted positions [first, first + tokens) of the expert whose
-// record (the bank's entry) starts at device address `record`, copied there by the group launch
-// so a kernel reaches the item's chunks in one dependent load.
+// One item: `tokens` columns at sorted positions [first, first + tokens) of one expert. Grouping
+// embeds the bank entry's device address so a projection reaches the item's chunks in one
+// dependent load.
 struct alignas(16) Item {
     std::uint64_t record;
     std::int32_t first;
     std::int32_t tokens;
 };
 
-// An item through scalar loads (the group launch wrote it).
+// Scalar loads fetch an item descriptor that grouping wrote.
 __device__ __forceinline__ Item load_item(Constant<Item> item) {
     return Item{item->record, item->first, item->tokens};
 }
@@ -1140,10 +1137,10 @@ __device__ __forceinline__ bool entry_active(std::int32_t expert) {
 
 constexpr int kGroupThreads = 1024;
 
-// One workgroup. Counts per expert and per token, then wave 0 scans the experts' counts and item
-// counts (lane l owns experts 6 l .. 6 l + 5) and each expert's thread writes its items; finally
-// every active entry takes a position in its expert's range from an LDS cursor. The order of
-// entries within an expert is arbitrary (see "Paths").
+// One workgroup counts entries per expert and token. Wave 0 scans the expert counts and item
+// counts (lane l owns kExperts / kWave consecutive experts). Threads write item descriptors
+// in a workgroup-strided loop over the experts. Each active entry takes a position within its
+// expert's range from an LDS cursor, so the order within an expert is arbitrary (see "Paths").
 template <int Threads>
 __device__ __forceinline__ void group_items(const Params& p, int n, const float* scales,
                                             bool gather) {
@@ -1399,7 +1396,7 @@ __device__ __forceinline__ void gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Ca
         plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
     const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
 
-    // The columns' tokens: order (written by the group launch) through scalar loads.
+    // Recover each column's token with a scalar load from the grouped entry order.
     int token[T];
 #pragma unroll
     for (int n = 0; n < T; ++n) { token[n] = n < tokens ? constant(p.order)[first + n] / kRoutes : token[0]; }
@@ -1535,7 +1532,7 @@ __global__ void __launch_bounds__(GateUpShape::kThreads)
         const int first         = item.first;
         const int tokens        = item.tokens;
         const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.record)));
-        // Item sizes are at most Cap (the group launch splits by it).
+        // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
             gate_up_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
                                                               pending);
@@ -1780,7 +1777,7 @@ __global__ void __launch_bounds__(DownShape::kThreads)
         const int tokens        = item.tokens;
         const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(
             static_cast<std::uintptr_t>(item.record + static_cast<std::uint64_t>(p.down_offset))));
-        // Item sizes are at most Cap (the group launch splits by it).
+        // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
             down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
                                                            pending);
