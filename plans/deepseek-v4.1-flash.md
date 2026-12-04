@@ -1177,7 +1177,8 @@ attribution, not a gate.
 
 For cross-build comparisons of the same static route, P5's `--speed-rounds 0 --logit-output FILE`
 writes the decode and verify logits in run, round, then column order. Compare the files byte for
-byte; matching aggregate correctness reports alone do not establish bit identity.
+byte only when both builds use the same `p5.cpp` and run options; adding a cell such as B8
+changes the dump layout. Matching aggregate correctness reports alone do not establish bit identity.
 
 **Model gate** (P3 and P4). The envelope E is the reference FP8-activation profile's mean
 KL(oracle‖ref-FP8), with its p99 and top-1. Pass when NInfer's mean KL(oracle‖NInfer) ≤ 1.10 × E,

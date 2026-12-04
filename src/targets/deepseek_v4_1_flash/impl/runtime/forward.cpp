@@ -444,7 +444,7 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
         Tensor index_weights      = index_layer ? columns(b.index_weights, 1, t) : Tensor();
         cudaStream_t index_stream = stream;
         if (fork_index) {
-            // These projections share only immutable inputs with the query and SWA chain.
+            // The branch reads only inputs that the query and SWA chain do not write.
             // Compression reads pending state and writes pages disjoint from the SWA ring.
             index_stream = index_fork.begin();
             if (kv_source) { compress(index_stream); }

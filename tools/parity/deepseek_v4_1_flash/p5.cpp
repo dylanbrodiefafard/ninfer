@@ -3,8 +3,7 @@
 // Program, then, over teacher-forced token streams cut from the given panels,
 //
 //   - solo:     each stream decoded alone (B = 1, graph replay), the reference;
-//   - batched:  B = 2, 4, 8, 12 and optionally 16 streams in one compact decode batch, against
-//   solo;
+//   - batched:  compact decode at B = 2, 4, 8, 12 and optionally 16, against solo;
 //   - eager:    B = 1, 4 and optionally 16 with decode issued eagerly, against the graph runs
 //               (bit-identical required);
 //   - verify:   B = 2 streams verified W = 2, 4 and 8 columns at a time with a cycling accepted
