@@ -4950,7 +4950,22 @@ B12, B16 and B1 run identical attention code, so their shifts are noise. Prose P
 timing A/Bs are deferred until the host is quiet. Locked GPU time was 10.5 min (probe 6 s,
 correctness and Op ABBA 34 + 34 + 67 s, P5 code 483 s).
 
-Merge recommendation: hold until code and prose P5 pass at B1/B4/B8/B12/B16 on a quiet host.
+Quiet-host code P5 ABBA (2026-12-05 13:01–13:09 CST, same setup; production stopped, I/O pressure
+avg10 0.46%, vmstat iowait 0% with no swap-in at launch; 470 s locked). Non-speed reports agreed
+within each build. Means A → B (tok/s), paired B − A gains, and the larger within-arm drift:
+
+| Width | A → B | Paired | Drift | Result |
+|---|---:|---:|---:|---|
+| B1 | 116.01 → 116.04 | −0.18 / +0.23 | 0.29 | identical code, within drift |
+| B4 | 288.41 → 290.59 | +2.08 / +2.29 | 0.37 | gain beyond drift (+0.76%) |
+| B8 | 408.81 → 409.89 | +0.57 / +1.58 | 0.51 | gain beyond drift (+0.26%) |
+| B12 | 484.49 → 482.35 | −3.44 / −0.84 | 3.04 | identical code, within drift |
+| B16 | 575.98 → 575.53 | −0.54 / −0.34 | 0.52 | identical code, within drift |
+
+Both gated widths gain beyond drift, and no ungated width moves beyond its drift. B12's 3.0 tok/s
+drift is wider than the other cells'. Code passes; prose P5 is pending.
+
+Merge recommendation: hold until prose P5 passes at B1/B4/B8/B12/B16 on a quiet host.
 
 ## 9. Risks, open questions and user decisions
 
