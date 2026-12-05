@@ -301,8 +301,9 @@ struct Fp8LinearDecodeProductionSchedule<Fp8FlashNextMixerOutGeometry> {
     using Type = Fp8GemvSchedule<4, 2, 16, 4, Fp8CodeCache::Default, 2, 4>;
 };
 
-// The Qwen4 GDN/attention output [2048,4096] (16.8 MB per call) takes the Flash-Next mixer-output
-// schedule without its own measurement: 256 CTAs of eight rows; its 1024-value phase divides K.
+// The Qwen4 GDN/attention output [2048,4096] (8.4 MB per call) takes the Flash-Next mixer-output
+// schedule without its own measurement: 256 CTAs of eight rows; its 512-value phase, unrolled
+// twice, divides K.
 template <>
 struct Fp8LinearDecodeProductionSchedule<Fp8Qwen4MixerOutGeometry> {
     using Type = Fp8GemvSchedule<4, 2, 16, 4, Fp8CodeCache::Default, 2, 4>;
