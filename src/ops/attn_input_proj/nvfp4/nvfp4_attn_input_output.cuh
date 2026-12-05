@@ -56,5 +56,7 @@ struct Nvfp4AttentionInputOutput {
 using Nvfp4AttentionInput5120Output = Nvfp4AttentionInputOutput<6144, 1024>;
 // The Flash-Next [13312,2560] parent: 24 query/gate heads and 2 key/value heads of 256 rows.
 using Nvfp4AttentionInput2560Output = Nvfp4AttentionInputOutput<6144, 512>;
+// The Qwen4 [9216,2048] parent: 16 query/gate heads and 2 key/value heads of 256 rows.
+using Nvfp4AttentionInput2048Output = Nvfp4AttentionInputOutput<4096, 512>;
 
 } // namespace ninfer::ops::detail

@@ -19,8 +19,74 @@ test::quantized_weight::PackedWeight make_distinct_fp8_weight(std::int32_t n, st
     return test::input_projection::with_distinct_fp8_rows(make_fp8_weight(n, k, seed));
 }
 
-// Generic FP8 Linear registers the vocabulary heads and the Flash-Next GDN/attention output, which
-// keep A16 under every policy.
+// Generic FP8 Linear registers the vocabulary heads and the Flash-Next and Qwen4 GDN/attention
+// outputs, which keep A16 under every policy.
+
+// The Qwen4 [248320,2048] head: every T of the T<=8 tier (whose sixteen-warp 1024-column K group
+// is the K=5120 tier's, two groups at K=2048), one width in every wider small-T tile tier, the
+// first GEMM width, each GEMM schedule partial and full, and 128-token prefixes with tails.
+std::vector<Invocation> qwen4_vocabulary_invocations() {
+    std::vector<Invocation> invocations{
+        Invocation{1, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+        Invocation{2, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{9, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{17, CallForm::Policy, ops::LinearPolicy::AllowA4},
+        Invocation{25, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{33, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{41, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{42, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{48, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{64, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{96, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{97, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{127, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{129, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{161, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{300, CallForm::Policy, ops::LinearPolicy::AllowA4},
+        Invocation{8, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+        Invocation{17, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+    };
+    for (int t = 3; t <= 8; ++t) {
+        invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only});
+    }
+    return invocations;
+}
+
+// The Qwen4 GDN/attention output [2048,4096], compared in full over the routes of the Flash-Next
+// output: the T=1 GEMV, every SIMT width T=2..8, the 16-, 24-, 32-, and 48-column small-T MMA
+// tiles, the 32x64 GEMM through T=384, and the 64x64 GEMM beyond, each on both sides of its
+// boundary.
+constexpr Invocation kQwen4MixerOutInvocations[]{
+    Invocation{1, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{1, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
+    Invocation{2, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{3, CallForm::Policy, ops::LinearPolicy::AllowA8},
+    Invocation{4, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{5, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{6, CallForm::Policy, ops::LinearPolicy::AllowA4},
+    Invocation{7, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{8, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{9, CallForm::Policy, ops::LinearPolicy::AllowA4},
+    Invocation{12, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+    Invocation{16, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{17, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+    Invocation{24, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{25, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{32, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{33, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+    Invocation{48, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{49, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{64, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{127, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{300, CallForm::Policy, ops::LinearPolicy::AllowA4},
+    Invocation{384, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{385, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{1000, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{4096, CallForm::Policy, ops::LinearPolicy::A16Only},
+};
+
 int run_fp8_a16() {
     std::vector<Invocation> vocabulary_invocations{
         Invocation{1, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
@@ -94,6 +160,16 @@ int run_fp8_a16() {
             "FP8_A16 proposal head packed", make_fp8_weight, 248320, 2560,
             831U + static_cast<std::uint32_t>(width), width, kProposalBatches);
     }
+    const std::vector<Invocation> vocabulary_2048_invocations = qwen4_vocabulary_invocations();
+    failures +=
+        run_shape("FP8_A16 K=2048", ActivationCompute::A16, make_fp8_weight,
+                  {248320, 2048, 835U, Comparison::Sampled, true, vocabulary_2048_invocations});
+    // Qwen4 proposal head: packed drafts of W=1..3 columns over up to twelve lanes.
+    for (const std::int32_t width : {1, 2, 3}) {
+        failures += run_packed_sequences_matches_single_launch(
+            "FP8_A16 Qwen4 proposal head packed", make_fp8_weight, 248320, 2048,
+            837U + static_cast<std::uint32_t>(width), width, kProposalBatches);
+    }
     // The Flash-Next GDN/attention output [2560,6144], compared in full: the T=1 GEMV, every SIMT
     // width T=2..8, the 16-, 24-, 32-, and 48-column small-T MMA tiles, the 32x64 GEMM through
     // T=384, and the 64x64 GEMM beyond, each on both sides of its boundary.
@@ -132,13 +208,16 @@ int run_fp8_a16() {
     failures += run_shape("FP8_A16 Flash-Next mixer output", ActivationCompute::A16,
                           make_distinct_fp8_weight,
                           {2560, 6144, 829U, Comparison::Full, true, mixer_out_invocations});
+    failures +=
+        run_shape("FP8_A16 Qwen4 mixer output", ActivationCompute::A16, make_distinct_fp8_weight,
+                  {2048, 4096, 841U, Comparison::Full, true, kQwen4MixerOutInvocations});
     constexpr std::array vocabulary_policies{
         ops::LinearPolicy::A16Only,
         ops::LinearPolicy::AllowA8,
         ops::LinearPolicy::AllowA4,
     };
     for (const ops::LinearPolicy policy : vocabulary_policies) {
-        for (const std::int32_t hidden : {5120, 2560}) {
+        for (const std::int32_t hidden : {5120, 2560, 2048}) {
             try {
                 const std::size_t capacity = ops::linear_workspace_capacity_bytes(
                     QType::FP8_E4M3FN_ROW_BF16S, 248320, hidden, policy, 1, 2048);
@@ -151,16 +230,19 @@ int run_fp8_a16() {
                 ++failures;
             }
         }
-        try {
-            if (ops::linear_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, 2560, 6144,
-                                                     policy, 1, 4096) != 0) {
-                std::cerr << "FP8 Flash-Next mixer output reported nonzero workspace\n";
+        for (const auto& [rows, hidden] : {std::array{2560, 6144}, std::array{2048, 4096}}) {
+            try {
+                if (ops::linear_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S, rows, hidden,
+                                                         policy, 1, 4096) != 0) {
+                    std::cerr << "FP8 mixer output [" << rows << ',' << hidden
+                              << "] reported nonzero workspace\n";
+                    ++failures;
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "FP8 mixer output [" << rows << ',' << hidden
+                          << "] policy was rejected: " << error.what() << '\n';
                 ++failures;
             }
-        } catch (const std::exception& error) {
-            std::cerr << "FP8 Flash-Next mixer output policy was rejected: " << error.what()
-                      << '\n';
-            ++failures;
         }
     }
     return failures;
@@ -177,9 +259,29 @@ int run_sanitizer() {
         Invocation{36, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{48, CallForm::Policy, ops::LinearPolicy::A16Only},
     };
-    return run_shape("FP8_A16 mixer output sanitizer", ActivationCompute::A16,
-                     make_distinct_fp8_weight,
-                     {2560, 6144, 829U, Comparison::Sampled, true, invocations});
+    int failures = run_shape("FP8_A16 mixer output sanitizer", ActivationCompute::A16,
+                             make_distinct_fp8_weight,
+                             {2560, 6144, 829U, Comparison::Sampled, true, invocations});
+    // The Qwen4 output takes every listed tile at N=2048 and K=4096, plus its GEMV, a SIMT width
+    // and a GEMM; the Qwen4 head adds the sixteen-warp T<=8 tier at K=2048 (two K groups).
+    constexpr std::array qwen4_invocations{
+        Invocation{1, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{5, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{9, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{17, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{25, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{36, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only},
+    };
+    failures += run_shape("FP8_A16 Qwen4 mixer output sanitizer", ActivationCompute::A16,
+                          make_distinct_fp8_weight,
+                          {2048, 4096, 841U, Comparison::Sampled, true, qwen4_invocations});
+    constexpr std::array qwen4_head_invocations{
+        Invocation{5, CallForm::Policy, ops::LinearPolicy::A16Only},
+    };
+    failures += run_shape("FP8_A16 K=2048 head sanitizer", ActivationCompute::A16, make_fp8_weight,
+                          {248320, 2048, 835U, Comparison::Sampled, true, qwen4_head_invocations});
+    return failures;
 }
 
 } // namespace

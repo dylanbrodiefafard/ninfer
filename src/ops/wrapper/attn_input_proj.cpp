@@ -79,17 +79,19 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
     }
 
     if (weight.qtype == QType::NVFP4) {
-        // Registered parents: [14336,5120] with 1024 key/value rows (A16Only, AllowA4, AllowA8)
-        // and [13312,2560] with 512 key/value rows (A16Only); both have 6144 query/gate rows.
-        constexpr std::int32_t kQRows = 6144;
-        const std::int32_t cols       = x.ne[1];
+        // Registered parents: [14336,5120] with 6144 query/gate and 1024 key/value rows
+        // (A16Only, AllowA4, AllowA8), [13312,2560] with 6144 and 512 rows (A16Only), and
+        // [9216,2048] with 4096 and 512 rows (A16Only).
+        const std::int32_t cols = x.ne[1];
         if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
         detail::validate_nvfp4_weight(weight, "nvfp4 attn_input_proj");
         const bool hidden_5120 = weight.n == detail::Nvfp4AttnInputGeometry::kOutputRows &&
                                  weight.k == detail::Nvfp4AttnInputGeometry::kInputRows;
         const bool hidden_2560 = weight.n == detail::Nvfp4FlashNextAttnInputGeometry::kOutputRows &&
                                  weight.k == detail::Nvfp4FlashNextAttnInputGeometry::kInputRows;
-        if (!hidden_5120 && !hidden_2560) {
+        const bool hidden_2048 = weight.n == detail::Nvfp4Qwen4AttnInputGeometry::kOutputRows &&
+                                 weight.k == detail::Nvfp4Qwen4AttnInputGeometry::kInputRows;
+        if (!hidden_5120 && !hidden_2560 && !hidden_2048) {
             throw std::invalid_argument("nvfp4 attn_input_proj: unsupported weight shape");
         }
         const bool policy_registered =
@@ -98,10 +100,11 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
         if (!policy_registered) {
             throw std::invalid_argument("NVFP4 attn_input_proj: policy is not registered for K");
         }
+        const std::int32_t q_rows  = hidden_2048 ? 4096 : 6144;
         const std::int32_t kv_rows = hidden_5120 ? 1024 : 512;
         require_matrix(x, weight.k, cols, "x");
-        require_matrix(q, kQRows, cols, "q");
-        require_matrix(gate, kQRows, cols, "gate");
+        require_matrix(q, q_rows, cols, "q");
+        require_matrix(gate, q_rows, cols, "gate");
         require_matrix(k, kv_rows, cols, "k");
         require_matrix(v, kv_rows, cols, "v");
         detail::nvfp4_attn_input_dispatch(x, weight, q, gate, k, v, policy, workspace, stream);
@@ -158,6 +161,9 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
               policy == LinearPolicy::AllowA8)) ||
             (parent_rows == detail::Nvfp4FlashNextAttnInputGeometry::kOutputRows &&
              input_rows == detail::Nvfp4FlashNextAttnInputGeometry::kInputRows &&
+             policy == LinearPolicy::A16Only) ||
+            (parent_rows == detail::Nvfp4Qwen4AttnInputGeometry::kOutputRows &&
+             input_rows == detail::Nvfp4Qwen4AttnInputGeometry::kInputRows &&
              policy == LinearPolicy::A16Only);
         if (!registered) {
             throw std::invalid_argument("attn_input_proj workspace: unsupported NVFP4 profile");

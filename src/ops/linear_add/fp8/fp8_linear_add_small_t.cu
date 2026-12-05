@@ -82,8 +82,10 @@ void fp8_linear_add_small_t_launch(const Tensor& x, const Weight& weight, Tensor
     case Fp8Problem::MlpGateUp:
     case Fp8Problem::Vocabulary5120:
     case Fp8Problem::Vocabulary2560:
+    case Fp8Problem::Vocabulary2048:
     case Fp8Problem::FlashNextGdnInput:
     case Fp8Problem::FlashNextMixerOut:
+    case Fp8Problem::Qwen4MixerOut:
         break;
     }
     throw std::invalid_argument("fp8 linear_add small-T: unsupported problem");

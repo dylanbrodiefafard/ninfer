@@ -49,6 +49,10 @@ void nvfp4_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tenso
         launch_exact<Nvfp4FlashNextAttnInputGeometry, Nvfp4AttentionInput2560Output>(
             x, weight, q, gate, k, v, stream);
         return;
+    case Nvfp4Qwen4AttnInputGeometry::kInputRows:
+        launch_exact<Nvfp4Qwen4AttnInputGeometry, Nvfp4AttentionInput2048Output>(x, weight, q, gate,
+                                                                                 k, v, stream);
+        return;
     default:
         throw std::invalid_argument("nvfp4 attn_input_proj decode: unsupported input rows");
     }

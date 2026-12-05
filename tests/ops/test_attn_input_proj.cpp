@@ -257,13 +257,14 @@ int run_bf16_target() {
     return failures;
 }
 
-// Runs either NVFP4 parent: [14336,5120] with 1024 key/value rows or [13312,2560] with 512.
+// Runs any NVFP4 parent: [14336,5120] with 6144 query/gate and 1024 key/value rows, [13312,2560]
+// with 6144 and 512, or [9216,2048] with 4096 and 512.
 int run_nvfp4_target_case(DevicePackedWeight& parent, std::int32_t tokens,
                           ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
     const std::int32_t hidden      = parent.host.weight.k;
     const std::int32_t parent_rows = parent.host.weight.n;
-    constexpr std::int32_t kQRows  = 6144;
     const std::int32_t kv_rows     = hidden == 5120 ? 1024 : 512;
+    const std::int32_t kQRows      = (parent_rows - 2 * kv_rows) / 2;
     const std::vector<float> activation =
         make_bf16_activation(hidden, tokens, 337U + static_cast<std::uint32_t>(tokens));
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
@@ -483,6 +484,37 @@ int run_nvfp4_2560_target() {
     return failures;
 }
 
+// The Qwen4 [9216,2048] parent admits only A16Only: the T=1 GEMV and the BF16-activation MMA at
+// every T>=2 (the same wide tiles as [13312,2560]: each eight-token panel count 1..8 through T=64,
+// repeated beyond, including a partial last tile). Distinct parent rows make a misrouted
+// query/key/gate/value range visible to the oracle.
+int run_nvfp4_2048_target(std::span<const std::int32_t> widths) {
+    constexpr std::int32_t kHidden     = 2048;
+    constexpr std::int32_t kParentRows = 9216;
+    DevicePackedWeight parent(
+        with_distinct_nvfp4_rows(make_nvfp4_a16_weight(kParentRows, kHidden, 335U)));
+    int failures = 0;
+    for (const std::int32_t tokens : widths) { failures += run_nvfp4_target_case(parent, tokens); }
+    if (ops::attn_input_proj_workspace_capacity_bytes(QType::NVFP4, kParentRows, kHidden,
+                                                      ops::LinearPolicy::A16Only, 1, 4096) != 0) {
+        std::cerr << "NVFP4 K=2048 attention input A16 workspace interval is not zero-capacity\n";
+        ++failures;
+    }
+    failures += expect_invalid_argument(
+        [&] {
+            return ops::attn_input_proj_workspace_capacity_bytes(QType::NVFP4, kParentRows, kHidden,
+                                                                 ops::LinearPolicy::AllowA4, 1, 1);
+        },
+        "NVFP4 K=2048 attention input accepted AllowA4");
+    return failures;
+}
+
+constexpr std::int32_t kNvfp4Qwen4Widths[]{1,  2,  3,  8,  9,  16, 17, 24, 25,  32,   33,
+                                           40, 41, 48, 49, 56, 57, 64, 65, 300, 1000, 4096};
+// The sanitizer covers the GEMV and every wide MMA tile height (M16, M32, M48, M64) with a partial
+// last token tile.
+constexpr std::int32_t kNvfp4Qwen4SanitizerWidths[]{1, 3, 17, 41, 57, 65};
+
 constexpr ReductionCriterion kFp8AttnInputProjA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
 constexpr ReductionCriterion kAttnInputProjA8Tolerance{0.04, 1.0 / 256.0, 0.06};
 
@@ -593,8 +625,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (ninfer::test::sanitizer_scope(argc, argv)) {
-        // The qwen3.8-27b NVFP4 flow binds NVFP4 and BF16 attention-input parents only.
-        const int sanitizer_failures = run_bf16_target() + run_nvfp4_target();
+        // The qwen3.8-27b NVFP4 flow binds NVFP4 and BF16 attention-input parents only; the Qwen4
+        // parent adds its own GEMV and wide MMA tiles.
+        const int sanitizer_failures = run_bf16_target() + run_nvfp4_target() +
+                                       run_nvfp4_2048_target(kNvfp4Qwen4SanitizerWidths);
         std::cout << (sanitizer_failures == 0 ? "OK" : "FAIL")
                   << " attn_input_proj sanitizer cases\n";
         return sanitizer_failures == 0 ? 0 : 1;
@@ -605,6 +639,7 @@ int main(int argc, char** argv) {
     failures += run_bf16_target();
     failures += run_nvfp4_target();
     failures += run_nvfp4_2560_target();
+    failures += run_nvfp4_2048_target(kNvfp4Qwen4Widths);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " attn_input_proj\n";
     return failures == 0 ? 0 : 1;
 }
