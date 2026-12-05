@@ -176,12 +176,13 @@ void linear_packed_sequences(const Tensor& x, const Weight& w, Tensor& out, cuda
 /**
  * @brief Projects the K and V row ranges of one registered fused QKV weight.
  *
- * @details `w` is the original immutable `[6144,H]` descriptor, including its full payload and
- * original scale planes: block-scaled NVFP4 or RowSplit W8G32_F16S/Q4G64_F16S at H=5120, or
- * block-scaled NVFP4 at H=2560. `x` is contiguous BF16 `[H,T]`; `key` and
- * `value` are distinct contiguous BF16 `[1024,T]` outputs. The ideal results are the complete
- * dot products of represented BF16 inputs with exactly decoded original weight rows
- * `[4096,5120)` and `[5120,6144)`, respectively. Outputs use Linear's A16 numerical criterion;
+ * @details `w` is the original immutable fused query|key|value descriptor `[Q+2R,H]`, including
+ * its full payload and original scale planes: `[6144,5120]` (Q=4096, R=1024) as block-scaled
+ * NVFP4 or RowSplit W8G32_F16S/Q4G64_F16S, or block-scaled NVFP4 `[6144,2560]` (Q=4096, R=1024)
+ * or `[2560,2048]` (Q=2048, R=256). `x` is contiguous BF16 `[H,T]`; `key` and `value` are
+ * distinct contiguous BF16 `[R,T]` outputs. The ideal results are the complete dot products of
+ * represented BF16 inputs with exactly decoded original weight rows `[Q,Q+R)` and `[Q+R,Q+2R)`,
+ * respectively. Outputs use Linear's A16 numerical criterion;
  * activation quantization is not admitted. No Q output is produced.
  *
  * Tensor and weight-plane pointers must be non-null and 16-byte aligned. Outputs cannot overlap

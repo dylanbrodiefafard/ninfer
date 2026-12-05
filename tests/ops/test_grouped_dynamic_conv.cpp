@@ -308,6 +308,7 @@ int main() {
     int failures = 0;
     using Wide   = Suite<5120>;
     using Narrow = Suite<2560>;
+    using Qwen4  = Suite<2048>;
     failures += Wide::run_finish_case("grouped_dynamic_conv_finish D=5120 T=8", 8, 1, 101u);
     failures += Wide::run_finish_case("grouped_dynamic_conv_finish D=5120 T=1", 1, 1, 102u);
     failures += Wide::run_finish_case("grouped_dynamic_conv_finish D=5120 T=4 B=2", 4, 2, 103u);
@@ -329,6 +330,18 @@ int main() {
     failures += Narrow::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2560 T=3 B=12", 3, 12);
     failures += Narrow::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2560 T=8 B=6", 8, 6);
     failures += Narrow::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2560 T=5 B=4", 5, 4);
+    // Qwen4 drafter: the same proposal widths and packed requests at D=2048 (G=128, P=512).
+    failures += Qwen4::run_finish_case("grouped_dynamic_conv_finish D=2048 T=8", 8, 1, 121u);
+    failures += Qwen4::run_finish_case("grouped_dynamic_conv_finish D=2048 T=1", 1, 1, 122u);
+    failures += Qwen4::run_finish_case("grouped_dynamic_conv_finish D=2048 T=3 B=12", 3, 12, 123u);
+    failures += Qwen4::run_prepare_case("grouped_dynamic_conv_prepare D=2048 T=8", 8, 1, 221u);
+    failures += Qwen4::run_prepare_case("grouped_dynamic_conv_prepare D=2048 T=2 B=5", 2, 5, 222u);
+    failures += Qwen4::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2048 T=1", 1, 1);
+    failures += Qwen4::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2048 T=2", 2, 1);
+    failures += Qwen4::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2048 T=8", 8, 1);
+    failures += Qwen4::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2048 T=3 B=12", 3, 12);
+    failures += Qwen4::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2048 T=8 B=6", 8, 6);
+    failures += Qwen4::run_nvfp4_prepare_case("grouped_dynamic_conv NVFP4 D=2048 T=5 B=4", 5, 4);
     std::cout << (failures ? "FAIL" : "OK") << " grouped_dynamic_conv\n";
     return failures ? 1 : 0;
 }

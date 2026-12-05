@@ -19,11 +19,11 @@ enum class Nvfp4LinearRoute : std::uint8_t {
     W4A4,
 };
 
-// The DFlash qkv, attention-output and feature projections, the Flash-Next drafter's feature,
-// qkv, attention-output, MLP and conv projections, and the Flash-Next mixer output run BF16
-// activations on tensor cores for T>=2; T=1 keeps the GEMV decode kernel. The [640,2560] conv
+// The DFlash qkv, attention-output and feature projections, the Flash-Next and Qwen4 drafters'
+// feature, qkv, attention-output, MLP and conv projections, and the Flash-Next mixer output run
+// BF16 activations on tensor cores for T>=2; T=1 keeps the GEMV decode kernel. The [640,2560] conv
 // projection takes the MMA because it ties SmallT at T<=4 and is 2x faster from T=16 on the RTX
-// 5090 (cold L2: T=16 8.2 us against 18.4 us).
+// 5090 (cold L2: T=16 8.2 us against 18.4 us); the Qwen4 [512,2048] conv projection follows it.
 bool a16_uses_mma(Nvfp4Problem problem, std::int32_t tokens) {
     if (tokens < 2) { return false; }
     switch (problem) {
@@ -37,6 +37,12 @@ bool a16_uses_mma(Nvfp4Problem problem, std::int32_t tokens) {
     case Nvfp4Problem::FlashNextDflashGateUp:
     case Nvfp4Problem::FlashNextDflashDown:
     case Nvfp4Problem::FlashNextDflashConvProj:
+    case Nvfp4Problem::Qwen4DflashFeature:
+    case Nvfp4Problem::Qwen4DflashQkv:
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+    case Nvfp4Problem::Qwen4DflashGateUp:
+    case Nvfp4Problem::Qwen4DflashDown:
+    case Nvfp4Problem::Qwen4DflashConvProj:
         return true;
     case Nvfp4Problem::AttnInput:
     case Nvfp4Problem::GdnInput:
@@ -47,13 +53,14 @@ bool a16_uses_mma(Nvfp4Problem problem, std::int32_t tokens) {
     case Nvfp4Problem::DflashSelector:
     case Nvfp4Problem::MtpFc:
     case Nvfp4Problem::FlashNextDflashSelector:
+    case Nvfp4Problem::Qwen4DflashSelector:
         return false;
     }
     return false;
 }
 
-// Width from which AllowA4 selects W4A4 for problem; the DFlash2-only problems and the Flash-Next
-// problems never do.
+// Width from which AllowA4 selects W4A4 for problem; the DFlash2-only problems, the Flash-Next
+// problems and the Qwen4 drafter problems never do.
 std::int32_t first_w4a4_tokens(Nvfp4Problem problem) {
     switch (problem) {
     case Nvfp4Problem::AttnInput:
@@ -81,6 +88,13 @@ std::int32_t first_w4a4_tokens(Nvfp4Problem problem) {
     case Nvfp4Problem::FlashNextDflashDown:
     case Nvfp4Problem::FlashNextDflashConvProj:
     case Nvfp4Problem::FlashNextDflashSelector:
+    case Nvfp4Problem::Qwen4DflashFeature:
+    case Nvfp4Problem::Qwen4DflashQkv:
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+    case Nvfp4Problem::Qwen4DflashGateUp:
+    case Nvfp4Problem::Qwen4DflashDown:
+    case Nvfp4Problem::Qwen4DflashConvProj:
+    case Nvfp4Problem::Qwen4DflashSelector:
         return std::numeric_limits<std::int32_t>::max();
     }
     throw std::logic_error("unreachable NVFP4 linear problem");

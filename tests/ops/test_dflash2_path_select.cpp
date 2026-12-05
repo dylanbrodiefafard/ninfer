@@ -24,7 +24,8 @@ using namespace ninfer::test::direct_bf16_weight;
 
 namespace {
 
-// Width of the 27B cases; run_nvfp4_projection_q_oracle also covers the 2560 Flash-Next width.
+// Width of the 27B cases; run_nvfp4_projection_q_oracle also covers the 2560 Flash-Next and 2048
+// Qwen4 widths.
 constexpr std::int32_t kHidden = 5120;
 constexpr std::int32_t kRank   = ops::kDflash2PathSelectRank;
 constexpr std::int32_t kTopK   = ops::kDflash2PathSelectTopK;
@@ -2272,6 +2273,11 @@ int main() {
     failures += run_nvfp4_projection_q_oracle(2560, 7, 1, 65u);
     failures += run_nvfp4_projection_q_oracle(2560, 3, 12, 67u);
     failures += run_nvfp4_projection_q_oracle(2560, 7, 6, 69u);
+    // The Qwen4 drafter: the same draft windows and packed requests at D=2048.
+    failures += run_nvfp4_projection_q_oracle(2048, 1, 1, 71u);
+    failures += run_nvfp4_projection_q_oracle(2048, 7, 1, 73u);
+    failures += run_nvfp4_projection_q_oracle(2048, 3, 12, 75u);
+    failures += run_nvfp4_projection_q_oracle(2048, 7, 6, 77u);
     failures += run_nvfp4_codebook_matches_bf16_accept(
         "dflash2_path_select NVFP4 W_h codebook BF16 vs NVFP4 greedy T=5 V=128", 5, 1, 41u);
     failures += run_nvfp4_codebook_matches_bf16_accept(

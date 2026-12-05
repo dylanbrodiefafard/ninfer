@@ -14,9 +14,6 @@ namespace ninfer::ops {
 namespace {
 
 constexpr std::int32_t kHeadDim = 128;
-constexpr std::int32_t kQHeads  = 32;
-constexpr std::int32_t kKVHeads = 8;
-constexpr std::int32_t kWindow  = 4096;
 constexpr float kExpectedScale  = 0.08838834764831844055f;
 
 void require_shape(const Tensor& tensor, std::int32_t n0, std::int32_t n1, std::int32_t n2,
@@ -35,9 +32,9 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
     }
 }
 
-void validate_context(const CyclicKVCacheLayerView& context, const char* op) {
-    if (context.num_kv_heads != kKVHeads || context.head_dim != kHeadDim ||
-        (context.capacity != 2048 && context.capacity != static_cast<std::uint32_t>(kWindow)) ||
+void validate_context(SwaGeometry geometry, const CyclicKVCacheLayerView& context, const char* op) {
+    if (context.num_kv_heads != geometry.kv_heads || context.head_dim != kHeadDim ||
+        !swa_window_registered(geometry, context.capacity) ||
         context.padded_capacity < context.capacity || context.lane_capacity <= 0) {
         throw std::invalid_argument(std::string(op) + ": invalid cyclic context");
     }
@@ -49,8 +46,10 @@ void validate_context(const CyclicKVCacheLayerView& context, const char* op) {
     if (context.k.dtype != DType::BF16 || context.v.dtype != DType::BF16) {
         throw std::invalid_argument(std::string(op) + ": context K/V must be BF16");
     }
-    require_shape(context.k, kHeadDim, padded, kKVHeads, context.lane_capacity, op, "context k");
-    require_shape(context.v, kHeadDim, padded, kKVHeads, context.lane_capacity, op, "context v");
+    require_shape(context.k, kHeadDim, padded, geometry.kv_heads, context.lane_capacity, op,
+                  "context k");
+    require_shape(context.v, kHeadDim, padded, geometry.kv_heads, context.lane_capacity, op,
+                  "context v");
     require_contiguous_nonnull(context.k, op, "context k");
     require_contiguous_nonnull(context.v, op, "context v");
 }
@@ -62,37 +61,54 @@ struct PartialWorkspace {
 };
 
 template <class Allocator>
-PartialWorkspace allocate_workspace(Allocator& workspace, std::int32_t tokens, std::int32_t splits,
-                                    std::int32_t batch_size) {
+PartialWorkspace allocate_workspace(Allocator& workspace, SwaGeometry geometry, std::int32_t tokens,
+                                    std::int32_t splits, std::int32_t batch_size) {
     return {
-        workspace.alloc(DType::BF16, {kHeadDim, kQHeads, tokens, splits * batch_size}),
-        workspace.alloc(DType::FP32, {kQHeads, tokens, splits * batch_size}),
-        workspace.alloc(DType::FP32, {kQHeads, tokens, splits * batch_size}),
+        workspace.alloc(DType::BF16, {kHeadDim, geometry.query_heads, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {geometry.query_heads, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {geometry.query_heads, tokens, splits * batch_size}),
     };
+}
+
+// Largest context capacity a geometry admits; the split count never decreases with W.
+std::uint32_t largest_window(SwaGeometry geometry) {
+    return swa_window_registered(geometry, 4096) ? 4096U : 2048U;
 }
 
 } // namespace
 
-std::size_t swa_workspace_capacity_bytes(SwaContextExecutionEnvelope envelope,
+std::size_t swa_workspace_capacity_bytes(SwaGeometry geometry, SwaContextExecutionEnvelope envelope,
                                          std::int32_t min_tokens, std::int32_t max_tokens,
                                          std::int32_t batch_size) {
+    if (!swa_geometry_registered(geometry)) {
+        throw std::invalid_argument("swa workspace: unregistered geometry");
+    }
     if (min_tokens < 1 || max_tokens < min_tokens || max_tokens > 16 || batch_size < 1 ||
         batch_size > 12 || envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("swa workspace: invalid envelope or token interval");
     }
-    const auto plan = detail::swa_resolve_plan(max_tokens, envelope, kWindow);
-    WorkspaceLayoutBuilder layout;
-    (void)allocate_workspace(layout, max_tokens, plan.split_capacity, batch_size);
-    return layout.peak_bytes(1);
+    // The split count may shrink as T grows, so the partial planes peak at any T of the interval.
+    std::size_t capacity = 0;
+    for (std::int32_t tokens = min_tokens; tokens <= max_tokens; ++tokens) {
+        const auto plan = detail::swa_resolve_plan(geometry, tokens, batch_size, envelope,
+                                                   largest_window(geometry));
+        WorkspaceLayoutBuilder layout;
+        (void)allocate_workspace(layout, geometry, tokens, plan.split_capacity, batch_size);
+        capacity = std::max(capacity, layout.peak_bytes(1));
+    }
+    return capacity;
 }
 
-void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Tensor& positions,
-         const Tensor& valid_columns, const Tensor& lanes, float scale,
+void swa(SwaGeometry geometry, const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+         const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes, float scale,
          const CyclicKVCacheLayerView& context, SwaContextExecutionEnvelope envelope,
          WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "swa";
+    if (!swa_geometry_registered(geometry)) {
+        throw std::invalid_argument("swa: unregistered geometry");
+    }
     if (q.dtype != DType::BF16 || query_k.dtype != DType::BF16 || query_v.dtype != DType::BF16 ||
         out.dtype != DType::BF16) {
         throw std::invalid_argument("swa: q/k/v/out must be BF16");
@@ -107,13 +123,13 @@ void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Te
         throw std::invalid_argument("swa: optimized domain is T=1..16");
     }
     if (batch < 1 || batch > 12) { throw std::invalid_argument("swa: B must be 1..12"); }
-    require_shape(q, kHeadDim, kQHeads, tokens, batch, op, "q");
-    require_shape(query_k, kHeadDim, kKVHeads, tokens, batch, op, "query k");
-    require_shape(query_v, kHeadDim, kKVHeads, tokens, batch, op, "query v");
+    require_shape(q, kHeadDim, geometry.query_heads, tokens, batch, op, "q");
+    require_shape(query_k, kHeadDim, geometry.kv_heads, tokens, batch, op, "query k");
+    require_shape(query_v, kHeadDim, geometry.kv_heads, tokens, batch, op, "query v");
     require_shape(positions, tokens, batch, 1, 1, op, "positions");
     require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns");
     require_shape(lanes, batch, 1, 1, 1, op, "lanes");
-    require_shape(out, kHeadDim, kQHeads, tokens, batch, op, "out");
+    require_shape(out, kHeadDim, geometry.query_heads, tokens, batch, op, "out");
     require_contiguous_nonnull(q, op, "q");
     require_contiguous_nonnull(query_k, op, "query k");
     require_contiguous_nonnull(query_v, op, "query v");
@@ -121,7 +137,7 @@ void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Te
     require_contiguous_nonnull(valid_columns, op, "valid columns");
     require_contiguous_nonnull(lanes, op, "lanes");
     require_contiguous_nonnull(out, op, "out");
-    validate_context(context, op);
+    validate_context(geometry, context, op);
     if (envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -131,10 +147,10 @@ void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Te
         throw std::invalid_argument("swa: scale must be 1/sqrt(128)");
     }
 
-    auto scope               = workspace.scope();
-    const auto window        = static_cast<std::int32_t>(context.capacity);
-    const auto plan          = detail::swa_resolve_plan(tokens, envelope, window);
-    PartialWorkspace partial = allocate_workspace(workspace, tokens, plan.split_capacity, batch);
+    auto scope      = workspace.scope();
+    const auto plan = detail::swa_resolve_plan(geometry, tokens, batch, envelope, context.capacity);
+    PartialWorkspace partial =
+        allocate_workspace(workspace, geometry, tokens, plan.split_capacity, batch);
     detail::swa_launch(q, query_k, query_v, positions, valid_columns, lanes, scale, context, plan,
                        partial.acc, partial.m, partial.l, out, stream);
 }

@@ -94,6 +94,27 @@ void launch_nvfp4_decode(const Tensor& x, const Weight& weight, Tensor& out, cud
     case Nvfp4Problem::FlashNextDflashSelector:
         launch_exact<Nvfp4FlashNextDflashSelectorGeometry>(x, weight, out, stream);
         return;
+    case Nvfp4Problem::Qwen4DflashFeature:
+        launch_exact<Nvfp4Qwen4DflashFeatureGeometry>(x, weight, out, stream);
+        return;
+    case Nvfp4Problem::Qwen4DflashQkv:
+        launch_exact<Nvfp4Qwen4DflashQkvGeometry>(x, weight, out, stream);
+        return;
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+        launch_exact<Nvfp4Qwen4DflashAttnOutGeometry>(x, weight, out, stream);
+        return;
+    case Nvfp4Problem::Qwen4DflashGateUp:
+        launch_exact<Nvfp4Qwen4DflashGateUpGeometry>(x, weight, out, stream);
+        return;
+    case Nvfp4Problem::Qwen4DflashDown:
+        launch_exact<Nvfp4Qwen4DflashDownGeometry>(x, weight, out, stream);
+        return;
+    case Nvfp4Problem::Qwen4DflashConvProj:
+        launch_exact<Nvfp4Qwen4DflashConvProjGeometry>(x, weight, out, stream);
+        return;
+    case Nvfp4Problem::Qwen4DflashSelector:
+        launch_exact<Nvfp4Qwen4DflashSelectorGeometry>(x, weight, out, stream);
+        return;
     }
 }
 

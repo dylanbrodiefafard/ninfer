@@ -17,7 +17,7 @@ bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
-// Q4/W8 projections are registered Linear problems only at D=5120; NVFP4 at both widths.
+// Q4/W8 projections are registered Linear problems only at D=5120; NVFP4 at every width.
 bool is_quantized_projection(QType qtype, std::int32_t hidden) {
     return qtype == QType::NVFP4 ||
            (hidden == 5120 && (qtype == QType::Q4G64_F16S || qtype == QType::W8G32_F16S));
@@ -39,7 +39,7 @@ void require_hidden(const Tensor& hidden, std::int32_t tokens, std::int32_t batc
     if (!dflash2_path_select_hidden_registered(hidden.ne[0]) || hidden.ne[1] != tokens ||
         hidden.ne[2] != batch || hidden.ne[3] != 1) {
         throw std::invalid_argument(
-            "dflash2_path_select: hidden must be BF16 [D,T] or [D,T,B] with D in {5120,2560}");
+            "dflash2_path_select: hidden must be BF16 [D,T] or [D,T,B] with D in {5120,2560,2048}");
     }
 }
 

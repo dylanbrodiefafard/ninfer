@@ -66,11 +66,26 @@ RowSplitGeometry require_row_split_weight(const Weight& weight) {
     return geometry;
 }
 
-Weight row_split_view(const Weight& parent, RowSplitGeometry geometry, std::int32_t first_row) {
+// Row partition q|k|v of one registered fused QKV weight [rows,hidden]: the Qwen3.8 drafters'
+// [6144,5120] and [6144,2560] hold 4096 query and 1024 key and value rows, the Qwen4 drafter's
+// [2560,2048] 2048 query and 256 key and value rows.
+struct QkvPartition {
+    std::int32_t query_rows;
+    std::int32_t kv_rows;
+};
+
+QkvPartition require_qkv_partition(std::int32_t rows, std::int32_t hidden) {
+    if (rows == 6144 && (hidden == 5120 || hidden == 2560)) { return {4096, 1024}; }
+    if (rows == 2560 && hidden == 2048) { return {2048, 256}; }
+    throw std::invalid_argument("linear_kv_projection: unsupported original QKV shape");
+}
+
+Weight row_split_view(const Weight& parent, RowSplitGeometry geometry, std::int32_t first_row,
+                      std::int32_t rows) {
     Weight view          = parent;
-    view.n               = 1024;
-    view.shape[0]        = 1024;
-    view.padded_shape[0] = 1024;
+    view.n               = rows;
+    view.shape[0]        = rows;
+    view.padded_shape[0] = rows;
     view.qdata           = static_cast<const std::byte*>(parent.qdata) +
                            static_cast<std::uint64_t>(first_row) * geometry.code_row_bytes;
     view.scales          = static_cast<const std::byte*>(parent.scales) +
@@ -82,12 +97,13 @@ Weight row_split_view(const Weight& parent, RowSplitGeometry geometry, std::int3
 
 void linear_kv_projection(const Tensor& x, const Weight& w, Tensor& key, Tensor& value,
                           cudaStream_t stream, std::int32_t sequence_width) {
-    constexpr std::int32_t kKvRows = 1024;
-    const std::int32_t hidden      = w.k;
-    const auto tokens              = x.ne[1];
-    if (w.n != 6144 || (hidden != 5120 && hidden != 2560) || tokens <= 0 || sequence_width <= 0 ||
-        tokens % sequence_width != 0 || tokens / sequence_width > 12) {
-        throw std::invalid_argument("linear_kv_projection: unsupported original or packed shape");
+    const std::int32_t hidden    = w.k;
+    const QkvPartition partition = require_qkv_partition(w.n, hidden);
+    const std::int32_t kv_rows   = partition.kv_rows;
+    const auto tokens            = x.ne[1];
+    if (tokens <= 0 || sequence_width <= 0 || tokens % sequence_width != 0 ||
+        tokens / sequence_width > 12) {
+        throw std::invalid_argument("linear_kv_projection: unsupported packed shape");
     }
     RowSplitGeometry row_split{};
     switch (w.qtype) {
@@ -106,15 +122,15 @@ void linear_kv_projection(const Tensor& x, const Weight& w, Tensor& key, Tensor&
         throw std::invalid_argument("linear_kv_projection: unsupported original weight format");
     }
     require_matrix(x, hidden, tokens, "input");
-    require_matrix(key, kKvRows, tokens, "key output");
-    require_matrix(value, kKvRows, tokens, "value output");
+    require_matrix(key, kv_rows, tokens, "key output");
+    require_matrix(value, kv_rows, tokens, "value output");
 
     const auto input       = address_range(x.data, static_cast<std::uint64_t>(hidden) *
                                                        static_cast<std::uint64_t>(tokens) * 2);
     const auto payload     = address_range(w.payload, w.payload_bytes);
-    const auto key_range   = address_range(key.data, static_cast<std::uint64_t>(kKvRows) *
+    const auto key_range   = address_range(key.data, static_cast<std::uint64_t>(kv_rows) *
                                                          static_cast<std::uint64_t>(tokens) * 2);
-    const auto value_range = address_range(value.data, static_cast<std::uint64_t>(kKvRows) *
+    const auto value_range = address_range(value.data, static_cast<std::uint64_t>(kv_rows) *
                                                            static_cast<std::uint64_t>(tokens) * 2);
     if (overlaps(key_range, value_range) || overlaps(key_range, input) ||
         overlaps(value_range, input) || overlaps(key_range, payload) ||
@@ -125,8 +141,9 @@ void linear_kv_projection(const Tensor& x, const Weight& w, Tensor& key, Tensor&
     if (w.qtype == QType::NVFP4) {
         detail::launch_nvfp4_kv_projection(x, w, key, value, stream, sequence_width);
     } else {
-        const Weight key_weight   = row_split_view(w, row_split, 4096);
-        const Weight value_weight = row_split_view(w, row_split, 5120);
+        const Weight key_weight = row_split_view(w, row_split, partition.query_rows, kv_rows);
+        const Weight value_weight =
+            row_split_view(w, row_split, partition.query_rows + kv_rows, kv_rows);
         linear_packed_sequences(x, key_weight, key, stream, sequence_width);
         linear_packed_sequences(x, value_weight, value, stream, sequence_width);
     }

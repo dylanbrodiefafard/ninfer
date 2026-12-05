@@ -248,7 +248,9 @@ int run(int hidden_width, int batch, int width, bool cancellation, bool composit
 int main(int argc, char** argv) {
     try {
         if (test::sanitizer_scope(argc, argv)) {
-            return run(5120, 6, 12, false) + run(2560, 12, 8, false) == 0 ? 0 : 1;
+            return run(5120, 6, 12, false) + run(2560, 12, 8, false) + run(2048, 12, 8, false) == 0
+                       ? 0
+                       : 1;
         }
         int failures = 0;
         for (const int batch : {1, 2, 6, 8}) {
@@ -267,6 +269,15 @@ int main(int argc, char** argv) {
                 for (const bool composite : {false, true}) {
                     failures += run(2560, batch, width, false, composite);
                     failures += run(2560, batch, width, true, composite);
+                }
+            }
+        }
+        // Qwen4 drafter: the same proposal widths and packed requests at D=2048.
+        for (const int batch : {1, 5, 12}) {
+            for (const int width : {1, 2, 8}) {
+                for (const bool composite : {false, true}) {
+                    failures += run(2048, batch, width, false, composite);
+                    failures += run(2048, batch, width, true, composite);
                 }
             }
         }

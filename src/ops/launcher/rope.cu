@@ -89,6 +89,20 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
         }
         return true;
     }
+    // The Qwen4 drafter's 16 query and 2 KV heads (18 combined) keep the same tiers: three head
+    // groups per token through T=16, two through T=400, then one five-warp CTA per token.
+    if (axes == 1 && q.ne[0] == 128 && rotary_dim == 128 && theta == 1.0e7F && q.ne[1] == 16 &&
+        k.ne[1] == 2) {
+        const int tokens = positions.ne[0];
+        if (tokens <= 16) {
+            launch_dflash_split<6, 16, 2>(positions, &q, &k, stream);
+        } else if (tokens <= 400) {
+            launch_dflash_split<9, 16, 2>(positions, &q, &k, stream);
+        } else {
+            launch_fixed_block<RopeKernelMode::DflashText1D, 16, 2>(positions, &q, &k, 160, stream);
+        }
+        return true;
+    }
     if (rotary_dim == 64 && theta == 1.0e7F) {
         if (q.ne[1] == 24 && k.ne[1] == 4) {
             if (axes == 1) {

@@ -17,9 +17,9 @@ namespace ninfer::ops::detail {
                                                                 std::int32_t max_tokens);
 
 // Problems whose A16 route is the tensor-core kernel (the DFlash feature, QKV and attention-output
-// projections, the Flash-Next drafter's feature, QKV, attention-output, MLP and conv projections,
-// and the Flash-Next mixer output): every output keeps one ascending K order at any T, so packed
-// requests of width >=2 share one weight pass.
+// projections, the Flash-Next and Qwen4 drafters' feature, QKV, attention-output, MLP and conv
+// projections, and the Flash-Next mixer output): every output keeps one ascending K order at any T,
+// so packed requests of width >=2 share one weight pass.
 bool is_nvfp4_a16_mma_aggregate_problem(std::int32_t output_rows, std::int32_t input_rows,
                                         LinearPolicy policy);
 

@@ -17,11 +17,21 @@ int main(int argc, char** argv) {
         int selected_batch = 0;
         int selected_width = 0;
         int selected_count = -2;
+        int heads          = ref::kQwen38Heads;
         for (int i = 1; i < argc; ++i) {
             const std::string_view option(argv[i]);
-            if ((option == "--warmup" || option == "--repeat" || option == "--batch" ||
-                 option == "--width" || option == "--count") &&
-                i + 1 < argc) {
+            if (option == "--geometry" && i + 1 < argc) {
+                const std::string_view value(argv[++i]);
+                if (value == "qwen3.8") {
+                    heads = ref::kQwen38Heads;
+                } else if (value == "qwen4") {
+                    heads = ref::kQwen4Heads;
+                } else {
+                    throw std::invalid_argument("geometry must be qwen3.8 or qwen4");
+                }
+            } else if ((option == "--warmup" || option == "--repeat" || option == "--batch" ||
+                        option == "--width" || option == "--count") &&
+                       i + 1 < argc) {
                 const int value = bench::parse_number<int>(argv[++i], option);
                 if (option == "--warmup") {
                     warmup = value;
@@ -44,10 +54,10 @@ int main(int argc, char** argv) {
                     selected_count = value;
                 }
             } else if (option == "--help") {
-                std::puts(
-                    "normalized_rope_kv_append_bench [--warmup N] [--repeat N] "
-                    "[--batch 1..12] [--width 1..2048] [--count -1..W]\n"
-                    "Defaults: B=1,2,6; W=3..8; counts=0,1,mixed,full. Count -1 selects mixed.");
+                std::puts("normalized_rope_kv_append_bench [--geometry qwen3.8|qwen4] [--warmup N] "
+                          "[--repeat N] [--batch 1..12] [--width 1..2048] [--count -1..W]\n"
+                          "Defaults: qwen3.8 (8 KV heads; qwen4 has 2); B=1,2,6; W=3..8; "
+                          "counts=0,1,mixed,full. Count -1 selects mixed.");
                 return 0;
             } else {
                 throw std::invalid_argument("unknown or incomplete option");
@@ -66,7 +76,8 @@ int main(int argc, char** argv) {
         const int last_width  = selected_width == 0 ? 8 : selected_width;
         for (const int batch : batches) {
             for (int tokens = first_width; tokens <= last_width; ++tokens) {
-                ref::Fixture data(tokens, batch, 4093);
+                ref::Fixture data(tokens, batch, 4093, ref::InputProfile::Varied, ref::kEpsilon,
+                                  ref::kTheta, heads);
                 bench::TimedGraph graph;
                 graph.capture(stream, [&](cudaStream_t s) { data.launch(s); });
                 const std::vector<int> counts = selected_count == -2

@@ -13,8 +13,9 @@ namespace ref = ninfer::test::normalized_append;
 
 namespace {
 
-int prefix_case(int tokens, int batch, cudaStream_t stream) {
-    ref::Fixture data(tokens, batch, 4093);
+int prefix_case(int tokens, int batch, cudaStream_t stream, int heads = ref::kQwen38Heads) {
+    ref::Fixture data(tokens, batch, 4093, ref::InputProfile::Varied, ref::kEpsilon, ref::kTheta,
+                      heads);
     DecodeGraphDefinition definition;
     definition.capture(stream, [&] { data.launch(stream); });
     DecodeGraphExecutable graph;
@@ -29,9 +30,10 @@ int prefix_case(int tokens, int batch, cudaStream_t stream) {
                 data.launch(stream);
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            failures += data.verify("normalized_rope_kv_append B=" + std::to_string(batch) +
-                                    " W=" + std::to_string(tokens) + " C=" + std::to_string(count) +
-                                    (captured ? " graph" : " eager"));
+            failures +=
+                data.verify("normalized_rope_kv_append H=" + std::to_string(heads) +
+                            " B=" + std::to_string(batch) + " W=" + std::to_string(tokens) +
+                            " C=" + std::to_string(count) + (captured ? " graph" : " eager"));
         }
     }
     return failures;
@@ -63,11 +65,27 @@ int main(int argc, char** argv) {
         if (test::sanitizer_scope(argc, argv)) {
             failures += prefix_case(3, 1, device.stream);
             failures += prefix_case(8, 8, device.stream);
+            failures += prefix_case(3, 1, device.stream, ref::kQwen4Heads);
+            failures += prefix_case(8, 8, device.stream, ref::kQwen4Heads);
         } else {
             for (const int batch : std::array{1, 2, 6, 7, 8, 12}) {
                 for (const int tokens : std::array{3, 4, 5, 6, 7, 8, 12}) {
                     failures += prefix_case(tokens, batch, device.stream);
                 }
+            }
+            // Qwen4 drafter: 2 KV heads at decode, verify and wider prefill-chunk widths.
+            for (const int batch : std::array{1, 2, 8, 12}) {
+                for (const int tokens : std::array{1, 8, 64}) {
+                    failures += prefix_case(tokens, batch, device.stream, ref::kQwen4Heads);
+                }
+            }
+            for (const auto profile :
+                 std::array{ref::InputProfile::Tiny, ref::InputProfile::Cancellation}) {
+                ref::Fixture data(8, 2, 1048573, profile, ref::kEpsilon, ref::kTheta,
+                                  ref::kQwen4Heads);
+                data.launch(device.stream);
+                CUDA_CHECK(cudaStreamSynchronize(device.stream));
+                failures += data.verify("normalized_rope_kv_append H=2 numeric");
             }
             for (const auto profile : std::array{ref::InputProfile::Varied, ref::InputProfile::Tiny,
                                                  ref::InputProfile::Cancellation}) {

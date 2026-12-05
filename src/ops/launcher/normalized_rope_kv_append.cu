@@ -7,24 +7,28 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
 
-// Grid x owns one accepted-prefix token, grid y one compact row. The eight 32-thread warps
-// own its eight K heads; lane l owns split-half pairs 2l and 2l+1 (four features). Shared
-// memory contains 64 sine/cosine coefficients reused by every head. The count predicate is
-// uniform before the sole CTA barrier; warp reductions use all 32 active lanes. Inputs and
-// cache are four-byte aligned, D/H=128/8, and distinct selected lanes and at most 2048
-// sequential positions make all stores disjoint. Global offsets use 64 bits for padded caches.
-// The private arithmetic profile rounds normalized pairs to BF16 in registers before rotation;
-// it retains the qualified plain D128 norm reduction without materializing a global tensor.
+// Grid x owns one accepted-prefix token, grid y one compact row. The KvHeads 32-thread warps
+// (eight for the Qwen3.8 drafters, two for Qwen4) own its K heads; lane l owns split-half pairs
+// 2l and 2l+1 (four features). Shared memory contains 64 sine/cosine coefficients reused by every
+// head, computed by the first 64 threads (KvHeads >= 2). The count predicate is uniform before the
+// sole CTA barrier; warp reductions use all 32 active lanes. Inputs and cache are four-byte
+// aligned, D=128, and distinct selected lanes and at most 2048 sequential positions make all
+// stores disjoint. Global offsets use 64 bits for padded caches. The private arithmetic profile
+// rounds normalized pairs to BF16 in registers before rotation; it retains the qualified plain
+// D128 norm reduction without materializing a global tensor.
+template <int KvHeads>
 __global__ void normalized_rope_kv_append_kernel(
     const __nv_bfloat162* __restrict__ k, const std::uint32_t* __restrict__ v,
     const __nv_bfloat162* __restrict__ gamma, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ lanes,
     __nv_bfloat162* __restrict__ cache_k, std::uint32_t* __restrict__ cache_v, int width,
     int padded_capacity, float epsilon, float theta) {
+    static_assert(KvHeads >= 2 && KvHeads <= 32);
     const int token = static_cast<int>(blockIdx.x);
     const int batch = static_cast<int>(blockIdx.y);
     if (token >= counts[batch]) { return; }
@@ -48,7 +52,7 @@ __global__ void normalized_rope_kv_append_kernel(
     }
     const int lane            = static_cast<int>(threadIdx.x) & 31;
     const int head            = static_cast<int>(threadIdx.x) >> 5;
-    const std::int64_t source = (column * 8 + head) * 64 + lane;
+    const std::int64_t source = (column * KvHeads + head) * 64 + lane;
     const float2 lo           = __bfloat1622float2(k[source]);
     const float2 hi           = __bfloat1622float2(k[source + 32]);
     float squares             = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
@@ -65,7 +69,8 @@ __global__ void normalized_rope_kv_append_kernel(
     const int pair = 2 * lane;
     const int slot = position & 2047;
     const std::int64_t destination =
-        ((static_cast<std::int64_t>(lanes[batch]) * 8 + head) * padded_capacity + slot) * 64 + lane;
+        ((static_cast<std::int64_t>(lanes[batch]) * KvHeads + head) * padded_capacity + slot) * 64 +
+        lane;
     cache_k[destination] =
         __floats2bfloat162_rn(z_lo.x * cosine[pair] - z_hi.x * sine[pair],
                               z_lo.y * cosine[pair + 1] - z_hi.y * sine[pair + 1]);
@@ -85,13 +90,26 @@ void normalized_rope_kv_append_launch(const Tensor& k, const Tensor& v, const Te
                                       CyclicKVCacheLayerView cache, cudaStream_t stream) {
     if (envelope.max_count == 0) { return; }
     const dim3 grid(envelope.max_count, static_cast<unsigned>(k.ne[3]), 1);
-    normalized_rope_kv_append_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat162*>(k.data), static_cast<const std::uint32_t*>(v.data),
-        static_cast<const __nv_bfloat162*>(gamma.data),
-        static_cast<const std::int32_t*>(positions.data),
-        static_cast<const std::int32_t*>(counts.data), static_cast<const std::int32_t*>(lanes.data),
-        static_cast<__nv_bfloat162*>(cache.k.data), static_cast<std::uint32_t*>(cache.v.data),
-        k.ne[2], static_cast<int>(cache.padded_capacity), epsilon, theta);
+    const auto launch = [&]<int KvHeads>() {
+        normalized_rope_kv_append_kernel<KvHeads><<<grid, KvHeads * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat162*>(k.data), static_cast<const std::uint32_t*>(v.data),
+            static_cast<const __nv_bfloat162*>(gamma.data),
+            static_cast<const std::int32_t*>(positions.data),
+            static_cast<const std::int32_t*>(counts.data),
+            static_cast<const std::int32_t*>(lanes.data),
+            static_cast<__nv_bfloat162*>(cache.k.data), static_cast<std::uint32_t*>(cache.v.data),
+            k.ne[2], static_cast<int>(cache.padded_capacity), epsilon, theta);
+    };
+    switch (k.ne[1]) {
+    case 8:
+        launch.template operator()<8>();
+        break;
+    case 2:
+        launch.template operator()<2>();
+        break;
+    default:
+        throw std::invalid_argument("normalized_rope_kv_append: unregistered KV head count");
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

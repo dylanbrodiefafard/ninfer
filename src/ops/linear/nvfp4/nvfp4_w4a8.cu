@@ -53,6 +53,24 @@ void launch_nvfp4_a16_mma(const Tensor& x, const Weight& weight, Tensor& out, cu
     case Nvfp4Problem::FlashNextDflashDown:
         run.template operator()<Nvfp4FlashNextDflashDownGeometry>();
         return;
+    case Nvfp4Problem::Qwen4DflashFeature:
+        run.template operator()<Nvfp4Qwen4DflashFeatureGeometry>();
+        return;
+    case Nvfp4Problem::Qwen4DflashQkv:
+        run.template operator()<Nvfp4Qwen4DflashQkvGeometry>();
+        return;
+    case Nvfp4Problem::Qwen4DflashAttnOut:
+        run.template operator()<Nvfp4Qwen4DflashAttnOutGeometry>();
+        return;
+    case Nvfp4Problem::Qwen4DflashGateUp:
+        run.template operator()<Nvfp4Qwen4DflashGateUpGeometry>();
+        return;
+    case Nvfp4Problem::Qwen4DflashDown:
+        run.template operator()<Nvfp4Qwen4DflashDownGeometry>();
+        return;
+    case Nvfp4Problem::Qwen4DflashConvProj:
+        run.template operator()<Nvfp4Qwen4DflashConvProjGeometry>();
+        return;
     default:
         throw std::invalid_argument("NVFP4 A16 MMA: unsupported problem");
     }

@@ -1,4 +1,6 @@
-// Public-Op benchmark for symmetric sliding-window Softmax Attention.
+// Public-Op benchmark for sliding-window Softmax Attention at one registered swa geometry: the
+// Qwen3.8 symmetric 32/8-head drafter attention (W=4096) or the Qwen4 causal 16/2-head drafter
+// attention (W=2048).
 // Every measured eager launch and captured graph is produced by one public swa() call.
 
 #include "ninfer/ops/swa.h"
@@ -28,9 +30,6 @@ using namespace ninfer;
 namespace {
 
 constexpr std::int32_t kHeadDim     = 128;
-constexpr std::int32_t kQueryHeads  = 32;
-constexpr std::int32_t kKvHeads     = 8;
-constexpr std::int32_t kWindow      = 4096;
 constexpr float kScale              = 0.08838834764831844055F;
 constexpr std::size_t kFlushBytes   = std::size_t{256} << 20;
 constexpr double kDenseBf16TcTflops = 209.5;
@@ -40,7 +39,18 @@ enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
 
+// One benchmarked geometry and the cyclic window its drafter runs.
+struct Geometry {
+    const char* name;
+    ops::SwaGeometry op;
+    std::int32_t window;
+};
+
+constexpr Geometry kQwen38{"qwen3.8", ops::kQwen38DflashSwa, 4096};
+constexpr Geometry kQwen4{"qwen4", ops::kQwen4DflashSwa, 2048};
+
 struct Options {
+    Geometry geometry = kQwen38;
     std::vector<std::int32_t> tokens{1, 2, 4, 8, 12, 16};
     std::vector<std::int32_t> contexts{0, 128, 2048, 4095, 4096, 8192, 262144};
     Execution execution = Execution::Graph;
@@ -65,7 +75,7 @@ struct Result {
 [[noreturn]] void usage(const char* message) {
     std::fprintf(stderr,
                  "error: %s\n"
-                 "usage: ninfer_sliding_window_attention_bench "
+                 "usage: ninfer_sliding_window_attention_bench [--geometry qwen3.8|qwen4] "
                  "[--tokens 1,...,16] [--context 0,...,262144] "
                  "[--execution eager|graph|both] [--cache cold|warm|both] "
                  "[--warmup N] [--repeat N] [--profile] [--csv-out PATH]\n",
@@ -110,7 +120,15 @@ Options parse_options(int argc, char** argv) {
             if (++index == argc) { usage(flag); }
             return argv[index];
         };
-        if (argument == "--tokens") {
+        if (argument == "--geometry") {
+            const std::string_view value(next("--geometry requires a value"));
+            if (value == "qwen3.8")
+                options.geometry = kQwen38;
+            else if (value == "qwen4")
+                options.geometry = kQwen4;
+            else
+                usage("--geometry expects qwen3.8 or qwen4");
+        } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 16, "--tokens");
         } else if (argument == "--context") {
             options.contexts =
@@ -157,47 +175,54 @@ Options parse_options(int argc, char** argv) {
     return options;
 }
 
-CyclicKVCacheLayerView make_context_view(DeviceBuffer& k, DeviceBuffer& v) {
+CyclicKVCacheLayerView make_context_view(const Geometry& geometry, DeviceBuffer& k,
+                                         DeviceBuffer& v) {
+    const std::int32_t heads = geometry.op.kv_heads;
     return {
-        .k               = Tensor(k.p, DType::BF16, {kHeadDim, kWindow, kKvHeads, 1}),
-        .v               = Tensor(v.p, DType::BF16, {kHeadDim, kWindow, kKvHeads, 1}),
-        .capacity        = kWindow,
-        .padded_capacity = kWindow,
-        .num_kv_heads    = kKvHeads,
+        .k               = Tensor(k.p, DType::BF16, {kHeadDim, geometry.window, heads, 1}),
+        .v               = Tensor(v.p, DType::BF16, {kHeadDim, geometry.window, heads, 1}),
+        .capacity        = static_cast<std::uint32_t>(geometry.window),
+        .padded_capacity = static_cast<std::uint32_t>(geometry.window),
+        .num_kv_heads    = heads,
         .head_dim        = kHeadDim,
         .lane_capacity   = 1,
     };
 }
 
-std::size_t workspace_capacity(std::int32_t tokens, std::int32_t context) {
+std::size_t workspace_capacity(const Geometry& geometry, std::int32_t tokens,
+                               std::int32_t context) {
     const ops::SwaContextExecutionEnvelope envelope{static_cast<std::uint32_t>(context),
                                                     static_cast<std::uint32_t>(context)};
-    return ops::swa_workspace_capacity_bytes(envelope, tokens, tokens, 1);
+    return ops::swa_workspace_capacity_bytes(geometry.op, envelope, tokens, tokens, 1);
 }
 
 class Case {
 public:
-    Case(std::int32_t tokens, std::int32_t context)
-        : tokens_(tokens), context_(context),
-          q_(bench::make_bf16(static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens)),
-          query_k_(bench::make_bf16(static_cast<std::size_t>(kHeadDim) * kKvHeads * tokens)),
-          query_v_(bench::make_bf16(static_cast<std::size_t>(kHeadDim) * kKvHeads * tokens)),
+    Case(const Geometry& geometry, std::int32_t tokens, std::int32_t context)
+        : geometry_(geometry.op), tokens_(tokens), context_(context),
+          q_(bench::make_bf16(static_cast<std::size_t>(kHeadDim) * geometry.op.query_heads *
+                              tokens)),
+          query_k_(
+              bench::make_bf16(static_cast<std::size_t>(kHeadDim) * geometry.op.kv_heads * tokens)),
+          query_v_(
+              bench::make_bf16(static_cast<std::size_t>(kHeadDim) * geometry.op.kv_heads * tokens)),
           positions_(static_cast<std::size_t>(tokens) * sizeof(std::int32_t)),
           valid_(sizeof(std::int32_t)), lane_(sizeof(std::int32_t)),
-          context_k_(
-              bench::make_zeros(static_cast<std::size_t>(kHeadDim) * kWindow * kKvHeads * 2)),
-          context_v_(
-              bench::make_zeros(static_cast<std::size_t>(kHeadDim) * kWindow * kKvHeads * 2)),
-          output_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens * 2)),
-          workspace_bytes_(workspace_capacity(tokens, context)),
+          context_k_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.window *
+                                       geometry.op.kv_heads * 2)),
+          context_v_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.window *
+                                       geometry.op.kv_heads * 2)),
+          output_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.op.query_heads *
+                                    tokens * 2)),
+          workspace_bytes_(workspace_capacity(geometry, tokens, context)),
           workspace_(std::max<std::size_t>(workspace_bytes_, 1)),
-          q_tensor_(q_.p, DType::BF16, {kHeadDim, kQueryHeads, tokens, 1}),
-          query_k_tensor_(query_k_.p, DType::BF16, {kHeadDim, kKvHeads, tokens, 1}),
-          query_v_tensor_(query_v_.p, DType::BF16, {kHeadDim, kKvHeads, tokens, 1}),
+          q_tensor_(q_.p, DType::BF16, {kHeadDim, geometry.op.query_heads, tokens, 1}),
+          query_k_tensor_(query_k_.p, DType::BF16, {kHeadDim, geometry.op.kv_heads, tokens, 1}),
+          query_v_tensor_(query_v_.p, DType::BF16, {kHeadDim, geometry.op.kv_heads, tokens, 1}),
           positions_tensor_(positions_.p, DType::I32, {tokens, 1}),
           valid_tensor_(valid_.p, DType::I32, {1}), lane_tensor_(lane_.p, DType::I32, {1}),
-          output_tensor_(output_.p, DType::BF16, {kHeadDim, kQueryHeads, tokens, 1}),
-          context_view_(make_context_view(context_k_, context_v_)),
+          output_tensor_(output_.p, DType::BF16, {kHeadDim, geometry.op.query_heads, tokens, 1}),
+          context_view_(make_context_view(geometry, context_k_, context_v_)),
           envelope_{static_cast<std::uint32_t>(context), static_cast<std::uint32_t>(context)} {
         std::vector<std::int32_t> host_positions(static_cast<std::size_t>(tokens));
         for (std::int32_t token = 0; token < tokens; ++token) {
@@ -211,14 +236,15 @@ public:
     }
 
     void launch(cudaStream_t stream) {
-        ops::swa(q_tensor_, query_k_tensor_, query_v_tensor_, positions_tensor_, valid_tensor_,
-                 lane_tensor_, kScale, context_view_, envelope_, workspace_, output_tensor_,
-                 stream);
+        ops::swa(geometry_, q_tensor_, query_k_tensor_, query_v_tensor_, positions_tensor_,
+                 valid_tensor_, lane_tensor_, kScale, context_view_, envelope_, workspace_,
+                 output_tensor_, stream);
     }
 
     [[nodiscard]] std::size_t workspace_bytes() const noexcept { return workspace_bytes_; }
 
 private:
+    ops::SwaGeometry geometry_;
     std::int32_t tokens_;
     std::int32_t context_;
     DeviceBuffer q_;
@@ -249,17 +275,25 @@ const char* execution_name(Execution execution) {
 
 const char* cache_name(CacheState cache) { return cache == CacheState::Cold ? "cold" : "warm"; }
 
-double useful_bytes(std::int32_t tokens, std::int32_t context) {
-    const std::int32_t context_union = std::min(context, kWindow - 1);
-    return static_cast<double>(context_union) * 4096.0 + static_cast<double>(tokens) * 20480.0;
+// Compulsory bytes: each context key's K and V rows of every KV head once, plus Q, temporary K/V
+// and the output.
+double useful_bytes(const Geometry& geometry, std::int32_t tokens, std::int32_t context) {
+    const std::int32_t context_union = std::min(context, geometry.window - 1);
+    const double kv_row_bytes        = 2.0 * kHeadDim * geometry.op.kv_heads * 2.0;
+    const double query_column_bytes =
+        (2.0 * geometry.op.query_heads + 2.0 * geometry.op.kv_heads) * kHeadDim * 2.0;
+    return static_cast<double>(context_union) * kv_row_bytes +
+           static_cast<double>(tokens) * query_column_bytes;
 }
 
-double useful_flops(std::int32_t tokens, std::int32_t context) {
+double useful_flops(const Geometry& geometry, std::int32_t tokens, std::int32_t context) {
     std::int64_t visible_keys = 0;
     for (std::int32_t token = 0; token < tokens; ++token) {
-        visible_keys += std::min(context, std::max(0, kWindow - 1 - token)) + tokens;
+        const std::int32_t temporary =
+            geometry.op.mask == ops::SwaMask::Causal ? token + 1 : tokens;
+        visible_keys += std::min(context, std::max(0, geometry.window - 1 - token)) + temporary;
     }
-    return 4.0 * kQueryHeads * kHeadDim * static_cast<double>(visible_keys);
+    return 4.0 * geometry.op.query_heads * kHeadDim * static_cast<double>(visible_keys);
 }
 
 bench::ColdTiming measure(Case& data, Execution execution, CacheState cache,
@@ -276,17 +310,18 @@ bench::ColdTiming measure(Case& data, Execution execution, CacheState cache,
                : bench::measure_graph(*graph, stream, warmup, repeat);
 }
 
-void report(const Result& result) {
+void report(const Geometry& geometry, const Result& result) {
     const double seconds = result.timing.median_us * 1.0e-6;
     const double gbps    = result.useful_bytes / seconds / 1.0e9;
     const double tflops  = result.useful_flops / seconds / 1.0e12;
-    std::printf("entry=sliding_window execution=%-5s cache=%-4s T=%2d L=%6d W=%d "
+    std::printf("entry=sliding_window geometry=%s execution=%-5s cache=%-4s T=%2d L=%6d W=%d "
                 "workspace=%8zu median=%9.3f us min=%9.3f us p95=%9.3f us "
                 "useful=%8.1f GB/s (%5.1f%% of %.0f) math=%7.2f TFLOP/s (%5.1f%% of %.1f)\n",
-                execution_name(result.execution), cache_name(result.cache), result.tokens,
-                result.context, kWindow, result.workspace_bytes, result.timing.median_us,
-                result.timing.min_us, result.timing.p95_us, gbps, gbps / kRtx5090DramGBs * 100.0,
-                kRtx5090DramGBs, tflops, tflops / kDenseBf16TcTflops * 100.0, kDenseBf16TcTflops);
+                geometry.name, execution_name(result.execution), cache_name(result.cache),
+                result.tokens, result.context, geometry.window, result.workspace_bytes,
+                result.timing.median_us, result.timing.min_us, result.timing.p95_us, gbps,
+                gbps / kRtx5090DramGBs * 100.0, kRtx5090DramGBs, tflops,
+                tflops / kDenseBf16TcTflops * 100.0, kDenseBf16TcTflops);
 }
 
 void write_csv(const Options& options, const std::vector<Result>& results) {
@@ -295,14 +330,15 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
     if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
     std::ofstream output(path);
     if (!output) { throw std::runtime_error("failed to open CSV output"); }
-    output << "entry,execution,cache,T,context,window,workspace_bytes,useful_bytes,useful_flops,"
-              "median_us,min_us,p95_us\n";
+    output << "entry,geometry,execution,cache,T,context,window,workspace_bytes,useful_bytes,"
+              "useful_flops,median_us,min_us,p95_us\n";
     for (const Result& result : results) {
-        output << "sliding_window," << execution_name(result.execution) << ','
-               << cache_name(result.cache) << ',' << result.tokens << ',' << result.context << ','
-               << kWindow << ',' << result.workspace_bytes << ',' << result.useful_bytes << ','
-               << result.useful_flops << ',' << result.timing.median_us << ','
-               << result.timing.min_us << ',' << result.timing.p95_us << '\n';
+        output << "sliding_window," << options.geometry.name << ','
+               << execution_name(result.execution) << ',' << cache_name(result.cache) << ','
+               << result.tokens << ',' << result.context << ',' << options.geometry.window << ','
+               << result.workspace_bytes << ',' << result.useful_bytes << ',' << result.useful_flops
+               << ',' << result.timing.median_us << ',' << result.timing.min_us << ','
+               << result.timing.p95_us << '\n';
     }
 }
 
@@ -351,7 +387,7 @@ int main(int argc, char** argv) {
         DeviceBuffer flush(kFlushBytes);
 
         if (options.profile) {
-            Case data(options.tokens.front(), options.contexts.front());
+            Case data(options.geometry, options.tokens.front(), options.contexts.front());
             profile(data, options, flush, stream);
             CUDA_CHECK(cudaStreamDestroy(stream));
             return 0;
@@ -360,7 +396,7 @@ int main(int argc, char** argv) {
         std::vector<Result> results;
         for (const std::int32_t context : options.contexts) {
             for (const std::int32_t tokens : options.tokens) {
-                Case data(tokens, context);
+                Case data(options.geometry, tokens, context);
                 bench::TimedGraph graph;
                 if (options.execution != Execution::Eager) {
                     data.launch(stream);
@@ -383,11 +419,11 @@ int main(int argc, char** argv) {
                                       execution,
                                       cache,
                                       data.workspace_bytes(),
-                                      useful_bytes(tokens, context),
-                                      useful_flops(tokens, context),
+                                      useful_bytes(options.geometry, tokens, context),
+                                      useful_flops(options.geometry, tokens, context),
                                       measure(data, execution, cache, &graph, flush, stream,
                                               options.warmup, options.repeat)};
-                        report(result);
+                        report(options.geometry, result);
                         results.push_back(result);
                     }
                 }

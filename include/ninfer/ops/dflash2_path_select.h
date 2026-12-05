@@ -13,9 +13,10 @@ namespace ninfer::ops {
 
 inline constexpr std::int32_t kDflash2PathSelectTopK = 16;
 
-// Registered hidden widths D: 5120 (Qwen3.8-27B DFlash2) and 2560 (Qwen3.8-Flash-Next DFlash2).
+// Registered hidden widths D: 5120 (Qwen3.8-27B DFlash2), 2560 (Qwen3.8-Flash-Next DFlash2) and
+// 2048 (Qwen4-35B-A3B DFlash2). Every registered drafter uses rank 256 and 248320 codebook rows.
 [[nodiscard]] constexpr bool dflash2_path_select_hidden_registered(std::int32_t hidden) noexcept {
-    return hidden == 5120 || hidden == 2560;
+    return hidden == 5120 || hidden == 2560 || hidden == 2048;
 }
 
 inline constexpr std::int32_t kDflash2PathSelectRank                = 256;
@@ -86,7 +87,7 @@ static_assert(kDflash2MaxChainWidth < kDflash2TreeMaxWidth);
  *
  * Logical shapes:
  *   logits is contiguous BF16 [V,T] or [V,T,B] with 16 <= V <= 262144. hidden is contiguous
- *   BF16 [D,T] or [D,T,B] with D in {5120,2560}. pred_code and succ_code are contiguous BF16
+ *   BF16 [D,T] or [D,T,B] with D in {5120,2560,2048}. pred_code and succ_code are contiguous BF16
  *   [256, codebook_rows] (rank fastest) when the NVFP4 codebook weights are null.
  *   When logit_token_ids is null, codebook_rows >= V (identity: logit row is the token id).
  *   When logit_token_ids is non-null it is contiguous I32 [V] mapping each logit row to a token
@@ -100,7 +101,7 @@ static_assert(kDflash2MaxChainWidth < kDflash2TreeMaxWidth);
  * Supported domain:
  *   hidden_projection is BF16_CTRL Contiguous [256,D], or a Linear-registered problem of that
  *   logical shape: Q4G64_F16S / W8G32_F16S RowSplit or NVFP4 BlockScale at D=5120, NVFP4
- *   BlockScale at D=2560. The Q4/W8/NVFP4 route
+ *   BlockScale at D=2560 and D=2048. The Q4/W8/NVFP4 route
  *   calls Linear at per-sequence T (not T*B) so C>1 does not select a different T-specialized
  *   kernel than C=1.
  *

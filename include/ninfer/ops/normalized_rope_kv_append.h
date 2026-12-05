@@ -30,10 +30,11 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  *   rotated[j] = z[j]*cos(phi[j]) - z[j+64]*sin(phi[j])
  *   rotated[j+64] = z[j+64]*cos(phi[j]) + z[j]*sin(phi[j]).
  *
- * k/v are contiguous BF16 [128,8,W,B], gamma is contiguous BF16 [128], positions is
- * contiguous I32 [W,B], and counts/lanes are contiguous I32 [B]. W is positive, B is 1..12,
- * and epsilon/theta are positive and finite. The cache is contiguous BF16
- * [128,padded_capacity,8,lane_capacity] with capacity 2048, padded_capacity >= capacity,
+ * k/v are contiguous BF16 [128,H,W,B] with H registered: 8 KV heads (Qwen3.8 DFlash2 drafters)
+ * or 2 (Qwen4-35B-A3B DFlash2 drafter). gamma is contiguous BF16 [128], positions is contiguous
+ * I32 [W,B], and counts/lanes are contiguous I32 [B]. W is positive, B is 1..12, and
+ * epsilon/theta are positive and finite. The cache is contiguous BF16
+ * [128,padded_capacity,H,lane_capacity] with capacity 2048, padded_capacity >= capacity,
  * and B <= lane_capacity <= 12.
  * All tensor storage is pairwise non-overlapping and at least four-byte aligned.
  *
