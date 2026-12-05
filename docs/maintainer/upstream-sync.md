@@ -8,11 +8,11 @@ so upstream work is ported by hand, not merged.
 
 | Field | Value |
 |---|---|
-| Last upstream commit reviewed | `9283505264f1b1a266a8c36e9f615561f4ba89a1` (`feat(glm5next): integrate dflash2 execution`) |
+| Last upstream commit reviewed | `7475be956c7e6e59875a955f49117318944a9d96` (`chore(config): default RTX 5090 Qwen4-35B-A3B example to DFlash2`) |
 | Merge-base | `0c94153b` (2026-08-16) |
-| Reviewed on | 2026-11-09 |
+| Reviewed on | 2026-12-04 |
 
-The next review starts from `git log 92835052..upstream/dev`; every commit up to and including
+The next review starts from `git log 7475be95..upstream/dev`; every commit up to and including
 the watermark has been judged and needs no second pass.
 
 ## AMD fork review
@@ -45,6 +45,265 @@ Unselected optional features include counted-string masks, dependency vendoring,
 composition, choices/regex, provisional tool-argument events, and message-relative media paths.
 HIP kernels, cache formats, dispatch ordering, tuning constants, and AMD measurements require
 native CUDA evaluation. AMD MTP and C12/C16 execution are outside the current product contract.
+
+## Review of 92835052..7475be95 (2026-12-04)
+
+Reviewed all 195 commits at the fetched `upstream/dev` snapshot (2026-11-10 through
+2026-12-05, upstream time). Every commit was triaged by subject and changed paths. Every commit
+touching shared frontend, grammar, graph, core or serving code, and every kernel commit at a
+shape the fork runs, was judged from its diff.
+
+This review prepares the Qwen4-35B-A3B port. Upstream `qwen4_exp` is upstream's
+Qwen3.8-Flash-Next model, renamed `qwen4` in `2fa1f0927`. From that commit on, the Qwen4 work
+targets Qwen4-35B-A3B: hidden 2048, 256 routed experts with top-8, QSA with 16 query and 2 KV
+heads, hyper-connections, PLE, GDN and causal DFlash2. The port takes upstream's mathematics,
+quantization recipe, kernels and chat frontend as references. It does not take upstream's
+Program or infrastructure, because the fork has native equivalents of ContextBucket,
+DecodeGraphSuite, ragged prefill, the adaptive speculation controller, Vocabulary, ReplaySSM and
+the Weight/Arena Op ABI. Each reference is read at upstream head `7475be95`, not replayed commit
+by commit.
+
+The verdict categories are:
+
+- **Port in S*n* as reference**: Qwen4-35B-A3B material that the named port stage reads at head
+  (S3 Op parameterization, S5 converter and recipe, S6 main path, S7 causal DFlash2, S9 frontend
+  and serving).
+- **Folded into S3**: an intermediate Qwen4-family kernel state (Qwen4 dense, hidden 5120) that a
+  later commit supersedes; S3 reads the Op at head and ports none of these shapes.
+- **Existing equivalent**: the fork already delivers the behavior natively.
+- **Not selected**: applies to a shape or contract the fork shares, but is not ported.
+- **Not applicable**: fixes or tooling for upstream structures the fork does not have.
+- **Exclude**: outside the product contract (Inkling2, GLM5Next, DGX Spark, KDA, Kpool/MLA).
+
+Counts: 35 port references (19 S3, 3 S5, 6 S6, 3 S7, 4 S9; several also serve a second stage),
+9 folded into S3, 46 existing equivalents, 13 not selected, 30 not applicable, 62 excluded.
+
+### Qwen4-35B-A3B references by stage
+
+| Stage | Upstream commits |
+|---|---|
+| S3 Op parameterization | `e66c49a1`, `ee204498`, `6d1c9fa7`, `08dfdf1b`, `2cfc0d1f`, `53cf4f61`, `49dab067`, `a9cebd3b`, `a2044737`, `b2b595ff`, `ed93a4de`, `1de1376c`, `7596432b`, `65676ce0`, `8c7f058a`, `e4671ba3`, `2d1eba3c`, `69a97660`, `f7afbbb3` |
+| S5 converter and recipe | `2519b6fd`, `fd2710a4`, `9cff1281`, also `424c733b` |
+| S6 main path | `2fa1f092`, `f137bad8`, `5e183802`, `b6d18d47`, `7525a87e`, `0cb166e4`, also `e66c49a1` and `a9cebd3b` |
+| S7 causal DFlash2 | `cb6b94f0`, `424c733b`, `edee5429` |
+| S9 frontend and serving | `85a85648`, `ce8f9746`, `9ac6919c`, `7475be95`, also `0cb166e4` |
+
+### Evaluated candidates
+
+No upstream correctness fix in this range applies to code the fork runs. The performance items
+below share a shape or Op family with the product; none is ported without native evidence.
+
+| Upstream | Item | Decision |
+|---|---|---|
+| `dc2a56fb` | Vectorized code and scale loads in the NVFP4 A16 sliced-K decode MMA at n5120_k6144, the 27B attention-output shape | Not selected. Upstream's kernel tree differs; worth a `tools.kdev` bound check against the native 27B decode route. |
+| `bc72f853` | Programmatic dependent launch overlapping A4 activation quantization with the NVFP4 GEMM | Not selected. Prefill only, and the fork's NVFP4 routes do not use programmatic launch; try it under `tools.kdev` if 27B prefill work resumes. |
+| `3fb2bd62` | Tile tuning of the n96_k5120 GDN control projection, the 27B gate shape | Not selected. The native `gdn_gating_proj` route is retained; the projection is a small share of a round. |
+| `e4671ba3`, `2d1eba3c`, `8c7f058a`, `65676ce0` | QSA indexer radix top-k, block-union sparse GQA, fused HC combine/norm/mix, register-direct GDN recurrence | Port in S3 for Qwen4. After S3, the same ideas are candidates for Flash-Next's own QSA, HC and GDN Ops, judged with native measurements. |
+| `8e464812` | xgrammar backports of token-boundary handling and LRU value release | Not applicable. The fork's grammars contain no token edges (`any_text` compiles to byte classes), and pinned v0.2.5 stores raw pointers in its LRU list, so eviction already releases the cached value. |
+| `22c225b6` | Memset nodes in switchable graph sections trigger Xid 31 | Not applicable. The fork never enables or disables graph nodes. |
+| `40dec5ff` | `cudaStreamGetDevice` on a capturing stream fails on CUDA 13.3 | Not applicable. The fork never queries a capturing stream's device, and its toolchain is CUDA 13.1. |
+| `4461c968` | Malformed tool-call history returns 400 | Existing equivalent. `prompt_input` rejects invalid and non-object arguments as invalid input. |
+| `ed0dcce7` | Optional BF16 GDN recurrent state | Not selected. FP32 GDN state is the fork's state contract. |
+
+### Per-commit dispositions
+
+| Upstream | Item | Disposition |
+|---|---|---|
+| `77418cfe` | fix(inference): eliminate redundant prompt work and prefill splits | Not applicable: upstream Jinja rendering and prefill planner. |
+| `52e7cd7e` | perf(text): reduce Jinja rendering overhead | Not applicable: no Jinja engine. |
+| `e8059c32` | fix(cache): preserve current input recovery under pressure | Not applicable: upstream context-cache recovery. |
+| `4461c968` | fix(frontend): reject malformed tool history as invalid input | Existing equivalent: `prompt_input` rejects invalid or non-object tool arguments with a 400. |
+| `13ebb92f` | fix(text): correct Jinja capture lifetimes and iteration | Not applicable: no Jinja engine. |
+| `2ebf2937` | feat(linear): add tuned RTX 5090 NVFP4 dense FFN shapes | Not selected: Qwen4 dense H5120/I14336 shapes; retain native NVFP4 routes. |
+| `f918cbdf` | feat(linear): add RTX 5090 FP8 projections and shared row views | Not selected: FP8 profile shapes outside the NVFP4 product. |
+| `31a338eb` | feat(linear): add RTX 5090 Q4 full-vocabulary projection | Not selected: Q4 K5120 vocabulary head; no fork consumer. |
+| `3b7229da` | feat(gated-residual): add RTX 5090 H5120 and FP8 mixing | Folded into S3: FP8 HC mix read at head (`6d1c9fa70`, `a20447370`); H5120 not ported. |
+| `016b93ba` | perf(rmsnorm): specialize RTX 5090 whole-vector 20480 reduction | Folded into S3: HC-width RMSNorm read at head (d=8192, `7596432bc`). |
+| `676e119c` | feat(qsa): add RTX 5090 four-head cache preparation | Folded into S3: QSA prepare read at head; four-head shape not ported. |
+| `d01e04ba` | feat(qsa): add and tune four-head sparse GQA for current KV formats | Folded into S3: QSA sparse GQA read at head; four-head shape not ported. |
+| `8c1e0c00` | perf(hc): accelerate small-column FP8 residual mixing | Folded into S3: FP8 HC mix read at head. |
+| `0ae2e301` | perf(linear): tune RTX 5090 NVFP4 FFN decode tiles | Not selected: Qwen4 dense FFN tiles; retain native routes. |
+| `51e30a8c` | perf(qsa): keep decode tile addresses in warp registers | Folded into S3: QSA decode tiles read at head. |
+| `1fdb3716` | fix(context): correct multimodal prefix lookup and recovery work | Not applicable: upstream multimodal prefix cache. |
+| `3b76b98c` | fix(context): unify reclamation and retention cost accounting | Not applicable: upstream context reclamation cost model. |
+| `47bfd71a` | perf(ops): improve qwen4 dense decode kernels | Folded into S3: FP8 HC mix and GDN transition read at head. |
+| `d076a505` | perf(hc): pipeline small-token FP8 mix kernels | Folded into S3: FP8 HC mix read at head. |
+| `3fb2bd62` | perf(gdn): tune RTX 5090 control projection tiles | Not selected: n96_k5120 GDN control matches the 27B gate shape, but the fork keeps its native `gdn_gating_proj`; idea only. |
+| `83fad460` | perf(linear): tune RTX 5090 FP8 vocabulary projection | Not selected: FP8 K5120 vocabulary head outside the product. |
+| `0d32c2a6` | perf(gdn): prefetch ReplaySSM record inputs | Existing equivalent: native ReplaySSM. |
+| `b31539c3` | perf(hc): overlap small-token mix stages | Folded into S3: FP8 HC mix read at head. |
+| `dc2a56fb` | perf(linear): reduce NVFP4 decode staging overhead | Not selected: vectorized A16 code/scale loads at n5120_k6144 (27B attention output) are a decode idea needing native `tools.kdev` evidence. |
+| `ca2c80da` | perf(linear): specialize Q4 draft head geometry | Not selected: K5120 Q4 draft head; Qwen4 proposal shapes come from `49dab0678`. |
+| `bc72f853` | perf(linear): overlap NVFP4 activation quantization | Not selected: programmatic-launch overlap of A4 activation quantization is a prefill idea needing native evidence. |
+| `8e464812` | fix(grammar): backport cache and token boundary fixes | Not applicable: the fork's grammars have no token edges, and pinned xgrammar v0.2.5 keeps raw pointers in its LRU list. |
+| `9dd11157` | feat(linear): extend 34816-row NVFP4 A16 SwiGLU | Not selected: 27B n34816 A16 SwiGLU; retain native routes. |
+| `7b87d895` | feat(linear): extend 28672-row NVFP4 A16 SwiGLU | Not selected: Qwen4 dense n28672 SwiGLU. |
+| `b9907b64` | test(linear): cover NVFP4 A16 prefill contracts | Not applicable: tests for upstream linear kernels. |
+| `bea6de86` | test(gdn): verify NVFP4 A16 state and benchmark contracts | Not applicable: tests for upstream GDN kernels. |
+| `54466d12` | feat(runtime): expand concurrent execution capacity | Not applicable: upstream runtime capacity rewrite. |
+| `d9ad9dea` | docs: consolidate architecture and usage guides | Not applicable: upstream documentation. |
+| `a107b983` | perf(moe): optimize Spark block-scaled execution | Exclude: Spark MoE. |
+| `0386059d` | feat(bench): use JSONL decode saturation workloads | Not applicable: upstream benchmark harness. |
+| `454b922f` | docs: publish Flash Next Spark performance | Exclude: Spark performance documentation. |
+| `0b346813` | perf(hc): refine Spark block mix dispatch | Exclude: Spark HC dispatch. |
+| `72d72df3` | perf(models): shard HC and mHC sequences on Spark | Exclude: Spark sequence sharding. |
+| `69b54747` | docs(perf): refresh Flash Next prefill measurements | Exclude: Spark performance documentation. |
+| `ebdc67e5` | fix(cache): share retained prefixes across requests | Not applicable: upstream shared-prefix context cache. |
+| `a3a3dd5b` | docs: plan dynamic speculative verification | Existing equivalent: native adaptive speculation. |
+| `2492b0d2` | feat(ops,core): decouple proposal and verification widths across ops, records and graphs | Existing equivalent: native adaptive speculation and verify widths. |
+| `706c896c` | feat(speculative): add optional context reservations and deterministic round geometry | Existing equivalent: native adaptive speculation. |
+| `b846f087` | feat(qwen3_5): support dynamic speculative execution across mtp, dflash and dflash2 | Existing equivalent: native adaptive speculation. |
+| `9073da51` | feat(qwen4_exp): support dynamic speculative execution and fused mtp graph gating | Existing equivalent: native adaptive speculation. |
+| `35c70243` | feat(glm5next): support dynamic speculative execution and fused mtp graph gating | Exclude: GLM5Next. |
+| `22f2e08f` | feat(ops): add ContextBucket contract, flat-graph patch harness and bench workloads | Existing equivalent: native ContextBucket. |
+| `8d787285` | feat(ops): migrate qsa_indexer to ContextBucket and optimize bucket fast paths | Existing equivalent: native ContextBucket. |
+| `520d9ce6` | feat(ops): migrate kpool_indexer to ContextBucket and fix ragged BF16 scheduling | Exclude: Kpool/MLA. |
+| `4b7a5dee` | feat(ops): migrate qsa_sparse_gqa and kpool_sparse_mla to ContextBucket | Existing equivalent: native ContextBucket (Kpool part excluded). |
+| `934994d5` | feat(ops): migrate sliding_window and context attention to ContextBucket | Existing equivalent: native ContextBucket. |
+| `22db5620` | feat(ops): migrate causal_softmax_attention to ContextBucket with dynamic batch split pool | Existing equivalent: native ContextBucket. |
+| `cbd9cded` | feat(models): adapt model execution to ContextBucket and restore full engine build | Existing equivalent: native ContextBucket. |
+| `2d26188b` | feat(models): add flat kernel-slice graph patching and unified DecodeGraphSuite | Existing equivalent: native DecodeGraphSuite. |
+| `6befabca` | refactor(glm5next): migrate decode graphs onto unified flat DecodeGraphSuite | Exclude: GLM5Next. |
+| `2d46299c` | refactor(qwen4_exp): unify device and host-PLE decode graphs onto flat DecodeGraphSuite | Existing equivalent: native DecodeGraphSuite. |
+| `73db35ee` | refactor(qwen3_5): migrate decode graphs onto DecodeGraphSuite and remove legacy child-graph hooks | Existing equivalent: native DecodeGraphSuite. |
+| `90bae8dd` | feat(ops): add probability confidence readouts for speculative control | Existing equivalent: native adaptive speculation. |
+| `58a54998` | feat(speculative): add physical cost model, corner calibration schedule, and adaptive controller | Existing equivalent: native adaptive speculation. |
+| `d1e00f8b` | feat(speculative): wire cross-round adaptive controller and startup calibration across models | Existing equivalent: native adaptive speculation. |
+| `e1852c20` | feat(speculative): add split-proposal narrowing, KV-gated mid-width graphs, and survival shrinkage | Existing equivalent: native adaptive speculation. |
+| `70b74e84` | fix(speculative): refine masked split-proposal grants, prefix inheritance, and offload capacity bound | Existing equivalent: native adaptive speculation. |
+| `df59d316` | feat(speculative): add length policy, startup calibration phase, and shared session helpers | Existing equivalent: native adaptive speculation. |
+| `ba078e63` | feat(observability): distinguish speculative bypass from fallback across engine, logs, and dashboard | Not applicable: upstream observability and dashboard. |
+| `9ebb72ed` | docs: align speculative execution, flat decode graphs, observability, and deployment examples | Not applicable: upstream documentation. |
+| `2519b6fd` | feat(convert): replace grouped absmax with 1D discrete FP16 MSE quantization | Port in S5 as reference: `grouped_mse` FP16-scale search for the Q4/Q8 recipe codecs. |
+| `74d0c827` | feat(ops): add ragged sequence prefill contracts and reference tests | Existing equivalent: native ragged prefill. |
+| `362a0c56` | perf(tests): parallelize op test fixtures, oracles, and ctest scheduling | Not applicable: upstream test scheduling. |
+| `2b375f7d` | feat(runtime): add multi-request prefill water-filling scheduler and session transactions | Existing equivalent: native ragged prefill. |
+| `ad99d8c2` | feat(glm5next): implement ragged packed multi-request prefill | Exclude: GLM5Next. |
+| `c90f2112` | feat(qwen3_5): implement ragged packed multi-request prefill | Existing equivalent: native ragged prefill. |
+| `c39c171c` | feat(qwen4_exp): implement ragged packed multi-request prefill | Existing equivalent: native ragged prefill. |
+| `c53a3341` | fix(prefill): resolve review findings in packed prefill, runtime cancel, and op guards | Existing equivalent: native ragged prefill. |
+| `80c20078` | fix(runtime): count distinct materializing requests in prefill coalescing | Existing equivalent: native ragged prefill. |
+| `63348f95` | feat(bench): add packed ragged benchmarks for conv, ple, gdn, and kda | Not applicable: upstream benchmarks. |
+| `0e734136` | perf(ops): implement native varlen causal conv and kda input proj | Existing equivalent: native ragged prefill (KDA part excluded). |
+| `6ea0a734` | perf(ops): implement native varlen ple lookup, conv, and state extract | Existing equivalent: native ragged prefill. |
+| `a22ab9cf` | perf(ops): implement native varlen gated delta net recurrence | Existing equivalent: native ragged prefill. |
+| `ad7d9c04` | perf(ops): implement native varlen kimi delta attention recurrence | Exclude: KDA. |
+| `9bf72a9d` | feat(bench): add packed ragged benchmark for causal softmax attention | Not applicable: upstream benchmarks. |
+| `279b11bd` | perf(ops): implement native varlen causal softmax attention | Existing equivalent: native ragged prefill. |
+| `875768f7` | feat(bench): add packed ragged benchmarks for qsa pipeline | Not applicable: upstream benchmarks. |
+| `05bdc598` | perf(ops): implement native varlen qsa prepare, indexer, and sparse gqa | Existing equivalent: native ragged prefill. |
+| `1c4cc3db` | feat(bench): add packed ragged benchmarks for kpool mla pipeline | Exclude: Kpool/MLA. |
+| `d662f80a` | perf(ops): implement native varlen kpool mla pipeline on spark | Exclude: Kpool/MLA on Spark. |
+| `d0896e1f` | perf(ops): add native ragged kv_cache_append and migrate qwen3_5 mtp | Existing equivalent: native ragged prefill. |
+| `cb90980e` | perf(ops): add scatter_ragged_last_columns and remove packed tail copies | Existing equivalent: native ragged prefill. |
+| `c4390d74` | perf(ops): add native ragged D128 kv_cache_append and context_kv_materialize | Existing equivalent: native ragged prefill. |
+| `a05e48f5` | perf(models): migrate qwen3_5 and glm5next packed dflash context to single-pass ragged | Existing equivalent: native ragged prefill. |
+| `29279919` | fix(tests): update qwen3_5 mtp history real test for packed prefill sampling | Not applicable: upstream test. |
+| `df6e0563` | refactor(models): gather packed prefill sampled hidden states in single pass | Existing equivalent: native ragged prefill. |
+| `92942a15` | refactor(ops): split ragged causal softmax attention dispatch | Existing equivalent: native ragged prefill. |
+| `e9549f96` | docs: document multi-request packed prefill, varlen ops, and grouped_mse | Not applicable: upstream documentation. |
+| `65148de2` | perf(ops): redesign ReplaySSM records and linear streaming fold | Existing equivalent: native ReplaySSM. |
+| `a3f439d3` | docs: update maintainer ReplaySSM contracts and verification rules | Existing equivalent: native ReplaySSM. |
+| `ed0dcce7` | feat(ops,engine): add configurable BF16 linear attention recurrent state | Not selected: FP32 GDN state stays the state contract. |
+| `4ad5fe14` | docs: document linear_state_dtype option and recurrent state contracts | Not selected: documents the BF16 linear-state option. |
+| `40dec5ff` | fix(models,core): pass CudaExecutionView into graph capture callbacks | Not applicable: the fork never queries a capturing stream's device. |
+| `da2c3929` | fix(core): support programmatic edges in DecodeGraphKernelPatch | Existing equivalent: native DecodeGraphSuite. |
+| `35c28b50` | feat(core): unify D128 BF16/FP8 paged and cyclic KV cache storage | Not applicable: upstream KV storage containers. |
+| `05834649` | feat(linear): add RTX 5090 BF16 linear_projection shapes | Exclude: Inkling2. |
+| `f81318ed` | feat(linear): add RTX 5090 BF16 linear_split shapes | Exclude: Inkling2. |
+| `77804442` | feat(linear): add RTX 5090 BF16 linear_pair 1024x2304 shape | Exclude: Inkling2. |
+| `38d7a3bd` | feat(linear): add RTX 5090 BF16 linear_add 2304x3072 and 2304x9216 shapes | Exclude: Inkling2. |
+| `418b4368` | feat(linear): add RTX 5090 BF16 linear_bias shapes | Exclude: Inkling2. |
+| `ac2f786d` | feat(linear): add RTX 5090 BF16 linear_swiglu 18432x2304 shape | Exclude: Inkling2. |
+| `605b4582` | feat(kv-cache): support 1024-slot cyclic prefix and ragged kv_cache_append on RTX 5090 | Exclude: Inkling2. |
+| `526f576b` | feat(normalization): add H=2304 support to rmsnorm_pack_tail | Exclude: Inkling2. |
+| `5e736de9` | feat(rope): add (24, 8) pair profile to rmsnorm_rope | Exclude: Inkling2. |
+| `e3d18f86` | feat(rope): add 2D pairwise-interleaved rope_2d_interleaved op | Exclude: Inkling2. |
+| `f05ec5cc` | feat(attention): add (24, 8) G=3 profile to sliding_window_attention | Exclude: Inkling2. |
+| `0381bda6` | feat(attention): add (24, 8) G=3 1M profile to context_softmax_attention | Exclude: Inkling2. |
+| `54e54d93` | feat(moe): add RTX 5090 topk_sigmoid_route for H=2304, E=128, K=8 | Exclude: Inkling2. |
+| `6d2c21fb` | feat(moe): add RTX 5090 softcapped NVFP4_MUL and MXFP8 routed_swiglu | Exclude: Inkling2. |
+| `66b7fefc` | feat(sampling): generalize sparse draft speculative_accept for arbitrary token domains | Exclude: Inkling2. |
+| `c389f52e` | feat(elementwise): add logit_softcap op | Exclude: Inkling2. |
+| `da593638` | feat(normalization): add weighted_sum_rmsnorm op | Exclude: Inkling2. |
+| `2630b64e` | feat(normalization): add scaled_residual_add_layer_norm op | Exclude: Inkling2. |
+| `17d46a79` | feat(ops): add block_attn_res op | Exclude: Inkling2. |
+| `7facb623` | feat(ops): add short_conv op with fused block_attn_res path | Exclude: Inkling2. |
+| `07b4b693` | feat(ops): add RTX 5090 loop_message_blend_rmsnorm op | Exclude: Inkling2. |
+| `7d8d0fac` | feat(sampling): add RTX 5090 markov_head ops | Exclude: Inkling2. |
+| `67780650` | feat(attention): add RTX 5090 relative_attention_prepare and cyclic KV commit (BF16+FP8) | Exclude: Inkling2. |
+| `330f38c0` | feat(attention): add RTX 5090 relative_softmax_attention (BF16+FP8 KV) | Exclude: Inkling2. |
+| `52d00192` | docs(inkling2): document RTX 5090 extended and new operator contracts | Exclude: Inkling2. |
+| `91b225ef` | docs(inkling2): specify full-model RTX 5090 integration plan and component contracts | Exclude: Inkling2. |
+| `770c398c` | feat(convert): add Inkling2 checkpoint adapter and official recipe | Exclude: Inkling2. |
+| `7ad5d4db` | feat(text): add o200k BPE pre-tokenizer split mode | Exclude: Inkling2 o200k tokenizer. |
+| `dd900668` | feat(inkling2): add Inkling frontend, block output decoder, and image processor | Exclude: Inkling2. |
+| `1492eb7c` | feat(config): add swa_kv_dtype and dspark speculative backend options | Exclude: Inkling2 configuration. |
+| `afb4ee56` | feat(inkling2): add config, model definition, and weight loading | Exclude: Inkling2. |
+| `5c5684d1` | feat(linear): add RTX 5090 BF16 32x2304 pair projection | Exclude: Inkling2. |
+| `bcd4e594` | fix(convert): align Inkling2 attention packing groups with split kernels | Exclude: Inkling2. |
+| `7ae7dc26` | fix(inkling2): disable thinking in constrained grammars when thinking is off | Exclude: Inkling2. |
+| `d3028fce` | feat(inkling2): add state, modular text execution, CUDA graph, and engine registration | Exclude: Inkling2. |
+| `88fa42de` | feat(inkling2): add PE-Lang vision encoder and multimodal execution | Exclude: Inkling2. |
+| `04983e9f` | feat(attention): add block-wide cyclic sliding window attention for (24, 8) | Exclude: Inkling2. |
+| `19d23a91` | feat(inkling2): add DSpark speculative backend and Markov RNN head | Exclude: Inkling2. |
+| `e450a13e` | test(inkling2): accept calibrated AllowA4 NVFP4_MUL uses in loading test | Exclude: Inkling2. |
+| `2d862b58` | perf(ops): eliminate FP64 RMS fallback and widen cluster prefill in loop_message | Exclude: Inkling2. |
+| `243b0c59` | perf(ops): optimize RTX 5090 relative attention decode, verify, and prefill | Exclude: Inkling2. |
+| `2185621f` | perf(ops): optimize softcapped NVFP4 and MXFP8 MoE kernels for rtx5090 | Exclude: Inkling2. |
+| `2a910d34` | perf(ops): optimize block_attn_res and short_conv for rtx5090 | Exclude: Inkling2. |
+| `cc8e8153` | perf(inkling2): optimize markov_head, adaptive dspark graphs, and resident decision | Exclude: Inkling2. |
+| `ba3e4163` | fix(speculative): fix DSpark adaptive depth recovery and cost features | Exclude: Inkling2 DSpark. |
+| `89bce4f8` | fix(inkling2): enforce direct body output when thinking is disabled | Exclude: Inkling2. |
+| `b2514a7a` | chore(bench): support dspark7, swa-kv-dtype, and synthetic jsonl fixture | Exclude: Inkling2 benchmarks. |
+| `38d71306` | chore(bench): support custom saturation messages in concurrency runner | Not applicable: upstream benchmark harness. |
+| `5bba04ab` | docs(performance): add Inkling-2-Mini RTX 5090 serving performance page | Exclude: Inkling2. |
+| `346ae67e` | docs(model-card): add Inkling-2-Mini model card and evaluation report | Exclude: Inkling2. |
+| `e6a41189` | docs(inkling2): add deployment example, user guides, and architecture reference | Exclude: Inkling2. |
+| `5aaa6486` | docs(agents): clarify floating-point and speculative decoding validation | Not applicable: upstream agent instructions. |
+| `afeab9fc` | refactor(sampling): unify vocabulary sampling ops and models::Vocabulary | Existing equivalent: native Vocabulary. |
+| `22c225b6` | fix(graph): forbid memset nodes in switchable sections and linear_topk merge | Not applicable: the fork never enables or disables graph nodes. |
+| `2fa1f092` | refactor(qwen4): evolve qwen4_exp to qwen4 with legacy artifact compatibility | Port in S6 as reference: Qwen4 config and definition; legacy `qwen4_exp` compatibility not ported. |
+| `e66c49a1` | feat(qwen4): support FP8 HC mix, 1-parent QSA, and quantized embeddings | Port in S3 and S6 as reference: FP8 HC mix, one-parent QSA, quantized embeddings. |
+| `ee204498` | feat(ops): register Qwen4 FP8 A8 activation quantization widths | Port in S3 as reference: FP8 A8 quantization widths. |
+| `6d1c9fa7` | feat(ops): add RTX 5090 gated_residual h2048 norm_combine and FP8 mix | Port in S3 as reference: h2048 HC combine and FP8 mix. |
+| `08dfdf1b` | feat(ops): add RTX 5090 QSA q16/kv2 ratio-8 support and split-D optimization | Port in S3 as reference: QSA q16/kv2 ratio 8. |
+| `2cfc0d1f` | feat(ops): add RTX 5090 NVFP4 h2048_i512_e256_k8 MoE and FP8 shared | Port in S3 as reference: NVFP4 h2048_i512_e256_k8 MoE, FP8 shared expert. |
+| `fd2710a4` | feat(convert): add Qwen4-35B-A3B converter, 3D NVFP4 bank encoding, and official recipes | Port in S5 as reference: converter, 3D NVFP4 bank encoding, official recipe. |
+| `53cf4f61` | feat(ops): add RTX 5090 GDN input_conv FP8 [12288, 2048] support | Port in S3 as reference: GDN FP8 input_conv [12288, 2048]. |
+| `85a85648` | feat(qwen4): decouple Qwen4 chat/reasoning/tool frontend protocol and template | Port in S9 as reference: chat, reasoning and tool frontend. |
+| `49dab067` | feat(ops): add RTX 5090 Qwen4 linear, split, Q4 proposal, BF16 PLE, and FP8 embedding shapes | Port in S3 as reference: linear, split, Q4 proposal, PLE and embedding shapes. |
+| `a9cebd3b` | feat(qwen4): generalize PLE width (128/160) and add Host RAM placement | Port in S3 and S6 as reference: PLE width 128/160; host placement policy not ported. |
+| `ce8f9746` | chore(qwen4): wire default_sampling_defaults in startup and document GDN FP8 shape | Port in S9 as reference: default sampling parameters. |
+| `a2044737` | refactor(ops): split RTX 5090 FP8 hc_mix by shape and harden invariants | Port in S3 as reference: FP8 HC mix by shape. |
+| `b2b595ff` | refactor(ops): harden NVFP4 h2048 MoE absent-expert safety, TMA layering, and shape dispatch | Port in S3 as reference: MoE absent-expert safety and dispatch. |
+| `ed93a4de` | refactor(ops): clean up QSA q16/kv2 layering, planning authority, and dead instantiations | Port in S3 as reference: QSA q16/kv2 final layering. |
+| `f137bad8` | refactor(qwen4): decouple FFN, PLE driver, and MTP for Dense/MoE family | Port in S6 as reference: Dense/MoE FFN and PLE driver split. |
+| `896d268f` | fix(runtime): pack shared blocks in context capacity estimate and raise WSL2 default headroom | Existing equivalent: native KV capacity sizing and `--kv-capacity-headroom`. |
+| `a235e5ba` | revert(runtime): restore uniform 512MiB default memory headroom | Existing equivalent: `--kv-capacity-headroom`. |
+| `1de1376c` | perf(moe): fuse h2048 small-batch T=1..16, persistent TMA down, and TMA router | Port in S3 as reference: fused small-batch MoE, TMA down and router. |
+| `7596432b` | perf(ops): tune Q4/FP8 LM head & splits, d=8192 RMSNorm, and cluster-fused PLE | Port in S3 as reference: Q4/FP8 LM head, d=8192 RMSNorm, fused PLE. |
+| `65676ce0` | perf(gdn): register-direct recurrence, qkh-dedup prepare, and fused input-conv control | Port in S3 as reference: GDN recurrence, prepare and input-conv control. |
+| `5e183802` | perf(qwen4): optimize PLE host/NEON pipeline and fuse resident graph decision/prefix | Port in S6 as reference: resident decision/prefix fusion; NEON host PLE not ported. |
+| `8c7f058a` | perf(hc): add fused hc_combine_norm_mix for RTX 5090 decode and prefill | Port in S3 as reference: fused `hc_combine_norm_mix`. |
+| `e4671ba3` | perf(qsa): accelerate RTX 5090 indexer with SIMT micro-batch scoring, radix top-k, and M1 buckets | Port in S3 as reference: QSA indexer scoring and radix top-k. |
+| `2d1eba3c` | perf(qsa): add block-union sparse GQA, rectangular prepare-update fusion, and M1 buckets | Port in S3 as reference: block-union sparse GQA, prepare-update fusion. |
+| `69a97660` | feat(ops): replace gated_fp8 with generalized gated_rmsnorm_linear | Port in S3 as reference: `gated_rmsnorm_linear`. |
+| `b6d18d47` | perf(qwen4): wire fused HC, GDN, PLE, and QSA ops into execution | Port in S6 as reference: fused-op wiring in the layer schedule. |
+| `f7afbbb3` | perf(moe): enable single-pass 8192-token slice for h2048 nvfp4 | Port in S3 as reference: 8192-token MoE prefill slice. |
+| `613fcccf` | fix(tests): gate rtx5090-only dense qwen4 loading tests by target | Not applicable: upstream test gating. |
+| `8490d7bf` | fix(qsa): support CUDA graph bucket patching up to 256 slots on RTX 5090 | Existing equivalent: native graph patching. |
+| `7525a87e` | fix(qwen4): restore global RMSNorm for MTP pre_fc_norm_hidden | Port in S6 as reference: MTP `pre_fc_norm_hidden` is a global RMSNorm. |
+| `9ac6919c` | fix(serve): accept Qwen4 reasoning_effort=off in chat_template_kwargs | Port in S9 as reference: `reasoning_effort=off` in `chat_template_kwargs`. |
+| `0cb166e4` | docs(qwen4): add Qwen4-35B-A3B config example, user guides, architecture reference, and eval config | Port in S6 and S9 as reference: architecture reference, user guides. |
+| `50894343` | fix(engine): allow non-owner resident units to reclaim cold cache under pressure | Not applicable: upstream resident-unit cache reclaim. |
+| `85ccbb83` | chore(eval): tune Qwen4-35B-A3B text_full thinking budget and long_context spec | Not applicable: upstream evaluation configuration. |
+| `cbe31803` | perf(context): eliminate quadratic reclaim, restore, and pause CPU stalls | Not applicable: upstream context directories. |
+| `cb6b94f0` | feat(ops): add Qwen4-35B-A3B DFlash2 operators and RTX 5090 shapes | Port in S7 as reference: Qwen4 DFlash2 operators and shapes. |
+| `424c733b` | feat(convert,dflash): support causal DFlash2 config, Q8 codebooks, and Qwen4 DFlash2 recipe | Port in S5 and S7 as reference: causal DFlash2 config, Q8 codebooks, recipe. |
+| `9cff1281` | test(convert): cover Qwen4 causal DFlash2 and Q8 mixed recipe | Port in S5 as reference: converter tests for causal DFlash2 and Q8. |
+| `edee5429` | feat(qwen4): support causal DFlash2 speculative decoding | Port in S7 as reference: causal DFlash2 execution. |
+| `7475be95` | chore(config): default RTX 5090 Qwen4-35B-A3B example to DFlash2 | Port in S9 as reference: DFlash2 as the serving default. |
 
 ## Review of 27df5a34..92835052 (2026-11-09)
 
