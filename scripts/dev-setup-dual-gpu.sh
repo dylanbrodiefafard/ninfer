@@ -25,10 +25,11 @@
 #   NINFER_AI_DIR               mounted read-only at /ai when set (artifacts and tables referenced
 #                               by /ai paths)
 #   NINFER_DUAL_NO_START=1      create the container without starting it
+#   NINFER_DUAL_SRC_DIR         checkout mounted at /src (default: this script's checkout)
 #   NINFER_BUILDER_MEMORY_GIB   container memory limit (default three quarters of host RAM)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="${NINFER_DUAL_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 CUDA_IMAGE="${NINFER_BUILDER_IMAGE:-local/ninfer-builder:5090}"
 IMAGE="${NINFER_DUAL_BUILDER_IMAGE:-local/ninfer-builder:dual-gpu}"
 BUILDER="${NINFER_DUAL_DEV_CONTAINER:-ninfer-builder-dual-gpu}"
