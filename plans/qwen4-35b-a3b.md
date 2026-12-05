@@ -581,6 +581,86 @@ sanitizer and bench steps took 1 to 10 minutes each.
    kernels. Every route threshold in these Ops was measured on Flash-Next, not re-measured on
    Qwen4.
 
+### 9.4 S4 results (2026-12-05)
+
+**Design.** The Flash-Next Program is the Qwen4-family runtime in `src/targets/qwen4`, compiled
+once per leaf into that leaf's namespace, as the Qwen3.6 family runtime is. A leaf's build defines
+`NINFER_QWEN4_LEAF_NS`, `_GEOMETRY`, `_SPECULATION` and, for a leaf with a binder and package,
+`_MODEL` and `_PACKAGE` (`impl/leaf.h`, CMake `ninfer_qwen4_leaf`). The leaf's `impl/geometry.h`
+holds `struct Geometry` (the Op geometry descriptors of S3 plus layers, vocabulary and token
+domain, n-gram EOS, RoPE theta, drafter attention geometry, intermediate width, RoPE theta,
+feature layers and mask token) and the expert-helper trait `NINFER_QWEN4_LEAF_EXPERT_HELPER`.
+`impl/config.h` derives every family constant from it (`kHidden`, `kLayers`, GDN heads from the
+GDN input geometry, `kMoeExperts`, `kMoeTopK`, `kMoeExpertMaskWords`, `expert_record_bytes`,
+the drafter's query/KV widths), replacing the Flash-Next-valued `ops::kFlashNext*`/`ops::kMoe*`
+constants and the drafter literals of `dflash.cpp` (Section 9.3, item 4), including the DFlash2
+context backup's KV-head count. Distinct namespaces make each instantiation distinct entities, so
+both leaves link into one binary. The helper code (placement, mirrors, residency exchange,
+`inject_joined`, `moe_experts_local_partial`) stays family code behind
+`NINFER_QWEN4_EXPERT_HELPER` (the trait in a HIP build); `config.h` rejects the trait for any
+geometry other than Flash-Next's. F3 flex refill is gated at compile time on
+`kMoe.f3_records`. The measured per-batch DFlash2 tables are leaf data
+(`impl/speculation_tables.h`); Qwen4 has none measured, so its adaptive path drafts nothing until
+S7/S8 measures them. The EngineProgram surface (`engine/engine_program_surface.inc`) is declared
+by each leaf's package header in the leaf namespace, and each leaf's registry entry
+(`construct_qwen3_8_flash_next` in `qwen3_8_flash_next/impl/registry_entry.cpp`) compiles with
+its leaf, so `registry.cpp` and every other Engine file include no family header.
+
+**What moved.** `impl/runtime/*`, `impl/engine/*`, `impl/ngram_table.*`, `impl/model_view.h` and
+`impl/load/expert_record_source.*` moved from `src/targets/qwen3_8_flash_next` to
+`src/targets/qwen4/impl`; Flash-Next keeps its binder, package, geometry, speculation tables and
+registry entry; its `config.h` is gone. `src/targets/qwen4_35b_a3b` holds the Qwen4 geometry and an
+empty speculation table, and its library instantiates every family layer below the Program
+(Forward, State, drafter, PLE feeder, expert residency, n-gram reader) at the Qwen4 geometry; the
+Program and EngineProgram instantiations need its `LoadedModel` and arrive with S5. Tests and the
+parity tool compile as the Flash-Next leaf. `scripts/run-clang-tidy.py` analyzes each distinct
+compile command of a translation unit, so both leaves' instantiations are checked.
+
+**Reviews.** A correctness review found no changed Flash-Next value; its findings (the drafter
+context backup still assumed 8 KV heads, Flash-Next speculation tables compiled for Qwen4, stale
+Flash-Next shapes in comments and messages, an unused constant) were fixed. A design review kept
+the macro-per-leaf design over class templates (about 12K lines of out-of-line members, and
+optional helper members still need the preprocessor) and asked for leaf-owned speculation tables,
+the registry split now rather than in S5, and per-configuration clang-tidy; all three were done.
+Deferred: the compiled helper routing counts (`runtime/expert_helper_profile.h`) remain in the
+family directory, consumed only by helper code; S8 turns them into a leaf placement prior when
+Qwen4 needs a tail. An X-include-free EngineProgram (a class template over the leaf) was judged
+optional. A fresh review of the fix-up confirmed the moved tables, accessor, backup arithmetic and registry code unchanged for Flash-Next; its findings (concurrent clang-tidy `--fix` runs of one source, duplicate configurations differing only in output files, a stale include and comments) were fixed.
+
+**Gate.**
+
+Hardware: RTX 5090 (CUDA 13.1, `sm_120a`, Release, `-Werror`, HIP helper build) and the R9700 at
+`0000:13:00.0`; artifact `qwen3.8-flash-next-f3-fp8-nvfp4-dflash.ninfer` with its n-gram table.
+
+| Check | Result |
+|---|---|
+| Greedy output against the base build (`0227a0892`), two prompts × (adaptive DFlash2, `--spec none`, helper on), 233–320 tokens each, `ninfer --greedy --print-token-ids` | text and token ids byte-identical in all 6 runs |
+| Helper-off real-artifact suite: the 15 registered `ninfer_qwen3_8_flash_next_*_real_test` modes plus `--dflash-retained`, `--dflash-ram-tiers`, `--dflash-disk-tiers` | 18/18 pass |
+| Helper-on suite: `--helper-smoke`, `--helper-mirrors` and the 15 registered modes with `--with-helper` | 16/17 pass; `--with-helper --program-parity` fails identically on the base build (Engine against Program greedy decode, first difference at token 3), so it is pre-existing: with the helper, greedy output depends on the mirror history, which the Engine and Program runs do not share |
+| `-Werror` build, both leaves and every test | pass |
+| `run-clang-tidy --changed 0227a0892`, every per-leaf configuration (71 TUs) | 0 diagnostics |
+| CPU-labelled tests; fast unit tests (`ctest -E _real_test$ -LE slow`) | CPU pass; fast 179/179 pass (`ninfer_flash_next_kv_tiers_test` needs a short `TMPDIR`: its socket path overflowed under the worktree scratch directory, and it passes with `/build/q4s4tmp`) |
+
+**GPU time.** About 59 minutes of locked time over 11 steps: greedy comparisons 5 minutes (base
+and changed build, helper off and on), helper-off suite 23 minutes, helper-on suite 14 minutes plus
+2 minutes confirming the `--program-parity` failure on the base, fast unit tests 15 minutes. From
+06:57 the host's NVML no longer matched its kernel module (a driver package upgrade), so later
+idle checks queried the 5090 from inside the dual container.
+
+**Findings for S5–S8.**
+
+1. S5 adds the Qwen4 binder (`NINFER_QWEN4_LEAF_MODEL`), package (`_PACKAGE`, including the
+   surface) and a registry entry beside `construct_qwen3_8_flash_next`; the
+   `ninfer_qwen4_35b_a3b` library then adds `NINFER_QWEN4_PROGRAM_SOURCES` and the EngineProgram
+   wrapper, the first link of the whole Qwen4 instantiation.
+2. The Qwen4 token domain (248077) is taken from the shared tokenizer; the S5 binder checks it
+   against the artifact.
+3. `round_timing.cpp` prices helper link bytes at Flash-Next record sizes; it is helper telemetry
+   and inert on Qwen4.
+4. The residency planner still derives F3 flex slots from spare memory; S8 must give Qwen4
+   all-NVFP4 fixed slots with an empty tail (Section 7).
+5. S7/S8 fill the Qwen4 speculation table with measured arms.
+
 ## 10. Risks
 
 1. The Program extraction can regress the qualified Flash-Next identity; S4's bitwise gate and
