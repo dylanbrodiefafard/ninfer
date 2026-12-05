@@ -89,6 +89,9 @@ in-repo tools, run from the repository root with the same interpreter.
      - every dense FP8 GPTQ record (damping chosen from {0.01, 0.1, 0.3} on the held-out 8 sequences) to `quant/dense/{layer}/{key}/fp8_gptq.npz`;
      - the report to `results/calibration.json`.
    - The script is resumable: existing records are kept, so an interrupted run continues.
+   - **Never apply GPTQ to the attention query and key rows** (`q_proj`, `k_proj`). They are FP8 row round-to-nearest, and the converter computes them from the BF16 checkpoint (artifact contract §3.2). The v rows of the same parent use GPTQ.
+     - Why: on Qwen3.8-27B, GPTQ on q/k broke 8K passkey retrieval in 5 of 10 runs while the short-panel KL showed nothing (§9.2, "Passkey retrieval"). KL panels do not catch this failure, so any recipe change that touches q/k must pass the retrieval sweep (S6) before it is adopted.
+   - **Classes that stay BF16 and are never quantized:** the router and shared gate, the GDN a/b gates, convolution and controls, the QSA indexer, the PLE projections, the HC norms and inject, all norms, and the token embedding (§9.2 recipe table).
    - **Calibration-free option.** For the routed experts, which carry most of the recipe's KL, upstream's MSE round-to-nearest measured equal to GPTQ+MSE (§9.2 Q1: ΔKL +0.0005 [−0.0032, +0.0042] on EVAL). It needs no CALIB data.
      - Not measured: FP8 GPTQ against FP8 round-to-nearest for the dense classes; S2 compared FP8 GPTQ only with NVFP4.
      - Not built: the converter accepts only the study's `gptq_mse` and `fp8_gptq` records. A calibration-free build needs a round-to-nearest record writer, or a converter mode that quantizes from the checkpoint. Measure the dense FP8 round-to-nearest KL before adopting it.
