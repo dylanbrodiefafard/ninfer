@@ -141,7 +141,8 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                         static_cast<const __nv_bfloat16*>(context.k.data),
                         static_cast<const __nv_bfloat16*>(context.v.data),
                         static_cast<int>(context.padded_capacity), plan.max_context, window,
-                        plan.split_capacity, scale, static_cast<__nv_bfloat16*>(partial_acc.data),
+                        plan.split_capacity, scale,
+                        static_cast<typename G::PartialType*>(partial_acc.data),
                         static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                         static_cast<__nv_bfloat16*>(out.data));
                 CUDA_CHECK(cudaGetLastError());
@@ -157,7 +158,7 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
             const dim3 reduce_grid((ReduceRows + ReduceWarps - 1) / ReduceWarps, 1, q.ne[3]);
             swa_reduce_kernel<G, Tokens, KeyBlock, ReduceWarps>
                 <<<reduce_grid, ReduceWarps * 32, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(partial_acc.data),
+                    static_cast<const typename G::PartialType*>(partial_acc.data),
                     static_cast<const float*>(partial_m.data),
                     static_cast<const float*>(partial_l.data),
                     static_cast<const std::int32_t*>(positions.data),

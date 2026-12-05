@@ -60,11 +60,17 @@ struct PartialWorkspace {
     Tensor l;
 };
 
+// Split-route accumulator storage; ops/kernel/swa.cuh SwaKernelGeometry::PartialType.
+DType partial_dtype(SwaGeometry geometry) {
+    return geometry == kQwen4DflashSwa ? DType::FP32 : DType::BF16;
+}
+
 template <class Allocator>
 PartialWorkspace allocate_workspace(Allocator& workspace, SwaGeometry geometry, std::int32_t tokens,
                                     std::int32_t splits, std::int32_t batch_size) {
     return {
-        workspace.alloc(DType::BF16, {kHeadDim, geometry.query_heads, tokens, splits * batch_size}),
+        workspace.alloc(partial_dtype(geometry),
+                        {kHeadDim, geometry.query_heads, tokens, splits * batch_size}),
         workspace.alloc(DType::FP32, {geometry.query_heads, tokens, splits * batch_size}),
         workspace.alloc(DType::FP32, {geometry.query_heads, tokens, splits * batch_size}),
     };

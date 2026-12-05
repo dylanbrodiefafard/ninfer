@@ -9,6 +9,7 @@
 #include <math_constants.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 
@@ -19,10 +20,15 @@ inline constexpr int kSwaMaxCtaWarps = 2 * kSwaKeyBlock / 16;
 
 // Compile-time form of one registered SwaGeometry (ninfer/ops/swa.h). MMA rows are
 // (query token, query head of the CTA's KV head) pairs: row r is token r / Group and query head
-// kv_head * Group + r % Group, so one token's Group rows are adjacent.
-template <int QHeads, int KVHeads, SwaMask Mask>
+// kv_head * Group + r % Group, so one token's Group rows are adjacent. Partial is the storage type
+// of the split route's unnormalized accumulators: BF16 for the Qwen3.8 profile, FP32 for Qwen4,
+// whose wider split table and short contexts otherwise add a second BF16 rounding of the size of
+// the output's own (upstream cb6b94f05 also keeps causal partials in FP32).
+template <int QHeads, int KVHeads, SwaMask Mask, class Partial>
 struct SwaKernelGeometry {
     static_assert(QHeads > 0 && KVHeads > 0 && QHeads % KVHeads == 0);
+    static_assert(std::is_same_v<Partial, __nv_bfloat16> || std::is_same_v<Partial, float>);
+    using PartialType                = Partial;
     static constexpr int kQHeads     = QHeads;
     static constexpr int kKVHeads    = KVHeads;
     static constexpr int kGroup      = QHeads / KVHeads;
@@ -42,8 +48,29 @@ struct SwaKernelGeometry {
     }
 };
 
-using SwaQwen38Kernel = SwaKernelGeometry<32, 8, SwaMask::Symmetric>;
-using SwaQwen4Kernel  = SwaKernelGeometry<16, 2, SwaMask::Causal>;
+using SwaQwen38Kernel = SwaKernelGeometry<32, 8, SwaMask::Symmetric, __nv_bfloat16>;
+using SwaQwen4Kernel  = SwaKernelGeometry<16, 2, SwaMask::Causal, float>;
+
+// Stores two adjacent head-dimension accumulators (d0 even, so 4- or 8-byte aligned).
+template <class G>
+__device__ __forceinline__ void swa_store_partial(typename G::PartialType* destination, float a,
+                                                  float b) {
+    if constexpr (std::is_same_v<typename G::PartialType, float>) {
+        store_vec(destination, make_float2(a, b));
+    } else {
+        store_vec(destination, pack_bf16x2(a, b));
+    }
+}
+
+template <class G>
+__device__ __forceinline__ float swa_load_partial(typename G::PartialType value) {
+    if constexpr (std::is_same_v<typename G::PartialType, float>) {
+        return value;
+    } else {
+        return __bfloat162float(value);
+    }
+}
+
 static_assert(SwaQwen38Kernel::kOp == kQwen38DflashSwa && SwaQwen4Kernel::kOp == kQwen4DflashSwa);
 // The Qwen3.8 group of four keeps every T<=16 in one query tile of ceil(T/4) warps.
 static_assert(SwaQwen38Kernel::warps(16) == 4 && SwaQwen38Kernel::query_tiles(16) == 1 &&
@@ -146,7 +173,8 @@ __device__ __forceinline__ void swa_stage_tile(__nv_bfloat16* dst, const __nv_bf
  * four warps. The populated context [L-min(L,W-1),L) is cut into KeyBlock-row tiles divided
  * evenly among the active splits; the last active split also attends to the temporary query
  * block, under G::kMask. With DirectOutput the single split normalizes and writes out; otherwise
- * it writes unnormalized BF16 accumulators and FP32 running maxima/sums for swa_reduce_kernel.
+ * it writes unnormalized G::PartialType accumulators and FP32 running maxima/sums for
+ * swa_reduce_kernel.
  *
  * Shared memory: two swizzled [KeyBlock,128] BF16 buffers (K then V), first reused to stage the
  * tile's Br Q rows (Br <= 2*KeyBlock) before every Q fragment moves into registers. K for the next
@@ -160,7 +188,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void swa_split_partial_kernel(
     const std::int32_t* __restrict__ valid_columns, const std::int32_t* __restrict__ lanes,
     const __nv_bfloat16* __restrict__ context_k, const __nv_bfloat16* __restrict__ context_v,
     int padded_context, int max_context, int window, int split_capacity, float scale,
-    __nv_bfloat16* __restrict__ partial_acc, float* __restrict__ partial_m,
+    typename G::PartialType* __restrict__ partial_acc, float* __restrict__ partial_m,
     float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out) {
     static_assert(Tokens >= 1 && Tokens <= 16);
     static_assert(WarpsPerCta == G::warps(Tokens));
@@ -493,7 +521,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void swa_split_partial_kernel(
                 store_vec(&out[dst], pack_bf16x2(acc[n][0] * inv_l, acc[n][1] * inv_l));
             } else {
                 const auto dst = swa_partial_index<G, Tokens>(q_head, d0, token, split);
-                store_vec(&partial_acc[dst], pack_bf16x2(acc[n][0], acc[n][1]));
+                swa_store_partial<G>(&partial_acc[dst], acc[n][0], acc[n][1]);
             }
         }
         if (row1 < RowCount) {
@@ -505,7 +533,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void swa_split_partial_kernel(
                 store_vec(&out[dst], pack_bf16x2(acc[n][2] * inv_l, acc[n][3] * inv_l));
             } else {
                 const auto dst = swa_partial_index<G, Tokens>(q_head, d0, token, split);
-                store_vec(&partial_acc[dst], pack_bf16x2(acc[n][2], acc[n][3]));
+                swa_store_partial<G>(&partial_acc[dst], acc[n][2], acc[n][3]);
             }
         }
     }
@@ -521,7 +549,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void swa_split_partial_kernel(
  */
 template <class G, int Tokens, int KeyBlock, int WarpsPerBlock>
 __launch_bounds__(WarpsPerBlock * 32, 2) __global__
-    void swa_reduce_kernel(const __nv_bfloat16* __restrict__ partial_acc,
+    void swa_reduce_kernel(const typename G::PartialType* __restrict__ partial_acc,
                            const float* __restrict__ partial_m, const float* __restrict__ partial_l,
                            const std::int32_t* __restrict__ positions,
                            const std::int32_t* __restrict__ valid_columns, int max_context,
@@ -582,7 +610,7 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__
         const int d     = lane + item * 32;
         float numerator = 0.0f;
         for (int split = 0; split < active_splits; ++split) {
-            numerator += __bfloat162float(
+            numerator += swa_load_partial<G>(
                              partial_acc[swa_partial_index<G, Tokens>(q_head, d, token, split)]) *
                          weights[warp][split];
         }
