@@ -91,7 +91,8 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
 #ifndef NINFER_QWEN4_EXPERT_HELPER
     if (options.expert_helper_pci) {
         throw std::invalid_argument(
-            "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+            "expert helper requires a target with the helper trait in a build with "
+            "NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
     }
 #else
     if (!options.expert_helper_pci && options.expert_sides.helper_classes() > 0) {

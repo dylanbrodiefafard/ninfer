@@ -1,7 +1,7 @@
 # Qwen4-family runtime (impl/leaf.h, plans/qwen4-35b-a3b.md section 4): the Program, Forward, State,
 # expert residency, DFlash2 drafter, n-gram reader and the EngineProgram adapter, compiled once per
 # leaf target into that leaf's namespace (impl/leaf.h). A leaf lives in src/targets/<leaf> with
-# impl/geometry.h and, when it has a binder, impl/load/binder.h and
+# impl/geometry.h and impl/speculation_tables.h and, when it has a binder, impl/load/binder.h and
 # export/ninfer/targets/<leaf>/package.h.
 
 set(NINFER_QWEN4_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "")
@@ -43,7 +43,8 @@ function(ninfer_qwen4_leaf_definitions out leaf)
   cmake_parse_arguments(PARSE_ARGV 2 ARG "MODEL;PACKAGE" "" "")
   set(definitions
     NINFER_QWEN4_LEAF_NS=${leaf}
-    NINFER_QWEN4_LEAF_GEOMETRY="targets/${leaf}/impl/geometry.h")
+    NINFER_QWEN4_LEAF_GEOMETRY="targets/${leaf}/impl/geometry.h"
+    NINFER_QWEN4_LEAF_SPECULATION="targets/${leaf}/impl/speculation_tables.h")
   if(ARG_MODEL)
     list(APPEND definitions NINFER_QWEN4_LEAF_MODEL="targets/${leaf}/impl/load/binder.h")
   endif()

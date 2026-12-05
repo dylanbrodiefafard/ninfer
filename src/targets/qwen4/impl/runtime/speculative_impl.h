@@ -18,7 +18,7 @@ void Forward::enqueue_spec_a(std::int32_t width, std::int32_t rows) {
         at(verify_.spec_ingress, offsetof(SpecIngress, append_positions), DType::I32,
            {kDflashWidth, rows});
     const Tensor backup_slots = at(verify_.spec_ingress, offsetof(SpecIngress, backup_slots),
-                                   DType::I32, {8 * kDflashWidth * rows});
+                                   DType::I32, {kDflashSwa.kv_heads * kDflashWidth * rows});
     drafter_->backup_context(backup_slots, verify_.context_key_backup, verify_.context_value_backup,
                              rows);
     drafter_->append_pending(append_positions, append_counts, lanes);
@@ -238,13 +238,16 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             const auto index                = row * kDflashWidth + static_cast<std::size_t>(column);
             const auto position             = ingress.frontiers[row] - pending + column;
             ingress.append_positions[index] = position;
-            // [128,capacity,8,lanes] is flattened into 128-element gather rows. The
+            // [128,capacity,KV heads,lanes] is flattened into 128-element gather rows. The
             // fixed geometry bounds every index below 12*8*2048.
-            for (std::int32_t head = 0; head < 8; ++head) {
-                ingress.backup_slots[index * 8 + static_cast<std::size_t>(head)] =
-                    static_cast<std::int32_t>((static_cast<std::int64_t>(lanes[row]) * 8 + head) *
-                                                  state_.dflash_cache().padded_capacity() +
-                                              position % kDflashWindow);
+            constexpr std::int32_t kv_heads = kDflashSwa.kv_heads;
+            for (std::int32_t head = 0; head < kv_heads; ++head) {
+                ingress.backup_slots[index * static_cast<std::size_t>(kv_heads) +
+                                     static_cast<std::size_t>(head)] =
+                    static_cast<std::int32_t>(
+                        (static_cast<std::int64_t>(lanes[row]) * kv_heads + head) *
+                            state_.dflash_cache().padded_capacity() +
+                        position % kDflashWindow);
             }
         }
         for (std::int32_t column = 0; column < width; ++column) {
@@ -403,7 +406,7 @@ void Forward::resolve_speculative(std::span<const std::int32_t> counts) {
     }
     const auto rows           = static_cast<std::int32_t>(counts.size());
     const Tensor backup_slots = at(verify_.spec_ingress, offsetof(SpecIngress, backup_slots),
-                                   DType::I32, {8 * kDflashWidth * rows});
+                                   DType::I32, {kDflashSwa.kv_heads * kDflashWidth * rows});
     for (std::size_t row = 0; row < counts.size(); ++row) {
         if (counts[row] != 0) { continue; }
         drafter_->restore_context(backup_slots, verify_.context_key_backup,

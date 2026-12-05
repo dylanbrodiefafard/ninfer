@@ -30,16 +30,16 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_link_libraries(ninfer_qwen3_8_flash_next PRIVATE ninfer_flash_next_helper_hip)
 endif()
 
-# The package and the leaf's EngineProgram compile into ninfer_engine, as this leaf. The target
-# registry destroys the leaf's LoadedModel, so it also compiles as this leaf while Flash-Next is
-# the only registered Qwen4-family leaf.
+# The package, the leaf's EngineProgram and its registry entry compile into ninfer_engine, as this
+# leaf.
 set(flash_next_engine_sources
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/package.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/impl/engine_program.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/engine_program.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/registry_entry.cpp)
 target_sources(ninfer_engine PRIVATE ${flash_next_engine_sources})
 ninfer_qwen4_leaf_definitions(flash_next_definitions qwen3_8_flash_next MODEL PACKAGE)
-set_source_files_properties(${flash_next_engine_sources} ${PROJECT_SOURCE_DIR}/src/targets/registry.cpp
-  TARGET_DIRECTORY ninfer_engine PROPERTIES COMPILE_DEFINITIONS "${flash_next_definitions}")
+set_source_files_properties(${flash_next_engine_sources} TARGET_DIRECTORY ninfer_engine
+  PROPERTIES COMPILE_DEFINITIONS "${flash_next_definitions}")
 target_include_directories(ninfer_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/export)
 target_link_libraries(ninfer_engine PRIVATE ninfer_qwen3_8_flash_next)
 

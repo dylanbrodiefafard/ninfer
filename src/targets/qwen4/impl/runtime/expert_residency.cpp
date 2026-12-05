@@ -489,16 +489,17 @@ void ExpertResidency::populate(const ExpertHostStore& store, const ExpertSlotPla
     const auto flex_addresses = flex_addresses_;
     const std::size_t experts = static_cast<std::size_t>(layers_) * kRoutedExperts;
     if (!calib_counts.empty() && calib_counts.size() != experts) {
-        throw std::invalid_argument("ExpertResidency: calib_counts must be empty or [L * 512]");
+        throw std::invalid_argument("ExpertResidency: calib_counts must be empty or [L * experts]");
     }
     const bool tiered = !tiers.primary_slots.empty() || !tiers.admit_eligibility.empty() ||
                         !tiers.mirror_domain.empty();
     if (tiered &&
         (tiers.primary_slots.size() != experts || tiers.admit_eligibility.size() != experts / 32 ||
          (!tiers.mirror_domain.empty() && tiers.mirror_domain.size() != experts / 32))) {
-        throw std::invalid_argument("ExpertResidency: tiers must give I32[L*512] primary slots, "
-                                    "U32[L,16] eligibility and an empty or U32[L,16] mirror "
-                                    "domain");
+        throw std::invalid_argument(
+            "ExpertResidency: tiers must give I32[L*experts] primary slots, "
+            "U32[L,16] eligibility and an empty or U32[L,16] mirror "
+            "domain");
     }
     if (tiered != (tiers.pinned_pools != nullptr)) {
         throw std::invalid_argument(

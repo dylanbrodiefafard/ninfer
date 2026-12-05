@@ -45,14 +45,15 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
  *                page id addresses the same 64 slots of every layer, and whose block-table matrix
  *                I32 [lane_capacity / 64, lanes] maps lane l's logical pages in row l. Unmapped
  *                entries hold -1, which the QSA Ops treat as unmapped.
- *   ple_history  BF16 [9,kPleKeyRows,lanes] (ple_inject history slots): the PLE convolution input
- * of the nine previous tokens per channel, oldest first. lane_ids     I32 [4,lanes] holding lane l
- * at element 4 l: the I32 [1] selector tensors of one-lane calls, each 16-byte aligned as the QSA
- * Ops require. token_counts I32 [248320,lanes]: column l counts the tokens lane l sampled at
- * positive temperature (ops::sample's penalty counts; rows below kTokenDomain are used). allowed
- * U32 [kAllowedTokenWordStride,lanes]: column l is lane l's token-eligibility root bitset storage
- * (ops::SamplingConfig::allowed_token_words). Forward owns the separate compact-row, per-hypothesis
- * masks used during verification.
+ *   ple_history  BF16 [9,kPleKeyRows,lanes] (ple_inject history slots): the PLE convolution
+ *                input of the nine previous tokens per channel, oldest first.
+ *   lane_ids     I32 [4,lanes] holding lane l at element 4 l: the I32 [1] selector tensors of
+ *                one-lane calls, each 16-byte aligned as the QSA Ops require.
+ *   token_counts I32 [kVocabRows,lanes]: column l counts the tokens lane l sampled at positive
+ *                temperature (ops::sample's penalty counts; rows below kTokenDomain are used).
+ *   allowed      U32 [kAllowedTokenWordStride,lanes]: column l is lane l's token-eligibility root
+ *                bitset storage (ops::SamplingConfig::allowed_token_words). Forward owns the
+ *                separate compact-row, per-hypothesis masks used during verification.
  *
  * Lanes are opened with a page reservation for their whole token bound: open() reserves and maps
  * ceil(reserve / 64) pages from the shared pool, publishes them in the lane's block-table row and

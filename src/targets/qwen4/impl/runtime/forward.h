@@ -101,7 +101,7 @@ struct ForwardOptions {
 };
 
 /**
- * Called after a head with BF16 logits [248320, n] on the device (n = 1 for LogitColumns::Last,
+ * Called after a head with BF16 logits [kVocabRows, n] on the device (n = 1 for LogitColumns::Last,
  * once per prefill; else the sub-chunk width, once per sub-chunk) and the position of column 0. The
  * tensor is valid until the next forward call; its values are complete once the forward stream
  * reaches this point, so the callback synchronizes the stream before reading it.
@@ -112,10 +112,10 @@ using LogitsSink = std::function<void(const Tensor& logits, std::int32_t first_p
  * Optional diagnostic taps of eager chunks (prefill), under the same validity and stream rules as
  * LogitsSink; an empty function is not called.
  *
- *   after_route  after each layer's moe_route, with the routed expert ids I32 [10,T] (k, token);
- *   after_mixer  before mixer injection, with BF16 input/output [2560,T] and the first position;
- *   after_layer  after every layer, with that layer's BF16 residual [2560,4,T] (stream-major
- *                within a token) and the chunk's first position.
+ *   after_route  after each layer's moe_route, with the routed expert ids I32 [kMoeTopK,T] (k,
+ * token); after_mixer  before mixer injection, with BF16 input/output [kHidden,T] and the first
+ * position; after_layer  after every layer, with that layer's BF16 residual [kHidden,4,T]
+ * (stream-major within a token) and the chunk's first position.
  */
 struct ForwardObserver {
     std::function<void(std::int32_t layer, const Tensor& expert_ids)> after_route;
@@ -176,11 +176,11 @@ struct SampledRows {
 };
 
 /**
- * Runs the lanes' tokens through the 48 layers and the head on one stream, with the expert-cache
- * copies forked onto a second one and joined before the moe_experts that reads them, so every
- * call returns with the second stream joined. Two exceptions: commit_verify returns with its GDN
- * replay fold possibly still running on the fold stream (State::order_after_gdn_writes orders
- * every later GDN access after it), and a speculative round runs its graph A on the priority
+ * Runs the lanes' tokens through the kLayers layers and the head on one stream, with the
+ * expert-cache copies forked onto a second one and joined before the moe_experts that reads them,
+ * so every call returns with the second stream joined. Two exceptions: commit_verify returns with
+ * its GDN replay fold possibly still running on the fold stream (State::order_after_gdn_writes
+ * orders every later GDN access after it), and a speculative round runs its graph A on the priority
  * stream (fork_priority_stream), joined back into the main stream before the call continues.
  *
  * Prefill appends one lane's tokens in super-chunks of at most super_chunk_tokens tokens, each cut
@@ -219,10 +219,10 @@ struct SampledRows {
  * uploaded slot sets each replay's visible prefix.
  *
  * With ExpertStaging::Enabled, decode and verification rounds stage the records predicted for each
- * layer l in [kFirstStagedLayer, 48) into VRAM while layer l's mixer runs, a policy-neutral overlay
- * on the cache: on the fill stream, once layer l - 1's MoE input x exists, layer l's router applied
- * to x (bf16_projection and moe_route) predicts every token's ranked experts; after layer l - 1's
- * admitted fill, moe_expert_cache_stage places the best non-resident candidates of the first
+ * layer l in [kFirstStagedLayer, kLayers) into VRAM while layer l's mixer runs, a policy-neutral
+ * overlay on the cache: on the fill stream, once layer l - 1's MoE input x exists, layer l's router
+ * applied to x (bf16_projection and moe_route) predicts every token's ranked experts; after layer l
+ * - 1's admitted fill, moe_expert_cache_stage places the best non-resident candidates of the first
  * kStagingCandidates ranks within the layer's byte budget (the bytes the staging fill copies during
  * the measured dense window before the layer routes) in one staging span; and once layer l - 1's
  * moe_experts has read the span, a fill of ops::kMoeStagingFillBlocks CTAs copies them from mapped
@@ -305,7 +305,7 @@ public:
 
     /**
      * Appends the first n = min(remaining.size(), super_chunk_tokens) tokens of `remaining` (each
-     * id in [0, 248320), committed + n <= the lane's reservation) to the open `lane` as one
+     * id in [0, kVocabRows), committed + n <= the lane's reservation) to the open `lane` as one
      * super-chunk and returns n. The super-chunk's n-gram rows come from the feeder's prefetch
      * when it holds exactly them for this lane, else from a gather started here (any other pending
      * gather is cancelled); once the last part is uploaded, the gather of the following
@@ -338,19 +338,19 @@ public:
     [[nodiscard]] SampledRows sample_retained(std::int32_t lane, const ops::SamplingConfig& config);
 
     /**
-     * One decode round: row i appends tokens[i] (in [0, 248320)) to open lane lanes[i] (distinct,
-     * committed < the lane's reservation) at its committed position, then samples its next token
-     * with configs[i] (kSamplePurposeDecode, keyed by that position) and advances the lane by one.
-     * With RoundLogprobs::Skip, token_logprobs skips every row and the result's log
+     * One decode round: row i appends tokens[i] (in [0, kVocabRows)) to open lane lanes[i]
+     * (distinct, committed < the lane's reservation) at its committed position, then samples its
+     * next token with configs[i] (kSamplePurposeDecode, keyed by that position) and advances the
+     * lane by one. With RoundLogprobs::Skip, token_logprobs skips every row and the result's log
      * probabilities and alternatives are unspecified.
      * The host writes the ingress frame and launches embedding and layer zero, gathers n-gram
      * records into the pinned row frame while that work runs, then launches the remaining layers
      * and head. DecodeExecution::Graph (LogitColumns::Last only) replays two graphs for batch
      * size B = lanes.size(); eager execution enqueues the same work. The call synchronizes. The
      * round's logits stay in logits() until the next call. An observer (DecodeExecution::Eager
-     * only; a graph replay cannot call the host) sees each layer's routes I32 [10,B] and residual
-     * with the ForwardObserver rules. Requires 1 <= B <= state.lanes() and no
-     * pending feeder gather of a decoding lane.
+     * only; a graph replay cannot call the host) sees each layer's routes I32 [kMoeTopK,B] and
+     * residual with the ForwardObserver rules. Requires 1 <= B <= state.lanes() and no pending
+     * feeder gather of a decoding lane.
      */
     [[nodiscard]] SampledRows decode(std::span<const std::int32_t> lanes,
                                      std::span<const std::int32_t> tokens,
@@ -424,7 +424,7 @@ public:
     // accept or sample kernel writes the lane's count column, so the undo leaves exactly the
     // published tokens counted.
     void resolve_speculative(std::span<const std::int32_t> counts);
-    // I32 [10,width*rows] routed ids for one layer of the latest unresolved verify frame.
+    // I32 [kMoeTopK,width*rows] routed ids for one layer of the latest unresolved verify frame.
     // Storage remains owned by Forward until the next forward. Throws std::logic_error unless
     // trace_verify_routes is enabled, the frame exists and layer is in [0,kLayers).
     [[nodiscard]] Tensor verify_routes(std::int32_t layer) const;
@@ -454,7 +454,7 @@ public:
      */
     [[nodiscard]] std::vector<float> score(std::int32_t lane, std::span<const std::int32_t> tokens);
 
-    // The head's last BF16 logits [248320, columns] (decode: one column per row of the last
+    // The head's last BF16 logits [kVocabRows, columns] (decode: one column per row of the last
     // round); valid until the next call.
     [[nodiscard]] Tensor logits(std::int32_t count) const;
 
@@ -486,8 +486,8 @@ public:
     // Forward ownership is required; synchronizes the compute stream before returning.
     [[nodiscard]] ExpertRouteProfile expert_route_profile();
 
-    // Lifetime decode/verification routed-set lookups per record, I64 [512,48] on the device
-    // (the route profile's source), which admits on the compute stream increment.
+    // Lifetime decode/verification routed-set lookups per record, I64 [kMoeExperts,kLayers] on the
+    // device (the route profile's source), which admits on the compute stream increment.
     [[nodiscard]] Tensor decode_route_counts() const { return chunk_.decode_route_counts; }
 
     // The stream of demand fills and staging, which copy from mapped host records.
@@ -598,16 +598,16 @@ private:
     // first T columns of each sub-chunk tensor (column-major prefixes are contiguous).
     struct ChunkStorage {
         std::vector<ChunkInputs> input_blocks; // ceil(S / max) blocks
-        Tensor ple_rows;                       // U8 [162,16,S]
-        Tensor residual;                       // BF16 [2560,4,S]
-        Tensor block_input;                    // BF16 [2560,max], the hyper-connection read
+        Tensor ple_rows;                       // U8 [kPle.int8_row_bytes(),16,S]
+        Tensor residual;                       // BF16 [kHidden,4,S]
+        Tensor block_input;                    // BF16 [kHidden,max], the hyper-connection read
         Tensor write_scale;                    // FP32 [4,max]
-        Tensor block_output;                   // BF16 [2560,max], mixer or MoE output
-        Tensor head_input;                     // BF16 [2560,n]
-        Tensor logits;                         // BF16 [248320,n]; n = logit_columns(options)
-        // Decode and recording GDN q, k (BF16 [2048,n]), v and z (BF16 [6144,n]), outside the
-        // workspace arena as gdn_input_proj_conv_snapshot requires; n covers every decode row
-        // and, when enabled, every packed verify column.
+        Tensor block_output;                   // BF16 [kHidden,max], mixer or MoE output
+        Tensor head_input;                     // BF16 [kHidden,n]
+        Tensor logits;                         // BF16 [kVocabRows,n]; n = logit_columns(options)
+        // Decode and recording GDN q, k (BF16 [kGdnKeyDim,n]), v and z (BF16 [kGdnValueDim,n]),
+        // outside the workspace arena as gdn_input_proj_conv_snapshot requires; n covers every
+        // decode row and, when enabled, every packed verify column.
         Tensor decode_gdn_query;
         Tensor decode_gdn_key;
         Tensor decode_gdn_value;
@@ -629,7 +629,7 @@ private:
         // RoundResults block, whose cache_counters decode_cache_counters views.
         Tensor round_results;
         Tensor decode_cache_counters; // I64 [2,2]
-        Tensor decode_route_counts;   // I64 [512,48]
+        Tensor decode_route_counts;   // I64 [kMoeExperts,kLayers]
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         // I64 [2]: decode/verification routed mirror-domain records and those resident (mirror
         // hits), the ops::MoeCacheMirrors counters; zero without a helper.
@@ -666,7 +666,8 @@ private:
         alignas(16) std::array<std::int32_t, kMaxLanes> anchors, frontiers, lanes, valid, extents;
         alignas(16) std::array<std::int32_t, kMaxLanes> append_counts, logprobs;
         alignas(16) std::array<std::int32_t, kDflashWidth * kMaxLanes> append_positions;
-        alignas(16) std::array<std::int32_t, 8 * kDflashWidth * kMaxLanes> backup_slots;
+        alignas(16)
+            std::array<std::int32_t, kDflashSwa.kv_heads * kDflashWidth * kMaxLanes> backup_slots;
         alignas(16) std::array<ops::SamplingConfig, kMaxLanes> configs;
     };
 
@@ -688,9 +689,9 @@ private:
     // l), the I64 [512] source column and deferral, and the staging span; empty with
     // ExpertStaging::Disabled.
     struct StagingStorage {
-        Tensor control;  // FP32 [544,T]
-        Tensor ids;      // I32 [10,T]
-        Tensor weights;  // FP32 [10,T]
+        Tensor control;  // FP32 [kMoeControlRows,T]
+        Tensor ids;      // I32 [kMoeTopK,T]
+        Tensor weights;  // FP32 [kMoeTopK,T]
         Tensor shared;   // FP32 [T]
         Tensor stage;    // I64 [512,2]
         Tensor source;   // I64 [512]
@@ -708,7 +709,8 @@ private:
 
     struct VerifyStorage {
         Tensor ingress;
-        Tensor ple_states; // BF16 [9,10240,C + W*C]; canonical copies precede compact snapshots.
+        Tensor
+            ple_states; // BF16 [9,kPleKeyRows,C + W*C]; canonical copies precede compact snapshots.
         Tensor convolution_records;
         Tensor key_records;
         Tensor value_records;
@@ -796,12 +798,12 @@ private:
     // gather (each part just before its sub-chunk's ple_inject), or already in ple_rows.
     enum class RowSource : std::uint8_t { Feeder, Resident };
 
-    // Embedding, broadcast and the 48 layers over the uploaded inputs of `chunks`. With
+    // Embedding, broadcast and the kLayers layers over the uploaded inputs of `chunks`. With
     // RowSource::Feeder the gather of next_tokens for `lane` (when not empty) begins once the last
     // part is uploaded; `streamed` routes the MoE blocks through the windows.
     void enqueue_layers(std::span<const SubChunk> chunks, bool streamed, RowSource rows,
                         std::span<const std::int32_t> next_tokens, const ForwardObserver* observer);
-    // enqueue_layers' 48 layers over `chunks`, between the window borrow and return. The two
+    // enqueue_layers' kLayers layers over `chunks`, between the window borrow and return. The two
     // halves of a pipelined round run skewed across layers (helper_round_split.h): each half's
     // layer l follows its own layer-l-1 join. A publishes before B's previous-layer join;
     // B then publishes, and the 5090 computes both halves' local experts before the next A join.
@@ -816,7 +818,7 @@ private:
     // the QSA and route Ops need 16-byte-aligned bases and rope axis-major [T_h,3] positions).
     [[nodiscard]] std::vector<SubChunk> enqueue_round_chunks(const SubChunk& whole,
                                                              HelperRoundSplit split);
-    // The super-chunk residual's columns of `chunk`: BF16 [2560,4,T].
+    // The super-chunk residual's columns of `chunk`: BF16 [kHidden,4,T].
     [[nodiscard]] Tensor residual_columns(const SubChunk& chunk) const;
     [[nodiscard]] Tensor block_input_columns(const SubChunk& chunk) const;
     void gdn_mixer(std::int32_t layer, const SubChunk& chunk);
@@ -849,7 +851,8 @@ private:
     // window `buffer`, recording window_planned_ after the placement and window_ready_ after the
     // copy.
     void enqueue_window(std::int32_t layer, std::int32_t buffer);
-    // The head over super-chunk residual columns [first, first + width) into logits [248320,width].
+    // The head over super-chunk residual columns [first, first + width) into logits
+    // [kVocabRows,width].
     void head(std::int32_t first, std::int32_t width);
     // ops::sample of logits columns [0, rows) with the ingress configurations and slots, then
     // ops::token_logprobs and the egress copy.
@@ -878,7 +881,8 @@ private:
     Dflash* drafter_;
     State& state_;
     PleRowFeeder& feeder_;
-    // The expert cache's views: I64 [512,48] tables (column l = layer l) and the pools.
+    // The expert cache's views: I64 [kMoeExperts,kLayers] tables (column l = layer l) and the
+    // pools.
     Tensor expert_table_;
     Tensor host_table_;
     Tensor fill_table_;
@@ -890,8 +894,8 @@ private:
     std::int32_t deferred_gdn_fold_rows_ = kDeferredGdnFoldMinRows;
     cudaStream_t stream_;
 #ifdef NINFER_QWEN4_EXPERT_HELPER
-    // The residency's local and admission-eligible bitsets, I32 [16,48], which a helper Program's
-    // partition and admits read (null tensors without a helper).
+    // The residency's local and admission-eligible bitsets, I32 [kMoeExpertMaskWords,kLayers],
+    // which a helper Program's partition and admits read (null tensors without a helper).
     Tensor local_bits_;
     Tensor admission_bits_;
     // Program constructs this owner before Forward and destroys it after Forward's drain.
@@ -952,9 +956,9 @@ private:
     PinnedHostBuffer input_staging_;
     // Recorded after each chunk's input upload; the host waits on it before rewriting the staging.
     CudaEvent inputs_uploaded_;
-    // The decode round's pinned n-gram row frame [12][16][162], ingress frame and sampling egress;
-    // fixed addresses captured by the decode graphs. Rewritten only after the previous call that
-    // read them synchronized.
+    // The decode round's pinned n-gram row frame [kMaxLanes][16][kPle.int8_row_bytes()], ingress
+    // frame and sampling egress; fixed addresses captured by the decode graphs. Rewritten only
+    // after the previous call that read them synchronized.
     PinnedHostBuffer decode_rows_;
     PinnedHostBuffer ingress_staging_;
     PinnedHostBuffer egress_;

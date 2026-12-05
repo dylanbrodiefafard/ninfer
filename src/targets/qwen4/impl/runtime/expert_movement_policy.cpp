@@ -57,7 +57,7 @@ ExpertMovementPolicy::ExpertMovementPolicy(const ExpertMovementParams& params,
       last_move_(prior.size(), -std::numeric_limits<double>::infinity()) {
     params_.validate();
     if (prior.empty() || prior.size() % kMoeExperts != 0) {
-        throw std::invalid_argument("expert movement: the prior must hold L * 512 counts");
+        throw std::invalid_argument("expert movement: the prior must hold L * experts counts");
     }
     const double total =
         std::accumulate(prior.begin(), prior.end(), 0.0, [](double sum, std::uint64_t count) {
@@ -74,7 +74,7 @@ ExpertMovementPolicy::ExpertMovementPolicy(const ExpertMovementParams& params,
 void ExpertMovementPolicy::observe(std::span<const std::int64_t> counts,
                                    const ExpertRamLookups& ram) {
     if (counts.size() != rate_.size()) {
-        throw std::invalid_argument("expert movement: epoch counts must hold L * 512 entries");
+        throw std::invalid_argument("expert movement: epoch counts must hold L * experts entries");
     }
     double total = 0.0;
     for (const std::int64_t count : counts) {

@@ -87,17 +87,18 @@ std::int32_t input_block_count(const ForwardOptions& options) {
 // The per-call scratch below is allocated through templates so that the dry run on a
 // WorkspaceLayoutBuilder and the real WorkspaceArena allocations share every size, alignment and
 // order.
+// Hv is kGdnValueHeads and Hq the QSA query heads (kQsa.query_heads).
 struct GdnScratch {
-    Tensor qkv;    // BF16 [10240,T], projected q|k|v before the convolution
-    Tensor z;      // BF16 [6144,T] = [128,48,T]
+    Tensor qkv;    // BF16 [kGdnConvChannels,T], projected q|k|v before the convolution
+    Tensor z;      // BF16 [kGdnValueDim,T] = [128,Hv,T]
     Tensor query;  // BF16 [2048,T] = [128,16,T], after convolution and SiLU
     Tensor key;    // BF16 [2048,T] = [128,16,T]
-    Tensor value;  // BF16 [6144,T] = [128,48,T]
+    Tensor value;  // BF16 [kGdnValueDim,T] = [128,Hv,T]
     Tensor gates;  // FP32 [96,T], a then b
-    Tensor decay;  // FP32 [48,T], g
-    Tensor beta;   // FP32 [48,T]
-    Tensor core;   // BF16 [128,48,T], recurrence output
-    Tensor normed; // BF16 [128,48,T], gated RMSNorm output
+    Tensor decay;  // FP32 [Hv,T], g
+    Tensor beta;   // FP32 [Hv,T]
+    Tensor core;   // BF16 [128,Hv,T], recurrence output
+    Tensor normed; // BF16 [128,Hv,T], gated RMSNorm output
 };
 
 template <class Allocator>
@@ -117,17 +118,17 @@ GdnScratch allocate_gdn(Allocator& a, std::int32_t t) {
 }
 
 struct QsaScratch {
-    Tensor query;          // BF16 [6144,T] = [256,24,T], projected
-    Tensor gate;           // BF16 [6144,T], output gate logits
+    Tensor query;          // BF16 [kQsaQueryDim,T] = [256,Hq,T], projected
+    Tensor gate;           // BF16 [kQsaQueryDim,T], output gate logits
     Tensor key;            // BF16 [512,T] = [256,2,T], projected
     Tensor value;          // BF16 [512,T] = [256,2,T]
-    Tensor query_rotated;  // BF16 [256,24,T], normalized and rotated
+    Tensor query_rotated;  // BF16 [256,Hq,T], normalized and rotated
     Tensor key_rotated;    // BF16 [256,2,T], normalized and rotated
     Tensor index_query;    // BF16 [512,T] = [128,4,T]
     Tensor index_key;      // BF16 [128,T]
     Tensor selected_ids;   // I32 [S,T]
     Tensor selected_count; // I32 [T]
-    Tensor attention;      // BF16 [256,24,T]
+    Tensor attention;      // BF16 [256,Hq,T]
 };
 
 template <class Allocator>
@@ -148,9 +149,9 @@ QsaScratch allocate_qsa(Allocator& a, std::int32_t t, std::int32_t selected) {
 }
 
 struct PleScratch {
-    Tensor embedding; // BF16 [2560,T], decoded n-gram rows
-    Tensor key;       // FP32 [10240,T]
-    Tensor value;     // FP32 [2560,T]
+    Tensor embedding; // BF16 [kHidden,T], decoded n-gram rows
+    Tensor key;       // FP32 [kPleKeyRows,T]
+    Tensor value;     // FP32 [kHidden,T]
 };
 
 template <class Allocator>
@@ -163,9 +164,9 @@ PleScratch allocate_ple(Allocator& a, std::int32_t t) {
 }
 
 struct MoeScratch {
-    Tensor control;       // FP32 [544,T]
-    Tensor expert_ids;    // I32 [10,T]
-    Tensor route_weights; // FP32 [10,T]
+    Tensor control;       // FP32 [kMoeControlRows,T]
+    Tensor expert_ids;    // I32 [kMoeTopK,T]
+    Tensor route_weights; // FP32 [kMoeTopK,T]
     Tensor shared_scale;  // FP32 [T]
 };
 

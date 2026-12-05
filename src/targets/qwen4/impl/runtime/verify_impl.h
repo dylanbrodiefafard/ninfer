@@ -36,9 +36,9 @@ Forward::VerifyStorage Forward::allocate_verify(Allocator& allocator, const Forw
     }
     if (options.dflash_features == DflashExecution::Enabled) {
         storage.context_key_backup =
-            allocator.alloc(DType::BF16, {1024, kDflashWidth * lanes, kDflashLayers});
+            allocator.alloc(DType::BF16, {kDflashKvDim, kDflashWidth * lanes, kDflashLayers});
         storage.context_value_backup =
-            allocator.alloc(DType::BF16, {1024, kDflashWidth * lanes, kDflashLayers});
+            allocator.alloc(DType::BF16, {kDflashKvDim, kDflashWidth * lanes, kDflashLayers});
         storage.spec_ingress =
             allocator.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(SpecIngress))});
         storage.spec_egress =

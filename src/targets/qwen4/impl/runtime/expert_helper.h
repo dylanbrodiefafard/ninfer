@@ -24,11 +24,6 @@ class HipHostRegistration;
 }
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
-
-// The helper's mailbox layout, bank tables and HIP kernels are fixed to the Flash-Next geometry;
-// only a leaf with that geometry may enable the expert-helper trait (leaf.h).
-static_assert(kMoe == ops::kFlashNextMoe && kLayers == 48,
-              "the gfx1201 expert helper serves the Qwen3.8-Flash-Next geometry only");
 class LoadedModel;
 struct ExpertSlotPlan;
 

@@ -19,13 +19,6 @@
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
-// Whether this leaf compiles the gfx1201 expert helper paths (leaf.h).
-#ifdef NINFER_QWEN4_EXPERT_HELPER
-inline constexpr bool kExpertHelper = true;
-#else
-inline constexpr bool kExpertHelper = false;
-#endif
-
 // The Op geometries of this leaf.
 inline constexpr ops::HyperConnectionGeometry kHyperConnection = Geometry::hyper_connection;
 inline constexpr ops::MoeGeometry kMoe                         = Geometry::moe;
@@ -122,6 +115,11 @@ inline constexpr std::int32_t kMoeExpertMaskWords = kMoeExperts / 32;
 [[nodiscard]] constexpr std::int64_t expert_record_bytes(ops::MoeExpertCodec codec) {
     return kMoe.record_bytes(codec);
 }
+
+// The helper's mailbox layout, bank tables and HIP kernels are fixed to the Flash-Next geometry;
+// only a leaf with that geometry may enable the expert-helper trait.
+static_assert(!NINFER_QWEN4_LEAF_EXPERT_HELPER || (kMoe == ops::kFlashNextMoe && kLayers == 48),
+              "the gfx1201 expert helper serves the Qwen3.8-Flash-Next geometry only");
 
 static_assert(kPle.hidden == kHidden && kMoe.hidden == kHidden && kPle.embedding() == kHidden &&
               kPle.streams == ops::kHyperConnectionStreams);

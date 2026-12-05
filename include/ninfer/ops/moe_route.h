@@ -9,9 +9,10 @@
 
 namespace ninfer::ops {
 
-// The Flash-Next routing geometry (kFlashNextMoe) as flat constants, the spelling of the
-// Flash-Next Program: 512 routed experts, ten per token, and the 544-row control projection (the
-// 512 router rows, the shared-expert gate row 512, and 31 zero rows of padding).
+// The Flash-Next routing geometry (kFlashNextMoe) as flat constants, the spelling of the R9700
+// expert helper (HIP), which is Flash-Next only: 512 routed experts, ten per token, and the 544-row
+// control projection (the 512 router rows, the shared-expert gate row 512, and 31 zero rows of
+// padding).
 inline constexpr std::int32_t kMoeExperts       = kFlashNextMoe.experts;
 inline constexpr std::int32_t kMoeTopK          = kFlashNextMoe.top_k;
 inline constexpr std::int32_t kMoeSharedGateRow = kFlashNextMoe.shared_gate_row();

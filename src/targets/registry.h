@@ -5,6 +5,7 @@
 #include <ninfer/targets/qwen3_6_27b/package.h>
 #include <ninfer/targets/qwen3_8_flash_next/package.h>
 
+#include <chrono>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -13,6 +14,10 @@
 namespace ninfer {
 
 struct DeviceContext;
+
+namespace artifact {
+class Reader;
+} // namespace artifact
 class HostPinnedArena;
 
 namespace targets {
@@ -93,6 +98,14 @@ struct ConstructedTarget {
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
 };
+
+// Builds qwen3.8-flash-next from its opened artifact (the identity's model_id already matched).
+// Defined with that leaf (qwen3_8_flash_next/impl/registry_entry.cpp), the only translation unit
+// that compiles its LoadedModel.
+[[nodiscard]] ConstructedTarget
+construct_qwen3_8_flash_next(const EngineOptions& options, DeviceContext& device,
+                             const artifact::Reader& reader,
+                             std::chrono::steady_clock::time_point load_start);
 
 [[nodiscard]] ConstructedTarget construct_target(const EngineOptions& options,
                                                  DeviceContext& device);

@@ -1,7 +1,7 @@
 // The Qwen4-family EngineProgram surface: RequestBasePlan, RequestPlan and EngineProgram, the
 // adapter through which the Engine's ConcurrentExecutor drives a leaf's family Program
 // (targets/qwen4/impl/runtime/program.h). Its definitions are family code
-// (targets/qwen4/impl/engine/engine_program.cpp), compiled once per leaf.
+// (targets/qwen4/impl/engine/engine_program_impl.h), compiled once per leaf.
 //
 // This file is included once per leaf from that leaf's package header, with
 // NINFER_QWEN4_SURFACE_NS defined as the leaf's namespace under ninfer::targets; it declares the

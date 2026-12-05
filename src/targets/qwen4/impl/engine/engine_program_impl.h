@@ -1017,10 +1017,11 @@ RequestBasePlan EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     if (data.token_ids.size() > impl_->capacity) {
         throw std::invalid_argument("prompt exceeds configured context capacity");
     }
-    if (data.has_media()) { throw std::invalid_argument("qwen3.8-flash-next has no Vision"); }
+    if (data.has_media()) { throw std::invalid_argument("the Qwen4 family has no Vision"); }
     for (const TokenId id : data.token_ids) {
         if (id < 0 || id >= kTokenDomain) {
-            throw std::invalid_argument("prompt contains a token outside the 248077-token domain");
+            throw std::invalid_argument("prompt contains a token outside the " +
+                                        std::to_string(kTokenDomain) + "-token domain");
         }
     }
     validate_sampling(options.sampling);

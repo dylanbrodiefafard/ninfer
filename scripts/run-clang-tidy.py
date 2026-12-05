@@ -190,10 +190,16 @@ def nvcc_to_clang(arguments: list[str], nvcc: str, source: str) -> list[str]:
     return translated
 
 
-def translate_database(build: Path, output: Path) -> dict[str, dict]:
-    """Write a clang-compatible compile database and return its project entries by path."""
+def translate_database(build: Path, output: Path) -> dict[str, list[Path]]:
+    """Write clang-compatible compile databases; return each project TU's databases by path.
+
+    A source compiled by several targets with different definitions (a Qwen4-family runtime file,
+    compiled once per leaf) has one distinct compile command per configuration. A database holds
+    one command per file, so configuration i of every file goes into database i, and each such TU
+    is analyzed once per configuration.
+    """
     entries = json.loads((build / "compile_commands.json").read_text())
-    translated: dict[str, dict] = {}
+    translated: dict[str, list[dict]] = {}
     for entry in entries:
         source = Path(entry["directory"], entry["file"])
         relative = project_relative(source)
@@ -205,19 +211,23 @@ def translate_database(build: Path, output: Path) -> dict[str, dict]:
         else:
             # Host flags understood only by GCC (e.g. -Wduplicated-cond) are not errors here.
             arguments = [*arguments, "-Wno-unknown-warning-option"]
-        translated[relative] = {
-            "directory": entry["directory"],
-            "file": str(source),
-            "arguments": arguments,
-        }
+        command = {"directory": entry["directory"], "file": str(source), "arguments": arguments}
+        variants = translated.setdefault(relative, [])
+        if command not in variants:
+            variants.append(command)
     if not translated:
         sys.exit(f"{build}/compile_commands.json lists no translation unit of {ROOT}")
-    output.mkdir(parents=True, exist_ok=True)
-    # Write then rename, so concurrent runs never read a partially written database.
-    staging = output / f"compile_commands.json.{os.getpid()}"
-    staging.write_text(json.dumps(list(translated.values()), indent=1))
-    staging.replace(output / "compile_commands.json")
-    return translated
+    databases: list[Path] = []
+    for index in range(max(len(variants) for variants in translated.values())):
+        directory = output if index == 0 else output / f"configuration-{index}"
+        directory.mkdir(parents=True, exist_ok=True)
+        commands = [variants[index] for variants in translated.values() if index < len(variants)]
+        # Write then rename, so concurrent runs never read a partially written database.
+        staging = directory / f"compile_commands.json.{os.getpid()}"
+        staging.write_text(json.dumps(commands, indent=1))
+        staging.replace(directory / "compile_commands.json")
+        databases.append(directory)
+    return {name: databases[: len(variants)] for name, variants in translated.items()}
 
 
 def include_index() -> dict[str, set[str]]:
@@ -507,8 +517,9 @@ def main() -> int:
     failures: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [
-            pool.submit(run_one, clang_tidy, database, s, s.endswith(".cu"), args.fix)
+            pool.submit(run_one, clang_tidy, db, s, s.endswith(".cu"), args.fix)
             for s in selected
+            for db in entries[s]
         ]
         for future in concurrent.futures.as_completed(futures):
             output, failure = future.result()
