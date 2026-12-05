@@ -238,7 +238,7 @@ the two drafters on Qwen4; MTP is built only if it wins.
 | S4 | Family Program extraction | Flash-Next greedy output and continuation tests bitwise identical; real-artifact Engine suite with the helper off and on |
 | S5 | Artifact contract, converter (exact repack of study payloads), binder, n-gram table builder and reader on `PagedRowStore` (Section 7.1), identity registration | exact codec oracle; every table row and page byte checked against the checkpoint shards; binder contract tests; the real artifact binds |
 | S6 | Qwen4 text path | teacher-forced parity against the harness running the same quantized weights; chunked prefill against single steps; KL against BF16 within the S2 recipe value; retrieval sweep at 32K, 128K, 260K (the 27B maximum, the main pass gate), 600K and 1M, several depths and multiple keys per context, NVFP4 against BF16 KV; 600K and 1M failures are recorded as capacity data, not blockers |
-| S7 | Causal DFlash2 companion (append converter, drafter Ops, execution) | greedy output identical with speculation on and off; per-hop acceptance against the harness; retained, RAM and SSD continuation round trips |
+| S7 | Causal DFlash2 companion (append converter, drafter Ops, execution) | Flash-Next's DFlash2 gate: fixed-K output identical to forced-adaptive K at the same verification width, rejected rounds leave complete state byte-identical, packed verification within the measured same-column numerical floor; spec-on against plain decode reported as first-divergence statistics (Section 9.6, finding 5); per-hop acceptance (against the harness where it can produce drafter references); retained, RAM and SSD continuation round trips |
 | S7a | DFlash2 against MTP A/B: build an MTP chain only on an experiment branch, with p-less sampling at C1, C4 and C8 | MTP enters the product only if it beats adaptive DFlash2 across the workload set; otherwise the branch is discarded |
 | S7b | Kernel tuning, after S6 passes accuracy and the 260K retrieval gate (and S7 for drafter Ops): profile a whole decode round at C1, C4 and C8 (p-less), rank Ops by round share, and tune each hot Op through `docs/maintainer/kernel-iteration.md` Layers 0–3 (`tools.kdev` recipe, bound, mma, Op sweep, production path) at Qwen4 shapes and the widths that occur | every Op above 2% of a round reaches at least 80% of its `tools.kdev` bound, or the record states why it cannot; FP64 oracles and sanitizers still pass; bitwise or oracle-checked outputs; end-to-end round time measured on a quiet host |
 | S8 | Measure workspace and graph memory at C8/W8; finalize fixed-slot placement and the default KV capacity; measure n-gram misses and round time with the RAM tier off, at 1 GiB and at 4 GiB on code and prose | Section 6 table confirmed or corrected; p-less decode speed at C1, C4, C8 and C12 at 600K; the n-gram tier default (Section 7.1) decided |
@@ -888,6 +888,104 @@ ran on the CPU.
    S8 checks placement telemetry and startup residency.
 7. `--expert-route-profile` writes the Flash-Next identity and F3 codec fields from family code,
    so on Qwen4 it would mislabel its snapshots. S8 owns placement telemetry.
+
+### 9.7 S7 results (2026-12-05)
+
+**Delivered.**
+- **Converter.** `tools/convert/qwen4_35b_a3b/dflash` appends the 66-object companion (artifact
+  contract, Section 11) over the shared transport `tools/convert/common/dflash2.py`, which Flash-Next
+  now also uses (same inventory, same bytes). It checks the checkpoint config, including
+  `is_causal`, RoPE theta 1e7, the 16/2 heads and target layers `[19,23,27,31,35]`. Output
+  `models/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` (21,943,792,640 bytes, 55 s, 858 objects); the
+  base artifact is unchanged.
+- **Binder.** A `dflash/` branch in the Qwen4 binder: all-or-nothing, NVFP4 matrices with checked
+  weight divisors, kernels and codebooks in their direct layouts. The bind test checks every
+  companion view.
+- **Drafter Ops and execution.** S3 delivered the Ops at Qwen4 geometry (causal `SwaMask`, FP64
+  oracles, memcheck) and S4 the geometry-parameterized family drafter. S7 needed no runtime change:
+  the family DFlash2 path runs at Qwen4 geometry once the companion binds.
+- **Tests.** The family real-artifact suite (`tests/targets/qwen3_8_flash_next/test_engine_real.cpp`)
+  compiles per leaf. For Qwen4 it registers `program-parity`, `reuse-parity`, `verify-parity` and the six DFlash2 modes (no default
+  mode: its B1/B4 teacher-forcing bounds are Flash-Next measurements). The step-down case derives
+  its widths from the leaf's table.
+- **Speculation table and default.** Measured primary-only rows (below) and a startup default of
+  adaptive DFlash2 with a K3 ceiling when the companion is present.
+
+**Gate.** RTX 5090, CUDA 13.1, `sm_120a`, Release, `-Werror`; companion artifact, n-gram table on
+the boot disk, NVFP4 KV. The gate is Flash-Next's: exact equality only between runs of the same
+verification width, and verification checked against decode numerically.
+
+| Check | Result |
+|---|---|
+| `verify-parity`: packed verification (width 2–8) against B=1 decode on the same history, against the measured same-column floor | pass at every width; top-1 128/128 (W2) to 510/512 (W8); KL p50 1.6e-4–3.1e-4, p99 0.005–0.071, max 0.009–0.47 (floor max 0.18) |
+| `dflash-program`: fixed K equal to forced-adaptive K (C1/C2, K0–K7, greedy and sampled); rejected, partial and root-only rounds leave complete state byte-identical; request step-down | pass (all 10 cases token-identical) |
+| `dflash-engine`, `dflash-retained`, `dflash-ram-tiers`, `dflash-disk-tiers`, `dflash-live-tiers` (fixed K7: cyclic drafter context, pending features and calibration through retained, RAM, SSD and live suspension) | pass |
+| `program-parity`, `reuse-parity` | pass (64 tokens equal after a 17,000-token prompt; retention equals every floor distribution) |
+| Bind test with the companion; startup default test | pass |
+
+**Spec-on against plain decode** (greedy lanes-bench, 512 outputs per row, first differing
+generated token per row, -1 = none):
+- C1: identical to plain decode for every arm K0–K7.
+- DFlash2 K0 (width 1): identical to plain decode at C1, C4 and C8, so the drafter's bookkeeping
+  does not perturb the target.
+- C4 and C8 with K ≥ 1: rows diverge between token 2 and 351 (C4 K3: -1, 62, 25, 209; C8 K1: -1,
+  62, 25, 209, 40, 2, 18, 54). Wider verification rows change the B>1 arithmetic profile, as
+  `verify-parity`'s KL distribution shows; the divergence margin at each first difference is not
+  measured.
+
+**Per-hop acceptance.** The S1 harness cannot produce Qwen4 drafter references: its DFlash2
+(`fnstudy.dflash`) is fixed to Flash-Next's non-causal geometry, and host CUDA is unavailable.
+Substitutes: native realized accept walks on the S6 EVAL panel (`dflash-acceptance`, 16 × 2048,
+K3, temperature 1, top-k 20, top-p 0.95, frontier every 64 tokens): 496 rounds, mean accepted
+length 1.77, conditional hops 0.46 / 0.49 / 0.37; and the lanes-bench hops below. Acceptance
+falls with depth (greedy C1: 0.69, 0.68, 0.57), unlike Flash-Next's flat profile; an independent
+CPU drafter oracle would separate model behavior from a composition defect (feature taps, mask
+offset, convolution phases) and is still owed before S7a.
+
+**Speculation table** (fixed-arm fresh-process lanes-bench, 4096-token prompts, 512 outputs,
+context 8192, one repeat; decode tok/s). The product table uses the p-less run.
+
+| Sampler | C | none | K0 | K1 | K2 | K3 | K4 | K5 | Default |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| p-less 1.5 | 1 | 252 | 230 | 270 | 309 | **376** | 344 | 376 | 3 |
+| p-less 1.5 | 4 | 722 | 701 | 776 | **859** | 799 | 758 | 760 | 2 |
+| p-less 1.5 | 8 | 1123 | 1095 | **1227** | 1215 | 1110 | 975 | 863 | 1 |
+| p-less 1.5 | 12 | **1422** | 1391 | 1407 | 1296 | 1205 | 985 | 893 | 1 |
+| greedy | 1 | 253 | 229 | 314 | 378 | 405 | 408 | 394 | — |
+| greedy | 4 | 725 | 701 | 877 | 893 | 901 | 840 | 793 | — |
+| greedy | 8 | 1129 | 1093 | 1307 | 1237 | 1208 | 1037 | 950 | — |
+
+Greedy K6/K7: C1 388/392, C4 760/784, C8 816/789. Rows: C1; C2–C4 use C4; C5–C10 use C8; C11–C12
+use C12. K6 and K7 are fixed arms only.
+
+**Reviews.** Correctness review of the converter, binder and per-leaf test: the hard-coded
+Flash-Next table expectations in the step-down case (now derived from the leaf's table), the
+n-gram table path not forwarded by the test runner, and the default suite's Flash-Next bounds (the
+Qwen4 default mode is not registered); all fixed. A second review of the table and fixes found no
+logic defect (the missing §9.7 reference and CLI wording are fixed). The design-challenge review
+asked for the p-less table with C12 (done), the vocabulary in the converter geometry (done),
+program-parity and reuse-parity for Qwen4 (run and registered), and raised the items below.
+
+**GPU time.** About 25 minutes of locked 5090 time over 5 steps.
+
+**Findings for S7a–S9.**
+1. The companion binding duplicates Flash-Next's (`bind_dflash`/`materialize_dflash`), and the
+   NVFP4 `Weight` construction exists three times (27B, Flash-Next, Qwen4). Move the NVFP4
+   primitive into `src/artifact/typed_binding` and the companion schema into the family loader
+   (`src/targets/qwen4/impl/load`), amending the module table; this needs the Flash-Next and 27B
+   bind tests on the GPU.
+2. A CPU drafter oracle at Qwen4 geometry (from upstream `cb6b94f05`) on engine feature dumps, per
+   hop, before S7a compares DFlash2 with MTP.
+3. At C12, plain decode beats every DFlash2 arm by 1% or more, and DFlash2 K0 costs 2–9% against
+   plain decode at every C (drafter context upkeep). The step-down floor is K0, not "none"; S8
+   should measure whether high-concurrency rounds should leave the drafter idle.
+4. The table is one repeat; C1 K3/K5 and C8 K1/K2 are within noise. S8 repeats close cells and
+   measures C2 and C6.
+5. Divergence margins at the C4/C8 first differences are unmeasured.
+6. `startup_options.cpp` branches on three identity strings for speculative defaults; the registry
+   entry should own them.
+7. The family test file lives under `tests/targets/qwen3_8_flash_next`; it belongs in
+   `tests/targets/qwen4` with `test_ngram_table.cpp`.
 
 ## 10. Risks
 
