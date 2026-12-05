@@ -80,7 +80,8 @@ semantics, chat template and test goldens, and uses its kernels as tuning refere
 ## 4. Architecture
 
 The Flash-Next Program (`src/targets/qwen3_8_flash_next/impl/runtime`, `impl/engine`) becomes a
-shared Qwen4-family runtime with compile-time geometry. Two leaf targets instantiate it:
+shared Qwen4-family runtime with compile-time geometry, `src/targets/qwen4`. Two leaf targets
+instantiate it:
 `qwen3_8_flash_next` (with the gfx1201 helper placement enabled by a compile-time trait) and
 `qwen4_35b_a3b` (no helper). Each leaf owns its identity, binder, `LoadedModel` and geometry
 values.
