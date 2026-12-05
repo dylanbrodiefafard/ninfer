@@ -23,8 +23,9 @@ namespace ninfer::ops {
  * feed sensitive FP32 control math and produce FP32: the GDN a|b gates [96,2560], the MoE control
  * rows [544,2560] (router, shared-expert gate, zero padding; see moe_route), and the PLE key
  * [10240,2560] and value [2560,2560] projections. The QSA indexer query [512,2560] and key
- * [128,2560] projections feed the BF16 inputs of the QSA Ops and produce BF16. Only these exact
- * shapes, each with its fixed output dtype (bf16_projection_output_dtype), are admitted.
+ * [128,2560] projections feed the BF16 inputs of the QSA Ops and produce BF16. Qwen4-35B-A3B adds
+ * its GDN a|b gates [64,2048] (FP32). Only these exact shapes, each with its fixed output dtype
+ * (bf16_projection_output_dtype), are admitted.
  *
  * x is BF16 [K,T]; weight is BF16 [N,K] stored row-major (Tensor ne {K, N}); y is [N,T]. All three
  * are contiguous and 16-byte aligned, y is disjoint from x and weight, and T >= 1; x and weight are

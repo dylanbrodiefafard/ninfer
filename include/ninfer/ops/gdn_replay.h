@@ -38,10 +38,12 @@ struct GdnReplayFoldRow {
  * convolution history is tail_3(old_history || conv_record[path[0]], ...,
  * conv_record[path[path_length-1]]).
  *
- * The record width T is 1..16. The Op admits the two registered all-layer geometries only, 48 or
- * 36 GDN layers of 16 q/k heads, 48 value heads of 128, and 10240 convolution channels; it owns no
- * workspace or metadata allocation, and does not read query or generate token output. The record
- * planes it reads are read-only, disjoint, and do not overlap either state region.
+ * The record width T is 1..16. The Op admits the registered all-layer geometries only: 48
+ * (Qwen3.6-family 27B) or 36 (Qwen3.8-Flash-Next) GDN layers of 16 q/k heads, 48 value heads of
+ * 128 and 10240 convolution channels, and 30 (Qwen4-35B-A3B) GDN layers of 16 q/k heads, 32 value
+ * heads of 128 and 8192 convolution channels. It owns no workspace or metadata allocation, and does
+ * not read query or generate token output. The record planes it reads are read-only, disjoint, and
+ * do not overlap either state region.
  *
  * `part` selects the state planes written. Complete writes both as described above. Convolution
  * writes only the convolution history and reads only the conv records; Recurrence writes only the
@@ -103,7 +105,8 @@ struct GdnPendingFold {
  * Unlike gated_delta_net_replay_record, the pool is written, so initial_state_slots must be
  * distinct across rows; the convolution history is never touched. Descriptors are device data
  * (graph-replayable); a descriptor outside its documented ranges traps the kernel. The pending
- * bank does not overlap any other operand. B = 1..12, T = 1..16, Hq = 16, Hv = 48.
+ * bank does not overlap any other operand. B = 1..12, T = 1..16, Hq = 16, Hv = 48 or 32; the
+ * pending bank's spec is a registered gdn_replay_fold geometry with the operands' head counts.
  */
 void gated_delta_net_replay_record_pending(const Tensor& q, const Tensor& k, const Tensor& v,
                                            const Tensor& g, const Tensor& beta, float scale,

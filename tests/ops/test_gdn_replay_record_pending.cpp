@@ -1,5 +1,6 @@
-// gated_delta_net_replay_record_pending and the gdn_replay_fold state parts at the 36-layer
-// Qwen3.8-Flash-Next geometry (D128, Hq 16, Hv 48, 10240 convolution channels).
+// gated_delta_net_replay_record_pending and the gdn_replay_fold state parts at the registered
+// all-layer geometries of Qwen3.8-Flash-Next (36 layers, D128, Hq 16, Hv 48, 10240 convolution
+// channels) and Qwen4-35B-A3B (30 layers, D128, Hq 16, Hv 32, 8192 convolution channels).
 //
 // Exact contract: for every row, the folded FP32 state equals gdn_replay_fold's Recurrence part
 // over the same pending records, and every record and out bit equals gated_delta_net_replay_record
@@ -31,19 +32,27 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kLayers     = 36;
-constexpr std::int32_t kQkHeads    = 16;
-constexpr std::int32_t kValueHeads = 48;
-constexpr std::int32_t kDim        = 128;
-constexpr std::int32_t kConv       = 10240;
-constexpr std::int32_t kCapacity   = 12;
-constexpr std::int32_t kBankWidth  = 8;
-constexpr std::size_t kStateElems  = std::size_t{kValueHeads} * kDim * kDim;
-constexpr double kScale            = 0.08838834764831845;
-constexpr std::size_t kKeyColumn   = std::size_t{kQkHeads} * kDim;
-constexpr std::size_t kValueColumn = std::size_t{kValueHeads} * kDim;
-constexpr std::size_t kGateColumn  = std::size_t{kValueHeads} * 2;
-constexpr std::size_t kBankColumns = std::size_t{kLayers} * kCapacity * kBankWidth;
+constexpr std::int32_t kQkHeads   = 16;
+constexpr std::int32_t kDim       = 128;
+constexpr std::int32_t kCapacity  = 12;
+constexpr std::int32_t kBankWidth = 8;
+constexpr double kScale           = 0.08838834764831845;
+constexpr std::size_t kKeyColumn  = std::size_t{kQkHeads} * kDim;
+
+// One registered all-layer geometry: GDN layers, value heads and convolution channels.
+template <std::int32_t Layers, std::int32_t ValueHeads, std::int32_t Conv>
+struct Profile {
+    static constexpr std::int32_t kLayers     = Layers;
+    static constexpr std::int32_t kValueHeads = ValueHeads;
+    static constexpr std::int32_t kConv       = Conv;
+    static constexpr std::size_t kStateElems  = std::size_t{kValueHeads} * kDim * kDim;
+    static constexpr std::size_t kValueColumn = std::size_t{kValueHeads} * kDim;
+    static constexpr std::size_t kGateColumn  = std::size_t{kValueHeads} * 2;
+    static constexpr std::size_t kBankColumns = std::size_t{kLayers} * kCapacity * kBankWidth;
+};
+
+using FlashNextProfile = Profile<36, 48, 10240>;
+using Qwen4Profile     = Profile<30, 32, 8192>;
 
 std::uint32_t mix(std::uint32_t value) {
     value ^= value >> 16;
@@ -83,45 +92,48 @@ Tensor bf16(void* data, std::initializer_list<std::int32_t> shape) {
 }
 
 // Pending bank at capacity width with a separate conv plane for the Complete/part comparison.
+template <class P>
 struct Bank {
-    DeviceBuffer key{kBankColumns * kKeyColumn * sizeof(std::uint16_t)};
-    DeviceBuffer value{kBankColumns * kValueColumn * sizeof(std::uint16_t)};
-    DeviceBuffer gate{kBankColumns * kGateColumn * sizeof(float)};
-    DeviceBuffer conv{kBankColumns * kConv * sizeof(std::uint16_t)};
+    DeviceBuffer key{P::kBankColumns * kKeyColumn * sizeof(std::uint16_t)};
+    DeviceBuffer value{P::kBankColumns * P::kValueColumn * sizeof(std::uint16_t)};
+    DeviceBuffer gate{P::kBankColumns * P::kGateColumn * sizeof(float)};
+    DeviceBuffer conv{P::kBankColumns * P::kConv * sizeof(std::uint16_t)};
 
     [[nodiscard]] GdnReplayRecords view(std::int32_t width, bool with_conv) const {
         GdnReplayRecords records;
-        const std::int32_t outer = kLayers * kCapacity;
-        records.spec  = {kLayers, kCapacity, width, kConv, kQkHeads, kValueHeads, kDim, kDim};
-        records.key   = Tensor(key.p, DType::BF16, {kDim, kQkHeads, width, outer});
-        records.value = Tensor(value.p, DType::BF16, {kDim, kValueHeads, width, outer});
-        records.gate  = Tensor(gate.p, DType::FP32, {2, kValueHeads, width, outer});
-        if (with_conv) { records.conv = Tensor(conv.p, DType::BF16, {kConv, width, outer}); }
+        const std::int32_t outer = P::kLayers * kCapacity;
+        records.spec             = {P::kLayers, kCapacity,      width, P::kConv,
+                                    kQkHeads,   P::kValueHeads, kDim,  kDim};
+        records.key              = Tensor(key.p, DType::BF16, {kDim, kQkHeads, width, outer});
+        records.value = Tensor(value.p, DType::BF16, {kDim, P::kValueHeads, width, outer});
+        records.gate  = Tensor(gate.p, DType::FP32, {2, P::kValueHeads, width, outer});
+        if (with_conv) { records.conv = Tensor(conv.p, DType::BF16, {P::kConv, width, outer}); }
         return records;
     }
 };
 
+template <class P>
 struct Pool {
     std::int32_t slots;
     DeviceBuffer recurrent;
     DeviceBuffer conv;
 
     explicit Pool(std::int32_t slot_count)
-        : slots(slot_count), recurrent(kLayers * kStateElems * slot_count * sizeof(float)),
-          conv(std::size_t{kLayers} * kConv * 3 * slot_count * sizeof(std::uint16_t)) {}
+        : slots(slot_count), recurrent(P::kLayers * P::kStateElems * slot_count * sizeof(float)),
+          conv(std::size_t{P::kLayers} * P::kConv * 3 * slot_count * sizeof(std::uint16_t)) {}
 
     [[nodiscard]] LinearAttentionStateAllLayersView view() const {
-        return {Tensor(conv.p, DType::BF16, {kConv, 3, slots}),
-                Tensor(recurrent.p, DType::FP32, {kDim, kDim, kValueHeads, slots}),
-                static_cast<std::int64_t>(kConv) * 3 * slots * 2,
-                static_cast<std::int64_t>(kStateElems) * slots * 4,
-                {kLayers, kConv, 3, kValueHeads, kDim, kDim, slots, DType::BF16}};
+        return {Tensor(conv.p, DType::BF16, {P::kConv, 3, slots}),
+                Tensor(recurrent.p, DType::FP32, {kDim, kDim, P::kValueHeads, slots}),
+                static_cast<std::int64_t>(P::kConv) * 3 * slots * 2,
+                static_cast<std::int64_t>(P::kStateElems) * slots * 4,
+                {P::kLayers, P::kConv, 3, P::kValueHeads, kDim, kDim, slots, DType::BF16}};
     }
 
     [[nodiscard]] Tensor layer(std::int32_t index) const {
-        return {static_cast<float*>(recurrent.p) + index * kStateElems * slots,
+        return {static_cast<float*>(recurrent.p) + index * P::kStateElems * slots,
                 DType::FP32,
-                {kDim, kDim, kValueHeads, slots}};
+                {kDim, kDim, P::kValueHeads, slots}};
     }
 };
 
@@ -195,6 +207,7 @@ struct Case {
 };
 
 // Current row b uses slot slots[b] and the pending bank row record_rows[b]; both permute rows.
+template <class P>
 int run_case(const Case& c) {
     const std::int32_t rows  = c.rows;
     const std::int32_t width = c.width;
@@ -211,13 +224,13 @@ int run_case(const Case& c) {
     }
 
     // Pending bank: every capacity row at the round's old width, random raw records.
-    Bank bank;
-    const std::size_t old_columns = std::size_t{kLayers} * kCapacity * c.old_width;
+    Bank<P> bank;
+    const std::size_t old_columns = std::size_t{P::kLayers} * kCapacity * c.old_width;
     const auto bank_key           = bf16_values(old_columns * kKeyColumn, c.seed ^ 0x1001U);
-    const auto bank_value         = bf16_values(old_columns * kValueColumn, c.seed ^ 0x1002U);
-    const auto bank_conv          = bf16_values(old_columns * kConv, c.seed ^ 0x1003U);
-    std::vector<float> bank_gate(old_columns * kGateColumn);
-    for (std::size_t i = 0; i < old_columns * kValueHeads; ++i) {
+    const auto bank_value         = bf16_values(old_columns * P::kValueColumn, c.seed ^ 0x1002U);
+    const auto bank_conv          = bf16_values(old_columns * P::kConv, c.seed ^ 0x1003U);
+    std::vector<float> bank_gate(old_columns * P::kGateColumn);
+    for (std::size_t i = 0; i < old_columns * P::kValueHeads; ++i) {
         bank_gate[2 * i]     = decay_value(i, c.seed ^ 0x1004U);
         bank_gate[2 * i + 1] = beta_value(i, c.seed ^ 0x1004U);
     }
@@ -234,11 +247,11 @@ int run_case(const Case& c) {
         "upload gates");
 
     // Current inputs, all layers.
-    const std::size_t columns = std::size_t{kLayers} * rows * width;
+    const std::size_t columns = std::size_t{P::kLayers} * rows * width;
     const auto q_host         = bf16_values(columns * kKeyColumn, c.seed ^ 0x2001U);
     const auto k_host         = bf16_values(columns * kKeyColumn, c.seed ^ 0x2002U);
-    const auto v_host         = bf16_values(columns * kValueColumn, c.seed ^ 0x2003U);
-    std::vector<float> g_host(columns * kValueHeads), beta_host(columns * kValueHeads);
+    const auto v_host         = bf16_values(columns * P::kValueColumn, c.seed ^ 0x2003U);
+    std::vector<float> g_host(columns * P::kValueHeads), beta_host(columns * P::kValueHeads);
     for (std::size_t i = 0; i < g_host.size(); ++i) {
         g_host[i]    = decay_value(i, c.seed ^ 0x2004U);
         beta_host[i] = beta_value(i, c.seed ^ 0x2004U);
@@ -264,37 +277,38 @@ int run_case(const Case& c) {
     }
     const DeviceBuffer descriptor_device = to_device(descriptors);
 
-    Pool base(slots);
-    Pool fused(slots);
-    Pool parts(slots);
-    Pool complete(slots);
-    const std::size_t layer_elements = kStateElems * static_cast<std::size_t>(slots);
+    Pool<P> base(slots);
+    Pool<P> fused(slots);
+    Pool<P> parts(slots);
+    Pool<P> complete(slots);
+    const std::size_t layer_elements = P::kStateElems * static_cast<std::size_t>(slots);
     const auto initial_state         = [&](std::int32_t layer, std::size_t index) {
         return 0.14F *
                sample(index + static_cast<std::size_t>(layer) * layer_elements, c.seed ^ 0x3001U);
     };
     std::vector<float> initial(layer_elements);
-    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+    for (std::int32_t layer = 0; layer < P::kLayers; ++layer) {
         for (std::size_t i = 0; i < initial.size(); ++i) { initial[i] = initial_state(layer, i); }
-        for (const Pool* pool : {&base, &fused, &parts, &complete}) {
+        for (const Pool<P>* pool : {&base, &fused, &parts, &complete}) {
             cuda_check(cudaMemcpy(pool->layer(layer).data, initial.data(), initial.size() * 4,
                                   cudaMemcpyHostToDevice),
                        "upload state");
         }
     }
     const auto conv_history =
-        bf16_values(std::size_t{kLayers} * kConv * 3 * base.slots, c.seed ^ 0x3002U);
-    for (const Pool* pool : {&base, &fused, &parts, &complete}) {
+        bf16_values(std::size_t{P::kLayers} * P::kConv * 3 * base.slots, c.seed ^ 0x3002U);
+    for (const Pool<P>* pool : {&base, &fused, &parts, &complete}) {
         cuda_check(cudaMemcpy(pool->conv.p, conv_history.data(), conv_history.size() * 2,
                               cudaMemcpyHostToDevice),
                    "upload conv history");
     }
 
     const std::size_t layer_columns = static_cast<std::size_t>(rows) * width;
-    DeviceBuffer base_out(columns * kValueColumn * 2), fused_out(columns * kValueColumn * 2);
+    DeviceBuffer base_out(columns * P::kValueColumn * 2), fused_out(columns * P::kValueColumn * 2);
     DeviceBuffer base_key(columns * kKeyColumn * 2), fused_key(columns * kKeyColumn * 2);
-    DeviceBuffer base_value(columns * kValueColumn * 2), fused_value(columns * kValueColumn * 2);
-    DeviceBuffer base_gate(columns * kGateColumn * 4), fused_gate(columns * kGateColumn * 4);
+    DeviceBuffer base_value(columns * P::kValueColumn * 2),
+        fused_value(columns * P::kValueColumn * 2);
+    DeviceBuffer base_gate(columns * P::kGateColumn * 4), fused_gate(columns * P::kGateColumn * 4);
     for (const DeviceBuffer* buffer :
          {&base_key, &fused_key, &base_value, &fused_value, &base_gate, &fused_gate}) {
         cuda_check(cudaMemset(buffer->p, 0, buffer->bytes), "clear records");
@@ -308,17 +322,18 @@ int run_case(const Case& c) {
                                   std::size_t element_bytes) {
         return static_cast<std::byte*>(buffer.p) + elements * element_bytes;
     };
-    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+    for (std::int32_t layer = 0; layer < P::kLayers; ++layer) {
         for (std::int32_t first = 0; first < rows; first += chunk) {
             const std::size_t col = static_cast<std::size_t>(layer) * layer_columns +
                                     static_cast<std::size_t>(first) * width;
             const Tensor q_t = bf16(at(q, col * kKeyColumn, 2), {kDim, kQkHeads, width, chunk});
             const Tensor k_t = bf16(at(k, col * kKeyColumn, 2), {kDim, kQkHeads, width, chunk});
             const Tensor v_t =
-                bf16(at(v, col * kValueColumn, 2), {kDim, kValueHeads, width, chunk});
-            const Tensor g_t(at(g, col * kValueHeads, 4), DType::FP32, {kValueHeads, width, chunk});
-            const Tensor b_t(at(bet, col * kValueHeads, 4), DType::FP32,
-                             {kValueHeads, width, chunk});
+                bf16(at(v, col * P::kValueColumn, 2), {kDim, P::kValueHeads, width, chunk});
+            const Tensor g_t(at(g, col * P::kValueHeads, 4), DType::FP32,
+                             {P::kValueHeads, width, chunk});
+            const Tensor b_t(at(bet, col * P::kValueHeads, 4), DType::FP32,
+                             {P::kValueHeads, width, chunk});
             const Tensor valid_t =
                 c.masked ? Tensor(at(valid_device, first, 4), DType::I32, {chunk}) : Tensor();
             const Tensor slot_t(at(slot_device, first, 4), DType::I32, {chunk});
@@ -326,12 +341,12 @@ int run_case(const Case& c) {
                 Tensor key_r = bf16(at(candidate ? fused_key : base_key, col * kKeyColumn, 2),
                                     {kDim, kQkHeads, width, chunk});
                 Tensor value_r =
-                    bf16(at(candidate ? fused_value : base_value, col * kValueColumn, 2),
-                         {kDim, kValueHeads, width, chunk});
-                Tensor gate_r(at(candidate ? fused_gate : base_gate, col * kGateColumn, 4),
-                              DType::FP32, {2, kValueHeads, width, chunk});
-                Tensor out = bf16(at(candidate ? fused_out : base_out, col * kValueColumn, 2),
-                                  {kDim, kValueHeads, width, chunk});
+                    bf16(at(candidate ? fused_value : base_value, col * P::kValueColumn, 2),
+                         {kDim, P::kValueHeads, width, chunk});
+                Tensor gate_r(at(candidate ? fused_gate : base_gate, col * P::kGateColumn, 4),
+                              DType::FP32, {2, P::kValueHeads, width, chunk});
+                Tensor out = bf16(at(candidate ? fused_out : base_out, col * P::kValueColumn, 2),
+                                  {kDim, P::kValueHeads, width, chunk});
                 if (candidate) {
                     Tensor states = fused.layer(layer);
                     const ops::GdnPendingFold pending{
@@ -364,21 +379,22 @@ int run_case(const Case& c) {
     cuda_synchronize();
 
     int failures           = 0;
-    const std::string name = "C" + std::to_string(rows) + " W" + std::to_string(width) + " old W" +
-                             std::to_string(c.old_width) + (c.split ? " split" : "");
+    const std::string name = "Hv" + std::to_string(P::kValueHeads) + " C" + std::to_string(rows) +
+                             " W" + std::to_string(width) + " old W" + std::to_string(c.old_width) +
+                             (c.split ? " split" : "");
     failures += verify_exact((name + " key records").c_str(),
                              download<std::uint16_t>(fused_key.p, columns * kKeyColumn),
                              download<std::uint16_t>(base_key.p, columns * kKeyColumn));
     failures += verify_exact((name + " value records").c_str(),
-                             download<std::uint16_t>(fused_value.p, columns * kValueColumn),
-                             download<std::uint16_t>(base_value.p, columns * kValueColumn));
+                             download<std::uint16_t>(fused_value.p, columns * P::kValueColumn),
+                             download<std::uint16_t>(base_value.p, columns * P::kValueColumn));
     failures += verify_exact((name + " gate records").c_str(),
-                             download<std::uint32_t>(fused_gate.p, columns * kGateColumn),
-                             download<std::uint32_t>(base_gate.p, columns * kGateColumn));
-    const auto out = download<std::uint16_t>(fused_out.p, columns * kValueColumn);
+                             download<std::uint32_t>(fused_gate.p, columns * P::kGateColumn),
+                             download<std::uint32_t>(base_gate.p, columns * P::kGateColumn));
+    const auto out = download<std::uint16_t>(fused_out.p, columns * P::kValueColumn);
     failures += verify_exact((name + " out").c_str(), out,
-                             download<std::uint16_t>(base_out.p, columns * kValueColumn));
-    const std::size_t conv_elements = std::size_t{kLayers} * kConv * 3 * base.slots;
+                             download<std::uint16_t>(base_out.p, columns * P::kValueColumn));
+    const std::size_t conv_elements = std::size_t{P::kLayers} * P::kConv * 3 * base.slots;
     failures += verify_exact((name + " parts conv history").c_str(),
                              download<std::uint16_t>(parts.conv.p, conv_elements),
                              download<std::uint16_t>(base.conv.p, conv_elements));
@@ -389,7 +405,7 @@ int run_case(const Case& c) {
                              download<std::uint16_t>(fused.conv.p, conv_elements), conv_history);
 
     Error state_error, out_error;
-    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+    for (std::int32_t layer = 0; layer < P::kLayers; ++layer) {
         const auto folded        = download<float>(fused.layer(layer).data, layer_elements);
         const auto expected_bits = download<std::uint32_t>(base.layer(layer).data, layer_elements);
         failures += verify_exact((name + " folded FP32 state").c_str(),
@@ -404,12 +420,12 @@ int run_case(const Case& c) {
         for (std::int32_t b = 0; b < rows; ++b) {
             const auto row  = static_cast<std::size_t>(b);
             const auto slot = static_cast<std::size_t>(slot_of[row]);
-            for (std::int32_t head = 0; head < kValueHeads; ++head) {
-                const std::int32_t kh = head / (kValueHeads / kQkHeads);
+            for (std::int32_t head = 0; head < P::kValueHeads; ++head) {
+                const std::int32_t kh = head / (P::kValueHeads / kQkHeads);
                 for (const std::int32_t dv : {0, (13 * head + 7 * b + layer) % kDim, kDim - 1}) {
                     RowOracle oracle;
                     const std::size_t base_index =
-                        ((slot * kValueHeads + static_cast<std::size_t>(head)) * kDim +
+                        ((slot * P::kValueHeads + static_cast<std::size_t>(head)) * kDim +
                          static_cast<std::size_t>(dv)) *
                         kDim;
                     for (std::int32_t d = 0; d < kDim; ++d) {
@@ -422,7 +438,7 @@ int run_case(const Case& c) {
                                 c.old_width +
                             static_cast<std::size_t>(t);
                         const std::size_t gate =
-                            column * kValueHeads + static_cast<std::size_t>(head);
+                            column * P::kValueHeads + static_cast<std::size_t>(head);
                         oracle.apply(bank_key.data() + (column * kQkHeads + kh) * kDim,
                                      bank_value[gate * kDim + static_cast<std::size_t>(dv)],
                                      bank_gate[2 * gate], bank_gate[2 * gate + 1]);
@@ -434,7 +450,8 @@ int run_case(const Case& c) {
                     for (std::int32_t t = 0; t < width; ++t) {
                         const std::size_t column = static_cast<std::size_t>(layer) * layer_columns +
                                                    row * width + static_cast<std::size_t>(t);
-                        const std::size_t h = column * kValueHeads + static_cast<std::size_t>(head);
+                        const std::size_t h =
+                            column * P::kValueHeads + static_cast<std::size_t>(head);
                         const std::size_t qk = (column * kQkHeads + kh) * kDim;
                         const double got =
                             bf16_to_f32(out[h * kDim + static_cast<std::size_t>(dv)]);
@@ -469,13 +486,18 @@ int main() {
     }
     int failures = 0;
     // Width-one current and pending rounds (K0 on both sides).
-    failures += run_case({1, 1, 1, false, true, {1}, 0x11U});
+    failures += run_case<FlashNextProfile>({1, 1, 1, false, true, {1}, 0x11U});
     // Old width wider than current, a zero-prefix row and a split batch.
-    failures += run_case({4, 3, 6, true, true, {0, 6, 3, 1}, 0x22U});
+    failures += run_case<FlashNextProfile>({4, 3, 6, true, true, {0, 6, 3, 1}, 0x22U});
     // Old width narrower than current, dense rows.
-    failures += run_case({6, 5, 2, false, false, {2, 1, 0, 2, 1, 2}, 0x33U});
-    failures += run_case({8, 4, 4, true, true, {2, 1, 3, 4, 0, 2, 1, 3}, 0x44U});
-    failures += run_case({12, 3, 3, true, true, {2, 1, 3, 3, 0, 1, 2, 3, 1, 2, 3, 1}, 0x55U});
+    failures += run_case<FlashNextProfile>({6, 5, 2, false, false, {2, 1, 0, 2, 1, 2}, 0x33U});
+    failures += run_case<FlashNextProfile>({8, 4, 4, true, true, {2, 1, 3, 4, 0, 2, 1, 3}, 0x44U});
+    failures += run_case<FlashNextProfile>(
+        {12, 3, 3, true, true, {2, 1, 3, 3, 0, 1, 2, 3, 1, 2, 3, 1}, 0x55U});
+    failures += run_case<Qwen4Profile>({1, 1, 1, false, true, {1}, 0x66U});
+    failures += run_case<Qwen4Profile>({4, 3, 6, true, true, {0, 6, 3, 1}, 0x77U});
+    failures +=
+        run_case<Qwen4Profile>({12, 8, 8, true, true, {8, 1, 3, 4, 0, 2, 7, 3, 1, 2, 5, 6}, 0x88U});
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record_pending\n";
     return failures == 0 ? 0 : 1;
 }

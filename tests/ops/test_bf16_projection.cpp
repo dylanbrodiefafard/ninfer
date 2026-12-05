@@ -57,12 +57,13 @@ enum class OperandPlacement : std::uint8_t {
 };
 
 int run_case(std::int32_t output_rows, std::int32_t tokens, std::uint32_t seed,
-             OperandPlacement placement = OperandPlacement::Aligned256) {
-    const std::string label = "bf16_projection [" + std::to_string(output_rows) +
-                              ",2560] T=" + std::to_string(tokens) +
+             OperandPlacement placement = OperandPlacement::Aligned256,
+             std::int32_t input_rows    = kInputRows) {
+    const std::string label = "bf16_projection [" + std::to_string(output_rows) + "," +
+                              std::to_string(input_rows) + "] T=" + std::to_string(tokens) +
                               (placement == OperandPlacement::Offset16 ? " (16-byte offset)" : "");
-    std::vector<float> x(static_cast<std::size_t>(kInputRows) * tokens);
-    std::vector<float> weight(static_cast<std::size_t>(output_rows) * kInputRows);
+    std::vector<float> x(static_cast<std::size_t>(input_rows) * tokens);
+    std::vector<float> weight(static_cast<std::size_t>(output_rows) * input_rows);
     fill_uniform(x, seed, -2.0F, 2.0F);
     fill_uniform(weight, seed + 1, -0.05F, 0.05F);
     round_to_bf16(x);
@@ -72,9 +73,9 @@ int run_case(std::int32_t output_rows, std::int32_t tokens, std::uint32_t seed,
     for (std::int32_t t = 0; t < tokens; ++t) {
         for (std::int32_t n = 0; n < output_rows; ++n) {
             double sum = 0.0;
-            for (std::int32_t k = 0; k < kInputRows; ++k) {
-                sum += static_cast<double>(weight[static_cast<std::size_t>(n) * kInputRows + k]) *
-                       x[static_cast<std::size_t>(t) * kInputRows + k];
+            for (std::int32_t k = 0; k < input_rows; ++k) {
+                sum += static_cast<double>(weight[static_cast<std::size_t>(n) * input_rows + k]) *
+                       x[static_cast<std::size_t>(t) * input_rows + k];
             }
             expected[static_cast<std::size_t>(t) * output_rows + n] = sum;
         }
@@ -93,8 +94,8 @@ int run_case(std::int32_t output_rows, std::int32_t tokens, std::uint32_t seed,
     device_x.copy_from_host(x_bits.data(), device_x.bytes());
     device_weight.copy_from_host(weight_bits.data(), device_weight.bytes());
 
-    Tensor x_tensor(device_x.data(), DType::BF16, {kInputRows, tokens});
-    Tensor weight_tensor(device_weight.data(), DType::BF16, {kInputRows, output_rows});
+    Tensor x_tensor(device_x.data(), DType::BF16, {input_rows, tokens});
+    Tensor weight_tensor(device_weight.data(), DType::BF16, {input_rows, output_rows});
     Tensor y_tensor(device_y.data(), output_dtype, {output_rows, tokens});
     ops::bf16_projection(x_tensor, weight_tensor, y_tensor, nullptr);
     cuda_synchronize();
@@ -141,6 +142,13 @@ int main() {
             failures += run_case(rows, tokens, 5U + static_cast<std::uint32_t>(rows + tokens),
                                  OperandPlacement::Offset16);
         }
+        // Qwen4-35B-A3B GDN a|b gates [64,2048]: the narrow small-T MMA through T=48 and the GEMM
+        // beyond, at both operand placements.
+        for (const std::int32_t tokens : {1, 2, 8, 16, 17, 48, 49, 128, 300}) {
+            failures += run_case(64, tokens, 29U + static_cast<std::uint32_t>(tokens),
+                                 OperandPlacement::Aligned256, 2048);
+        }
+        failures += run_case(64, 20, 31U, OperandPlacement::Offset16, 2048);
         failures += expect_invalid_argument(
             [] {
                 // Admission rejects the shape before any pointer is examined.

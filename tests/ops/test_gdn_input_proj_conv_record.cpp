@@ -782,23 +782,25 @@ int run_batched_record_qualification(QType qtype, ops::LinearPolicy policy) {
     return failures;
 }
 
-// [16384,2560] parents (Qwen3.8-Flash-Next GDN), A16Only: one projection over all W*B packed
-// columns writes the BF16 record and convolves those represented values. Every shape is checked
-// against the FP64 oracle, and each lane against a B=1 call on its own inputs under the same A16
-// criterion (the B=1 call projects a different packed column count, so the comparison is not
-// bitwise).
-int run_flash_next_record(QType qtype, bool sanitizer = false) {
-    constexpr std::int32_t kHidden    = 2560;
-    constexpr std::int32_t kValueRows = 6144;
-    constexpr std::int32_t kZRows     = 6144;
-    constexpr std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
-    constexpr std::int32_t kRows      = 16384;
+// The composed parents, A16Only: Flash-Next [16384,2560] (NVFP4 and FP8) and Qwen4 [12288,2048]
+// (FP8). One projection over all W*B packed columns writes the BF16 record and convolves those
+// represented values. Every shape is checked against the FP64 oracle, and each lane against a B=1
+// call on its own inputs under the same A16 criterion (the B=1 call projects a different packed
+// column count, so the comparison is not bitwise).
+int run_composed_record(QType qtype, const ops::GdnInputGeometry& layout, bool sanitizer = false) {
+    const std::int32_t kHidden    = layout.input_rows;
+    const std::int32_t kValueRows = layout.value_rows;
+    const std::int32_t kZRows     = layout.z_rows;
+    const std::int32_t kChannels  = layout.channels();
+    const std::int32_t kRows      = layout.parent_rows();
+    const bool flash_next         = layout.input_rows == ops::kFlashNextGdnInput.input_rows;
     DevicePackedWeight parent(
         qtype == QType::NVFP4
             ? with_distinct_nvfp4_rows(make_nvfp4_a16_weight(kRows, kHidden, 1401U))
             : with_distinct_fp8_rows(quantized_weight::make_patterned_weight(
-                  QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, 1403U)));
-    const std::string name = qtype == QType::NVFP4 ? "NVFP4" : "FP8";
+                  QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, flash_next ? 1403U : 1404U)));
+    const std::string name =
+        std::string(qtype == QType::NVFP4 ? "NVFP4" : "FP8") + " K=" + std::to_string(kHidden);
     const ReductionCriterion criterion =
         qtype == QType::NVFP4 ? kNvfp4RecordA16Tolerance
                               : ReductionCriterion{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
@@ -852,7 +854,7 @@ int run_flash_next_record(QType qtype, bool sanitizer = false) {
                record_lane = view(lr, kChannels);
         if (ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
                 qtype, kRows, kHidden, ops::LinearPolicy::A16Only, batch, 1, 16) != 0) {
-            std::cerr << name << " K=2560 record reported nonzero workspace\n";
+            std::cerr << name << " record reported nonzero workspace\n";
             return 1;
         }
         WorkspaceArena workspace(256);
@@ -891,7 +893,7 @@ int run_flash_next_record(QType qtype, bool sanitizer = false) {
         }
         cuda_synchronize();
 
-        const std::string label = name + " K=2560 record B=" + std::to_string(batch) +
+        const std::string label = name + " record B=" + std::to_string(batch) +
                                   " W=" + std::to_string(width) +
                                   (parent_indices.empty() ? " chain" : " tree");
         int failures =
@@ -986,8 +988,8 @@ int run_flash_next_record(QType qtype, bool sanitizer = false) {
             return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
                 qtype, kRows, kHidden, ops::LinearPolicy::AllowA8, 1, 2, 2);
         },
-        name + " K=2560 record workspace accepted AllowA8");
-    failures += parent.verify_preserved(name + " K=2560 record parent weight");
+        name + " record workspace accepted AllowA8");
+    failures += parent.verify_preserved(name + " record parent weight");
     return failures;
 }
 
@@ -1000,7 +1002,9 @@ int main(int argc, char** argv) {
     }
 
     if (sanitizer_scope(argc, argv)) {
-        const int failures = run_flash_next_record(QType::FP8_E4M3FN_ROW_BF16S, true);
+        const int failures =
+            run_composed_record(QType::FP8_E4M3FN_ROW_BF16S, ops::kFlashNextGdnInput, true) +
+            run_composed_record(QType::FP8_E4M3FN_ROW_BF16S, ops::kQwen4GdnInput, true);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " FP8 GDN decode record sanitizer\n";
         return failures == 0 ? 0 : 1;
     }
@@ -1014,8 +1018,9 @@ int main(int argc, char** argv) {
         run_batched_record_qualification(QType::FP8_E4M3FN_ROW_BF16S, ops::LinearPolicy::A16Only);
     failures +=
         run_batched_record_qualification(QType::FP8_E4M3FN_ROW_BF16S, ops::LinearPolicy::AllowA8);
-    failures += run_flash_next_record(QType::FP8_E4M3FN_ROW_BF16S);
-    failures += run_flash_next_record(QType::NVFP4);
+    failures += run_composed_record(QType::FP8_E4M3FN_ROW_BF16S, ops::kFlashNextGdnInput);
+    failures += run_composed_record(QType::NVFP4, ops::kFlashNextGdnInput);
+    failures += run_composed_record(QType::FP8_E4M3FN_ROW_BF16S, ops::kQwen4GdnInput);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_record\n";
     return failures == 0 ? 0 : 1;
 }

@@ -32,11 +32,6 @@ using namespace ninfer;
 
 namespace {
 
-constexpr std::int32_t kQueryRows          = 2048;
-constexpr std::int32_t kKeyRows            = 2048;
-constexpr std::int32_t kValueRows          = 6144;
-constexpr std::int32_t kZRows              = 6144;
-constexpr std::int32_t kChannels           = kQueryRows + kKeyRows + kValueRows;
 constexpr std::uint64_t kDefaultFlushBytes = 256ULL << 20;
 
 enum class Execution : std::uint8_t {
@@ -62,15 +57,12 @@ enum class Form : std::uint8_t {
     Both,
 };
 
-struct GdnGeometry {
-    std::int32_t hidden;
-    std::int32_t query_rows;
-    std::int32_t key_rows;
-    std::int32_t value_rows;
-    std::int32_t z_rows;
-
-    [[nodiscard]] std::int32_t channels() const { return query_rows + key_rows + value_rows; }
-};
+// The registered layout of the --hidden parent: 27B (5120), Flash-Next (2560) or Qwen4 (2048).
+const ops::GdnInputGeometry& layout_for(std::int32_t hidden) {
+    if (hidden == ops::kQwen4GdnInput.input_rows) { return ops::kQwen4GdnInput; }
+    if (hidden == ops::kFlashNextGdnInput.input_rows) { return ops::kFlashNextGdnInput; }
+    return ops::k27bGdnInput;
+}
 
 struct TokenSweep {
     std::int32_t begin = 1;
@@ -209,7 +201,8 @@ void usage(const char* argv0) {
                  "Public workload:\n"
                  "  --form snapshot|record|both  Default both: snapshot at T=1, record above.\n"
                  "  --qtype nvfp4|fp8            Parent storage format (default nvfp4).\n"
-                 "  --hidden 5120|2560           Parent input rows (default 5120).\n"
+                 "  --hidden 5120|2560|2048      Parent input rows (default 5120; 2048 is the\n"
+                 "                               FP8 Qwen4 parent).\n"
                  "  --policy a16|a4|a8           Default a8 for NVFP4/5120, a16 otherwise.\n"
                  "  --tokens T                    Exact token extent.\n"
                  "  --sweep START:END[:STEP]      Token sweep (default 1:6).\n\n"
@@ -244,8 +237,8 @@ Options parse_options(int argc, char** argv) {
             have_policy    = true;
         } else if (argument == "--hidden") {
             options.hidden = parse_positive_i32(next("hidden"), "hidden");
-            if (options.hidden != 5120 && options.hidden != 2560) {
-                throw std::invalid_argument("--hidden must be 5120 or 2560");
+            if (options.hidden != 5120 && options.hidden != 2560 && options.hidden != 2048) {
+                throw std::invalid_argument("--hidden must be 5120, 2560 or 2048");
             }
         } else if (argument == "--qtype") {
             const auto qtype = next("qtype");
@@ -290,7 +283,10 @@ Options parse_options(int argc, char** argv) {
             throw std::invalid_argument("unknown argument: " + std::string(argument));
         }
     }
-    if (!have_policy && (options.qtype != QType::NVFP4 || options.hidden == 2560)) {
+    if (options.hidden == 2048 && options.qtype != QType::FP8_E4M3FN_ROW_BF16S) {
+        throw std::invalid_argument("--hidden 2048 (Qwen4) is registered only for --qtype fp8");
+    }
+    if (!have_policy && (options.qtype != QType::NVFP4 || options.hidden != 5120)) {
         options.policy = ops::LinearPolicy::A16Only;
     }
     if (have_tokens && have_sweep) {
@@ -329,8 +325,8 @@ std::vector<Execution> selected_executions(Execution execution) {
     return {execution};
 }
 
-// K=5120 registers snapshots for ordinary decode and records for verify widths; K=2560 also
-// admits multi-column snapshots and width-one chain records.
+// K=5120 registers snapshots for ordinary decode and records for verify widths; the composed
+// parents (K=2560 and K=2048) also admit multi-column snapshots and width-one chain records.
 std::vector<Form> selected_forms(Form form, std::int32_t tokens, std::int32_t hidden) {
     if (form == Form::Snapshot) {
         if (hidden == 5120 && tokens != 1) {
@@ -389,17 +385,17 @@ class PackedFixture {
 public:
     PackedFixture(std::size_t flush_bytes, ops::LinearPolicy policy, QType qtype,
                   std::int32_t hidden)
-        : hidden_(hidden),
-          parent_(qtype == QType::NVFP4 ? bench::make_nvfp4_weight(kChannels + kZRows, hidden)
-                                        : bench::make_fp8_weight(kChannels + kZRows, hidden)),
-          conv_weight_(bench::make_bf16(static_cast<std::size_t>(kChannels) * 4)),
+        : layout_(layout_for(hidden)),
+          parent_(qtype == QType::NVFP4 ? bench::make_nvfp4_weight(layout_.parent_rows(), hidden)
+                                        : bench::make_fp8_weight(layout_.parent_rows(), hidden)),
+          conv_weight_(bench::make_bf16(static_cast<std::size_t>(layout_.channels()) * 4)),
           flush_(flush_bytes), policy_(policy) {
         CUDA_CHECK(cudaMemset(flush_.p, 0xa5, flush_.bytes));
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
     [[nodiscard]] Tensor conv_weight() const {
-        return Tensor(conv_weight_.p, DType::BF16, {kChannels, 4});
+        return Tensor(conv_weight_.p, DType::BF16, {layout_.channels(), 4});
     }
 
     [[nodiscard]] const char* profile() const noexcept {
@@ -411,18 +407,18 @@ public:
                    : (policy_ == ops::LinearPolicy::AllowA4 ? "nvfp4-a4" : "nvfp4-a16");
     }
 
-    [[nodiscard]] GdnGeometry geometry() const noexcept {
-        return {hidden_, kQueryRows, kKeyRows, kValueRows, kZRows};
-    }
+    [[nodiscard]] const ops::GdnInputGeometry& geometry() const noexcept { return layout_; }
 
     [[nodiscard]] std::size_t workspace_capacity(Form form, std::int32_t batch,
                                                  std::int32_t tokens) const {
         if (form == Form::Record) {
             return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                parent_.weight.qtype, kChannels + kZRows, hidden_, policy_, batch, tokens, tokens);
+                parent_.weight.qtype, layout_.parent_rows(), layout_.input_rows, policy_, batch,
+                tokens, tokens);
         }
         return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            parent_.weight.qtype, kChannels + kZRows, hidden_, policy_, batch, tokens, tokens);
+            parent_.weight.qtype, layout_.parent_rows(), layout_.input_rows, policy_, batch, tokens,
+            tokens);
     }
 
     void launch(Form form, const Tensor& x, Tensor& conv_states, const Tensor& initial,
@@ -446,7 +442,7 @@ public:
     }
 
 private:
-    std::int32_t hidden_;
+    ops::GdnInputGeometry layout_;
     bench::PackedQuantizedWeight parent_;
     DeviceBuffer conv_weight_;
     DeviceBuffer flush_;
@@ -459,7 +455,8 @@ public:
     BenchmarkState(Fixture& fixture, Form form, std::int32_t tokens, const Options& options)
         : fixture_(fixture), geometry_(fixture.geometry()), form_(form), batch_(options.batch),
           slots_(batch_ == 1 ? tokens + 1 : batch_ * tokens + batch_),
-          input_(bench::make_bf16(static_cast<std::size_t>(geometry_.hidden) * tokens * batch_)),
+          input_(
+              bench::make_bf16(static_cast<std::size_t>(geometry_.input_rows) * tokens * batch_)),
           states_(bench::make_bf16(static_cast<std::size_t>(geometry_.channels()) * 3 * slots_)),
           conv_record_(static_cast<std::size_t>(geometry_.channels()) * tokens * batch_ * 2),
           initial_slot_(static_cast<std::size_t>(batch_) * sizeof(std::int32_t)),
@@ -470,7 +467,7 @@ public:
           z_(static_cast<std::size_t>(geometry_.z_rows) * tokens * batch_ * 2),
           workspace_bytes_(fixture.workspace_capacity(form_, batch_, tokens)),
           workspace_(std::max<std::size_t>(1, workspace_bytes_)),
-          x_(input_.p, DType::BF16, {geometry_.hidden, tokens, batch_}),
+          x_(input_.p, DType::BF16, {geometry_.input_rows, tokens, batch_}),
           conv_states_(states_.p, DType::BF16, {geometry_.channels(), 3, slots_}),
           conv_record_tensor_(conv_record_.p, DType::BF16, {geometry_.channels(), tokens, batch_}),
           initial_(initial_slot_.p, DType::I32, {batch_}),
@@ -517,7 +514,7 @@ public:
 
 private:
     Fixture& fixture_;
-    GdnGeometry geometry_;
+    ops::GdnInputGeometry geometry_;
     Form form_;
     std::int32_t batch_;
     std::int32_t slots_;

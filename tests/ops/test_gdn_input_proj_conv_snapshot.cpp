@@ -715,17 +715,24 @@ int run_fp8() {
     return failures;
 }
 
-// [16384,2560] parents (Qwen3.8-Flash-Next GDN), A16Only: one projection over all W*B packed
-// columns and a slot-indexed convolution of the BF16-rounded projection.
-DevicePackedWeight make_flash_next_parent(QType qtype) {
-    constexpr std::int32_t kHidden = 2560;
-    constexpr std::int32_t kRows   = 16384;
+// The composed parents, A16Only: one projection over all W*B packed columns and a slot-indexed
+// convolution of the BF16-rounded projection. Flash-Next [16384,2560] is registered in NVFP4 and
+// FP8, Qwen4 [12288,2048] in FP8.
+DevicePackedWeight make_composed_parent(QType qtype, const ops::GdnInputGeometry& layout) {
+    const std::int32_t hidden = layout.input_rows;
+    const std::int32_t rows   = layout.parent_rows();
     if (qtype == QType::NVFP4) {
         return DevicePackedWeight(
-            with_distinct_nvfp4_rows(make_nvfp4_a16_weight(kRows, kHidden, 1301U)));
+            with_distinct_nvfp4_rows(make_nvfp4_a16_weight(rows, hidden, 1301U)));
     }
     return DevicePackedWeight(with_distinct_fp8_rows(quantized_weight::make_patterned_weight(
-        QType::FP8_E4M3FN_ROW_BF16S, kRows, kHidden, 1303U)));
+        QType::FP8_E4M3FN_ROW_BF16S, rows, hidden,
+        layout.input_rows == ops::kFlashNextGdnInput.input_rows ? 1303U : 1305U)));
+}
+
+std::string composed_name(QType qtype, const ops::GdnInputGeometry& layout) {
+    return std::string(qtype == QType::NVFP4 ? "NVFP4" : "FP8") +
+           " K=" + std::to_string(layout.input_rows);
 }
 
 const ReductionCriterion& flash_next_criterion(QType qtype) {
@@ -737,16 +744,17 @@ const ReductionCriterion& flash_next_criterion(QType qtype) {
 // call uses its own packed column count, so its projection reduction route may differ; both are
 // compared under the Op's A16 criterion, and untouched slots must stay bit-identical. With
 // in_place (W=1), every row publishes into its own initial slot, the decode configuration.
-int run_flash_next_lane_equivalence(QType qtype, DevicePackedWeight& parent, std::int32_t width,
-                                    std::int32_t batch, bool in_place) {
-    constexpr std::int32_t kHidden    = 2560;
-    constexpr std::int32_t kChannels  = 10240;
-    constexpr std::int32_t kValueRows = 6144;
-    constexpr std::int32_t kZRows     = 6144;
-    constexpr std::int32_t kRows      = 16384;
-    const std::int32_t aggregate      = width * batch;
-    const std::int32_t slots          = aggregate + batch;
-    const std::size_t slot_stride     = static_cast<std::size_t>(kChannels) * 3;
+int run_composed_lane_equivalence(QType qtype, const ops::GdnInputGeometry& layout,
+                                  DevicePackedWeight& parent, std::int32_t width,
+                                  std::int32_t batch, bool in_place) {
+    const std::int32_t kHidden    = layout.input_rows;
+    const std::int32_t kChannels  = layout.channels();
+    const std::int32_t kValueRows = layout.value_rows;
+    const std::int32_t kZRows     = layout.z_rows;
+    const std::int32_t kRows      = layout.parent_rows();
+    const std::int32_t aggregate  = width * batch;
+    const std::int32_t slots      = aggregate + batch;
+    const std::size_t slot_stride = static_cast<std::size_t>(kChannels) * 3;
     const std::vector<float> activation =
         make_bf16_activation(kHidden, aggregate, 1307U + static_cast<std::uint32_t>(aggregate));
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
@@ -817,8 +825,8 @@ int run_flash_next_lane_equivalence(QType qtype, DevicePackedWeight& parent, std
     }
     cuda_synchronize();
 
-    const std::string label = std::string(qtype == QType::NVFP4 ? "NVFP4" : "FP8") +
-                              " K=2560 lane equivalence B=" + std::to_string(batch) +
+    const std::string label = composed_name(qtype, layout) +
+                              " lane equivalence B=" + std::to_string(batch) +
                               " W=" + std::to_string(width) + (in_place ? " in-place" : "");
     const ReductionCriterion& criterion = flash_next_criterion(qtype);
     int failures                        = 0;
@@ -866,15 +874,15 @@ int run_flash_next_lane_equivalence(QType qtype, DevicePackedWeight& parent, std
     return failures;
 }
 
-int run_flash_next(QType qtype, bool sanitizer = false) {
-    constexpr std::int32_t kHidden    = 2560;
-    constexpr std::int32_t kValueRows = 6144;
-    constexpr std::int32_t kZRows     = 6144;
-    constexpr std::int32_t kChannels  = 10240;
-    constexpr std::int32_t kRows      = 16384;
-    DevicePackedWeight parent         = make_flash_next_parent(qtype);
-    const std::string name            = qtype == QType::NVFP4 ? "NVFP4" : "FP8";
-    int failures                      = 0;
+int run_composed(QType qtype, const ops::GdnInputGeometry& layout, bool sanitizer = false) {
+    const std::int32_t kHidden    = layout.input_rows;
+    const std::int32_t kValueRows = layout.value_rows;
+    const std::int32_t kZRows     = layout.z_rows;
+    const std::int32_t kChannels  = layout.channels();
+    const std::int32_t kRows      = layout.parent_rows();
+    DevicePackedWeight parent     = make_composed_parent(qtype, layout);
+    const std::string name        = composed_name(qtype, layout);
+    int failures                  = 0;
 
     const auto run_batched = [&](std::int32_t width, std::int32_t batch,
                                  std::vector<std::int32_t> valid_columns, std::uint32_t seed) {
@@ -883,8 +891,8 @@ int run_flash_next(QType qtype, bool sanitizer = false) {
             ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                 qtype, kRows, kHidden, ops::LinearPolicy::A16Only, batch, width, width);
         return run_batched_case(
-            name + " K=2560 A16 B=" + std::to_string(batch) + " W=" + std::to_string(width),
-            kHidden, kValueRows, kZRows, width, batch, std::move(valid_columns), conv_weight,
+            name + " A16 B=" + std::to_string(batch) + " W=" + std::to_string(width), kHidden,
+            kValueRows, kZRows, width, batch, std::move(valid_columns), conv_weight,
             workspace_bytes, flash_next_criterion(qtype),
             [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
                 return quantized_weight::dot_fp64(
@@ -929,9 +937,9 @@ int run_flash_next(QType qtype, bool sanitizer = false) {
     failures += run_batched(16, 2, {16, 9}, 1333U);
     failures += run_batched(37, 1, {}, 1337U);
 
-    failures += run_flash_next_lane_equivalence(qtype, parent, 1, 8, true);
-    failures += run_flash_next_lane_equivalence(qtype, parent, 1, 12, true);
-    failures += run_flash_next_lane_equivalence(qtype, parent, 4, 4, false);
+    failures += run_composed_lane_equivalence(qtype, layout, parent, 1, 8, true);
+    failures += run_composed_lane_equivalence(qtype, layout, parent, 1, 12, true);
+    failures += run_composed_lane_equivalence(qtype, layout, parent, 4, 4, false);
 
     for (const ops::LinearPolicy policy :
          {ops::LinearPolicy::AllowA8, ops::LinearPolicy::AllowA4}) {
@@ -940,15 +948,15 @@ int run_flash_next(QType qtype, bool sanitizer = false) {
                 return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                     qtype, kRows, kHidden, policy, 1, 1, 1);
             },
-            name + " K=2560 snapshot workspace accepted a quantized-activation policy");
+            name + " snapshot workspace accepted a quantized-activation policy");
     }
     failures += expect_invalid_argument(
         [&] {
             return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                 qtype, kRows, kHidden, ops::LinearPolicy::A16Only, 2, 1, 17);
         },
-        name + " K=2560 snapshot workspace accepted B=2 W=17");
-    failures += parent.verify_preserved(name + " K=2560 snapshot parent weight");
+        name + " snapshot workspace accepted B=2 W=17");
+    failures += parent.verify_preserved(name + " snapshot parent weight");
     return failures;
 }
 
@@ -961,7 +969,9 @@ int main(int argc, char** argv) {
     }
 
     if (sanitizer_scope(argc, argv)) {
-        const int failures = run_flash_next(QType::FP8_E4M3FN_ROW_BF16S, true);
+        const int failures =
+            run_composed(QType::FP8_E4M3FN_ROW_BF16S, ops::kFlashNextGdnInput, true) +
+            run_composed(QType::FP8_E4M3FN_ROW_BF16S, ops::kQwen4GdnInput, true);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " FP8 GDN decode snapshot sanitizer\n";
         return failures == 0 ? 0 : 1;
     }
@@ -976,8 +986,9 @@ int main(int argc, char** argv) {
     }
     failures += run_fp8();
     failures += run_nvfp4();
-    failures += run_flash_next(QType::FP8_E4M3FN_ROW_BF16S);
-    failures += run_flash_next(QType::NVFP4);
+    failures += run_composed(QType::FP8_E4M3FN_ROW_BF16S, ops::kFlashNextGdnInput);
+    failures += run_composed(QType::NVFP4, ops::kFlashNextGdnInput);
+    failures += run_composed(QType::FP8_E4M3FN_ROW_BF16S, ops::kQwen4GdnInput);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_snapshot\n";
     return failures == 0 ? 0 : 1;
 }

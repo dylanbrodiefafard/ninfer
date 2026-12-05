@@ -812,6 +812,14 @@ int main() {
     failures += run_tree_paths_match_sequential(
         48, 12, {{-1, 0, 1, 2, 3, 0, 5, 6, 1, 8, 0, 0}, {-1, 0, 0, 1, 2, 3, 3, 0, 7, 8, 9, 10}},
         {9, 12}, 1806U);
+    // Qwen4-35B-A3B: Hv 32 (value head h reads q/k head h / 2) over the chain and tree domain.
+    failures += run_case(32, 1, 12, {}, 1811U);
+    failures += run_case(32, 5, 3, {5, 2, 5}, 1813U);
+    failures += run_case(32, 16, 4, {16, 9, 1, 12}, 1817U);
+    failures += run_tree_case(32, 1819U);
+    failures += run_tree_paths_match_sequential(
+        32, 12, {{-1, 0, 1, 2, 3, 0, 5, 6, 1, 8, 0, 0}, {-1, 0, 0, 1, 2, 3, 3, 0, 7, 8, 9, 10}},
+        {9, 12}, 1823U);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record\n";
     return failures == 0 ? 0 : 1;
 }

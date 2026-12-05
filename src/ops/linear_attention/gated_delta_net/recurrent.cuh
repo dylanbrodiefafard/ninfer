@@ -437,12 +437,18 @@ struct FoldGeometry {
     static constexpr int kConvChannels = ConvChannels;
     static_assert(ValueHeads % QkHeads == 0);
     static_assert(ConvChannels % 128 == 0);
+    static_assert(ValueHeads * 8 >= ConvChannels / 128);
 };
 
-// The two registered all-layer fold geometries: 48 GDN layers (Qwen3.6-family 27B) and 36
-// (Qwen3.8-Flash-Next), both Hq 16 / Hv 48 with 10240 convolution channels.
+// The registered all-layer fold geometries: 48 GDN layers (Qwen3.6-family 27B) and 36
+// (Qwen3.8-Flash-Next), both Hq 16 / Hv 48 with 10240 convolution channels, and 30 (Qwen4-35B-A3B)
+// with Hq 16 / Hv 32 and 8192 channels. The recurrent fold grid is [Hv, rows, layers * 8] and the
+// convolution fold grid [channels / 128, rows, layers]; the Complete fold publishes the
+// convolution history from its first channels / 128 tile blocks (value head * 8 + state tile), so
+// it requires Hv * 8 >= channels / 128, which every registered geometry meets.
 using FoldGeometry48x48 = FoldGeometry<48, 16, 48, 10240>;
 using FoldGeometry36x48 = FoldGeometry<36, 16, 48, 10240>;
+using FoldGeometry30x32 = FoldGeometry<30, 16, 32, 8192>;
 
 template <class Geometry>
 struct FoldAccess {

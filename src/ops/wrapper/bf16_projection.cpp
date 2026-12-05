@@ -24,6 +24,10 @@ bool overlaps(const Tensor& a, const Tensor& b) {
 } // namespace
 
 bool bf16_projection_admits(std::int32_t output_rows, std::int32_t input_rows) {
+    if (input_rows == 2048) {
+        // Qwen4-35B-A3B: the GDN a|b gates.
+        return output_rows == 64;
+    }
     return input_rows == 2560 &&
            (output_rows == 96 || output_rows == 128 || output_rows == 512 || output_rows == 544 ||
             output_rows == 2560 || output_rows == 10240);
