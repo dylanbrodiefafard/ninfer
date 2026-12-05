@@ -17,11 +17,13 @@
 //            other entries inactive).
 //
 // --mailbox compares separate and fused import on the same host-mapped packets, with exact
-// partial and response-word comparison followed by chained ABBA timing. Requests are published
+// partial and response-word comparison followed by chained ABBA timing. --mailbox-repeat uses
+// four blocks in alternating ABBA and BAAB order with 20 samples per leg. Requests are published
 // before the graph runs; this measures the helper's work, not the wait for the NVIDIA producer.
 //
 //   ninfer_iq_clamped_experts_helper_bench [--pairs iq1_m/iq1_m,iq2_xxs/iq2_xxs,...]
-//       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...] [--mailbox]
+//       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...]
+//       [--mailbox|--mailbox-repeat]
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 
 #include "core/expert_mailbox.h"
@@ -292,9 +294,12 @@ private:
     ExpertMailboxView view_{};
 };
 
+enum class MailboxTiming { Off, Once, Counterbalanced };
+
 void mailbox_abba(int t, const std::vector<RouteSet>& sets, const DeviceBuffer& codes,
                   IqHelperExpertBank bank, IqClampedExpertsHelperWorkspace& workspace,
-                  const HipStream& stream, hipEvent_t start, hipEvent_t stop) {
+                  const HipStream& stream, hipEvent_t start, hipEvent_t stop,
+                  MailboxTiming timing) {
     if (t < 1 || t >= static_cast<int>(kExpertMailboxDmaTokens)) {
         throw std::invalid_argument("mailbox bench requires a mapped packet width");
     }
@@ -379,9 +384,12 @@ void mailbox_abba(int t, const std::vector<RouteSet>& sets, const DeviceBuffer& 
     };
     const auto separate = capture(Schedule::Separate);
     const auto fused    = capture(Schedule::Fused);
-    const auto time     = [&](const HipGraph& graph) {
+    const bool counterbalanced           = timing == MailboxTiming::Counterbalanced;
+    constexpr std::size_t kRepeatSamples = 20;
+    const auto repeats                   = counterbalanced ? kRepeatSamples : std::size_t{kRepeats};
+    const auto time                      = [&](const HipGraph& graph) {
         for (int w = 0; w < kWarmupRounds; ++w) { graph.launch(stream); }
-        std::array<double, kRepeats> us{};
+        std::vector<double> us(repeats);
         for (double& sample : us) {
             hip_check(hipEventRecord(start, queue), "record");
             graph.launch(stream);
@@ -392,14 +400,23 @@ void mailbox_abba(int t, const std::vector<RouteSet>& sets, const DeviceBuffer& 
             sample = 1000.0 * ms / kIterations;
         }
         std::ranges::sort(us);
-        return us[kRepeats / 2];
+        return (us[(repeats - 1) / 2] + us[repeats / 2]) / 2;
     };
-    const std::array legs{time(*separate), time(*fused), time(*fused), time(*separate)};
-    const double drift  = std::abs(legs[0] - legs[3]);
-    const double margin = std::min(legs[0], legs[3]) - std::max(legs[1], legs[2]);
-    std::printf(
-        "  T=%-5d exact; mailbox chained ABBA %.3f %.3f %.3f %.3f us; margin %.3f, drift %.3f\n", t,
-        legs[0], legs[1], legs[2], legs[3], margin, drift);
+    const int blocks = counterbalanced ? 4 : 1;
+    for (int block = 0; block < blocks; ++block) {
+        const bool reversed = block % 2 != 0;
+        const auto& outer   = reversed ? *fused : *separate;
+        const auto& inner   = reversed ? *separate : *fused;
+        const std::array legs{time(outer), time(inner), time(inner), time(outer)};
+        const double a0 = legs[reversed ? 1 : 0], a1 = legs[reversed ? 2 : 3];
+        const double b0 = legs[reversed ? 0 : 1], b1 = legs[reversed ? 3 : 2];
+        const double drift  = std::max(std::abs(a0 - a1), std::abs(b0 - b1));
+        const double margin = std::min(a0, a1) - std::max(b0, b1);
+        std::printf("  T=%-5d exact; mailbox chained %s %.3f %.3f %.3f %.3f us; "
+                    "margin %.3f, drift %.3f\n",
+                    t, reversed ? "BAAB" : "ABBA", legs[0], legs[1], legs[2], legs[3], margin,
+                    drift);
+    }
 }
 
 int main_impl(int argc, char** argv) {
@@ -407,7 +424,7 @@ int main_impl(int argc, char** argv) {
     std::string mode  = "uniform";
     int experts       = 6;
     int owned_percent = 100;
-    bool mailbox      = false;
+    MailboxTiming mailbox = MailboxTiming::Off;
     std::vector<int> extents;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -428,11 +445,13 @@ int main_impl(int argc, char** argv) {
         } else if (arg == "--tokens" && i + 1 < argc) {
             extents.push_back(std::stoi(argv[++i]));
         } else if (arg == "--mailbox") {
-            mailbox = true;
+            mailbox = MailboxTiming::Once;
+        } else if (arg == "--mailbox-repeat") {
+            mailbox = MailboxTiming::Counterbalanced;
         } else {
             std::cerr << "usage: " << argv[0]
                       << " [--pairs iq1_m/iq1_m,...] [--mode uniform|routed] [--experts E]"
-                         " [--owned P] [--tokens T ...] [--mailbox]\n";
+                         " [--owned P] [--tokens T ...] [--mailbox|--mailbox-repeat]\n";
             return 2;
         }
     }
@@ -517,17 +536,17 @@ int main_impl(int argc, char** argv) {
             for (int s = 0; s < kRouteSets; ++s) {
                 sets.push_back(mode == "uniform" ? uniform_set(t, experts, s, pair)
                                                  : routed_set(t, owned_percent, rng, pair));
-                if (mailbox) { continue; }
+                if (mailbox != MailboxTiming::Off) { continue; }
                 set_experts.push_back(std::make_unique<DeviceBuffer>(n * kIqExpertRoutesPerToken * 4));
                 set_weights.push_back(std::make_unique<DeviceBuffer>(n * kIqExpertRoutesPerToken * 4));
                 set_experts.back()->upload(sets.back().experts.data(), n * kIqExpertRoutesPerToken * 4);
                 set_weights.back()->upload(sets.back().weights.data(), n * kIqExpertRoutesPerToken * 4);
             }
-            if (mailbox) {
+            if (mailbox != MailboxTiming::Off) {
                 owned_stream.synchronize();
                 mailbox_abba(t, sets, codes,
                              {.records = table_device.as<std::uint64_t>(), .codecs = pair},
-                             workspace, owned_stream, start, stop);
+                             workspace, owned_stream, start, stop, mailbox);
                 continue;
             }
             const auto call = [&](int s) {
