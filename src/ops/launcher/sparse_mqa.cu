@@ -22,10 +22,9 @@ constexpr int kRowWarpsPerCta = 8;
 // Attention CTAs a decode-width call aims for: one per SM (a CTA's registers, 160 per thread,
 // leave room for one per SM).
 constexpr int kAttentionCtaTarget = 170;
-// Widest call that takes the Launch merge when the device cannot hold the clusters of the wanted
-// split count at once (attention_plan). It bounds the route to the widths its Op ABBA measured
-// (plans/deepseek-v4.1-flash.md Section 8.4, S18a); above 16 columns at most 2 splits are wanted
-// (170 / (4 x 17)), so a cut there saves at most one split's share of the keys.
+// Widest call that may take the Launch merge (attention_plan). It bounds the route to the widths
+// its Op ABBA measured (plans/deepseek-v4.1-flash.md Section 8.4, S18a); above 16 columns at most
+// 2 splits are wanted (170 / (4 x 17)).
 constexpr std::int32_t kLaunchMergeMaxColumns = 16;
 
 template <class Kernel>
@@ -359,8 +358,11 @@ namespace {
 // plus the selection entries). The wanted split count per (column, head group) is the largest
 // that keeps the call in one wave at one CTA per SM, at most one split per 64-slot chunk. When the
 // device holds that many clusters of the wanted size at once, the splits merge in their cluster;
-// otherwise the cluster size falls until they fit, except that calls of at most
-// kLaunchMergeMaxColumns columns keep the wanted count as independent CTAs with the Launch merge.
+// otherwise the cluster size falls until they fit. A call of at most kLaunchMergeMaxColumns
+// columns for which that cut drops at least a sixth of the wanted splits keeps the wanted count as
+// independent CTAs with the Launch merge instead: on the RTX 5090 the merge launch costs 1-2 us,
+// which a smaller cut (7 of 8 wanted splits at T = 5) does not repay (cold Op ABBA,
+// plans/deepseek-v4.1-flash.md Section 8.4, S18a).
 // A function of the shapes and the device only, so a captured graph replays it unchanged.
 struct AttentionPlan {
     int splits       = 1;
@@ -401,7 +403,7 @@ AttentionPlan attention_plan(std::int32_t columns, std::int32_t slots) {
                                                                  std::min(chunks, kAttnMaxSplits)));
     int clustered    = wanted;
     while (clustered > 1 && groups > resident[static_cast<std::size_t>(clustered)]) { --clustered; }
-    if (clustered < wanted && columns <= kLaunchMergeMaxColumns) {
+    if (5 * wanted >= 6 * clustered && columns <= kLaunchMergeMaxColumns) {
         return {wanted, SplitMerge::Launch};
     }
     return {clustered, SplitMerge::Cluster};
