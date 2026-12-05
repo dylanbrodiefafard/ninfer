@@ -32,7 +32,7 @@ constexpr int kAttentionCtaTarget = 170;
 // - T = 6 and 7 (7, 5 and 6, 5): 1.6-2.4 us faster cold, 1.2-1.6 us slower warm, where the cluster
 //   route already holds two chunks per CTA and the gain is load parallelism; no P5 cell runs them.
 // The other cut widths keep the cluster merge: T = 3 and 4 (10, 8) win the Op, but P5 B4 lost a
-// prose pair beyond its drift; T = 5 (8, 7) ties cold and is 1.2 us slower warm.
+// prose pair beyond its drift; T = 5 (8, 7) ties or wins by 0.4 us cold and is 1.2 us slower warm.
 constexpr bool launch_merge_width(std::int32_t columns) {
     return (columns >= 6 && columns <= 8) || columns == 14;
 }
