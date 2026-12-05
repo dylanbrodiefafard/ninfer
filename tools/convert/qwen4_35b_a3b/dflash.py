@@ -19,7 +19,9 @@ from .inventory import MODEL_ID, WEIGHTS_ID
 
 __all__ = ["MODEL_ID", "WEIGHTS_ID", "DrafterTensor", "append", "inventory", "validate_config"]
 
-GEOMETRY = dflash2.Dflash2Geometry(hidden=2048, intermediate=6144, query_heads=16, kv_heads=2)
+GEOMETRY = dflash2.Dflash2Geometry(
+    hidden=2048, intermediate=6144, query_heads=16, kv_heads=2, vocab=248320
+)
 FEATURE_LAYERS = (19, 23, 27, 31, 35)
 ROPE = {
     "rope_theta": 10000000,
@@ -45,8 +47,8 @@ def validate_config(path: Path) -> None:
             "num_attention_heads": GEOMETRY.query_heads,
             "num_key_value_heads": GEOMETRY.kv_heads,
             "head_dim": dflash2.HEAD_DIM,
-            "vocab_size": dflash2.VOCAB,
-            "draft_vocab_size": dflash2.VOCAB,
+            "vocab_size": GEOMETRY.vocab,
+            "draft_vocab_size": GEOMETRY.vocab,
             "sliding_window": 2048,
             "rms_norm_eps": 1e-6,
             "use_gemma_norm": False,

@@ -32,17 +32,18 @@ from tools.convert.common.safetensors import ShardReader
 LAYERS = 5
 HEAD_DIM = 128
 SELECTOR_RANK = 256
-VOCAB = 248320
 
 
 @dataclass(frozen=True, slots=True)
 class Dflash2Geometry:
-    """The drafter widths that shape the companion's objects."""
+    """The drafter widths that shape the companion's objects; vocab is the target head's rows,
+    which the selector codebooks match."""
 
     hidden: int
     intermediate: int
     query_heads: int
     kv_heads: int
+    vocab: int
 
     @property
     def query(self) -> int:
@@ -178,9 +179,9 @@ def inventory(geometry: Dflash2Geometry) -> tuple[DrafterTensor, ...]:
     for kind in ("predecessor", "successor"):
         add(
             f"selector/{kind}_codebook",
-            (SELECTOR_RANK, VOCAB),
+            (SELECTOR_RANK, geometry.vocab),
             (f"candidate_selector.{kind}_codebook",),
-            ((VOCAB, SELECTOR_RANK),),
+            ((geometry.vocab, SELECTOR_RANK),),
         )
     return tuple(tensors)
 

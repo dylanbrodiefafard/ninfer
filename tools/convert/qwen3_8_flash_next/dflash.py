@@ -18,7 +18,9 @@ from .inventory import MODEL_ID, WEIGHTS_ID
 
 __all__ = ["MODEL_ID", "WEIGHTS_ID", "DrafterTensor", "append", "inventory", "validate_config"]
 
-GEOMETRY = dflash2.Dflash2Geometry(hidden=2560, intermediate=7680, query_heads=32, kv_heads=8)
+GEOMETRY = dflash2.Dflash2Geometry(
+    hidden=2560, intermediate=7680, query_heads=32, kv_heads=8, vocab=248320
+)
 FEATURE_LAYERS = (5, 15, 25, 35, 45)
 
 
@@ -38,7 +40,7 @@ def validate_config(path: Path) -> None:
             "num_attention_heads": GEOMETRY.query_heads,
             "num_key_value_heads": GEOMETRY.kv_heads,
             "head_dim": dflash2.HEAD_DIM,
-            "vocab_size": dflash2.VOCAB,
+            "vocab_size": GEOMETRY.vocab,
             "sliding_window": 2048,
             "rms_norm_eps": 1e-6,
             "attention_bias": False,

@@ -410,5 +410,5 @@ python3 -I -c 'import runpy, sys; from pathlib import Path; sys.path.insert(0, s
 The shared transport (`tools/convert/common/dflash2.py`) validates all 81 source tensor
 descriptors, fuses the matrices, encodes NVFP4 on the CPU, copies every base payload unchanged and
 writes `<out>.conversion.json`. The output must not exist; an interrupted run leaves a partial
-file to delete. `tests/targets/qwen4_35b_a3b/test_dflash_conversion.py` checks the Qwen4 shapes and
+file to delete. `tests/targets/qwen4_35b_a3b/test_qwen4_dflash_conversion.py` checks the Qwen4 shapes and
 config rejection; the Flash-Next conversion test covers the shared append transport.
