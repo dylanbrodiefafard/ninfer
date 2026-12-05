@@ -4965,7 +4965,24 @@ within each build. Means A → B (tok/s), paired B − A gains, and the larger w
 Both gated widths gain beyond drift, and no ungated width moves beyond its drift. B12's 3.0 tok/s
 drift is wider than the other cells'. Code passes; prose P5 is pending.
 
-Merge recommendation: hold until prose P5 passes at B1/B4/B8/B12/B16 on a quiet host.
+Quiet-host prose P5 ABBA (2026-12-05 13:25–13:39 CST, same setup; I/O pressure avg10 0.05%,
+vmstat iowait 0% with no swap-in at launch; 788 s locked). Non-speed reports agreed within each
+build:
+
+| Width | A → B | Paired | Drift | Result |
+|---|---:|---:|---:|---|
+| B1 | 50.578 → 50.595 | +0.009 / +0.024 | 0.012 | identical code, within noise |
+| B4 | 84.199 → 83.929 | +0.001 / −0.540 | 0.413 | gated, no gain |
+| B8 | 112.924 → 113.301 | +0.333 / +0.421 | 0.067 | gain beyond drift (+0.33%) |
+| B12 | 137.260 → 137.177 | +0.038 / −0.204 | 0.121 | identical code, within drift |
+| B16 | 164.993 → 165.028 | +0.150 / −0.080 | 0.143 | identical code, within drift |
+
+B8 gains on both panels. B4 gains on code (+0.76%) but not on prose: its mean is within drift,
+and its second pair is 0.54 tok/s slower, beyond the 0.41 drift.
+
+Merge recommendation: hold, because the gated B4 cell does not clear the prose gate. A repeat
+prose ABBA at B4 would settle whether the second pair was noise. Restricting the gate to
+T = 6–8 and 14 would keep only widths that pass both panels.
 
 ## 9. Risks, open questions and user decisions
 
