@@ -4103,9 +4103,10 @@ each to be confirmed by its kill test.
    grows with pread count: 0.05 ms with no preads up to 0.36–0.59 ms with 90–235 preads at
    C8/C12. Start the row I/O at `prepare()` and leave the host node only to join it. Estimate
    up to 0.2–0.5 ms wide. Kill test: served C8 with zero preads against 4 GiB.
-4. **R9700 grouping folded into the import leader workgroup.** Removes one 6.2 µs HIP edge per
-   layer, 0.25 ms per round. This differs from the S13b one-launch and from K4. Kill test: the
-   S13b routed-chain bench at 30% and 57% ownership.
+4. **R9700 grouping folded into the import leader workgroup.** Removes one HIP edge, measured
+   at about 6.2 µs per layer in the baseline traces (a helper-side ceiling of 0.25 ms per round).
+   This differs from the S13b one-launch and from K4. **S16a did not pass the routed-chain gate**
+   at 30% and 57% ownership (results below).
 5. **PDL weight prologue for S8 kernels.** Load the first super-block before
    `wait_for_dependencies()`. This reads no extra bytes, unlike L2 prefetch. Estimate
    0.17–0.29 ms; the ceiling is 0.6 ms. S15c keeps the incumbent register tiles and K
@@ -4228,6 +4229,39 @@ Ready for the second R9700:
 - S15e fused route select in `pair_mailbox_publish` (`deepseek-s15e`, `582966332` on S13e). It is reviewed. Run the pair Op oracle and sanitizers, then pair P5 ABBA against S13e at identical static placement, B1/B4/B8/B12/B16, code and prose.
 
 Remaining round-3 targets: item 4 (R9700 grouping fold) and item 6 (index hoist).
+
+**S16a, R9700 import/group fusion (2026-12-04, not landed).** S14d and S12a ROCprof decode
+traces put the import→group and group→gate/up gaps at 6.08–6.16 µs (cell medians) on the
+serialized helper queue. The CUDA acquire traces showed only partial exposure behind local
+work. The candidate groups routes in the mapped import leader while the other workgroups
+copy activation codes. It preserves expert buckets, item sizing, the separate gate/up and down
+kernels, and slot-order merge. This avoids S13b's shared compute workgroup and K4's single-column
+restriction. Neither the trace gap nor the isolated Op gain measures whole-round savings.
+
+On one R9700 (`gfx1201`, ROCm core-10.0), the S13b routed bench compared separate import/group
+against fused import/group on the same already-published host-mapped packets. It rotated eight
+Zipf-like routes in 48-call HIP graphs without a profiler. The 5090, R9700 and build locks covered
+both ownership sweeps. Partial bytes and response words matched for full, shortened and Skip
+packets in all 24 cells. Each cell below is percent change in µs/call from the mean of the two
+baseline medians to the mean of the two candidate medians. `*` marks a pass: the slowest candidate
+was faster than the fastest baseline by more than the larger within-arm spread.
+
+| Codec pair (same codec in both projections) | Ownership | B1 | B4 | B8 | B12 |
+|---|---:|---:|---:|---:|---:|
+| IQ1_M | 30% | −7.94%* | −2.73% | −1.49% | −0.78%* |
+| IQ2_XXS | 30% | −6.05%* | −3.00% | −1.26%* | −0.44% |
+| IQ2_XS | 30% | −7.27%* | −2.72% | −0.38% | −1.13%* |
+| IQ1_M | 57% | −4.02%* | −2.21% | −0.12% | −0.84% |
+| IQ2_XXS | 57% | −4.68%* | −1.10% | −0.85%* | −0.66% |
+| IQ2_XS | 57% | −3.68%* | −1.38% | −0.74%* | −0.75%* |
+
+Only 12/24 cells cleared drift. All six B1 cells passed, but no B4 cell passed, and four
+cells had a candidate leg slower than the fastest baseline. Those overlaps do not establish a
+regression, but they fail the all-cell gain rule. Keep the separate grouping launch. The
+focused GPU CTests and single-helper P5 ABBA were not run after the kill gate failed; physical
+pair P5 remains unmeasured, and 30% ownership on a single GPU is not a pair result. The candidate
+and scratch S13e pair port built with HIP and `-Werror`; the three affected host tests and the
+pair mailbox CPU test passed. The locked GPU job used 17 seconds excluding lock wait.
 
 **Pending root actions.** Persist `vm.compaction_proactiveness = 0`; the NVML reset above.
 
