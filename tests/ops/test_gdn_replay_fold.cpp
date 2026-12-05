@@ -911,6 +911,11 @@ int main() {
     failures += run_case({36, 48, 10240}, 1, 1, {1}, 1895U);
     failures += run_case({36, 48, 10240}, 1, 5, {1, 0, 1, 1, 0}, 1897U);
     failures += run_case({36, 48, 10240}, 1, 12, {1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1}, 1899U);
+    // The 30-layer pool (Qwen4-35B-A3B GDN): Hv 32 and 8192 convolution channels.
+    failures += run_case({30, 32, 8192}, 1, 5, {1, 0, 1, 1, 0}, 1901U);
+    failures += run_case({30, 32, 8192}, 4, 4, {4, 0, 2, 3}, 1903U);
+    failures += run_case({30, 32, 8192}, 8, 8, {8, 7, 1, 5, 0, 2, 6, 3}, 1905U);
+    failures += run_case({30, 32, 8192}, 16, 12, {16, 7, 1, 5, 0, 2, 6, 15, 8, 4, 1, 6}, 1907U);
     failures += run_path_fold_case();
     failures += run_identity_path_matches_prefix_fold();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";

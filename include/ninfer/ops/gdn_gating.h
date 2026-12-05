@@ -4,7 +4,14 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include <cstdint>
+
 namespace ninfer::ops {
+
+// Value-head counts of the registered packed control projections: Qwen3.8-Flash-Next (a|b rows
+// [96,T]) and Qwen4-35B-A3B ([64,T]).
+inline constexpr std::int32_t kFlashNextGdnGatingHeads = 48;
+inline constexpr std::int32_t kQwen4GdnGatingHeads     = 32;
 
 /**
  * Prepares Gated DeltaNet decay and update gates:
@@ -22,10 +29,12 @@ void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Ten
                 Tensor& g, Tensor& beta, cudaStream_t stream);
 
 /**
- * gdn_gating over the packed FP32 projection of Qwen3.8-Flash-Next: `ab` is contiguous FP32
- * [96,T] whose rows 0..47 are a and rows 48..95 are b for each token (the output of one [96,2560]
- * bf16_projection). Formula, oracle, A_log/dt_bias/g/beta contracts, and the non-overlap rule are
- * those of gdn_gating; T >= 1. Invalid arguments throw std::invalid_argument.
+ * gdn_gating over a packed FP32 control projection of H registered value heads, H =
+ * kFlashNextGdnGatingHeads (the [96,2560] Flash-Next bf16_projection) or kQwen4GdnGatingHeads
+ * (the [64,2048] Qwen4 projection): `ab` is contiguous FP32 [2H,T] whose rows 0..H-1 are a and
+ * rows H..2H-1 are b for each token; A_log and dt_bias are contiguous FP32 [H]; g and beta are
+ * contiguous FP32 [H,T]. The formula, oracle and non-overlap rule are those of gdn_gating; T >= 1.
+ * Other head counts and invalid arguments throw std::invalid_argument.
  */
 void gdn_gating_packed(const Tensor& ab, const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
                        Tensor& beta, cudaStream_t stream);

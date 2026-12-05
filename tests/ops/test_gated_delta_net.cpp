@@ -697,6 +697,21 @@ int main() {
     failures += batched_snapshot_case({"27b DFlash", 16, 48, 16, true}, {15, 33}, {0, 16}, {16, 7},
                                       34, 13016u);
 
+    // Qwen4-35B-A3B: Hq 16, Hv 32 (value head h reads q/k head h / 2). Prefill through the
+    // recurrent route, the chunked route with a partial tail and a chunk-boundary partition, and
+    // the decode/verify snapshots.
+    failures += inplace_case({"qwen4 decode fused-qk-norm", 16, 32, 1, true}, 14001u);
+    failures += distinct_state_case({"qwen4 widest recurrent", 16, 32, 59, true}, 14059u);
+    failures += distinct_state_case({"qwen4 chunk tail", 16, 32, 65, true}, 14065u);
+    failures +=
+        distinct_state_case({"qwen4 production-tail fused-qk-norm", 16, 32, 3404, true}, 14404u);
+    failures += partition_case({"qwen4 chunk boundary", 16, 32, 128, true}, {64, 64}, 14128u);
+    failures +=
+        batched_snapshot_case({"qwen4 ordinary", 16, 32, 1, true}, {8, 9, 10, 11, 12, 13, 14, 15},
+                              {0, 1, 2, 3, 4, 5, 6, 7}, {}, 16, 15001u);
+    failures += batched_snapshot_case({"qwen4 DFlash", 16, 32, 16, true}, {15, 33}, {0, 16},
+                                      {16, 7}, 34, 15016u);
+
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net correctness\n";
     return failures == 0 ? 0 : 1;
 }

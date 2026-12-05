@@ -1,6 +1,7 @@
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 
 #include "core/device.h"
+#include "ninfer/ops/gdn_input_proj.h"
 #include "ops/gdn_input_proj/gdn_conv.cuh"
 
 #include <cuda_bf16.h>
@@ -203,11 +204,25 @@ void dispatch(const Tensor& projected, const Tensor& conv_weight, const Tensor& 
               const Tensor& valid_columns, const Tensor& initial_state_slots,
               const std::int32_t* parent_index, Tensor& query, Tensor& key, Tensor& value,
               Publish publish, cudaStream_t stream) {
-    if (projected.ne[0] == 10240 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
-        value.ne[0] == 6144) {
-        launch<10240, 2048, 2048, 6144>(projected, conv_weight, state_read, valid_columns,
-                                        initial_state_slots, parent_index, query, key, value,
-                                        publish, stream);
+    const auto matches = [&](const GdnInputGeometry& layout) {
+        return projected.ne[0] == layout.channels() && query.ne[0] == layout.query_rows &&
+               key.ne[0] == layout.key_rows && value.ne[0] == layout.value_rows;
+    };
+    // The 27B and Flash-Next layouts share one channel split.
+    static_assert(k27bGdnInput.channels() == kFlashNextGdnInput.channels() &&
+                  k27bGdnInput.value_rows == kFlashNextGdnInput.value_rows);
+    if (matches(kFlashNextGdnInput)) {
+        constexpr GdnInputGeometry kLayout = kFlashNextGdnInput;
+        launch<kLayout.channels(), kLayout.query_rows, kLayout.key_rows, kLayout.value_rows>(
+            projected, conv_weight, state_read, valid_columns, initial_state_slots, parent_index,
+            query, key, value, publish, stream);
+        return;
+    }
+    if (matches(kQwen4GdnInput)) {
+        constexpr GdnInputGeometry kLayout = kQwen4GdnInput;
+        launch<kLayout.channels(), kLayout.query_rows, kLayout.key_rows, kLayout.value_rows>(
+            projected, conv_weight, state_read, valid_columns, initial_state_slots, parent_index,
+            query, key, value, publish, stream);
         return;
     }
     throw std::invalid_argument("GDN projected-conv received an unregistered geometry");

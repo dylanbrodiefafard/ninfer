@@ -32,16 +32,15 @@ std::int64_t numel_allow_zero(const Tensor& t, const char* label) {
     return total;
 }
 
-void require_gate_shape(const Tensor& t, const char* label) {
-    if (t.ne[0] != 48 || t.ne[2] != 1 || t.ne[3] != 1) {
-        throw std::invalid_argument(std::string("gdn_gating: ") + label +
-                                    " must have shape [48,T]");
+void require_gate_shape(const Tensor& t, std::int32_t heads, const char* label) {
+    if (t.ne[0] != heads || t.ne[2] != 1 || t.ne[3] != 1) {
+        throw std::invalid_argument(std::string("gdn_gating: ") + label + " must have shape [H,T]");
     }
 }
 
-void require_vector48_shape(const Tensor& t, const char* label) {
-    if (t.ne[0] != 48 || t.ne[1] != 1 || t.ne[2] != 1 || t.ne[3] != 1) {
-        throw std::invalid_argument(std::string("gdn_gating: ") + label + " must have shape [48]");
+void require_head_vector_shape(const Tensor& t, std::int32_t heads, const char* label) {
+    if (t.ne[0] != heads || t.ne[1] != 1 || t.ne[2] != 1 || t.ne[3] != 1) {
+        throw std::invalid_argument(std::string("gdn_gating: ") + label + " must have shape [H]");
     }
 }
 
@@ -75,12 +74,13 @@ void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Ten
     (void)numel_allow_zero(g, "g");
     (void)numel_allow_zero(beta, "beta");
 
-    require_gate_shape(a, "a");
-    require_gate_shape(b, "b");
-    require_gate_shape(g, "g");
-    require_gate_shape(beta, "beta");
-    require_vector48_shape(A_log, "A_log");
-    require_vector48_shape(dt_bias, "dt_bias");
+    constexpr std::int32_t kHeads = 48;
+    require_gate_shape(a, kHeads, "a");
+    require_gate_shape(b, kHeads, "b");
+    require_gate_shape(g, kHeads, "g");
+    require_gate_shape(beta, kHeads, "beta");
+    require_head_vector_shape(A_log, kHeads, "A_log");
+    require_head_vector_shape(dt_bias, kHeads, "dt_bias");
     require_same_gate_shape(a, b, "b");
     require_same_gate_shape(a, g, "g");
     require_same_gate_shape(a, beta, "beta");
@@ -100,21 +100,25 @@ void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Ten
 
 void gdn_gating_packed(const Tensor& ab, const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
                        Tensor& beta, cudaStream_t stream) {
+    const std::int32_t heads  = ab.ne[0] / 2;
     const std::int32_t tokens = ab.ne[1];
-    if (ab.dtype != DType::FP32 || ab.ne[0] != 96 || tokens < 1 || ab.ne[2] != 1 || ab.ne[3] != 1 ||
-        !ab.is_contiguous() || ab.data == nullptr) {
-        throw std::invalid_argument("gdn_gating_packed: ab must be contiguous FP32 [96,T], T>0");
+    const bool registered_heads =
+        ab.ne[0] == 2 * kFlashNextGdnGatingHeads || ab.ne[0] == 2 * kQwen4GdnGatingHeads;
+    if (ab.dtype != DType::FP32 || !registered_heads || tokens < 1 || ab.ne[2] != 1 ||
+        ab.ne[3] != 1 || !ab.is_contiguous() || ab.data == nullptr) {
+        throw std::invalid_argument(
+            "gdn_gating_packed: ab must be contiguous FP32 [96,T] or [64,T], T>0");
     }
     if (A_log.dtype != DType::FP32 || dt_bias.dtype != DType::FP32 || g.dtype != DType::FP32 ||
         beta.dtype != DType::FP32) {
         throw std::invalid_argument("gdn_gating_packed: A_log/dt_bias/g/beta must be FP32");
     }
-    require_vector48_shape(A_log, "A_log");
-    require_vector48_shape(dt_bias, "dt_bias");
-    require_gate_shape(g, "g");
-    require_gate_shape(beta, "beta");
+    require_head_vector_shape(A_log, heads, "A_log");
+    require_head_vector_shape(dt_bias, heads, "dt_bias");
+    require_gate_shape(g, heads, "g");
+    require_gate_shape(beta, heads, "beta");
     if (g.ne[1] != tokens || beta.ne[1] != tokens) {
-        throw std::invalid_argument("gdn_gating_packed: g/beta must be [48,T] for ab [96,T]");
+        throw std::invalid_argument("gdn_gating_packed: g/beta must be [H,T] for ab [2H,T]");
     }
     if (!A_log.is_contiguous() || !dt_bias.is_contiguous() || !g.is_contiguous() ||
         !beta.is_contiguous() || A_log.data == nullptr || dt_bias.data == nullptr ||

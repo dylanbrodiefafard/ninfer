@@ -1,13 +1,15 @@
 // Performance bench for gdn_gating at the Qwen3.8-27B Gated DeltaNet gate
-// shape ([48,T]). This binary is the ncu/nsys target; the GB/s it prints is
-// informational only -- the gate is ncu sustained DRAM % (see
-// docs/op-development.md §8).
-//   ./ninfer_gdn_gating_bench [--decode] [--prefill]   (default: both)
+// shape ([48,T]), or for gdn_gating_packed at H registered heads (--packed 48 for
+// Qwen3.8-Flash-Next, --packed 32 for Qwen4-35B-A3B). This binary is the ncu/nsys
+// target; the GB/s it prints is informational only -- the gate is ncu sustained
+// DRAM % (see docs/op-development.md §8).
+//   ./ninfer_gdn_gating_bench [--decode] [--prefill] [--packed 48|32]   (default: both)
 #include "ninfer/ops/gdn_gating.h"
 #include "ninfer_bench_common.h"
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace ninfer;
@@ -53,6 +55,26 @@ static void run(int t, const char* tag) {
     print_result(tag, r);
 }
 
+// The packed FP32 [2H,T] form; traffic is the FP32 a|b read plus the FP32 g/beta write.
+static void run_packed(int heads, int t, const char* tag) {
+    const auto n         = static_cast<std::size_t>(heads) * static_cast<std::size_t>(t);
+    DeviceBuffer ab      = make_f32(2 * n, 0x2468aceU);
+    DeviceBuffer A_log   = make_f32(static_cast<std::size_t>(heads), 0x1234abcdU);
+    DeviceBuffer dt_bias = make_f32(static_cast<std::size_t>(heads), 0x9876fedcU);
+    DeviceBuffer g       = make_zeros(n * sizeof(float));
+    DeviceBuffer beta    = make_zeros(n * sizeof(float));
+    Tensor tab(ab.p, DType::FP32, {2 * heads, t});
+    Tensor tA_log(A_log.p, DType::FP32, {heads});
+    Tensor tdt_bias(dt_bias.p, DType::FP32, {heads});
+    Tensor tg(g.p, DType::FP32, {heads, t});
+    Tensor tbeta(beta.p, DType::FP32, {heads, t});
+    const double bytes = 4.0 * static_cast<double>(n) * 4.0;
+    const Result r     = bench_loop(
+        [&](cudaStream_t s) { ops::gdn_gating_packed(tab, tA_log, tdt_bias, tg, tbeta, s); },
+        bytes);
+    print_result(tag, r);
+}
+
 int main(int argc, char** argv) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -61,14 +83,35 @@ int main(int argc, char** argv) {
     }
 
     bool prefill = false, decode = false;
+    int packed_heads = 0;
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--prefill"))
+        if (!std::strcmp(argv[i], "--prefill")) {
             prefill = true;
-        else if (!std::strcmp(argv[i], "--decode"))
+        } else if (!std::strcmp(argv[i], "--decode")) {
             decode = true;
+        } else if (!std::strcmp(argv[i], "--packed") && i + 1 < argc) {
+            const char* heads = argv[++i];
+            if (!std::strcmp(heads, "48")) {
+                packed_heads = ops::kFlashNextGdnGatingHeads;
+            } else if (!std::strcmp(heads, "32")) {
+                packed_heads = ops::kQwen4GdnGatingHeads;
+            } else {
+                std::fprintf(stderr, "--packed expects 48 or 32\n");
+                return 2;
+            }
+        }
     }
     if (!prefill && !decode) { prefill = decode = true; }
 
+    if (packed_heads != 0) {
+        const std::string decode_tag =
+            "gdn_gating_packed decode  H=" + std::to_string(packed_heads);
+        const std::string prefill_tag =
+            "gdn_gating_packed prefill H=" + std::to_string(packed_heads);
+        if (decode) run_packed(packed_heads, 1, decode_tag.c_str());
+        if (prefill) run_packed(packed_heads, 4096, prefill_tag.c_str());
+        return 0;
+    }
     if (decode) run(1, "gdn_gating decode  [48,1]");
     if (prefill) run(4096, "gdn_gating prefill [48,4096]");
     return 0;

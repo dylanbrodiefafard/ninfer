@@ -18,8 +18,8 @@ namespace ninfer::ops::detail {
 namespace {
 
 // Routes, by output rows N and tokens T (public-Op measurements on RTX 5090 in bench/README.md):
-//   - small-T MMA (below) for T <= 48 at N in {96, 128, 512, 544}, T = 1 included, and for
-//     T = 2..48 at N = 2560;
+//   - small-T MMA (below) for T <= 48 at N in {64, 96, 128, 512, 544}, T = 1 included, and for
+//     T = 2..48 at N = 2560 (the K=2048 [64] gate takes the narrow N < 512 tier unmeasured);
 //   - the GEMV for T = 1 at N in {2560, 10240}, where it reads the weight at 73% and 89% of the
 //     sustained DRAM roof;
 //   - the tensor-core GEMM for T > 48, and for every T >= 2 at N = 10240, where it reads the
@@ -68,7 +68,7 @@ struct SmallTSchedule {
 };
 
 // Measured schedules. Each keeps its launch within one wave of the 170 SMs: Narrow launches
-// N/8 * div_up(T,16) CTAs (N in {96, 128} for every T <= 48, N in {512, 544} for T <= 32), Wide
+// N/8 * div_up(T,16) CTAs (N in {64, 96, 128} for every T <= 48, N in {512, 544} for T <= 32), Wide
 // N/16 * div_up(T,16) (N in {512, 544}, T = 33..48), and Whole N/16 = 160 (N = 2560, T = 2..48).
 using SmallTNarrow = SmallTSchedule<1, 8, SmallTTokenSplit::PerTile>;
 using SmallTWide   = SmallTSchedule<2, 8, SmallTTokenSplit::PerTile>;
@@ -353,7 +353,8 @@ void launch_small_t_tiles(const __nv_bfloat16* x, const __nv_bfloat16* weight, E
                           std::int32_t tokens, cudaStream_t stream) {
     const dim3 grid(Geometry::kOutputRows / Schedule::kRowsPerCta,
                     div_up(tokens, kSmallTTokenTile * TokenTiles));
-    // Row and token strides are 5120 bytes, so the bases decide every lane's alignment.
+    // Row and token strides (2K bytes) are multiples of 32 bytes, so the bases decide every
+    // lane's alignment.
     static_assert((Geometry::kInputRows * sizeof(__nv_bfloat16)) % 32 == 0);
     const bool aligned32 =
         ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(weight)) % 32) ==
@@ -460,6 +461,10 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
                             cudaStream_t stream) {
     const auto* activation = reinterpret_cast<const __nv_bfloat16*>(x);
     const auto* matrix     = reinterpret_cast<const __nv_bfloat16*>(weight);
+    if (input_rows == 2048 && output_rows == 64) {
+        launch_problem<Bf16GemvGeometry<64, 2048>>(activation, matrix, y, tokens, stream);
+        return;
+    }
     if (input_rows != 2560) {
         throw std::logic_error("bf16_projection: unadmitted input width reached the launcher");
     }

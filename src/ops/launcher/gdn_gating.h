@@ -11,7 +11,8 @@ namespace ninfer::ops::detail {
 void gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                        Tensor& g, Tensor& beta, cudaStream_t stream);
 
-// ab is the validated FP32 [96,T] packed projection (a rows 0..47, b rows 48..95).
+// ab is the validated FP32 [2H,T] packed projection (a rows 0..H-1, b rows H..2H-1) of a
+// registered head count H = ab.ne[0] / 2.
 void gdn_gating_packed_launch(const Tensor& ab, const Tensor& A_log, const Tensor& dt_bias,
                               Tensor& g, Tensor& beta, cudaStream_t stream);
 

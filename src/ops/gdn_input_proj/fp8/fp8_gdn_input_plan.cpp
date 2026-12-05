@@ -13,13 +13,14 @@ enum class Fp8GdnInputRoute : std::uint8_t {
     A8,
 };
 
-// The [16384,5120] parent runs A16 under A16Only and from T=8 runs A8 under AllowA8. The
-// [16384,2560] parent admits only A16Only and runs A16 at every T.
+// The 27B parent runs A16 under A16Only and from T=8 runs A8 under AllowA8. The Flash-Next and
+// Qwen4 parents admit only A16Only and run A16 at every T.
 Fp8GdnInputRoute resolve_route(std::int32_t input_rows, LinearPolicy policy, std::int32_t tokens) {
     if (tokens <= 0) { throw std::invalid_argument("fp8 gdn_input_proj: T must be positive"); }
-    if (input_rows == Fp8FlashNextGdnInputGeometry::kInputRows) {
+    if (input_rows == Fp8FlashNextGdnInputGeometry::kInputRows ||
+        input_rows == Fp8Qwen4GdnInputGeometry::kInputRows) {
         if (policy != LinearPolicy::A16Only) {
-            throw std::invalid_argument("fp8 gdn_input_proj: K=2560 admits only A16Only");
+            throw std::invalid_argument("fp8 gdn_input_proj: K=2560 and K=2048 admit only A16Only");
         }
         return Fp8GdnInputRoute::A16;
     }

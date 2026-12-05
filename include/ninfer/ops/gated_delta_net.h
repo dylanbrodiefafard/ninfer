@@ -87,7 +87,7 @@ void gated_delta_net_snapshot(const Tensor& q, const Tensor& k, const Tensor& v,
  * Evaluates B independent normalized Gated DeltaNet recurrences from absolute state-pool slots
  * without modifying any state. q/k are BF16 [128,Hq,T,B], v/out are BF16 [128,Hv,T,B], g/beta
  * are FP32 [Hv,T,B], and ssm_states is FP32 [128,128,Hv,S]. The ReplaySSM execution domain is
- * B=1..12 and T=1..16 for chains and T=2..16 for trees, with Hq=16 and Hv=48. scale is
+ * B=1..12 and T=1..16 for chains and T=2..16 for trees, with Hq=16 and Hv=48 or 32. scale is
  * 1/sqrt(128). A chain applies, per valid column, the arithmetic of gated_delta_net_snapshot at
  * the same B and T, so its output is bit-identical to that form's while the source pool stays
  * untouched; T=1 is the read-only counterpart of a width-one decode step.

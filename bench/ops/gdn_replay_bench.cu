@@ -79,6 +79,7 @@ struct Options {
     std::size_t flush_bytes      = kDefaultFlush;
     int retained_count           = -1;
     bool capture                 = false;
+    bool qwen4                   = false;
 };
 
 struct Measurement {
@@ -132,6 +133,7 @@ void print_help(const char* program) {
         "                              Commit policy (default all).\n"
         "  --valid dense|mixed|all     Recurrent valid-prefix policy (default all).\n"
         "  --retained-count N          History record count 0..3 (default all four).\n"
+        "  --geometry 27b|qwen4        All-layer fold/recurrent geometry (default 27b).\n"
         "  --capture                   Profile one post-warmup history Record call.\n"
         "                              History mode fixes 27b, B1, T8, masked chain.\n"
         "  --warmup N                  Warmups per point (default 10).\n"
@@ -161,6 +163,12 @@ Options parse_options(int argc, char** argv) {
             options.valid = parse_valid(next("valid policy"));
         } else if (argument == "--retained-count") {
             options.retained_count = parse_i32(next("retained count"), "retained count", 0, 3);
+        } else if (argument == "--geometry") {
+            const std::string_view geometry = next("geometry");
+            if (geometry != "27b" && geometry != "qwen4") {
+                throw std::invalid_argument("--geometry must be 27b or qwen4");
+            }
+            options.qwen4 = geometry == "qwen4";
         } else if (argument == "--capture") {
             options.capture = true;
         } else if (argument == "--warmup") {
@@ -178,6 +186,9 @@ Options parse_options(int argc, char** argv) {
         }
     }
     if (options.component == ComponentSelection::HistoryRecord) {
+        if (options.qwen4) {
+            throw std::invalid_argument("history-record is registered only for the 27b geometry");
+        }
         if ((options.exact_width != 0 && options.exact_width != 8) ||
             (options.exact_batch != 0 && options.exact_batch != 1) ||
             options.valid == ValidSelection::Dense || options.commits != CommitSelection::All) {
@@ -194,6 +205,9 @@ Options parse_options(int argc, char** argv) {
 
 // The registered Qwen3.8-27B all-layer GDN geometry and its DFlash verify widths.
 Profile qwen27b_profile() { return {"27b", 48, 48, 10240, {2, 3, 4, 5, 6, 7, 8, 16}}; }
+
+// The registered Qwen4-35B-A3B all-layer GDN geometry and its chain verify widths (K1..K7).
+Profile qwen4_profile() { return {"qwen4", 30, 32, 8192, {2, 3, 4, 5, 6, 7, 8}}; }
 
 std::vector<std::int32_t> selected_widths(const Profile& profile, std::int32_t exact_width) {
     if (exact_width == 0) return profile.widths;
@@ -696,7 +710,7 @@ int run(const Options& options) {
         run_history_record(options, flush);
         return 0;
     }
-    const Profile profile = qwen27b_profile();
+    const Profile profile = options.qwen4 ? qwen4_profile() : qwen27b_profile();
     for (const std::int32_t width : selected_widths(profile, options.exact_width)) {
         const bool run_fold      = options.component == ComponentSelection::Fold ||
                                    options.component == ComponentSelection::All;

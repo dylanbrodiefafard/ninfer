@@ -106,8 +106,9 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t value_heads = v.ne[1];
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
-    const bool registered_heads    = qk_heads == 16 && value_heads == 48;
-    const bool tree                = tree_schedule != nullptr && tree_schedule->data != nullptr;
+    // Hv 48 (Qwen3.6-family 27B and Qwen3.8-Flash-Next) or 32 (Qwen4-35B-A3B).
+    const bool registered_heads = qk_heads == 16 && (value_heads == 48 || value_heads == 32);
+    const bool tree             = tree_schedule != nullptr && tree_schedule->data != nullptr;
     // A chain record admits one column; a tree needs a root and at least one child.
     const std::int32_t min_width = tree ? 2 : 1;
     if (!registered_heads || width < min_width || width > 16 || rows <= 0 || rows > kMaximumRows) {
@@ -165,8 +166,10 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
 }
 
 bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
-    return (spec.layers == 48 || spec.layers == 36) && spec.qk_heads == 16 &&
-           spec.value_heads == 48 && spec.conv_channels == 10240;
+    if (spec.qk_heads != 16) { return false; }
+    return ((spec.layers == 48 || spec.layers == 36) && spec.value_heads == 48 &&
+            spec.conv_channels == 10240) ||
+           (spec.layers == 30 && spec.value_heads == 32 && spec.conv_channels == 8192);
 }
 
 // Whether the conv record plane is an operand. Only a Recurrence fold leaves it unread.

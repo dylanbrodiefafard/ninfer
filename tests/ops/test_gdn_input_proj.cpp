@@ -193,18 +193,31 @@ int run_nvfp4_2560() {
     return failures;
 }
 
+// The registered layout of a parent, selected by its input rows.
+const ops::GdnInputGeometry& layout_of(const DevicePackedWeight& parent) {
+    switch (parent.host.weight.k) {
+    case ops::kFlashNextGdnInput.input_rows:
+        return ops::kFlashNextGdnInput;
+    case ops::kQwen4GdnInput.input_rows:
+        return ops::kQwen4GdnInput;
+    default:
+        return ops::k27bGdnInput;
+    }
+}
+
 constexpr ReductionCriterion kFp8GdnInputProjA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
 constexpr ReductionCriterion kFp8GdnInputProjA8Tolerance{0.04, 1.0 / 256.0, 0.06};
 constexpr int kA8SampleRows = 31;
 
 // a16_sample_count bounds the rows an A16 case compares per q/k/v/z range; a count of at least
-// 6144, the widest range, compares every row.
+// the widest range (6144, or 4096 for Qwen4) compares every row.
 int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
                  bool convenience = false, std::int32_t a16_sample_count = 7) {
-    const std::int32_t hidden       = parent.host.weight.k;
-    constexpr std::int32_t kQkvRows = 10240;
-    constexpr std::int32_t kZRows   = 6144;
-    constexpr std::int32_t kRows    = kQkvRows + kZRows;
+    const ops::GdnInputGeometry& layout = layout_of(parent);
+    const std::int32_t hidden           = layout.input_rows;
+    const std::int32_t kQkvRows         = layout.channels();
+    const std::int32_t kZRows           = layout.z_rows;
+    const std::int32_t kRows            = layout.parent_rows();
     const std::vector<float> activation =
         make_bf16_activation(hidden, tokens, 617U + static_cast<std::uint32_t>(tokens));
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
@@ -240,9 +253,9 @@ int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPol
     failures +=
         verify_output_range_sampled("gdn key" + suffix, qkv, kQkvRows, 2048, 2048, parent.host,
                                     2048, activation, hidden, tokens, criterion, sample_count);
-    failures +=
-        verify_output_range_sampled("gdn value" + suffix, qkv, kQkvRows, 4096, 6144, parent.host,
-                                    4096, activation, hidden, tokens, criterion, sample_count);
+    failures += verify_output_range_sampled("gdn value" + suffix, qkv, kQkvRows, 4096,
+                                            layout.value_rows, parent.host, 4096, activation,
+                                            hidden, tokens, criterion, sample_count);
     failures +=
         verify_output_range_sampled("gdn z" + suffix, z, kZRows, 0, kZRows, parent.host, kQkvRows,
                                     activation, hidden, tokens, criterion, sample_count);
@@ -349,6 +362,41 @@ int run_fp8_2560(bool sanitizer = false) {
     return failures;
 }
 
+// The A16Only Qwen4 [12288,2048] parent: every SIMT width, each small-T MMA tile and both GEMM
+// tile widths at their boundaries, and long prefill; every row of each range is compared.
+int run_fp8_qwen4(bool sanitizer = false) {
+    const ops::GdnInputGeometry& layout = ops::kQwen4GdnInput;
+    DevicePackedWeight parent(with_distinct_fp8_rows(quantized_weight::make_patterned_weight(
+        QType::FP8_E4M3FN_ROW_BF16S, layout.parent_rows(), layout.input_rows, 621U)));
+    int failures = 0;
+    if (sanitizer) {
+        for (const std::int32_t tokens : {1, 5, 24, 40, 41, 129}) {
+            failures += run_fp8_case(parent, tokens, ops::LinearPolicy::A16Only);
+        }
+        return failures;
+    }
+    for (const std::int32_t tokens : {1,  2,  3,  4,  5,  6,  7,  8,   9,   16,   17,  24,
+                                      25, 32, 33, 40, 41, 64, 65, 128, 129, 1000, 4096}) {
+        failures +=
+            run_fp8_case(parent, tokens, ops::LinearPolicy::A16Only, false, layout.value_rows);
+    }
+    failures += run_fp8_case(parent, 3, ops::LinearPolicy::A16Only, true, layout.value_rows);
+    if (ops::gdn_input_proj_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S,
+                                                     layout.parent_rows(), layout.input_rows,
+                                                     ops::LinearPolicy::A16Only, 1, 4096) != 0) {
+        std::cerr << "FP8 K=2048 gdn input A16 workspace interval is not zero-capacity\n";
+        ++failures;
+    }
+    failures += expect_invalid_argument(
+        [] {
+            return ops::gdn_input_proj_workspace_capacity_bytes(
+                QType::FP8_E4M3FN_ROW_BF16S, ops::kQwen4GdnInput.parent_rows(),
+                ops::kQwen4GdnInput.input_rows, ops::LinearPolicy::AllowA8, 1, 1);
+        },
+        "FP8 K=2048 gdn input workspace accepted AllowA8");
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -360,9 +408,11 @@ int main(int argc, char** argv) {
     int failures = 0;
     if (sanitizer_scope(argc, argv)) {
         failures = run_fp8_2560(true);
+        failures += run_fp8_qwen4(true);
     } else {
         failures += run_fp8();
         failures += run_fp8_2560();
+        failures += run_fp8_qwen4();
         failures += run_nvfp4();
         failures += run_nvfp4_2560();
     }

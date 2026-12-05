@@ -221,11 +221,13 @@ int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t 
     return failures;
 }
 
-int split_case(std::int32_t T, std::uint32_t seed) {
-    constexpr std::int32_t C       = 10240;
+// The GDN q|k|value partition with 2048 query and key channels and `value_channels` value
+// channels: 6144 for the Qwen3.8 targets, 4096 for Qwen4-35B-A3B.
+int split_case(std::int32_t value_channels, std::int32_t T, std::uint32_t seed) {
     constexpr std::int32_t Cq      = 2048;
     constexpr std::int32_t Ck      = 2048;
-    constexpr std::int32_t Cv      = 6144;
+    const std::int32_t Cv          = value_channels;
+    const std::int32_t C           = Cq + Ck + Cv;
     const LogicalInput input       = make_input(C, T, seed);
     const std::vector<float> state = make_state(C, seed + 2U);
     const OracleResult oracle      = causal_conv_oracle(input.x, input.weight, state, C, T, false);
@@ -266,8 +268,9 @@ int split_case(std::int32_t T, std::uint32_t seed) {
     ops::causal_conv1d_silu_split(tx, tw, ts, tq, tk, tv, nullptr);
     cuda_synchronize();
 
-    const std::string tag = "causal_conv1d_silu split T=" + std::to_string(T);
-    int failures          = 0;
+    const std::string tag =
+        "causal_conv1d_silu split C=" + std::to_string(C) + " T=" + std::to_string(T);
+    int failures = 0;
     failures += verify_output(tag + " query", from_device_bf16(query.data(), expected_q.size()),
                               expected_q);
     failures +=
@@ -557,7 +560,11 @@ int main() {
     // The production Qwen3.8 GDN partition qualifies both direct-store launch families against
     // the same complete FP64 oracle as the ordinary output form.
     for (const std::int32_t T : {1, 7, 8, 9, 16, 64, 65, 257}) {
-        failures += split_case(T, 3000U + static_cast<std::uint32_t>(T));
+        failures += split_case(6144, T, 3000U + static_cast<std::uint32_t>(T));
+    }
+    // The Qwen4-35B-A3B partition (8192 channels).
+    for (const std::int32_t T : {1, 9, 65, 257}) {
+        failures += split_case(4096, T, 3500U + static_cast<std::uint32_t>(T));
     }
 
     // Snapshot decode, small-T boundary/interior, sequence route, slot 0 initialization, and

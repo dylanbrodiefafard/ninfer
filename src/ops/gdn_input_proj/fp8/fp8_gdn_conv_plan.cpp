@@ -11,9 +11,6 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr std::int32_t kChannels = 10240;
-constexpr std::int32_t kZRows    = 6144;
-
 void require_policy(LinearPolicy policy, const char* operation) {
     if (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA8) {
         throw std::invalid_argument(std::string(operation) + " admits only A16 or A8");
@@ -76,8 +73,8 @@ void launch_record_row(const Tensor& x, const Weight& weight, const Tensor& conv
         return;
     }
     Tensor x_flat(x.data, DType::BF16, {Fp8GdnInputGeometry::kInputRows, width});
-    Tensor record_flat(conv_record.data, DType::BF16, {kChannels, width});
-    Tensor z_flat(z.data, DType::BF16, {kZRows, width});
+    Tensor record_flat(conv_record.data, DType::BF16, {k27bGdnInput.channels(), width});
+    Tensor z_flat(z.data, DType::BF16, {k27bGdnInput.z_rows, width});
     fp8_gdn_input_a16_dispatch(x_flat, weight, record_flat, z_flat, stream);
     gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
                                      initial_slot, query, key, value, stream, parent_index);

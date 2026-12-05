@@ -1,5 +1,6 @@
 // Public-Op benchmark for the single-parent GDN input-projection contract: the NVFP4 or FP8 parent
-// [16384,5120] or [16384,2560]. Production dispatch is owned exclusively by gdn_input_proj().
+// [16384,5120] or [16384,2560], or the FP8 Qwen4 parent [12288,2048] (--hidden 2048). Production
+// dispatch is owned exclusively by gdn_input_proj().
 
 #include "ninfer/ops/gdn_input_proj.h"
 
@@ -66,7 +67,7 @@ struct Result {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: ninfer_gdn_input_proj_bench "
-                 "[--format nvfp4|fp8] [--hidden 5120|2560] [--nvfp4-policy a16|a4] "
+                 "[--format nvfp4|fp8] [--hidden 5120|2560|2048] [--nvfp4-policy a16|a4] "
                  "[--fp8-policy a16|a8] "
                  "[--tokens T,...] [--cache cold|warm|both] [--warmup N] [--repeat N] "
                  "[--profile] [--csv-out PATH]\n",
@@ -119,9 +120,9 @@ Options parse_options(int argc, char** argv) {
             else
                 usage("--format expects nvfp4 or fp8");
         } else if (argument == "--hidden") {
-            options.hidden = parse_i32(next("--hidden requires a value"), 2560, 5120, "--hidden");
-            if (options.hidden != 2560 && options.hidden != 5120) {
-                usage("--hidden expects 5120 or 2560");
+            options.hidden = parse_i32(next("--hidden requires a value"), 2048, 5120, "--hidden");
+            if (options.hidden != 2048 && options.hidden != 2560 && options.hidden != 5120) {
+                usage("--hidden expects 5120, 2560 or 2048");
             }
         } else if (argument == "--fp8-policy") {
             const std::string_view value(next("--fp8-policy requires a value"));
@@ -181,6 +182,10 @@ Options parse_options(int argc, char** argv) {
                                         ", below the W4A4 cutover";
             usage(message.c_str());
         }
+    }
+    if (options.hidden == ops::kQwen4GdnInput.input_rows &&
+        options.format != QType::FP8_E4M3FN_ROW_BF16S) {
+        usage("--hidden 2048 (Qwen4) is registered only for --format fp8");
     }
     if (options.profile && (options.tokens.size() != 1 || options.cache == CacheMode::Both)) {
         usage("--profile requires one T and one cache state");
@@ -289,12 +294,16 @@ void measure_points(const Options& options, const char* format, const char* poli
 
 void run_parent(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
                 std::vector<Result>& results) {
-    constexpr std::int32_t kQkvRows    = 10240;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kOutputRows = kQkvRows + kZRows;
-    const std::int32_t hidden          = options.hidden;
-    const bool fp8                     = options.format == QType::FP8_E4M3FN_ROW_BF16S;
-    const ops::LinearPolicy policy     = fp8 ? options.fp8_policy : options.nvfp4_policy;
+    const ops::GdnInputGeometry& layout =
+        options.hidden == ops::kQwen4GdnInput.input_rows       ? ops::kQwen4GdnInput
+        : options.hidden == ops::kFlashNextGdnInput.input_rows ? ops::kFlashNextGdnInput
+                                                               : ops::k27bGdnInput;
+    const std::int32_t kQkvRows    = layout.channels();
+    const std::int32_t kZRows      = layout.z_rows;
+    const std::int32_t kOutputRows = layout.parent_rows();
+    const std::int32_t hidden      = options.hidden;
+    const bool fp8                 = options.format == QType::FP8_E4M3FN_ROW_BF16S;
+    const ops::LinearPolicy policy = fp8 ? options.fp8_policy : options.nvfp4_policy;
     const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
     bench::PackedQuantizedWeight parent = fp8 ? bench::make_fp8_weight(kOutputRows, hidden)
                                               : bench::make_nvfp4_weight(kOutputRows, hidden);

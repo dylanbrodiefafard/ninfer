@@ -107,6 +107,9 @@ int main() {
                          ops::RmsNormGate::Sigmoid);
     failures += run_case("gated_rmsnorm sigmoid unaligned [128,48,5]", {128, 48, 5}, 1409U,
                          ops::RmsNormGate::Sigmoid, 4.0F, true);
+    // The Qwen4-35B-A3B GDN output gate over its 32 value heads.
+    failures += run_case("gated_rmsnorm sigmoid [128,32,37]", {128, 32, 37}, 1410U,
+                         ops::RmsNormGate::Sigmoid);
     std::cout << (failures ? "FAIL" : "OK") << " gated_rmsnorm\n";
     return failures ? 1 : 0;
 }
