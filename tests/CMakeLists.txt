@@ -189,7 +189,7 @@ target_compile_definitions(ninfer_qwen4_35b_a3b_engine_real_test PRIVATE
   NINFER_REAL_TEST_ENV="NINFER_QWEN4_35B_A3B")
 set_tests_properties(ninfer_qwen4_35b_a3b_engine_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
-foreach(mode IN ITEMS dflash-program dflash-engine dflash-retained dflash-ram-tiers
+foreach(mode IN ITEMS verify-parity dflash-program dflash-engine dflash-retained dflash-ram-tiers
                      dflash-disk-tiers dflash-live-tiers)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_qwen4_35b_a3b_${test_mode}_real_test

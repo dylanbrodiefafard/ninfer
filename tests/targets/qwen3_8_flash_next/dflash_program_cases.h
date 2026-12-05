@@ -91,6 +91,14 @@ void dflash_program_cases(const Inputs& inputs) {
             const auto prompt = prompt_tokens(1, 73U + static_cast<std::uint32_t>(row));
             anchors[row]      = program.prefill_step(lanes[row], prompt).next_token;
         }
+        // The primary-only table arms (this Program has no helper) at three requests and at one
+        // (the leaf's measured table): the shared width of a round is the widest request ceiling
+        // within its batch's arm.
+        const std::int32_t k3 =
+            fn::speculative_batch_policy(fn::SpeculativePlacement::PrimaryOnly, 3).k;
+        const std::int32_t k1 =
+            fn::speculative_batch_policy(fn::SpeculativePlacement::PrimaryOnly, 1).k;
+        require(k3 >= 1 && k1 >= 1, "the step-down case needs drafting C1 and C3 table arms");
         program.state().dflash_lane(lanes[0]).policy.ceiling = 0;
         program.state().dflash_lane(lanes[2]).policy.ceiling = 0;
         const std::array<std::uint32_t, 3> limits{4, 4, 4};
@@ -105,28 +113,36 @@ void dflash_program_cases(const Inputs& inputs) {
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         require(std::memcmp(before.data(), after.data(), before.size()) == 0,
                 "rejected default round changed the request's table ceiling");
-        for (const auto ceiling : {2, 1, 0}) {
-            if (ceiling != 2) { program.state().dflash_lane(lanes[1]).policy.ceiling = ceiling; }
+        // Lane 1 drafts at its untouched kDflashMaxK ceiling first, then at ceilings 1 and 0.
+        std::array<std::uint64_t, fn::kDflashWidth> root_arms{}, drafting_arms{};
+        for (const auto ceiling : {fn::kDflashMaxK, 1, 0}) {
+            if (ceiling != fn::kDflashMaxK) {
+                program.state().dflash_lane(lanes[1]).policy.ceiling = ceiling;
+            }
             const auto round =
                 program.decode_round(lanes, anchors, limits, fn::RoundLogprobs::Skip);
-            // Lane 1's ceiling sets the shared width; the stepped-down rows vote for nothing
-            // but still draft that full width.
-            require(round.width == ceiling + 1 && round.counts[0] >= 1 &&
+            // Lane 1's ceiling, capped by the batch-of-three arm, sets the shared width; the
+            // stepped-down rows vote for nothing but still draft that full width.
+            const std::int32_t shared = std::min(ceiling, k3);
+            require(round.width == shared + 1 && round.counts[0] >= 1 &&
                         round.counts[0] <= round.width,
                     "request step-down did not bound the shared width");
+            ++root_arms.at(static_cast<std::size_t>(shared));
+            ++drafting_arms.at(static_cast<std::size_t>(shared));
             std::array<std::int32_t, 3> counts{round.counts[0], round.counts[1], round.counts[2]};
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 anchors[row] = round.tokens[row * static_cast<std::size_t>(round.width) +
                                             static_cast<std::size_t>(counts[row] - 1)];
             }
             program.resolve_round(counts);
-            if (ceiling == 2) {
+            if (ceiling == fn::kDflashMaxK) {
                 const auto drain = program.decode_round(
                     std::span(lanes).subspan(1, 1), std::span(anchors).subspan(1, 1),
                     std::span(limits).subspan(1, 1), fn::RoundLogprobs::Skip);
-                // The batch-of-three table cap (K2) bounded the shared round only; the request's
+                // The batch-of-three table cap bounded the shared round only; the request's
                 // acceptance ceiling is untouched, so the lone request drafts the C1 table arm.
-                require(drain.width == 4, "a batch cap lowered the request's ceiling");
+                require(drain.width == k1 + 1, "a batch cap lowered the request's ceiling");
+                ++drafting_arms.at(static_cast<std::size_t>(k1));
                 const std::array committed{drain.counts[0]};
                 anchors[1] = drain.tokens[static_cast<std::size_t>(committed[0] - 1)];
                 program.resolve_round(committed);
@@ -134,13 +150,18 @@ void dflash_program_cases(const Inputs& inputs) {
         }
         const auto root     = program.speculative_stats(lanes[0]);
         const auto drafting = program.speculative_stats(lanes[1]);
-        require(root.drafted_tokens == 3 && root.rounds == 2 && root.fallback_steps == 1 &&
-                    root.rounds_per_draft[2] == 1 && root.rounds_per_draft[1] == 1 &&
-                    root.rounds_per_draft[0] == 1,
+        const auto history  = [](const auto& stats) {
+            std::array<std::uint64_t, fn::kDflashWidth> arms{};
+            std::copy_n(stats.rounds_per_draft.begin(),
+                        std::min(arms.size(), stats.rounds_per_draft.size()), arms.begin());
+            return arms;
+        };
+        // Lane 0 drafted the shared K3-arm, K1 and K0 widths of the three batch rounds.
+        require(root.drafted_tokens == static_cast<std::uint64_t>(k3 + 1) && root.rounds == 2 &&
+                    root.fallback_steps == 1 && history(root) == root_arms,
                 "a stepped-down row did not draft the shared width");
-        // Lane 1 drafted K2 in the batch of three, K3 alone in the drain round, then K1 and K0.
-        require(drafting.rounds_per_draft[3] == 1 && drafting.rounds_per_draft[2] == 1 &&
-                    drafting.rounds_per_draft[1] == 1 && drafting.rounds_per_draft[0] == 1,
+        // Lane 1 also drafted the C1 arm alone in the drain round.
+        require(history(drafting) == drafting_arms,
                 "request-local step-down changed the other row's arm history");
         for (const auto lane : lanes) { program.close_lane(lane); }
     }
